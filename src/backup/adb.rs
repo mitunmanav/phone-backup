@@ -806,7 +806,7 @@ pub(super) fn adb_backup_run(
     }
     let files = jobs.len();
     let mut listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-    let ran: HashSet<PathBuf> = listed.iter().cloned().collect();
+    // The transfer scope is assembled only after failed copies have been excluded.
     let known = stamps(&root);
     jobs.retain(|j| needs_copy_in(j, &known));
     drop(known);
@@ -867,6 +867,7 @@ pub(super) fn adb_backup_run(
     let (copied, failed): (Vec<Job>, Vec<Job>) = tried.into_iter().partition(|j| !needs_copy(j));
     let failed: HashSet<PathBuf> = failed.into_iter().map(|j| j.local).collect();
     listed.retain(|p| !failed.contains(p));
+    let ran: HashSet<PathBuf> = listed.iter().cloned().collect();
 
     let helper = pick.data.then(|| {
         status("Starting the helper on the phone. Allow it if the phone asks…".into());
@@ -918,7 +919,7 @@ pub(super) fn adb_backup_run(
         let (mut saved, mut parts_saved) = (ok, true);
         if ok {
             let mut save = |path: PathBuf, text: String| {
-                if fs::write(&path, text).is_ok() {
+                if write_whole(&path, text.as_bytes()).is_ok() {
                     written.push(path);
                 } else {
                     saved = false;
@@ -995,8 +996,7 @@ pub(super) fn mms_attachments(serial: &str, dir: &Path) -> bool {
             return all;
         }
         // A part cut short by a full disk would also be kept for good.
-        if !bytes.is_empty() && fs::write(&file, bytes).is_err() {
-            let _ = fs::remove_file(&file);
+        if bytes.is_empty() || write_whole(&file, &bytes).is_err() {
             all = false;
         }
     }
