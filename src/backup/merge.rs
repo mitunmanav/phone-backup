@@ -137,8 +137,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 stack.push(path);
             } else if entry.file_type().is_ok_and(|t| t.is_file())
                 && !(dir == from
-                && [REPORT, RESTORE_REPORT, RENAMED, CHECKSUMS]
-                    .contains(&&*entry.file_name().to_string_lossy()))
+                    && [REPORT, RESTORE_REPORT, RENAMED, CHECKSUMS]
+                        .contains(&&*entry.file_name().to_string_lossy()))
             {
                 todo.push(path);
             }

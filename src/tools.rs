@@ -606,10 +606,8 @@ mod tests {
 
     #[test]
     fn refuses_missing_or_corrupted_local_copy() {
-        let path = std::env::temp_dir().join(format!(
-            "phone-backup-local-check-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("phone-backup-local-check-{}", std::process::id()));
         fs::write(&path, b"abc").unwrap();
         let digest = backup::sha256_bytes(&path).unwrap();
         let sum: String = digest.iter().map(|b| format!("{b:02x}")).collect();
