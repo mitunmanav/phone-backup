@@ -36,22 +36,6 @@ pub(super) fn save_renamed(
     write_whole(&root.join(RENAMED), text.as_bytes())
 }
 
-/// Writes `path` through a temporary file, so a crash or a full disk leaves the old one whole.
-pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let mut file = fs::File::create_new(&part)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let written = written.and_then(|()| fs::rename(&part, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    written
-}
-
 /// SHA-256 of every file in a backup, in `sha256sum` format so `sha256sum -c` can check it too.
 pub const CHECKSUMS: &str = "checksums.sha256";
 

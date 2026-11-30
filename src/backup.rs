@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 mod adb;
+mod atomic_write;
 mod checksums;
 mod helper;
 mod merge;
@@ -18,6 +19,7 @@ mod report;
 mod restore;
 
 pub use adb::*;
+pub(crate) use atomic_write::write_whole;
 pub use checksums::*;
 pub use merge::*;
 pub use mtp::*;
