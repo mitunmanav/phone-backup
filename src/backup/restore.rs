@@ -692,6 +692,12 @@ pub fn transfer_now(
         let s = adb_backup(to.0, to.1, dest, all, report)
             .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
         missed = s.errors.len() + s.data.iter().filter(|d| !d.1).count();
+        if missed != 0 || !s.notes.is_empty() {
+            return Err(format!(
+                "Safety backup of {} is incomplete or has warnings. Nothing was restored. Review its report and retry.",
+                to.1
+            ));
+        }
         said = format!("Safety backup of {} saved in {}", to.1, s.root.display());
         said += &match missed {
             0 => ".\n".into(),
