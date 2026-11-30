@@ -23,9 +23,9 @@ pub(super) fn save_renamed(
     more: impl IntoIterator<Item = (String, String)>,
 ) -> std::io::Result<()> {
     let mut map = renamed(root);
-    let before = map.len();
+    let before = map.clone();
     map.extend(more);
-    if map.len() == before && root.join(RENAMED).exists() {
+    if map == before && root.join(RENAMED).exists() {
         return Ok(());
     }
     let text: String = map
@@ -42,9 +42,10 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
-    let written = fs::File::create(&part)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&part, path));
+    let mut file = fs::File::create_new(&part)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let written = written.and_then(|()| fs::rename(&part, path));
     if written.is_err() {
         let _ = fs::remove_file(&part);
     }
