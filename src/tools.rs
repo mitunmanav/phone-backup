@@ -13,9 +13,8 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 /// Groups of identical files, each sorted by path, biggest waste first.
 pub type Groups = Vec<Vec<(PathBuf, u64)>>;
 
-/// A file to free on the phone: its phone path, size, and SHA-256 in the backup ("" when the
-/// backup has none, which never matches).
-pub type OnPhone = (String, u64, String);
+/// A file to free: phone path, size, recorded SHA-256 and the original local backup path.
+pub type OnPhone = (String, u64, String, PathBuf);
 
 /// What a tool sends back to the window.
 pub enum Done {
@@ -404,7 +403,7 @@ pub fn chosen_on_phone(
                 .get(&backup::rel(folder, &j.local))
                 .cloned()
                 .unwrap_or_default();
-            (j.remote, j.size, sum)
+            (j.remote, j.size, sum, j.local)
         })
         .collect())
 }
@@ -421,7 +420,7 @@ fn same_size(wanted: &[OnPhone], stat: &str) -> Vec<OnPhone> {
         .collect();
     wanted
         .iter()
-        .filter(|(p, n, _)| safe_to_delete(p) && on_phone.get(p.as_str()) == Some(n))
+        .filter(|(p, n, _, _)| safe_to_delete(p) && on_phone.get(p.as_str()) == Some(n))
         .cloned()
         .collect()
 }
@@ -436,17 +435,47 @@ fn same_sum(wanted: &[OnPhone], out: &str) -> Vec<OnPhone> {
         .collect();
     wanted
         .iter()
-        .filter(|(p, _, sum)| !sum.is_empty() && on_phone.get(p.as_str()) == Some(&sum.as_str()))
+        .filter(|(p, _, sum, _)| !sum.is_empty() && on_phone.get(p.as_str()) == Some(&sum.as_str()))
         .cloned()
         .collect()
 }
 
 /// Only files in shared storage or an SD card, never a path that climbs out with `..`, and
 /// never one with a line break, which would split the `stat` output.
+fn local_copy_matches(file: &OnPhone) -> bool {
+    let (_, size, sum, path) = file;
+    if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Reject links and Windows reparse points along the local path.
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let Ok(meta) = fs::symlink_metadata(component) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+    }
+    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size) {
+        return false;
+    }
+    backup::sha256_bytes(path).is_ok_and(|digest| {
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        hex.eq_ignore_ascii_case(sum)
+    })
+}
+
 fn safe_to_delete(path: &str) -> bool {
     (path.starts_with("/sdcard/") || path.starts_with("/storage/"))
         && !path.split('/').any(|p| p == "..")
-        && !path.contains('\n')
+        && !path.contains(['\n', '\r'])
 }
 
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
@@ -465,7 +494,8 @@ pub fn match_on_phone(serial: &str, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>,
         &backup::shell_each(serial, "stat -c '%s %n'", &paths),
     );
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let found = same_sum(&sized, &backup::shell_each(serial, "sha256sum", &paths));
+    let mut found = same_sum(&sized, &backup::shell_each(serial, "sha256sum", &paths));
+    found.retain(local_copy_matches);
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -473,7 +503,9 @@ pub fn match_on_phone(serial: &str, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>,
 /// Deletes the confirmed files from the phone, checking each one's contents again right
 /// before, then checks that they are gone and asks the phone to refresh its Gallery.
 pub fn delete_from_phone(serial: &str, confirmed: &[OnPhone]) -> Result<String, String> {
-    let (matched, _) = match_on_phone(serial, confirmed)?;
+    let (mut matched, _) = match_on_phone(serial, confirmed)?;
+    // Recheck the actual PC copy again after the phone check. A saved digest is not a copy.
+    matched.retain(local_copy_matches);
     let paths: Vec<&str> = matched.iter().map(|(p, ..)| p.as_str()).collect();
     backup::shell_each(serial, "rm -f", &paths);
     let still: std::collections::HashSet<String> =
@@ -496,7 +528,7 @@ pub fn delete_from_phone(serial: &str, confirmed: &[OnPhone]) -> Result<String, 
             &["external_primary"],
         );
     }
-    let bytes: u64 = gone.iter().map(|(_, n, _)| n).sum();
+    let bytes: u64 = gone.iter().map(|(_, n, _, _)| n).sum();
     let mut msg = format!(
         "Deleted {} from the phone, freeing {}.",
         files(gone.len()),
@@ -573,6 +605,23 @@ mod tests {
     }
 
     #[test]
+    fn refuses_missing_or_corrupted_local_copy() {
+        let path = std::env::temp_dir().join(format!(
+            "phone-backup-local-check-{}",
+            std::process::id()
+        ));
+        fs::write(&path, b"abc").unwrap();
+        let digest = backup::sha256_bytes(&path).unwrap();
+        let sum: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let file = ("/sdcard/a".to_string(), 3, sum, path.clone());
+        assert!(local_copy_matches(&file));
+        fs::write(&path, b"xyz").unwrap();
+        assert!(!local_copy_matches(&file));
+        fs::remove_file(&path).unwrap();
+        assert!(!local_copy_matches(&file));
+    }
+
+    #[test]
     fn deletes_only_same_size_files_in_shared_storage() {
         let wanted: Vec<OnPhone> = [
             ("/sdcard/DCIM/a b.jpg", 10),
@@ -582,7 +631,7 @@ mod tests {
             ("/data/local/tmp/x", 5),
             ("/sdcard/it's $x.txt", 0),
         ]
-        .map(|(p, n)| (p.to_string(), n, "ab".to_string()))
+        .map(|(p, n)| (p.to_string(), n, "ab".to_string(), PathBuf::new()))
         .into();
         let stat = "10 /sdcard/DCIM/a b.jpg\n11 /sdcard/DCIM/changed.jpg\n5 /sdcard/../data/x\n5 /data/local/tmp/x\n0 /sdcard/it's $x.txt\n";
         let found: Vec<String> = same_size(&wanted, stat)
@@ -603,7 +652,7 @@ mod tests {
             ("/sdcard/back\\slash.jpg", "cc"),
             ("/sdcard/not listed.jpg", "dd"),
         ]
-        .map(|(p, s)| (p.to_string(), 1, s.to_string()))
+        .map(|(p, s)| (p.to_string(), 1, s.to_string(), PathBuf::new()))
         .into();
         // sha256sum escapes a name with a backslash and starts its line with one.
         let out = "aa  /sdcard/same.jpg\nff  /sdcard/edited.jpg\n  /sdcard/no sum.jpg\n\\cc  /sdcard/back\\\\slash.jpg\n";
