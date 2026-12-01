@@ -57,10 +57,8 @@ mod tests {
 
     #[test]
     fn partial_write_preserves_previous_payload_and_allows_retry() {
-        let root = std::env::temp_dir().join(format!(
-            "phone-backup-atomic-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-atomic-test-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let dest = root.join("payload");
         let unrelated = root.join("payload.part");
