@@ -270,7 +270,11 @@ fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> 
             && !p.chars().any(char::is_control)
             && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
             && !matches!(
-                p.to_ascii_lowercase().split('/').take(2).collect::<Vec<_>>().as_slice(),
+                p.to_ascii_lowercase()
+                    .split('/')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
                 ["android", "data" | "obb"]
             )
     });
