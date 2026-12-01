@@ -80,4 +80,20 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn failed_commit_preserves_destination_and_cleans_staging() {
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-atomic-commit-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("existing-directory");
+        fs::create_dir(&dest).unwrap();
+        let sentinel = dest.join("keep");
+        fs::write(&sentinel, b"untouched").unwrap();
+
+        assert!(write_whole(&dest, b"new payload").is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

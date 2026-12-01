@@ -723,14 +723,16 @@ mod tests {
         // A gone file loses its sum on the next backup.
         update_sums(&root, &[], &[], &quiet).unwrap();
         assert_eq!(read_sums(&root).len(), 1);
-        // A failed save says so and keeps the old file whole.
-        let kept = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
+        // A stale legacy staging path must not block future saves or be deleted.
         let part = root.join(format!("{CHECKSUMS}.part"));
         fs::create_dir(&part).unwrap();
+        let sentinel = part.join("keep");
+        fs::write(&sentinel, "untouched").unwrap();
         fs::write(&b, "three").unwrap();
-        assert!(update_sums(&root, &[], std::slice::from_ref(&b), &quiet).is_err());
-        assert_eq!(fs::read_to_string(root.join(CHECKSUMS)).unwrap(), kept);
-        fs::remove_dir(&part).unwrap();
+        update_sums(&root, &[], std::slice::from_ref(&b), &quiet).unwrap();
+        assert_eq!(read_sums(&root)["data/sms.txt"], sha256(&b).unwrap());
+        assert_eq!(read_sums(&root)["files/DCIM/a.jpg"], a_sum);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
         fs::remove_dir_all(&root).unwrap();
         assert!(
             verify(&root, &quiet)
