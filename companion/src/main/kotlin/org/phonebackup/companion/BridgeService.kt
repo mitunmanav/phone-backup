@@ -38,6 +38,8 @@ private const val MAX_LINE_CHARS = 64 * 1024
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
     @Volatile private var token: String? = null
+    /** Said back in hello, so the PC knows it reached this app and not another one on the port. */
+    @Volatile private var proof: String? = null
     private var serving = false
 
     override fun onBind(intent: Intent?) = null
@@ -45,6 +47,7 @@ class BridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(1, notification())
         token = intent?.getStringExtra("token")
+        proof = intent?.getStringExtra("proof")
         // Made by the app, so the PC's `adb push` of message attachments lands in a folder it can read.
         getExternalFilesDir("in")
         if (token.isNullOrEmpty()) {
@@ -137,6 +140,7 @@ class BridgeService : Service() {
         .put("ok", true)
         .put("app", BuildConfigVersion)
         .put("proto", PROTO)
+        .put("proof", proof ?: "")
         .put("sdk", Build.VERSION.SDK_INT)
         .put("perms", JSONObject()
             .put("contacts", granted(Manifest.permission.READ_CONTACTS))
@@ -195,7 +199,9 @@ class BridgeService : Service() {
                         .put("ok", true)
                         .put("default", current == packageName)
                         .put("package", current ?: "")
-                        .put("name", current?.let { label(it) } ?: ""))
+                        .put("name", current?.let { label(it) } ?: "")
+                        // How the user answered the PC's last request to become the messages app.
+                        .put("request", MainActivity.answer))
                 }
                 else -> writer.send(error(id, "unknown_op"))
             }
@@ -204,6 +210,12 @@ class BridgeService : Service() {
         } catch (_: IllegalArgumentException) {
             // A column this Android version lacks. Answering keeps the helper alive for the other
             // lists; the PC reads this one the older way.
+            writer.send(error(id, "query_failed"))
+        } catch (e: IOException) {
+            // The connection itself failed: nothing can be answered.
+            throw e
+        } catch (_: Exception) {
+            // Any other provider failure ends only this request, not the helper.
             writer.send(error(id, "query_failed"))
         }
     }
@@ -267,6 +279,10 @@ class BridgeService : Service() {
 
     /** Adds each item on its own, so one bad item fails alone. The PC sends only what the phone lacks. */
     private fun insert(id: Any?, kind: String, items: JSONArray, writer: BufferedWriter) {
+        // Android quietly drops messages from any other app while still answering as if added.
+        if ((kind == "sms" || kind == "mms") && Telephony.Sms.getDefaultSmsPackage(this) != packageName) {
+            return writer.send(error(id, "not_default_sms"))
+        }
         val add: (JSONObject) -> Boolean = when (kind) {
             "contacts" -> this::addContact
             "calllog" -> this::addCall
@@ -368,18 +384,15 @@ class BridgeService : Service() {
         // Android keeps all-day events in UTC.
         if (allDay) event.put("eventTimezone", "UTC")
         if (!event.containsKey("eventTimezone")) event.put("eventTimezone", TimeZone.getDefault().id)
+        val start = item.optString("dtstart").toLongOrNull() ?: return false
+        val repeating = item.optString("rrule").isNotEmpty() || item.optString("rdate").isNotEmpty()
+        val span = eventSpan(start, item.optString("dtend").toLongOrNull(), item.optString("duration"), allDay, repeating)
         // A repeating event needs a duration and no end; any other needs an end.
-        if (item.optString("rrule").isNotEmpty() || item.optString("rdate").isNotEmpty()) {
-            if (item.optString("duration").isEmpty()) {
-                val start = item.optString("dtstart").toLongOrNull() ?: return false
-                val end = item.optString("dtend").toLongOrNull() ?: return false
-                event.put("duration", if (allDay) "P${maxOf(1, (end - start) / 86_400_000)}D" else "P${(end - start) / 1000}S")
-            }
-            event.remove("dtend")
-        } else {
-            event.remove("duration")
-        }
-        return contentResolver.insert(CalendarContract.Events.CONTENT_URI, event) != null
+        event.remove("dtend")
+        event.remove("duration")
+        span.end?.let { event.put("dtend", it) }
+        span.duration?.let { event.put("duration", it) }
+        return contentResolver.insert(CalendarContract.Events.CONTENT_URI, event).added()
     }
 
     /** Works only while the helper is the phone's messages app; the provider files it by number. */
@@ -387,7 +400,9 @@ class BridgeService : Service() {
         val sms = values(item, "address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
         if (!sms.containsKey("read")) sms.put("read", 1)
         if (!sms.containsKey("seen")) sms.put("seen", 1)
-        return contentResolver.insert(Telephony.Sms.CONTENT_URI, sms) != null
+        // Outbox and queued messages come back as failed, so no messages app sends them again.
+        item.optString("type").toIntOrNull()?.let { sms.put("type", smsType(it)) }
+        return contentResolver.insert(Telephony.Sms.CONTENT_URI, sms).added()
     }
 
     /** A picture message, its people and its parts. Attachments wait in files/in, put there by the PC. */
@@ -403,7 +418,8 @@ class BridgeService : Service() {
         val files = (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.optString("file") }.filter { it.isNotEmpty() }
         // A message must not come back without one of its pictures.
         if (files.any { !File(inbox, it).isFile }) return false
-        val box = item.optString("msg_box").toIntOrNull() ?: 1
+        // Outbox messages come back as failed, so no messages app sends them again.
+        val box = mmsBox(item.optString("msg_box").toIntOrNull() ?: 1)
         val message = ContentValues().apply {
             put("thread_id", Telephony.Threads.getOrCreateThreadId(this@BridgeService, people.map { it.optString("address") }.toSet()))
             put("date", date)
@@ -420,8 +436,9 @@ class BridgeService : Service() {
                 put("sub_cs", 106)
             }
         }
-        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message) ?: return false
-        val mid = uri.lastPathSegment ?: return false
+        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message)
+        if (!uri.added()) return false
+        val mid = uri!!.lastPathSegment ?: return false
         try {
             for (person in people) {
                 contentResolver.insert(Uri.parse("content://mms/$mid/addr"), ContentValues().apply {
@@ -460,6 +477,9 @@ class BridgeService : Service() {
         return true
     }
 
+    /** A row Android really added: a refused message write still answers, with row 0. */
+    private fun Uri?.added() = this != null && lastPathSegment.let { it != null && it != "0" }
+
     private fun label(pkg: String): String = try {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: PackageManager.NameNotFoundException) {
@@ -474,4 +494,37 @@ class BridgeService : Service() {
         newLine()
         if (flush) flush()
     }
+}
+
+/** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */
+internal fun smsType(type: Int) = if (type == 4 || type == 6) 5 else type
+
+/** An outbox (4) picture message as failed (5): kept, but never sent again. */
+internal fun mmsBox(box: Int) = if (box == 4) 5 else box
+
+/** When an event ends: `end` for a single event, `duration` (RFC 2445) for a repeating one. */
+internal data class EventSpan(val end: Long?, val duration: String?)
+
+/**
+ * A single event needs an end and a repeating one a duration. Older backups lack one or the
+ * other, so each is worked out from what is there: an hour, or a day for an all-day event, when
+ * neither is.
+ */
+internal fun eventSpan(start: Long, end: Long?, duration: String, allDay: Boolean, repeating: Boolean): EventSpan {
+    val length = end?.takeIf { it >= start }?.let { it - start }
+        ?: durationMillis(duration)
+        ?: if (allDay) 86_400_000L else 3_600_000L
+    if (!repeating) return EventSpan(start + length, null)
+    if (duration.isNotEmpty() && durationMillis(duration) != null) return EventSpan(null, duration)
+    val text = if (allDay) "P${maxOf(1, length / 86_400_000)}D" else "P${length / 1000}S"
+    return EventSpan(null, text)
+}
+
+/** An RFC 2445 duration such as P1D, PT1H or P3600S in milliseconds; null if it is not one. */
+internal fun durationMillis(text: String): Long? {
+    val parts = Regex("""[+]?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
+        .matchEntire(text.trim()) ?: return null
+    if (parts.groupValues.drop(1).all { it.isEmpty() }) return null
+    val (w, d, h, m, sec) = parts.groupValues.drop(1).map { it.toLongOrNull() ?: 0L }
+    return ((((w * 7 + d) * 24 + h) * 60 + m) * 60 + sec) * 1000
 }

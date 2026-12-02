@@ -14,8 +14,9 @@ import android.provider.Telephony
 /** Keeps a text message that arrives while the helper is the messages app, so none is lost. */
 class SmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
-        val first = parts?.firstOrNull() ?: return
+        // A part Android could not read comes as null; the rest of the message is still kept.
+        val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)?.filterNotNull() ?: return
+        val first = parts.firstOrNull() ?: return
         val sms = ContentValues().apply {
             put("address", first.displayOriginatingAddress)
             put("body", parts.joinToString("") { it.displayMessageBody ?: "" })

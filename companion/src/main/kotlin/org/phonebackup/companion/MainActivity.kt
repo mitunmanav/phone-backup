@@ -11,6 +11,14 @@ import android.widget.TextView
 
 /** The PC opens this for the on-phone steps: permissions, and making the helper the messages app for a restore. */
 class MainActivity : Activity() {
+    companion object {
+        /** The PC's id for its request to become the messages app, while the phone asks. */
+        @Volatile private var asking = ""
+
+        /** "<id>:granted" or "<id>:denied" once the user has answered; the service tells the PC. */
+        @Volatile var answer = ""
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // A messages app must open for "send a message to"; the helper sends nothing.
@@ -32,6 +40,9 @@ class MainActivity : Activity() {
             }
         })
         if (smsRole) {
+            // A screen opened again (such as on turning the phone) is still the same request.
+            if (savedInstanceState != null) return
+            asking = intent?.getStringExtra("ask") ?: ""
             val ask = if (Build.VERSION.SDK_INT >= 29) {
                 getSystemService(RoleManager::class.java).createRequestRoleIntent(RoleManager.ROLE_SMS)
             } else {
@@ -53,7 +64,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        // The PC sees the answer through sms_role.
+        // The PC sees the answer through sms_role. Android may refuse at once, without asking, after
+        // two refusals; saying so spares the PC waiting for a choice that never comes.
+        if (requestCode == 2 && asking.isNotEmpty()) {
+            answer = "$asking:" + if (resultCode == RESULT_OK) "granted" else "denied"
+        }
         finish()
     }
 }

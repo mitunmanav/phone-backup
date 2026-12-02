@@ -348,7 +348,8 @@ impl Helper {
     /// Opens the helper's screen on the phone to ask to become its messages app for now.
     /// Returns the request's id, which `SmsRole::answer` names once the user has answered.
     pub fn ask_sms_role(&self) -> String {
-        let ask = next_id("ask");
+        // Random, so an answer the phone kept from an earlier run never reads as this one's.
+        let ask = format!("ask-{}", token());
         let start =
             format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}");
         shell(&self.installed.serial, &start);
