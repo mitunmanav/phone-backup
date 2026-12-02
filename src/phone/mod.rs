@@ -10,7 +10,9 @@ pub use adb::{
     DISCONNECTED, adb, adb_installed, adb_path, connected, interrupted, logged, phone_id, run,
     sh_quote, shell, shell_each,
 };
+pub(crate) use adb::{QUICK, logged_for};
 pub use devices::detect;
+pub(crate) use devices::{is_phone, is_wifi};
 pub use setup::{check_update, explorer, get_adb, windows_tool};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 

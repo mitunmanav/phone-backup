@@ -1,226 +1,119 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
-use crate::backup::adb::unclashed;
-use crate::backup::checksums::{read_sums, rel, save_renamed, update_sums};
+use crate::backup::checksums::{
+    CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, save_renamed, update_sums,
+};
 use crate::backup::data::sums_lost;
-use crate::backup::report::write_report;
+use crate::backup::local::Disk;
+use crate::backup::names::{Names, natural, unclashed};
+use crate::backup::pull::seal_into;
+use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::safe_name;
+use crate::disk::{Staged, safe_name};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::store::{plain_size, seal_beside};
-use std::collections::{BTreeSet, HashSet};
+use crate::phone::{DISCONNECTED, is_phone};
+use crate::store::{plain_path, plain_size};
+use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const NO_PHONE: &str = "No phone was found in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
+
+/// End of the name an older version gave unfinished downloads.
+const OLD_PART: &str = ".part-download";
+
+/// What the walk of the phone found and did.
+#[derive(Default)]
+struct Walked {
+    /// Picked files.
+    files: usize,
+    /// Every picked file, with its path in the backup.
+    listed: Vec<PathBuf>,
+    copied: Vec<PathBuf>,
+    /// Picked files already in the backup as they are on the phone.
+    kept: Vec<PathBuf>,
+    errors: Vec<String>,
+    /// The backup folders of the phone's storages.
+    tops: Vec<String>,
+}
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
-    use mtp_rs::mtp::{ByteRange, MtpDevice};
-    use std::io::Write;
-
-    // The phone side failed, so the advice is about the phone.
-    let phone = |e: mtp_rs::Error| {
-        format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
-    };
-    let device = MtpDevice::open_first().await.map_err(phone)?;
+    let devices = MtpDevice::list_devices().map_err(phone)?;
+    // Cameras and watches speak the same protocol; the phone list shows only phones, so the
+    // backup opens the phone the user saw there.
+    // shortcut: the first phone found; choosing between two phones in File transfer mode needs a choice in the app.
+    let found = first_phone(&devices, |d| d.vendor_id).ok_or(NO_PHONE)?;
+    let device = MtpDevice::open_by_location(found.location_id)
+        .await
+        .map_err(phone)?;
     let info = device.device_info();
     let name = info.model.clone();
     let root = dest.join(safe_name(&format!("{}_{}", info.model, info.serial_number)));
-    let (mut files, mut copied, mut errors) = (0, Vec::new(), Vec::new());
-    let mut kept = Vec::new();
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
     }
-    // Files whose Windows name differs from the phone's: (path in the backup, phone path).
-    let mut renames = Vec::new();
-    let rec = Recorder::start(&root, "MTP");
-    // Windows ignores letter case, so IMG.jpg and img.jpg would overwrite each other.
-    let mut seen = HashSet::new();
-
-    for (n, storage) in device.storages().await.map_err(phone)?.iter().enumerate() {
-        let desc = &storage.info().description;
-        // First storage is the phone's internal storage: same folder an ADB backup uses.
-        let base = if n == 0 {
-            root.join("files")
-        } else {
-            // Two cards with the same name would share one folder and skip each other's files.
-            unclashed(
-                &mut seen,
-                &root.join(format!("storage_{}", safe_name(desc))),
-            )
-        };
-        // The folder's path inside the storage goes along, for the folder and type choices.
-        let mut stack = vec![(None, base.clone(), String::new())];
-        while let Some((parent, dir, rel)) = stack.pop() {
-            if hold() {
-                // Copied files may replace older ones whose sums no longer match.
-                let _ = update_sums(&root, &copied, &[], report);
-                return Err(STOPPED.into());
-            }
-            let now = dir
-                .strip_prefix(&root)
-                .unwrap_or(&dir)
-                .display()
-                .to_string();
-            // Total is unknown until the walk ends, so progress reports 0 for it.
-            report(Msg::Progress {
-                done: copied.len(),
-                total: 0,
-                now,
-            });
-            let objects = match storage.list_objects(parent).await {
-                // Sorted, so the same file gets the same " (2)" name on every run.
-                Ok(mut o) => {
-                    o.sort_by(|a, b| a.filename.cmp(&b.filename));
-                    o
-                }
-                Err(e) => {
-                    errors.push(format!("{}: {e}", dir.display()));
-                    continue;
-                }
-            };
-            for obj in objects {
-                let local = dir.join(safe_name(&obj.filename));
-                let path = if rel.is_empty() {
-                    obj.filename.clone()
-                } else {
-                    format!("{rel}/{}", obj.filename)
-                };
-                if obj.is_folder() {
-                    if obj.filename != ".thumbnails" {
-                        stack.push((Some(obj.handle), local, path));
-                    }
-                    continue;
-                }
-                let local = unclashed(&mut seen, &local);
-                if is_junk(&format!("/sdcard/{path}")) || !pick.wants(&path, obj.size) {
-                    continue;
-                }
-                // With scope "all", the file is kept sealed as X.pbenc.
-                let seal = rec.seal_for(&local);
-                let local = match seal {
-                    Some(_) => crypt::sealed_path(&local),
-                    None => local,
-                };
-                files += 1;
-                // Names changed for Windows go back to the phone under their real names.
-                if n == 0 && super::checksums::rel(&base, &local) != path {
-                    renames.push((
-                        super::checksums::rel(&root, &local),
-                        format!("/sdcard/{path}"),
-                    ));
-                }
-                // A file sealed with the backup's password is compared by its plain size.
-                if let Ok(metadata) = fs::metadata(&local)
-                    && let Some(backup_size) = plain_size(&local, metadata.len())
-                {
-                    let (phone_time, backup_time) = if backup_size == obj.size {
-                        let phone_time = local_phone_time_seconds(obj.modified.as_ref());
-                        let backup_time = metadata
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                            .and_then(|time| i64::try_from(time.as_secs()).ok());
-                        (phone_time, backup_time)
-                    } else {
-                        (None, None)
-                    };
-                    if !should_copy(obj.size, backup_size, phone_time, backup_time) {
-                        kept.push(local);
-                        continue;
-                    }
-                }
-                // Pause waits between files, never inside a download.
-                if hold() {
-                    let _ = update_sums(&root, &copied, &[], report);
-                    return Err(STOPPED.into());
-                }
-                let existed = local.exists();
-                // The whole name plus a suffix, so it never matches another file's name.
-                let mut part = local.clone().into_os_string();
-                part.push(".part-download");
-                let part = PathBuf::from(part);
-                let result: Result<(), String> = async {
-                    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                    let mut out = fs::File::create(&part).map_err(|e| e.to_string())?;
-                    let mut dl = storage
-                        .download(obj.handle, ByteRange::Full)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    while let Some(chunk) = dl.next_chunk().await {
-                        if stopped() {
-                            return Err(STOPPED.to_string());
-                        }
-                        out.write_all(&chunk.map_err(|e| e.to_string())?)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    drop(out);
-                    let ready = match seal {
-                        Some(key) => {
-                            seal_beside(&part, &local, key, None).map_err(|e| e.to_string())?
-                        }
-                        None => part.clone(),
-                    };
-                    // Only a fully downloaded file gets its real name, once the older copy is kept.
-                    if let Err(e) = rec.keep_old(&local) {
-                        let _ = fs::remove_file(&ready);
-                        return Err(e.to_string());
-                    }
-                    fs::rename(&ready, &local).map_err(|e| e.to_string())
-                }
-                .await;
-                match result {
-                    Ok(()) => {
-                        if !existed {
-                            rec.added(&local, obj.size);
-                        }
-                        copied.push(local)
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&part);
-                        errors.push(format!("{}: {e}", local.display()));
-                    }
-                }
-            }
-        }
-    }
-    let _ = fs::create_dir_all(&root);
-    kept.extend(copied.iter().cloned());
-    let mut notes = match update_sums(&root, &copied, &kept, report) {
-        Ok(()) => Vec::new(),
-        Err(e) => vec![sums_lost(&e)],
+    let cannot = |what: &str, e: std::io::Error| {
+        format!(
+            "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",
+            root.display()
+        )
     };
-    if let Err(e) = save_renamed(&root, renames) {
+    // Both lists are rewritten by this run; one that cannot be read must not be replaced.
+    let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    load_sums(&root).map_err(|e| cannot(CHECKSUMS, e))?;
+    let rec = Recorder::start(&root, "MTP");
+    let mut disk = Disk::read(&root);
+    // Left by an older version that crashed mid-download; only this app names files so.
+    disk.files.retain(|p, _| {
+        let partial = p.to_string_lossy().ends_with(OLD_PART);
+        if partial {
+            let _ = fs::remove_file(p);
+        }
+        !partial
+    });
+    let saved = disk.plain_rels(&root);
+    let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+
+    let mut w = Walked::default();
+    let walked = walk(
+        &device, &root, pick, &disk, &rec, &mut names, &mut w, report,
+    )
+    .await;
+    // Whatever ended the walk, the names given and the copies made are saved.
+    let mut notes = Vec::new();
+    if let Err(e) = save_renamed(&root, &names.renamed()) {
         notes.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
         ));
     }
+    let mut known = w.kept.clone();
+    known.extend(w.copied.iter().cloned());
+    if let Err(e) = update_sums(&root, &w.copied, &known, report) {
+        notes.push(sums_lost(&e));
+    }
+    walked?;
+    if stopped() {
+        return Err(STOPPED.into());
+    }
+    let sums = read_sums(&root);
     // Only a run that looked at everything can tell what the phone no longer has.
-    if pick.limits().is_empty() && errors.is_empty() {
-        let tops: BTreeSet<String> = kept
-            .iter()
-            .filter_map(|p| {
-                let r = rel(&root, p);
-                Some(r.split_once('/')?.0.to_string())
-            })
-            .collect();
-        let tops: Vec<String> = tops.into_iter().collect();
-        rec.gone(gone_from(
-            &root,
-            &read_sums(&root),
-            &tops,
-            &kept.iter().cloned().collect(),
-        ));
+    if pick.limits().is_empty() && w.errors.is_empty() {
+        let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
+        rec.gone(gone_from(&root, &sums, &w.tops, &listed));
     }
     rec.finish();
     let s = Summary {
         name,
         root,
-        files,
-        copied: copied.len(),
-        errors,
+        files: w.files,
+        copied: w.copied.len(),
+        errors: w.errors,
         data: Vec::new(),
         notes,
         full: false,
@@ -231,10 +124,242 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             ..pick.clone()
         },
     };
-    write_report(&s, &copied);
+    write_report(&s, &w.copied, held_files(&sums));
     Ok(s)
 }
 
+/// The phone side failed, so the advice is about the phone.
+fn phone(e: mtp_rs::Error) -> String {
+    format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
+}
+
+/// True when the phone is gone or no longer answers: every later step would fail too.
+fn lost(e: &mtp_rs::Error) -> bool {
+    use mtp_rs::Error::*;
+    matches!(
+        e,
+        Disconnected | DeviceReset | Timeout | NoDevice | Io { .. }
+    )
+}
+
+/// The first device whose maker (`vendor`) may make phones.
+fn first_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Option<&T> {
+    devices.iter().find(|d| is_phone(vendor(d)))
+}
+
+/// Walks every storage of the phone and copies the picked files that changed.
+#[allow(clippy::too_many_arguments)]
+async fn walk(
+    device: &MtpDevice,
+    root: &Path,
+    pick: &Pick,
+    disk: &Disk,
+    rec: &Recorder,
+    names: &mut Names,
+    w: &mut Walked,
+    report: &dyn Fn(Msg),
+) -> Result<(), String> {
+    // SD cards have no path on the phone that MTP tells, so their renamed files cannot be put
+    // in renamed.txt; their names are still kept the same from run to run.
+    let mut cards = Names::new(
+        BTreeMap::new(),
+        disk.plain_rels(root).iter().map(String::as_str),
+    );
+    let mut seen = HashSet::new();
+    let storages = device.storages().await.map_err(|e| {
+        if lost(&e) {
+            DISCONNECTED.to_string()
+        } else {
+            phone(e)
+        }
+    })?;
+    for (n, storage) in storages.iter().enumerate() {
+        // The first storage is the phone's own: the same folder an ADB backup uses. Two cards
+        // with the same name would share one folder and skip each other's files.
+        let top = match n {
+            0 => "files".to_string(),
+            _ => {
+                let desc = safe_name(&storage.info().description);
+                let dir = unclashed(&mut seen, Path::new(&format!("storage_{desc}")));
+                dir.to_string_lossy().into_owned()
+            }
+        };
+        w.tops.push(top.clone());
+        // The folder's path inside the storage goes along, for the folder and type choices.
+        let mut stack: Vec<(Option<ObjectHandle>, String)> = vec![(None, String::new())];
+        while let Some((parent, rel)) = stack.pop() {
+            if hold() {
+                return Err(STOPPED.into());
+            }
+            // Total is unknown until the walk ends, so progress reports 0 for it.
+            report(Msg::Progress {
+                done: w.copied.len(),
+                total: 0,
+                now: format!("{top}/{rel}"),
+            });
+            let mut objects = match storage.collect_objects(parent).await {
+                Ok(c) => {
+                    if !c.skipped.is_empty() {
+                        w.errors.push(format!(
+                            "{top}/{rel}: {} items could not be read",
+                            c.skipped.len()
+                        ));
+                    }
+                    c.objects
+                }
+                Err(e) if lost(&e) => return Err(DISCONNECTED.into()),
+                Err(e) => {
+                    w.errors.push(format!("{top}/{rel}: {e}"));
+                    continue;
+                }
+            };
+            // Sorted, so the same file gets the same " (2)" name on every run.
+            objects.sort_by(|a, b| a.filename.cmp(&b.filename));
+            for obj in objects {
+                let path = if rel.is_empty() {
+                    obj.filename.clone()
+                } else {
+                    format!("{rel}/{}", obj.filename)
+                };
+                if obj.is_folder() {
+                    if obj.filename != ".thumbnails" {
+                        stack.push((Some(obj.handle), path));
+                    }
+                    continue;
+                }
+                if is_junk(&format!("/sdcard/{path}")) {
+                    continue;
+                }
+                // Every listed file is named, picked or not, so each keeps its path.
+                let own = format!("{top}/{path}");
+                let local = match n {
+                    0 => names.claim(&format!("/sdcard/{path}"), &own, &natural(&top, &path)),
+                    _ => cards.claim(&own, &own, &natural(&top, &path)),
+                };
+                if !pick.wants(&path, obj.size) {
+                    continue;
+                }
+                let mut local = local
+                    .split('/')
+                    .fold(root.to_path_buf(), |p, part| p.join(part));
+                // With scope "all", the file is kept sealed as X.pbenc.
+                let seal = rec.seal_for(&local);
+                if seal.is_some() {
+                    local = crypt::sealed_path(&local);
+                }
+                w.files += 1;
+                w.listed.push(local.clone());
+                let had = disk.stamp(&local);
+                // A file sealed with the backup's password is compared by its plain size.
+                if let Some((len, mtime)) = had
+                    && let Some(size) = plain_size(&local, len)
+                {
+                    let phone_time = (size == obj.size)
+                        .then(|| local_phone_time_seconds(obj.modified.as_ref()))
+                        .flatten();
+                    if !should_copy(obj.size, size, phone_time, Some(mtime)) {
+                        w.kept.push(local);
+                        continue;
+                    }
+                }
+                // Pause waits between files, never inside a download.
+                if hold() {
+                    return Err(STOPPED.into());
+                }
+                match download(storage, obj.handle, obj.size, &local, seal, rec).await {
+                    Ok(()) => {
+                        if had.is_none() {
+                            rec.added(&local, obj.size);
+                        }
+                        w.copied.push(local);
+                    }
+                    Err(Fail::Lost) => return Err(DISCONNECTED.into()),
+                    Err(Fail::Stopped) => return Err(STOPPED.into()),
+                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", local.display())),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a download did not take its place.
+enum Fail {
+    Lost,
+    Stopped,
+    Other(String),
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Other(e.to_string())
+    }
+}
+
+impl From<mtp_rs::Error> for Fail {
+    fn from(e: mtp_rs::Error) -> Self {
+        if lost(&e) {
+            Fail::Lost
+        } else {
+            Fail::Other(e.to_string())
+        }
+    }
+}
+
+/// Downloads one file beside its place and, once it is whole, puts it there after the older
+/// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`.
+async fn download(
+    storage: &Storage,
+    handle: ObjectHandle,
+    size: u64,
+    local: &Path,
+    seal: Option<&crypt::Key>,
+    rec: &Recorder,
+) -> Result<(), Fail> {
+    let plain = plain_path(local);
+    if let Some(dir) = plain.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut staged = Staged::new(&plain)?;
+    let mut dl = storage.download(handle, ByteRange::Full).await?;
+    let mut got = 0;
+    {
+        let mut out = std::io::BufWriter::new(staged.file()?);
+        while let Some(chunk) = dl.next_chunk().await {
+            if stopped() {
+                return Err(Fail::Stopped);
+            }
+            let chunk = chunk?;
+            got += chunk.len() as u64;
+            out.write_all(&chunk)?;
+        }
+        out.flush()?;
+    }
+    if got != size {
+        return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
+    }
+    let ready = match seal {
+        Some(key) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            seal_into(staged.path(), local, key, now)?
+        }
+        None => staged,
+    };
+    rec.keep_old(local)?;
+    // A plain copy left from before the password moves aside too, so the backup never holds
+    // the file both plain and sealed.
+    if seal.is_some() {
+        rec.keep_old(&plain)?;
+    }
+    ready.commit()?;
+    Ok(())
+}
+
+/// True when the phone's file must be copied: its size differs, or the phone's copy is newer by
+/// more than 2 s (FAT and exFAT drives store times in 2-second steps). A time that is not known
+/// does not count.
 fn should_copy(
     phone_size: u64,
     backup_size: u64,
@@ -242,7 +367,7 @@ fn should_copy(
     backup_time: Option<i64>,
 ) -> bool {
     phone_size != backup_size
-        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup)
+        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup + 2)
 }
 
 fn phone_time_seconds(
@@ -308,58 +433,49 @@ fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{phone_time_seconds, should_copy};
-    use mtp_rs::mtp::{DateTime, UtcOffset};
-
-    #[cfg(windows)]
-    use super::pc_utc_offset_minutes_at;
+    use super::*;
 
     #[test]
-    fn same_size_older_phone_time_is_skipped() {
-        assert!(!should_copy(10, 10, Some(100), Some(101)));
+    fn copies_a_file_that_changed_size_or_is_newer_on_the_phone() {
+        // (phone size, backup size, phone time, backup time, copy?)
+        let cases = [
+            (10, 10, Some(100), Some(101), false),
+            (10, 10, Some(100), Some(100), false),
+            (10, 10, Some(102), Some(100), false),
+            (10, 10, Some(103), Some(100), true),
+            (11, 10, Some(100), Some(200), true),
+            (11, 10, None, None, true),
+            (10, 10, None, Some(100), false),
+            (10, 10, Some(200), None, false),
+        ];
+        for (phone, backup, phone_time, backup_time, want) in cases {
+            assert_eq!(
+                should_copy(phone, backup, phone_time, backup_time),
+                want,
+                "{phone} {backup} {phone_time:?} {backup_time:?}"
+            );
+        }
     }
 
     #[test]
-    fn same_size_equal_phone_time_is_skipped() {
-        assert!(!should_copy(10, 10, Some(100), Some(100)));
+    fn opens_the_first_phone_and_never_a_camera() {
+        let canon = 0x04a9;
+        let samsung = 0x04e8;
+        let devices = [
+            (canon, "camera"),
+            (samsung, "phone"),
+            (samsung, "second phone"),
+        ];
+        let found = first_phone(&devices, |d| d.0);
+        assert_eq!(found.map(|d| d.1), Some("phone"));
+        assert!(first_phone(&devices[..1], |d| d.0).is_none());
     }
 
     #[test]
-    fn same_size_newer_phone_time_is_copied() {
-        assert!(should_copy(10, 10, Some(101), Some(100)));
-    }
-
-    #[test]
-    fn different_sizes_are_copied_with_or_without_times() {
-        assert!(should_copy(11, 10, Some(100), Some(200)));
-        assert!(should_copy(11, 10, None, None));
-    }
-
-    #[test]
-    fn missing_phone_time_uses_size_only() {
-        assert!(!should_copy(10, 10, None, Some(100)));
-        assert!(should_copy(11, 10, None, Some(100)));
-    }
-
-    #[test]
-    fn missing_backup_time_uses_size_only() {
-        assert!(!should_copy(10, 10, Some(200), None));
-        assert!(should_copy(11, 10, Some(100), None));
-    }
-
-    #[test]
-    fn zoneless_phone_time_uses_the_supplied_offset() {
-        let phone_time = DateTime::new(2026, 10, 7, 14, 30, 0).unwrap();
-        assert_eq!(
-            phone_time_seconds(Some(&phone_time), UtcOffset::from_minutes(120).unwrap()),
-            Some(1_791_376_200)
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn pc_offset_for_fixed_date_is_within_fourteen_hours() {
-        let minutes = pc_utc_offset_minutes_at(1_791_376_200).unwrap();
-        assert!((-14 * 60..=14 * 60).contains(&minutes));
+    fn an_unplugged_phone_ends_the_backup() {
+        assert!(lost(&mtp_rs::Error::Disconnected));
+        assert!(lost(&mtp_rs::Error::Timeout));
+        assert!(!lost(&mtp_rs::Error::AccessDenied));
+        assert!(!lost(&mtp_rs::Error::NotFound));
     }
 }

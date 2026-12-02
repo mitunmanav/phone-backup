@@ -1,16 +1,17 @@
 //! Saving personal data during a backup: messages, MMS attachments and contacts.
 
-use crate::disk::{safe_name, write_whole};
+use crate::disk::{Staged, safe_name, write_whole};
 use crate::library::Recorder;
 use crate::password::crypt;
 use crate::phone::{adb, interrupted, run, shell};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Saves one of the personal data files, sealed when the backup's password protects it.
 /// Unchanged text is left as it is; changed text first moves the older copy into the run's
-/// history. Written to a side file first, so a full disk never leaves half a file in its place.
-/// Returns where the file is.
+/// history. Written whole to a staging file first, so a full disk never leaves half a file in
+/// its place. Returns where the file is.
 pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<PathBuf> {
     let key = rec.seal_for(path);
     let target = match key {
@@ -33,54 +34,44 @@ pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<Pat
         Some(k) => crypt::encrypt_bytes(k, text.as_bytes()),
         None => text.as_bytes().to_vec(),
     };
-    let mut part = target.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    // Written and synced in full before it can replace anything.
-    let written = fs::File::create(&part).and_then(|mut f| {
-        use std::io::Write;
-        f.write_all(&bytes)?;
-        f.sync_all()
-    });
-    if let Err(e) = written {
-        let _ = fs::remove_file(&part);
-        return Err(e);
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
     }
+    // Dropped on any error below, which removes it and leaves the older copy in place.
+    let mut staged = Staged::new(&target)?;
+    staged.file()?.write_all(&bytes)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
     let other = (key.is_some() && path.exists()).then_some(path);
     for old in [Some(target.as_path()), other].into_iter().flatten() {
-        if let Err(e) = rec.keep_old(old) {
-            let _ = fs::remove_file(&part);
-            return Err(e);
-        }
+        rec.keep_old(old)?;
     }
-    fs::rename(&part, &target)?;
+    staged.commit()?;
     if old.is_none() {
         rec.added(&target, bytes.len() as u64);
     }
     Ok(target)
 }
 
+/// What saving the picture message attachments did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Attachments {
+    /// Files written this time.
+    pub(crate) written: Vec<PathBuf>,
+    /// Every attachment file the backup holds, new or from earlier runs.
+    pub(crate) held: Vec<PathBuf>,
+    /// False when one could not be read from the phone or written here.
+    pub(crate) all_saved: bool,
+    /// Set when Stop or an unplug ended the reading.
+    pub(crate) stop: Option<&'static str>,
+}
+
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`.
-/// False when one could not be written to this computer.
-pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key>) -> bool {
-    let mut all = true;
+pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key>) -> Attachments {
     let parts = shell(
         serial,
         "content query --uri content://mms/part --projection _id:ct:cl",
     );
-    for (id, name) in parts.lines().filter_map(mms_part) {
-        let plain = dir.join(safe_name(&format!("{id}_{name}")));
-        // A part never changes once saved, so only new ones are read, sealed or not.
-        let sealed = crypt::sealed_path(&plain);
-        if [&plain, &sealed]
-            .iter()
-            .any(|f| fs::metadata(f).is_ok_and(|m| m.len() > 0))
-        {
-            continue;
-        }
-        let file = if seal.is_some() { sealed } else { plain };
-        let _ = fs::create_dir_all(dir);
+    let read = |id: u64| {
         let mut c = adb();
         c.args([
             "-s",
@@ -90,19 +81,75 @@ pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key
         ]);
         let bytes = run(c);
         // Stop or an unplug cuts the read short; a short file would be kept for good.
-        if interrupted(serial).is_some() {
-            return all;
+        match interrupted(serial) {
+            Some(why) => Err(why),
+            None => Ok(bytes),
         }
-        // A part cut short by a full disk would also be kept for good.
-        let bytes = match seal {
-            Some(k) if !bytes.is_empty() => crypt::encrypt_bytes(k, &bytes),
-            _ => bytes,
+    };
+    save_attachments(&parts, dir, seal, &read)
+}
+
+/// Words `content read` prints instead of the file when it fails. `exec-out` passes them on as
+/// if they were the file.
+const READ_FAILED: [&[u8]; 3] = [
+    b"Error while accessing provider",
+    b"java.lang.",
+    b"Exception in thread",
+];
+
+/// [`mms_attachments`] for a `content query` listing of parts, with `read` getting a part's
+/// bytes from the phone, or why the job must end.
+fn save_attachments(
+    parts: &str,
+    dir: &Path,
+    seal: Option<&crypt::Key>,
+    read: &dyn Fn(u64) -> Result<Vec<u8>, &'static str>,
+) -> Attachments {
+    let mut out = Attachments {
+        all_saved: true,
+        ..Attachments::default()
+    };
+    for (id, name) in parts.lines().filter_map(mms_part) {
+        let plain = dir.join(safe_name(&format!("{id}_{name}")));
+        let sealed = crypt::sealed_path(&plain);
+        let file = if seal.is_some() { &sealed } else { &plain };
+        // A part never changes once saved, so only new ones are read, sealed or not. An empty
+        // file is read again: it may have been a failed read from an older version.
+        if let Some(there) = [&plain, &sealed]
+            .into_iter()
+            .find(|f| fs::metadata(f).is_ok_and(|m| m.len() > 0))
+        {
+            out.held.push(there.clone());
+            continue;
+        }
+        let bytes = match read(id) {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                out.stop = Some(why);
+                return out;
+            }
         };
-        if bytes.is_empty() || write_whole(&file, &bytes).is_err() {
-            all = false;
+        if READ_FAILED.iter().any(|e| bytes.starts_with(e)) {
+            out.all_saved = false;
+            continue;
         }
+        let bytes = match seal {
+            Some(k) => crypt::encrypt_bytes(k, &bytes),
+            None => bytes,
+        };
+        // An empty part is saved too: picture messages can hold an empty file.
+        let same = fs::read(file).is_ok_and(|old| old == bytes);
+        let saved = same || (fs::create_dir_all(dir).is_ok() && write_whole(file, &bytes).is_ok());
+        if !saved {
+            out.all_saved = false;
+            continue;
+        }
+        if !same {
+            out.written.push(file.clone());
+        }
+        out.held.push(file.clone());
     }
-    all
+    out
 }
 
 /// The note when checksums.sha256 could not be updated.
@@ -152,6 +199,7 @@ fn vcard_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::STOPPED;
 
     #[test]
     fn writes_vcards() {
@@ -172,15 +220,95 @@ mod tests {
 
     #[test]
     fn reads_mms_parts() {
+        let cases = [
+            (
+                "Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg",
+                Some((3, "pic.jpg")),
+            ),
+            ("Row: 3 _id=4, ct=video/mp4, cl=NULL", Some((4, "part"))),
+            (
+                "Row: 5 _id=6, ct=image/png, cl=a, b.png",
+                Some((6, "a, b.png")),
+            ),
+            ("Row: 1 _id=2, ct=text/plain, cl=NULL", None),
+            ("Row: 0 _id=1, ct=NULL, cl=NULL", None),
+        ];
+        for (row, want) in cases {
+            assert_eq!(mms_part(row), want, "{row}");
+        }
+    }
+
+    const PARTS: &str =
+        "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n";
+
+    #[test]
+    fn saves_new_attachments_and_lists_the_ones_held() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("1_a.jpg"), "saved before").unwrap();
+        let read = |id: u64| Ok(format!("part {id}").into_bytes());
+        let got = save_attachments(PARTS, dir.path(), None, &read);
+        assert!(got.all_saved && got.stop.is_none());
+        assert_eq!(got.written, [dir.path().join("2_b.png")]);
         assert_eq!(
-            mms_part("Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg"),
-            Some((3, "pic.jpg"))
+            got.held,
+            [dir.path().join("1_a.jpg"), dir.path().join("2_b.png")]
         );
         assert_eq!(
-            mms_part("Row: 3 _id=4, ct=video/mp4, cl=NULL"),
-            Some((4, "part"))
+            fs::read_to_string(dir.path().join("2_b.png")).unwrap(),
+            "part 2"
         );
-        assert_eq!(mms_part("Row: 1 _id=2, ct=text/plain, cl=NULL"), None);
-        assert_eq!(mms_part("Row: 0 _id=1, ct=NULL, cl=NULL"), None);
+    }
+
+    #[test]
+    fn an_empty_attachment_counts_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(Vec::new()));
+        assert!(got.all_saved);
+        assert_eq!(got.held.len(), 2);
+        assert_eq!(fs::metadata(dir.path().join("1_a.jpg")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_error_printed_by_the_phone_is_not_saved_as_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |_| Ok(b"Error while accessing provider:mms".to_vec());
+        let got = save_attachments(PARTS, dir.path(), None, &read);
+        assert!(!got.all_saved);
+        assert!(got.held.is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stop_while_reading_saves_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |id: u64| {
+            if id == 1 {
+                Ok(b"one".to_vec())
+            } else {
+                Err(STOPPED)
+            }
+        };
+        let got = save_attachments(PARTS, dir.path(), None, &read);
+        assert_eq!(got.stop, Some(STOPPED));
+        assert_eq!(got.written, [dir.path().join("1_a.jpg")]);
+        assert!(!dir.path().join("2_b.png").exists());
+    }
+
+    #[test]
+    fn keep_data_moves_changed_text_into_history_and_leaves_same_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sms = root.join("data/sms.txt");
+        let rec = Recorder::start(root, "test");
+        keep_data(&rec, &sms, "one").unwrap();
+        keep_data(&rec, &sms, "one").unwrap();
+        keep_data(&rec, &sms, "two").unwrap();
+        rec.finish();
+        assert_eq!(fs::read_to_string(&sms).unwrap(), "two");
+        let runs = crate::library::runs(root);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].replaced.len(), 1);
+        // Only the file itself is in the data folder: no staging file is left.
+        assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
     }
 }

@@ -1,0 +1,239 @@
+//! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
+
+use crate::backup::Job;
+use crate::disk::is_staging;
+use crate::store::{plain_path, plain_size};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The backup's own folder of older versions.
+pub(crate) const HISTORY: &str = "history";
+/// Where a backup pulls files before they take their place; removed when the pull ends.
+pub(crate) const PULLING: &str = ".pulling";
+
+/// Size and modified time (Unix seconds) of a file on this computer.
+pub(crate) type Stamp = (u64, i64);
+
+/// Every file in a backup folder with its size and time, from one walk of its folders. On
+/// Windows a folder listing already holds both, so this is many times faster than asking for
+/// each file. Older versions (`history`) and unfinished copies are left out; links are not
+/// followed.
+#[derive(Default)]
+pub(crate) struct Disk {
+    pub(crate) files: HashMap<PathBuf, Stamp>,
+    /// False when a folder could not be read: a file missing from `files` may still be there.
+    pub(crate) complete: bool,
+}
+
+impl Disk {
+    pub(crate) fn read(root: &Path) -> Disk {
+        let mut disk = Disk {
+            files: HashMap::new(),
+            complete: true,
+        };
+        let skip = [root.join(HISTORY), root.join(PULLING)];
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                // A backup that does not exist yet holds nothing; any other error hides files.
+                Err(e) => {
+                    disk.complete &= e.kind() == std::io::ErrorKind::NotFound && dir == root;
+                    continue;
+                }
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    disk.complete = false;
+                    continue;
+                };
+                // DirEntry::file_type does not follow links, so a link is neither and is left alone.
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => {
+                        let path = entry.path();
+                        if !skip.contains(&path) {
+                            todo.push(path);
+                        }
+                    }
+                    Ok(t) if t.is_file() => {
+                        if is_staging(&entry.file_name().to_string_lossy()) {
+                            continue;
+                        }
+                        match entry.metadata() {
+                            Ok(meta) => {
+                                disk.files.insert(entry.path(), stamp(&meta));
+                            }
+                            Err(_) => disk.complete = false,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => disk.complete = false,
+                }
+            }
+        }
+        disk
+    }
+
+    /// Each file's path inside `root` with `/`, without `.pbenc`: the names a phone file can take.
+    pub(crate) fn plain_rels(&self, root: &Path) -> Vec<String> {
+        self.files
+            .keys()
+            .map(|p| crate::backup::rel(root, &plain_path(p)))
+            .collect()
+    }
+
+    /// The size and time of the file at `path`, or None when the backup does not have it. A file
+    /// the walk does not list is asked about directly, in case its folder could not be read.
+    pub(crate) fn stamp(&self, path: &Path) -> Option<Stamp> {
+        match self.files.get(path) {
+            Some(s) => Some(*s),
+            None if self.complete => None,
+            None => fs::metadata(path).ok().map(|m| stamp(&m)),
+        }
+    }
+
+    /// `needs_copy`, answered from the walk.
+    pub(crate) fn needs_copy(&self, job: &Job) -> bool {
+        self.stamp(&job.local).is_none_or(|s| differs(job, &s))
+    }
+}
+
+/// True when the local copy is missing or differs in size or time. A sealed copy is compared by
+/// the size of the file inside it.
+#[cfg(test)]
+pub(crate) fn needs_copy(job: &Job) -> bool {
+    fs::metadata(&job.local).map_or(true, |meta| differs(job, &stamp(&meta)))
+}
+
+/// Size and time of a file, with times before 1970 kept as negative seconds.
+pub(crate) fn stamp(meta: &fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().map_or(0, unix_seconds))
+}
+
+fn unix_seconds(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+/// 1980-01-01, the earliest time FAT and exFAT drives can store; an older phone time is saved
+/// as this.
+const FAT_EARLIEST: i64 = 315_532_800;
+
+/// True when the local copy differs from the phone's file. Times may be off by:
+/// - up to 2 s, as FAT and exFAT drives store times in 2-second steps;
+/// - exactly one hour with the same size, as FAT drives store local time, which moves when
+///   daylight saving starts or ends;
+/// - any amount before 1980, which those drives cannot store.
+pub(crate) fn differs(job: &Job, &(len, mtime): &Stamp) -> bool {
+    if plain_size(&job.local, len) != Some(job.size) {
+        return true;
+    }
+    let gap = (mtime.max(FAT_EARLIEST) - job.mtime.max(FAT_EARLIEST)).abs();
+    gap > 2 && (gap - 3600).abs() > 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn job(local: &Path, size: u64, mtime: i64) -> Job {
+        Job {
+            remote: "/sdcard/x".into(),
+            size,
+            mtime,
+            local: local.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn times_off_by_drive_rounding_or_daylight_saving_are_the_same() {
+        let at = Path::new("files/a.jpg");
+        let t = 1_700_000_000;
+        let cases = [
+            (5, t, t + 2, false),
+            (5, t, t - 2, false),
+            (5, t, t + 3, true),
+            (5, t, t + 3600, false),
+            (5, t, t - 3601, false),
+            (5, t, t + 3603, true),
+            (6, t, t, true),
+            // A phone time before 1980 is saved as 1980 on FAT drives, before 1970 as is.
+            (5, 100, FAT_EARLIEST, false),
+            (5, -5, 0, false),
+            (5, -5, -5, false),
+        ];
+        for (local_len, phone_time, local_time, want) in cases {
+            assert_eq!(
+                differs(&job(at, 5, phone_time), &(local_len, local_time)),
+                want,
+                "{local_len} bytes, phone {phone_time}, local {local_time}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_times_before_1970() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.txt");
+        fs::write(&path, "x").unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH - Duration::from_secs(86_400))
+            .unwrap();
+        assert_eq!(stamp(&fs::metadata(&path).unwrap()), (1, -86_400));
+    }
+
+    #[test]
+    fn one_walk_answers_like_asking_each_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join("a/b/x.jpg"), "12345").unwrap();
+        fs::write(root.join("top.txt"), "").unwrap();
+        let disk = Disk::read(root);
+        let mtime = |p: &str| stamp(&fs::metadata(root.join(p)).unwrap()).1;
+        let checks = [
+            job(&root.join("a/b/x.jpg"), 5, mtime("a/b/x.jpg")),
+            job(&root.join("a/b/x.jpg"), 6, mtime("a/b/x.jpg")),
+            job(&root.join("top.txt"), 0, mtime("top.txt")),
+            job(&root.join("gone.txt"), 0, 0),
+        ];
+        let walked: Vec<bool> = checks.iter().map(|j| disk.needs_copy(j)).collect();
+        let asked: Vec<bool> = checks.iter().map(needs_copy).collect();
+        assert_eq!(walked, [false, true, false, true]);
+        assert_eq!(walked, asked);
+    }
+
+    #[test]
+    fn the_walk_leaves_out_history_and_unfinished_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for p in [
+            "files/a.jpg",
+            "files/a.jpg.part",
+            "files/.phone-backup-1-0.part",
+            "history/run/files/a.jpg",
+            ".pulling/a.jpg",
+        ] {
+            let path = root.join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let disk = Disk::read(root);
+        let mut rels = disk.plain_rels(root);
+        rels.sort();
+        assert_eq!(rels, ["files/a.jpg", "files/a.jpg.part"]);
+        assert!(disk.complete);
+    }
+
+    #[test]
+    fn a_backup_not_made_yet_is_read_as_empty_and_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::read(&dir.path().join("new"));
+        assert!(disk.files.is_empty() && disk.complete);
+    }
+}

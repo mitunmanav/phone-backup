@@ -1,9 +1,11 @@
 //! The reports a backup and a restore leave beside the files, and facts for fixing problems.
 
 use crate::backup::Summary;
+use crate::backup::checksums::holds_phone_files;
 use crate::disk::write_whole;
-use crate::phone::{adb, adb_path, logged, windows_tool};
+use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,7 +30,7 @@ pub fn save_report(path: &Path, title: &str, body: &str) -> std::io::Result<()> 
 pub fn phone_report(serial: &str, path: &Path) -> Result<(), String> {
     // Not stoppable like `shell`, for the same reason as phone_id.
     let ask = |cmd: &str| {
-        logged(adb().args(["-s", serial, "shell", cmd]))
+        logged_for(adb().args(["-s", serial, "shell", cmd]), QUICK)
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default()
     };
@@ -101,9 +103,17 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
         .join("\n")
 }
 
-/// The backup's report: what it holds, every file copied this time and every file that failed.
-pub(crate) fn write_report(s: &Summary, copied: &[PathBuf]) {
-    let held = s.files - s.errors.len().min(s.files);
+/// How many phone files and app installers the backup holds, from its checksums: every run's
+/// files, not only this run's choice. Personal data is told apart in the report.
+pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
+    sums.keys()
+        .filter(|k| holds_phone_files(k) && !k.starts_with("data/"))
+        .count()
+}
+
+/// The backup's report: what it holds (`held` files), every file copied this time and every file
+/// that failed.
+pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: usize) {
     let mut body = format!(
         "Copied {} this time. The backup holds {}.\n",
         files(copied.len()),
@@ -209,9 +219,8 @@ mod tests {
 
     #[test]
     fn writes_backup_report() {
-        let root =
-            std::env::temp_dir().join(format!("phone-backup-report-test-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let s = Summary {
             name: "Pixel 8".into(),
             root: root.clone(),
@@ -228,15 +237,14 @@ mod tests {
                 ..Pick::default()
             },
         };
-        write_report(&s, &[root.join("files").join("a.jpg")]);
+        write_report(&s, &[root.join("files").join("a.jpg")], 1_280);
         let text = fs::read_to_string(root.join(REPORT)).unwrap();
-        fs::remove_dir_all(&root).unwrap();
         assert!(text.contains("Backup of Pixel 8, "));
         assert!(
             text.contains("Files chosen: Only DCIM. Skips files over 1.0 GB."),
             "{text}"
         );
-        assert!(text.contains("Copied 1 file this time. The backup holds 2 files."));
+        assert!(text.contains("Copied 1 file this time. The backup holds 1,280 files."));
         assert!(text.contains(
             "Messages: the phone did not allow reading it\nSome messages may be missing.\n"
         ));
@@ -245,5 +253,22 @@ mod tests {
             "Copied (1):\n{}",
             Path::new("files").join("a.jpg").display()
         )));
+    }
+
+    #[test]
+    fn counts_held_files_from_every_run_without_personal_data() {
+        let sums: BTreeMap<String, String> = [
+            "files/DCIM/a.jpg",
+            "sdcard_1234/b.mp4",
+            "storage_1/c.txt",
+            "apps/com.x/base.apk",
+            "data/sms.txt",
+            "data/mms/1_a.jpg",
+            "report.txt",
+        ]
+        .into_iter()
+        .map(|k| (k.to_string(), "0".repeat(64)))
+        .collect();
+        assert_eq!(held_files(&sums), 4);
     }
 }

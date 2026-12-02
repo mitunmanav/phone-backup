@@ -1,62 +1,95 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
-use crate::backup::adb::stamps;
-use crate::disk::write_whole;
+use crate::backup::local::{Disk, HISTORY, PULLING};
+use crate::disk::{walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::verify_history;
 use crate::words::{count, files};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Lists files whose name was changed to be legal on Windows: "files/Docs/_CON.txt<TAB>/sdcard/Docs/CON.txt".
 pub const RENAMED: &str = "renamed.txt";
 
-/// The renamed files of a backup folder: path inside it (with `/`) to the phone path.
+/// The renamed files of a backup folder: path inside it (with `/`) to the phone path. A list
+/// that cannot be read counts as empty; a backup reads it with [`load_renamed`] instead.
 pub fn renamed(root: &Path) -> BTreeMap<String, String> {
-    fs::read_to_string(root.join(RENAMED))
-        .unwrap_or_default()
+    load_renamed(root).unwrap_or_default()
+}
+
+/// [`renamed`], or why the list could not be read. A backup without one has none renamed.
+pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    Ok(read_or_empty(&root.join(RENAMED))?
         .lines()
         // safe_name turns tabs into `_`, so the first tab always ends the local path.
         .filter_map(|l| {
-            l.split_once('\t')
-                .map(|(a, b)| (a.to_string(), b.to_string()))
+            let (local, remote) = l.trim_end_matches('\r').split_once('\t')?;
+            inside(local).then(|| (local.to_string(), remote.to_string()))
         })
-        .collect()
+        .collect())
 }
 
-/// Adds `more` (path inside the backup with `/`, phone path) to the backup's renamed files.
-/// Written whole or not at all: restore reads this list to put the real names back.
-pub(crate) fn save_renamed(
-    root: &Path,
-    more: impl IntoIterator<Item = (String, String)>,
-) -> std::io::Result<()> {
-    let mut map = renamed(root);
-    let before = map.clone();
-    map.extend(more);
-    if map == before && root.join(RENAMED).exists() {
-        return Ok(());
+/// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
+/// list that is there but cannot be read is never taken for an empty one and written over.
+fn read_or_empty(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => other.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
+}
+
+/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`.
+fn inside(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains(['\\', ':'])
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
+/// put the real names back.
+pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
     let text: String = map
         .iter()
         .map(|(local, remote)| format!("{local}\t{remote}\n"))
         .collect();
+    let path = root.join(RENAMED);
+    if read_or_empty(&path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
     fs::create_dir_all(root)?;
-    write_whole(&root.join(RENAMED), text.as_bytes())
+    write_whole(&path, text.as_bytes())
 }
 
 /// SHA-256 of every file in a backup, in `sha256sum` format so `sha256sum -c` can check it too.
 pub const CHECKSUMS: &str = "checksums.sha256";
 
-/// The sums of a backup folder: path inside it (with `/`) to the hex SHA-256.
+/// The sums of a backup folder: path inside it (with `/`) to the hex SHA-256. A file that cannot
+/// be read counts as empty; anything that writes sums reads them with [`load_sums`] instead.
 pub fn read_sums(root: &Path) -> BTreeMap<String, String> {
-    fs::read_to_string(root.join(CHECKSUMS))
-        .unwrap_or_default()
-        .lines()
+    load_sums(root).unwrap_or_default()
+}
+
+/// [`read_sums`], or why the file could not be read. A backup without one has no sums yet.
+pub fn load_sums(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    Ok(parse_sums(&read_or_empty(&root.join(CHECKSUMS))?))
+}
+
+/// Reads `sha256sum` lines, `<hex>  <path>` or `<hex> *<path>`, with LF or CRLF endings. A line
+/// whose path would lead outside the backup is left out, so Verify never reads such a file.
+fn parse_sums(text: &str) -> BTreeMap<String, String> {
+    text.lines()
         .filter_map(|l| {
-            l.split_once("  ")
-                .map(|(sum, path)| (path.to_string(), sum.to_string()))
+            let (sum, path) = l.trim_end_matches('\r').split_at_checked(64)?;
+            let path = path
+                .strip_prefix("  ")
+                .or_else(|| path.strip_prefix(" *"))?;
+            (sum.bytes().all(|b| b.is_ascii_hexdigit()) && inside(path))
+                .then(|| (path.to_string(), sum.to_ascii_lowercase()))
         })
         .collect()
 }
@@ -69,7 +102,7 @@ pub fn rel(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-pub fn sha256(path: &Path) -> std::io::Result<String> {
+pub fn sha256(path: &Path) -> io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
     for b in sha256_bytes(path)? {
@@ -80,7 +113,7 @@ pub fn sha256(path: &Path) -> std::io::Result<String> {
 }
 
 /// SHA-256 of a file, read in chunks so large videos never sit in memory.
-pub fn sha256_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
     use sha2::Digest;
     let (mut file, mut hasher) = (fs::File::open(path)?, sha2::Sha256::new());
     // 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
@@ -95,13 +128,14 @@ pub fn sha256_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 
 /// Drops the sums of `fresh` files (just rewritten) and of files gone from the folder, then
 /// hashes each `known` file that has no sum. Old sums of untouched files are kept, so a later
-/// backup hashes only what it copied. A failed write leaves the old checksum file whole.
+/// backup hashes only what it copied. A checksum file that cannot be read is an error and is
+/// left as it is; a failed write leaves the old file whole.
 pub fn update_sums(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     report: &dyn Fn(Msg),
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     update_sums_with(root, fresh, known, HashMap::new(), report)
 }
 
@@ -113,20 +147,25 @@ pub(crate) fn update_sums_with(
     known: &[PathBuf],
     mut ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
-) -> std::io::Result<()> {
-    let old = read_sums(root);
+) -> io::Result<()> {
+    let old = load_sums(root)?;
     let mut sums = old.clone();
-    // One walk of the folder says which files are there; only names it misses (another letter
-    // case, an unreadable folder) are asked about one by one.
-    let there: HashSet<String> = stamps(root).keys().map(|p| rel(root, p)).collect();
-    sums.retain(|path, _| there.contains(path) || root.join(path).is_file());
+    // One walk of the folder says which files are there, by their exact name, so a file renamed
+    // in letter case only loses its old line. A name is asked about alone only when a folder
+    // could not be read.
+    let disk = Disk::read(root);
+    let there: std::collections::HashSet<String> =
+        disk.files.keys().map(|p| rel(root, p)).collect();
+    let present = |key: &str| there.contains(key) || (!disk.complete && root.join(key).is_file());
+    sums.retain(|path, _| present(path));
     for p in fresh {
         sums.remove(&rel(root, p));
     }
     let mut todo: Vec<&PathBuf> = Vec::new();
     for p in known {
         let key = rel(root, p);
-        if sums.contains_key(&key) {
+        // A file that failed to copy may be gone; it gets its sum when it is there again.
+        if sums.contains_key(&key) || !present(&key) {
             continue;
         }
         match ready.remove(p) {
@@ -165,7 +204,7 @@ pub(crate) fn update_sums_with(
 }
 
 /// Saves the backup's checksums whole: a failed write leaves the old file as it was.
-pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> std::io::Result<()> {
+pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()> {
     let text: String = sums
         .iter()
         .map(|(path, sum)| format!("{sum}  {path}\n"))
@@ -226,9 +265,32 @@ impl Hasher {
     }
 }
 
-/// Re-hashes every file listed in a backup's checksums and says which changed or went missing.
+/// The folders of a backup that hold what came from the phone, which every file must have a
+/// sum for: files, SD cards (`sdcard_*`, `storage_*` from MTP), apps and personal data.
+pub(crate) fn holds_phone_files(rel: &str) -> bool {
+    let top = rel.split('/').next().unwrap_or_default();
+    rel.contains('/')
+        && (["files", "apps", "data"].contains(&top)
+            || top.starts_with("sdcard_")
+            || top.starts_with("storage_"))
+}
+
+/// Files of the backup's phone folders that have no sum, so Verify cannot check them.
+fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Vec<String> {
+    walk(root, |rel| rel == HISTORY || rel == PULLING)
+        .files
+        .into_iter()
+        .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))
+        .map(|f| f.rel)
+        .collect()
+}
+
+/// Re-hashes every file listed in a backup's checksums and says which changed or went missing,
+/// and which files of the backup have no sum to check them by.
 pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
-    let sums = read_sums(root);
+    let sums = load_sums(root).map_err(|e| {
+        format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
+    })?;
     if sums.is_empty() {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
@@ -242,7 +304,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             None => None,
             Some(Ok(s)) if s == **sum => None,
             Some(Ok(_)) => Some(0),
-            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Some(1),
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Some(1),
             // Open in another program, or a failing drive: there, but not checked.
             Some(Err(_)) => Some(2),
         },
@@ -266,11 +328,12 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             bad[what].push(path.as_str());
         }
     }
+    let unsummed = without_sums(root, &sums);
     let (older, history) = verify_history(root, report);
     if stopped() {
         return Err("You stopped the check. The backup was not changed.".into());
     }
-    if bad.iter().all(Vec::is_empty) && history.is_empty() {
+    if bad.iter().all(Vec::is_empty) && unsummed.is_empty() && history.is_empty() {
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
@@ -289,9 +352,9 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
                 _ => "are ",
             };
             msg += &format!(
-                "{} {verb}{what}, for example {}.\n",
+                "{} {verb}{what}, {}.\n",
                 files(list.len()),
-                list.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+                for_example(list)
             );
         }
     }
@@ -300,6 +363,19 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     if !(bad[0].is_empty() && bad[1].is_empty()) {
         msg += "Back up again to copy them from the phone, if it still has them.\n";
+    }
+    if !unsummed.is_empty() {
+        let names: Vec<&str> = unsummed.iter().map(String::as_str).collect();
+        msg += &format!(
+            "{} could not be checked because {} no checksum, {}. A backup adds checksums for the files the phone still has.\n",
+            files(names.len()),
+            if names.len() == 1 {
+                "it has"
+            } else {
+                "they have"
+            },
+            for_example(&names)
+        );
     }
     for line in &history {
         msg += &format!("{line}\n");
@@ -310,93 +386,215 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     Err(msg.trim_end().to_string())
 }
 
+/// "for example a, b, c": the first three paths.
+fn for_example(paths: &[&str]) -> String {
+    format!(
+        "for example {}",
+        paths.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backup::report::REPORT;
 
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    /// A backup folder with `files` (path inside it, contents).
+    fn backup(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        dir
+    }
+
+    fn quiet(_: Msg) {}
+
     #[test]
-    fn keeps_and_checks_sums() {
-        let root = std::env::temp_dir().join(format!("phone-backup-sums-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (a, b) = (root.join("files/DCIM/a.jpg"), root.join("data/sms.txt"));
-        fs::create_dir_all(a.parent().unwrap()).unwrap();
-        fs::create_dir_all(b.parent().unwrap()).unwrap();
-        fs::write(&a, "abc").unwrap();
-        fs::write(&b, "one").unwrap();
-        fs::write(root.join(REPORT), "r").unwrap();
-        let quiet = |_: Msg| {};
+    fn writes_sums_in_sha256sum_format_without_the_report() {
+        let dir = backup(&[("files/DCIM/a.jpg", "abc"), (REPORT, "r")]);
+        let a = dir.path().join("files/DCIM/a.jpg");
+        update_sums(dir.path(), &[], &[a], &quiet).unwrap();
+        let text = fs::read_to_string(dir.path().join(CHECKSUMS)).unwrap();
+        assert_eq!(text, format!("{ABC}  files/DCIM/a.jpg\n"));
+    }
+
+    #[test]
+    fn a_file_not_copied_again_keeps_its_old_sum() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("data/sms.txt", "one")]);
+        let (a, b) = (
+            dir.path().join("files/a.jpg"),
+            dir.path().join("data/sms.txt"),
+        );
         let known = [a.clone(), b.clone()];
-        update_sums(&root, &[], &known, &quiet).unwrap();
-        let first = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
-        // sha256sum format, forward slashes, and the report is left out.
-        assert!(first.contains(
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  files/DCIM/a.jpg\n"
-        ));
-        assert_eq!(first.lines().count(), 2);
+        update_sums(dir.path(), &[], &known, &quiet).unwrap();
+        fs::write(&a, "abd").unwrap();
+        fs::write(&b, "two").unwrap();
+        update_sums(dir.path(), std::slice::from_ref(&b), &known, &quiet).unwrap();
+        let sums = read_sums(dir.path());
+        assert_eq!(sums["files/a.jpg"], ABC);
+        assert_eq!(sums["data/sms.txt"], sha256(&b).unwrap());
+    }
+
+    #[test]
+    fn a_file_gone_from_the_folder_loses_its_sum() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "b")]);
+        let all = [
+            dir.path().join("files/a.jpg"),
+            dir.path().join("files/b.jpg"),
+        ];
+        update_sums(dir.path(), &[], &all, &quiet).unwrap();
+        fs::remove_file(&all[1]).unwrap();
+        update_sums(dir.path(), &[], &[], &quiet).unwrap();
+        assert_eq!(
+            read_sums(dir.path()).keys().collect::<Vec<_>>(),
+            ["files/a.jpg"]
+        );
+    }
+
+    #[test]
+    fn an_old_fixed_staging_folder_is_left_alone() {
+        let dir = backup(&[
+            ("files/a.jpg", "abc"),
+            ("checksums.sha256.part/keep", "mine"),
+        ]);
+        update_sums(dir.path(), &[], &[dir.path().join("files/a.jpg")], &quiet).unwrap();
+        assert_eq!(read_sums(dir.path())["files/a.jpg"], ABC);
+        let kept = dir.path().join("checksums.sha256.part/keep");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "mine");
+    }
+
+    #[test]
+    fn an_unreadable_checksum_file_is_an_error_and_stays_as_it_was() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        fs::write(dir.path().join(CHECKSUMS), [0xff, b'\n']).unwrap();
+        let a = dir.path().join("files/a.jpg");
+        assert!(update_sums(dir.path(), &[], &[a], &quiet).is_err());
+        assert_eq!(fs::read(dir.path().join(CHECKSUMS)).unwrap(), [0xff, b'\n']);
+        assert!(load_sums(dir.path()).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_rename_list_is_an_error_and_stays_as_it_was() {
+        let dir = backup(&[]);
+        fs::write(dir.path().join(RENAMED), [0xff]).unwrap();
+        assert!(load_renamed(dir.path()).is_err());
+        assert!(renamed(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn reads_crlf_and_binary_mode_lines_but_never_paths_outside() {
+        let text = format!(
+            "{ABC}  files/a.jpg\r\n{ABC} *files/b.jpg\n{ABC}  ../secret\n{ABC}  /etc/x\n{ABC}  files/../../x\n{ABC}  C:/x\nnot a sum  files/c.jpg\n"
+        );
+        let sums = parse_sums(&text);
+        assert_eq!(
+            sums.keys().collect::<Vec<_>>(),
+            ["files/a.jpg", "files/b.jpg"]
+        );
+    }
+
+    #[test]
+    fn a_rename_list_keeps_only_paths_inside_the_backup() {
+        let dir = backup(&[]);
+        let list = "files/_CON.txt\t/sdcard/CON.txt\r\n../x\t/sdcard/x\n";
+        fs::write(dir.path().join(RENAMED), list).unwrap();
+        let map = load_renamed(dir.path()).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["files/_CON.txt"], "/sdcard/CON.txt");
+    }
+
+    #[test]
+    fn saves_the_rename_list_only_when_it_changed() {
+        let dir = backup(&[]);
+        let map = BTreeMap::from([("files/_CON".to_string(), "/sdcard/CON".to_string())]);
+        save_renamed(dir.path(), &map).unwrap();
+        assert_eq!(load_renamed(dir.path()).unwrap(), map);
+        save_renamed(dir.path(), &BTreeMap::new()).unwrap();
+        assert!(load_renamed(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verify_says_which_files_changed_or_went_missing() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("data/sms.txt", "one")]);
+        let all = [
+            dir.path().join("files/a.jpg"),
+            dir.path().join("data/sms.txt"),
+        ];
+        update_sums(dir.path(), &[], &all, &quiet).unwrap();
         assert!(
-            verify(&root, &quiet)
+            verify(dir.path(), &quiet)
                 .unwrap()
                 .starts_with("All 2 files match")
         );
-
-        // A file not copied again keeps its old sum, even if it changed on disk since.
-        let a_sum = read_sums(&root)["files/DCIM/a.jpg"].clone();
-        fs::write(&a, "abd").unwrap();
-        fs::write(&b, "two").unwrap();
-        update_sums(&root, std::slice::from_ref(&b), &known, &quiet).unwrap();
-        let second = read_sums(&root);
-        assert_eq!(second["files/DCIM/a.jpg"], a_sum);
-        assert_eq!(second["data/sms.txt"], sha256(&b).unwrap());
-        fs::remove_file(&b).unwrap();
-        let err = verify(&root, &quiet).unwrap_err();
+        fs::write(&all[0], "abd").unwrap();
+        fs::remove_file(&all[1]).unwrap();
+        let err = verify(dir.path(), &quiet).unwrap_err();
         assert!(
-            err.contains("1 file is changed, for example files/DCIM/a.jpg."),
+            err.contains("1 file is changed, for example files/a.jpg."),
             "{err}"
         );
         assert!(
             err.contains("1 file is missing, for example data/sms.txt."),
             "{err}"
         );
-        // A gone file loses its sum on the next backup.
-        update_sums(&root, &[], &[], &quiet).unwrap();
-        assert_eq!(read_sums(&root).len(), 1);
-        // A stale legacy staging path must not block future saves or be deleted.
-        let part = root.join(format!("{CHECKSUMS}.part"));
-        fs::create_dir(&part).unwrap();
-        let sentinel = part.join("keep");
-        fs::write(&sentinel, "untouched").unwrap();
-        fs::write(&b, "three").unwrap();
-        update_sums(&root, &[], std::slice::from_ref(&b), &quiet).unwrap();
-        assert_eq!(read_sums(&root)["data/sms.txt"], sha256(&b).unwrap());
-        assert_eq!(read_sums(&root)["files/DCIM/a.jpg"], a_sum);
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
-        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verify_never_says_all_match_while_a_file_has_no_sum() {
+        let dir = backup(&[
+            ("files/a.jpg", "abc"),
+            ("data/mms/1_pic.jpg", "p"),
+            (REPORT, "r"),
+        ]);
+        update_sums(dir.path(), &[], &[dir.path().join("files/a.jpg")], &quiet).unwrap();
+        let err = verify(dir.path(), &quiet).unwrap_err();
         assert!(
-            verify(&root, &quiet)
-                .unwrap_err()
-                .contains("no checksums yet")
+            err.contains("1 file could not be checked because it has no checksum, for example data/mms/1_pic.jpg."),
+            "{err}"
         );
     }
 
     #[test]
-    fn hashes_while_copying_and_keeps_those_sums() {
-        let root = std::env::temp_dir().join(format!("pb-hasher-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("files")).unwrap();
-        let (a, b) = (root.join("files/a.jpg"), root.join("files/b.jpg"));
-        fs::write(&a, "abc").unwrap();
-        fs::write(&b, "xyz").unwrap();
+    fn verify_without_sums_asks_for_a_backup() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let err = verify(dir.path(), &quiet).unwrap_err();
+        assert!(err.contains("no checksums yet"), "{err}");
+    }
+
+    #[test]
+    fn sums_made_while_copying_are_used_as_they_are() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "xyz")]);
+        let (a, b) = (
+            dir.path().join("files/a.jpg"),
+            dir.path().join("files/b.jpg"),
+        );
         let hasher = Hasher::new();
         hasher.add(a.clone());
         let mut ready = hasher.finish();
-        assert_eq!(ready[&a], sha256(&a).unwrap());
-        // A sum made while copying is used as it is: this one is not read again.
-        ready.insert(a.clone(), "made-earlier".into());
-        update_sums_with(&root, &[], &[a.clone(), b.clone()], ready, &|_| {}).unwrap();
-        let sums = read_sums(&root);
-        fs::remove_dir_all(&root).unwrap();
-        assert_eq!(sums["files/a.jpg"], "made-earlier");
-        assert_eq!(sums["files/b.jpg"].len(), 64);
+        assert_eq!(ready[&a], ABC);
+        // Not read again: the sum given is the one kept.
+        let earlier = "0".repeat(64);
+        ready.insert(a.clone(), earlier.clone());
+        update_sums_with(dir.path(), &[], &[a, b.clone()], ready, &quiet).unwrap();
+        let sums = read_sums(dir.path());
+        assert_eq!(sums["files/a.jpg"], earlier);
+        assert_eq!(sums["files/b.jpg"], sha256(&b).unwrap());
+    }
+
+    #[test]
+    fn a_name_that_changed_only_in_letter_case_keeps_one_line() {
+        let dir = backup(&[("files/img.jpg", "abc")]);
+        let sums = BTreeMap::from([("files/IMG.JPG".to_string(), ABC.to_string())]);
+        write_sums(dir.path(), &sums).unwrap();
+        update_sums(dir.path(), &[], &[dir.path().join("files/img.jpg")], &quiet).unwrap();
+        assert_eq!(
+            read_sums(dir.path()).keys().collect::<Vec<_>>(),
+            ["files/img.jpg"]
+        );
     }
 }
