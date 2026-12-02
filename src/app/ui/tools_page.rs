@@ -416,10 +416,9 @@ impl App {
             });
         } else if let Some(r) = self.tool_result(k.id) {
             match r {
-                // Its first sentence is the news; the rest explains.
                 Ok(m) => {
-                    let (head, rest) = m.split_once(". ").unwrap_or((m, ""));
-                    wrapped(ui, txt(head.trim_end_matches('.'), 18.0, 600.0, t.accent));
+                    let (head, rest) = news(m);
+                    wrapped(ui, txt(head, 18.0, 600.0, t.accent));
                     wrapped(ui, txt(rest, 13.0, 400.0, t.ink));
                 }
                 Err(e) => wrapped(ui, txt(e, 13.0, 400.0, t.error)),
@@ -898,6 +897,13 @@ impl App {
     }
 }
 
+/// A tool's message as its news, the first sentence without its full stop, and the rest,
+/// which explains.
+fn news(m: &str) -> (&str, &str) {
+    let (head, rest) = m.split_once(". ").unwrap_or((m, ""));
+    (head.trim_end_matches('.'), rest)
+}
+
 /// One tool as a picture button.
 fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: bool) -> bool {
     let sense = if locked {
@@ -934,4 +940,22 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
     );
     ring(ui, &r, rect, RADIUS, t);
     r.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_up_space_shows_what_was_deleted_and_both_reasons_files_stayed() {
+        let m = "Deleted 3 files from the phone, freeing 4.5 MB. 1 file stayed on the phone because its copy in the backup changed or could not be read. 2 files stayed on the phone because they changed there or could not be deleted.";
+        let (head, rest) = news(m);
+        assert_eq!(head, "Deleted 3 files from the phone, freeing 4.5 MB");
+        assert!(rest.starts_with("1 file stayed") && rest.ends_with("could not be deleted."));
+    }
+
+    #[test]
+    fn a_message_of_one_sentence_is_all_news() {
+        assert_eq!(news("Converted 2 photos."), ("Converted 2 photos", ""));
+    }
 }

@@ -281,15 +281,21 @@ fn delete_with(shell: &dyn Shell, confirmed: &[OnPhone]) -> Result<String, Strin
     );
     let backup_changed = confirmed.len() - checked.len();
     if backup_changed > 0 {
+        let (its, copy) = if backup_changed == 1 {
+            ("its", "copy")
+        } else {
+            ("their", "copies")
+        };
         msg += &format!(
-            " {} stayed on the phone because their copy in the backup changed or could not be read.",
+            " {} stayed on the phone because {its} {copy} in the backup changed or could not be read.",
             files(backup_changed)
         );
     }
     let phone_kept = checked.len() - gone.len();
     if phone_kept > 0 {
+        let it = if phone_kept == 1 { "it" } else { "they" };
         msg += &format!(
-            " {} stayed on the phone because they changed there or could not be deleted.",
+            " {} stayed on the phone because {it} changed there or could not be deleted.",
             files(phone_kept)
         );
     }
@@ -465,6 +471,31 @@ mod tests {
         assert!(msg.contains("1 file stayed on the phone"), "{msg}");
     }
 
+    /// A phone that is there when the delete starts and gone once it has run.
+    struct UnpluggedMidway(std::cell::Cell<bool>);
+
+    impl Shell for UnpluggedMidway {
+        fn run(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn connected(&self) -> bool {
+            self.0.replace(false)
+        }
+    }
+
+    #[test]
+    fn a_phone_unplugged_while_deleting_is_an_error() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/a.jpg", "photo");
+
+        let e = delete_with(&UnpluggedMidway(true.into()), &[file]).unwrap_err();
+
+        assert!(
+            e.starts_with("The phone was disconnected while deleting."),
+            "{e}"
+        );
+    }
+
     #[test]
     fn a_changed_backup_copy_keeps_the_phone_file() {
         let (_dir, dir) = real_dir();
@@ -473,7 +504,10 @@ mod tests {
 
         let msg = delete_with(&Silent, &[file]).unwrap();
 
-        assert!(msg.contains("their copy in the backup changed"), "{msg}");
+        assert!(
+            msg.contains("1 file stayed on the phone because its copy in the backup changed"),
+            "{msg}"
+        );
     }
 
     /// Runs the phone's shell lines on this computer, with `/sdcard/` in a temporary folder.
@@ -553,7 +587,7 @@ mod tests {
             let msg = delete_with(&phone, &matched).unwrap();
 
             assert!(msg.starts_with("Deleted 1 file from the phone"), "{msg}");
-            assert!(msg.contains("1 file stayed on the phone because they changed there"));
+            assert!(msg.contains("1 file stayed on the phone because it changed there"));
             let left = fs::read_to_string(Path::new(&phone.sdcard).join("edited.jpg")).unwrap();
             assert_eq!(left, "new!\n");
         }
