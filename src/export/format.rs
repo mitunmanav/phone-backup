@@ -67,13 +67,19 @@ input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px 10px; 
 }
 
 pub(crate) fn table(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
-    let cell = |tag: &str, s: &str| format!("<{tag}>{}</{tag}>", html_escape(s));
     let mut out = String::from("<table><tr>");
-    out += &head.iter().map(|h| cell("th", h)).collect::<String>();
+    out += &head
+        .iter()
+        .map(|h| format!("<th>{}</th>", html_escape(h)))
+        .collect::<String>();
     out += "</tr>\n";
     for row in rows {
         out += "<tr>";
-        out += &row.iter().map(|f| cell("td", f)).collect::<String>();
+        // dir="auto": Arabic or Hebrew text reads right to left, with its punctuation in place.
+        out += &row
+            .iter()
+            .map(|f| format!("<td dir=\"auto\">{}</td>", html_escape(f)))
+            .collect::<String>();
         out += "</tr>\n";
     }
     out + "</table>"
@@ -165,15 +171,20 @@ pub(crate) fn messages_html(messages: &[Message]) -> String {
     );
     let mut last = None;
     for (ms, number, name, me, text) in messages {
-        if last != Some(number_key(number)) {
+        let key = Some(number_key(number));
+        if last != key {
             if last.is_some() {
                 body += "</section>\n";
             }
-            body += &format!("<section><h2>{}</h2>\n", html_escape(&who(number, name)));
-            last = Some(number_key(number));
+            body += &format!(
+                "<section><h2 dir=\"auto\">{}</h2>\n",
+                html_escape(&who(number, name))
+            );
+            last = key;
         }
+        // dir="auto": Arabic or Hebrew text reads right to left, with its punctuation in place.
         body += &format!(
-            "<div class=\"msg{}\"><span class=\"when\">{}</span>{}</div>\n",
+            "<div class=\"msg{}\"><span class=\"when\">{}</span><div dir=\"auto\">{}</div></div>\n",
             if *me { " me" } else { "" },
             html_escape(&when(&ms.to_string())),
             html_escape(text)
@@ -204,15 +215,17 @@ pub(crate) fn messages_txt(messages: &[Message]) -> String {
     let mut out = String::new();
     let mut last = None;
     for (ms, number, name, me, text) in messages {
-        if last != Some(number_key(number)) {
+        let key = Some(number_key(number));
+        if last != key {
             out += &format!("\r\n== {} ==\r\n", who(number, name));
-            last = Some(number_key(number));
+            last = key;
         }
         let from = if *me { "Me" } else { "Them" };
+        // A message may already end its lines with \r\n; each becomes one line break.
         out += &format!(
             "{} {from}: {}\r\n",
             when(&ms.to_string()),
-            text.replace('\n', "\r\n    ")
+            text.replace("\r\n", "\n").replace('\n', "\r\n    ")
         );
     }
     out.trim_start().to_string()
@@ -220,7 +233,7 @@ pub(crate) fn messages_txt(messages: &[Message]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::text::{messages, people, rows};
+    use super::super::text::{messages, number_key_sorted, people, rows};
     use super::*;
     use std::collections::BTreeMap;
 
@@ -265,7 +278,9 @@ mod tests {
         let text = "Row: 0 address=09876543210, date=2, type=1, body=b\n\
                     Row: 1 address=112, date=1, type=1, body=c\n\
                     Row: 2 address=+919876543210, date=1, type=2, body=a";
-        let txt = messages_txt(&messages(text, &names));
+        let mut sorted = messages(text, &names);
+        number_key_sorted(&mut sorted);
+        let txt = messages_txt(&sorted);
         assert_eq!(
             txt,
             format!(
@@ -294,9 +309,31 @@ mod tests {
             "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=<i>Ann</i>, data1=1\n\
              Row: 1 contact_id=1, mimetype=vnd.android.cursor.item/email_v2, display_name=<i>Ann</i>, data1=a@x.com",
         );
-        assert!(
-            contacts_html(&contacts)
-                .contains("<td>&lt;i&gt;Ann&lt;/i&gt;</td><td>1</td><td>a@x.com</td>")
+        assert!(contacts_html(&contacts).contains(
+            "<td dir=\"auto\">&lt;i&gt;Ann&lt;/i&gt;</td><td dir=\"auto\">1</td><td dir=\"auto\">a@x.com</td>"
+        ));
+    }
+
+    #[test]
+    fn message_text_reads_in_its_own_direction() {
+        let names = BTreeMap::new();
+        let html = messages_html(&messages(
+            "Row: 0 address=+1, date=1, type=1, body=مرحبا!",
+            &names,
+        ));
+        assert!(html.contains("<div dir=\"auto\">مرحبا!</div>"), "{html}");
+    }
+
+    #[test]
+    fn a_line_break_stays_one_line_break_in_the_text_export() {
+        let message = (
+            1,
+            "+1".to_string(),
+            String::new(),
+            true,
+            "a\r\nb\nc".to_string(),
         );
+        let txt = messages_txt(&[message]);
+        assert!(txt.ends_with("Me: a\r\n    b\r\n    c\r\n"), "{txt:?}");
     }
 }

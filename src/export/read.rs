@@ -1,11 +1,11 @@
 //! The Read page's model: a backup's messages, contacts, calls and calendar, ready to show.
 
+use super::calendar::{Event, events};
 use super::format::{call_rows, contact_rows, who};
-use super::text::{
-    EVENT_KEYS, Message, calls, messages, mms_files, mms_tables, names, number_key, people, rows,
-};
-use super::time::{time, when};
-use crate::{library, store};
+use super::read_data;
+use super::text::{Message, calls, messages, mms_files, mms_tables, names, number_key, people};
+use super::time::{utc, when};
+use crate::library;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -38,31 +38,36 @@ pub struct Book {
 /// Reads a backup's messages, contacts, calls and calendar for the Read page, as the backup was
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
 pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
-    let read = |name: &str| {
-        library::file_as_of(root, version, &format!("data/{name}"))
-            .and_then(|p| store::read_text(&p))
-            .unwrap_or_default()
+    let read = |name: &str| -> Result<String, String> {
+        let Some(path) = library::file_as_of(root, version, &format!("data/{name}")) else {
+            return Ok(String::new());
+        };
+        Ok(read_data(&path)?.unwrap_or_default())
     };
-    let people = people(&read("contacts.txt"));
+    let people = people(&read("contacts.txt")?);
     let names = names(&people);
 
-    let mut all: Vec<(Message, Files)> = messages(&read("sms.txt"), &names)
+    let mut all: Vec<(String, Message, Files)> = messages(&read("sms.txt")?, &names)
         .into_iter()
-        .map(|m| (m, Vec::new()))
+        .map(|m| (number_key(&m.1), m, Vec::new()))
+        .chain(
+            picture_messages(root, &read("mms.txt")?, &names)
+                .into_iter()
+                .map(|(m, files)| (number_key(&m.1), m, files)),
+        )
         .collect();
-    all.extend(picture_messages(root, &read("mms.txt"), &names));
-    all.sort_by_key(|(m, _)| (number_key(&m.1), m.0));
+    all.sort_by(|a, b| (&a.0, a.1.0).cmp(&(&b.0, b.1.0)));
     let mut threads: Vec<(i64, Thread)> = all
-        .chunk_by(|a, b| number_key(&a.0.1) == number_key(&b.0.1))
+        .chunk_by(|a, b| a.0 == b.0)
         .map(|chat| {
-            let last = &chat[chat.len() - 1].0;
+            let last = &chat[chat.len() - 1].1;
             let who = match who(&last.1, &last.2) {
                 w if w.is_empty() => "Unknown number".to_string(),
                 w => w,
             };
             let messages = chat
                 .iter()
-                .map(|((ms, _, _, me, text), files)| Said {
+                .map(|(_, (ms, _, _, me, text), files)| Said {
                     when: when(&ms.to_string()),
                     me: *me,
                     text: text.clone(),
@@ -91,7 +96,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
         .collect();
     contacts.sort_by_key(|c| c[0].to_lowercase());
 
-    let mut calls = calls(&read("call_log.txt"), &names);
+    let mut calls = calls(&read("call_log.txt")?, &names);
     calls.sort_by_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
     let calls: Vec<[String; 2]> = call_rows(&calls)
         .map(|c| {
@@ -103,9 +108,14 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
         })
         .collect();
 
-    let mut events = rows(&read("calendar.txt"), &EVENT_KEYS);
-    events.sort_by_key(|e| std::cmp::Reverse(e[1].parse::<i64>().unwrap_or(0)));
-    let events: Vec<[String; 2]> = events.iter().map(|e| event_row(e)).collect();
+    let json = read("calendar.json")?;
+    let mut events = events(
+        &read("calendar.txt")?,
+        Some(json.as_str()).filter(|j| !j.is_empty()),
+    );
+    events.retain(|e| !e.hidden);
+    events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
+    let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
         return Err("This backup has no messages, contacts, calls or calendar to read.".into());
@@ -180,157 +190,23 @@ pub(crate) fn picture_messages(
 }
 
 /// [title, "2026-10-31 14:05, place, Repeats, description"], on one line.
-pub(crate) fn event_row(e: &[String]) -> [String; 2] {
-    let [title, start, _, all_day, place, about, rrule] = e else {
-        return Default::default();
-    };
+pub(crate) fn event_row(e: &Event) -> [String; 2] {
     // All-day events are stored as UTC midnights, so local time could show the day before.
-    let date = start
-        .parse()
-        .ok()
-        .and_then(|ms| time(ms, false))
-        .filter(|_| all_day == "1");
-    let start = date.map_or(when(start), |[y, m, d, ..]| {
+    let date = e.start.parse().ok().and_then(utc).filter(|_| e.all_day);
+    let start = date.map_or(when(&e.start), |[y, m, d, ..]| {
         format!("{y}-{m:02}-{d:02}, all day")
     });
-    let about = about.split_whitespace().collect::<Vec<_>>().join(" ");
-    let repeats = if rrule.is_empty() { "" } else { "Repeats" };
-    let details = [start.as_str(), place, repeats, &about]
+    let about = e.about.split_whitespace().collect::<Vec<_>>().join(" ");
+    let repeats = if e.rrule.is_empty() { "" } else { "Repeats" };
+    let details = [start.as_str(), &e.place, repeats, &about]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
-    let title = if title.is_empty() { "No title" } else { title };
+    let title = if e.title.is_empty() {
+        "No title"
+    } else {
+        &e.title
+    };
     [title.to_string(), details]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::export::{EXPORTS, export};
-    use std::fs;
-
-    #[test]
-    fn reads_a_backup_for_the_read_page() {
-        let root = std::env::temp_dir().join(format!("pb-book-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("data");
-        fs::create_dir_all(&data).unwrap();
-        assert!(book_as_of(&root, None).is_err());
-        fs::write(
-            data.join("contacts.txt"),
-            "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=zed, data1=+91 98765 43210\n\
-             Row: 1 contact_id=2, mimetype=vnd.android.cursor.item/email_v2, display_name=Ann, data1=a@b.c\n",
-        )
-        .unwrap();
-        fs::write(
-            data.join("sms.txt"),
-            "Row: 0 address=VM-HDFCBK, date=3000, type=1, body=Paid\n\
-             Row: 1 address=AX-AMAZON, date=1000, type=1, body=Sale\n\
-             Row: 2 address=+919876543210, date=2000, type=2, body=Hi\n\
-             Row: 3 address=09876543210, date=1500, type=1, body=Hello\nthere\n",
-        )
-        .unwrap();
-        fs::write(
-            data.join("call_log.txt"),
-            "Row: 0 number=NULL, name=NULL, date=1000, duration=0, type=3\n\
-             Row: 1 number=+919876543210, name=NULL, date=2000, duration=61, type=1\n",
-        )
-        .unwrap();
-        let start = 1_767_225_600_000i64;
-        fs::write(
-            data.join("calendar.txt"),
-            format!("Row: 0 title=Old, dtstart=1000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n\
-                     Row: 1 title=NULL, dtstart={start}, dtend=NULL, allDay=1, eventLocation=Home, description=Line\nmore, rrule=FREQ=YEARLY\n"),
-        )
-        .unwrap();
-        let b = book_as_of(&root, None).unwrap();
-        // Senders with no digits stay apart, and the newest conversation comes first.
-        let who: Vec<_> = b.threads.iter().map(|t| t.who.as_str()).collect();
-        assert_eq!(who, ["VM-HDFCBK", "zed (+919876543210)", "AX-AMAZON"]);
-        // The same number written two ways is one conversation, oldest message first.
-        let chat = &b.threads[1].messages;
-        assert_eq!((chat[0].me, chat[0].text.as_str()), (false, "Hello\nthere"));
-        assert_eq!((chat[1].me, chat[1].text.as_str()), (true, "Hi"));
-        assert_eq!(b.contacts[0], ["Ann", "a@b.c"]);
-        assert_eq!(b.contacts[1], ["zed", "+91 98765 43210"]);
-        assert!(b.calls[0][0].starts_with("zed"));
-        assert!(b.calls[0][1].ends_with(", Incoming, 1:01"));
-        assert_eq!(b.calls[1][0], "Private number");
-        assert_eq!(b.events[0][0], "No title");
-        assert!(!b.events[0][1].contains('\n'));
-        assert!(b.events[0][1].ends_with(", Home, Repeats, Line more"));
-        assert_eq!(b.events[1][0], "Old");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn reads_picture_messages() {
-        let root = std::env::temp_dir().join(format!("pb-book-mms-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("data");
-        fs::create_dir_all(data.join("mms")).unwrap();
-        fs::write(data.join("mms").join("9_pic.jpg"), "x").unwrap();
-        fs::write(
-            data.join("sms.txt"),
-            "Row: 0 address=+919876543210, date=2000000, type=1, body=Later\n",
-        )
-        .unwrap();
-        let mms = "Row: 0 _id=1, date=1000, msg_box=1, sub=NULL\n\
-                   Row: 1 _id=2, date=3000, msg_box=2, sub=Trip\n\
-                   \nParts:\n\
-                   Row: 0 _id=8, mid=1, ct=application/smil, cl=NULL, text=<smil/>\n\
-                   Row: 1 _id=9, mid=1, ct=image/jpeg, cl=pic.jpg, text=NULL\n\
-                   Row: 2 _id=10, mid=1, ct=text/plain, cl=NULL, text=Two\nlines\n\
-                   Row: 3 _id=11, mid=2, ct=video/mp4, cl=NULL, text=NULL\n\
-                   \nAddresses:\n\
-                   Row: 0 msg_id=1, address=+919876543210, type=137\n\
-                   Row: 1 msg_id=1, address=+1000, type=151\n\
-                   No result found.\n\
-                   Row: 0 msg_id=2, address=insert-address-token, type=137\n\
-                   Row: 1 msg_id=2, address=+919876543210, type=151\n";
-        fs::write(data.join("mms.txt"), mms.replace('\n', "\r\n")).unwrap();
-        let b = book_as_of(&root, None).unwrap();
-        // Dates in seconds sort among text messages in ms, in one conversation with the texts.
-        assert_eq!(b.threads.len(), 1);
-        let chat = &b.threads[0].messages;
-        assert_eq!(chat.len(), 3);
-        assert_eq!(chat[0].text, "Two\nlines");
-        assert!(!chat[0].me);
-        assert_eq!(chat[0].files.len(), 1);
-        assert_eq!(chat[0].files[0].0, "pic.jpg");
-        assert!(chat[0].files[0].1.as_ref().unwrap().ends_with("9_pic.jpg"));
-        assert_eq!(chat[1].text, "Later");
-        // No text: the subject shows. Not saved: the name shows without a file.
-        assert_eq!(chat[2].text, "Trip");
-        assert!(chat[2].me);
-        assert_eq!(chat[2].files, [("Attachment".to_string(), None)]);
-        // The export lists picture messages too, naming each attachment.
-        export(&root, &|_| {}).unwrap();
-        let txt = fs::read_to_string(root.join(EXPORTS).join("messages.txt")).unwrap();
-        assert!(
-            txt.contains("Them: Two\r\n    lines\r\n    [pic.jpg]\r\n"),
-            "{txt}"
-        );
-        assert!(txt.contains("Me: Trip\r\n    [Attachment]\r\n"), "{txt}");
-        assert_eq!(
-            txt.matches(" Them: ").count() + txt.matches(" Me: ").count(),
-            3
-        );
-
-        // A backup from before part ids were saved still reads, without the file.
-        let old = mms
-            .replace("_id=8, mid", "mid")
-            .replace("_id=9, mid", "mid");
-        let old = old
-            .replace("_id=10, mid", "mid")
-            .replace("_id=11, mid", "mid");
-        fs::write(data.join("mms.txt"), old).unwrap();
-        let b = book_as_of(&root, None).unwrap();
-        assert_eq!(
-            b.threads[0].messages[0].files,
-            [("pic.jpg".to_string(), None)]
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
 }

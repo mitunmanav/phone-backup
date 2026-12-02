@@ -1,56 +1,181 @@
-//! The calendar as an ICS file that Google Calendar, Outlook and phones can import.
+//! The calendar: the backup's events, and an ICS file that Google Calendar, Outlook and phones
+//! can import.
 
-use super::time::utc;
+use super::text::{EVENT_KEYS, rows};
+use super::time::{utc_date, utc_stamp};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::time::UNIX_EPOCH;
 
-/// A calendar file Google Calendar, Outlook and phones can import.
-pub(crate) fn ics(events: &[Vec<String>]) -> String {
-    let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
-    let stamp = utc(std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64));
-    for (i, e) in events.iter().enumerate() {
-        let [title, start, end, all_day, place, about, rrule] = &e[..] else {
-            continue;
-        };
-        let Ok(start_ms) = start.parse::<i64>() else {
-            continue;
-        };
-        // Repeating events have no end time on Android; a duration of zero is close enough.
-        let end_ms = end.parse::<i64>().unwrap_or(start_ms);
-        let all_day = all_day == "1";
-        let end_ms = if all_day {
-            end_ms.max(start_ms.saturating_add(86_400_000))
-        } else {
-            end_ms
-        };
-        let (from, to) = (utc(start_ms), utc(end_ms));
-        // A time Windows cannot convert: skip the event rather than write a broken date.
-        if from.is_empty() || to.is_empty() {
-            continue;
+const DAY_MS: i64 = 86_400_000;
+
+/// One calendar event of the backup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub title: String,
+    /// Start, phone time in ms, as saved.
+    pub start: String,
+    /// End, phone time in ms; empty for a repeating event, which has `duration` instead.
+    pub end: String,
+    pub all_day: bool,
+    pub place: String,
+    pub about: String,
+    pub rrule: String,
+    /// Length of each time a repeating event happens, as Android saves it ("P3600S", "P1D").
+    pub duration: String,
+    /// Times a repeating event was left out, as Android saves them.
+    pub exdate: String,
+    /// Deleted or cancelled, or one changed time of a repeating event: the series itself
+    /// already covers that time, so on its own it would show twice.
+    pub hidden: bool,
+}
+
+/// The events of calendar.txt. The helper app's calendar.json, when it has one item for each
+/// row, adds what the text does not have: lengths, left-out times, and which are cancelled.
+pub(crate) fn events(text: &str, json: Option<&str>) -> Vec<Event> {
+    let rows = rows(text, &EVENT_KEYS);
+    let items = json
+        .and_then(|j| serde_json::from_str::<Vec<Value>>(j).ok())
+        .filter(|items| items.len() == rows.len());
+    match items {
+        Some(items) => items.iter().map(from_item).collect(),
+        None => rows.iter().map(|r| from_row(r)).collect(),
+    }
+}
+
+fn from_row(row: &[String]) -> Event {
+    let [title, start, end, all_day, place, about, rrule] = row else {
+        return Event::default();
+    };
+    Event {
+        title: title.clone(),
+        start: start.clone(),
+        end: end.clone(),
+        all_day: all_day == "1",
+        place: place.clone(),
+        about: about.clone(),
+        rrule: rrule.clone(),
+        ..Event::default()
+    }
+}
+
+fn from_item(item: &Value) -> Event {
+    let s = |key: &str| match &item[key] {
+        Value::String(s) if s != "NULL" => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    };
+    let set = |key: &str| !matches!(s(key).as_str(), "" | "0");
+    Event {
+        title: s("title"),
+        start: s("dtstart"),
+        end: s("dtend"),
+        all_day: s("allDay") == "1",
+        place: s("eventLocation"),
+        about: s("description"),
+        rrule: s("rrule"),
+        duration: s("duration"),
+        exdate: s("exdate"),
+        hidden: set("deleted")
+            || s("eventStatus") == "2"
+            || set("original_id")
+            || set("original_sync_id"),
+    }
+}
+
+/// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
+/// without the "T" the standard asks for, so "M" after either is minutes.
+fn duration_ms(text: &str) -> Option<i64> {
+    let rest = text.trim().strip_prefix('+').unwrap_or(text.trim());
+    let rest = rest.strip_prefix('P')?;
+    let (mut total, mut number, mut any) = (0i64, String::new(), false);
+    for c in rest.chars() {
+        match c {
+            '0'..='9' => number.push(c),
+            'T' if number.is_empty() => {}
+            'W' | 'D' | 'H' | 'M' | 'S' => {
+                let n: i64 = number.parse().ok()?;
+                let unit = match c {
+                    'W' => 7 * DAY_MS,
+                    'D' => DAY_MS,
+                    'H' => 3_600_000,
+                    'M' => 60_000,
+                    _ => 1000,
+                };
+                total = total.checked_add(n.checked_mul(unit)?)?;
+                number.clear();
+                any = true;
+            }
+            _ => return None,
         }
+    }
+    (any && number.is_empty()).then_some(total)
+}
+
+/// When an event ends, in ms: its end, or its start plus its length. Never before it starts,
+/// and an all-day event lasts at least one day.
+fn end_ms(e: &Event, start: i64) -> i64 {
+    let end = e
+        .end
+        .parse::<i64>()
+        .ok()
+        .or_else(|| duration_ms(&e.duration).and_then(|d| start.checked_add(d)))
+        .unwrap_or(start)
+        .max(start);
+    if e.all_day {
+        end.max(start.saturating_add(DAY_MS))
+    } else {
+        end
+    }
+}
+
+/// A calendar file Google Calendar, Outlook and phones can import. Deleted and cancelled
+/// events, and single changed times of a repeating event, are left out.
+pub(crate) fn ics(events: &[Event]) -> String {
+    let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let stamp = utc_stamp(now).unwrap_or_else(|| "19700101T000000Z".into());
+    let mut uids = HashSet::new();
+    for e in events.iter().filter(|e| !e.hidden) {
+        let Ok(start) = e.start.parse::<i64>() else {
+            continue;
+        };
+        let end = end_ms(e, start);
+        // All-day events are stored as UTC midnights.
+        let dates = if e.all_day {
+            utc_date(start)
+                .zip(utc_date(end))
+                .map(|(from, to)| (format!(";VALUE=DATE:{from}"), format!(";VALUE=DATE:{to}")))
+        } else {
+            utc_stamp(start)
+                .zip(utc_stamp(end))
+                .map(|(from, to)| (format!(":{from}"), format!(":{to}")))
+        };
+        // A date outside the years 1 to 9999: skip the event rather than write a broken date.
+        let Some((from, to)) = dates else {
+            continue;
+        };
         let mut lines = vec![
             "BEGIN:VEVENT".to_string(),
-            format!("UID:{start_ms}-{i}@phone-backup"),
+            format!("UID:{}", unique(&mut uids, uid(e))),
             format!("DTSTAMP:{stamp}"),
+            format!("DTSTART{from}"),
+            format!("DTEND{to}"),
+            format!("SUMMARY:{}", ics_text(&e.title)),
         ];
-        // All-day events are stored as UTC midnights.
-        if all_day {
-            lines.push(format!("DTSTART;VALUE=DATE:{}", &from[..8]));
-            lines.push(format!("DTEND;VALUE=DATE:{}", &to[..8]));
-        } else {
-            lines.push(format!("DTSTART:{from}"));
-            lines.push(format!("DTEND:{to}"));
+        if !e.place.is_empty() {
+            lines.push(format!("LOCATION:{}", ics_text(&e.place)));
         }
-        lines.push(format!("SUMMARY:{}", ics_text(title)));
-        if !place.is_empty() {
-            lines.push(format!("LOCATION:{}", ics_text(place)));
+        if !e.about.is_empty() {
+            lines.push(format!("DESCRIPTION:{}", ics_text(&e.about)));
         }
-        if !about.is_empty() {
-            lines.push(format!("DESCRIPTION:{}", ics_text(about)));
-        }
+        let rrule = plain(&e.rrule);
         if !rrule.is_empty() {
             lines.push(format!("RRULE:{rrule}"));
+            lines.extend(exdate(&e.exdate));
         }
         lines.push("END:VEVENT".into());
         for line in lines {
@@ -60,12 +185,81 @@ pub(crate) fn ics(events: &[Vec<String>]) -> String {
     out + "END:VCALENDAR\r\n"
 }
 
+/// The same event gets the same id in every export, so importing a newer export again
+/// updates the events instead of adding them twice.
+fn uid(e: &Event) -> String {
+    let mut h = Sha256::new();
+    for part in [&e.title, &e.start, &e.rrule] {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    let hex: String = h.finalize()[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{hex}@phone-backup")
+}
+
+/// `uid`, or `uid` with "-2", "-3"... when another event in this file already has it.
+fn unique(seen: &mut HashSet<String>, uid: String) -> String {
+    let mut n = 1;
+    let mut candidate = uid.clone();
+    while !seen.insert(candidate.clone()) {
+        n += 1;
+        candidate = format!("{n}-{uid}");
+    }
+    candidate
+}
+
+/// Android's left-out times ("20260105T090000Z,…", or "Europe/Berlin;20260105T090000,…") as an
+/// EXDATE line. Text that is not such a list is left out.
+fn exdate(text: &str) -> Option<String> {
+    let (zone, dates) = match text.split_once(';') {
+        Some((zone, dates)) => (Some(zone), dates),
+        None => (None, text),
+    };
+    let dates: Vec<&str> = dates.split(',').filter(|d| !d.is_empty()).collect();
+    let date_ok = |d: &&str| {
+        d.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z')
+    };
+    let zone_ok = zone.is_none_or(|z| {
+        !z.is_empty()
+            && z.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
+    });
+    if dates.is_empty() || !dates.iter().all(date_ok) || !zone_ok {
+        return None;
+    }
+    let list = dates.join(",");
+    Some(match zone {
+        _ if dates.iter().all(|d| d.len() == 8) => format!("EXDATE;VALUE=DATE:{list}"),
+        Some(zone) => format!("EXDATE;TZID={zone}:{list}"),
+        None => format!("EXDATE:{list}"),
+    })
+}
+
+/// Text without line breaks or other control characters, which would start a new line.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Text in an ICS value: \ ; , escaped, a line break as \n, and no other control
+/// characters (tabs aside), which strict calendar programs refuse.
 pub(crate) fn ics_text(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace("\r\n", "\\n")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(s.len());
+    for c in s.replace("\r\n", "\n").chars() {
+        match c {
+            '\\' => out += "\\\\",
+            ';' => out += "\\;",
+            ',' => out += "\\,",
+            '\n' => out += "\\n",
+            '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// ICS lines longer than 75 bytes continue on the next line after a space, never mid-letter.
@@ -85,44 +279,172 @@ pub(crate) fn fold(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::text::rows;
     use super::*;
 
+    fn event(start: &str) -> Event {
+        Event {
+            title: "Gym".into(),
+            start: start.into(),
+            ..Event::default()
+        }
+    }
+
     #[test]
-    fn writes_calendar() {
-        let events = rows(
-            "Row: 0 title=Dentist, Dr. Lee; room 2, dtstart=1767225600000, dtend=1767229200000, allDay=0, eventLocation=NULL, description=Bring 😀 card\nand form, rrule=NULL\n\
-             Row: 1 title=Holiday, dtstart=1767225600000, dtend=NULL, allDay=1, eventLocation=Home, description=NULL, rrule=FREQ=YEARLY",
-            &[
-                "title",
-                "dtstart",
-                "dtend",
-                "allDay",
-                "eventLocation",
-                "description",
-                "rrule",
-            ],
-        );
-        let ics = ics(&events);
+    fn writes_timed_and_all_day_events() {
+        let text = "Row: 0 title=Dentist, Dr. Lee; room 2, dtstart=1767225600000, dtend=1767229200000, allDay=0, eventLocation=NULL, description=Bring 😀 card\nand form, rrule=NULL\n\
+             Row: 1 title=Holiday, dtstart=1767225600000, dtend=NULL, allDay=1, eventLocation=Home, description=NULL, rrule=FREQ=YEARLY";
+        let ics = ics(&events(text, None));
         assert!(ics.contains("DTSTART:20260101T000000Z\r\nDTEND:20260101T010000Z\r\n"));
         assert!(ics.contains("SUMMARY:Dentist\\, Dr. Lee\\; room 2\r\n"));
         assert!(ics.contains("DESCRIPTION:Bring 😀 card\\nand form\r\n"));
         assert!(ics.contains("DTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260102\r\n"));
-        assert!(ics.contains("RRULE:FREQ=YEARLY\r\n"));
+        assert!(ics.contains("LOCATION:Home\r\nRRULE:FREQ=YEARLY\r\n"));
         assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2);
-        // A time too far out to convert is skipped, not written with a broken date.
-        let far = vec![
-            "Far".into(),
-            i64::MAX.to_string(),
-            String::new(),
-            "1".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ];
-        assert!(!super::ics(&[far]).contains("BEGIN:VEVENT"));
+    }
+
+    #[test]
+    fn a_repeating_event_lasts_its_saved_length() {
+        let json = r#"[{"title":"Gym","dtstart":"1767225600000","dtend":null,"allDay":"0","rrule":"FREQ=WEEKLY","duration":"P3600S"}]"#;
+        let text = "Row: 0 title=Gym, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=FREQ=WEEKLY";
+        let ics = ics(&events(text, Some(json)));
+        assert!(
+            ics.contains("DTSTART:20260101T000000Z\r\nDTEND:20260101T010000Z\r\n"),
+            "{ics}"
+        );
+    }
+
+    #[test]
+    fn a_repeating_all_day_event_keeps_all_its_days() {
+        let e = Event {
+            all_day: true,
+            rrule: "FREQ=YEARLY".into(),
+            duration: "P3D".into(),
+            ..event("1767225600000")
+        };
+        assert!(ics(&[e]).contains("DTSTART;VALUE=DATE:20260101\r\nDTEND;VALUE=DATE:20260104\r\n"));
+    }
+
+    #[test]
+    fn reads_android_lengths() {
+        assert_eq!(duration_ms("P3600S"), Some(3_600_000));
+        assert_eq!(duration_ms("PT1H30M"), Some(5_400_000));
+        assert_eq!(duration_ms("P1D"), Some(DAY_MS));
+        assert_eq!(duration_ms("P2W"), Some(14 * DAY_MS));
+        assert_eq!(duration_ms("P1DT1S"), Some(DAY_MS + 1000));
+        assert_eq!(duration_ms(""), None);
+        assert_eq!(duration_ms("P"), None);
+        assert_eq!(duration_ms("P5"), None);
+        assert_eq!(duration_ms("P1Y"), None);
+    }
+
+    #[test]
+    fn leaves_out_cancelled_deleted_and_changed_single_times() {
+        let json = r#"[
+            {"title":"Gym","dtstart":"100","rrule":"FREQ=WEEKLY","deleted":"0","eventStatus":"1"},
+            {"title":"Gym moved","dtstart":"700","original_id":"5","eventStatus":"1"},
+            {"title":"Gym off","dtstart":"1400","original_sync_id":"abc","eventStatus":"2"},
+            {"title":"Old","dtstart":"9","deleted":"1"},
+            {"title":"Called off","dtstart":"9","eventStatus":"2"}
+        ]"#;
+        let text = (0..5)
+            .map(|i| format!("Row: {i} title=x, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n"))
+            .collect::<String>();
+        let ics = ics(&events(&text, Some(json)));
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1);
+        assert!(ics.contains("SUMMARY:Gym\r\n"));
+    }
+
+    #[test]
+    fn a_calendar_json_that_does_not_match_the_text_is_not_used() {
+        let json = r#"[{"title":"Stale","dtstart":"1"},{"title":"Stale too","dtstart":"2"}]"#;
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        let found = events(text, Some(json));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Now");
+    }
+
+    #[test]
+    fn writes_left_out_times_of_a_repeating_event() {
+        let e = Event {
+            rrule: "FREQ=WEEKLY".into(),
+            exdate: "20260108T000000Z,20260115T000000Z".into(),
+            ..event("1767225600000")
+        };
+        assert!(ics(&[e]).contains("\r\nEXDATE:20260108T000000Z,20260115T000000Z\r\n"));
+        assert_eq!(
+            exdate("Asia/Kolkata;20260108T053000").as_deref(),
+            Some("EXDATE;TZID=Asia/Kolkata:20260108T053000")
+        );
+        assert_eq!(
+            exdate("20260108,20260115").as_deref(),
+            Some("EXDATE;VALUE=DATE:20260108,20260115")
+        );
+        assert_eq!(exdate("20260108\r\nX-EVIL:1"), None);
+        assert_eq!(exdate("bad zone;20260108"), None);
+    }
+
+    #[test]
+    fn an_end_before_the_start_becomes_the_start() {
+        let e = Event {
+            end: "1767225000000".into(),
+            ..event("1767225600000")
+        };
+        assert!(ics(&[e]).contains("DTSTART:20260101T000000Z\r\nDTEND:20260101T000000Z\r\n"));
+    }
+
+    #[test]
+    fn a_date_outside_years_1_to_9999_skips_the_event() {
+        let far = Event {
+            all_day: true,
+            ..event(&i64::MAX.to_string())
+        };
+        let late = event("253402300800000"); // 10000-01-01
+        assert!(!ics(&[far, late]).contains("BEGIN:VEVENT"));
+    }
+
+    #[test]
+    fn the_same_event_keeps_its_id_and_twins_get_their_own() {
+        let id = |events: &[Event]| -> Vec<String> {
+            ics(events)
+                .lines()
+                .filter_map(|l| l.strip_prefix("UID:").map(String::from))
+                .collect()
+        };
+        let first = id(&[event("1767225600000")]);
+        let again = id(&[
+            Event {
+                about: "now with notes".into(),
+                ..event("1767225600000")
+            },
+            event("1767225600000"),
+        ]);
+        assert_eq!(again[0], first[0]);
+        assert_ne!(again[1], again[0]);
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_file() {
+        assert_eq!(ics_text("a\r\r\nb\u{7}c\td"), "a\\nbc\td");
+        let e = Event {
+            title: "x\rDTSTART:1".into(),
+            rrule: "FREQ=DAILY\r\nX-EVIL:1".into(),
+            ..event("1767225600000")
+        };
+        let ics = ics(&[e]);
+        assert!(ics.contains("SUMMARY:xDTSTART:1\r\n"));
+        assert!(ics.contains("RRULE:FREQ=DAILYX-EVIL:1\r\n"));
+        assert!(!ics.contains('\u{7}'));
+    }
+
+    #[test]
+    fn folds_long_lines_between_letters() {
         let long = fold(&"é".repeat(60));
         assert!(long.split("\r\n").all(|l| l.len() <= 75));
         assert_eq!(long.replace("\r\n ", ""), format!("{}\r\n", "é".repeat(60)));
+        // A 4-byte letter that would cross byte 75 moves whole to the next line.
+        let emoji = fold(&format!("{}😀", "a".repeat(73)));
+        assert_eq!(emoji, format!("{}\r\n 😀\r\n", "a".repeat(73)));
+        let exactly = "a".repeat(75);
+        assert_eq!(fold(&exactly), format!("{exactly}\r\n"));
     }
 }

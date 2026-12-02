@@ -4,5 +4,6 @@
 
 mod common;
 mod disk;
+mod export;
 mod library;
 mod restore;

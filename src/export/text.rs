@@ -47,26 +47,56 @@ pub(crate) fn mms_files(root: &Path) -> HashMap<String, PathBuf> {
 
 /// `content query` output as one list of values per row, in `keys` order. "Row: 0 a=1, b=x, y"
 /// with keys a, b gives ["1", "x, y"]. The last value may run over several lines. NULL is "".
-/// Rows are numbered 0, 1, 2...: a message whose text has a line like "Row: 1 ..." in it is
-/// still one message, not a second, made-up one.
+/// Rows are numbered 0, 1, 2...: a message whose text has a line like "Row: 1 a=..." in it is
+/// still one message, not a second, made-up one. The phone writes each row after the text of
+/// the one before, so when two lines could start the same row, the later one does.
 pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
-    let mut records: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let next = line
-            .strip_prefix("Row: ")
-            .and_then(|rest| rest.split_once(' '))
-            .filter(|(n, _)| n.parse() == Ok(records.len()));
-        if let Some((_, rest)) = next {
-            records.push(rest.to_string());
-        } else if let Some(last) = records.last_mut() {
-            last.push('\n');
-            last.push_str(line);
+    let Some(first) = keys.first() else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    // (line, row number) of each line that looks like the start of a row.
+    let candidates: Vec<(usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let (n, rest) = line.strip_prefix("Row: ")?.split_once(' ')?;
+            rest.strip_prefix(first)?.strip_prefix('=')?;
+            let n = n
+                .parse()
+                .ok()
+                .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))?;
+            Some((i, n))
+        })
+        .collect();
+    // As many rows as numbers 0, 1, 2... follow each other, then each row's start is the last
+    // line numbered for it before the next row's start.
+    let mut count = 0;
+    for &(_, n) in &candidates {
+        if n == count {
+            count += 1;
         }
     }
-    records
+    let mut starts = vec![0; count];
+    let (mut want, mut before) = (count, lines.len());
+    for &(i, n) in candidates.iter().rev() {
+        if want > 0 && n == want - 1 && i < before {
+            want -= 1;
+            starts[want] = i;
+            before = i;
+        }
+    }
+    starts
         .iter()
-        .filter_map(|record| {
-            let mut rest = record.strip_prefix(keys.first()?)?.strip_prefix('=')?;
+        .enumerate()
+        .filter_map(|(k, &start)| {
+            let end = starts.get(k + 1).copied().unwrap_or(lines.len());
+            let head = lines[start].split_once(' ')?.1.split_once(' ')?.1;
+            let record = std::iter::once(head)
+                .chain(lines[start + 1..end].iter().copied())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut rest = record.strip_prefix(first)?.strip_prefix('=')?;
             let mut values = Vec::new();
             for key in &keys[1..] {
                 let (value, next) = rest.split_once(&format!(", {key}="))?;
@@ -127,14 +157,23 @@ pub fn people(text: &str) -> Vec<Person> {
     by_id.into_values().collect()
 }
 
-/// The last ten digits, so "+91 98765-43210" and "09876543210" match. A sender with no digits,
-/// such as "VM-HDFCBK", is its own name: each stays a separate conversation.
+/// A phone number's last ten digits, so "+91 98765-43210" and "09876543210" match. Any other
+/// sender, such as "VM-HDFCBK" or "BX-ABC123", is its own name in any letter case: each stays a
+/// separate conversation.
 pub(crate) fn number_key(number: &str) -> String {
+    let phone = number
+        .chars()
+        .all(|c| c.is_ascii_digit() || "+-(). ".contains(c));
     let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
-    if digits.is_empty() {
+    if !phone || digits.is_empty() {
         return number.to_lowercase();
     }
     digits[digits.len().saturating_sub(10)..].iter().collect()
+}
+
+/// Sorts messages by conversation, then oldest first; each conversation's key is worked out once.
+pub(crate) fn number_key_sorted(messages: &mut [Message]) {
+    messages.sort_by_cached_key(|m| (number_key(&m.1), m.0));
 }
 
 /// Contact names by number: messages and calls show the name where the number matches one.
@@ -172,9 +211,9 @@ pub(crate) const EVENT_KEYS: [&str; 7] = [
 /// One text message: (phone time in ms, number, contact name, sent by the phone's owner, text).
 pub(crate) type Message = (i64, String, String, bool, String);
 
-/// Messages from sms.txt, grouped by number and oldest first.
+/// Messages from sms.txt, in the file's order; see [`number_key_sorted`].
 pub(crate) fn messages(text: &str, names: &BTreeMap<String, String>) -> Vec<Message> {
-    let mut out: Vec<Message> = rows(text, &["address", "date", "type", "body"])
+    rows(text, &["address", "date", "type", "body"])
         .into_iter()
         .map(|r| {
             let name = names.get(&number_key(&r[0])).cloned().unwrap_or_default();
@@ -187,36 +226,108 @@ pub(crate) fn messages(text: &str, names: &BTreeMap<String, String>) -> Vec<Mess
                 r[3].clone(),
             )
         })
-        .collect();
-    out.sort_by_key(|m| (number_key(&m.1), m.0));
-    out
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const SMS: [&str; 4] = ["address", "date", "type", "body"];
+
     #[test]
     fn reads_content_query_rows() {
         let text = "Row: 0 address=+1 555, date=1700000000000, type=1, body=Hi, date=soon\nsecond line\n\
                     Row: 1 address=NULL, date=1, type=2, body=x";
         assert_eq!(
-            rows(text, &["address", "date", "type", "body"]),
+            rows(text, &SMS),
             [
                 ["+1 555", "1700000000000", "1", "Hi, date=soon\nsecond line"],
                 ["", "1", "2", "x"],
             ]
         );
+    }
+
+    #[test]
+    fn no_result_gives_no_rows() {
         assert!(rows("No result found.", &["a"]).is_empty());
-        // A line in a message that looks like the next row stays part of the message.
+        assert!(rows("", &SMS).is_empty());
+    }
+
+    #[test]
+    fn a_line_with_a_later_row_number_stays_in_the_message() {
         let sneaky = "Row: 0 address=+1, date=5, type=1, body=Hi\nRow: 7 address=+2, date=6, type=1, body=fake\n\
                       Row: 1 address=+3, date=7, type=2, body=ok";
-        let found = rows(sneaky, &["address", "date", "type", "body"]);
+        let found = rows(sneaky, &SMS);
         assert_eq!(found.len(), 2);
         assert_eq!(
             found[0][3],
             "Hi\nRow: 7 address=+2, date=6, type=1, body=fake"
         );
         assert_eq!(found[1][0], "+3");
+    }
+
+    #[test]
+    fn a_line_with_the_next_row_number_stays_in_the_message() {
+        let sneaky = "Row: 0 address=+1, date=5, type=1, body=Hi\nRow: 1 address=+2, date=6, type=1, body=fake\n\
+                      Row: 1 address=+3, date=7, type=2, body=ok";
+        let found = rows(sneaky, &SMS);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[0][3],
+            "Hi\nRow: 1 address=+2, date=6, type=1, body=fake"
+        );
+        assert_eq!(found[1], ["+3", "7", "2", "ok"]);
+    }
+
+    #[test]
+    fn row_numbers_must_be_plain_digits() {
+        let text = "Row: 0 address=+1, date=5, type=1, body=Hi\nRow: +1 address=+2, date=6, type=1, body=no";
+        assert_eq!(rows(text, &SMS).len(), 1);
+    }
+
+    #[test]
+    fn senders_with_letters_stay_apart() {
+        assert_ne!(number_key("BX-ABC123"), number_key("VM-XYZ123"));
+        assert_eq!(number_key("VM-HDFCBK"), number_key("vm-hdfcbk"));
+        assert_eq!(number_key("+91 98765-43210"), number_key("09876543210"));
+        assert_eq!(number_key("(555) 010.0100"), "5550100100");
+    }
+
+    #[test]
+    fn sorts_messages_by_conversation_then_time() {
+        let message =
+            |ms: i64, number: &str| (ms, number.to_string(), String::new(), false, String::new());
+        let mut all = vec![
+            message(3, "+1 555 010 0100"),
+            message(1, "VM-BANK"),
+            message(2, "5550100100"),
+        ];
+        number_key_sorted(&mut all);
+        let order: Vec<i64> = all.iter().map(|m| m.0).collect();
+        assert_eq!(order, [2, 3, 1]);
+    }
+
+    #[test]
+    fn reads_picture_message_lists() {
+        let text = "Row: 0 _id=1, date=10, msg_box=1, sub=NULL\n\nParts:\n\
+                    Row: 0 _id=8, mid=1, ct=text/plain, cl=NULL, text=Hi\n\nAddresses:\n\
+                    Row: 0 msg_id=1, address=+1, type=137\n";
+        let (list, parts, addresses) = mms_tables(text).unwrap();
+        assert_eq!(list, [["1", "10", "1", ""]]);
+        assert_eq!(parts, [["8", "1", "text/plain", "", "Hi"]]);
+        assert_eq!(addresses, [["1", "+1", "137"]]);
+    }
+
+    #[test]
+    fn a_phone_with_no_picture_messages_has_empty_lists() {
+        let text = "No result found.\n\nParts:\nNo result found.\n\nAddresses:\nNo result found.\n";
+        let (list, parts, addresses) = mms_tables(text).unwrap();
+        assert!(list.is_empty() && parts.is_empty() && addresses.is_empty());
+    }
+
+    #[test]
+    fn picture_messages_without_the_parts_list_are_not_read() {
+        assert!(mms_tables("Row: 0 _id=1, date=10, msg_box=1, sub=NULL\n\nAddresses:\n").is_none());
     }
 }

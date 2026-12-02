@@ -12,65 +12,97 @@ mod time;
 pub use read::{Book, Said, Thread, book_as_of};
 pub use text::{Person, people, rows};
 
-pub(crate) use photos::sort_photos;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
 pub(crate) use text::{EVENT_KEYS, mms_files, mms_tables, number_key};
 
-use crate::job::Msg;
+use crate::job::{LOCKED, Msg};
 use crate::words::files;
-use crate::{job, password, store};
-use calendar::ics;
+use crate::{disk, job, password, store};
 use format::{
     calls_csv, calls_html, contacts_csv, contacts_html, messages_csv, messages_html, messages_txt,
 };
 use read::picture_messages;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use text::{calls, messages, names};
+use text::{Message, calls, messages, names, number_key_sorted};
 
 /// The folder inside a backup that exports go to.
 pub const EXPORTS: &str = "exports";
 
+/// The files each kind of export makes, and what the message calls that kind.
+const KINDS: [(&str, &[&str]); 4] = [
+    ("contacts", &["contacts.csv", "contacts.html"]),
+    ("call history", &["calls.csv", "calls.html"]),
+    (
+        "messages",
+        &["messages.csv", "messages.html", "messages.txt"],
+    ),
+    ("calendar", &["calendar.ics"]),
+];
+
 /// Writes every export the backup has data for into `<root>/exports` and says what was made.
+/// Stops when the Stop button is pressed.
 pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
+    export_until(root, report, &job::stopped)
+}
+
+/// A data file of a backup as text, sealed or not. None when the backup does not have it;
+/// [`LOCKED`] when it is sealed and the password was not entered this session.
+pub(crate) fn read_data(path: &Path) -> Result<Option<String>, String> {
+    match store::read_file(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && e.to_string() == LOCKED => {
+            Err(LOCKED.into())
+        }
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+/// [`export`], ending early when `stop` answers true. Every file is written whole under a
+/// side name first, so a crash never leaves half an export. A file that cannot be written does
+/// not stop the others; the answer names it. An export of a kind the backup no longer has
+/// data for is removed, so the folder never mixes old and new.
+fn export_until(
+    root: &Path,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
-    let read = |name: &str| store::read_text(&root.join("data").join(name));
-    let write = |name: &str, text: String| {
-        fs::write(out.join(name), text).map_err(|e| format!("Cannot write {name}: {e}"))
+    // Everything is read first: a locked backup stops here, before any file changes.
+    let data = |name: &str| read_data(&root.join("data").join(name));
+    let mut problems = Vec::new();
+    let mut unread = |name: &str| match data(name) {
+        Ok(text) => Ok(Some(text.unwrap_or_default())),
+        Err(e) if e == LOCKED => Err(e),
+        Err(e) => {
+            problems.push(e);
+            Ok(None)
+        }
     };
-    let mut made = Vec::new();
+    let contacts_txt = unread("contacts.txt")?;
+    let calls_txt = unread("call_log.txt")?;
+    let sms_txt = unread("sms.txt")?;
+    let mms_txt = unread("mms.txt")?;
+    // Backups from before the calendar was saved have no calendar.txt.
+    let calendar_txt = unread("calendar.txt")?;
+    let calendar_json = unread("calendar.json")?.filter(|j| !j.is_empty());
 
     report(Msg::Status(
         "Exporting contacts, calls and messages…".into(),
     ));
-    let contacts = read("contacts.txt").map(|t| people(&t)).unwrap_or_default();
-    if !contacts.is_empty() {
-        write("contacts.csv", contacts_csv(&contacts))?;
-        write("contacts.html", contacts_html(&contacts))?;
-        made.push("contacts");
-    }
+    let contacts = people(contacts_txt.as_deref().unwrap_or_default());
     let names = names(&contacts);
-    // Like contacts, data with no rows makes no file.
-    let calls = read("call_log.txt")
-        .map(|t| calls(&t, &names))
-        .unwrap_or_default();
-    if !calls.is_empty() {
-        write("calls.csv", calls_csv(&calls))?;
-        write("calls.html", calls_html(&calls))?;
-        made.push("call history");
-    }
-    let mut messages = read("sms.txt")
-        .map(|t| messages(&t, &names))
-        .unwrap_or_default();
+    let calls = calls(calls_txt.as_deref().unwrap_or_default(), &names);
+    let mut messages = messages(sms_txt.as_deref().unwrap_or_default(), &names);
     // Picture and group messages, with each attachment named in brackets; the files are in data/mms.
-    let pictures = read("mms.txt").map(|t| picture_messages(root, &t, &names));
+    let pictures = picture_messages(root, mms_txt.as_deref().unwrap_or_default(), &names);
     messages.extend(
         pictures
             .into_iter()
-            .flatten()
             .map(|((ms, number, name, me, text), files)| {
                 let lines =
                     std::iter::once(text).chain(files.into_iter().map(|(f, _)| format!("[{f}]")));
@@ -81,148 +113,166 @@ pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
                 (ms, number, name, me, text)
             }),
     );
-    messages.sort_by_key(|m| (number_key(&m.1), m.0));
-    if !messages.is_empty() {
-        write("messages.csv", messages_csv(&messages))?;
-        write("messages.html", messages_html(&messages))?;
-        write("messages.txt", messages_txt(&messages))?;
-        made.push("messages");
-    }
-    // Backups from before the calendar was saved have no calendar.txt.
-    let events = read("calendar.txt")
-        .map(|t| rows(&t, &EVENT_KEYS))
-        .unwrap_or_default();
-    if !events.is_empty() {
-        write("calendar.ics", ics(&events))?;
-        made.push("calendar");
-    }
+    number_key_sorted(&mut messages);
+    let events = calendar::events(
+        calendar_txt.as_deref().unwrap_or_default(),
+        calendar_json.as_deref(),
+    );
 
-    let photos = sort_photos(root, &out.join("photos"), report)?;
-    if job::STOP.load(Ordering::Relaxed) {
-        return Err(format!(
-            "You stopped the export. {} sorted so far are in the exports folder.",
-            files(photos)
-        ));
-    }
-    if photos > 0 {
-        made.push("photos and videos");
-    }
-    match made.len() {
-        0 => Err(
-            "This backup has no contacts, calls, messages, calendar or photos to export.".into(),
+    // Like contacts, data with no rows makes no file. A kind whose data could not be read
+    // keeps its last export.
+    let readable = |text: &Option<String>| text.is_some();
+    let made_of = |files: Vec<String>| (!files.is_empty()).then_some(files);
+    let wanted: [(bool, Option<Vec<String>>); 4] = [
+        (
+            readable(&contacts_txt),
+            (!contacts.is_empty()).then(|| vec![contacts_csv(&contacts), contacts_html(&contacts)]),
         ),
-        _ => {
-            let mut said = format!("Exported {} to {}.", made.join(", "), out.display());
-            if password::has_password(root) {
-                said += " Exports are ordinary files: the backup's password does not protect them.";
+        (
+            readable(&calls_txt),
+            (!calls.is_empty()).then(|| vec![calls_csv(&calls), calls_html(&calls)]),
+        ),
+        (
+            readable(&sms_txt) && readable(&mms_txt),
+            made_of(message_files(&messages)),
+        ),
+        (
+            readable(&calendar_txt),
+            (!events.iter().all(|e| e.hidden)).then(|| vec![calendar::ics(&events)]),
+        ),
+    ];
+    let mut made = Vec::new();
+    for ((kind, names), (read, texts)) in KINDS.iter().zip(wanted) {
+        match texts {
+            Some(texts) => {
+                let mut whole = true;
+                for (name, text) in names.iter().zip(texts) {
+                    if let Err(e) = disk::write_whole(&out.join(name), text.as_bytes()) {
+                        whole = false;
+                        problems.push(format!(
+                            "Cannot write {name}: {e}. Close it in other programs."
+                        ));
+                    }
+                }
+                if whole {
+                    made.push(*kind);
+                }
             }
-            Ok(said)
+            None if read => {
+                for name in names.iter() {
+                    match fs::remove_file(out.join(name)) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => problems.push(format!(
+                            "Cannot remove {name}, left from an earlier export: {e}"
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            None => {}
         }
     }
+
+    let photos = photos::sort_photos(root, &out.join("photos"), report, stop);
+    if stop() {
+        return Err(format!(
+            "You stopped the export. {} sorted so far are in the exports folder.",
+            files(photos.sorted)
+        ));
+    }
+    if photos.sorted > 0 {
+        made.push("photos and videos");
+    }
+    problems.extend(photos.problem());
+    said(root, &out, &made, &problems)
+}
+
+/// The three message exports of messages sorted by conversation; none without messages.
+fn message_files(messages: &[Message]) -> Vec<String> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        messages_csv(messages),
+        messages_html(messages),
+        messages_txt(messages),
+    ]
+}
+
+/// What an export made, and what went wrong.
+fn said(root: &Path, out: &Path, made: &[&str], problems: &[String]) -> Result<String, String> {
+    let mut said = String::new();
+    if !made.is_empty() {
+        said = format!("Exported {} to {}.", made.join(", "), out.display());
+        if password::has_password(root) {
+            said += " Exports are ordinary files: the backup's password does not protect them.";
+        }
+    }
+    if problems.is_empty() {
+        return match made {
+            [] => Err(
+                "This backup has no contacts, calls, messages, calendar or photos to export."
+                    .into(),
+            ),
+            _ => Ok(said),
+        };
+    }
+    for problem in problems {
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said += problem;
+    }
+    Err(said)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::read::book_as_of;
     use super::*;
-    use crate::{password, store};
-
-    const NASTY: &str = "Hi, \"you\"\nline two 😀 <script>alert(1)</script> & done";
 
     #[test]
-    fn exports_a_whole_backup() {
-        let root = std::env::temp_dir().join(format!("pb-export-all-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("data");
-        fs::create_dir_all(&data).unwrap();
-        fs::create_dir_all(root.join("files")).unwrap();
-        fs::write(
-            data.join("contacts.txt"),
-            "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann \"A\" Lee, data1=+1 555 0100\n",
-        )
-        .unwrap();
-        fs::write(
-            data.join("call_log.txt"),
-            "Row: 0 number=+15550100, name=NULL, date=1767225600000, duration=61, type=1\n",
-        )
-        .unwrap();
-        fs::write(
-            data.join("sms.txt"),
-            format!("Row: 0 address=+15550100, date=1767225600000, type=1, body={NASTY}\nRow: 1 address=+15550100, date=1767225660000, type=2, body=Ok 👍\n"),
-        )
-        .unwrap();
-        // The phone answers "No result found." for an empty calendar.
-        fs::write(data.join("calendar.txt"), "No result found.\n").unwrap();
-        let said = export(&root, &|_| {}).unwrap();
-        assert!(said.starts_with("Exported contacts, call history, messages to "));
-        let out = root.join(EXPORTS);
-        for name in [
-            "contacts.csv",
-            "contacts.html",
-            "calls.csv",
-            "calls.html",
-            "messages.csv",
-            "messages.html",
-            "messages.txt",
-        ] {
-            assert!(out.join(name).is_file(), "{name}");
-        }
-        // An empty calendar makes no calendar file.
-        assert!(!out.join("calendar.ics").exists());
-        assert!(
-            fs::read_to_string(out.join("messages.txt"))
-                .unwrap()
-                .contains("== Ann \"A\" Lee (+15550100) ==")
-        );
-        assert!(
-            fs::read_to_string(out.join("calls.csv"))
-                .unwrap()
-                .contains(",'+15550100,\"Ann \"\"A\"\" Lee\",Incoming,1:01")
-        );
-        let _ = fs::remove_dir_all(&root);
+    fn a_missing_data_file_is_no_data() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_data(&dir.path().join("sms.txt")), Ok(None));
     }
 
     #[test]
-    fn reads_and_exports_a_protected_backup() {
-        let root = std::env::temp_dir().join(format!("pb-book-sealed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let data = root.join("data");
-        fs::create_dir_all(data.join("mms")).unwrap();
-        password::set_password(&root, "pw", password::Scope::Data).unwrap();
-        let sms = "Row: 0 address=+15550100, date=1767225600000, type=1, body=Secret hello\n";
-        store::write_file(&root, &data.join("sms.txt"), sms.as_bytes()).unwrap();
-        let mms = "Row: 0 _id=7, date=1767225600, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=9, mid=7, ct=image/jpeg, cl=pic.jpg, text=NULL\n\nAddresses:\nRow: 0 msg_id=7, address=+15550100, type=137\n";
-        store::write_file(&root, &data.join("mms.txt"), mms.as_bytes()).unwrap();
-        store::write_file(&root, &data.join("mms").join("9_pic.jpg"), b"jpeg bytes").unwrap();
-        assert!(!data.join("sms.txt").exists());
+    fn a_bad_byte_does_not_drop_a_whole_data_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sms.txt");
+        fs::write(&path, b"Row: 0 body=caf\xe9\n").unwrap();
+        assert_eq!(
+            read_data(&path),
+            Ok(Some("Row: 0 body=caf\u{fffd}\n".to_string()))
+        );
+    }
 
-        let book = book_as_of(&root, None).unwrap();
-        let said: Vec<&str> = book.threads[0]
-            .messages
-            .iter()
-            .map(|m| m.text.as_str())
-            .collect();
-        assert!(said.contains(&"Secret hello"), "{said:?}");
-        // The attachment is found sealed, and opens as a plain copy outside the backup.
-        let file = book.threads[0]
-            .messages
-            .iter()
-            .flat_map(|m| m.files.iter())
-            .find_map(|f| f.1.clone())
-            .unwrap();
-        assert!(store::is_sealed(&file));
-        let copy = store::open_copy(&file).unwrap();
-        assert!(!copy.starts_with(&root));
-        assert_eq!(fs::read(&copy).unwrap(), b"jpeg bytes");
-        assert_eq!(copy.file_name().unwrap(), "9_pic.jpg");
+    #[test]
+    fn stop_ends_the_export_and_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("files")).unwrap();
+        fs::write(root.path().join("files/a.jpg"), "photo").unwrap();
 
-        let said = export(&root, &|_| {}).unwrap();
-        assert!(said.contains("password does not protect them"), "{said}");
-        let txt = fs::read_to_string(root.join(EXPORTS).join("messages.txt")).unwrap();
-        assert!(txt.contains("Secret hello"));
+        let said = export_until(root.path(), &|_| {}, &|| true);
 
-        password::forget(&root);
-        assert!(book_as_of(&root, None).is_err());
-        let _ = fs::remove_dir_all(&root);
+        assert!(said.unwrap_err().starts_with("You stopped the export."));
+        assert!(!root.path().join(EXPORTS).join("photos").exists());
+    }
+
+    #[test]
+    fn names_every_problem_after_what_was_made() {
+        let root = Path::new("backup");
+        let said = said(
+            root,
+            &root.join(EXPORTS),
+            &["contacts"],
+            &["Cannot write calls.csv: busy.".into()],
+        );
+        assert_eq!(
+            said,
+            Err(format!(
+                "Exported contacts to {}. Cannot write calls.csv: busy.",
+                root.join(EXPORTS).display()
+            ))
+        );
     }
 }

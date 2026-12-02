@@ -1,25 +1,66 @@
 //! Phone times as dates: in this computer's time zone, or in UTC.
+//!
+//! UTC is worked out here, the same on every system. Only the local time asks Windows, which
+//! knows the computer's time zone and its daylight saving rules; elsewhere local time is UTC.
+
+/// [year, month, day, hour, minute, second].
+pub(crate) type Parts = [u16; 6];
 
 /// Phone time in ms as "2026-10-31 14:05" in this computer's time zone; the raw text if it is not a time.
 pub(crate) fn when(ms: &str) -> String {
     ms.parse()
         .ok()
-        .and_then(|ms| time(ms, true))
+        .and_then(local)
         .map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
             format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
         })
 }
 
-/// Phone time in ms as "20260131T140500Z".
-pub(crate) fn utc(ms: i64) -> String {
-    time(ms, false).map_or(String::new(), |[y, mo, d, h, mi, s]| {
-        format!("{y}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
-    })
+/// Phone time in ms as "20260131T140500Z"; None for a year outside 1 to 9999.
+pub(crate) fn utc_stamp(ms: i64) -> Option<String> {
+    utc(ms).map(|[y, mo, d, h, mi, s]| format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z"))
 }
 
-/// [year, month, day, hour, minute, second] of a Unix time in ms, in local time or UTC.
+/// The UTC date of a phone time in ms as "20260131"; None for a year outside 1 to 9999.
+pub(crate) fn utc_date(ms: i64) -> Option<String> {
+    utc(ms).map(|[y, mo, d, ..]| format!("{y:04}{mo:02}{d:02}"))
+}
+
+/// A Unix time in ms in UTC; None for a year outside 1 to 9999.
+pub(crate) fn utc(ms: i64) -> Option<Parts> {
+    let secs = ms.div_euclid(1000);
+    let (y, mo, d) = civil(secs.div_euclid(86_400));
+    let day = secs.rem_euclid(86_400);
+    let year = u16::try_from(y).ok().filter(|y| (1..=9999).contains(y))?;
+    // Each part is under 86,400, so it fits.
+    let part = |n: i64| n as u16;
+    Some([
+        year,
+        mo,
+        d,
+        part(day / 3600),
+        part(day % 3600 / 60),
+        part(day % 60),
+    ])
+}
+
+/// Year, month and day of a count of days from 1970-01-01, in the calendar used today
+/// (H. Hinnant's "days from civil" turned around).
+fn civil(days: i64) -> (i64, u16, u16) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// A Unix time in ms in this computer's time zone.
 #[cfg(windows)]
-pub(crate) fn time(ms: i64, local: bool) -> Option<[u16; 6]> {
+pub(crate) fn local(ms: i64) -> Option<Parts> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     // FILETIME counts 100 ns steps from 1601.
@@ -35,15 +76,61 @@ pub(crate) fn time(ms: i64, local: bool) -> Option<[u16; 6]> {
             return None;
         }
         let mut s = utc;
-        if local && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s) == 0 {
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s) == 0 {
             return None;
         }
         s
     };
-    Some([s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond])
+    Some([s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond]).filter(|p| p[0] <= 9999)
 }
 
+/// A Unix time in ms in this computer's time zone: UTC off Windows, where the app does not run.
 #[cfg(not(windows))]
-pub(crate) fn time(_: i64, _: bool) -> Option<[u16; 6]> {
-    None
+pub(crate) fn local(ms: i64) -> Option<Parts> {
+    utc(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works_out_utc_dates_without_the_system() {
+        assert_eq!(utc(0), Some([1970, 1, 1, 0, 0, 0]));
+        assert_eq!(utc(1_767_225_600_000), Some([2026, 1, 1, 0, 0, 0]));
+        assert_eq!(utc(951_782_400_000), Some([2000, 2, 29, 0, 0, 0]));
+        assert_eq!(utc(4_107_542_400_000), Some([2100, 3, 1, 0, 0, 0]));
+        assert_eq!(utc(1_767_229_261_999), Some([2026, 1, 1, 1, 1, 1]));
+    }
+
+    #[test]
+    fn times_before_1970_count_back() {
+        assert_eq!(utc(-1), Some([1969, 12, 31, 23, 59, 59]));
+        assert_eq!(utc(-62_135_596_800_000), Some([1, 1, 1, 0, 0, 0]));
+    }
+
+    #[test]
+    fn years_outside_1_to_9999_have_no_date() {
+        assert_eq!(utc(253_402_300_800_000), None); // 10000-01-01
+        assert_eq!(utc(-62_135_596_800_001), None); // the last second of year 0
+        assert_eq!(utc(i64::MAX), None);
+        assert_eq!(utc(i64::MIN), None);
+        assert_eq!(utc_stamp(i64::MAX), None);
+    }
+
+    #[test]
+    fn writes_ics_stamps_and_dates() {
+        assert_eq!(
+            utc_stamp(1_767_229_200_000).as_deref(),
+            Some("20260101T010000Z")
+        );
+        assert_eq!(utc_date(1_767_225_600_000).as_deref(), Some("20260101"));
+        assert_eq!(utc_date(-62_135_596_800_000).as_deref(), Some("00010101"));
+    }
+
+    #[test]
+    fn text_that_is_not_a_time_shows_as_it_is() {
+        assert_eq!(when("soon"), "soon");
+        assert_eq!(when(&i64::MAX.to_string()), i64::MAX.to_string());
+    }
 }
