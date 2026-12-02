@@ -2,7 +2,9 @@
 
 mod apps;
 mod files;
+mod items;
 mod personal;
+mod scratch;
 mod transfer;
 
 pub use apps::{restore_apps, saved_apps};

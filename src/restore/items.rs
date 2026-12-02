@@ -1,0 +1,847 @@
+//! The contacts, calls, events and messages a backup holds, in the shape the helper adds them,
+//! and which of them a phone already has. Nothing here talks to a phone.
+
+use crate::export::{EVENT_KEYS, mms_tables, number_key, rows};
+use crate::library::file_as_of;
+use crate::phone::helper::text_rows;
+use crate::store::{plain_path, read_text, stored};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The text keys of each data file, as the backup's `.txt` holds them.
+const CONTACT_KEYS: [&str; 4] = ["contact_id", "mimetype", "display_name", "data1"];
+const CALL_KEYS: [&str; 5] = ["number", "name", "date", "duration", "type"];
+const SMS_KEYS: [&str; 4] = ["address", "date", "type", "body"];
+
+/// The data file of each helper kind.
+pub(super) fn data_file(kind: &str) -> &'static str {
+    match kind {
+        "contacts" => "contacts.txt",
+        "calllog" => "call_log.txt",
+        "calendar" => "calendar.txt",
+        "sms" => "sms.txt",
+        _ => "mms.txt",
+    }
+}
+
+/// Where data file `name` of the backup in `root` is, as of run `version` (None: the latest):
+/// its own copy or its sealed copy. None when that version did not have it.
+pub(super) fn data_path(root: &Path, version: Option<&str>, name: &str) -> Option<PathBuf> {
+    file_as_of(root, version, &format!("data/{name}"))
+}
+
+/// The saved items of one helper kind as of run `version`, in the shape the helper adds them.
+/// Empty when the backup does not hold that kind; None when it does but its copy could not be
+/// read (a damaged or still locked sealed copy).
+pub(super) fn saved_items(root: &Path, version: Option<&str>, kind: &str) -> Option<Vec<Value>> {
+    let read = |name: &str| -> Option<Option<String>> {
+        match data_path(root, version, name) {
+            None => Some(None),
+            Some(at) => read_text(&at).map(Some),
+        }
+    };
+    let text = read(data_file(kind))?.unwrap_or_default();
+    // The helper's JSON holds every field; backups from before it, or from phones that refused
+    // it, only have the text. A JSON left by an earlier backup is stale once the text differs:
+    // the text of a run that wrote a JSON is that JSON's own rows.
+    let items = |keys: &[&str]| -> Vec<Value> {
+        let text_rows_now = rows(&text, keys);
+        let json_name = data_file(kind).replace(".txt", ".json");
+        if let Some(Some(json)) = read(&json_name)
+            && let Ok(items) = serde_json::from_str::<Vec<Value>>(&json)
+            && rows(&text_rows(&items, keys), keys) == text_rows_now
+        {
+            return items;
+        }
+        text_rows_now
+            .into_iter()
+            .map(|row| {
+                let fields = keys.iter().zip(row).filter(|(_, v)| !v.is_empty());
+                Value::Object(fields.map(|(k, v)| (k.to_string(), v.into())).collect())
+            })
+            .collect()
+    };
+    Some(match kind {
+        "contacts" => contacts(&items(&CONTACT_KEYS)),
+        "calllog" => items(&CALL_KEYS),
+        "calendar" => live_events(items(&EVENT_KEYS)),
+        "sms" => items(&SMS_KEYS),
+        "mms" => mms_items(&attachments(root, version), &text),
+        _ => Vec::new(),
+    })
+}
+
+/// True when the saved text of data file `name` has rows. Reads only the start of the file; a
+/// sealed copy whose backup is still locked counts, since its password opens it.
+pub(super) fn has_rows(root: &Path, name: &str) -> bool {
+    let Some(at) = stored(&root.join("data").join(name)) else {
+        return false;
+    };
+    if crate::store::is_sealed(&at) {
+        return match crate::store::root_of(&at) {
+            Some(r) if crate::password::locked(&r) => true,
+            _ => starts_with_rows_sealed(&at),
+        };
+    }
+    let mut start = [0u8; 4];
+    fs::File::open(&at)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+        .is_ok_and(|()| &start == b"Row:")
+}
+
+/// The start of a sealed text file, opened with its unlocked backup's key, is "Row:". Only
+/// the first chunk is opened: a writer that refuses more bytes ends the decrypting.
+fn starts_with_rows_sealed(at: &Path) -> bool {
+    struct First(Vec<u8>);
+    impl std::io::Write for First {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let room = 4 - self.0.len();
+            self.0.extend_from_slice(&b[..room.min(b.len())]);
+            if self.0.len() == 4 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let Some(key) = crate::store::root_of(at).and_then(|r| crate::password::key(&r)) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(at) else {
+        return false;
+    };
+    let mut first = First(Vec::new());
+    let _ = crate::password::crypt::decrypt(&key, &mut std::io::BufReader::new(file), &mut first);
+    first.0 == b"Row:"
+}
+
+/// The attachments saved in data/mms as of run `version`, by part id: the copy of each,
+/// sealed or not.
+pub(super) fn attachments(root: &Path, version: Option<&str>) -> HashMap<String, PathBuf> {
+    let dir = root.join("data").join("mms");
+    crate::disk::walk(&dir, |_| true)
+        .files
+        .into_iter()
+        .filter_map(|f| {
+            let part = f.rel.split_once('_')?.0.to_string();
+            let at = match version {
+                None => f.path,
+                Some(_) => file_as_of(root, version, &format!("data/mms/{}", f.rel))?,
+            };
+            Some((part, at))
+        })
+        .collect()
+}
+
+/// Leaves out events the phone deleted or cancelled, and the single changed or cancelled
+/// occurrences of a repeating event: on their own they would come back as extra events. The
+/// series comes back whole, so a moved occurrence is back at its usual time.
+pub(super) fn live_events(events: Vec<Value>) -> Vec<Value> {
+    let set = |e: &Value, k| !matches!(str_of(e, k), "" | "0" | "NULL");
+    events
+        .into_iter()
+        .filter(|e| !set(e, "deleted") && str_of(e, "eventStatus") != "2")
+        .filter(|e| !set(e, "original_id") && !set(e, "original_sync_id"))
+        .collect()
+}
+
+/// The phone's own items in the shape `saved_items` gives, so their keys can match.
+pub(super) fn as_saved(kind: &str, on_phone: Vec<Value>) -> Vec<Value> {
+    match kind {
+        "contacts" => contacts(&on_phone),
+        "calendar" => live_events(on_phone),
+        _ => on_phone,
+    }
+}
+
+/// The kinds of contact detail put back. Others belong to apps such as WhatsApp, which add
+/// their own again; photos and groups are not in backups.
+const CONTACT_KINDS: [&str; 12] = [
+    "name",
+    "phone_v2",
+    "email_v2",
+    "postal-address_v2",
+    "organization",
+    "im",
+    "nickname",
+    "note",
+    "website",
+    "contact_event",
+    "relation",
+    "sip_address",
+];
+
+const MIME: &str = "vnd.android.cursor.item/";
+
+/// Contact data rows, one per detail, as one item per contact: {"name", "rows": [{"mimetype",
+/// "data1"…}]}. Linked copies of a contact become one, each detail once.
+pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
+    type Details = Vec<Map<String, Value>>;
+    let mut order = Vec::new();
+    let mut by_id: HashMap<&str, (String, Details)> = HashMap::new();
+    for row in data_rows {
+        let id = row["contact_id"].as_str().unwrap_or("");
+        let entry = by_id.entry(id).or_insert_with(|| {
+            order.push(id);
+            (str_of(row, "display_name").to_string(), Vec::new())
+        });
+        let mime = str_of(row, "mimetype");
+        let known = mime
+            .strip_prefix(MIME)
+            .is_some_and(|k| CONTACT_KINDS.contains(&k));
+        if !known {
+            continue;
+        }
+        let detail: Map<String, Value> = row
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, v)| {
+                v.is_string() && (k.as_str() == "mimetype" || k.starts_with("data"))
+                    || k.starts_with("is_") && v.as_str() != Some("0")
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !entry.1.contains(&detail) {
+            entry.1.push(detail);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let (name, mut details) = by_id.remove(id)?;
+            let named = details
+                .iter()
+                .any(|d| d["mimetype"] == format!("{MIME}name"));
+            if !named && !name.is_empty() && !names_a_detail(&name, &details) {
+                details.insert(
+                    0,
+                    Map::from_iter([
+                        ("mimetype".into(), format!("{MIME}name").into()),
+                        ("data1".into(), name.clone().into()),
+                    ]),
+                );
+            }
+            (!details.is_empty()).then(|| json!({"name": name, "rows": details}))
+        })
+        .collect()
+}
+
+/// Picture messages from mms.txt: {"date", "msg_box", "sub", "addresses": [{"address",
+/// "type"}], "parts": [{"ct", "cl", "text", "file"}]}. "file" names the attachment in data/mms
+/// by its own (unsealed) name; a part whose file was not saved is left out. A message whose
+/// pictures, videos or other files were all left unsaved gets "lost": it cannot come back.
+/// `saved` are the attachments by part id (see `attachments`).
+pub(super) fn mms_items(saved: &HashMap<String, PathBuf>, text: &str) -> Vec<Value> {
+    let Some((list, parts, addresses)) = mms_tables(text) else {
+        return Vec::new();
+    };
+    // Each message's parts and people at once, not a scan of every row per message.
+    let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    for p in &parts {
+        parts_of.entry(p[1].as_str()).or_default().push(p);
+    }
+    let mut people_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    for a in &addresses {
+        people_of.entry(a[0].as_str()).or_default().push(a);
+    }
+    list.iter()
+        .map(|m| {
+            let addresses: Vec<Value> = people_of
+                .get(m[0].as_str())
+                .into_iter()
+                .flatten()
+                .filter(|a| !a[1].is_empty())
+                .map(|a| json!({"address": a[1], "type": a[2].trim()}))
+                .collect();
+            let (mut media, mut kept_media) = (0, 0);
+            let parts: Vec<Value> = parts_of
+                .get(m[0].as_str())
+                .into_iter()
+                .flatten()
+                .filter(|p| !p[2].is_empty())
+                .filter_map(|p| {
+                    let mut part = json!({"ct": p[2], "cl": p[3], "text": p[4]});
+                    if !["text/plain", "application/smil"].contains(&p[2].as_str()) {
+                        media += 1;
+                        let file = plain_path(saved.get(&p[0])?);
+                        part["file"] = file.file_name()?.to_string_lossy().into_owned().into();
+                        kept_media += 1;
+                    }
+                    Some(part)
+                })
+                .collect();
+            let mut item = json!({"date": m[1], "msg_box": m[2], "sub": m[3], "addresses": addresses, "parts": parts});
+            if media > 0 && kept_media == 0 {
+                item["lost"] = true.into();
+            }
+            item
+        })
+        .collect()
+}
+
+/// A phone shows a contact with no name by its number or email; that is not a name to save.
+fn names_a_detail(name: &str, details: &[Map<String, Value>]) -> bool {
+    details.iter().any(|d| {
+        let value = d.get("data1").and_then(Value::as_str).unwrap_or("");
+        match d.get("mimetype").and_then(Value::as_str) {
+            Some(m) if m == format!("{MIME}phone_v2") => number_key(value) == number_key(name),
+            Some(m) if m == format!("{MIME}email_v2") => value.eq_ignore_ascii_case(name),
+            _ => false,
+        }
+    })
+}
+
+fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
+    item[key].as_str().unwrap_or("").trim()
+}
+
+/// A message box or type that a messages app could send again (outbox 4, queued 6) as failed
+/// (5): a restored message must never go out a second time.
+pub(super) fn unsendable(kind: &str, item: &Value) -> Value {
+    let key = if kind == "mms" { "msg_box" } else { "type" };
+    let mut item = item.clone();
+    if kind == "sms" && matches!(str_of(&item, key), "4" | "6")
+        || kind == "mms" && str_of(&item, key) == "4"
+    {
+        item[key] = "5".into();
+    }
+    item
+}
+
+/// What tells contacts apart: the name, and the numbers, emails and other details, each
+/// normalised and sorted.
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+struct Contact {
+    name: String,
+    numbers: BTreeSet<String>,
+    emails: BTreeSet<String>,
+    others: BTreeSet<String>,
+}
+
+impl Contact {
+    fn of(item: &Value) -> Self {
+        let details: Vec<Map<String, Value>> = item["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_object().cloned())
+            .collect();
+        let name = match str_of(item, "name") {
+            n if names_a_detail(n, &details) => String::new(),
+            n => n.to_lowercase(),
+        };
+        let mut c = Contact {
+            name: name.split_whitespace().collect::<Vec<_>>().join(" "),
+            numbers: BTreeSet::new(),
+            emails: BTreeSet::new(),
+            others: BTreeSet::new(),
+        };
+        for d in &details {
+            let kind = d
+                .get("mimetype")
+                .and_then(Value::as_str)
+                .and_then(|m| m.strip_prefix(MIME))
+                .unwrap_or("");
+            let value = d.get("data1").and_then(Value::as_str).unwrap_or("").trim();
+            if value.is_empty() {
+                continue;
+            }
+            let words = value
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match kind {
+                "name" => {}
+                "phone_v2" => {
+                    c.numbers.insert(number_key(value));
+                }
+                "email_v2" => {
+                    c.emails.insert(words);
+                }
+                other => {
+                    c.others.insert(format!("{other}:{words}"));
+                }
+            }
+        }
+        c
+    }
+
+    /// True when `self`, on the phone, already holds everything `saved` would add: the same
+    /// name and every number and email, or, for a contact with neither, every other detail.
+    /// A contact the user gave a new number since the backup is still the same contact.
+    fn covers(&self, saved: &Contact) -> bool {
+        self.name == saved.name
+            && self.numbers.is_superset(&saved.numbers)
+            && self.emails.is_superset(&saved.emails)
+            && (!saved.numbers.is_empty()
+                || !saved.emails.is_empty()
+                || self.others.is_superset(&saved.others))
+    }
+}
+
+/// What makes an item the same as one already on the phone. The phone's own items give the same
+/// key, so restoring twice adds nothing twice.
+pub(super) fn record_key(kind: &str, item: &Value) -> String {
+    let s = |k| str_of(item, k);
+    match kind {
+        "contacts" => {
+            let c = Contact::of(item);
+            let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(",");
+            format!(
+                "{}|{}|{}|{}",
+                c.name,
+                join(&c.numbers),
+                join(&c.emails),
+                join(&c.others)
+            )
+        }
+        "calllog" => format!(
+            "{}|{}|{}",
+            number_key(s("number")),
+            s("date"),
+            s("duration")
+        ),
+        "calendar" => format!("{}|{}|{}", s("title"), s("dtstart"), s("rrule")),
+        "sms" => format!("{}|{}|{}", number_key(s("address")), s("date"), s("body")),
+        // Attachments are not compared: one that was not saved is not put back either.
+        "mms" => {
+            let list = |k: &str| item[k].as_array().map_or(&[][..], Vec::as_slice);
+            let mut people: Vec<String> = list("addresses")
+                .iter()
+                .map(|a| str_of(a, "address"))
+                .filter(|a| !a.is_empty() && *a != "insert-address-token")
+                .map(number_key)
+                .collect();
+            people.sort();
+            people.dedup();
+            let text: Vec<&str> = list("parts")
+                .iter()
+                .filter(|p| p["ct"] == "text/plain")
+                .map(|p| match str_of(p, "text") {
+                    "NULL" => "",
+                    t => t,
+                })
+                .collect();
+            // A restored outbox message is filed as failed; it is still the same message.
+            let box_ = match s("msg_box") {
+                "4" => "5",
+                b => b,
+            };
+            format!(
+                "{}|{box_}|{}|{}",
+                s("date"),
+                people.join(","),
+                text.join("\n")
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// How many different items `saved` holds (the same item saved twice counts once), and those the
+/// phone does not have yet, each once.
+pub(super) fn missing<'a>(
+    kind: &str,
+    saved: &'a [Value],
+    on_phone: &[Value],
+) -> (usize, Vec<&'a Value>) {
+    let present: Box<dyn Fn(&Value) -> bool> = if kind == "contacts" {
+        let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
+        for c in on_phone.iter().map(Contact::of) {
+            by_name.entry(c.name.clone()).or_default().push(c);
+        }
+        Box::new(move |item| {
+            let c = Contact::of(item);
+            by_name
+                .get(&c.name)
+                .is_some_and(|list| list.iter().any(|p| p.covers(&c)))
+        })
+    } else {
+        let keys: HashSet<String> = on_phone.iter().map(|i| record_key(kind, i)).collect();
+        Box::new(move |item| keys.contains(&record_key(kind, item)))
+    };
+    let mut seen = HashSet::new();
+    let mut new = Vec::new();
+    for item in saved {
+        if seen.insert(record_key(kind, item)) && !present(item) {
+            new.push(item);
+        }
+    }
+    (seen.len(), new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PHONE: &str = "vnd.android.cursor.item/phone_v2";
+    const EMAIL: &str = "vnd.android.cursor.item/email_v2";
+    const NAME: &str = "vnd.android.cursor.item/name";
+    const POSTAL: &str = "vnd.android.cursor.item/postal-address_v2";
+    const NOTE: &str = "vnd.android.cursor.item/note";
+
+    /// A backup folder holding `files` in its data folder.
+    fn backup(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("data/mms")).unwrap();
+        for (name, text) in files {
+            fs::write(dir.path().join("data").join(name), text).unwrap();
+        }
+        dir
+    }
+
+    fn list(v: Value) -> Vec<Value> {
+        v.as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn linked_contacts_become_one_with_each_detail_once() {
+        let rows = json!([
+            {"contact_id":"7","raw_contact_id":"1","mimetype":NAME,"display_name":"Ann Lee","data1":"Ann Lee","data2":"Ann","data3":"Lee"},
+            {"contact_id":"7","raw_contact_id":"1","mimetype":PHONE,"display_name":"Ann Lee","data1":"+91 98765 43210","data2":"2","is_primary":"1"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":PHONE,"display_name":"Ann Lee","data1":"+91 98765 43210","data2":"2","is_primary":"1"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":"vnd.android.cursor.item/vnd.com.whatsapp.profile","data1":"x"},
+            {"contact_id":"8","mimetype":EMAIL,"display_name":"bo@x.org","data1":"Bo@X.org"},
+            {"contact_id":"9","mimetype":"vnd.android.cursor.item/group_membership","data1":"3"},
+        ]);
+        let people = contacts(&list(rows));
+        assert_eq!(people.len(), 2, "{people:?}");
+        let ann = people[0]["rows"].as_array().unwrap();
+        assert_eq!(ann.len(), 2, "{ann:?}");
+        assert_eq!(ann[0]["data2"], "Ann");
+        assert!(ann[1].get("raw_contact_id").is_none());
+        // The phone showed Bo by email; that is not a name to put back.
+        assert_eq!(people[1]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(people[1]["rows"][0]["mimetype"], EMAIL);
+    }
+
+    #[test]
+    fn a_contact_the_phone_formats_its_own_way_is_already_there() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"display_name":"Ann  Lee","data1":"098765 43210"},
+            {"contact_id":"1","mimetype":EMAIL,"display_name":"Ann  Lee","data1":"A@B.c"},
+            {"contact_id":"2","mimetype":PHONE,"display_name":"Bo","data1":"1"},
+        ])));
+        // The phone formats the number its own way and has its own ids. It lists data rows, as
+        // the helper sends them.
+        let phone = as_saved(
+            "contacts",
+            list(json!([
+                {"contact_id":"40","mimetype":NAME,"display_name":"Ann Lee","data1":"Ann Lee"},
+                {"contact_id":"40","mimetype":EMAIL,"display_name":"Ann Lee","data1":"a@b.c"},
+                {"contact_id":"40","mimetype":PHONE,"display_name":"Ann Lee","data1":"+91 98765-43210"},
+            ])),
+        );
+        let (_, new) = missing("contacts", &saved, &phone);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0]["name"], "Bo");
+    }
+
+    #[test]
+    fn a_contact_with_no_name_comes_back_once() {
+        let no_name = contacts(&list(json!([
+            {"contact_id":"3","mimetype":PHONE,"display_name":"+1 555 0100","data1":"+1 555 0100"},
+        ])));
+        assert_eq!(
+            no_name[0]["rows"].as_array().unwrap().len(),
+            1,
+            "no name row"
+        );
+        let phone = as_saved(
+            "contacts",
+            list(json!([
+                {"contact_id":"41","mimetype":PHONE,"display_name":"+1 555-0100","data1":"+1 555-0100"},
+            ])),
+        );
+        assert!(missing("contacts", &no_name, &phone).1.is_empty());
+    }
+
+    #[test]
+    fn contacts_with_the_same_name_and_no_number_stay_apart() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":POSTAL,"display_name":"Ann","data1":"1 High St"},
+            {"contact_id":"2","mimetype":POSTAL,"display_name":"Ann","data1":"9 Low Rd"},
+        ])));
+        let phone = as_saved(
+            "contacts",
+            list(
+                json!([{"contact_id":"5","mimetype":POSTAL,"display_name":"Ann","data1":"1 high st"}]),
+            ),
+        );
+        let (count, new) = missing("contacts", &saved, &phone);
+        assert_eq!(count, 2);
+        assert_eq!(new, [&saved[1]]);
+    }
+
+    #[test]
+    fn a_contact_with_only_a_note_does_not_hide_nameless_contacts() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"data1":"555"},
+        ])));
+        let phone = as_saved(
+            "contacts",
+            list(json!([{"contact_id":"5","mimetype":NOTE,"data1":"gate code"}])),
+        );
+        assert_eq!(missing("contacts", &saved, &phone).1.len(), 1);
+    }
+
+    #[test]
+    fn a_contact_given_a_new_number_since_is_still_there() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"display_name":"Ann","data1":"555 1"},
+        ])));
+        let phone = as_saved(
+            "contacts",
+            list(json!([
+                {"contact_id":"5","mimetype":PHONE,"display_name":"Ann","data1":"5551"},
+                {"contact_id":"5","mimetype":PHONE,"display_name":"Ann","data1":"5552"},
+            ])),
+        );
+        assert!(missing("contacts", &saved, &phone).1.is_empty());
+    }
+
+    #[test]
+    fn a_message_on_the_phone_or_saved_twice_is_added_once() {
+        let sms = json!([
+            {"address":"+91 1234567890","date":"5","body":"hi"},
+            {"address":"+91 1234567890","date":"5","body":"hi"},
+            {"address":"1234567890","date":"6","body":"hi"},
+        ]);
+        let on_phone = json!([{"address":"01234567890","date":"5","body":"hi","read":"1"}]);
+        let (saved, new) = missing("sms", sms.as_array().unwrap(), on_phone.as_array().unwrap());
+        assert_eq!(new, [&sms[2]]);
+        assert_eq!(saved, 2, "the same message saved twice counts once");
+    }
+
+    #[test]
+    fn calls_differ_by_their_length() {
+        let calls = json!([{"number":"1","date":"9","duration":"3"},{"number":"1","date":"9","duration":"4"}]);
+        let on_phone = json!([{"number":"1","date":"9","duration":"3","type":"1"}]);
+        let (_, new) = missing(
+            "calllog",
+            calls.as_array().unwrap(),
+            on_phone.as_array().unwrap(),
+        );
+        assert_eq!(new, [&calls[1]]);
+    }
+
+    #[test]
+    fn a_repeating_event_matches_without_its_end() {
+        let events = json!([{"title":"Gym","dtstart":"100","dtend":"200","rrule":"FREQ=WEEKLY"}]);
+        let on_phone =
+            json!([{"title":"Gym","dtstart":"100","duration":"P100S","rrule":"FREQ=WEEKLY"}]);
+        let (_, new) = missing(
+            "calendar",
+            events.as_array().unwrap(),
+            on_phone.as_array().unwrap(),
+        );
+        assert!(new.is_empty());
+    }
+
+    #[test]
+    fn deleted_cancelled_and_single_occurrence_events_stay_out() {
+        let events = json!([
+            {"title":"Gym","dtstart":"100","rrule":"FREQ=WEEKLY","deleted":"0","eventStatus":"1"},
+            {"title":"Gym","dtstart":"700","original_id":"5","eventStatus":"2"},
+            {"title":"Gym","dtstart":"1400","original_sync_id":"abc"},
+            {"title":"Old","dtstart":"9","deleted":"1"},
+            {"title":"Called off","dtstart":"9","eventStatus":"2"},
+            {"title":"Dentist","dtstart":"1"},
+        ]);
+        let kept = live_events(list(events));
+        let titles: Vec<&str> = kept.iter().map(|e| str_of(e, "title")).collect();
+        assert_eq!(titles, ["Gym", "Dentist"]);
+    }
+
+    #[test]
+    fn picture_messages_from_the_same_second_stay_apart() {
+        let m = |from: &str, text: &str| {
+            json!({"date":"100","msg_box":"1","addresses":[{"address":from,"type":"137"},{"address":"insert-address-token","type":"151"}],
+                "parts":[{"ct":"application/smil","cl":"smil.xml","text":"<smil/>"},{"ct":"text/plain","cl":"t.txt","text":text},{"ct":"image/jpeg","cl":"a.jpg","file":"12_a.jpg"}]})
+        };
+        let saved = [m("+91 1", "Look"), m("+91 2", "Look"), m("+91 1", "Again")];
+        assert_eq!(missing("mms", &saved, &[]).1.len(), 3);
+        // The phone lists the same message without the file names the backup gave its parts.
+        let on_phone = json!([{"date":"100","msg_box":"1","sub":"","addresses":[{"address":"+911","type":"137"}],
+            "parts":[{"ct":"text/plain","cl":"t.txt","text":"Look"},{"ct":"image/jpeg","cl":"a.jpg","text":""}]}]);
+        let (_, new) = missing("mms", &saved, on_phone.as_array().unwrap());
+        assert_eq!(new, [&saved[1], &saved[2]]);
+    }
+
+    #[test]
+    fn outbox_and_queued_messages_go_back_as_failed() {
+        let sms = |t: &str| json!({"address":"1","type":t});
+        let types: Vec<Value> = ["1", "2", "4", "5", "6"]
+            .iter()
+            .map(|t| unsendable("sms", &sms(t))["type"].clone())
+            .collect();
+        assert_eq!(types, ["1", "2", "5", "5", "5"]);
+        let mms = json!({"msg_box":"4"});
+        assert_eq!(unsendable("mms", &mms)["msg_box"], "5");
+        // Filed as failed, it is still the message the backup holds.
+        assert_eq!(
+            record_key("mms", &mms),
+            record_key("mms", &unsendable("mms", &mms))
+        );
+    }
+
+    #[test]
+    fn older_backups_restore_from_their_text() {
+        let dir = backup(&[
+            (
+                "contacts.txt",
+                &format!(
+                    "Row: 0 contact_id=3, mimetype={PHONE}, display_name=Ann, Jr, data1=12\nRow: 1 contact_id=3, mimetype={EMAIL}, display_name=Ann, Jr, data1=a@b.c\n"
+                ),
+            ),
+            (
+                "sms.txt",
+                "Row: 0 address=12, date=5, type=1, body=two\nlines\n",
+            ),
+            (
+                "call_log.txt",
+                "Row: 0 number=12, name=NULL, date=5, duration=3, type=2\n",
+            ),
+            (
+                "calendar.txt",
+                "Row: 0 title=Dentist, dtstart=1, dtend=2, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n",
+            ),
+        ]);
+        let root = dir.path();
+        let people = saved_items(root, None, "contacts").unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0]["name"], "Ann, Jr");
+        assert_eq!(people[0]["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            saved_items(root, None, "sms").unwrap(),
+            [json!({"address":"12","date":"5","type":"1","body":"two\nlines"})]
+        );
+        assert_eq!(
+            saved_items(root, None, "calllog").unwrap(),
+            [json!({"number":"12","date":"5","duration":"3","type":"2"})]
+        );
+        assert_eq!(
+            saved_items(root, None, "calendar").unwrap()[0]["title"],
+            "Dentist"
+        );
+        assert!(
+            ["contacts.txt", "call_log.txt", "calendar.txt", "sms.txt"]
+                .iter()
+                .all(|f| has_rows(root, f))
+        );
+    }
+
+    #[test]
+    fn a_kind_the_backup_lacks_is_empty() {
+        let dir = backup(&[]);
+        assert_eq!(saved_items(dir.path(), None, "sms"), Some(Vec::new()));
+        assert!(!has_rows(dir.path(), "sms.txt"));
+    }
+
+    #[test]
+    fn the_helpers_json_wins_while_it_matches_the_text() {
+        let dir = backup(&[
+            ("sms.txt", "Row: 0 address=12, date=5, type=1, body=hi\n"),
+            (
+                "sms.json",
+                r#"[{"address":"12","date":"5","type":"1","body":"hi","read":"1"}]"#,
+            ),
+        ]);
+        assert_eq!(
+            saved_items(dir.path(), None, "sms").unwrap()[0]["read"],
+            "1"
+        );
+    }
+
+    #[test]
+    fn a_stale_json_with_the_same_count_loses_to_the_text() {
+        // An earlier run wrote the JSON; the latest wrote only the text, with a newer number.
+        let dir = backup(&[
+            (
+                "call_log.txt",
+                "Row: 0 number=222, name=NULL, date=5, duration=3, type=2\n",
+            ),
+            (
+                "call_log.json",
+                r#"[{"number":"111","date":"5","duration":"3","type":"2","new":"0"}]"#,
+            ),
+        ]);
+        let calls = saved_items(dir.path(), None, "calllog").unwrap();
+        assert_eq!(
+            calls,
+            [json!({"number":"222","date":"5","duration":"3","type":"2"})]
+        );
+    }
+
+    const MMS: &str = "Row: 0 _id=4, date=100, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=10, mid=4, ct=application/smil, cl=smil.xml, text=<smil/>\nRow: 1 _id=11, mid=4, ct=text/plain, cl=text_0.txt, text=Look\nRow: 2 _id=12, mid=4, ct=image/jpeg, cl=a.jpg, text=NULL\nRow: 3 _id=13, mid=4, ct=image/jpeg, cl=b.jpg, text=NULL\n\nAddresses:\nRow: 0 msg_id=4, address=+911, type=137\nRow: 0 msg_id=4, address=insert-address-token, type=151\n";
+
+    #[test]
+    fn picture_messages_carry_their_people_and_saved_files() {
+        let dir = backup(&[("mms.txt", MMS)]);
+        fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap();
+        assert_eq!(items.len(), 1);
+        let m = &items[0];
+        assert_eq!(
+            (m["date"].as_str(), m["msg_box"].as_str()),
+            (Some("100"), Some("1"))
+        );
+        assert_eq!(m["addresses"].as_array().unwrap().len(), 2);
+        let parts = m["parts"].as_array().unwrap();
+        // b.jpg was not saved, so it cannot come back.
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(parts[2]["file"], "12_a.jpg");
+        assert!(m.get("lost").is_none());
+        assert_eq!(record_key("mms", m), "100|1|911|Look");
+    }
+
+    #[test]
+    fn a_picture_message_with_none_of_its_pictures_saved_is_lost() {
+        let items = mms_items(&HashMap::new(), MMS);
+        assert_eq!(items[0]["lost"], true);
+    }
+
+    #[test]
+    fn a_sealed_attachment_goes_by_its_own_name() {
+        let saved = HashMap::from([("12".to_string(), PathBuf::from("data/mms/12_a.jpg.pbenc"))]);
+        let items = mms_items(&saved, MMS);
+        assert_eq!(items[0]["parts"][2]["file"], "12_a.jpg");
+    }
+}
+
+/// Timing runs: `cargo speed`.
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    #[test]
+    #[ignore = "timing run"]
+    fn twenty_thousand_picture_messages_are_read_fast() {
+        let n = 20_000;
+        let mut text = String::new();
+        for i in 0..n {
+            text += &format!("Row: {i} _id={i}, date={i}, msg_box=1, sub=NULL\n");
+        }
+        text += "\nParts:\n";
+        for i in 0..n * 2 {
+            text += &format!(
+                "Row: {i} _id={i}, mid={}, ct=text/plain, cl=t.txt, text=hi\n",
+                i / 2
+            );
+        }
+        text += "\nAddresses:\n";
+        for i in 0..n {
+            text += &format!("Row: 0 msg_id={i}, address=+91{i}, type=137\n");
+        }
+        let started = std::time::Instant::now();
+        let items = mms_items(&HashMap::new(), &text);
+        assert_eq!(items.len(), n);
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+}

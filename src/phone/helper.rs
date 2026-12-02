@@ -1,11 +1,16 @@
 //! Runs the Android helper app for one job: installed fresh, then removed again.
 //! See docs/android-design.md section 3.2.
+//!
+//! Three layers: installing and removing the helper (`start_with`, `Installed`), the wire
+//! protocol (`Conn`, `hello`, `list_all`, `insert`), and merging its answers into a backup
+//! (`fuller`, `note`, `text_rows`).
 
 use crate::job::stopped;
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run, shell};
+use crate::password::{crypt, hex};
+use crate::phone::adb::{NO_ADB, adb, interrupted, logged, shell};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::fs;
-use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,10 +24,90 @@ const PACKAGE: &str = "org.phonebackup.companion";
 /// The port the helper listens on, on the phone.
 const PORT: u16 = 47621;
 
+/// The protocol version this app speaks; the helper says its own in its hello answer.
+const PROTO: u64 = 1;
+
+/// Why the helper did not give what was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// Stop was pressed while waiting.
+    Stopped,
+    /// The phone did not let the helper read or write this kind.
+    Denied,
+    /// The helper is no longer the phone's messages app, so Android would drop the messages.
+    NotDefaultSms,
+    /// The helper answered with another error, such as `query_failed`.
+    Failed(String),
+    /// No whole answer: the connection ended, the wait ran out or the answer was cut.
+    Lost,
+}
+
+impl Failure {
+    /// The helper's error code in an answer, as a `Failure`.
+    fn from_code(code: &str) -> Self {
+        match code {
+            "permission_denied" => Self::Denied,
+            "not_default_sms" => Self::NotDefaultSms,
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// One open connection: lines are written to `writer` and read through one `reader` that lives
+/// as long as the connection, so nothing read ahead is ever thrown away.
+struct Conn {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Conn {
+    fn new(socket: TcpStream) -> std::io::Result<Self> {
+        Ok(Self {
+            reader: BufReader::new(socket.try_clone()?),
+            writer: socket,
+        })
+    }
+
+    fn timeout(&self, secs: u64) {
+        let _ = self
+            .writer
+            .set_read_timeout(Some(Duration::from_secs(secs)));
+    }
+
+    fn send(&mut self, line: &str) -> Result<(), Failure> {
+        writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
+    }
+
+    /// The next answer line; Lost at the end of the connection, on a timeout or a cut line.
+    fn next(&mut self) -> Result<Value, Failure> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) | Err(_) => Err(Failure::Lost),
+            Ok(_) => serde_json::from_str(&line).map_err(|_| Failure::Lost),
+        }
+    }
+
+    /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
+    /// that came too late are skipped. An error answer becomes its `Failure`.
+    fn reply(&mut self, request: &str, id: &str) -> Result<Value, Failure> {
+        self.send(request)?;
+        loop {
+            let answer = self.next()?;
+            if answer["id"] != id {
+                continue;
+            }
+            if answer["ok"] == false {
+                return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
+            }
+            return Ok(answer);
+        }
+    }
+}
+
 /// An open connection to the helper. Dropping it removes the helper from the phone.
 pub struct Helper {
-    socket: TcpStream,
-    _installed: Installed,
+    conn: RefCell<Conn>,
+    installed: Installed,
 }
 
 /// Removes the helper when dropped, so every way out of a job cleans up. A phone unplugged by then
@@ -52,10 +137,12 @@ impl Drop for Installed {
 
 /// Installs the helper, starts it and connects to it.
 pub fn start(serial: &str) -> Result<Helper, String> {
-    start_with(serial, &token())
+    start_with(serial, &token(), &token())
 }
 
-fn start_with(serial: &str, token: &str) -> Result<Helper, String> {
+/// `start` with the `token` the helper checks and the `proof` it echoes back; only the helper
+/// gets the proof, so an app that took its port first cannot echo it.
+fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> {
     if APK.is_empty() {
         return Err("This copy of the app was built without its phone helper.".into());
     }
@@ -71,17 +158,19 @@ fn start_with(serial: &str, token: &str) -> Result<Helper, String> {
     }
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{token}.apk"));
     fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
-    let mut install = adb();
-    install
-        .args(["-s", serial, "install", "-r", "-g"])
-        .arg(&file);
-    let out = run(install);
+    // Not cut short by Stop: an install takes seconds, and its error words are needed.
+    let out = logged(adb().args(["-s", serial, "install", "-r", "-g"]).arg(&file));
     let _ = fs::remove_file(&file);
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
     }
-    if !String::from_utf8_lossy(&out).contains("Success") {
-        return Err("The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into());
+    let said = out
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+        })
+        .map_err(|_| NO_ADB.to_string())?;
+    if !said.contains("Success") {
+        return Err(install_error(&said));
     }
 
     let sdk = shell(serial, "getprop ro.build.version.sdk");
@@ -89,7 +178,8 @@ fn start_with(serial: &str, token: &str) -> Result<Helper, String> {
         Ok(26..) => "start-foreground-service",
         _ => "startservice",
     };
-    let start = format!("am {am} -n {PACKAGE}/.BridgeService --es token {token}");
+    let start =
+        format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
     let _ = logged(adb().args(["-s", serial, "shell", &start]));
 
     let forward = format!("tcp:{PORT}");
@@ -99,32 +189,55 @@ fn start_with(serial: &str, token: &str) -> Result<Helper, String> {
         .trim()
         .parse()
         .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
+    let socket = hello(installed.port, token, proof)?;
+    let conn = Conn::new(socket)
+        .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
     Ok(Helper {
-        socket: hello(installed.port, token)?,
-        _installed: installed,
+        conn: RefCell::new(conn),
+        installed,
     })
 }
 
-/// 128 bits for the helper to tell this app from other apps on the phone. RandomState's keys come
-/// from the operating system's random source.
-pub(crate) fn token() -> String {
-    let word = || std::collections::hash_map::RandomState::new().hash_one(0u8);
-    format!("{:016x}{:016x}", word(), word())
+/// What to tell the user when the phone refused to install the helper, from adb's words.
+fn install_error(said: &str) -> String {
+    if said.contains("UPDATE_INCOMPATIBLE") || said.contains("VERSION_DOWNGRADE") {
+        "Another copy of Phone Backup Helper is still the messages app on the phone. In the phone's Settings, under Default apps, choose your usual messages app again, then try again.".into()
+    } else if said.contains("INSUFFICIENT_STORAGE") {
+        "The phone is too full to take the helper app. Free up some space on the phone, then try again.".into()
+    } else {
+        "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into()
+    }
 }
 
-/// Connects and proves the token. Retries because the helper needs a moment to start listening;
-/// until then adb accepts the connection and closes it.
-fn hello(port: u16, token: &str) -> Result<TcpStream, String> {
+/// 128 random bits as hex, from the operating system's random source: the token the helper
+/// checks, and the proof it echoes back.
+pub(crate) fn token() -> String {
+    hex(&crypt::random::<16>())
+}
+
+/// Connects and proves the token; the helper proves itself by echoing `proof`. Retries because
+/// the helper needs a moment to start listening; until then adb accepts the connection and
+/// closes it.
+fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     let end = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < end {
+    while Instant::now() < end && !stopped() {
         if let Ok(socket) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
-            if ask(&socket, &request).contains(r#""ok":true"#) {
-                return Ok(socket);
+            if let Ok(answer) = serde_json::from_str::<Value>(&ask(&socket, &request))
+                && answer["ok"] == true
+            {
+                return if answer["proof"] == proof && answer["proto"] == PROTO {
+                    Ok(socket)
+                } else {
+                    Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".into())
+                };
             }
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+    if stopped() {
+        return Err(crate::job::STOPPED.into());
     }
     Err("The helper app on the phone did not answer. Unlock the phone, then try again.".into())
 }
@@ -135,24 +248,6 @@ fn is_sms_app(serial: &str) -> bool {
     let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application";
     logged(adb().args(["-s", serial, "shell", cmd]))
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(PACKAGE))
-}
-
-/// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests that
-/// came too late are skipped. None when the connection ends or the wait runs out.
-fn reply(mut socket: &TcpStream, request: &str, id: &str) -> Option<Value> {
-    writeln!(socket, "{request}").ok()?;
-    let mut lines = BufReader::new(socket);
-    loop {
-        let mut line = String::new();
-        if lines.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        if let Ok(answer) = serde_json::from_str::<Value>(&line)
-            && answer["id"] == id
-        {
-            return Some(answer);
-        }
-    }
 }
 
 /// A new id for each request whose answer can come late.
@@ -168,6 +263,18 @@ fn ask(mut socket: &TcpStream, request: &str) -> String {
         let _ = BufReader::new(socket).read_line(&mut reply);
     }
     reply
+}
+
+/// The phone's messages app now, as the helper sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsRole {
+    /// The helper is the messages app.
+    pub default: bool,
+    /// The name of the app that is, or "" when there is none.
+    pub name: String,
+    /// How the user answered the latest request to make the helper the messages app, as
+    /// "<request id>:granted" or "<request id>:denied"; "" before any answer.
+    pub answer: String,
 }
 
 impl Helper {
@@ -196,54 +303,77 @@ impl Helper {
             ),
             _ => return None,
         };
-        let items = list(&self.socket, kind)?;
+        // An empty list may mean hidden: a phone can answer "nothing" without an error, so the
+        // old method has to confirm it.
+        let items = self.items(kind).ok().filter(|i| !i.is_empty())?;
         let json: Vec<String> = items.iter().map(Value::to_string).collect();
         Some((
             text_rows(&items, keys),
             format!("[\n{}\n]\n", json.join(",\n")),
         ))
     }
-}
 
-impl Helper {
-    /// Everything of one kind on the phone now, even none; None when the list did not arrive whole.
-    pub fn items(&self, kind: &str) -> Option<Vec<Value>> {
-        list_all(&self.socket, kind)
+    /// Everything of one kind on the phone now, even none, or why the whole list did not arrive.
+    pub fn items(&self, kind: &str) -> Result<Vec<Value>, Failure> {
+        list_all(&mut self.conn.borrow_mut(), kind)
     }
 
     /// Adds one batch of items of `kind` (see `batches`) to the phone. Returns how many were
-    /// added and how many failed, or None when the phone did not answer.
-    pub fn insert(&self, kind: &str, items: &[&Value]) -> Option<(usize, usize)> {
+    /// added and how many failed, as the helper counts them.
+    pub fn insert(&self, kind: &str, items: &[&Value]) -> Result<(usize, usize), Failure> {
+        let mut conn = self.conn.borrow_mut();
         // Adding a batch of contacts, or picture messages with videos, can take the phone a while.
-        let _ = self.socket.set_read_timeout(Some(Duration::from_secs(600)));
+        conn.timeout(600);
         let id = next_id("insert");
-        let reply = reply(&self.socket, &insert_request(&id, kind, items), &id)?;
+        let reply = conn.reply(&insert_request(&id, kind, items), &id)?;
         let n = |key: &str| reply[key].as_u64().map(|n| n as usize);
-        Some((n("inserted")?, n("failed")?))
+        n("inserted").zip(n("failed")).ok_or(Failure::Lost)
     }
 
-    /// Whether the helper is the phone's messages app now, and the package and name of the one
-    /// that is. None when the phone did not answer.
-    pub fn sms_role(&self) -> Option<(bool, String, String)> {
-        let _ = self.socket.set_read_timeout(Some(Duration::from_secs(5)));
+    /// The phone's messages app now; None when the phone did not answer.
+    pub fn sms_role(&self) -> Option<SmsRole> {
+        let mut conn = self.conn.borrow_mut();
+        conn.timeout(5);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        let reply = reply(&self.socket, &request, &id)?;
+        let reply = conn.reply(&request, &id).ok()?;
         let s = |key: &str| reply[key].as_str().unwrap_or("").to_string();
-        Some((reply["default"].as_bool()?, s("package"), s("name")))
+        Some(SmsRole {
+            default: reply["default"].as_bool()?,
+            name: s("name"),
+            answer: s("request"),
+        })
     }
 
     /// Opens the helper's screen on the phone to ask to become its messages app for now.
-    pub fn ask_sms_role(&self) {
-        let start = format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true");
-        shell(&self._installed.serial, &start);
+    /// Returns the request's id, which `SmsRole::answer` names once the user has answered.
+    pub fn ask_sms_role(&self) -> String {
+        let ask = next_id("ask");
+        let start =
+            format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}");
+        shell(&self.installed.serial, &start);
+        ask
     }
 
-    /// Opens the phone's default apps screen, where the user picks the messages app.
+    /// Opens the helper's screen on the phone, which asks for the permissions it needs.
+    pub fn ask_permissions(&self) {
+        let start = format!("am start -n {PACKAGE}/.MainActivity");
+        shell(&self.installed.serial, &start);
+    }
+
+    /// Opens the phone's default apps screen, where the user picks the messages app; the
+    /// Settings app on phones too old to have that screen.
     /// Not killed by Stop: after a Stop the user still has to switch back.
     pub fn open_default_apps(&self) {
-        let start = "am start -a android.settings.MANAGE_DEFAULT_APPS_SETTINGS";
-        let _ = logged(adb().args(["-s", &self._installed.serial, "shell", start]));
+        let serial = &self.installed.serial;
+        let open = |action: &str| {
+            let start = format!("am start -a {action}");
+            logged(adb().args(["-s", serial, "shell", &start]))
+                .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Error"))
+        };
+        if !open("android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
+            open("android.settings.SETTINGS");
+        }
     }
 
     /// Where on the phone pushed files wait for the helper to read them.
@@ -253,7 +383,7 @@ impl Helper {
 
     /// Leaves the helper on the phone after this job.
     pub fn keep(&mut self) {
-        self._installed.keep = true;
+        self.installed.keep = true;
     }
 }
 
@@ -320,40 +450,40 @@ pub fn note(file: &str, old: &str, out: &str, saved: bool, why: Option<&str>) ->
     }
 }
 
-/// Reads one list to its end line, whose count must match. None on an error, Stop, a cut or an
-/// empty list: a phone can hide data by answering "nothing" without an error, so the old method
-/// has to confirm it.
-fn list(socket: &TcpStream, kind: &str) -> Option<Vec<Value>> {
-    list_all(socket, kind).filter(|items| !items.is_empty())
-}
-
-/// `list`, empty lists included. The id keeps late lines of an earlier list out of this one.
-fn list_all(mut socket: &TcpStream, kind: &str) -> Option<Vec<Value>> {
+/// Reads one list to its end line, whose count must match. Its own id keeps late lines of an
+/// earlier list out of this one.
+fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
     // A big list takes the phone a while to start sending.
-    socket
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .ok()?;
-    writeln!(socket, r#"{{"id":"{kind}","op":"list","kind":"{kind}"}}"#).ok()?;
-    let mut lines = BufReader::new(socket);
+    conn.timeout(60);
+    let id = next_id("list");
+    conn.send(&format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#))?;
     let mut items = Vec::new();
-    let mut line = String::new();
-    while !stopped() {
-        line.clear();
-        lines.read_line(&mut line).ok()?;
-        let mut reply: Value = serde_json::from_str(&line).ok()?;
-        if reply["id"] != kind {
-            return None;
+    loop {
+        if stopped() {
+            return Err(Failure::Stopped);
         }
-        if reply["end"] == true {
-            return (reply["count"] == items.len()).then_some(items);
+        let mut answer = conn.next()?;
+        if answer["id"] != id.as_str() {
+            continue;
         }
-        items.push(reply.get_mut("item")?.take());
+        if answer["ok"] == false {
+            return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
+        }
+        if answer["end"] == true {
+            return match answer["count"] == items.len() {
+                true => Ok(items),
+                false => Err(Failure::Lost),
+            };
+        }
+        match answer.get_mut("item") {
+            Some(item) => items.push(item.take()),
+            None => return Err(Failure::Lost),
+        }
     }
-    None
 }
 
 /// The helper's rows in the text form `content query` prints.
-fn text_rows(items: &[Value], keys: &[&str]) -> String {
+pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
     let mut out = String::new();
     for (n, item) in items.iter().enumerate() {
         let fields: Vec<String> = keys
@@ -368,179 +498,170 @@ fn text_rows(items: &[Value], keys: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
-    /// The helper's safety rules, against a real phone or emulator. Needs the helper built first.
-    /// Run with `PB_E2E_SERIAL=emulator-5554 cargo test e2e_helper -- --ignored`.
-    #[test]
-    #[ignore]
-    fn e2e_helper_session() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let shell = |cmd: &str| {
-            let out = logged(adb().args(["-s", &serial, "shell", cmd])).unwrap();
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        };
-        let token = token();
-        let Helper {
-            socket,
-            _installed: installed,
-        } = start_with(&serial, &token).unwrap();
-        let port = installed.port;
-        assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
-        // The helper serves one connection at a time.
-        drop(socket);
-        let connect = || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            socket
-        };
-
-        let wrong = connect();
-        let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#);
-        assert!(refused.contains("bad_token"), "{refused}");
-        drop(wrong);
-
-        // Past the line limit the connection closes and the service stays up.
-        let long = connect();
-        assert_eq!(ask(&long, &"x".repeat(70_000)), "");
-        drop(long);
-
-        let right = hello(port, &token).unwrap();
-        let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#);
-        assert!(reply.contains("unknown_op"), "{reply}");
-
-        // Every contact comes as one line, then a last line with the count.
-        let mut lines = BufReader::new(&right);
-        writeln!(&right, r#"{{"id":3,"op":"list","kind":"contacts"}}"#).unwrap();
-        let mut items = 0;
-        let count = loop {
-            let mut line = String::new();
-            lines.read_line(&mut line).unwrap();
-            if line.contains(r#""end":true"#) {
-                break line;
+    /// A fake helper on this computer, listening on the returned port. It answers each request
+    /// line with the next of `answers` (each may hold several lines; `@ID` stands for the
+    /// request's own id), then hangs up.
+    fn fake_port(answers: Vec<String>) -> u16 {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (phone, _) = server.accept().unwrap();
+            let mut requests = BufReader::new(phone.try_clone().unwrap());
+            let mut phone = phone;
+            for answer in answers {
+                let mut request = String::new();
+                if requests.read_line(&mut request).unwrap_or(0) == 0 {
+                    return;
+                }
+                let id = serde_json::from_str::<Value>(&request)
+                    .ok()
+                    .and_then(|r| r["id"].as_str().map(String::from))
+                    .unwrap_or_default();
+                phone
+                    .write_all(answer.replace("@ID", &id).as_bytes())
+                    .unwrap();
             }
-            assert!(line.contains(r#""item":"#), "{line}");
-            items += 1;
-        };
-        assert!(count.contains(&format!(r#""count":{items}"#)), "{count}");
-
-        let bye = ask(&right, r#"{"id":4,"op":"bye"}"#);
-        assert!(bye.contains(r#""ok":true"#), "{bye}");
-        std::thread::sleep(Duration::from_secs(1));
-        let services = shell(&format!("dumpsys activity services {PACKAGE}"));
-        assert!(!services.contains("BridgeService"), "{services}");
-
-        drop(installed);
-        assert_eq!(shell(&format!("pm list packages {PACKAGE}")), "");
-        let forwards = logged(adb().args(["-s", &serial, "forward", "--list"])).unwrap();
-        let forwards = String::from_utf8_lossy(&forwards.stdout).into_owned();
-        assert!(!forwards.contains(&format!("tcp:{port} ")), "{forwards}");
+        });
+        port
     }
 
-    /// What the helper reads must match what the old method reads, where a phone allows both.
-    #[test]
-    #[ignore]
-    fn e2e_helper_contacts_match_the_old_method() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let old = shell(
-            &serial,
-            "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
-        );
-        let (text, json) = start(&serial).unwrap().read("contacts.txt").unwrap();
-        assert!(!crate::export::people(&old).is_empty());
-        // The two methods may list a contact's fields in a different order.
-        let sorted = |rows: &str| {
-            let mut people = crate::export::people(rows);
-            people.iter_mut().for_each(|p| p.1.sort());
-            people
-        };
-        assert_eq!(sorted(&text), sorted(&old));
-        let items: Vec<Value> = serde_json::from_str(&json).unwrap();
-        // The old method folds linked copies of a contact into one row; the helper keeps each.
-        assert!(items.len() >= old.matches("Row: ").count());
+    /// A connection to a fake helper that gives `answers`.
+    fn fake(answers: &[&str]) -> Conn {
+        let port = fake_port(answers.iter().map(|a| a.to_string()).collect());
+        Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap()
     }
 
-    /// The seed's incoming message reaches the helper. Android may hide its shell-written one from
-    /// the helper; the backup must keep that one anyway. Emulator only: see docs/e2e-seed.sh.
-    #[test]
-    #[ignore]
-    fn e2e_helper_messages_lose_nothing() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let old = shell(
-            &serial,
-            "content query --uri content://sms --projection address:date:type:body",
-        );
-        let (text, json) = start(&serial).unwrap().read("sms.txt").unwrap();
-        let keys = ["address", "date", "type", "body"];
-        let old_rows = crate::export::rows(&old, &keys);
-        let rows = crate::export::rows(&text, &keys);
-        assert!(rows.iter().any(|m| m[3] == "E2E incoming"), "{text}");
-        assert!(rows.iter().all(|m| old_rows.contains(m)), "{text}\n{old}");
-        let items: Vec<Value> = serde_json::from_str(&json).unwrap();
-        assert_eq!(items.len(), rows.len());
-
-        let (kept, _) = fuller(old, Some((text, json)));
-        assert!(kept.contains("E2E hello, 日本"), "{kept}");
-        assert!(kept.contains("E2E incoming"), "{kept}");
+    fn list_from(sent: &str) -> Result<Vec<Value>, Failure> {
+        list_all(&mut fake(&[sent]), "contacts")
     }
 
-    /// What the helper reads must match what the old method reads, where a phone allows both.
+    const TWO: &str =
+        "{\"id\":\"@ID\",\"item\":{\"a\":\"1\"}}\n{\"id\":\"@ID\",\"item\":{\"a\":\"2\"}}\n";
+
     #[test]
-    #[ignore]
-    fn e2e_helper_calls_match_the_old_method() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let old = shell(
-            &serial,
-            "content query --uri content://call_log/calls --projection number:name:date:duration:type",
+    fn a_whole_list_arrives() {
+        let whole = format!("{TWO}{{\"id\":\"@ID\",\"end\":true,\"count\":2}}\n");
+        assert_eq!(list_from(&whole).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_list_is_still_a_list() {
+        let empty = "{\"id\":\"@ID\",\"end\":true,\"count\":0}\n";
+        assert_eq!(list_from(empty), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_list_shorter_than_its_count_is_lost() {
+        let short = format!("{TWO}{{\"id\":\"@ID\",\"end\":true,\"count\":3}}\n");
+        assert_eq!(list_from(&short), Err(Failure::Lost));
+    }
+
+    #[test]
+    fn a_list_without_its_end_line_is_lost() {
+        assert_eq!(list_from(TWO), Err(Failure::Lost));
+    }
+
+    #[test]
+    fn a_list_cut_mid_line_is_lost() {
+        assert_eq!(
+            list_from("{\"id\":\"@ID\",\"item\":{\"a\":\"1"),
+            Err(Failure::Lost)
         );
-        let (text, json) = start(&serial).unwrap().read("call_log.txt").unwrap();
-        let sorted = |rows: &str| {
-            let mut calls =
-                crate::export::rows(rows, &["number", "name", "date", "duration", "type"]);
-            calls.sort();
-            calls
-        };
-        assert_eq!(sorted(&text), sorted(&old));
+    }
+
+    #[test]
+    fn a_refused_list_says_permission_was_denied() {
+        let denied = "{\"id\":\"@ID\",\"ok\":false,\"error\":\"permission_denied\"}\n";
+        assert_eq!(list_from(denied), Err(Failure::Denied));
+    }
+
+    #[test]
+    fn a_failed_query_keeps_its_error_code() {
+        let failed = "{\"id\":\"@ID\",\"ok\":false,\"error\":\"query_failed\"}\n";
+        assert_eq!(
+            list_from(failed),
+            Err(Failure::Failed("query_failed".into()))
+        );
+    }
+
+    #[test]
+    fn lines_of_an_earlier_list_are_not_counted() {
+        let late = "{\"id\":\"list-old\",\"item\":{}}\n{\"id\":\"@ID\",\"end\":true,\"count\":0}\n";
+        assert_eq!(list_from(late), Ok(Vec::new()));
+    }
+
+    /// An answer that came too late for its request must not be read as the next one's.
+    #[test]
+    fn late_answers_are_skipped() {
+        let late = r#"{"id":"insert-0","ok":true,"inserted":200,"failed":0}"#;
+        let answer = format!("{late}\n{{\"id\":\"@ID\",\"ok\":true,\"default\":false}}\n");
+        let mut conn = fake(&[&answer]);
+        let id = next_id("sms_role");
+        let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
+        assert_eq!(conn.reply(&request, &id).unwrap()["default"], false);
+    }
+
+    #[test]
+    fn an_error_answer_to_an_insert_is_its_failure() {
+        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"unknown_kind\"}\n"]);
+        let id = next_id("insert");
+        let request = insert_request(&id, "x", &[]);
+        assert_eq!(
+            conn.reply(&request, &id),
+            Err(Failure::Failed("unknown_kind".into()))
+        );
+    }
+
+    #[test]
+    fn an_insert_refused_for_not_being_the_messages_app_says_so() {
+        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"not_default_sms\"}\n"]);
+        let id = next_id("insert");
+        let request = insert_request(&id, "sms", &[]);
+        assert_eq!(conn.reply(&request, &id), Err(Failure::NotDefaultSms));
+    }
+
+    fn hello_answer(answer: &str) -> Result<TcpStream, String> {
+        hello(fake_port(vec![format!("{answer}\n")]), "t", "p")
+    }
+
+    #[test]
+    fn the_helper_proves_itself_with_the_proof() {
+        assert!(hello_answer(r#"{"id":1,"ok":true,"proto":1,"proof":"p"}"#).is_ok());
+    }
+
+    #[test]
+    fn an_app_that_answers_without_the_proof_is_not_trusted() {
+        let squatter = hello_answer(r#"{"id":1,"ok":true}"#).unwrap_err();
         assert!(
-            sorted(&text).iter().any(|c| c[1] == "E2E, caller"),
-            "{text}"
+            squatter.starts_with("Another app on the phone"),
+            "{squatter}"
         );
-        let items: Vec<Value> = serde_json::from_str(&json).unwrap();
-        assert_eq!(items.len(), sorted(&text).len());
     }
 
-    /// What the helper reads must match what the old method reads, where a phone allows both.
     #[test]
-    #[ignore]
-    fn e2e_helper_calendar_matches_the_old_method() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let old = shell(
-            &serial,
-            "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
-        );
-        let (text, json) = start(&serial).unwrap().read("calendar.txt").unwrap();
-        let sorted = |rows: &str| {
-            let keys = [
-                "title",
-                "dtstart",
-                "dtend",
-                "allDay",
-                "eventLocation",
-                "description",
-                "rrule",
-            ];
-            let mut events = crate::export::rows(rows, &keys);
-            events.sort();
-            events
-        };
-        assert_eq!(sorted(&text), sorted(&old));
-        assert!(
-            sorted(&text).iter().any(|e| e[0] == "E2E dentist"),
-            "{text}"
-        );
-        let items: Vec<Value> = serde_json::from_str(&json).unwrap();
-        assert_eq!(items.len(), sorted(&text).len());
+    fn a_helper_of_another_protocol_is_not_trusted() {
+        assert!(hello_answer(r#"{"id":1,"ok":true,"proto":2,"proof":"p"}"#).is_err());
+    }
+
+    #[test]
+    fn install_errors_say_what_to_do() {
+        let kept = install_error("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package ...]");
+        assert!(kept.contains("Default apps"), "{kept}");
+        let newer = install_error("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]");
+        assert_eq!(newer, kept);
+        let full = install_error("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]");
+        assert!(full.contains("too full"), "{full}");
+        let blocked = install_error("Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled]");
+        assert!(blocked.contains("Install via USB"), "{blocked}");
+    }
+
+    #[test]
+    fn tokens_are_128_bits_of_hex() {
+        let t = token();
+        assert_eq!(t.len(), 32);
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "{t}");
     }
 
     #[test]
@@ -570,6 +691,8 @@ mod tests {
         let refused = "Error: permission denied\n";
         let hidden = note("sms.txt", refused, row, true, None).unwrap();
         assert!(hidden.starts_with("Some messages may be missing"));
+        // A phone with no messages looks the same as one that hides them all. It is only a
+        // note: a phone-to-phone move does not stop for it.
         assert_eq!(note("sms.txt", none, none, true, None), Some(hidden));
         assert_eq!(note("sms.txt", row, row, true, None), None);
         assert_eq!(note("sms.txt", refused, refused, false, None), None);
@@ -581,48 +704,6 @@ mod tests {
         }
         assert_eq!(note("contacts.txt", row, row, true, why), None);
         assert_eq!(note("mms.txt", refused, refused, false, why), None);
-    }
-
-    /// A list from a fake helper that sends these lines and then hangs up.
-    fn list_from(sent: &'static str) -> Option<Vec<Value>> {
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        std::thread::spawn(move || {
-            let (mut phone, _) = server.accept().unwrap();
-            // Hanging up with the request unread would throw away what was sent.
-            BufReader::new(&phone)
-                .read_line(&mut String::new())
-                .unwrap();
-            phone.write_all(sent.as_bytes()).unwrap();
-        });
-        list(&client, "contacts")
-    }
-
-    #[test]
-    fn only_a_whole_list_counts() {
-        let two = "{\"id\":\"contacts\",\"item\":{\"a\":\"1\"}}\n{\"id\":\"contacts\",\"item\":{\"a\":\"2\"}}\n";
-        let whole = format!("{two}{{\"id\":\"contacts\",\"end\":true,\"count\":2}}\n");
-        assert_eq!(list_from(whole.leak()).unwrap().len(), 2);
-        let short = format!("{two}{{\"id\":\"contacts\",\"end\":true,\"count\":3}}\n");
-        assert!(list_from(short.leak()).is_none());
-        assert!(list_from(two).is_none(), "no end line");
-        assert!(
-            list_from("{\"id\":\"contacts\",\"ok\":false,\"error\":\"permission_denied\"}\n")
-                .is_none()
-        );
-        assert!(
-            list_from("{\"id\":\"contacts\",\"item\":{\"a\":\"1").is_none(),
-            "cut mid-line"
-        );
-        assert!(
-            list_from("{\"id\":\"contacts\",\"end\":true,\"count\":0}\n").is_none(),
-            "empty may mean hidden"
-        );
-        assert!(
-            list_from("{\"id\":\"sms\",\"item\":{}}\n{\"id\":\"sms\",\"end\":true,\"count\":1}\n")
-                .is_none(),
-            "another list's lines"
-        );
     }
 
     #[test]
@@ -688,30 +769,173 @@ mod tests {
         assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [20, 20, 5]);
     }
 
-    /// An answer that came too late for its request must not be read as the next one's.
-    #[test]
-    fn late_answers_are_skipped() {
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
-        std::thread::spawn(move || {
-            let (mut phone, _) = server.accept().unwrap();
-            let mut request = String::new();
-            BufReader::new(&phone).read_line(&mut request).unwrap();
-            let id: Value = serde_json::from_str(&request).unwrap();
-            let id = id["id"].as_str().unwrap().to_string();
-            let late = r#"{"id":"insert-0","ok":true,"inserted":200,"failed":0}"#;
-            let answer = format!(r#"{{"id":"{id}","ok":true,"default":false}}"#);
-            writeln!(phone, "{late}\n{answer}").unwrap();
-        });
-        let id = next_id("sms_role");
-        let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        let answer = reply(&client, &request, &id).unwrap();
-        assert_eq!(answer["default"], false);
-    }
+    /// Against a real phone or emulator, with the helper built first. They install and remove
+    /// the helper and read the phone's own data; they change nothing else on it.
+    mod on_phone {
+        use super::*;
 
-    #[test]
-    fn tokens_are_long_and_differ() {
-        assert_eq!(token().len(), 32);
-        assert_ne!(token(), token());
+        fn serial() -> String {
+            std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn helper_session_keeps_its_safety_rules() {
+            let serial = serial();
+            let shell = |cmd: &str| {
+                let out = logged(adb().args(["-s", &serial, "shell", cmd])).unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let (token, proof) = (token(), token());
+            let Helper { conn, installed } = start_with(&serial, &token, &proof).unwrap();
+            let port = installed.port;
+            assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
+            // The helper serves one connection at a time.
+            drop(conn);
+            let connect = || {
+                let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+            };
+
+            let wrong = connect();
+            let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#);
+            assert!(refused.contains("bad_token"), "{refused}");
+            assert!(!refused.contains(&proof), "{refused}");
+            drop(wrong);
+
+            // Past the line limit the connection closes and the service stays up.
+            let long = connect();
+            assert_eq!(ask(&long, &"x".repeat(70_000)), "");
+            drop(long);
+
+            let right = hello(port, &token, &proof).unwrap();
+            let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#);
+            assert!(reply.contains("unknown_op"), "{reply}");
+
+            // Every contact comes as one line, then a last line with the count.
+            let mut conn = Conn::new(right).unwrap();
+            assert!(list_all(&mut conn, "contacts").is_ok());
+
+            let bye = conn.reply(r#"{"id":"bye-1","op":"bye"}"#, "bye-1");
+            assert!(bye.is_ok(), "{bye:?}");
+            std::thread::sleep(Duration::from_secs(1));
+            let services = shell(&format!("dumpsys activity services {PACKAGE}"));
+            assert!(!services.contains("BridgeService"), "{services}");
+
+            drop(installed);
+            assert_eq!(shell(&format!("pm list packages {PACKAGE}")), "");
+            let forwards = logged(adb().args(["-s", &serial, "forward", "--list"])).unwrap();
+            let forwards = String::from_utf8_lossy(&forwards.stdout).into_owned();
+            assert!(!forwards.contains(&format!("tcp:{port} ")), "{forwards}");
+        }
+
+        /// What the helper reads must match what the old method reads, where a phone allows both.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn helper_contacts_match_the_old_method() {
+            let serial = serial();
+            let old = shell(
+                &serial,
+                "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
+            );
+            let (text, json) = start(&serial).unwrap().read("contacts.txt").unwrap();
+            assert!(!crate::export::people(&old).is_empty());
+            // The two methods may list a contact's fields in a different order.
+            let sorted = |rows: &str| {
+                let mut people = crate::export::people(rows);
+                people.iter_mut().for_each(|p| p.1.sort());
+                people
+            };
+            assert_eq!(sorted(&text), sorted(&old));
+            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
+            // The old method folds linked copies of a contact into one row; the helper keeps each.
+            assert!(items.len() >= old.matches("Row: ").count());
+        }
+
+        /// The seed's incoming message reaches the helper. Android may hide its shell-written one
+        /// from the helper; the backup must keep that one anyway. Emulator only: see
+        /// docs/e2e-seed.sh.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn helper_messages_lose_nothing() {
+            let serial = serial();
+            let old = shell(
+                &serial,
+                "content query --uri content://sms --projection address:date:type:body",
+            );
+            let (text, json) = start(&serial).unwrap().read("sms.txt").unwrap();
+            let keys = ["address", "date", "type", "body"];
+            let old_rows = crate::export::rows(&old, &keys);
+            let rows = crate::export::rows(&text, &keys);
+            assert!(rows.iter().any(|m| m[3] == "E2E incoming"), "{text}");
+            assert!(rows.iter().all(|m| old_rows.contains(m)), "{text}\n{old}");
+            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
+            assert_eq!(items.len(), rows.len());
+
+            let (kept, _) = fuller(old, Some((text, json)));
+            assert!(kept.contains("E2E hello, 日本"), "{kept}");
+            assert!(kept.contains("E2E incoming"), "{kept}");
+        }
+
+        /// What the helper reads must match what the old method reads, where a phone allows both.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn helper_calls_match_the_old_method() {
+            let serial = serial();
+            let old = shell(
+                &serial,
+                "content query --uri content://call_log/calls --projection number:name:date:duration:type",
+            );
+            let (text, json) = start(&serial).unwrap().read("call_log.txt").unwrap();
+            let sorted = |rows: &str| {
+                let mut calls =
+                    crate::export::rows(rows, &["number", "name", "date", "duration", "type"]);
+                calls.sort();
+                calls
+            };
+            assert_eq!(sorted(&text), sorted(&old));
+            assert!(
+                sorted(&text).iter().any(|c| c[1] == "E2E, caller"),
+                "{text}"
+            );
+            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
+            assert_eq!(items.len(), sorted(&text).len());
+        }
+
+        /// What the helper reads must match what the old method reads, where a phone allows both.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn helper_calendar_matches_the_old_method() {
+            let serial = serial();
+            let old = shell(
+                &serial,
+                "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
+            );
+            let (text, json) = start(&serial).unwrap().read("calendar.txt").unwrap();
+            let sorted = |rows: &str| {
+                let keys = [
+                    "title",
+                    "dtstart",
+                    "dtend",
+                    "allDay",
+                    "eventLocation",
+                    "description",
+                    "rrule",
+                ];
+                let mut events = crate::export::rows(rows, &keys);
+                events.sort();
+                events
+            };
+            assert_eq!(sorted(&text), sorted(&old));
+            assert!(
+                sorted(&text).iter().any(|e| e[0] == "E2E dentist"),
+                "{text}"
+            );
+            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
+            assert_eq!(items.len(), sorted(&text).len());
+        }
     }
 }

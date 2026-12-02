@@ -1,0 +1,149 @@
+//! Temporary folders for plain copies of files on their way to the phone: opened sealed files,
+//! and files whose path is too long for adb.exe. Each is deleted when dropped; folders left by a
+//! crash or a killed app are deleted by a later restore once they are a day old.
+
+use crate::backup::too_long;
+use crate::store::{copy_plain, is_sealed};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Start of every scratch folder's name in the temp folder.
+const PREFIX: &str = "phone-backup-push-";
+
+/// A folder older than this was left by an app that did not end cleanly: no restore waits a
+/// day between two batches.
+const STALE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A temporary folder, deleted with everything in it when dropped.
+#[derive(Debug)]
+pub(super) struct Scratch {
+    dir: PathBuf,
+    next: usize,
+}
+
+impl Scratch {
+    /// A new, empty folder in the system's temp folder. Old ones left behind are removed first.
+    pub(super) fn new() -> std::io::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(temp: &Path) -> std::io::Result<Self> {
+        sweep(temp, SystemTime::now());
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = temp.join(format!("{PREFIX}{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir, next: 0 })
+    }
+
+    /// A new empty sub-folder, for one batch of files that must keep their own names.
+    pub(super) fn batch(&mut self) -> std::io::Result<PathBuf> {
+        self.next += 1;
+        let dir = self.dir.join(self.next.to_string());
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// The file to push for `local`: `local` itself, or a plain copy named `name` in `into`
+    /// when it is sealed or its path is too long for adb.exe. The copy gets `mtime` (Unix
+    /// seconds) as its time, so the phone shows the file's own date, not today's. Fails when
+    /// a copy is needed and there is no folder for it.
+    pub(super) fn pushable(
+        local: &Path,
+        name: &str,
+        mtime: i64,
+        into: Option<&Path>,
+    ) -> std::io::Result<PathBuf> {
+        if !is_sealed(local) && !too_long(local) {
+            return Ok(local.to_path_buf());
+        }
+        let into = into.ok_or(std::io::ErrorKind::NotFound)?;
+        let copy = into.join(name);
+        if is_sealed(local) {
+            copy_plain(local, &copy, None)?;
+        } else {
+            fs::copy(local, &copy)?;
+        }
+        if mtime > 0 {
+            let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
+            fs::File::options()
+                .write(true)
+                .open(&copy)?
+                .set_modified(when)?;
+        }
+        Ok(copy)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Removes scratch folders in `temp` not changed for a day before `now`.
+fn sweep(temp: &Path, now: SystemTime) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STALE));
+        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
+        if ours && old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scratch_folder_is_deleted_when_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        fs::write(scratch.batch().unwrap().join("a"), "x").unwrap();
+        drop(scratch);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    fn names(temp: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(temp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn folders_left_a_day_ago_are_swept() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["phone-backup-push-1-1", "other"] {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        sweep(temp.path(), SystemTime::now() + 2 * STALE);
+        assert_eq!(names(temp.path()), ["other"]);
+    }
+
+    #[test]
+    fn a_folder_in_use_today_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("phone-backup-push-1-1")).unwrap();
+        sweep(temp.path(), SystemTime::now());
+        assert_eq!(names(temp.path()), ["phone-backup-push-1-1"]);
+    }
+
+    #[test]
+    fn a_plain_short_file_is_pushed_as_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("a.jpg");
+        fs::write(&file, "x").unwrap();
+        let at = Scratch::pushable(&file, "a.jpg", 0, None).unwrap();
+        assert_eq!(at, file);
+    }
+}

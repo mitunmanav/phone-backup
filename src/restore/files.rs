@@ -1,39 +1,73 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
-use crate::backup::{Job, Pick, RESTORE_REPORT, rel, renamed, save_report, too_long};
+use crate::backup::{CHECKSUMS, Job, Pick, RESTORE_REPORT, read_sums, rel, renamed, save_report};
+use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold, stopped};
-use crate::library::as_of;
+use crate::library::{HISTORY, as_of};
 use crate::password::locked;
 use crate::phone::{DISCONNECTED, adb, connected, run, sh_quote, shell, shell_each};
-use crate::restore::apps::restore_apps;
+use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
-use crate::store::{copy_plain, is_sealed, plain_path, plain_size, root_of};
-use crate::words::{files, or_list, size, were};
-use std::collections::{BTreeMap, HashSet};
+use crate::restore::scratch::Scratch;
+use crate::store::{is_sealed, plain_path, plain_size, root_of};
+use crate::words::{count, files, or_list, size, were};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// Files saved in a backup folder and the phone path each goes back to: `files` goes to
-/// /sdcard, `sdcard_<card>` to that SD card when the phone has it. Also returns the cards the
-/// phone lacks. App folders (Android/data, Android/obb) are left out: the apps own those.
-/// `volumes` lists the phone's cards (`ls /storage`); None keeps every card.
-pub fn saved_files(
-    folder: &Path,
-    volumes: Option<&str>,
-) -> Result<(Vec<Job>, Vec<String>), String> {
-    // The `files` folder itself works as well as the phone's folder.
-    let folder = if folder.file_name().is_some_and(|n| n == "files") {
+/// What a backup folder holds to restore, and what it holds but cannot put back.
+#[derive(Default)]
+struct Scan {
+    /// Each file and the phone path it goes back to, in phone-path order.
+    jobs: Vec<Job>,
+    /// SD cards the phone lacks, each with how many files the backup holds for it.
+    missing: Vec<(String, usize)>,
+    /// Phone paths from `renamed.txt` that are not safe to write to.
+    unsafe_names: Vec<String>,
+    /// Folders and files in the backup that could not be read.
+    unreadable: usize,
+    /// Links and junctions in the backup, left alone: they could lead anywhere on this computer.
+    links: usize,
+}
+
+/// The backup folder for `folder`: the `files` folder itself works as well as its parent.
+fn backup_root(folder: &Path) -> &Path {
+    if folder.file_name().is_some_and(|n| n == "files") {
         folder.parent().unwrap_or(folder)
     } else {
         folder
-    };
+    }
+}
+
+/// App folders (Android/data, Android/obb) are left out: the apps own those.
+fn app_folder(rel: &str) -> bool {
+    matches!(rel.to_lowercase().as_str(), "android/data" | "android/obb")
+}
+
+/// Unix seconds of the file's last change, or 0 when unknown.
+fn mtime_of(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The files saved in a backup folder and the phone path each goes back to: `files` goes to
+/// /sdcard, `sdcard_<card>` to that SD card when the phone has it. `volumes` lists the phone's
+/// cards (`ls /storage`); None keeps every card.
+fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
+    let folder = backup_root(folder);
+    let mut out = Scan::default();
     let mut roots = Vec::new();
-    let mut missing = Vec::new();
     for entry in fs::read_dir(folder)
         .map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
         .flatten()
     {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == "files" {
             roots.push((entry.path(), "/sdcard".to_string()));
@@ -41,70 +75,67 @@ pub fn saved_files(
             if volumes.is_none_or(|v| v.split_whitespace().any(|v| v == card)) {
                 roots.push((entry.path(), format!("/storage/{card}")));
             } else {
-                missing.push(card.to_string());
+                let held = walk(&entry.path(), app_folder).files.len();
+                out.missing.push((card.to_string(), held));
             }
         }
     }
-    if roots.is_empty() {
-        return Err("This folder has no saved files. Choose the phone's backup folder, the one that holds the files folder.".into());
+    if roots.is_empty() && out.missing.is_empty() {
+        return Err(format!(
+            "{NO_FILES} Choose the phone's backup folder, the one that holds the files folder."
+        ));
     }
+    out.missing.sort();
     let renamed = renamed(folder);
-    let mut jobs = Vec::new();
     for (local_root, remote_root) in roots {
-        let mut stack = vec![local_root.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let Ok(meta) = entry.metadata() else { continue };
-                let rel = path
-                    .strip_prefix(&local_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let lower = rel.to_lowercase();
-                if lower == "android/data" || lower == "android/obb" {
-                    continue;
-                }
-                if meta.is_dir() {
-                    stack.push(path);
-                } else {
-                    // A sealed file goes back under its own name and size.
-                    let plain = plain_path(&path);
-                    let Some(len) = plain_size(&path, meta.len()) else {
-                        continue;
-                    };
-                    let rel = plain
-                        .strip_prefix(&local_root)
-                        .unwrap_or(&plain)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let key = plain
-                        .strip_prefix(folder)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let remote = renamed
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{remote_root}/{rel}"));
-                    validate_restore_destination(&remote_root, &remote)?;
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64);
-                    jobs.push(Job {
-                        remote,
-                        size: len,
-                        mtime,
-                        local: path,
-                    });
-                }
+        let found = walk(&local_root, app_folder);
+        out.unreadable += found.errors.len();
+        out.links += found.links.len();
+        let top = rel(folder, &local_root);
+        for f in found.files {
+            // A sealed file goes back under its own name and size.
+            let Some(len) = plain_size(&f.path, f.len) else {
+                out.unreadable += 1;
+                continue;
+            };
+            let plain_rel = f
+                .rel
+                .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
+                .unwrap_or(&f.rel);
+            let remote = renamed
+                .get(&format!("{top}/{plain_rel}"))
+                .cloned()
+                .unwrap_or_else(|| format!("{remote_root}/{plain_rel}"));
+            if validate_restore_destination(&remote_root, &remote).is_err() {
+                out.unsafe_names.push(remote);
+                continue;
             }
+            out.jobs.push(Job {
+                remote,
+                size: len,
+                mtime: mtime_of(&f.path),
+                local: f.path,
+            });
         }
     }
-    jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
-    Ok((jobs, missing))
+    out.jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
+    Ok(out)
+}
+
+/// Files saved in a backup folder and the phone path each goes back to: `files` goes to
+/// /sdcard, `sdcard_<card>` to that SD card when the phone has it. Also returns the cards the
+/// phone lacks. App folders (Android/data, Android/obb) are left out: the apps own those, and so
+/// are links, junctions and files whose phone name is not safe to write to.
+/// `volumes` lists the phone's cards (`ls /storage`); None keeps every card.
+pub fn saved_files(
+    folder: &Path,
+    volumes: Option<&str>,
+) -> Result<(Vec<Job>, Vec<String>), String> {
+    let scan = scan(folder, volumes)?;
+    Ok((
+        scan.jobs,
+        scan.missing.into_iter().map(|(card, _)| card).collect(),
+    ))
 }
 
 /// Imported rename mappings must stay inside the selected shared-storage root.
@@ -131,40 +162,28 @@ fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> 
     }
 }
 
-/// `saved_files` as the backup was right after run `version`; None for the latest. A file a
-/// later run replaced is read from that run's history; one added later is left out.
-fn saved_files_as_of(
-    folder: &Path,
-    volumes: Option<&str>,
-    version: Option<&str>,
-) -> Result<(Vec<Job>, Vec<String>), String> {
-    let (mut jobs, missing) = saved_files(folder, volumes)?;
+/// `scan` as the backup was right after run `version`; None for the latest. A file a later
+/// run replaced is read from that run's history; one added later is left out.
+fn scan_as_of(folder: &Path, volumes: Option<&str>, version: Option<&str>) -> Result<Scan, String> {
+    let mut scan = scan(folder, volumes)?;
     if let Some(name) = version {
-        let root = if folder.file_name().is_some_and(|n| n == "files") {
-            folder.parent().unwrap_or(folder)
-        } else {
-            folder
-        };
+        let root = backup_root(folder);
         let v = as_of(root, name);
-        jobs = jobs
+        scan.jobs = std::mem::take(&mut scan.jobs)
             .into_iter()
             .filter_map(|mut j| {
                 let local = v.file(root, &rel(root, &j.local))?;
                 if local != j.local {
-                    let meta = fs::metadata(&local).ok()?;
+                    let meta = fs::symlink_metadata(&local).ok().filter(|m| m.is_file())?;
                     j.size = plain_size(&local, meta.len())?;
-                    j.mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64);
+                    j.mtime = mtime_of(&local);
                     j.local = local;
                 }
                 Some(j)
             })
             .collect();
     }
-    Ok((jobs, missing))
+    Ok(scan)
 }
 
 /// Every file a backup could restore, with its size and time (Unix seconds), in phone-path
@@ -173,11 +192,83 @@ pub fn backup_files(
     folder: &Path,
     version: Option<&str>,
 ) -> Result<Vec<(PathBuf, u64, i64)>, String> {
-    Ok(saved_files_as_of(folder, None, version)?
-        .0
+    Ok(scan_as_of(folder, None, version)?
+        .jobs
         .into_iter()
         .map(|j| (j.local, j.size, j.mtime))
         .collect())
+}
+
+/// Files of the latest backup in `root` that have no checksum although the backup keeps them:
+/// a copy cut off by a Stop or a crash never gets one, so it may not be whole. Empty for a
+/// backup from before checksums. Copies from history were moved there whole.
+fn not_whole(root: &Path, jobs: &[Job]) -> HashSet<PathBuf> {
+    if !root.join(CHECKSUMS).is_file() {
+        return HashSet::new();
+    }
+    let sums = read_sums(root);
+    let history = root.join(HISTORY);
+    jobs.iter()
+        .map(|j| &j.local)
+        .filter(|p| !p.starts_with(&history) && !sums.contains_key(&rel(root, p)))
+        .cloned()
+        .collect()
+}
+
+/// Lines for what the backup holds but cannot put back. `left_out` are files without a
+/// checksum (see `not_whole`).
+fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
+    let are = |n: usize| if n == 1 { "is" } else { "are" };
+    let examples =
+        |list: &mut dyn Iterator<Item = &str>| list.take(3).collect::<Vec<_>>().join(", ");
+    let mut said = Vec::new();
+    if !left_out.is_empty() {
+        let n = left_out.len();
+        said.push(format!(
+            "{} {} not put back because the backup has no checksum for them, so they may not have been saved whole, for example {}. Back up the phone again to save them whole.",
+            files(n),
+            are(n),
+            examples(&mut left_out.iter().map(|j| j.remote.as_str()))
+        ));
+    }
+    if !scan.unsafe_names.is_empty() {
+        let n = scan.unsafe_names.len();
+        said.push(format!(
+            "{} {} not put back because their names on the phone are not safe to write to, for example {}.",
+            files(n),
+            are(n),
+            examples(&mut scan.unsafe_names.iter().map(String::as_str))
+        ));
+    }
+    if scan.unreadable > 0 {
+        said.push(format!(
+            "{} in the backup could not be read, so what they hold is not put back.",
+            match scan.unreadable {
+                1 => "1 file or folder".to_string(),
+                n => format!("{} files or folders", count(n)),
+            }
+        ));
+    }
+    if scan.links > 0 {
+        said.push(format!(
+            "{} in the backup {} left alone: a link can lead anywhere on this computer.",
+            match scan.links {
+                1 => "1 link or shortcut folder".to_string(),
+                n => format!("{} links or shortcut folders", count(n)),
+            },
+            were(scan.links)
+        ));
+    }
+    if !scan.missing.is_empty() {
+        let cards: Vec<String> = scan.missing.iter().map(|(c, _)| c.clone()).collect();
+        let held: usize = scan.missing.iter().map(|(_, n)| n).sum();
+        said.push(format!(
+            "This phone has no SD card named {}, so the {} saved from it cannot be restored.",
+            or_list(&cards),
+            files(held)
+        ));
+    }
+    said
 }
 
 /// Reasons a file may not be worth restoring, as bits of `flags`; also the button and row words.
@@ -213,6 +304,58 @@ pub fn flags(list: &[(PathBuf, u64, i64)], now: i64) -> Vec<u8> {
         .collect()
 }
 
+/// "/sdcard" or "/storage/<card>": the storage a phone path is on.
+fn storage_of(remote: &str) -> String {
+    if remote.starts_with("/sdcard/") {
+        "/sdcard".into()
+    } else {
+        remote.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
+    }
+}
+
+/// True when a file must be pushed on its own to its full phone path: pushing into a folder
+/// keeps the local name, and this file's phone name is another (see `renamed.txt`).
+fn alone(job: &Job) -> bool {
+    plain_path(&job.local).file_name().and_then(|n| n.to_str()) != job.remote.rsplit('/').next()
+}
+
+/// At most this many files go in one `adb push`: 100 paths of at most 240 characters stay
+/// under Windows' 32,767-character command line.
+const BATCH_FILES: usize = 100;
+
+/// At most this many bytes of plain copies (opened sealed files, long paths) are made for one
+/// batch, so a batch of videos does not fill this computer's temp folder.
+const BATCH_COPIES: u64 = 1_000_000_000;
+
+/// The pushes for the files of one phone folder: batches of files that keep their names, then
+/// each file whose name changed on its own.
+fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
+    let (single, many): (Vec<&Job>, Vec<&Job>) = group.iter().partition(|j| alone(j));
+    let mut out: Vec<Vec<&Job>> = Vec::new();
+    let mut copies = 0;
+    for job in many {
+        let copy = if is_sealed(&job.local) || crate::backup::too_long(&job.local) {
+            job.size
+        } else {
+            0
+        };
+        match out.last_mut() {
+            Some(last)
+                if last.len() < BATCH_FILES && (copy == 0 || copies + copy <= BATCH_COPIES) =>
+            {
+                last.push(job);
+                copies += copy;
+            }
+            _ => {
+                out.push(vec![job]);
+                copies = copy;
+            }
+        }
+    }
+    out.extend(single.into_iter().map(|j| vec![j]));
+    out
+}
+
 /// Copies the photos and files of a backup back to the phone, skipping any file the phone
 /// already has, so restoring twice copies nothing twice and nothing on the phone is replaced.
 /// With `check`, copies nothing and says what a restore would do. `only` limits it to those
@@ -230,7 +373,8 @@ pub fn restore_files(
         return Err(DISCONNECTED.into());
     }
     let volumes = shell(serial, "ls /storage");
-    let (mut jobs, missing) = saved_files_as_of(folder, Some(&volumes), version)?;
+    let mut scan = scan_as_of(folder, Some(&volumes), version)?;
+    let mut jobs = std::mem::take(&mut scan.jobs);
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
     if let Some(sealed) = jobs.iter().find(|j| is_sealed(&j.local))
         && let Some(root) = root_of(&sealed.local)
@@ -239,19 +383,16 @@ pub fn restore_files(
         report(Msg::Locked(root));
         return Err(LOCKED.into());
     }
+    // A copy that may not be whole is never pushed: it would count as on the phone from then on.
+    let cut = not_whole(backup_root(folder), &jobs);
+    let (left_out, mut jobs): (Vec<Job>, Vec<Job>) =
+        jobs.into_iter().partition(|j| cut.contains(&j.local));
+    let left_out: Vec<&Job> = left_out.iter().collect();
+    let left_out_said = left_out_lines(&scan, &left_out);
     let total = jobs.len();
 
     report(Msg::Status("Checking what is already on the phone…".into()));
-    // "/sdcard" or "/storage/<card>": the storage each file goes to.
-    let root_of = |remote: &str| -> String {
-        if remote.starts_with("/sdcard/") {
-            "/sdcard".into()
-        } else {
-            remote.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
-        }
-    };
-    let roots: std::collections::BTreeSet<String> =
-        jobs.iter().map(|j| root_of(&j.remote)).collect();
+    let roots: BTreeSet<String> = jobs.iter().map(|j| storage_of(&j.remote)).collect();
     let mut on_phone = HashSet::new();
     for root in &roots {
         // Android's shared storage ignores letter case, so compare names in lower case.
@@ -276,7 +417,7 @@ pub fn restore_files(
     for root in &roots {
         let here: u64 = jobs
             .iter()
-            .filter(|j| root_of(&j.remote) == *root)
+            .filter(|j| storage_of(&j.remote) == *root)
             .map(|j| j.size)
             .sum();
         if here == 0 {
@@ -302,21 +443,20 @@ pub fn restore_files(
             }
         }
     }
-    let no_card = format!(
-        " This phone has no SD card named {}, so those files cannot be restored.",
-        or_list(&missing)
-    );
     if check {
-        let mut msg = format!(
+        let msg = format!(
             "Files: will copy {} ({}) to the phone. {} already on the phone will be skipped; nothing is replaced.",
             files(to_copy),
             size(needed),
             files(skipped)
         );
-        if !missing.is_empty() {
-            msg += &no_card;
-        }
-        return Ok((msg, 0));
+        return Ok((
+            std::iter::once(msg)
+                .chain(left_out_said)
+                .collect::<Vec<_>>()
+                .join(" "),
+            0,
+        ));
     }
 
     // One `adb push` per folder, like the backup. With several files adb needs the folder to exist.
@@ -333,20 +473,14 @@ pub fn restore_files(
         &by_dir.keys().copied().collect::<Vec<_>>(),
     );
 
-    let tmp = std::env::temp_dir().join(format!("phone-backup-push-{}", std::process::id()));
+    // Plain copies of sealed files and of files whose path is too long for adb.exe.
+    let mut scratch = Scratch::new().ok();
     let mut tried: Vec<&Job> = Vec::new();
     // Files found on the phone only just before their push, and files not sent because the
     // phone could not say whether they were there.
     let (mut late, mut unchecked): (usize, Vec<&Job>) = (0, Vec::new());
     'dirs: for (dir, group) in &by_dir {
-        // Pushing into a folder keeps the local name, so renamed files go one by one to their full path.
-        let alone = |j: &Job| {
-            too_long(&j.local)
-                || j.local.file_name().and_then(|n| n.to_str()) != j.remote.rsplit('/').next()
-        };
-        let (single, many): (Vec<&Job>, Vec<&Job>) = group.iter().partition(|j| alone(j));
-        // 100 paths of at most 240 characters stay under Windows' 32,767-character command line.
-        for batch in many.chunks(100).chain(single.chunks(1)) {
+        for batch in plan_pushes(group) {
             report(Msg::Progress {
                 done: tried.len(),
                 total: to_copy,
@@ -371,41 +505,36 @@ pub fn restore_files(
             if batch.is_empty() {
                 continue;
             }
-            let mut c = adb();
-            c.args(["-s", serial, "push"]);
-            if alone(batch[0]) {
-                let mut src = batch[0].local.clone();
-                if is_sealed(&src) {
-                    // Opened into a temporary file first; it is deleted with the folder below.
-                    let short = tmp.join("file");
-                    let opened =
-                        fs::create_dir_all(&tmp).and_then(|()| copy_plain(&src, &short, None));
-                    if opened.is_err() {
-                        tried.extend(batch);
-                        continue;
+            // A file that cannot be opened is not sent; it counts as failed below.
+            let into = scratch.as_mut().and_then(|s| s.batch().ok());
+            let (mut sources, mut sending) = (Vec::new(), Vec::new());
+            for job in batch {
+                let name = plain_path(&job.local);
+                let name = name.file_name().unwrap_or_default().to_string_lossy();
+                match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref()) {
+                    Ok(src) => {
+                        sources.push(src);
+                        sending.push(job);
                     }
-                    src = short;
-                } else if too_long(&src) {
-                    // adb.exe cannot read past 260 characters; Rust's fs can, so copy short and push.
-                    let short = tmp.join("file");
-                    let _ = fs::create_dir_all(&tmp);
-                    // A failed copy would push the previous file's copy; not sent, it counts as failed below.
-                    if fs::copy(&src, &short).is_err() {
-                        tried.extend(batch);
-                        continue;
-                    }
-                    src = short;
+                    // Not sent: the check below finds it missing and counts it as failed.
+                    Err(_) => tried.push(job),
                 }
-                c.arg(src).arg(&batch[0].remote);
+            }
+            let Some(first) = sending.first() else {
+                continue;
+            };
+            let mut c = adb();
+            c.args(["-s", serial, "push"]).args(&sources);
+            if alone(first) {
+                c.arg(&first.remote);
             } else {
-                c.args(batch.iter().map(|j| &j.local))
-                    .arg(format!("{dir}/"));
+                c.arg(format!("{dir}/"));
             }
             run(c);
-            tried.extend(batch);
+            tried.extend(sending);
         }
     }
-    let _ = fs::remove_dir_all(&tmp);
+    drop(scratch);
     report(Msg::Progress {
         done: tried.len(),
         total: to_copy,
@@ -415,14 +544,13 @@ pub fn restore_files(
     // Check every file sent. A wrong size means the copy broke off (Stop or a pulled cable);
     // the phone did not have that file before, so removing the broken copy loses nothing.
     let sent: Vec<&str> = tried.iter().map(|j| j.remote.as_str()).collect();
-    let sizes: std::collections::HashMap<String, u64> =
-        shell_each(serial, "stat -c '%s %n'", &sent)
-            .lines()
-            .filter_map(|l| {
-                l.split_once(' ')
-                    .and_then(|(s, p)| Some((p.to_string(), s.parse().ok()?)))
-            })
-            .collect();
+    let sizes: HashMap<String, u64> = shell_each(serial, "stat -c '%s %n'", &sent)
+        .lines()
+        .filter_map(|l| {
+            l.split_once(' ')
+                .and_then(|(s, p)| Some((p.to_string(), s.parse().ok()?)))
+        })
+        .collect();
     let mut broken: Vec<&Job> = tried
         .iter()
         .copied()
@@ -481,13 +609,17 @@ pub fn restore_files(
     if copied > 0 && sdk < 29 {
         msg += " Restart the phone so the Gallery shows the restored photos.";
     }
-    if !missing.is_empty() {
-        msg += &no_card;
+    for line in left_out_said {
+        msg += " ";
+        msg += &line;
     }
-    Ok((msg, broken.len()))
+    Ok((msg, broken.len() + left_out.len()))
 }
 
 const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so far stay on the phone; plug it back in and restore again to continue.";
+
+/// The error of `scan` for a folder with no saved files.
+const NO_FILES: &str = "This folder has no saved files.";
 
 /// Which of `remotes` exist on the phone now, or None when the phone did not answer in full.
 fn present<'a>(serial: &str, remotes: impl Iterator<Item = &'a str>) -> Option<HashSet<String>> {
@@ -508,8 +640,8 @@ const END: &str = "phone-backup-checked";
 
 /// Restores photos and files first, then apps, then contacts, calls, calendar and messages, from
 /// one backup folder. With `check`, changes nothing on the phone and says what a restore would
-/// do; otherwise saves the restore report in the backup folder. `phone` names the phone in that report. Also returns how many files
-/// and apps failed.
+/// do; otherwise saves the restore report in the backup folder. `phone` names the phone in that
+/// report. Also returns how many files and apps failed.
 /// `version` restores the backup as it was right after that run; None restores the latest.
 /// Apps always come from the latest: an app's older installer is rarely wanted back.
 #[allow(clippy::too_many_arguments)]
@@ -535,7 +667,9 @@ pub fn restore_version(
     )
 }
 
-/// `restore` for phone (serial, name); with `apps_too`, `only` limits the apps as well as the files.
+/// `restore` for phone (serial, name); with `apps_too`, `only` limits the apps as well as the
+/// files. A backup with no files or no apps saved goes on to the next step: a phone move with
+/// apps picked still moves contacts from a phone that had no apps of its own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_in(
     (serial, phone): (&str, &str),
@@ -554,15 +688,26 @@ pub(crate) fn restore_in(
     };
     let mut result = Ok(());
     if pick.files {
-        result = restore_files(serial, folder, only, version, check, report).map(&mut keep);
+        result = restore_files(serial, folder, only, version, check, report)
+            .or_else(|e| none_saved("Files", e))
+            .map(&mut keep);
     }
     if pick.apps && result.is_ok() {
         let apps_only = only.filter(|_| apps_too);
-        result = restore_apps(serial, folder, apps_only, check, report).map(&mut keep);
+        result = restore_apps(serial, folder, apps_only, check, report)
+            .or_else(|e| none_saved("Apps", e))
+            .map(&mut keep);
     }
     if pick.data && result.is_ok() {
-        result =
-            restore_personal((serial, phone), folder, pick.personal, check, report).map(&mut keep);
+        result = restore_personal(
+            (serial, phone),
+            folder,
+            pick.personal,
+            version,
+            check,
+            report,
+        )
+        .map(&mut keep);
     }
     let result = match result {
         Ok(()) => Ok((
@@ -585,9 +730,32 @@ pub(crate) fn restore_in(
     result
 }
 
+/// A line for `what` when `e` says the backup has none saved, else `e` itself.
+fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
+    if e.starts_with(NO_FILES) || e.starts_with(NO_APPS) {
+        Ok((format!("{what}: none saved in this backup."), 0))
+    } else {
+        Err(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backup(files: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for f in files {
+            let p = dir.path().join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "abc").unwrap();
+        }
+        dir
+    }
+
+    fn remotes(jobs: &[Job]) -> Vec<&str> {
+        jobs.iter().map(|j| j.remote.as_str()).collect()
+    }
 
     #[test]
     fn flags_files_before_restore() {
@@ -604,29 +772,17 @@ mod tests {
 
     #[test]
     fn maps_saved_files_to_phone_paths() {
-        let root =
-            std::env::temp_dir().join(format!("phone-backup-restore-test-{}", std::process::id()));
-        for f in [
+        let dir = backup(&[
             "files/DCIM/Camera/a.jpg",
             "files/Android/data/com.x/f",
             "files/Android/media/com.x/m.jpg",
             "sdcard_1234-AB/Music/s.mp3",
             "sdcard_9999-ZZ/x",
             "apps/com.x/base.apk",
-        ] {
-            let p = root.join(f);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, "abc").unwrap();
-        }
-        let (jobs, missing) = saved_files(&root, Some("emulated self 1234-AB")).unwrap();
-        // Picking the files folder itself works too.
-        let (again, _) = saved_files(&root.join("files"), Some("")).unwrap();
-        // Listing for the picker keeps every card, even one this phone lacks.
-        let all = backup_files(&root, None).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-        let remotes: Vec<_> = jobs.iter().map(|j| j.remote.as_str()).collect();
+        ]);
+        let (jobs, missing) = saved_files(dir.path(), Some("emulated self 1234-AB")).unwrap();
         assert_eq!(
-            remotes,
+            remotes(&jobs),
             [
                 "/sdcard/Android/media/com.x/m.jpg",
                 "/sdcard/DCIM/Camera/a.jpg",
@@ -634,11 +790,215 @@ mod tests {
             ]
         );
         assert_eq!(jobs[0].size, 3);
+        assert!(
+            jobs[0].mtime > 0,
+            "file times are read for the restore filter"
+        );
         assert_eq!(missing, ["9999-ZZ"]);
-        assert_eq!(again.len(), 2);
-        assert_eq!(all.len(), 4);
-        assert!(all[0].2 > 0, "file times are read for the restore filter");
-        assert!(saved_files(&root, None).is_err());
+    }
+
+    #[test]
+    fn the_files_folder_itself_can_be_picked() {
+        let dir = backup(&["files/DCIM/a.jpg", "sdcard_1234-AB/b.jpg"]);
+        let (jobs, _) = saved_files(&dir.path().join("files"), Some("")).unwrap();
+        assert_eq!(remotes(&jobs), ["/sdcard/DCIM/a.jpg"]);
+    }
+
+    #[test]
+    fn the_picker_lists_files_of_every_card() {
+        let dir = backup(&["files/a.jpg", "sdcard_9999-ZZ/x"]);
+        assert_eq!(backup_files(dir.path(), None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_folder_without_saved_files_says_so() {
+        let dir = backup(&["apps/com.x/base.apk"]);
+        assert!(
+            saved_files(dir.path(), None)
+                .err()
+                .unwrap()
+                .starts_with(NO_FILES)
+        );
+    }
+
+    #[test]
+    fn renamed_files_go_back_under_their_real_names() {
+        let dir = backup(&["files/Docs/_CON.txt"]);
+        fs::write(
+            dir.path().join("renamed.txt"),
+            "files/Docs/_CON.txt\t/sdcard/Docs/CON.txt\n",
+        )
+        .unwrap();
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+        assert_eq!(remotes(&jobs), ["/sdcard/Docs/CON.txt"]);
+        assert!(alone(&jobs[0]));
+    }
+
+    #[test]
+    fn one_unsafe_name_skips_only_that_file() {
+        let dir = backup(&["files/a.txt", "files/b.txt"]);
+        fs::write(
+            dir.path().join("renamed.txt"),
+            "files/a.txt\t/sdcard/x\\y.txt\nfiles/b.txt\t/sdcard/b real.txt\n",
+        )
+        .unwrap();
+        let scan = scan(dir.path(), None).unwrap();
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/b real.txt"]);
+        assert_eq!(scan.unsafe_names, ["/sdcard/x\\y.txt"]);
+    }
+
+    #[test]
+    fn phone_files_named_like_unfinished_copies_are_restored() {
+        let dir = backup(&[
+            "files/clip.mp4.part",
+            "files/.hidden",
+            "files/.phone-backup-1-0.part",
+        ]);
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+        assert_eq!(remotes(&jobs), ["/sdcard/.hidden", "/sdcard/clip.mp4.part"]);
+    }
+
+    #[test]
+    fn a_sealed_file_goes_back_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let sealed = dir.path().join("files/a.jpg.pbenc");
+        fs::create_dir_all(sealed.parent().unwrap()).unwrap();
+        let plain_len = 5u64;
+        let stored = crate::password::crypt::sealed_len(plain_len);
+        fs::write(&sealed, vec![0u8; stored as usize]).unwrap();
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+        assert_eq!(remotes(&jobs), ["/sdcard/a.jpg"]);
+        assert_eq!(jobs[0].size, plain_len);
+        assert!(!alone(&jobs[0]), "a sealed file still goes in a batch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_the_backup_are_left_alone() {
+        let dir = backup(&["files/a.jpg"]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("files/link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("files/s.txt"),
+        )
+        .unwrap();
+        let scan = scan(dir.path(), None).unwrap();
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/a.jpg"]);
+        assert_eq!(scan.links, 2);
+    }
+
+    #[test]
+    fn files_without_a_checksum_are_not_whole() {
+        let dir = backup(&["files/a.jpg", "files/b.jpg"]);
+        fs::write(dir.path().join(CHECKSUMS), "00  files/a.jpg\n").unwrap();
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+        let cut = not_whole(dir.path(), &jobs);
+        assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
+    }
+
+    #[test]
+    fn a_backup_from_before_checksums_is_trusted() {
+        let dir = backup(&["files/a.jpg"]);
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+        assert!(not_whole(dir.path(), &jobs).is_empty());
+    }
+
+    #[test]
+    fn what_is_left_out_is_said() {
+        let scan = Scan {
+            unsafe_names: vec!["/sdcard/a\\b".into()],
+            unreadable: 2,
+            links: 1,
+            missing: vec![("9999-ZZ".into(), 4)],
+            ..Scan::default()
+        };
+        let job = Job {
+            remote: "/sdcard/cut.mp4".into(),
+            size: 1,
+            mtime: 0,
+            local: PathBuf::from("files/cut.mp4"),
+        };
+        let said = left_out_lines(&scan, &[&job]).join("\n");
+        assert_eq!(
+            said,
+            "1 file is not put back because the backup has no checksum for them, so they may not have been saved whole, for example /sdcard/cut.mp4. Back up the phone again to save them whole.\n\
+             1 file is not put back because their names on the phone are not safe to write to, for example /sdcard/a\\b.\n\
+             2 files or folders in the backup could not be read, so what they hold is not put back.\n\
+             1 link or shortcut folder in the backup was left alone: a link can lead anywhere on this computer.\n\
+             This phone has no SD card named 9999-ZZ, so the 4 files saved from it cannot be restored."
+        );
+    }
+
+    fn job(local: &str, remote: &str, size: u64) -> Job {
+        Job {
+            remote: remote.into(),
+            size,
+            mtime: 0,
+            local: PathBuf::from(local),
+        }
+    }
+
+    #[test]
+    fn sealed_files_of_one_folder_go_in_one_push() {
+        let jobs = [
+            job("files/D/a.jpg.pbenc", "/sdcard/D/a.jpg", 10),
+            job("files/D/b.jpg.pbenc", "/sdcard/D/b.jpg", 10),
+            job("files/D/c.jpg", "/sdcard/D/c.jpg", 10),
+        ];
+        let group: Vec<&Job> = jobs.iter().collect();
+        let plan: Vec<usize> = plan_pushes(&group).iter().map(Vec::len).collect();
+        assert_eq!(plan, [3]);
+    }
+
+    #[test]
+    fn renamed_files_are_pushed_one_by_one_after_the_batch() {
+        let jobs = [
+            job("files/D/_CON.txt", "/sdcard/D/CON.txt", 1),
+            job("files/D/a.jpg", "/sdcard/D/a.jpg", 1),
+        ];
+        let group: Vec<&Job> = jobs.iter().collect();
+        let plan = plan_pushes(&group);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1][0].remote, "/sdcard/D/CON.txt");
+    }
+
+    #[test]
+    fn a_batch_holds_at_most_a_hundred_files_and_a_gigabyte_of_copies() {
+        let many: Vec<Job> = (0..150)
+            .map(|i| {
+                job(
+                    &format!("files/D/{i}.jpg"),
+                    &format!("/sdcard/D/{i}.jpg"),
+                    1,
+                )
+            })
+            .collect();
+        let group: Vec<&Job> = many.iter().collect();
+        let plan: Vec<usize> = plan_pushes(&group).iter().map(Vec::len).collect();
+        assert_eq!(plan, [100, 50]);
+        let videos: Vec<Job> = (0..3)
+            .map(|i| {
+                job(
+                    &format!("files/D/{i}.mp4.pbenc"),
+                    &format!("/sdcard/D/{i}.mp4"),
+                    600_000_000,
+                )
+            })
+            .collect();
+        let group: Vec<&Job> = videos.iter().collect();
+        let plan: Vec<usize> = plan_pushes(&group).iter().map(Vec::len).collect();
+        assert_eq!(plan, [1, 1, 1]);
+    }
+
+    #[test]
+    fn storage_is_the_phone_or_its_card() {
+        assert_eq!(storage_of("/sdcard/DCIM/a.jpg"), "/sdcard");
+        assert_eq!(
+            storage_of("/storage/1234-AB/Music/s.mp3"),
+            "/storage/1234-AB"
+        );
     }
 
     #[test]
@@ -655,11 +1015,12 @@ mod tests {
             "/sdcard/a\nfile",
             "/sdcard/",
         ] {
-            assert!(super::validate_restore_destination("/sdcard", path).is_err());
+            assert!(
+                validate_restore_destination("/sdcard", path).is_err(),
+                "{path}"
+            );
         }
-        assert!(super::validate_restore_destination("/sdcard", "/sdcard/DCIM/a.jpg").is_ok());
-        assert!(
-            super::validate_restore_destination("/storage/ABCD", "/storage/ABCD/a.jpg").is_ok()
-        );
+        assert!(validate_restore_destination("/sdcard", "/sdcard/DCIM/a.jpg").is_ok());
+        assert!(validate_restore_destination("/storage/ABCD", "/storage/ABCD/a.jpg").is_ok());
     }
 }

@@ -9,6 +9,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// The start of `saved_apps`' error for a folder with no saved apps.
+pub(super) const NO_APPS: &str = "This folder has no saved apps.";
+
 /// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
 pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
     let apps = if folder.join("apps").is_dir() {
@@ -34,7 +37,9 @@ pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> 
         })
         .collect();
     if packages.is_empty() {
-        return Err("This folder has no saved apps. Choose the phone's backup folder, the one that holds the apps folder.".into());
+        return Err(format!(
+            "{NO_APPS} Choose the phone's backup folder, the one that holds the apps folder."
+        ));
     }
     packages.sort();
     Ok(packages)
