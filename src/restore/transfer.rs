@@ -1,15 +1,22 @@
 //! Moving one phone onto another through a backup.
 
-use crate::backup::{Pick, adb_backup, adb_backup_run};
+use crate::backup::{Pick, Summary, adb_backup, adb_backup_run};
 use crate::job::Msg;
 use crate::phone::shell;
 use crate::restore::files::restore_in;
+use crate::restore::personal::PERSONAL;
 use crate::words::{count, files};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// A backup folder and the files and app installers one run put or kept in it.
 type RunFiles = (PathBuf, HashSet<PathBuf>);
+
+/// For each source backup folder checked in this session, which of `PERSONAL` its run could
+/// not read from the old phone. The data folder then holds an older run's copy, which must not
+/// move as if it were today's; `transfer_now` leaves those kinds out as the check said.
+static UNREAD: Mutex<Option<HashMap<PathBuf, [bool; 4]>>> = Mutex::new(None);
 
 /// Phone to phone, first step: backs up `from` (serial, model), then checks what restoring that
 /// backup to `to` would do. Returns the new backup's folder and the files and apps of this run, once
@@ -32,6 +39,12 @@ pub fn transfer_check(
             files(s.errors.len())
         );
     }
+    let (pick, scoped) = transfer_scope(&s, pick, from.1);
+    remember_unread(&s.root, &s);
+    for line in scoped.iter().chain(&s.notes) {
+        said += "\n";
+        said += line;
+    }
     let found = restore_in(to, &s.root, pick, Some(&ran), None, true, true, report);
     // On screen only: the check is not saved, and names of accounts stay off disk.
     let accounts = accounts(&shell(from.0, "dumpsys account"));
@@ -44,6 +57,55 @@ pub fn transfer_check(
         Err(e) => Err(format!("{said}\n{e}")),
     };
     (Some((s.root, ran)), said)
+}
+
+/// Which of `PERSONAL` the run `s` could not read from the phone.
+fn unread(s: &Summary) -> [bool; 4] {
+    let mut out = [false; 4];
+    for (label, saved) in &s.data {
+        if let Some(k) = PERSONAL.iter().position(|p| p == label)
+            && !saved
+        {
+            out[k] = true;
+        }
+    }
+    out
+}
+
+fn remember_unread(root: &Path, s: &Summary) {
+    let mut map = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(HashMap::new)
+        .insert(root.to_path_buf(), unread(s));
+}
+
+fn recall_unread(root: &Path) -> [bool; 4] {
+    let map = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|m| m.get(root).copied())
+        .unwrap_or_default()
+}
+
+/// `pick` without the personal data the source run `s` could not read from `from` (the old
+/// phone's name), and a line for each kind left out. Picture messages share the Messages
+/// choice, so those not read only get a line.
+fn transfer_scope(s: &Summary, mut pick: Pick, from: &str) -> (Pick, Vec<String>) {
+    let mut said = Vec::new();
+    for (k, off) in unread(s).into_iter().enumerate() {
+        if off && pick.data && pick.personal[k] {
+            pick.personal[k] = false;
+            said.push(format!(
+                "{} could not be read from {from}, so they will not move.",
+                PERSONAL[k]
+            ));
+        }
+    }
+    let mms_unread = s.data.iter().any(|(l, ok)| *l == "Picture messages" && !ok);
+    if mms_unread && pick.data && pick.personal[3] {
+        said.push(format!(
+            "Picture messages could not be read from {from}; only those saved in an earlier backup of it can move."
+        ));
+    }
+    (pick, said)
 }
 
 /// The accounts in `dumpsys account`, as "Google (a…@gmail.com)": each once, names masked.
@@ -94,6 +156,37 @@ fn as_transfer(said: String) -> String {
         .replace("Restore again", "Transfer again")
 }
 
+/// Whether a safety backup lets the move go on. Only files it could not copy stop it: a move
+/// only adds to the new phone, and a note (such as "some messages may be missing" on a phone
+/// with none) or a kind the phone would not show leaves nothing at risk.
+fn safety_ok(s: &Summary) -> bool {
+    s.errors.is_empty()
+}
+
+/// What to say about a safety backup that `safety_ok` let through, and how many things it
+/// could not save.
+fn safety_said(s: &Summary) -> (String, usize) {
+    let unsaved: Vec<&str> = s.data.iter().filter(|d| !d.1).map(|d| d.0).collect();
+    let mut said = format!("Safety backup of {} saved in {}", s.name, s.root.display());
+    said += &match unsaved.len() {
+        0 => ".".to_string(),
+        1 => format!(
+            ", but {} could not be saved; see report.txt there.",
+            unsaved[0]
+        ),
+        n => format!(
+            ", but {} things could not be saved ({}); see report.txt there.",
+            count(n),
+            unsaved.join(", ")
+        ),
+    };
+    for note in &s.notes {
+        said += " ";
+        said += note;
+    }
+    (said + "\n", unsaved.len())
+}
+
 /// Phone to phone, second step: with `safety`, first backs up all of `to` (serial, model) into
 /// its own folder; then restores `ran`, the files and apps of the check's backup in `folder`, to it.
 /// The failed count includes what the safety backup could not save.
@@ -102,31 +195,26 @@ pub fn transfer_now(
     dest: &Path,
     folder: &Path,
     ran: &HashSet<PathBuf>,
-    pick: Pick,
+    mut pick: Pick,
     safety: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     let (mut said, mut missed) = (String::new(), 0);
     if safety {
-        let all = Pick::default();
-        let s = adb_backup(to.0, to.1, dest, all, report)
+        let s = adb_backup(to.0, to.1, dest, Pick::default(), report)
             .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
-        missed = s.errors.len() + s.data.iter().filter(|d| !d.1).count();
-        if missed != 0 || !s.notes.is_empty() {
+        if !safety_ok(&s) {
             return Err(format!(
-                "Safety backup of {} is incomplete or has warnings. Nothing was restored. Review its report and retry.",
-                to.1
+                "Safety backup of {}: {} could not be copied, so nothing was restored. Review its report and retry.",
+                to.1,
+                files(s.errors.len())
             ));
         }
-        said = format!("Safety backup of {} saved in {}", to.1, s.root.display());
-        said += &match missed {
-            0 => ".\n".into(),
-            1 => ", but 1 thing could not be saved; see report.txt there.\n".into(),
-            n => format!(
-                ", but {} things could not be saved; see report.txt there.\n",
-                count(n)
-            ),
-        };
+        (said, missed) = safety_said(&s);
+    }
+    // As the check said: what the old phone did not show this time does not move.
+    for (k, off) in recall_unread(folder).into_iter().enumerate() {
+        pick.personal[k] &= !off;
     }
     match restore_in(to, folder, pick, Some(ran), None, true, false, report)
         .map(|(m, n)| (as_transfer(m), n))
@@ -140,79 +228,156 @@ pub fn transfer_now(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::RESTORE_REPORT;
-    use crate::library::saved_backups;
-    use std::fs;
 
-    /// Phone to phone with the same emulator on USB (PB_E2E_SERIAL) and on TCP
-    /// (`adb connect 127.0.0.1:5555`) as the two ends. It is one phone, so this tests the flow,
-    /// not files really moving between two phones: every file is already "on the other phone".
+    fn summary(errors: &[&str], data: &[(&'static str, bool)], notes: &[&str]) -> Summary {
+        Summary {
+            name: "New".into(),
+            root: PathBuf::from("New_1"),
+            files: 0,
+            copied: 0,
+            errors: errors.iter().map(|e| e.to_string()).collect(),
+            data: data.to_vec(),
+            notes: notes.iter().map(|n| n.to_string()).collect(),
+            full: true,
+            pick: Pick::default(),
+        }
+    }
+
+    const EMPTY_SMS: &str = "Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.";
+
     #[test]
-    #[ignore]
-    fn e2e_phone_to_phone() {
-        let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-        let tcp = "127.0.0.1:5555";
-        let dest = std::env::temp_dir().join(format!("pb-e2e-p2p-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dest);
-        let pick = Pick {
-            files: true,
-            apps: false,
-            data: false,
-            ..Pick::default()
-        };
-        let quiet = |_: Msg| {};
-        let (run, found) =
-            transfer_check((&serial, "From"), (tcp, "To"), &dest, pick.clone(), &quiet);
-        let (folder, ran) = run.expect("the first phone was backed up");
-        let found = found.unwrap();
-        assert!(
-            found.starts_with("From is backed up.\nFiles: will copy 0 files"),
-            "{found}"
+    fn a_safety_backup_with_only_a_note_lets_the_move_go_on() {
+        let s = summary(&[], &[("Messages", true)], &[EMPTY_SMS]);
+        assert!(safety_ok(&s));
+        let (said, missed) = safety_said(&s);
+        assert!(said.contains(EMPTY_SMS), "{said}");
+        assert_eq!(missed, 0);
+    }
+
+    #[test]
+    fn a_safety_backup_that_failed_a_file_stops_the_move() {
+        let s = summary(&["/sdcard/a.jpg -> a.jpg"], &[], &[]);
+        assert!(!safety_ok(&s));
+    }
+
+    #[test]
+    fn a_safety_backup_says_what_it_could_not_save() {
+        let s = summary(&[], &[("Contacts", true), ("Messages", false)], &[]);
+        assert!(safety_ok(&s));
+        let (said, missed) = safety_said(&s);
+        assert_eq!(
+            said,
+            "Safety backup of New saved in New_1, but Messages could not be saved; see report.txt there.\n"
         );
-        assert!(
-            !folder.join(RESTORE_REPORT).exists(),
-            "a check writes no report"
+        assert_eq!(missed, 1);
+    }
+
+    #[test]
+    fn data_the_old_phone_did_not_show_does_not_move() {
+        let s = summary(
+            &[],
+            &[
+                ("Contacts", true),
+                ("Call history", false),
+                ("Messages", true),
+                ("Calendar", true),
+                ("Picture messages", false),
+            ],
+            &[],
         );
-        // A file from an earlier backup of the first phone is in the folder but not in this run.
-        let stale = folder.join("files/E2E/stale-from-earlier-run.txt");
-        fs::write(&stale, "old").unwrap();
-        let (done, _) =
-            transfer_now((tcp, "To"), &dest, &folder, &ran, pick, true, &quiet).unwrap();
-        println!("{done}");
-        assert!(done.starts_with("Safety backup of To saved in"), "{done}");
-        // The safety backup has its own folder beside the source's.
-        let backups = saved_backups(&dest);
-        assert_eq!(backups.len(), 2);
-        assert!(folder.join(RESTORE_REPORT).exists());
-        assert!(
-            !shell(tcp, "ls /sdcard/E2E").contains("stale-from-earlier-run"),
-            "a file outside this run must not be restored"
+        let (pick, said) = transfer_scope(&s, Pick::default(), "Old");
+        assert_eq!(pick.personal, [true, false, true, true]);
+        assert_eq!(
+            said,
+            [
+                "Call history could not be read from Old, so they will not move.",
+                "Picture messages could not be read from Old; only those saved in an earlier backup of it can move."
+            ]
         );
-        fs::remove_dir_all(&dest).unwrap();
+    }
+
+    #[test]
+    fn a_kind_not_picked_needs_no_line() {
+        let s = summary(&[], &[("Calendar", false)], &[]);
+        let mut pick = Pick::default();
+        pick.personal[2] = false;
+        let (_, said) = transfer_scope(&s, pick, "Old");
+        assert!(said.is_empty());
     }
 
     #[test]
     fn accounts_are_listed_once_and_masked() {
         let dumpsys = "Accounts: 3\n    Account {name=ann.lee@gmail.com, type=com.google}\n    Account {name=+919876543210, type=com.whatsapp}\n    Account {name=x, type=org.example.sync}\n\nAccount visibility:\n    Account {name=ann.lee@gmail.com, type=com.google}\n";
         assert_eq!(
-            super::accounts(dumpsys),
+            accounts(dumpsys),
             [
                 "Google (a…@gmail.com)",
                 "WhatsApp (+…)",
                 "org.example.sync (x…)"
             ]
         );
-        assert!(super::accounts("Accounts: 0\n").is_empty());
+        assert!(accounts("Accounts: 0\n").is_empty());
     }
 
     #[test]
-    fn transfer_words() {
-        let said = super::as_transfer(
+    fn the_restores_words_become_the_transfers() {
+        let said = as_transfer(
             "You stopped the restore. Restart the phone so the Gallery shows the restored photos. Restore again to retry.".into(),
         );
         assert_eq!(
             said,
             "You stopped the transfer. Restart the phone so the Gallery shows the restored photos. Transfer again to retry."
         );
+    }
+
+    /// Phone to phone with the same emulator on USB (PB_E2E_SERIAL) and on TCP
+    /// (`adb connect 127.0.0.1:5555`) as the two ends. It is one phone, so this tests the flow,
+    /// not files really moving between two phones: every file is already "on the other phone".
+    mod on_phone {
+        use super::*;
+        use crate::backup::RESTORE_REPORT;
+        use crate::library::saved_backups;
+        use std::fs;
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn phone_to_phone_moves_only_this_run() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let tcp = "127.0.0.1:5555";
+            let dest = tempfile::tempdir().unwrap();
+            let dest = dest.path();
+            let pick = Pick {
+                files: true,
+                apps: false,
+                data: false,
+                ..Pick::default()
+            };
+            let quiet = |_: Msg| {};
+            let (run, found) =
+                transfer_check((&serial, "From"), (tcp, "To"), dest, pick.clone(), &quiet);
+            let (folder, ran) = run.expect("the first phone was backed up");
+            let found = found.unwrap();
+            assert!(
+                found.starts_with("From is backed up.\nFiles: will copy 0 files"),
+                "{found}"
+            );
+            assert!(
+                !folder.join(RESTORE_REPORT).exists(),
+                "a check writes no report"
+            );
+            // A file from an earlier backup of the first phone is in the folder but not in this run.
+            let stale = folder.join("files/E2E/stale-from-earlier-run.txt");
+            fs::write(&stale, "old").unwrap();
+            let (done, _) =
+                transfer_now((tcp, "To"), dest, &folder, &ran, pick, true, &quiet).unwrap();
+            assert!(done.starts_with("Safety backup of To saved in"), "{done}");
+            // The safety backup has its own folder beside the source's.
+            assert_eq!(saved_backups(dest).len(), 2);
+            assert!(folder.join(RESTORE_REPORT).exists());
+            assert!(
+                !shell(tcp, "ls /sdcard/E2E").contains("stale-from-earlier-run"),
+                "a file outside this run must not be restored"
+            );
+        }
     }
 }
