@@ -5,7 +5,7 @@ use std::time::Instant;
 
 /// adb.exe next to this app, then on PATH, then in the default Android SDK folder.
 /// Most people never install the SDK, so shipping adb.exe beside the app is the normal case.
-pub(crate) fn adb_path() -> Option<PathBuf> {
+pub fn adb_path() -> Option<PathBuf> {
     // Every adb command asks, so the last answer is kept while that file is still there.
     static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());

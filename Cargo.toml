@@ -6,6 +6,16 @@ license = "GPL-3.0-or-later"
 description = "Windows app that backs up an Android phone over USB, Wi-Fi or MTP"
 repository = "https://github.com/mitunmanav/phone-backup"
 
+# All the work that needs no window: backing up, restoring, passwords, exports and tools.
+[lib]
+name = "phone_backup"
+path = "src/lib.rs"
+
+# The window program, phone-backup.exe, built on the library.
+[[bin]]
+name = "phone-backup"
+path = "src/app/main.rs"
+
 [dependencies]
 eframe = { version = "0.37.0", features = ["persistence"] }
 mtp-rs = "0.38"

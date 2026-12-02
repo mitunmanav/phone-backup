@@ -178,14 +178,14 @@ impl App {
                     2
                 };
                 let cell = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
-                for (row, names) in backup::SOUNDS.chunks(cols).enumerate() {
+                for (row, names) in sound::SOUNDS.chunks(cols).enumerate() {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for (k, (name, _)) in names.iter().enumerate() {
                             let i = row * cols + k;
                             if chip(ui, t, "\u{E768}", name, self.sound_pick == i, cell) {
                                 self.sound_pick = i;
-                                backup::play_sound(backup::SOUNDS[i].1);
+                                sound::play_sound(sound::SOUNDS[i].1);
                             }
                         }
                     });

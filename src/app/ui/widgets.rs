@@ -508,9 +508,9 @@ pub(crate) fn rope(
 /// window icon, which Windows shows at 16 to 24 px.
 pub(crate) fn logo_pixels(small: bool) -> (Vec<u8>, usize) {
     let png: &[u8] = if small {
-        include_bytes!("../../assets/logo-small.png")
+        include_bytes!("../../../assets/logo-small.png")
     } else {
-        include_bytes!("../../assets/logo.png")
+        include_bytes!("../../../assets/logo.png")
     };
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .expect("the bundled logo is a valid PNG")

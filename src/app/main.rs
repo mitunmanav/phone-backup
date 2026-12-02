@@ -1,11 +1,9 @@
 // No console window behind the app on Windows.
 #![windows_subsystem = "windows"]
 
-mod backup;
-mod export;
 mod fixture;
 mod jobs;
-mod tools;
+mod sound;
 mod ui;
 
 use backup::{FLAGS, KINDS, Msg, Phone, Pick, Summary, Tally, count, files, or_list, size};
@@ -14,6 +12,7 @@ use eframe::egui::{
     TextStyle, vec2,
 };
 use fixture::*;
+use phone_backup::{backup, export, tools};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -266,7 +265,7 @@ struct App {
     intro: Option<usize>,
     /// Play a sound when a backup or restore ends.
     sound: bool,
-    /// Which of `backup::SOUNDS` to play.
+    /// Which of `sound::SOUNDS` to play.
     sound_pick: usize,
     /// The report of the last restore, for its Open report button.
     restore_report: Option<PathBuf>,
@@ -595,7 +594,7 @@ impl App {
                 .storage
                 .and_then(|s| s.get_string("sound_pick"))
                 .and_then(|s| s.parse().ok())
-                .filter(|&i| i < backup::SOUNDS.len())
+                .filter(|&i| i < sound::SOUNDS.len())
                 .unwrap_or(0),
             restore_report: None,
             job: Job::Backup,
@@ -878,10 +877,10 @@ impl App {
     /// flash if the window is in the background.
     fn finished(&self, ctx: &egui::Context, ok: bool) {
         if self.sound {
-            backup::play_sound(if ok {
-                backup::SOUNDS[self.sound_pick].1
+            sound::play_sound(if ok {
+                sound::SOUNDS[self.sound_pick].1
             } else {
-                backup::PROBLEM
+                sound::PROBLEM
             });
         }
         if !ctx.input(|i| i.focused) {
