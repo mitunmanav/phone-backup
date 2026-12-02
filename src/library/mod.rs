@@ -65,7 +65,9 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"));
     let apps = dirs.iter().any(|n| n == "apps");
-    if !files && !apps {
+    // A backup of contacts, messages, calls or calendar alone has only `data`.
+    let personal = has_personal(path);
+    if !files && !apps && !personal.contains(&true) {
         return None;
     }
     // Backups made before reports existed have errors.log instead.
@@ -83,7 +85,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
             .to_string(),
         files,
         apps,
-        personal: has_personal(path),
+        personal,
         age_days: stamp
             .and_then(|s| s.elapsed().ok())
             .map(|d| d.as_secs() / 86_400),
@@ -118,6 +120,21 @@ mod tests {
         );
         assert_eq!(found[0].age_days, Some(0));
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn a_backup_of_personal_data_alone_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let only_data = dir.path().join("Pixel 8_ABC123");
+        fs::create_dir_all(only_data.join("data")).unwrap();
+        fs::write(only_data.join("data/contacts.txt"), "Row: 0 name=Ann\n").unwrap();
+        fs::create_dir_all(dir.path().join("Notes_1/data")).unwrap();
+
+        let found = saved_backups(dir.path());
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Pixel 8");
+        assert_eq!(found[0].personal, [true, false, false, false]);
     }
 
     #[test]
