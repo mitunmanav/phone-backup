@@ -40,9 +40,13 @@ pub fn free_on(path: &Path) -> Option<u64> {
     path.ancestors().find_map(free_space)
 }
 
-/// Makes a phone file name legal on Windows (no <>:"/\|?*, no trailing dot/space, no CON/NUL...).
+/// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
+const NAME_MOST: usize = 240;
+
+/// Makes a phone file name legal on Windows: no <>:"/\|?*, no trailing dot or space, no device
+/// names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can create it.
 pub fn safe_name(name: &str) -> String {
-    let mut s: String = name
+    let s: String = name
         .chars()
         .map(|c| {
             if c < ' ' || r#"<>:"/\|?*"#.contains(c) {
@@ -52,18 +56,48 @@ pub fn safe_name(name: &str) -> String {
             }
         })
         .collect();
+    let mut s = shortened(s);
     if s.ends_with(['.', ' ']) {
         s = s.trim_end_matches(['.', ' ']).to_string() + "_";
     }
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
+    let stem = s.split('.').next().unwrap_or("").to_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut c = n.chars();
+            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
+        })
+    };
+    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+        || numbered("COM")
+        || numbered("LPT");
     if reserved || s.is_empty() {
         s.insert(0, '_');
     }
     s
+}
+
+/// `name` cut to `NAME_MOST` UTF-16 units, as Windows counts them, keeping a short extension.
+fn shortened(name: String) -> String {
+    if name.encode_utf16().count() <= NAME_MOST {
+        return name;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.encode_utf16().count() <= 16 => {
+            (stem, format!(".{ext}"))
+        }
+        _ => (name.as_str(), String::new()),
+    };
+    let mut room = NAME_MOST - ext.encode_utf16().count();
+    let mut out: String = stem
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= room;
+            room = room.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    out.push_str(&ext);
+    out
 }
 
 /// Total bytes of the files in a folder and the folders inside it.
@@ -150,31 +184,80 @@ mod tests {
 
     #[test]
     fn makes_windows_safe_names() {
-        assert_eq!(safe_name("photo.jpg"), "photo.jpg");
-        assert_eq!(safe_name("a:b?c*.txt"), "a_b_c_.txt");
-        assert_eq!(safe_name("ends with dot."), "ends with dot_");
-        assert_eq!(safe_name("CON"), "_CON");
-        assert_eq!(safe_name("nul.txt"), "_nul.txt");
-        assert_eq!(safe_name("COM1"), "_COM1");
-        assert_eq!(safe_name("COMMA"), "COMMA");
-        assert_eq!(safe_name(""), "_");
+        let cases = [
+            ("photo.jpg", "photo.jpg"),
+            ("a:b?c*.txt", "a_b_c_.txt"),
+            ("tab\there", "tab_here"),
+            ("ends with dot.", "ends with dot_"),
+            ("ends with space ", "ends with space_"),
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("COM1", "_COM1"),
+            ("lpt9.log", "_lpt9.log"),
+            ("COM¹", "_COM¹"),
+            ("LPT³.txt", "_LPT³.txt"),
+            ("CONIN$", "_CONIN$"),
+            ("conout$.txt", "_conout$.txt"),
+            ("COMMA", "COMMA"),
+            ("COM10", "COM10"),
+            ("CONSOLE.txt", "CONSOLE.txt"),
+            ("", "_"),
+        ];
+        for (name, want) in cases {
+            assert_eq!(safe_name(name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn cuts_long_names_to_what_windows_can_create_and_keeps_the_extension() {
+        let long = format!("{}.jpg", "a".repeat(300));
+        let safe = safe_name(&long);
+        assert_eq!(safe, format!("{}.jpg", "a".repeat(236)));
+        // Windows counts UTF-16 units: an emoji is two.
+        let emoji = safe_name(&format!("{}.mp4", "😀".repeat(200)));
+        assert!(emoji.ends_with("😀.mp4"));
+        assert_eq!(emoji.encode_utf16().count(), 240);
+        // No real extension: the name is just cut.
+        assert_eq!(safe_name(&"b".repeat(300)), "b".repeat(240));
+        // A cut that ends in a dot or space still ends legally.
+        let spaced = safe_name(&format!("{} {}", "c".repeat(239), "d".repeat(10)));
+        assert_eq!(spaced, format!("{}_", "c".repeat(239)));
+        // Short names are left alone.
+        assert_eq!(safe_name(&"d".repeat(240)), "d".repeat(240));
     }
 
     #[test]
     fn compares_file_bytes() {
-        let dir = std::env::temp_dir().join(format!("phone-backup-same-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
         let big: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
         let mut other = big.clone();
         other[150_000] ^= 1;
-        fs::write(dir.join("a"), &big).unwrap();
-        fs::write(dir.join("b"), &big).unwrap();
-        fs::write(dir.join("c"), &other).unwrap();
-        let r = (
-            same_file(&dir.join("a"), &dir.join("b")),
-            same_file(&dir.join("a"), &dir.join("c")),
-        );
-        fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(r, (true, false));
+        fs::write(at("a"), &big).unwrap();
+        fs::write(at("b"), &big).unwrap();
+        fs::write(at("c"), &other).unwrap();
+        fs::write(at("short"), &big[..10]).unwrap();
+        assert!(same_file(&at("a"), &at("b")));
+        assert!(!same_file(&at("a"), &at("c")));
+        assert!(!same_file(&at("a"), &at("short")));
+        assert!(!same_file(&at("a"), &at("missing")));
+    }
+
+    #[test]
+    fn adds_up_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("x"), "123").unwrap();
+        fs::write(dir.path().join("a/b/y"), "45").unwrap();
+        assert_eq!(folder_size(dir.path()), 5);
+        assert_eq!(folder_size(&dir.path().join("missing")), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_space(dir.path()).is_some_and(|f| f > 0));
+        assert!(free_on(&dir.path().join("not/made/yet")).is_some_and(|f| f > 0));
     }
 }

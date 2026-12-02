@@ -46,18 +46,41 @@ pub fn or_list(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    use crate::disk::free_space;
-    #[cfg(windows)]
-    use std::path::Path;
 
     #[test]
-    fn formats_sizes_and_reads_free_space() {
+    fn writes_sizes_in_kb_mb_and_gb() {
         assert_eq!(size(1_500_000_000), "1.5 GB");
         assert_eq!(size(350_000_000), "350 MB");
+        assert_eq!(size(0), "0 KB");
         assert_eq!(size(1), "1 KB");
+        assert_eq!(size(999_000), "999 KB");
         assert_eq!(size(999_001), "1 MB");
-        #[cfg(windows)]
-        assert!(free_space(Path::new(".")).is_some_and(|f| f > 0));
+    }
+
+    #[test]
+    fn writes_counts_with_commas() {
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1_280), "1,280");
+        assert_eq!(count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn says_file_or_files_and_was_or_were() {
+        assert_eq!(files(1), "1 file");
+        assert_eq!(files(0), "0 files");
+        assert_eq!(files(1_280), "1,280 files");
+        assert_eq!(were(1), "was");
+        assert_eq!(were(2), "were");
+    }
+
+    #[test]
+    fn joins_choices_with_or() {
+        let list =
+            |items: &[&str]| or_list(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(list(&[]), "");
+        assert_eq!(list(&["a"]), "a");
+        assert_eq!(list(&["a", "b"]), "a or b");
+        assert_eq!(list(&["a", "b", "c"]), "a, b or c");
     }
 }

@@ -150,8 +150,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn installs_adb_only_when_the_download_is_whole() {
-        let root = std::env::temp_dir().join(format!("phone-backup-adb-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
         let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
         let tools = src.join("platform-tools");
         fs::create_dir_all(&tools).unwrap();
@@ -189,35 +189,36 @@ mod tests {
         fs::remove_dir_all(part.join("platform-tools")).ok();
         assert!(install_adb(&whole, &part, &dir).is_err());
         assert!(dir.join("platform-tools/mine.txt").is_file());
-        let _ = fs::remove_dir_all(&root);
     }
 
-    /// Checks that Google's address still works: `cargo test google_adb -- --ignored`.
+    /// Checks that Google's and GitHub's addresses still work. `cargo full` runs them.
     #[cfg(windows)]
-    #[test]
-    #[ignore = "downloads about 8 MB from Google"]
-    fn downloads_google_adb() {
-        let dir = std::env::temp_dir().join(format!("phone-backup-google-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        get_adb_into(&dir).unwrap();
-        let adb_exe = dir.join("platform-tools/adb.exe");
-        assert!(
-            Command::new(adb_exe)
-                .arg("version")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(!dir.join("platform-tools.part").exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
+    mod online {
+        use super::*;
 
-    /// Checks that GitHub's address still works: `cargo test github_update -- --ignored`.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "asks GitHub over the internet"]
-    fn github_update_address_answers() {
-        println!("{:?}", check_update().unwrap());
+        /// Downloads about 8 MB from Google.
+        #[test]
+        #[ignore = "needs internet"]
+        fn downloads_google_adb() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            get_adb_into(dir).unwrap();
+            let adb_exe = dir.join("platform-tools/adb.exe");
+            assert!(
+                Command::new(adb_exe)
+                    .arg("version")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(!dir.join("platform-tools.part").exists());
+        }
+
+        #[test]
+        #[ignore = "needs internet"]
+        fn github_update_address_answers() {
+            assert!(check_update().is_ok());
+        }
     }
 
     #[test]

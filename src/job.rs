@@ -147,4 +147,18 @@ mod tests {
         assert_eq!(last, 1000);
         assert!(par_map(&[] as &[u32], |n| *n, &mut |_| {}).is_empty());
     }
+
+    #[test]
+    #[should_panic(expected = "item 7 is bad")]
+    fn par_map_passes_on_a_panic_in_the_work() {
+        let items: Vec<u32> = (0..20).collect();
+        par_map(
+            &items,
+            |n| {
+                assert!(*n != 7, "item 7 is bad");
+                *n
+            },
+            &mut |_| {},
+        );
+    }
 }
