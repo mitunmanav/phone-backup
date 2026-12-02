@@ -1,13 +1,14 @@
 //! Reading and writing files inside a backup, sealed or plain.
 
 use crate::backup::{rel, sha256_bytes};
-use crate::disk::write_whole;
+use crate::disk::{STAGING_PREFIX, Staged, write_whole};
 use crate::job::LOCKED;
 use crate::library::HISTORY;
-use crate::password::{LOCK, Scope, crypt, hex, key, key_of, lock_of, locked};
+use crate::password::{LOCK, LOCK_COPY, Scope, crypt, hex, key, key_of, lock_of, locked};
 use std::fs;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `rel` (a path inside the backup, with `/`) without the `history/<run>/` in front.
 fn latest_rel(rel: &str) -> &str {
@@ -32,16 +33,22 @@ pub fn protects(scope: Scope, rel: &str) -> bool {
     }
 }
 
+/// Folders at the top of a backup that hold no phone files: exports made from it, and the
+/// folder a USB backup pulls into before files reach their place.
+pub fn is_scratch_folder(rel: &str) -> bool {
+    rel == crate::export::EXPORTS || rel == ".pulling"
+}
+
 /// The error for a sealed file whose backup is not unlocked.
-fn locked_error() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::PermissionDenied, LOCKED)
+fn locked_error() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, LOCKED)
 }
 
 /// The backup folder holding `path`: the nearest folder above it with a password file.
 pub fn root_of(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .skip(1)
-        .find(|a| a.join(LOCK).is_file())
+        .find(|a| a.join(LOCK).is_file() || a.join(LOCK_COPY).is_file())
         .map(Path::to_path_buf)
 }
 
@@ -69,7 +76,7 @@ pub fn stored(path: &Path) -> Option<PathBuf> {
 }
 
 /// The key that opens a sealed file: its backup's, when unlocked in this session.
-fn key_near(sealed: &Path) -> std::io::Result<crypt::Key> {
+fn key_near(sealed: &Path) -> io::Result<crypt::Key> {
     root_of(sealed)
         .and_then(|r| key(&r))
         .ok_or_else(locked_error)
@@ -77,18 +84,14 @@ fn key_near(sealed: &Path) -> std::io::Result<crypt::Key> {
 
 /// Reads a file of a backup. `path` may name the file or its sealed copy; a sealed copy is
 /// opened with its backup's key.
-pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let at = stored(path).ok_or(std::io::ErrorKind::NotFound)?;
+pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
     if !is_sealed(&at) {
         return fs::read(at);
     }
     let k = key_near(&at)?;
     let mut out = Vec::new();
-    crypt::decrypt(
-        &k,
-        &mut std::io::BufReader::new(fs::File::open(&at)?),
-        &mut out,
-    )?;
+    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(&at)?), &mut out)?;
     Ok(out)
 }
 
@@ -97,82 +100,146 @@ pub fn read_text(path: &Path) -> Option<String> {
     String::from_utf8(read_file(path).ok()?).ok()
 }
 
+/// SHA-256 as 64 lower-case hex digits, as `checksums.sha256` holds it.
+fn hex_sum(h: sha2::Sha256) -> String {
+    hex(&sha2::Digest::finalize(h))
+}
+
+/// A writer that only hashes.
 struct Hasher(sha2::Sha256);
 
-impl std::io::Write for Hasher {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+impl Write for Hasher {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         sha2::Digest::update(&mut self.0, b);
         Ok(b.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
 /// SHA-256 of a file's own bytes: a sealed copy is opened first. Read in chunks.
-pub fn plain_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
-    let at = stored(path).ok_or(std::io::ErrorKind::NotFound)?;
+pub fn plain_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
     if !is_sealed(&at) {
         return sha256_bytes(&at);
     }
     let k = key_near(&at)?;
     let mut h = Hasher(sha2::Digest::new());
-    crypt::decrypt(
-        &k,
-        &mut std::io::BufReader::new(fs::File::open(&at)?),
-        &mut h,
-    )?;
+    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(&at)?), &mut h)?;
     Ok(sha2::Digest::finalize(h.0).into())
 }
 
+/// A reader or writer that hashes the bytes going through it, when asked to.
+struct Tee<T> {
+    inner: T,
+    hash: Option<sha2::Sha256>,
+}
+
+impl<T> Tee<T> {
+    fn new(inner: T, hash: bool) -> Self {
+        Tee {
+            inner,
+            hash: hash.then(sha2::Digest::new),
+        }
+    }
+    fn sum(self) -> Option<String> {
+        self.hash.map(hex_sum)
+    }
+}
+
+impl<R: Read> Read for Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(h) = &mut self.hash {
+            sha2::Digest::update(h, &buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(b)?;
+        if let Some(h) = &mut self.hash {
+            sha2::Digest::update(h, &b[..n]);
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// What [`copy_hashed`] wrote.
+#[derive(Debug)]
+pub(crate) struct Copied {
+    /// Where the copy is: the destination, or its sealed copy.
+    pub at: PathBuf,
+    /// SHA-256 of the source file's bytes as stored (sealed bytes for a sealed file).
+    pub source_sum: String,
+    /// SHA-256 of the copy's bytes as stored, as `checksums.sha256` lists it.
+    pub sum: String,
+}
+
 /// Copies the file at `src` (plain or sealed) to `dst`, sealing it with `seal` (then saved as
-/// `dst.pbenc`). Written to a side file first. Returns where the copy is.
-pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> std::io::Result<PathBuf> {
-    let at = stored(src).ok_or(std::io::ErrorKind::NotFound)?;
+/// `dst.pbenc`). The copy keeps the source's file time. It is written under a staging name,
+/// synced, and only then renamed into place, so a stop or a power cut never leaves half a file
+/// under the real name, and a phone file named like a side file is never touched. Sealed files
+/// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
+pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
+    copy_with(src, dst, seal, false).map(|c| c.at)
+}
+
+/// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
+pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
+    copy_with(src, dst, seal, true)
+}
+
+fn copy_with(src: &Path, dst: &Path, seal: Option<&crypt::Key>, hash: bool) -> io::Result<Copied> {
+    let at = stored(src).ok_or(io::ErrorKind::NotFound)?;
     let target = match seal {
         Some(_) => crypt::sealed_path(dst),
         None => dst.to_path_buf(),
     };
-    // Copied under a temporary name first: a crash leaves no half file under the real name.
-    let mut part = target.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    if !is_sealed(&at) && seal.is_none() {
-        if let Err(e) = fs::copy(&at, &part).and_then(|_| fs::rename(&part, &target)) {
-            let _ = fs::remove_file(&part);
-            return Err(e);
-        }
-        return Ok(target);
-    }
-    let written = (|| {
-        let mut r = std::io::BufReader::new(fs::File::open(&at)?);
-        let mut w = std::io::BufWriter::new(fs::File::create(&part)?);
-        match (is_sealed(&at), seal) {
-            (true, None) => crypt::decrypt(&key_near(&at)?, &mut r, &mut w)?,
-            (false, Some(k)) => crypt::encrypt(k, &mut r, &mut w)?,
-            (true, Some(k)) => {
-                // Opened into memory first; such copies are between two protected backups.
-                let mut plain = zeroize::Zeroizing::new(Vec::new());
-                crypt::decrypt(&key_near(&at)?, &mut r, &mut *plain)?;
-                crypt::encrypt(k, &mut &plain[..], &mut w)?
+    let source = fs::File::open(&at)?;
+    let when = source.metadata()?.modified().ok();
+    let mut staged = Staged::new(&target)?;
+    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash);
+    let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash);
+    match (is_sealed(&at), seal) {
+        (false, None) => io::copy(&mut r, &mut w).map(|_| ()),
+        (true, None) => crypt::decrypt(&key_near(&at)?, &mut r, &mut w).map(|_| ()),
+        (false, Some(k)) => crypt::encrypt(k, &mut r, &mut w).map(|_| ()),
+        (true, Some(k)) => {
+            let from = key_near(&at)?;
+            if from.bytes() == k.bytes() {
+                // Same key: the sealed bytes already are what the copy needs.
+                io::copy(&mut r, &mut w).map(|_| ())
+            } else {
+                // Opened and sealed again a chunk at a time.
+                let mut opener = crypt::Opener::new(&from, &mut r)?;
+                crypt::encrypt(k, &mut opener, &mut w).map(|_| ())
             }
-            (false, None) => unreachable!("plain to plain is a copy"),
-        };
-        std::io::Write::flush(&mut w)?;
-        drop(w);
-        fs::rename(&part, &target)
-    })();
-    if let Err(e) = written {
-        let _ = fs::remove_file(&part);
-        return Err(e);
+        }
+    }?;
+    w.flush()?;
+    let (source_sum, sum) = (r.sum(), w.sum());
+    if let Some(t) = when {
+        staged.file()?.set_modified(t)?;
     }
-    Ok(target)
+    staged.commit()?;
+    Ok(Copied {
+        at: target,
+        source_sum: source_sum.unwrap_or_default(),
+        sum: sum.unwrap_or_default(),
+    })
 }
 
 /// The key to seal a file at `path` with, when backup `root`'s password protects that place.
 /// Err when it protects it but was not unlocked.
-pub fn seal_in(root: &Path, path: &Path) -> std::io::Result<Option<crypt::Key>> {
-    match lock_of(root).map_err(std::io::Error::other)? {
+pub fn seal_in(root: &Path, path: &Path) -> io::Result<Option<crypt::Key>> {
+    match lock_of(root).map_err(io::Error::other)? {
         Some(l) if protects(l.scope, &rel(root, path)) => {
             key_of(&l).map(Some).ok_or_else(locked_error)
         }
@@ -180,27 +247,50 @@ pub fn seal_in(root: &Path, path: &Path) -> std::io::Result<Option<crypt::Key>> 
     }
 }
 
-/// Seals the plain file `tmp` into a side file beside `sealed`, with the file time `mtime`
-/// (Unix seconds) when given, and deletes `tmp`. Returns the side file, for the caller to
-/// rename into place once the older copy is kept.
+/// A new, empty file under a reserved staging name in `dest`'s folder, never one that exists:
+/// a phone file named `photo.jpg.part` is never reused or removed.
+fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for _ in 0..16 {
+        let id = hex(&crypt::random::<8>());
+        let part = parent.join(format!(
+            "{STAGING_PREFIX}{}-seal-{id}.part",
+            std::process::id()
+        ));
+        match fs::File::create_new(&part) {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not reserve a unique staging file",
+    ))
+}
+
+/// Seals the plain file `tmp` into a staging file beside `sealed`, synced, with the file time
+/// `mtime` (Unix seconds) when given, and deletes `tmp`. Returns the staging file, for the
+/// caller to rename into place once the older copy is kept.
 pub fn seal_beside(
     tmp: &Path,
     sealed: &Path,
     key: &crypt::Key,
     mtime: Option<i64>,
-) -> std::io::Result<PathBuf> {
-    let mut part = sealed.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
+) -> io::Result<PathBuf> {
+    let (part, file) = reserve_beside(sealed)?;
     let written = (|| {
-        let mut r = std::io::BufReader::new(fs::File::open(tmp)?);
-        let mut w = std::io::BufWriter::new(fs::File::create(&part)?);
+        let mut r = BufReader::new(fs::File::open(tmp)?);
+        let mut w = BufWriter::new(file);
         crypt::encrypt(key, &mut r, &mut w)?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         if let Some(t) = mtime {
             file.set_modified(UNIX_EPOCH + Duration::from_secs(t.max(0) as u64))?;
         }
-        Ok(())
+        file.sync_all()
     })();
     let _ = fs::remove_file(tmp);
     match written {
@@ -233,7 +323,7 @@ pub fn needs_password(root: &Path, files: bool) -> bool {
 
 /// Writes `bytes` to `path` in backup `root`, sealed when its password protects that place.
 /// Returns where the file is.
-pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     match seal_in(root, path)? {
         Some(k) => {
             let sealed = crypt::sealed_path(path);
@@ -247,18 +337,42 @@ pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<Pat
     }
 }
 
+const OPEN_PREFIX: &str = "phone-backup-open-";
+
 /// The folder for opened copies of sealed files, emptied when the app closes.
 fn open_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("phone-backup-open-{}", std::process::id()))
+    std::env::temp_dir().join(format!("{OPEN_PREFIX}{}", std::process::id()))
+}
+
+/// Removes opened copies left by an earlier run of the app that ended without closing (a
+/// crash, a power cut): folders of other runs not touched since `before`.
+fn remove_stale_open_copies(temp: &Path, ours: &Path, before: SystemTime) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let stale = entry.file_name().to_string_lossy().starts_with(OPEN_PREFIX)
+            && path != ours
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < before);
+        if stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// A plain copy of a sealed file in a temporary folder, for opening in another program.
 /// Plain files are returned as they are.
-pub fn open_copy(path: &Path) -> std::io::Result<PathBuf> {
-    let at = stored(path).ok_or(std::io::ErrorKind::NotFound)?;
+pub fn open_copy(path: &Path) -> io::Result<PathBuf> {
+    static CLEANED: std::sync::Once = std::sync::Once::new();
+    let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
     if !is_sealed(&at) {
         return Ok(at);
     }
+    CLEANED.call_once(|| {
+        let day_ago = SystemTime::now() - Duration::from_secs(86_400);
+        remove_stale_open_copies(&std::env::temp_dir(), &open_dir(), day_ago);
+    });
     // A folder per file keeps two attachments of the same name apart.
     let dir = open_dir().join(hex(&crypt::random::<4>()));
     fs::create_dir_all(&dir)?;
@@ -277,59 +391,205 @@ mod tests {
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
 
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-lock-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    /// A backup folder with a password over `scope`, deleted and forgotten when the test ends.
+    struct Protected(tempfile::TempDir);
+
+    impl Protected {
+        fn new(scope: Scope) -> Protected {
+            let dir = tempfile::tempdir().unwrap();
+            set_password(dir.path(), "pw", scope).unwrap();
+            Protected(dir)
+        }
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for Protected {
+        fn drop(&mut self) {
+            forget(self.path());
+        }
+    }
+
+    fn sum_of(bytes: &[u8]) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes).into()
     }
 
     #[test]
-    fn reads_copies_and_hashes_sealed_files() {
-        let root = dir("files");
-        fs::create_dir_all(root.join("data")).unwrap();
-        fs::write(root.join("data/plain.txt"), "plain").unwrap();
-        set_password(&root, "pw", Scope::Data).unwrap();
-        let sms = root.join("data/sms.txt");
-        let at = write_file(&root, &sms, b"hello").unwrap();
+    fn a_protected_file_is_written_sealed_and_read_by_either_name() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+
+        let at = write_file(root.path(), &sms, b"hello").unwrap();
+
         assert_eq!(at, crypt::sealed_path(&sms));
         assert_eq!(stored(&sms), Some(at.clone()));
         assert_eq!(plain_path(&at), sms);
-        assert_eq!(root_of(&at), Some(root.clone()));
-        // By either name.
+        assert_eq!(root_of(&at).as_deref(), Some(root.path()));
         assert_eq!(read_file(&sms).unwrap(), b"hello");
         assert_eq!(read_file(&at).unwrap(), b"hello");
-        assert_eq!(read_file(&root.join("data/plain.txt")).unwrap(), b"plain");
-        assert_eq!(plain_sha256(&at).unwrap(), {
-            use sha2::Digest;
-            <[u8; 32]>::from(sha2::Sha256::digest(b"hello"))
-        });
-        // Outside the scope stays plain.
-        assert_eq!(
-            write_file(&root, &root.join("note.txt"), b"x").unwrap(),
-            root.join("note.txt")
-        );
+        assert_eq!(plain_sha256(&at).unwrap(), sum_of(b"hello"));
+    }
 
-        let out = dir("files-out");
-        let plain = copy_plain(&at, &out.join("sms.txt"), None).unwrap();
-        assert_eq!(fs::read(&plain).unwrap(), b"hello");
-        let other = Key::random();
-        let resealed = copy_plain(&at, &out.join("again.txt"), Some(&other)).unwrap();
-        assert_eq!(resealed, out.join("again.txt.pbenc"));
-        let back = crypt::decrypt_bytes(&other, &fs::read(&resealed).unwrap()).unwrap();
-        assert_eq!(back.as_slice(), b"hello");
+    #[test]
+    fn a_file_outside_the_scope_stays_plain() {
+        let root = Protected::new(Scope::Data);
+        let note = root.path().join("note.txt");
+        assert_eq!(write_file(root.path(), &note, b"x").unwrap(), note);
+        assert_eq!(read_file(&note).unwrap(), b"x");
+    }
 
-        forget(&root);
-        let err = read_file(&sms).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(write_file(&root, &sms, b"new").is_err());
+    #[test]
+    fn a_locked_backup_is_neither_read_nor_written() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        write_file(root.path(), &sms, b"hello").unwrap();
+        forget(root.path());
+
         assert_eq!(
             read_file(&sms).map_err(|e| e.kind()),
-            Err(std::io::ErrorKind::PermissionDenied)
+            Err(io::ErrorKind::PermissionDenied)
         );
-        assert!(!out.join("bad.txt.part").exists());
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&out);
+        assert!(write_file(root.path(), &sms, b"new").is_err());
+    }
+
+    #[test]
+    fn copies_open_reseal_and_keep_the_file_time() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        let at = write_file(root.path(), &sms, b"hello").unwrap();
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&at)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+
+        let plain = copy_plain(&at, &out.path().join("sms.txt"), None).unwrap();
+        let other = Key::random();
+        let resealed = copy_plain(&at, &out.path().join("again.txt"), Some(&other)).unwrap();
+
+        assert_eq!(fs::read(&plain).unwrap(), b"hello");
+        assert_eq!(resealed, out.path().join("again.txt.pbenc"));
+        let back = crypt::decrypt_bytes(&other, &fs::read(&resealed).unwrap()).unwrap();
+        assert_eq!(back.as_slice(), b"hello");
+        for copy in [&plain, &resealed] {
+            assert_eq!(fs::metadata(copy).unwrap().modified().unwrap(), when);
+        }
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_copy_under_the_same_key_keeps_the_sealed_bytes() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        let at = write_file(root.path(), &sms, b"hello").unwrap();
+        let k = key(root.path()).unwrap();
+
+        let copy = copy_plain(&at, &root.path().join("data/copy.txt"), Some(&k)).unwrap();
+
+        assert_eq!(fs::read(copy).unwrap(), fs::read(&at).unwrap());
+    }
+
+    #[test]
+    fn a_large_sealed_file_is_resealed_under_another_key() {
+        let root = Protected::new(Scope::All);
+        let video = root.path().join("files/v.mp4");
+        fs::create_dir_all(video.parent().unwrap()).unwrap();
+        let plain: Vec<u8> = (0..(3 << 20) + 11).map(|i| (i % 253) as u8).collect();
+        let at = write_file(root.path(), &video, &plain).unwrap();
+        let (other, out) = (Key::random(), tempfile::tempdir().unwrap());
+
+        let copied = copy_hashed(&at, &out.path().join("v.mp4"), Some(&other)).unwrap();
+
+        let sealed = fs::read(&copied.at).unwrap();
+        assert_eq!(*crypt::decrypt_bytes(&other, &sealed).unwrap(), plain);
+        assert_eq!(copied.sum, hex(&sum_of(&sealed)));
+        assert_eq!(copied.source_sum, hex(&sum_of(&fs::read(&at).unwrap())));
+    }
+
+    #[test]
+    fn a_copy_never_touches_a_phone_file_named_like_a_side_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("in.mp4"), dir.path().join("movie.mp4"));
+        fs::write(&src, "new").unwrap();
+        fs::write(dir.path().join("movie.mp4.part"), "the phone's own").unwrap();
+
+        copy_plain(&src, &dst, None).unwrap();
+
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("movie.mp4.part")).unwrap(),
+            "the phone's own"
+        );
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        let at = write_file(root.path(), &sms, b"hello").unwrap();
+        forget(root.path());
+        let out = tempfile::tempdir().unwrap();
+
+        assert!(copy_plain(&at, &out.path().join("sms.txt"), None).is_err());
+
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn seal_beside_uses_a_staging_name_and_the_phone_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = Key::random();
+        let tmp = dir.path().join("pulled");
+        fs::write(&tmp, "photo").unwrap();
+        let sealed = dir.path().join("a.jpg.pbenc");
+
+        let part = seal_beside(&tmp, &sealed, &k, Some(1_700_000_000)).unwrap();
+
+        let name = part.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(crate::disk::is_staging(&name), "{name}");
+        assert!(!tmp.exists());
+        assert_eq!(
+            fs::metadata(&part).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        );
+        assert_eq!(
+            crypt::decrypt_bytes(&k, &fs::read(&part).unwrap())
+                .unwrap()
+                .as_slice(),
+            b"photo"
+        );
+    }
+
+    #[test]
+    fn opened_copies_left_by_another_run_are_removed_once_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let (ours, theirs, other) = (
+            temp.path().join(format!("{OPEN_PREFIX}1")),
+            temp.path().join(format!("{OPEN_PREFIX}2")),
+            temp.path().join("someone-else"),
+        );
+        for d in [&ours, &theirs, &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let hour = Duration::from_secs(3600);
+
+        remove_stale_open_copies(temp.path(), &ours, SystemTime::now() - hour);
+        let kept_while_fresh = theirs.exists();
+        remove_stale_open_copies(temp.path(), &ours, SystemTime::now() + hour);
+
+        assert!(kept_while_fresh);
+        assert!(!theirs.exists());
+        assert!(ours.exists() && other.exists());
     }
 
     #[test]
@@ -343,7 +603,6 @@ mod tests {
             ("apps/com.x/base.apk", false, true),
             ("history/2026-11-10_143205/files/DCIM/a.jpg", false, true),
             ("history/2026-11-10_143205/run.json", false, false),
-            ("jpg/files/DCIM/a.jpg", false, true),
             ("jpg/files/DCIM/a.jpg", false, true),
             ("checksums.sha256", false, false),
             ("report.txt", false, false),

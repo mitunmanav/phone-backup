@@ -4,15 +4,16 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use crate::backup::{read_sums, rel, sha256};
+use crate::disk::{walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key, lock_of};
-use crate::store::{protects, stored};
+use crate::store::{plain_path, protects, stored};
 use crate::words::{count, files};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The folder inside a backup that holds older versions.
 pub const HISTORY: &str = "history";
@@ -33,8 +34,12 @@ pub struct Replaced {
 pub struct Run {
     /// The run's folder name, such as "2026-11-10_143205", its local start time.
     pub name: String,
-    /// Start time in Unix seconds, to sort and prune by.
+    /// Start time in Unix seconds, to show and to prune by.
     pub when: i64,
+    /// The run's place in the backup's order: 1 for the first run that recorded one, and up.
+    /// Runs keep this order even when the computer's clock was set back. 0 for runs saved by
+    /// older versions of the app, which are placed by `when`.
+    pub seq: u64,
     /// How the phone was read: "USB or Wi-Fi" or "MTP".
     pub how: String,
     /// Files new in the backup, with their size.
@@ -95,6 +100,7 @@ impl Run {
         let v = serde_json::json!({
             "version": 1,
             "started": self.when,
+            "seq": self.seq,
             "how": self.how,
             "finished": self.finished,
             "added": added,
@@ -111,6 +117,7 @@ impl Run {
         Some(Run {
             name: name.to_string(),
             when: v["started"].as_i64().unwrap_or(0),
+            seq: v["seq"].as_u64().unwrap_or(0),
             how: v["how"].as_str().unwrap_or_default().to_string(),
             finished: v["finished"].as_bool().unwrap_or(false),
             added: list("added")
@@ -142,7 +149,7 @@ pub fn runs(root: &Path) -> Vec<Run> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().is_dir())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let dir = e.path();
@@ -155,7 +162,7 @@ pub fn runs(root: &Path) -> Vec<Run> {
                         .ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_secs() as i64),
-                    replaced: walk(&dir)
+                    replaced: kept_in(&dir)
                         .into_iter()
                         .map(|(path, size)| Replaced {
                             path,
@@ -168,30 +175,46 @@ pub fn runs(root: &Path) -> Vec<Run> {
                 })
         })
         .collect();
-    runs.sort_by(|a, b| (a.when, &a.name).cmp(&(b.when, &b.name)));
+    in_order(&mut runs);
     runs
 }
 
-/// Every file under `dir` but `run.json`, as (path inside it with `/`, size).
-fn walk(dir: &Path) -> Vec<(String, u64)> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(p),
-                Ok(m) if !(d == dir && e.file_name() == RUN) => out.push((rel(dir, &p), m.len())),
-                _ => {}
-            }
-        }
+/// Sorts runs oldest first. The clock places them; runs that recorded their place (`seq`) then
+/// take the clock's places for their group in that order, so a clock set back cannot swap
+/// two of them.
+fn in_order(runs: &mut [Run]) {
+    runs.sort_by(|a, b| (a.when, &a.name).cmp(&(b.when, &b.name)));
+    let slots: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].seq > 0).collect();
+    let mut placed: Vec<Run> = slots
+        .iter()
+        .map(|&i| std::mem::take(&mut runs[i]))
+        .collect();
+    placed.sort_by_key(|r| r.seq);
+    for (slot, run) in slots.into_iter().zip(placed) {
+        runs[slot] = run;
     }
-    out.sort();
-    out
+}
+
+/// Every file under a run's folder but `run.json`, as (path inside it with `/`, size).
+fn kept_in(dir: &Path) -> Vec<(String, u64)> {
+    walk(dir, |rel| rel == RUN)
+        .files
+        .into_iter()
+        .filter(|f| f.rel != RUN)
+        .map(|f| (f.rel, f.len))
+        .collect()
+}
+
+/// A path inside the backup without `.pbenc`: versions are matched by the file's own name, so
+/// a copy sealed or opened since still counts as the same file.
+fn plain_rel(path: &str) -> &str {
+    path.strip_suffix(&format!(".{}", crypt::EXT)[..])
+        .unwrap_or(path)
 }
 
 /// The backup as it was right after one run: the latest folder, with `swap` files taken from
-/// a later run's history instead, and `skip` files left out because they came later.
+/// a later run's history instead, and `skip` files left out because they came later. Both
+/// are keyed by the file's own name, without `.pbenc`.
 #[derive(Default, Debug)]
 pub struct AsOf {
     pub swap: HashMap<String, PathBuf>,
@@ -199,18 +222,18 @@ pub struct AsOf {
 }
 
 impl AsOf {
-    /// Where the copy of `path` (inside the backup, with `/`) is for this version, or None
-    /// when the version did not have it yet.
+    /// Where the copy of `path` (inside the backup, with `/`, sealed name or not) is for this
+    /// version, or None when the version did not have it yet. A copy from a later run's
+    /// history is found by either name.
     pub fn file(&self, root: &Path, path: &str) -> Option<PathBuf> {
-        if self.skip.contains(path) {
+        let plain = plain_rel(path);
+        if self.skip.contains(plain) {
             return None;
         }
-        Some(
-            self.swap
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| root.join(path)),
-        )
+        Some(match self.swap.get(plain) {
+            Some(old) => stored(old).unwrap_or_else(|| old.clone()),
+            None => root.join(path),
+        })
     }
 }
 
@@ -227,13 +250,16 @@ pub fn as_of(root: &Path, name: &str) -> AsOf {
     for later in &runs[at + 1..] {
         let dir = root.join(HISTORY).join(&later.name);
         for r in &later.replaced {
-            if decided.insert(r.path.clone()) {
-                v.swap.insert(r.path.clone(), dir.join(&r.path));
+            let plain = plain_rel(&r.path);
+            if decided.insert(plain.to_string()) {
+                v.swap
+                    .insert(plain.to_string(), plain_path(&dir.join(&r.path)));
             }
         }
         for (path, _) in &later.added {
-            if decided.insert(path.clone()) {
-                v.skip.insert(path.clone());
+            let plain = plain_rel(path);
+            if decided.insert(plain.to_string()) {
+                v.skip.insert(plain.to_string());
             }
         }
     }
@@ -243,20 +269,22 @@ pub fn as_of(root: &Path, name: &str) -> AsOf {
 /// `path` (inside the backup, with `/`) as of run `version`, or the latest for None: the copy
 /// itself or its sealed copy. None when that version did not have it.
 pub fn file_as_of(root: &Path, version: Option<&str>, path: &str) -> Option<PathBuf> {
-    let v = match version {
-        None => return stored(&root.join(path)),
-        Some(name) => as_of(root, name),
+    let at = match version {
+        None => root.join(path),
+        Some(name) => as_of(root, name).file(root, path)?,
     };
-    [path.to_string(), format!("{path}.{}", crypt::EXT)]
-        .iter()
-        .filter_map(|p| v.file(root, p))
-        .find(|f| f.exists())
+    stored(&at)
 }
 
 /// Rewrites every run's file names with `name` (a sealed file's name changes when its
-/// backup's password is turned on or off). A replaced copy whose name changed, or that is in
-/// `fresh` (rewritten), gets the SHA-256 of its new bytes.
-pub fn rename_in_runs(root: &Path, name: &dyn Fn(&Path, &str) -> String, fresh: &HashSet<PathBuf>) {
+/// backup's password is turned on or off). A replaced copy in `fresh` (just rewritten) gets
+/// the SHA-256 given there; one renamed earlier and not in `fresh` is hashed again. Err when
+/// a run's `run.json` could not be saved.
+pub fn rename_in_runs(
+    root: &Path,
+    name: &dyn Fn(&Path, &str) -> String,
+    fresh: &HashMap<PathBuf, String>,
+) -> Result<(), String> {
     for mut run in runs(root) {
         let dir = root.join(HISTORY).join(&run.name);
         let before = run.clone();
@@ -265,22 +293,29 @@ pub fn rename_in_runs(root: &Path, name: &dyn Fn(&Path, &str) -> String, fresh: 
         }
         for r in &mut run.replaced {
             let new = name(&dir, &r.path);
-            if new != r.path || fresh.contains(&dir.join(&new)) {
-                r.sum = sha256(&dir.join(&new)).ok();
-                r.path = new;
+            let at = dir.join(&new);
+            if let Some(sum) = fresh.get(&at) {
+                r.sum = Some(sum.clone());
+            } else if new != r.path {
+                r.sum = sha256(&at).ok();
             }
+            r.path = new;
         }
         if run != before {
-            let part = dir.join(format!("{RUN}.part"));
-            if fs::write(&part, run.to_json()).is_ok() {
-                let _ = fs::rename(&part, dir.join(RUN));
-            }
+            write_whole(&dir.join(RUN), run.to_json().as_bytes())
+                .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
         }
     }
+    Ok(())
 }
 
-/// Records one run while it happens. Dropping it saves `run.json`, so a stopped or failed run
-/// still lists the copies it moved aside.
+/// How often a run's record is saved while it goes on, so a crash or a power cut loses at most
+/// this much of its list of new files.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+
+/// Records one run while it happens. Its `run.json` is saved soon after the first change, then
+/// at most every [`SAVE_EVERY`], and once more when it is dropped, so a stopped, failed or
+/// crashed run still lists the copies it moved aside and the files it added.
 pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
@@ -289,6 +324,8 @@ pub struct Recorder {
     run: RefCell<Run>,
     /// The backup's key and what it protects, when it has a password.
     seal: Option<(crypt::Key, Scope)>,
+    /// When `run.json` was last saved, if it was.
+    saved: Cell<Option<Instant>>,
 }
 
 impl Recorder {
@@ -304,9 +341,14 @@ impl Recorder {
             n += 1;
             name = format!("{base}_{n}");
         }
+        Recorder::with_name(root, how, name, when)
+    }
+
+    fn with_name(root: &Path, how: &str, name: String, when: i64) -> Recorder {
+        let seq = runs(root).iter().map(|r| r.seq).max().unwrap_or(0) + 1;
         Recorder {
             root: root.to_path_buf(),
-            dir: history.join(&name),
+            dir: root.join(HISTORY).join(&name),
             sums: read_sums(root),
             seal: lock_of(root)
                 .ok()
@@ -315,10 +357,18 @@ impl Recorder {
             run: RefCell::new(Run {
                 name,
                 when,
+                seq,
                 how: how.to_string(),
                 ..Run::default()
             }),
+            saved: Cell::new(None),
         }
+    }
+
+    /// A run with a set name and start time, for tests.
+    #[cfg(test)]
+    pub(crate) fn named(root: &Path, name: &str, when: i64) -> Recorder {
+        Recorder::with_name(root, "test", name.to_string(), when)
     }
 
     /// Moves the copy at `path` aside before a new one takes its place. Same disk, so instant.
@@ -343,6 +393,7 @@ impl Recorder {
             size: meta.len(),
             sum,
         });
+        self.save_soon();
         Ok(())
     }
 
@@ -358,6 +409,7 @@ impl Recorder {
             .borrow_mut()
             .added
             .push((rel(&self.root, path), size));
+        self.save_soon();
     }
 
     /// Notes files the phone no longer has (paths inside the backup). Ones an earlier run
@@ -372,6 +424,21 @@ impl Recorder {
     pub(crate) fn finish(self) {
         self.run.borrow_mut().finished = true;
     }
+
+    /// Saves `run.json` when it was never saved, or not for [`SAVE_EVERY`].
+    fn save_soon(&self) {
+        let due = self.saved.get().is_none_or(|t| t.elapsed() >= SAVE_EVERY);
+        if due {
+            self.save(&self.run.borrow());
+            self.saved.set(Some(Instant::now()));
+        }
+    }
+
+    fn save(&self, run: &Run) {
+        if fs::create_dir_all(&self.dir).is_ok() {
+            let _ = write_whole(&self.dir.join(RUN), run.to_json().as_bytes());
+        }
+    }
 }
 
 impl Drop for Recorder {
@@ -385,23 +452,33 @@ impl Drop for Recorder {
         run.added.sort();
         run.replaced.sort_by(|a, b| a.path.cmp(&b.path));
         run.gone.sort();
-        let _ = fs::create_dir_all(&self.dir);
-        let part = self.dir.join(format!("{RUN}.part"));
-        if fs::write(&part, run.to_json()).is_ok() {
-            let _ = fs::rename(&part, self.dir.join(RUN));
-        }
+        let run = run.clone();
+        self.save(&run);
     }
 }
 
 /// Paths in the backup's storage folders (and `apps` with `apps`) that a run did not list:
-/// the phone no longer has them. `listed` holds the run's files, with full paths.
+/// the phone no longer has them. `listed` holds the run's files, with full paths. On Windows,
+/// where a name differing only in case is the same file, case does not count: a file the phone
+/// renamed from `IMG.JPG` to `img.jpg` is not gone.
 pub fn gone_from(
     root: &Path,
     sums: &BTreeMap<String, String>,
     tops: &[String],
     listed: &HashSet<PathBuf>,
 ) -> Vec<String> {
-    let listed: HashSet<String> = listed.iter().map(|p| rel(root, p)).collect();
+    gone_from_with(root, sums, tops, listed, cfg!(windows))
+}
+
+fn gone_from_with(
+    root: &Path,
+    sums: &BTreeMap<String, String>,
+    tops: &[String],
+    listed: &HashSet<PathBuf>,
+    any_case: bool,
+) -> Vec<String> {
+    let fold = |s: String| if any_case { s.to_lowercase() } else { s };
+    let listed: HashSet<String> = listed.iter().map(|p| fold(rel(root, p))).collect();
     sums.keys()
         .filter(|k| {
             tops.iter().any(|t| {
@@ -409,25 +486,58 @@ pub fn gone_from(
                     .is_some_and(|r| r.starts_with('/'))
             })
         })
-        .filter(|k| !listed.contains(*k))
+        .filter(|k| !listed.contains(&fold(k.to_string())))
         .cloned()
         .collect()
 }
 
+/// Deletes a run's folder. Windows refuses to delete read-only files, so on failure their
+/// read-only mark is cleared and it tries once more.
+fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
+    let first = fs::remove_dir_all(dir);
+    if first.is_err() && cfg!(windows) {
+        for f in walk(dir, |_| false).files {
+            if let Ok(meta) = fs::metadata(&f.path) {
+                let mut perms = meta.permissions();
+                // Windows only: this clears the read-only mark, it opens nothing to others.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&f.path, perms);
+            }
+        }
+        return fs::remove_dir_all(dir);
+    }
+    first
+}
+
 /// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
 /// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
+/// Age never removes the newest run, and nothing goes by age while the clock reads earlier
+/// than the newest run's start: the clock is then wrong, and ages read from it would be too.
 pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
-    let runs = runs(root);
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    prune_at(root, keep, months, now)
+}
+
+fn prune_at(
+    root: &Path,
+    keep: Option<usize>,
+    months: Option<u32>,
+    now: i64,
+) -> Result<usize, String> {
+    let runs = runs(root);
     let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
+    let by_age = months.filter(|_| now >= newest);
     let mut gone = 0;
     for (i, run) in runs.iter().enumerate() {
-        let old = months.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
+        let is_newest = i + 1 == runs.len();
+        let old = !is_newest && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
         if i < too_many || old {
             let dir = root.join(HISTORY).join(&run.name);
-            fs::remove_dir_all(&dir)
+            remove_run_folder(&dir)
                 .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
             gone += 1;
         }
@@ -439,12 +549,13 @@ pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<us
     Ok(gone)
 }
 
-/// Re-hashes every replaced copy kept in history. Returns (files checked, problems in words,
-/// one line per version that has any).
+/// Re-hashes every replaced copy kept in history. Returns (files checked against a recorded
+/// sum, problems in words, one line per version that has any). A copy with no recorded sum
+/// (from a run that crashed before saving its record) is only checked to be there.
 pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>) {
     let runs = runs(root);
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
-    let (mut checked, mut lines) = (0, Vec::new());
+    let (mut done, mut checked, mut lines) = (0, 0, Vec::new());
     for run in &runs {
         let dir = root.join(HISTORY).join(&run.name);
         let (mut changed, mut missing) = (Vec::new(), Vec::new());
@@ -453,15 +564,24 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
                 return (checked, lines);
             }
             report(Msg::Progress {
-                done: checked,
+                done,
                 total,
                 now: format!("{HISTORY}/{}/{}", run.name, r.path),
             });
-            checked += 1;
-            match (sha256(&dir.join(&r.path)), &r.sum) {
-                (Err(_), _) => missing.push(r.path.as_str()),
-                (Ok(s), Some(want)) if s != *want => changed.push(r.path.as_str()),
-                _ => {}
+            done += 1;
+            let at = dir.join(&r.path);
+            match &r.sum {
+                Some(want) => match sha256(&at) {
+                    Err(_) => missing.push(r.path.as_str()),
+                    Ok(s) => {
+                        checked += 1;
+                        if s != *want {
+                            changed.push(r.path.as_str());
+                        }
+                    }
+                },
+                None if !at.is_file() => missing.push(r.path.as_str()),
+                None => {}
             }
         }
         for (list, what) in [(&changed, "changed"), (&missing, "missing")] {
@@ -531,20 +651,9 @@ mod tests {
     use crate::password::{forget, set_password};
     use crate::store::read_text;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pb-history-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     /// One run: writes `files` (path, text) into the latest folder, keeping replaced copies.
     fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {
-        let mut rec = Recorder::start(root, "test");
-        let dir = root.join(HISTORY).join(name);
-        rec.dir = dir;
-        rec.run.get_mut().name = name.into();
-        rec.run.get_mut().when = when;
+        let rec = Recorder::named(root, name, when);
         let mut written = Vec::new();
         for (path, text) in files {
             let p = root.join(path);
@@ -561,11 +670,38 @@ mod tests {
         rec.finish();
     }
 
+    /// Three runs: a.txt "one" then "two" then "three"; b.txt in run 1, c.txt in run 3.
+    fn three_runs(root: &Path) {
+        backup(
+            root,
+            "r1",
+            1,
+            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+        );
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        backup(
+            root,
+            "r3",
+            3,
+            &[("files/a.txt", "three"), ("files/c.txt", "sea")],
+        );
+    }
+
+    fn names(root: &Path) -> Vec<String> {
+        runs(root).into_iter().map(|r| r.name).collect()
+    }
+
+    fn sha256_text(s: &str) -> String {
+        use sha2::Digest;
+        crate::password::hex(&sha2::Sha256::digest(s.as_bytes()))
+    }
+
     #[test]
     fn protected_data_is_sealed_and_kept_like_plain_data() {
-        let root = temp("sealed");
-        set_password(&root, "pw", Scope::Data).unwrap();
-        let k = key(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let k = key(root).unwrap();
         let sms = root.join("data/sms.txt");
         fs::create_dir_all(sms.parent().unwrap()).unwrap();
         // A plain copy from before the password.
@@ -579,44 +715,36 @@ mod tests {
             .unwrap()
         };
 
-        let rec = Recorder::start(&root, "test");
+        let rec = Recorder::named(root, "r1", 1);
         let at = keep_data(&rec, &sms, "one").unwrap();
         assert_eq!(at, crypt::sealed_path(&sms));
         assert!(!sms.exists());
         assert_eq!(open(&at), "one");
         let before = fs::read(&at).unwrap();
         keep_data(&rec, &sms, "one").unwrap();
-        assert_eq!(
-            fs::read(&at).unwrap(),
-            before,
-            "unchanged text is not rewritten"
-        );
-        let dir = rec.dir.clone();
+        assert_eq!(fs::read(&at).unwrap(), before, "unchanged text is kept");
         rec.finish();
         assert_eq!(
-            fs::read_to_string(dir.join("data/sms.txt")).unwrap(),
+            fs::read_to_string(root.join("history/r1/data/sms.txt")).unwrap(),
             "old plain"
         );
 
-        let rec = Recorder::start(&root, "test");
-        let dir2 = rec.dir.clone();
+        let rec = Recorder::named(root, "r2", 2);
         keep_data(&rec, &sms, "two").unwrap();
         // Files outside the scope stay plain.
         let calls = keep_data(&rec, &root.join("report-like.txt"), "plain").unwrap();
         assert_eq!(fs::read_to_string(calls).unwrap(), "plain");
         rec.finish();
         assert_eq!(open(&crypt::sealed_path(&sms)), "two");
-        assert_eq!(open(&dir2.join("data/sms.txt.pbenc")), "one");
-        let all = runs(&root);
+        assert_eq!(open(&root.join("history/r2/data/sms.txt.pbenc")), "one");
+        let all = runs(root);
         assert_eq!(all.last().unwrap().replaced[0].path, "data/sms.txt.pbenc");
-        // Each version reads back by the file's own name: the plain copy from before the
-        // password, the first sealed text, then the latest.
-        let read = |v: Option<&str>| read_text(&file_as_of(&root, v, "data/sms.txt").unwrap());
-        assert_eq!(read(Some(&all[0].name)).unwrap(), "one");
+        // Each version reads back by the file's own name.
+        let read = |v: Option<&str>| read_text(&file_as_of(root, v, "data/sms.txt").unwrap());
+        assert_eq!(read(Some("r1")).unwrap(), "one");
         assert_eq!(read(None).unwrap(), "two");
-        assert_eq!(file_as_of(&root, None, "data/none.txt"), None);
-        forget(&root);
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(file_as_of(root, None, "data/none.txt"), None);
+        forget(root);
     }
 
     #[test]
@@ -632,33 +760,19 @@ mod tests {
 
     #[test]
     fn keeps_each_replaced_copy() {
-        let root = temp("keeps");
-        backup(
-            &root,
-            "r1",
-            1,
-            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
-        );
-        backup(&root, "r2", 2, &[("files/a.txt", "two")]);
-        backup(
-            &root,
-            "r3",
-            3,
-            &[("files/a.txt", "three"), ("files/c.txt", "sea")],
-        );
-        let read = |p: PathBuf| fs::read_to_string(p).unwrap();
-        assert_eq!(read(root.join("files/a.txt")), "three");
-        assert_eq!(read(root.join("history/r2/files/a.txt")), "one");
-        assert_eq!(read(root.join("history/r3/files/a.txt")), "two");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("files/a.txt"), "three");
+        assert_eq!(read("history/r2/files/a.txt"), "one");
+        assert_eq!(read("history/r3/files/a.txt"), "two");
         // Unchanged files are never copied into history.
         assert!(!root.join("history/r2/files/b.txt").exists());
         assert!(!root.join("history/r3/files/b.txt").exists());
 
-        let runs = runs(&root);
-        assert_eq!(
-            runs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-            ["r1", "r2", "r3"]
-        );
+        let runs = runs(root);
+        assert_eq!(names(root), ["r1", "r2", "r3"]);
         assert_eq!(runs[0].added.len(), 2);
         assert_eq!(runs[2].said(), "1 new, 1 replaced");
         // The sum of the replaced copy came from the checksums of the run before.
@@ -666,35 +780,15 @@ mod tests {
             runs[1].replaced[0].sum.as_deref(),
             Some(sha256_text("one").as_str())
         );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn sha256_text(s: &str) -> String {
-        use sha2::Digest;
-        sha2::Sha256::digest(s.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
     }
 
     #[test]
     fn reads_any_version() {
-        let root = temp("versions");
-        backup(
-            &root,
-            "r1",
-            1,
-            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
-        );
-        backup(&root, "r2", 2, &[("files/a.txt", "two")]);
-        backup(
-            &root,
-            "r3",
-            3,
-            &[("files/a.txt", "three"), ("files/c.txt", "sea")],
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
         let text = |v: Option<&str>, p: &str| {
-            file_as_of(&root, v, p).map(|f| fs::read_to_string(f).unwrap())
+            file_as_of(root, v, p).map(|f| fs::read_to_string(f).unwrap())
         };
         assert_eq!(text(Some("r1"), "files/a.txt").as_deref(), Some("one"));
         assert_eq!(text(Some("r2"), "files/a.txt").as_deref(), Some("two"));
@@ -704,79 +798,211 @@ mod tests {
         // c.txt came in run 3.
         assert_eq!(text(Some("r2"), "files/c.txt"), None);
         assert_eq!(text(Some("r3"), "files/c.txt").as_deref(), Some("sea"));
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_old_version_never_falls_back_to_the_latest_copy_under_its_other_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.jpg", "old")]);
+        backup(root, "r2", 2, &[("files/a.jpg", "new")]);
+        // Both copies sealed since, but r2's record still names the plain one.
+        for p in ["files/a.jpg", "history/r2/files/a.jpg"] {
+            fs::rename(root.join(p), root.join(format!("{p}.pbenc"))).unwrap();
+        }
+
+        let old = file_as_of(root, Some("r1"), "files/a.jpg").unwrap();
+
+        assert_eq!(old, root.join("history/r2/files/a.jpg.pbenc"));
+        assert_eq!(fs::read_to_string(old).unwrap(), "old");
     }
 
     #[test]
     fn a_closed_run_still_counts() {
-        let root = temp("closed");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         fs::create_dir_all(root.join("history/r1/files")).unwrap();
         fs::write(root.join("history/r1/files/a.txt"), "old").unwrap();
-        let runs = runs(&root);
+        let runs = runs(root);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].replaced[0].path, "files/a.txt");
         assert!(!runs[0].finished);
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_crashed_run_still_lists_the_files_it_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let rec = Recorder::named(root, "r2", 2);
+        fs::write(root.join("files/new.txt"), "new").unwrap();
+        rec.added(&root.join("files/new.txt"), 3);
+
+        // A crash: the record is never dropped.
+        std::mem::forget(rec);
+
+        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), None);
+        assert!(!runs(root)[1].finished);
     }
 
     #[test]
     fn a_stopped_empty_run_leaves_nothing() {
-        let root = temp("empty");
-        drop(Recorder::start(&root, "test"));
-        assert!(runs(&root).is_empty());
-        Recorder::start(&root, "test").finish();
-        assert_eq!(runs(&root).len(), 1);
-        assert_eq!(runs(&root)[0].said(), "Nothing changed");
-        let _ = fs::remove_dir_all(&root);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        drop(Recorder::start(root, "test"));
+        assert!(runs(root).is_empty());
+        Recorder::start(root, "test").finish();
+        assert_eq!(runs(root).len(), 1);
+        assert_eq!(runs(root)[0].said(), "Nothing changed");
     }
 
     #[test]
-    fn prunes_oldest_runs_only() {
-        let root = temp("prune");
-        backup(&root, "r1", 1, &[("files/a.txt", "one")]);
-        backup(&root, "r2", 2, &[("files/a.txt", "two")]);
-        backup(&root, "r3", 3, &[("files/a.txt", "three")]);
-        assert_eq!(prune(&root, Some(2), None), Ok(1));
-        let names: Vec<String> = runs(&root).into_iter().map(|r| r.name).collect();
-        assert_eq!(names, ["r2", "r3"]);
+    fn runs_keep_their_order_when_the_clock_was_set_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "b-first", 300, &[("files/a.txt", "one")]);
+        backup(root, "a-second", 200, &[("files/a.txt", "two")]);
+        backup(root, "c-third", 100, &[("files/a.txt", "three")]);
+
+        assert_eq!(names(root), ["b-first", "a-second", "c-third"]);
+        let text = |v| fs::read_to_string(file_as_of(root, Some(v), "files/a.txt").unwrap());
+        assert_eq!(text("b-first").unwrap(), "one");
+        assert_eq!(text("a-second").unwrap(), "two");
+    }
+
+    #[test]
+    fn runs_from_older_versions_go_first_in_time_order() {
+        let mut runs = vec![
+            Run {
+                name: "new".into(),
+                when: 10,
+                seq: 1,
+                ..Run::default()
+            },
+            Run {
+                name: "old-2".into(),
+                when: 5,
+                ..Run::default()
+            },
+            Run {
+                name: "old-1".into(),
+                when: 1,
+                ..Run::default()
+            },
+        ];
+        in_order(&mut runs);
+        let names: Vec<_> = runs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["old-1", "old-2", "new"]);
+    }
+
+    #[test]
+    fn prunes_oldest_runs_by_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        assert_eq!(prune(root, Some(2), None), Ok(1));
+        assert_eq!(names(root), ["r2", "r3"]);
         assert_eq!(
             fs::read_to_string(root.join("files/a.txt")).unwrap(),
             "three"
         );
+    }
+
+    #[test]
+    fn pruning_by_age_keeps_the_newest_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
         // Every run here started in 1970, far over a month ago.
-        assert_eq!(prune(&root, None, Some(1)), Ok(2));
-        assert!(!root.join(HISTORY).exists());
+        assert_eq!(prune(root, None, Some(1)), Ok(2));
+        assert_eq!(names(root), ["r3"]);
         assert_eq!(
             fs::read_to_string(root.join("files/a.txt")).unwrap(),
             "three"
         );
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pruning_by_age_waits_while_the_clock_is_behind_the_newest_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = 86_400;
+        backup(root, "r1", 0, &[("files/a.txt", "one")]);
+        backup(root, "r2", 400 * day, &[("files/a.txt", "two")]);
+        backup(root, "r3", 500 * day, &[("files/a.txt", "three")]);
+
+        assert_eq!(prune_at(root, None, Some(1), 300 * day), Ok(0));
+        assert_eq!(prune_at(root, None, Some(1), 501 * day), Ok(2));
+        assert_eq!(names(root), ["r3"]);
+    }
+
+    #[test]
+    fn pruning_by_count_and_age_together_removes_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = 86_400;
+        backup(root, "r1", 0, &[("files/a.txt", "one")]);
+        backup(root, "r2", 100 * day, &[("files/a.txt", "two")]);
+        backup(root, "r3", 200 * day, &[("files/a.txt", "three")]);
+        backup(root, "r4", 201 * day, &[("files/a.txt", "four")]);
+
+        // Count leaves three (drops r1); age drops r2, over a month older than day 202.
+        assert_eq!(prune_at(root, Some(3), Some(1), 202 * day), Ok(2));
+        assert_eq!(names(root), ["r3", "r4"]);
+    }
+
+    #[test]
+    fn renaming_in_runs_follows_new_names_and_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        let kept = root.join("history/r2/files/a.txt.pbenc");
+        fs::rename(root.join("history/r2/files/a.txt"), &kept).unwrap();
+        let fresh = HashMap::from([(kept, "f00d".to_string())]);
+        let sealed = |_: &Path, p: &str| format!("{}.pbenc", plain_rel(p));
+
+        rename_in_runs(root, &sealed, &fresh).unwrap();
+
+        let runs = runs(root);
+        assert_eq!(runs[0].added[0].0, "files/a.txt.pbenc");
+        assert_eq!(runs[1].replaced[0].path, "files/a.txt.pbenc");
+        assert_eq!(runs[1].replaced[0].sum.as_deref(), Some("f00d"));
     }
 
     #[test]
     fn checks_history_copies() {
-        let root = temp("verify");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         backup(
-            &root,
+            root,
             "r1",
             1,
             &[("files/a.txt", "one"), ("files/b.txt", "bee")],
         );
         backup(
-            &root,
+            root,
             "r2",
             2,
             &[("files/a.txt", "two"), ("files/b.txt", "bea")],
         );
-        assert_eq!(verify_history(&root, &|_| {}), (2, Vec::new()));
+        assert_eq!(verify_history(root, &|_| {}), (2, Vec::new()));
         fs::write(root.join("history/r2/files/a.txt"), "ONE").unwrap();
         fs::remove_file(root.join("history/r2/files/b.txt")).unwrap();
-        let (n, lines) = verify_history(&root, &|_| {});
-        assert_eq!(n, 2);
+        let (n, lines) = verify_history(root, &|_| {});
+        assert_eq!(n, 1);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("1 file changed") && lines[0].contains("files/a.txt"));
         assert!(lines[1].contains("missing") && lines[1].contains("files/b.txt"));
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_with_no_sum_is_not_counted_as_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("history/r1/files")).unwrap();
+        fs::write(root.join("history/r1/files/a.txt"), "old").unwrap();
+        assert_eq!(verify_history(root, &|_| {}), (0, Vec::new()));
     }
 
     #[test]
@@ -796,6 +1022,19 @@ mod tests {
         assert_eq!(
             gone_from(&root, &sums, &["files".into()], &listed),
             ["files/b"]
+        );
+    }
+
+    #[test]
+    fn a_name_changed_only_in_case_is_not_gone_where_case_does_not_count() {
+        let root = PathBuf::from("root");
+        let sums: BTreeMap<String, String> = [("files/IMG.JPG".to_string(), String::new())].into();
+        let listed: HashSet<PathBuf> = [root.join("files").join("img.jpg")].into();
+        let tops = ["files".to_string()];
+        assert!(gone_from_with(&root, &sums, &tops, &listed, true).is_empty());
+        assert_eq!(
+            gone_from_with(&root, &sums, &tops, &listed, false),
+            ["files/IMG.JPG"]
         );
     }
 }

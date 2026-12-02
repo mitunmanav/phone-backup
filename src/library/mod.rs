@@ -12,6 +12,7 @@ pub use history::{
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
 use crate::backup::REPORT;
+use crate::disk::is_staging;
 use crate::password::has_password;
 use crate::restore::has_personal;
 use std::fs;
@@ -50,6 +51,10 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
+    // An archive still being unpacked, or one a crash cut short, is not a backup.
+    if is_staging(&path.file_name()?.to_string_lossy()) {
+        return None;
+    }
     let dirs: Vec<String> = fs::read_dir(path)
         .ok()?
         .flatten()
@@ -114,5 +119,14 @@ mod tests {
         );
         assert_eq!(found[0].age_days, Some(0));
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn a_half_unpacked_archive_is_never_listed_as_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let half = dir.path().join(".phone-backup-1-open-ab12.part");
+        fs::create_dir_all(half.join("files/DCIM")).unwrap();
+        assert!(saved_backups(dir.path()).is_empty());
+        assert!(saved_backups(&half).is_empty());
     }
 }

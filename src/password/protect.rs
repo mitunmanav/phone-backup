@@ -1,17 +1,19 @@
 //! Turning a backup's password on, changing what it protects, and turning it off, for the
-//! files already in the backup. Each file is written whole under its new name, given its old
-//! file time, and only then is the old one deleted, so a stop or a crash loses nothing: running
-//! it again carries on where it ended.
+//! files already in the backup. Each file is written whole under its new name, synced, given
+//! its old file time, and only then is the old one deleted, so a stop or a crash loses nothing:
+//! running it again carries on where it ended.
 
 use crate::backup::{read_sums, rel, sha256, write_sums};
+use crate::disk::walk;
 use crate::job::{LOCKED, Msg, stopped};
-use crate::library::rename_in_runs;
+use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{Pending, Scope, drop_password, key, lock_of, locked, set_pending};
-use crate::store::{copy_plain, is_sealed, plain_path, protects};
+use crate::store::{copy_hashed, is_scratch_folder, is_sealed, plain_path, plain_sha256, protects};
 use crate::words::{count, files, were};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The other name of a backup file: `X` for `X.pbenc`, `X.pbenc` for `X`.
@@ -22,80 +24,130 @@ fn other_name(rel: &str) -> String {
     }
 }
 
-/// Every file of the backup that a password can protect: not its own lists, exports, side
-/// files or temporary folders.
-fn backup_files_all(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            let top = dir == root;
-            if name.starts_with('.') || (top && name == crate::export::EXPORTS) {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if !top && !name.ends_with(".part") && !name.ends_with(".part-download") {
-                out.push(path);
+/// The other name of a file on disk: `X` for `X.pbenc`, `X.pbenc` for `X`.
+fn other_path(path: &Path) -> PathBuf {
+    if is_sealed(path) {
+        plain_path(path)
+    } else {
+        crypt::sealed_path(path)
+    }
+}
+
+/// Every file of the backup that a password can protect: everything in its folders (hidden
+/// files and phone files ending in `.part` too), not its own lists at the top, exports, or
+/// this app's unfinished copies. Links are never followed. Err when a folder cannot be read:
+/// a file missed here would stay sealed after the password is gone.
+fn backup_files_all(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let found = walk(root, is_scratch_folder);
+    if let Some((path, e)) = found.errors.first() {
+        return Err(format!("Cannot read {}: {e}", path.display()));
+    }
+    Ok(found
+        .files
+        .into_iter()
+        .filter(|f| f.rel.contains('/'))
+        .map(|f| f.path)
+        .collect())
+}
+
+/// Deletes a file that was copied. A read-only file is made writable first, as Windows
+/// refuses to delete it otherwise.
+fn remove_source(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && cfg!(windows) => {
+            let mut perms = fs::metadata(path)?.permissions();
+            // Windows only: this clears the read-only mark, it opens nothing to others.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)?;
+            fs::remove_file(path)
+        }
+        done => done,
+    }
+}
+
+/// The SHA-256 each file had when it was listed (`checksums.sha256` for the latest files, each
+/// run's `run.json` for the copies it kept), by path inside the backup.
+fn listed_sums(root: &Path) -> HashMap<String, String> {
+    let mut sums: HashMap<String, String> = read_sums(root).into_iter().collect();
+    for run in runs(root) {
+        for r in run.replaced {
+            if let Some(sum) = r.sum {
+                sums.insert(format!("{HISTORY}/{}/{}", run.name, r.path), sum);
             }
         }
     }
-    out.sort();
-    out
+    sums
+}
+
+/// What one conversion did, for the lists and the message.
+#[derive(Default)]
+struct Converted {
+    done: usize,
+    total: usize,
+    failed: Vec<String>,
+    /// Files that no longer matched their checksum before they were converted. They keep the
+    /// old sum, so Verify goes on listing them.
+    damaged: Vec<String>,
+    /// Files just written (or kept when both names were there), with the SHA-256 to list.
+    fresh: HashMap<PathBuf, String>,
+    /// Older copies moved into a history run because both names held different files.
+    moved: usize,
 }
 
 /// Seals or opens each file so that exactly the files `scope` covers are sealed (None: none
 /// are), then renames them in the checksums and the history. Needs the backup unlocked.
-fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<usize, String> {
+fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Converted, String> {
     let key = key(root).ok_or(LOCKED)?;
-    let todo: Vec<PathBuf> = backup_files_all(root)
-        .into_iter()
-        .filter(|f| {
-            let want = scope.is_some_and(|s| protects(s, &rel(root, &plain_path(f))));
-            is_sealed(f) != want
-        })
-        .collect();
-    let mut done = 0;
-    let mut failed = Vec::new();
-    let mut fresh = HashSet::new();
-    for f in &todo {
-        if stopped() {
+    let listed = listed_sums(root);
+    let mut out = Converted::default();
+    // An older copy moved into history may itself need converting, so look once more.
+    for _ in 0..2 {
+        let todo: Vec<PathBuf> = backup_files_all(root)?
+            .into_iter()
+            .filter(|f| {
+                let want = scope.is_some_and(|s| protects(s, &rel(root, &plain_path(f))));
+                is_sealed(f) != want
+            })
+            .collect();
+        out.total += todo.len();
+        let moved_before = out.moved;
+        let mut history: Option<Recorder> = None;
+        for f in &todo {
+            if stopped() {
+                break;
+            }
+            report(Msg::Progress {
+                done: out.done,
+                total: out.total,
+                now: rel(root, &plain_path(f)),
+            });
+            let seal = (!is_sealed(f)).then_some(&key);
+            match convert_one(root, f, seal, &listed, &mut history, &mut out) {
+                Ok(()) => out.done += 1,
+                Err(e) => out.failed.push(format!("{}: {e}", rel(root, f))),
+            }
+        }
+        if let Some(rec) = history {
+            rec.finish();
+        }
+        if out.moved == moved_before || stopped() {
             break;
         }
-        report(Msg::Progress {
-            done,
-            total: todo.len(),
-            now: rel(root, &plain_path(f)),
-        });
-        let seal = (!is_sealed(f)).then_some(&key);
-        let when = fs::metadata(f).and_then(|m| m.modified());
-        let changed = copy_plain(f, &plain_path(f), seal).and_then(|to| {
-            if let Ok(t) = when {
-                fs::File::options().write(true).open(&to)?.set_modified(t)?;
-            }
-            fresh.insert(to);
-            fs::remove_file(f)
-        });
-        match changed {
-            Ok(()) => done += 1,
-            Err(e) => failed.push(format!("{}: {e}", rel(root, f))),
-        }
     }
-    rename_lists(root, &fresh);
+    rename_lists(root, &out.fresh)?;
     if stopped() {
         return Err(format!(
             "You stopped it after {} of {}. Nothing is lost; choose Lock on the backup again to finish.",
-            count(done),
-            files(todo.len())
+            count(out.done),
+            files(out.total)
         ));
     }
-    if !failed.is_empty() {
+    if !out.failed.is_empty() {
         return Err(format!(
             "{} could not be changed, for example {}. Nothing is lost; choose Lock on the backup again to try them again.",
-            files(failed.len()),
-            failed
+            files(out.failed.len()),
+            out.failed
                 .iter()
                 .take(3)
                 .cloned()
@@ -103,12 +155,76 @@ fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<us
                 .join("; ")
         ));
     }
-    Ok(done)
+    Ok(out)
+}
+
+/// Seals (`seal`) or opens one file under its other name, then deletes it. When the other name
+/// is already taken (a stopped change, then a backup), neither copy is overwritten.
+fn convert_one(
+    root: &Path,
+    f: &Path,
+    seal: Option<&crypt::Key>,
+    listed: &HashMap<String, String>,
+    history: &mut Option<Recorder>,
+    out: &mut Converted,
+) -> io::Result<()> {
+    let other = other_path(f);
+    if other.exists() && !settle_both(root, f, &other, history, out)? {
+        return Ok(());
+    }
+    let copied = copy_hashed(f, &plain_path(f), seal)?;
+    let name = rel(root, f);
+    let sum = match listed.get(&name) {
+        Some(was) if *was != copied.source_sum => {
+            out.damaged.push(rel(root, &plain_path(f)));
+            was.clone()
+        }
+        _ => copied.sum,
+    };
+    out.fresh.insert(copied.at, sum);
+    remove_source(f)
+}
+
+/// Both names of a file are there: `f`, in the form to change, and `other`, already in the
+/// form wanted. The same file twice: `f` goes. Two different files: the newer stays as the
+/// latest copy and the older moves into a history run, so neither is lost. True when `f` is
+/// that newer copy and still has to be converted.
+fn settle_both(
+    root: &Path,
+    f: &Path,
+    other: &Path,
+    history: &mut Option<Recorder>,
+    out: &mut Converted,
+) -> io::Result<bool> {
+    if plain_sha256(f)? == plain_sha256(other)? {
+        out.fresh.insert(other.to_path_buf(), sha256(other)?);
+        remove_source(f)?;
+        return Ok(false);
+    }
+    if rel(root, f).starts_with(&format!("{HISTORY}/")) {
+        return Err(io::Error::other(
+            "it is kept twice with different contents; keep one of them and try again",
+        ));
+    }
+    let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
+    let newer_is_f = time(f)? > time(other)?;
+    let rec = history.get_or_insert_with(|| Recorder::start(root, "Password change"));
+    out.moved += 1;
+    if newer_is_f {
+        rec.keep_old(other)?;
+        Ok(true)
+    } else {
+        // The older copy goes to history in the form it has; the next round converts it there.
+        rec.keep_old(f)?;
+        out.fresh.insert(other.to_path_buf(), sha256(other)?);
+        Ok(false)
+    }
 }
 
 /// Points the checksums and every run's lists at each file's current name, plain or sealed.
-/// Files in `fresh` were just written, so their sums are worked out again.
-fn rename_lists(root: &Path, fresh: &HashSet<PathBuf>) {
+/// Files in `fresh` were just written, with the sum to list for each. Err when a list could
+/// not be saved: the change is then not finished, and running it again rewrites them.
+fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
     let now_named = |dir: &Path, rel: &str| {
         if dir.join(rel).exists() {
             return rel.to_string();
@@ -124,14 +240,17 @@ fn rename_lists(root: &Path, fresh: &HashSet<PathBuf>) {
     let mut sums = BTreeMap::new();
     for (path, sum) in &old {
         let now = now_named(root, path);
-        if now == *path && !fresh.contains(&root.join(&now)) {
-            sums.insert(now, sum.clone());
-        } else if let Ok(s) = sha256(&root.join(&now)) {
-            sums.insert(now, s);
-        }
+        let at = root.join(&now);
+        let new_sum = match fresh.get(&at) {
+            Some(s) => s.clone(),
+            None if now == *path => sum.clone(),
+            // Renamed by an earlier, stopped change: its bytes are read again.
+            None => sha256(&at).unwrap_or_else(|_| sum.clone()),
+        };
+        sums.insert(now, new_sum);
     }
     if sums != old {
-        let _ = write_sums(root, &sums);
+        write_sums(root, &sums).map_err(|e| format!("Cannot save the checksums: {e}"))?;
     }
     // Files a run added may since have moved into a later run's history, so their name follows
     // the rule rather than the disk.
@@ -149,14 +268,48 @@ fn rename_lists(root: &Path, fresh: &HashSet<PathBuf>) {
             _ => plain,
         }
     };
-    rename_in_runs(root, &by_rule, fresh);
+    rename_in_runs(root, &by_rule, fresh)
 }
 
-/// Points a backup's lists at its files as they are now and works out every sum again: for a
-/// backup unpacked from an archive, whose files are all plain.
-pub fn relist(root: &Path) {
-    let all: HashSet<PathBuf> = backup_files_all(root).into_iter().collect();
-    rename_lists(root, &all);
+/// Points a backup's lists at its files as they are now: for a backup unpacked from an
+/// archive, whose files are all plain. `fresh` gives the SHA-256 of each file unpacked.
+pub fn relist(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
+    rename_lists(root, fresh)
+}
+
+/// Words for files that no longer matched their checksum before they were converted.
+fn damaged_note(damaged: &[String]) -> String {
+    if damaged.is_empty() {
+        return String::new();
+    }
+    format!(
+        " {} had changed since {} backed up, for example {}; Verify will keep listing {}.",
+        files(damaged.len()),
+        if damaged.len() == 1 {
+            "it was"
+        } else {
+            "they were"
+        },
+        damaged
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+        if damaged.len() == 1 { "it" } else { "them" }
+    )
+}
+
+/// Words for older copies moved into history because two copies of a file were found.
+fn moved_note(moved: usize) -> String {
+    match moved {
+        0 => String::new(),
+        n => format!(
+            " {} had an older copy beside a newer one; the older {} kept as an older version.",
+            files(n),
+            if n == 1 { "is" } else { "are" }
+        ),
+    }
 }
 
 /// Seals the backup's files for its password's scope: on a new password, after the scope
@@ -168,31 +321,47 @@ pub fn protect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
     set_pending(root, Some(Pending::Protect))?;
-    let n = convert(root, Some(lock.scope), report)?;
+    let done = convert(root, Some(lock.scope), report)?;
     set_pending(root, None)?;
     let what = match lock.scope {
         Scope::Data => "Contacts, calls, messages and calendar are",
         Scope::All => "Everything copied from the phone is",
     };
     Ok(format!(
-        "{what} protected by the password. {} changed.",
-        files(n)
+        "{what} protected by the password. {} changed.{}{}",
+        files(done.done),
+        damaged_note(&done.damaged),
+        moved_note(done.moved)
     ))
 }
 
-/// Opens every sealed file of the backup, then removes its password.
+/// Opens every sealed file of the backup, then removes its password. The password stays
+/// while any sealed file is left, since without it that file could never be opened again.
 pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if locked(root) {
         report(Msg::Locked(root.to_path_buf()));
         return Err(LOCKED.into());
     }
     set_pending(root, Some(Pending::Remove))?;
-    let n = convert(root, None, report)?;
+    let done = convert(root, None, report)?;
+    let left = backup_files_all(root)?
+        .into_iter()
+        .filter(|f| is_sealed(f))
+        .count();
+    if left > 0 {
+        return Err(format!(
+            "{} {} still protected, so the password was kept. Choose Lock on the backup again to finish.",
+            files(left),
+            if left == 1 { "is" } else { "are" }
+        ));
+    }
     drop_password(root)?;
     Ok(format!(
-        "The password is removed. {} {} opened; the backup is ordinary files again.",
-        files(n),
-        were(n)
+        "The password is removed. {} {} opened; the backup is ordinary files again.{}{}",
+        files(done.done),
+        were(done.done),
+        damaged_note(&done.damaged),
+        moved_note(done.moved)
     ))
 }
 
@@ -200,21 +369,36 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::backup::{update_sums, verify};
-    use crate::library::{HISTORY, Recorder, file_as_of, runs};
+    use crate::library::file_as_of;
     use crate::password::lock::{forget, has_password, set_password, set_scope};
     use crate::store::read_text;
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-protect-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    /// A backup folder, deleted and its key forgotten when the test ends.
+    struct Backup(tempfile::TempDir);
+
+    impl Backup {
+        fn new() -> Backup {
+            Backup(tempfile::tempdir().unwrap())
+        }
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+        fn text(&self, rel: &str) -> String {
+            read_text(&self.path().join(rel)).unwrap()
+        }
     }
 
-    /// One backup run writing `files` into the latest folder, keeping replaced copies.
-    fn run(root: &Path, files: &[(&str, &str)]) {
-        let rec = Recorder::start(root, "test");
+    impl Drop for Backup {
+        fn drop(&mut self) {
+            forget(self.path());
+        }
+    }
+
+    /// One backup run named `name`, writing `files` into the latest folder and keeping the
+    /// copies it replaces.
+    fn run(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let rec = Recorder::named(root, name, 0);
         let mut written = Vec::new();
         for (path, text) in files {
             let p = root.join(path);
@@ -229,68 +413,58 @@ mod tests {
         }
         update_sums(root, &written, &written, &|_| {}).unwrap();
         rec.finish();
-        // Run folders are named by the second.
-        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    fn set_time(path: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
     }
 
     #[test]
     fn turns_protection_on_wider_and_off_without_losing_anything() {
-        let root = temp("cycle");
+        let b = Backup::new();
+        let root = b.path();
         run(
-            &root,
+            root,
+            "r1",
             &[("files/DCIM/a.jpg", "photo"), ("data/sms.txt", "one")],
         );
         run(
-            &root,
-            &[("data/sms.txt", "two"), ("data/calls.txt", "calls")],
+            root,
+            "r2",
+            &[("data/sms.txt", "two"), ("data/calls.txt", "c")],
         );
-        let first = runs(&root)[0].name.clone();
-        let when = fs::metadata(root.join("files/DCIM/a.jpg"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        let read = |v: Option<&str>, p: &str| read_text(&file_as_of(&root, v, p).unwrap());
+        set_time(&root.join("files/DCIM/a.jpg"), 1_700_000_000);
+        let read = |v: Option<&str>, p: &str| read_text(&file_as_of(root, v, p).unwrap());
 
-        set_password(&root, "pw", Scope::Data).unwrap();
-        let said = protect(&root, &|_| {}).unwrap();
-        assert!(
-            said.starts_with("Contacts, calls, messages and calendar are protected"),
-            "{said}"
-        );
+        set_password(root, "pw", Scope::Data).unwrap();
+        let said = protect(root, &|_| {}).unwrap();
+        assert!(said.starts_with("Contacts, calls, messages and calendar are protected"));
         assert!(root.join("data/sms.txt.pbenc").exists() && !root.join("data/sms.txt").exists());
         assert!(root.join("files/DCIM/a.jpg").exists());
-        let old = root
-            .join(HISTORY)
-            .join(runs(&root)[1].name.clone())
-            .join("data/sms.txt.pbenc");
-        assert!(old.exists(), "history copies are sealed too");
-        assert!(
-            verify(&root, &|_| {}).is_ok(),
-            "{:?}",
-            verify(&root, &|_| {})
-        );
-        assert_eq!(read(Some(&first), "data/sms.txt").unwrap(), "one");
+        assert!(root.join("history/r2/data/sms.txt.pbenc").exists());
+        assert!(verify(root, &|_| {}).is_ok(), "{:?}", verify(root, &|_| {}));
+        assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
         assert_eq!(read(None, "data/sms.txt").unwrap(), "two");
-        // The first version did not have calls.txt yet.
-        assert_eq!(file_as_of(&root, Some(&first), "data/calls.txt"), None);
-        assert_eq!(lock_of(&root).unwrap().unwrap().pending, None);
+        assert_eq!(file_as_of(root, Some("r1"), "data/calls.txt"), None);
+        assert_eq!(lock_of(root).unwrap().unwrap().pending, None);
 
-        set_scope(&root, Scope::All).unwrap();
-        protect(&root, &|_| {}).unwrap();
+        set_scope(root, Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
         let photo = root.join("files/DCIM/a.jpg.pbenc");
-        assert!(photo.exists());
-        assert_eq!(fs::metadata(&photo).unwrap().modified().unwrap(), when);
-        assert!(verify(&root, &|_| {}).is_ok());
+        assert_eq!(
+            fs::metadata(&photo).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        );
+        assert!(verify(root, &|_| {}).is_ok());
 
-        // A crash after the sealed copy was saved but before the plain one was deleted.
-        fs::write(root.join("files/DCIM/a.jpg"), "photo").unwrap();
-        protect(&root, &|_| {}).unwrap();
-        assert!(!root.join("files/DCIM/a.jpg").exists());
-        assert!(verify(&root, &|_| {}).is_ok());
-
-        let said = unprotect(&root, &|_| {}).unwrap();
+        let said = unprotect(root, &|_| {}).unwrap();
         assert!(said.starts_with("The password is removed."), "{said}");
-        assert!(!has_password(&root));
+        assert!(!has_password(root));
         assert_eq!(
             fs::read_to_string(root.join("files/DCIM/a.jpg")).unwrap(),
             "photo"
@@ -299,23 +473,196 @@ mod tests {
             fs::read_to_string(root.join("data/sms.txt")).unwrap(),
             "two"
         );
-        assert!(verify(&root, &|_| {}).is_ok());
-        assert_eq!(read(Some(&first), "data/sms.txt").unwrap(), "one");
-        assert_eq!(file_as_of(&root, Some(&first), "data/calls.txt"), None);
-        let _ = fs::remove_dir_all(&root);
+        assert!(verify(root, &|_| {}).is_ok());
+        assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
+    }
+
+    #[test]
+    fn a_copy_left_by_a_crash_before_the_delete_is_tidied() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("files/DCIM/a.jpg", "photo")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+        fs::write(root.join("files/DCIM/a.jpg"), "photo").unwrap();
+
+        protect(root, &|_| {}).unwrap();
+
+        assert!(!root.join("files/DCIM/a.jpg").exists());
+        assert_eq!(b.text("files/DCIM/a.jpg"), "photo");
+        assert!(verify(root, &|_| {}).is_ok());
+    }
+
+    #[test]
+    fn removing_the_password_opens_hidden_and_part_files() {
+        let b = Backup::new();
+        let root = b.path();
+        run(
+            root,
+            "r1",
+            &[
+                ("files/.hidden/a.jpg", "hidden"),
+                ("files/.nomedia", ""),
+                ("files/Download/movie.mp4", "movie"),
+                ("files/Download/movie.mp4.part", "partial download"),
+            ],
+        );
+        set_password(root, "pw", Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+        assert!(root.join("files/.hidden/a.jpg.pbenc").exists());
+        assert!(root.join("files/Download/movie.mp4.part.pbenc").exists());
+
+        unprotect(root, &|_| {}).unwrap();
+
+        let plain = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(plain("files/.hidden/a.jpg"), "hidden");
+        assert_eq!(plain("files/.nomedia"), "");
+        assert_eq!(plain("files/Download/movie.mp4"), "movie");
+        assert_eq!(plain("files/Download/movie.mp4.part"), "partial download");
+        assert!(verify(root, &|_| {}).is_ok());
+    }
+
+    #[test]
+    fn finishing_a_stopped_protect_keeps_a_newer_copy_from_a_backup() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("files/db.crypt14", "monday")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        set_pending(root, Some(Pending::Protect)).unwrap();
+        // A backup during the stopped change wrote the newer copy sealed beside the old one.
+        set_time(&root.join("files/db.crypt14"), 1_000);
+        fs::write(
+            root.join("files/db.crypt14.pbenc"),
+            crypt::encrypt_bytes(&key(root).unwrap(), b"tuesday"),
+        )
+        .unwrap();
+        set_time(&root.join("files/db.crypt14.pbenc"), 2_000);
+
+        let said = protect(root, &|_| {}).unwrap();
+
+        assert!(said.contains("older copy"), "{said}");
+        assert_eq!(b.text("files/db.crypt14"), "tuesday");
+        assert!(!root.join("files/db.crypt14").exists());
+        let older = file_as_of(root, Some("r1"), "files/db.crypt14").unwrap();
+        assert_eq!(read_text(&older).unwrap(), "monday");
+    }
+
+    #[test]
+    fn a_newer_plain_copy_wins_over_an_older_sealed_one() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "new")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        fs::write(
+            root.join("data/sms.txt.pbenc"),
+            crypt::encrypt_bytes(&key(root).unwrap(), b"old"),
+        )
+        .unwrap();
+        set_time(&root.join("data/sms.txt.pbenc"), 1_000);
+        set_time(&root.join("data/sms.txt"), 2_000);
+
+        protect(root, &|_| {}).unwrap();
+
+        assert_eq!(b.text("data/sms.txt"), "new");
+        assert!(!root.join("data/sms.txt").exists());
+        let kept: Vec<_> = runs(root)
+            .into_iter()
+            .flat_map(|r| r.replaced)
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(kept, ["data/sms.txt.pbenc"]);
+    }
+
+    #[test]
+    fn a_file_damaged_before_protecting_still_fails_verify() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "hello")]);
+        fs::write(root.join("data/sms.txt"), "hellp").unwrap();
+        set_password(root, "pw", Scope::Data).unwrap();
+
+        let said = protect(root, &|_| {}).unwrap();
+
+        assert!(said.contains("data/sms.txt"), "{said}");
+        let err = verify(root, &|_| {}).unwrap_err();
+        assert!(err.contains("data/sms.txt.pbenc"), "{err}");
+    }
+
+    #[test]
+    fn a_read_only_file_is_converted() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "hello")]);
+        let mut perms = fs::metadata(root.join("data/sms.txt"))
+            .unwrap()
+            .permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(root.join("data/sms.txt"), perms).unwrap();
+        set_password(root, "pw", Scope::Data).unwrap();
+
+        protect(root, &|_| {}).unwrap();
+
+        assert!(!root.join("data/sms.txt").exists());
+        assert_eq!(b.text("data/sms.txt"), "hello");
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_saved_keeps_the_change_unfinished() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "one")]);
+        run(root, "r2", &[("data/sms.txt", "two")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        // A folder where run.json should be: it can be neither replaced nor written.
+        fs::remove_file(root.join("history/r2/run.json")).unwrap();
+        fs::create_dir(root.join("history/r2/run.json")).unwrap();
+        fs::write(root.join("history/r2/run.json/x"), "").unwrap();
+        // The run with no readable run.json still lists its copy, so it is renamed.
+        let r2 = runs(root).into_iter().find(|r| r.name == "r2").unwrap();
+        assert_eq!(r2.replaced[0].path, "data/sms.txt");
+
+        assert!(protect(root, &|_| {}).is_err());
+
+        assert_eq!(
+            lock_of(root).unwrap().unwrap().pending,
+            Some(Pending::Protect)
+        );
+    }
+
+    #[test]
+    fn the_password_stays_while_a_sealed_file_is_left() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "one")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // Unreadable to this backup's key: it cannot be opened, so it stays sealed.
+        fs::write(
+            root.join("data/other.txt.pbenc"),
+            crypt::encrypt_bytes(&crypt::Key::random(), b"x"),
+        )
+        .unwrap();
+
+        assert!(unprotect(root, &|_| {}).is_err());
+
+        assert!(has_password(root));
+        assert_eq!(
+            fs::read_to_string(root.join("data/sms.txt")).unwrap(),
+            "one"
+        );
     }
 
     #[test]
     fn a_locked_backup_asks_first() {
-        let root = temp("locked");
-        set_password(&root, "pw", Scope::Data).unwrap();
-        forget(&root);
+        let b = Backup::new();
+        let root = b.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        forget(root);
         let asked = std::cell::Cell::new(false);
-        let r = protect(&root, &|m| asked.set(matches!(m, Msg::Locked(_))));
+        let r = protect(root, &|m| asked.set(matches!(m, Msg::Locked(_))));
         assert_eq!(r, Err(LOCKED.into()));
         assert!(asked.get());
-        assert!(unprotect(&root, &|_| {}).is_err());
-        assert!(has_password(&root));
-        let _ = fs::remove_dir_all(&root);
+        assert!(unprotect(root, &|_| {}).is_err());
+        assert!(has_password(root));
     }
 }

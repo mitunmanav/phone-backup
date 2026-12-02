@@ -4,21 +4,27 @@
 //! each file is encrypted with WinZip AES-256, which 7-Zip reads. Photos, videos and other
 //! files that are already compressed are stored as they are; text is compressed.
 
-use crate::backup::{CHECKSUMS, rel};
-use crate::disk::safe_name;
+use crate::backup::{CHECKSUMS, read_sums, rel, write_sums};
+use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, safe_name, walk};
 use crate::job::LOCKED;
 use crate::library::history::stamp;
 use crate::password::{
-    LOCK, Scope, crypt, key, lock_of, make_recovery, protect, relist, set_password,
+    LOCK, LOCK_COPY, Scope, crypt, hex, key, lock_of, make_recovery, protect, relist, set_password,
 };
-use crate::store::{is_sealed, plain_path, plain_size};
+use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
 use crate::words::{count, files, size};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Says what the archive was made from, so opening it can protect the backup again.
 const MARK: &str = "phone-backup-archive.json";
+
+/// The zip "extended timestamp" field: the file time in whole UTC seconds. The basic zip time
+/// has 2-second steps, which would make the next backup copy many files again.
+const EXTENDED_TIME: u16 = 0x5455;
 
 /// Already compressed: zipping them again only costs time.
 const STORED: [&str; 24] = [
@@ -26,48 +32,83 @@ const STORED: [&str; 24] = [
     "webm", "avi", "mp3", "m4a", "aac", "ogg", "opus", "flac", "apk", "zip", "7z", "rar",
 ];
 
+/// The words for a stop, in both directions.
+const STOPPED_SAVE: &str = "You stopped it. No archive was saved.";
+const STOPPED_OPEN: &str = "You stopped it. The part unpacked so far was removed.";
+
 /// A writer that hashes what goes through it.
-struct Hashing<W: std::io::Write> {
+struct Hashing<W: Write> {
     w: W,
     h: sha2::Sha256,
 }
 
-impl<W: std::io::Write> std::io::Write for Hashing<W> {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+impl<W: Write> Hashing<W> {
+    fn new(w: W) -> Self {
+        Hashing {
+            w,
+            h: sha2::Digest::new(),
+        }
+    }
+    fn sum(self) -> String {
+        hex(&sha2::Digest::finalize(self.h))
+    }
+}
+
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = self.w.write(b)?;
         sha2::Digest::update(&mut self.h, &b[..n]);
         Ok(n)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.w.flush()
     }
 }
 
-/// The files that go into an archive: not exports, side files, temporary folders or the
-/// backup's own checksums and password file, which do not describe the archive's files.
-fn archive_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            let top = dir == root;
-            if name.starts_with('.')
-                || name.ends_with(".part")
-                || (top && [crate::export::EXPORTS, CHECKSUMS, LOCK].contains(&name.as_str()))
-            {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                out.push(path);
-            }
+/// A reader that fails once `stop` says so, so Stop ends even one very large file.
+struct Stoppable<'a, R: Read> {
+    r: R,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for Stoppable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
+        self.r.read(buf)
     }
-    out.sort();
-    out
+}
+
+/// Copies all of `r` into `w`, ending early, with an error, when `stop` says so.
+fn copy_until_stopped(r: impl Read, w: &mut impl Write, stop: &dyn Fn() -> bool) -> io::Result<()> {
+    let mut r = Stoppable { r, stop };
+    let mut buf = vec![0; 1 << 18];
+    loop {
+        // Interrupted means stop here, so it is not retried as io::copy would.
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        w.write_all(&buf[..n])?;
+    }
+}
+
+/// The files that go into an archive: every file of the backup, hidden files and phone files
+/// ending in `.part` included, but not exports, this app's unfinished copies, links, or the
+/// backup's own checksums and password files, which do not describe the archive's files. Err
+/// when a folder cannot be read, so an archive never leaves files out without saying so.
+fn archive_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let found = walk(root, is_scratch_folder);
+    if let Some((path, e)) = found.errors.first() {
+        return Err(format!("Cannot read {}: {e}", path.display()));
+    }
+    Ok(found
+        .files
+        .into_iter()
+        .filter(|f| ![CHECKSUMS, LOCK, LOCK_COPY].contains(&f.rel.as_str()))
+        .map(|f| f.path)
+        .collect())
 }
 
 /// Unix seconds as a zip time (local time is not known here, so UTC).
@@ -85,6 +126,38 @@ fn zip_time(secs: i64) -> zip::DateTime {
     .unwrap_or_default()
 }
 
+/// The zip options for one file: its time to the second, compressed or not, with the password.
+fn entry_options<'k>(
+    name: &str,
+    when: i64,
+    size: u64,
+    password: Option<&'k str>,
+) -> Result<zip::write::FullFileOptions<'k, 'static>, String> {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let method = if STORED.contains(&ext.as_str()) {
+        zip::CompressionMethod::Stored
+    } else {
+        zip::CompressionMethod::Deflated
+    };
+    let mut opts = zip::write::FullFileOptions::default()
+        .compression_method(method)
+        .last_modified_time(zip_time(when))
+        .large_file(size >= u32::MAX as u64 / 2);
+    if let Ok(secs) = u32::try_from(when) {
+        let mut field = vec![1];
+        field.extend_from_slice(&secs.to_le_bytes());
+        opts.add_extra_field(EXTENDED_TIME, field, false)
+            .map_err(|e| format!("Cannot add {name}: {e}"))?;
+    }
+    if let Some(pw) = password {
+        opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+    }
+    Ok(opts)
+}
+
 /// Writes backup `root` into the zip file `to`, encrypted with `password` when given. A
 /// backup with a password must be given one. `stop` ends it early; then no file is left.
 pub fn save_archive(
@@ -95,6 +168,12 @@ pub fn save_archive(
     stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let lock = lock_of(root)?;
+    if lock.as_ref().is_some_and(|l| l.pending.is_some()) {
+        return Err(
+            "A change to this backup's password was not finished. Choose Lock on the backup to finish it first."
+                .into(),
+        );
+    }
     if lock.is_some() && password.is_none_or(str::is_empty) {
         return Err("This backup has a password, so its archive needs one too.".into());
     }
@@ -102,120 +181,92 @@ pub fn save_archive(
         Some(_) => Some(key(root).ok_or(LOCKED)?),
         None => None,
     };
-    let list = archive_files(root);
-    let mut part = to.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let made = (|| -> Result<u64, String> {
-        let file =
-            fs::File::create(&part).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
-        let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(file));
-        let mut sums = String::new();
-        let mut total = 0;
-        for (n, f) in list.iter().enumerate() {
-            if stop() {
-                return Err("You stopped it. No archive was saved.".into());
-            }
-            let plain = plain_path(f);
-            let name = rel(root, &plain);
-            say(format!(
-                "Adding {} of {}: {name}",
-                count(n + 1),
-                files(list.len())
-            ));
-            let meta = fs::metadata(f).map_err(|e| format!("Cannot read {name}: {e}"))?;
-            let size = plain_size(f, meta.len()).unwrap_or(meta.len());
-            let ext = plain
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let method = if STORED.contains(&ext.as_str()) {
-                zip::CompressionMethod::Stored
-            } else {
-                zip::CompressionMethod::Deflated
-            };
-            let when = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64);
-            let mut opts = zip::write::SimpleFileOptions::default()
-                .compression_method(method)
-                .last_modified_time(zip_time(when))
-                .large_file(size >= u32::MAX as u64 / 2);
-            if let Some(pw) = password {
-                opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
-            }
-            zip.start_file(name.as_str(), opts)
-                .map_err(|e| format!("Cannot add {name}: {e}"))?;
-            let mut w = Hashing {
-                w: &mut zip,
-                h: sha2::Digest::new(),
-            };
-            let mut r = std::io::BufReader::new(
-                fs::File::open(f).map_err(|e| format!("Cannot read {name}: {e}"))?,
-            );
-            match (is_sealed(f), &key) {
-                (true, Some(k)) => crypt::decrypt(k, &mut r, &mut w).map(|_| ()),
-                (true, None) => Err(std::io::Error::other(LOCKED)),
-                (false, _) => std::io::copy(&mut r, &mut w).map(|_| ()),
-            }
+    let list = archive_files(root)?;
+    // Only files the backup lists are listed in the archive: its own reports and history
+    // change on the next backup, and must not read as damage then.
+    let listed: HashSet<String> = read_sums(root).into_keys().collect();
+    let mut staged = Staged::new(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
+    let file = staged
+        .file()
+        .map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
+    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+    let mut sums = String::new();
+    let mut total = 0;
+    for (n, f) in list.iter().enumerate() {
+        if stop() {
+            return Err(STOPPED_SAVE.into());
+        }
+        let plain = plain_path(f);
+        let name = rel(root, &plain);
+        say(format!(
+            "Adding {} of {}: {name}",
+            count(n + 1),
+            files(list.len())
+        ));
+        let meta = fs::metadata(f).map_err(|e| format!("Cannot read {name}: {e}"))?;
+        let size = plain_size(f, meta.len()).unwrap_or(meta.len());
+        let when = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        zip.start_file(name.as_str(), entry_options(&name, when, size, password)?)
             .map_err(|e| format!("Cannot add {name}: {e}"))?;
-            let sum: String = sha2::Digest::finalize(w.h)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+        let mut w = Hashing::new(&mut zip);
+        let r = BufReader::new(fs::File::open(f).map_err(|e| format!("Cannot read {name}: {e}"))?);
+        let added = match (is_sealed(f), &key) {
+            (true, Some(k)) => {
+                crypt::Opener::new(k, r).and_then(|o| copy_until_stopped(o, &mut w, stop))
+            }
+            (true, None) => Err(io::Error::other(LOCKED)),
+            (false, _) => copy_until_stopped(r, &mut w, stop),
+        };
+        if stop() {
+            return Err(STOPPED_SAVE.into());
+        }
+        added.map_err(|e| format!("Cannot add {name}: {e}"))?;
+        let sum = w.sum();
+        if listed.contains(&rel(root, f)) {
             sums += &format!("{sum}  {name}\n");
-            total += size;
         }
-        let mut opts = zip::write::SimpleFileOptions::default();
-        if let Some(pw) = password {
-            opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
-        }
-        let mark = serde_json::json!({
-            "version": 1,
-            "scope": lock.as_ref().map(|l| match l.scope {
-                Scope::Data => "data",
-                Scope::All => "all",
-            }),
-        });
-        for (name, text) in [(CHECKSUMS, sums), (MARK, mark.to_string())] {
-            zip.start_file(name, opts)
-                .and_then(|()| {
-                    std::io::Write::write_all(&mut zip, text.as_bytes()).map_err(Into::into)
-                })
-                .map_err(|e| format!("Cannot add {name}: {e}"))?;
-        }
-        let w = zip
-            .finish()
-            .map_err(|e| format!("Cannot finish the archive: {e}"))?;
-        w.into_inner()
-            .map_err(|e| format!("Cannot finish the archive: {e}"))?
-            .sync_all()
-            .map_err(|e| format!("Cannot finish the archive: {e}"))?;
-        fs::rename(&part, to).map_err(|e| format!("Cannot save {}: {e}", to.display()))?;
-        Ok(total)
-    })();
-    match made {
-        Ok(total) => {
-            let mut said = format!(
-                "Saved {} ({}) as {}.",
-                files(list.len()),
-                size(total),
-                to.display()
-            );
-            said += if password.is_some() {
-                " Windows cannot open an archive with a password; 7-Zip can, or open it here."
-            } else {
-                " Anyone with the file can open it."
-            };
-            Ok(said)
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            Err(e)
-        }
+        total += size;
     }
+    let mut opts = zip::write::SimpleFileOptions::default();
+    if let Some(pw) = password {
+        opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+    }
+    let mark = serde_json::json!({
+        "version": 1,
+        "scope": lock.as_ref().map(|l| match l.scope {
+            Scope::Data => "data",
+            Scope::All => "all",
+        }),
+    });
+    for (name, text) in [(CHECKSUMS, sums), (MARK, mark.to_string())] {
+        zip.start_file(name, opts)
+            .and_then(|()| zip.write_all(text.as_bytes()).map_err(Into::into))
+            .map_err(|e| format!("Cannot add {name}: {e}"))?;
+    }
+    let finish = |e: &dyn std::fmt::Display| format!("Cannot finish the archive: {e}");
+    zip.finish()
+        .map_err(|e| finish(&e))?
+        .into_inner()
+        .map_err(|e| finish(&e))?;
+    staged
+        .commit()
+        .map_err(|e| format!("Cannot save {}: {e}", to.display()))?;
+    let mut said = format!(
+        "Saved {} ({}) as {}.",
+        files(list.len()),
+        size(total),
+        to.display()
+    );
+    said += if password.is_some() {
+        " Windows cannot open an archive with a password; 7-Zip can, or open it here."
+    } else {
+        " Anyone with the file can open it."
+    };
+    Ok(said)
 }
 
 /// True when the zip file holds files with a password.
@@ -231,10 +282,10 @@ pub fn archive_has_password(zip_file: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<std::io::BufReader<fs::File>>, String> {
+fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<BufReader<fs::File>>, String> {
     let f =
         fs::File::open(zip_file).map_err(|e| format!("Cannot open {}: {e}", zip_file.display()))?;
-    zip::ZipArchive::new(std::io::BufReader::new(f))
+    zip::ZipArchive::new(BufReader::new(f))
         .map_err(|_| "This file is not a zip archive, or it is damaged.".to_string())
 }
 
@@ -244,6 +295,76 @@ pub struct Opened {
     pub folder: PathBuf,
     pub said: String,
     pub recovery: Option<String>,
+}
+
+/// What the archive's entries say before anything is unpacked.
+struct Survey {
+    names: Vec<String>,
+    /// Some entry has a password.
+    encrypted: bool,
+    /// Bytes once unpacked.
+    unpacked: u64,
+}
+
+/// Looks over every entry first: an archive mixing files with and without a password, or
+/// holding two files whose names differ only in case (one would overwrite the other on
+/// Windows), is refused.
+fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, String> {
+    let (mut names, mut seen) = (Vec::new(), HashSet::new());
+    let (mut with, mut without, mut unpacked) = (0, 0, 0u64);
+    for i in 0..a.len() {
+        let damaged = || "This file is not a zip archive, or it is damaged.".to_string();
+        let f = a.by_index_raw(i).map_err(|_| damaged())?;
+        let name = f.name().map_err(|_| damaged())?.into_owned();
+        names.push(name.clone());
+        if f.is_dir() {
+            continue;
+        }
+        if f.encrypted() {
+            with += 1;
+        } else {
+            without += 1;
+        }
+        unpacked = unpacked.saturating_add(f.size());
+        if !seen.insert(name.replace('\\', "/").to_lowercase()) {
+            return Err(format!(
+                "This archive holds {name} twice, so it was not opened."
+            ));
+        }
+    }
+    if with > 0 && without > 0 {
+        return Err(
+            "Some files in this archive have a password and some do not, so it was not opened."
+                .into(),
+        );
+    }
+    Ok(Survey {
+        names,
+        encrypted: with > 0,
+        unpacked,
+    })
+}
+
+/// The file time an entry carries: to the second when the archive has it, else the basic zip
+/// time (2-second steps, read as UTC).
+fn entry_time<R: Read>(f: &zip::read::ZipFile<'_, R>) -> Option<u64> {
+    let exact = f.extra_data_fields().find_map(|e| match e {
+        zip::extra_fields::ExtraField::ExtendedTimestamp(t) => t.mod_time(),
+        _ => None,
+    });
+    if let Some(t) = exact {
+        return Some(u64::from(t));
+    }
+    let t = f.last_modified()?;
+    secs_of(&format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        t.year(),
+        t.month(),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    ))
 }
 
 /// Unpacks a Phone Backup zip into a new folder in `dest`, named after the file. A backup that
@@ -256,11 +377,8 @@ pub fn open_archive(
     stop: &dyn Fn() -> bool,
 ) -> Result<Opened, String> {
     let mut a = open_zip(zip_file)?;
-    let names: Vec<String> = a
-        .file_names()
-        .filter_map(|n| n.ok().map(|n| n.into_owned()))
-        .collect();
-    let ours = names.iter().any(|n| {
+    let survey = survey(&mut a)?;
+    let ours = survey.names.iter().any(|n| {
         n == CHECKSUMS
             || n == MARK
             || ["files/", "apps/", "data/", "sdcard_"]
@@ -270,103 +388,48 @@ pub fn open_archive(
     if !ours {
         return Err("This archive does not hold a phone backup.".into());
     }
-    let stem = safe_name(&zip_file.file_stem().unwrap_or_default().to_string_lossy());
-    let mut folder = dest.join(&stem);
-    let mut k = 1;
-    while folder.exists() {
-        k += 1;
-        folder = dest.join(format!("{stem} ({k})"));
-    }
     let pw = password.unwrap_or_default().as_bytes();
-    let mut mark = None;
-    let unpacked = (|| -> Result<usize, String> {
-        let mut n = 0;
-        for i in 0..a.len() {
-            if stop() {
-                return Err("You stopped it. The part unpacked so far was removed.".into());
-            }
-            let encrypted = a.by_index_raw(i).map(|f| f.encrypted()).unwrap_or(false);
-            let mut f = if encrypted {
-                if pw.is_empty() {
-                    return Err("This archive has a password. Type it to open it.".into());
-                }
-                a.by_index_decrypt(i, pw)
-            } else {
-                a.by_index(i)
-            }
-            .map_err(|_| "That password does not open this archive.".to_string())?;
-            // Names that climb out of the folder are never written.
-            let Some(name) = f.enclosed_name() else {
-                continue;
-            };
-            if f.is_dir() {
-                continue;
-            }
-            let name_s = name.to_string_lossy().replace('\\', "/");
-            if name_s == MARK {
-                let mut text = String::new();
-                let _ = std::io::Read::read_to_string(&mut f, &mut text);
-                mark = serde_json::from_str::<serde_json::Value>(&text).ok();
-                continue;
-            }
-            say(format!(
-                "Unpacking {} of {}: {name_s}",
-                count(i + 1),
-                count(names.len())
-            ));
-            let to = folder.join(&name);
-            if let Some(dir) = to.parent() {
-                fs::create_dir_all(dir)
-                    .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-            }
-            let mut part = to.as_os_str().to_owned();
-            part.push(".part");
-            let part = PathBuf::from(part);
-            let when = f.last_modified();
-            let written = (|| -> std::io::Result<()> {
-                let mut out = std::io::BufWriter::new(fs::File::create(&part)?);
-                // AES archives are checked at the end of each file, so a wrong byte fails here.
-                std::io::copy(&mut f, &mut out)?;
-                let out = out.into_inner().map_err(|e| e.into_error())?;
-                if let Some(t) = when.and_then(|t| {
-                    let s = format!(
-                        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-                        t.year(),
-                        t.month(),
-                        t.day(),
-                        t.hour(),
-                        t.minute(),
-                        t.second()
-                    );
-                    secs_of(&s)
-                }) {
-                    let _ = out.set_modified(UNIX_EPOCH + Duration::from_secs(t));
-                }
-                drop(out);
-                fs::rename(&part, &to)
-            })();
-            if let Err(e) = written {
-                let _ = fs::remove_file(&part);
-                return Err(if encrypted {
-                    "That password does not open this archive, or it is damaged.".into()
-                } else {
-                    format!("Cannot unpack {name_s}: {e}")
-                });
-            }
-            n += 1;
-        }
-        Ok(n)
-    })();
-    let n = match unpacked {
-        Ok(n) => n,
+    if survey.encrypted && pw.is_empty() {
+        return Err("This archive has a password. Type it to open it.".into());
+    }
+    if let Some(free) = free_on(dest)
+        && free < survey.unpacked
+    {
+        return Err(format!(
+            "This archive needs {} free, and the drive has {}. Free some space or choose another place.",
+            size(survey.unpacked),
+            size(free)
+        ));
+    }
+    let stem = safe_name(&zip_file.file_stem().unwrap_or_default().to_string_lossy());
+    remove_stale_unpacks(dest, SystemTime::now() - Duration::from_secs(86_400));
+    // Everything is unpacked under a staging name, which the backup list never shows, and
+    // takes the real name only once it is whole: a stop or a crash never leaves half a backup.
+    let staging = reserve_unpack_folder(dest)
+        .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
+    let unpacked = unpack(&mut a, &survey, &staging, pw, say, stop)
+        .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)));
+    let (n, mismatched, mark) = match unpacked {
+        Ok(done) => done,
         Err(e) => {
-            let _ = fs::remove_dir_all(&folder);
+            let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
-    // The archive's files are plain; the lists still name sealed copies.
-    relist(&folder);
+    let folder = match move_into_place(&staging, dest, &stem) {
+        Ok(folder) => folder,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("Cannot name the unpacked folder: {e}"));
+        }
+    };
     let mut said = format!("Unpacked {} into {}.", files(n), folder.display());
+    if mismatched > 0 {
+        said += &format!(
+            " {} did not match the archive's checksums; Verify will list them.",
+            files(mismatched)
+        );
+    }
     let scope = match mark.as_ref().and_then(|m| m["scope"].as_str()) {
         Some("data") => Some(Scope::Data),
         Some("all") => Some(Scope::All),
@@ -384,6 +447,186 @@ pub fn open_archive(
         said,
         recovery,
     })
+}
+
+/// Marks a staging folder that holds an archive being unpacked.
+const UNPACKING: &str = "-open-";
+
+/// Reserves a new, empty staging folder in `dest` for an unpack.
+fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dest)?;
+    for _ in 0..16 {
+        let id = hex(&crypt::random::<8>());
+        let at = dest.join(format!(
+            "{STAGING_PREFIX}{}{UNPACKING}{id}.part",
+            std::process::id()
+        ));
+        match fs::create_dir(&at) {
+            Ok(()) => return Ok(at),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not reserve a unique folder",
+    ))
+}
+
+/// Removes unpacks that a crash or a power cut cut short: staging folders not changed since
+/// `before`.
+fn remove_stale_unpacks(dest: &Path, before: SystemTime) {
+    for entry in fs::read_dir(dest).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = is_staging(&name)
+            && name.contains(UNPACKING)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t < before);
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Renames the whole unpack to `stem`, or "stem (2)" and so on when that name is taken.
+fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBuf> {
+    for k in 1..1000 {
+        let folder = if k == 1 {
+            dest.join(stem)
+        } else {
+            dest.join(format!("{stem} ({k})"))
+        };
+        if fs::symlink_metadata(&folder).is_ok() {
+            continue;
+        }
+        match fs::rename(staging, &folder) {
+            Ok(()) => return Ok(folder),
+            // Another program took the name in the meantime.
+            Err(_) if fs::symlink_metadata(&folder).is_ok() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Every name for it is taken",
+    ))
+}
+
+/// What [`unpack`] gives: files unpacked, the SHA-256 of each, and the archive's mark.
+type Unpacked = (usize, HashMap<PathBuf, String>, Option<serde_json::Value>);
+
+/// Writes every entry into `folder`, each under a staging name until it is whole and synced.
+fn unpack<R: Read + io::Seek>(
+    a: &mut zip::ZipArchive<R>,
+    survey: &Survey,
+    folder: &Path,
+    pw: &[u8],
+    say: &dyn Fn(String),
+    stop: &dyn Fn() -> bool,
+) -> Result<Unpacked, String> {
+    let (mut n, mut fresh, mut mark) = (0, HashMap::new(), None);
+    for i in 0..a.len() {
+        if stop() {
+            return Err(STOPPED_OPEN.into());
+        }
+        let mut f = if survey.encrypted {
+            a.by_index_decrypt(i, pw)
+        } else {
+            a.by_index(i)
+        }
+        .map_err(|_| "That password does not open this archive.".to_string())?;
+        // Names that climb out of the folder are never written.
+        let Some(name) = f.enclosed_name() else {
+            continue;
+        };
+        if f.is_dir() {
+            continue;
+        }
+        let name_s = name.to_string_lossy().replace('\\', "/");
+        // A password file is never taken from an archive: the backup gets its own.
+        if name_s == LOCK || name_s == LOCK_COPY {
+            continue;
+        }
+        if name_s == MARK {
+            let mut text = String::new();
+            f.read_to_string(&mut text)
+                .map_err(|_| "That password does not open this archive, or it is damaged.")?;
+            mark = Some(
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|_| "This archive is damaged.".to_string())?,
+            );
+            continue;
+        }
+        say(format!(
+            "Unpacking {} of {}: {name_s}",
+            count(i + 1),
+            count(survey.names.len())
+        ));
+        let to = folder.join(&name);
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+        }
+        let when = entry_time(&f);
+        let written = (|| -> io::Result<String> {
+            let mut staged = Staged::new(&to)?;
+            let mut out = Hashing::new(BufWriter::new(staged.file()?));
+            // AES archives are checked at the end of each file, so a wrong byte fails here.
+            copy_until_stopped(&mut f, &mut out, stop)?;
+            out.flush()?;
+            let sum = out.sum();
+            if let Some(t) = when {
+                staged
+                    .file()?
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(t))?;
+            }
+            staged.commit()?;
+            Ok(sum)
+        })();
+        match written {
+            Ok(sum) => {
+                fresh.insert(to, sum);
+            }
+            Err(_) if stop() => return Err(STOPPED_OPEN.into()),
+            Err(e) => {
+                return Err(if survey.encrypted {
+                    "That password does not open this archive, or it is damaged.".into()
+                } else {
+                    format!("Cannot unpack {name_s}: {e}")
+                });
+            }
+        }
+        n += 1;
+    }
+    Ok((n, fresh, mark))
+}
+
+/// Sets the unpacked backup's lists: `checksums.sha256` keeps only the backup's own files
+/// (older archives also listed reports and history, which change), and every run's lists
+/// name the files as they are now, all plain. A file whose bytes differ from the archive's
+/// sum keeps that sum, so Verify lists it. Returns how many differed.
+fn list_unpacked(folder: &Path, mut fresh: HashMap<PathBuf, String>) -> Result<usize, String> {
+    let listed = read_sums(folder);
+    let kept: BTreeMap<String, String> = listed
+        .iter()
+        .filter(|(path, _)| path.contains('/') && !path.starts_with("history/"))
+        .map(|(p, s)| (p.clone(), s.clone()))
+        .collect();
+    if kept != listed {
+        write_sums(folder, &kept).map_err(|e| format!("Cannot save the checksums: {e}"))?;
+    }
+    let mut mismatched = 0;
+    for (path, sum) in &kept {
+        let at = folder.join(path);
+        if fresh.get(&at).is_some_and(|s| s != sum) {
+            mismatched += 1;
+            fresh.insert(at, sum.clone());
+        }
+    }
+    relist(folder, &fresh)?;
+    Ok(mismatched)
 }
 
 /// "2026-11-10_143205" (UTC) as Unix seconds.
@@ -408,13 +651,6 @@ mod tests {
     use crate::password::{forget, unlock};
     use crate::store::read_text;
 
-    fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-zip-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     fn backup(root: &Path) {
         fs::create_dir_all(root.join("files/DCIM")).unwrap();
         fs::create_dir_all(root.join("data")).unwrap();
@@ -423,6 +659,19 @@ mod tests {
         fs::write(root.join(REPORT), "report").unwrap();
         let all = [root.join("files/DCIM/a.jpg"), root.join("data/sms.txt")];
         update_sums(root, &all, &all, &|_| {}).unwrap();
+    }
+
+    fn zip_with(path: &Path, entries: &[(&str, Option<&str>)]) {
+        let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, pw) in entries {
+            let mut opts = zip::write::SimpleFileOptions::default();
+            if let Some(pw) = pw {
+                opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+            }
+            w.start_file(*name, opts).unwrap();
+            w.write_all(b"x").unwrap();
+        }
+        w.finish().unwrap();
     }
 
     #[test]
@@ -434,59 +683,110 @@ mod tests {
     }
 
     #[test]
+    fn file_times_come_back_to_the_second() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let odd = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+        fs::File::options()
+            .write(true)
+            .open(root.path().join("files/DCIM/a.jpg"))
+            .unwrap()
+            .set_modified(odd)
+            .unwrap();
+        let zip = out.path().join("Pixel.zip");
+
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        let back = fs::metadata(opened.folder.join("files/DCIM/a.jpg")).unwrap();
+        assert_eq!(back.modified().unwrap(), odd);
+    }
+
+    #[test]
     fn plain_archive_round_trips_into_a_new_backup() {
-        let (root, out) = (temp("plain-src"), temp("plain-out"));
-        backup(&root);
-        let zip = out.join("Pixel.zip");
-        let said = save_archive(&root, &zip, None, &|_| {}, &|| false).unwrap();
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        let said = save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
         assert!(said.starts_with("Saved 3 files"), "{said}");
         assert!(!archive_has_password(&zip).unwrap());
-        let opened = open_archive(&zip, &out, None, &|_| {}, &|| false).unwrap();
-        assert_eq!(opened.folder, out.join("Pixel"));
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+        assert_eq!(opened.folder, out.path().join("Pixel"));
         assert!(opened.recovery.is_none());
         assert_eq!(
-            fs::read_to_string(out.join("Pixel/files/DCIM/a.jpg")).unwrap(),
+            fs::read_to_string(out.path().join("Pixel/files/DCIM/a.jpg")).unwrap(),
             "photo"
         );
         assert!(verify(&opened.folder, &|_| {}).is_ok());
-        assert!(!out.join("Pixel").join(MARK).exists());
+        assert!(!out.path().join("Pixel").join(MARK).exists());
         // A second copy gets its own folder.
-        let again = open_archive(&zip, &out, None, &|_| {}, &|| false).unwrap();
-        assert_eq!(again.folder, out.join("Pixel (2)"));
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&out);
+        let again = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+        assert_eq!(again.folder, out.path().join("Pixel (2)"));
+    }
+
+    #[test]
+    fn hidden_and_part_files_go_into_the_archive_and_come_back() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        fs::create_dir_all(root.path().join("files/.hidden")).unwrap();
+        fs::write(root.path().join("files/.hidden/a.jpg"), "hidden").unwrap();
+        fs::write(root.path().join("files/b.part"), "partial").unwrap();
+        fs::write(root.path().join("files/.phone-backup-1-0.part"), "ours").unwrap();
+        let zip = out.path().join("Pixel.zip");
+
+        let said = save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        assert!(said.starts_with("Saved 5 files"), "{said}");
+        let read = |p: &str| fs::read_to_string(opened.folder.join(p)).unwrap();
+        assert_eq!(read("files/.hidden/a.jpg"), "hidden");
+        assert_eq!(read("files/b.part"), "partial");
+        assert!(!opened.folder.join("files/.phone-backup-1-0.part").exists());
+    }
+
+    #[test]
+    fn an_opened_archive_still_verifies_after_its_reports_change() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        fs::write(opened.folder.join(REPORT), "the next backup's report").unwrap();
+
+        assert!(verify(&opened.folder, &|_| {}).is_ok());
     }
 
     #[test]
     fn protected_backup_archives_with_a_password_and_comes_back_protected() {
-        let (root, out) = (temp("sealed-src"), temp("sealed-out"));
-        backup(&root);
-        set_password(&root, "backup pw", Scope::Data).unwrap();
-        protect(&root, &|_| {}).unwrap();
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, out) = (root.path(), out.path());
+        backup(root);
+        set_password(root, "backup pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
         let zip = out.join("Locked.zip");
-        assert!(save_archive(&root, &zip, None, &|_| {}, &|| false).is_err());
+        assert!(save_archive(root, &zip, None, &|_| {}, &|| false).is_err());
         assert!(!zip.exists());
         // Stopping leaves no file.
-        assert!(save_archive(&root, &zip, Some("zip pw"), &|_| {}, &|| true).is_err());
-        assert!(!zip.exists() && !out.join("Locked.zip.part").exists());
-        save_archive(&root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        assert!(save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| true).is_err());
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
         assert!(archive_has_password(&zip).unwrap());
 
         // Inside, the files are plain and encrypted by the zip's own AES.
         let mut a = open_zip(&zip).unwrap();
         let mut text = String::new();
-        std::io::Read::read_to_string(
-            &mut a.by_name_decrypt("data/sms.txt", b"zip pw").unwrap(),
-            &mut text,
-        )
-        .unwrap();
+        a.by_name_decrypt("data/sms.txt", b"zip pw")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
         assert_eq!(text, "Row: 0 body=hello\n");
         assert!(a.by_name_decrypt("data/sms.txt", b"wrong").is_err());
 
-        assert!(open_archive(&zip, &out, None, &|_| {}, &|| false).is_err());
-        assert!(open_archive(&zip, &out, Some("wrong"), &|_| {}, &|| false).is_err());
+        assert!(open_archive(&zip, out, None, &|_| {}, &|| false).is_err());
+        assert!(open_archive(&zip, out, Some("wrong"), &|_| {}, &|| false).is_err());
         assert!(!out.join("Locked").exists());
-        let opened = open_archive(&zip, &out, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        let opened = open_archive(&zip, out, Some("zip pw"), &|_| {}, &|| false).unwrap();
         assert!(opened.recovery.is_some());
         assert!(opened.folder.join("data/sms.txt.pbenc").exists());
         assert_eq!(
@@ -497,26 +797,177 @@ mod tests {
         forget(&opened.folder);
         unlock(&opened.folder, "zip pw").unwrap();
         forget(&opened.folder);
-        forget(&root);
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&out);
+        forget(root);
+    }
+
+    #[test]
+    fn an_unfinished_password_change_must_be_finished_before_archiving() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        set_password(root.path(), "pw", Scope::Data).unwrap();
+        // A change that was stopped part way, as its password file records it.
+        for name in [LOCK, LOCK_COPY] {
+            let path = root.path().join(name);
+            let text = fs::read_to_string(&path).unwrap();
+            let stopped = text.replace("\"unfinished\": null", "\"unfinished\": \"protect\"");
+            assert_ne!(stopped, text);
+            fs::write(&path, stopped).unwrap();
+        }
+        let zip = out.path().join("Pixel.zip");
+
+        let err = save_archive(root.path(), &zip, Some("pw"), &|_| {}, &|| false).unwrap_err();
+
+        assert!(err.contains("not finished"), "{err}");
+        assert!(!zip.exists());
+        forget(root.path());
+    }
+
+    #[test]
+    fn mixed_password_and_plain_entries_are_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("mixed.zip");
+        zip_with(&zip, &[("files/a.jpg", Some("pw")), ("files/b.jpg", None)]);
+        let err = open_archive(&zip, out.path(), Some("pw"), &|_| {}, &|| false)
+            .err()
+            .unwrap();
+        assert!(err.contains("some do not"), "{err}");
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("case.zip");
+        zip_with(&zip, &[("files/A.jpg", None), ("files/a.jpg", None)]);
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn entries_that_climb_out_and_password_files_are_skipped() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("odd.zip");
+        zip_with(
+            &zip,
+            &[
+                ("files/a.jpg", None),
+                ("../outside.txt", None),
+                ("/abs.txt", None),
+                (LOCK, None),
+            ],
+        );
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+        assert!(opened.folder.join("files/a.jpg").exists());
+        assert!(!out.path().join("outside.txt").exists());
+        assert!(!opened.folder.join(LOCK).exists());
+        assert!(!crate::password::has_password(&opened.folder));
+    }
+
+    #[test]
+    fn stopping_an_unpack_removes_the_new_folder() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| true)
+            .err()
+            .unwrap();
+        assert_eq!(err, STOPPED_OPEN);
+        assert!(!out.path().join("Pixel").exists());
+    }
+
+    /// What is in `dir` besides the zip.
+    fn left_beside_zip(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".zip"))
+            .collect()
+    }
+
+    #[test]
+    fn stopping_part_way_through_an_unpack_leaves_nothing_behind() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        // Stops once the first file is written.
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &stop)
+            .err()
+            .unwrap();
+        assert_eq!(err, STOPPED_OPEN);
+        assert!(asked.get() > 3);
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unpack_in_progress_is_not_listed_as_a_backup() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        let listed_while_unpacking = std::cell::Cell::new(0);
+        let say = |_: String| {
+            listed_while_unpacking.set(
+                listed_while_unpacking.get() + crate::library::saved_backups(out.path()).len(),
+            );
+        };
+        let opened = open_archive(&zip, out.path(), None, &say, &|| false).unwrap();
+        assert_eq!(listed_while_unpacking.get(), 0);
+        assert_eq!(crate::library::saved_backups(out.path()).len(), 1);
+        assert_eq!(opened.folder, out.path().join("Pixel"));
+    }
+
+    #[test]
+    fn an_unpack_takes_the_next_free_name() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        fs::create_dir(out.path().join("Pixel")).unwrap();
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+        assert_eq!(opened.folder, out.path().join("Pixel (2)"));
+        assert_eq!(fs::read_dir(out.path().join("Pixel")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unpacks_a_crash_cut_short_are_removed_later() {
+        let out = tempfile::tempdir().unwrap();
+        let old = out.path().join(".phone-backup-1-open-aa.part");
+        let other = out.path().join(".phone-backup-1-seal-bb.part");
+        fs::create_dir_all(old.join("files")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir(out.path().join("Pixel")).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        remove_stale_unpacks(out.path(), later);
+        assert!(!old.exists());
+        assert!(other.exists());
+        assert!(out.path().join("Pixel").exists());
+        // One still being written is kept.
+        let fresh = out.path().join(".phone-backup-2-open-cc.part");
+        fs::create_dir(&fresh).unwrap();
+        remove_stale_unpacks(out.path(), SystemTime::UNIX_EPOCH);
+        assert!(fresh.exists());
     }
 
     #[test]
     fn other_zips_are_refused() {
-        let out = temp("other");
-        let zip = out.join("photos.zip");
-        let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
-        w.start_file("holiday.jpg", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        w.finish().unwrap();
-        let err = open_archive(&zip, &out, None, &|_| {}, &|| false)
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("photos.zip");
+        zip_with(&zip, &[("holiday.jpg", None)]);
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
             .err()
             .unwrap();
         assert_eq!(err, "This archive does not hold a phone backup.");
-        let not_zip = out.join("x.zip");
+        let not_zip = out.path().join("x.zip");
         fs::write(&not_zip, "no").unwrap();
-        assert!(open_archive(&not_zip, &out, None, &|_| {}, &|| false).is_err());
-        let _ = fs::remove_dir_all(&out);
+        assert!(open_archive(&not_zip, out.path(), None, &|_| {}, &|| false).is_err());
     }
 }
