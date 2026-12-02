@@ -892,7 +892,11 @@ mod tests {
     #[test]
     fn files_without_a_checksum_are_not_whole() {
         let dir = backup(&["files/a.jpg", "files/b.jpg"]);
-        fs::write(dir.path().join(CHECKSUMS), "00  files/a.jpg\n").unwrap();
+        fs::write(
+            dir.path().join(CHECKSUMS),
+            format!("{}  files/a.jpg\n", "0".repeat(64)),
+        )
+        .unwrap();
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         let cut = not_whole(dir.path(), &jobs);
         assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
