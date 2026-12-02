@@ -107,13 +107,68 @@ pub fn run(mut c: Command) -> Vec<u8> {
     reader.join().unwrap_or_default()
 }
 
-/// `Command::output`, with the command in the debug log.
+/// How long a quick question to adb may take, such as whether the phone is still there. A phone
+/// that hangs mid-unplug must not freeze the phone list or a backup.
+pub(crate) const QUICK: Duration = Duration::from_secs(15);
+
+/// `Command::output`, with the command in the debug log, given up after a minute.
 pub fn logged(c: &mut Command) -> std::io::Result<Output> {
+    logged_for(c, Duration::from_secs(60))
+}
+
+/// `logged`, given up after `limit`: the command is ended and the error is `TimedOut`.
+pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
     let started = Instant::now();
-    let out = c.output();
+    let out = output_within(c, limit);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
     log_adb(c, code, started);
     out
+}
+
+/// Runs `c` and collects what it printed, ending it when it takes longer than `limit`.
+fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    let started = Instant::now();
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read in threads so a long answer cannot fill a pipe and stall the command.
+    fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut out);
+            }
+            out
+        })
+    }
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let mut nap = Duration::from_millis(1);
+    let status = loop {
+        let waited = child.try_wait();
+        match waited {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The reading threads end once the pipes close; nothing waits for them.
+                return Err(waited.err().unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time")
+                }));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// With PB_LOG set, adds the command, its exit code and its time to a file in the temp folder.
@@ -132,7 +187,7 @@ fn log_adb(c: &Command, code: Option<i32>, started: Instant) {
 
 /// True while adb still sees the phone. Listing commands just return nothing when it is gone.
 pub fn connected(serial: &str) -> bool {
-    logged(adb().args(["-s", serial, "get-state"]))
+    logged_for(adb().args(["-s", serial, "get-state"]), QUICK)
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
 }
 
@@ -153,9 +208,12 @@ pub fn interrupted(serial: &str) -> Option<&'static str> {
 /// ro.serialno is the same over USB and Wi-Fi, unlike the adb serial.
 /// Not stoppable like `shell`: the phone list calls it too, and Stop stays set after a job ends.
 pub fn phone_id(serial: &str) -> String {
-    let out = logged(adb().args(["-s", serial, "shell", "getprop ro.serialno"]))
-        .map(|o| o.stdout)
-        .unwrap_or_default();
+    let out = logged_for(
+        adb().args(["-s", serial, "shell", "getprop ro.serialno"]),
+        QUICK,
+    )
+    .map(|o| o.stdout)
+    .unwrap_or_default();
     match String::from_utf8_lossy(&out).trim() {
         "" => serial.to_string(),
         s => s.to_string(),
@@ -198,5 +256,49 @@ mod tests {
     fn quotes_shell_paths() {
         assert_eq!(sh_quote("/sdcard/a b.jpg"), "'/sdcard/a b.jpg'");
         assert_eq!(sh_quote("/sdcard/it's $x.jpg"), r"'/sdcard/it'\''s $x.jpg'");
+    }
+
+    /// A command that waits about five seconds.
+    fn slow() -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "6", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        }
+    }
+
+    /// A command that prints "hi" at once.
+    fn quick() -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hi"]);
+            c
+        } else {
+            let mut c = Command::new("echo");
+            c.arg("hi");
+            c
+        }
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_ended_at_its_time_limit() {
+        let started = Instant::now();
+        let out = logged_for(&mut slow(), Duration::from_millis(300));
+        assert_eq!(
+            out.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_quick_command_gives_its_output() {
+        let out = logged_for(&mut quick(), Duration::from_secs(30)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
     }
 }

@@ -1,6 +1,6 @@
 //! Spotting connected phones and reading their state, form and battery.
 
-use crate::phone::adb::{adb, listed_id, logged};
+use crate::phone::adb::{QUICK, adb, listed_id, logged_for};
 use crate::phone::setup::windows_tool;
 use crate::phone::{Form, Phone};
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::time::Instant;
 
 /// Phones on ADB; if none, phones in "File transfer" (MTP) mode.
 pub fn detect() -> Vec<Phone> {
-    let out = logged(adb().args(["devices", "-l"]));
+    let out = logged_for(adb().args(["devices", "-l"]), QUICK);
     let mut phones = out
         .map(|o| parse_adb_devices(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
@@ -48,7 +48,7 @@ pub fn detect() -> Vec<Phone> {
     let mtp: Vec<Phone> = mtp_rs::mtp::MtpDevice::list_devices()
         .unwrap_or_default()
         .into_iter()
-        .filter(|d| !NOT_PHONES.contains(&d.vendor_id))
+        .filter(|d| is_phone(d.vendor_id))
         .map(|d| Phone::Mtp {
             name: d
                 .product
@@ -102,12 +102,15 @@ fn phone_state(serial: &str) -> String {
     static STATE: Mutex<BTreeMap<String, Kept<String>>> = Mutex::new(BTreeMap::new());
     kept(&STATE, &serial.to_string(), 20, || {
         // Not stoppable like `shell`, for the same reason as phone_id.
-        let out = logged(adb().args([
-            "-s",
-            serial,
-            "shell",
-            "dumpsys battery; getprop ro.build.characteristics",
-        ]))
+        let out = logged_for(
+            adb().args([
+                "-s",
+                serial,
+                "shell",
+                "dumpsys battery; getprop ro.build.characteristics",
+            ]),
+            QUICK,
+        )
         .map(|o| o.stdout)
         .unwrap_or_default();
         String::from_utf8_lossy(&out).into_owned()
@@ -119,10 +122,12 @@ fn phone_state(serial: &str) -> String {
 fn usb_problem() -> bool {
     static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
     kept(&SEEN, &(), 10, || {
-        let problems =
-            logged(windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]))
-                .map(|o| o.stdout)
-                .unwrap_or_default();
+        let problems = logged_for(
+            windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]),
+            QUICK,
+        )
+        .map(|o| o.stdout)
+        .unwrap_or_default();
         usb_failed(&String::from_utf8_lossy(&problems))
     })
 }
@@ -150,9 +155,25 @@ const NOT_PHONES: [u16; 8] = [
     0x2672, // GoPro
 ];
 
+/// True for a USB maker that may make phones; cameras and watches speak the same file protocol.
+pub(crate) fn is_phone(vendor: u16) -> bool {
+    !NOT_PHONES.contains(&vendor)
+}
+
+/// True for an adb serial of a phone on Wi-Fi: an address and port, or a name found on the
+/// network. It can change from one connection to the next.
+pub(crate) fn is_wifi(serial: &str) -> bool {
+    serial.contains(':') || serial.contains("._adb-tls-connect")
+}
+
+/// The phones in what `adb devices -l` printed. Lines from adb itself, such as its heading and
+/// "* daemon started successfully", are not phones.
 fn parse_adb_devices(text: &str) -> Vec<Phone> {
     let mut phones = Vec::new();
-    for line in text.lines().skip(1) {
+    for line in text.lines() {
+        if line.starts_with('*') || line.starts_with("List of devices") {
+            continue;
+        }
         let mut words = line.split_whitespace();
         let (Some(serial), Some(state)) = (words.next(), words.next()) else {
             continue;
@@ -163,7 +184,7 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
                     .find_map(|w| w.strip_prefix("model:"))
                     .unwrap_or(serial)
                     .replace('_', " ");
-                let wifi = serial.contains(':') || serial.contains("._adb-tls-connect");
+                let wifi = is_wifi(serial);
                 phones.push(Phone::Adb {
                     serial: serial.into(),
                     model,
@@ -243,6 +264,35 @@ mod tests {
         assert!(phones[2] == Phone::Unauthorized);
         assert!(phones[3] == Phone::Unauthorized);
         assert_eq!(phones.len(), 4);
+    }
+
+    #[test]
+    fn reads_the_device_list_with_windows_line_ends_and_adb_starting() {
+        let text = "* daemon not running; starting now at tcp:5037\r\n\
+            * daemon started successfully\r\n\
+            List of devices attached\r\n\
+            R58M  device usb:1-1 model:SM_A515F transport_id:1\r\n\r\n";
+        let phones = parse_adb_devices(text);
+        assert_eq!(phones.len(), 1);
+        assert!(
+            matches!(&phones[0], Phone::Adb { serial, model, wifi: false, .. }
+            if serial == "R58M" && model == "SM A515F")
+        );
+    }
+
+    #[test]
+    fn a_phone_adb_has_no_permission_for_is_not_listed_as_ready() {
+        let text = "List of devices attached\n\
+            R58M  no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n";
+        assert!(parse_adb_devices(text).is_empty());
+    }
+
+    #[test]
+    fn tells_wifi_serials_from_usb_ones() {
+        assert!(is_wifi("192.168.1.5:41235"));
+        assert!(is_wifi("adb-R58M-x._adb-tls-connect._tcp"));
+        assert!(!is_wifi("R58M"));
+        assert!(!is_wifi("emulator-5554"));
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! Connecting a phone over Wi-Fi, by pairing code or QR code.
 
-use crate::phone::adb::{NO_ADB, adb, adb_installed, logged};
+use crate::phone::adb::{NO_ADB, QUICK, adb, adb_installed, logged_for};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Runs `adb pair` or `adb connect` and returns what adb said.
+/// Runs `adb pair` or `adb connect` and returns what adb said. A phone that stops answering
+/// mid-pairing gives up after half a minute, so the window is never stuck waiting.
 pub fn wifi(args: &[&str]) -> Result<String, String> {
-    match adb().args(args).output() {
+    match logged_for(adb().args(args), Duration::from_secs(30)) {
         Ok(o) => wifi_result(
             args[0],
             &format!(
@@ -14,6 +15,10 @@ pub fn wifi(args: &[&str]) -> Result<String, String> {
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
             ),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(
+            "The phone did not answer in time. Check that both are on the same Wi-Fi, then try again."
+                .into(),
         ),
         Err(_) => Err(NO_ADB.into()),
     }
@@ -25,22 +30,31 @@ pub static QR_WAIT: AtomicUsize = AtomicUsize::new(0);
 /// A fresh service name and password, and the QR text Android's "Pair device with QR code"
 /// reads: `WIFI:T:ADB;S:<name>;P:<password>;;`.
 pub fn qr_code() -> (String, String, String) {
-    use std::hash::BuildHasher;
-    // Letters and digits only, so nothing needs escaping in the QR text; no 0/O or 1/l.
-    let word = |n: usize| {
-        let mut r =
-            std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now());
-        (0..n)
-            .map(|_| {
-                let c = b"abcdefghijkmnpqrstuvwxyz23456789"[(r % 32) as usize];
-                r /= 32;
-                c as char
-            })
-            .collect::<String>()
-    };
     let (name, password) = (format!("phone-backup-{}", word(6)), word(10));
     let text = format!("WIFI:T:ADB;S:{name};P:{password};;");
     (name, password, text)
+}
+
+/// `n` random letters and digits from the system's random source. Only these, so nothing needs
+/// escaping in the QR text; no 0/O or 1/l, which look alike.
+fn word(n: usize) -> String {
+    const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut bytes = vec![0u8; n];
+    if getrandom::fill(&mut bytes).is_err() {
+        // shortcut: no system random source is a broken computer; the time keeps the code working.
+        use std::hash::BuildHasher;
+        let mut r =
+            std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now());
+        for b in &mut bytes {
+            *b = r as u8;
+            r = r.rotate_right(5);
+        }
+    }
+    // 32 letters divide 256, so each is equally likely.
+    bytes
+        .iter()
+        .map(|b| LETTERS[usize::from(b % 32)] as char)
+        .collect()
 }
 
 /// Waits for the phone that scanned the QR code to show up on the network, pairs with it and
@@ -50,7 +64,7 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
         return Some(Err(NO_ADB.into()));
     }
     // adb started with mDNS off answers "ERROR: mdns daemon unavailable"; it would never see the phone.
-    let check = logged(adb().args(["mdns", "check"]));
+    let check = logged_for(adb().args(["mdns", "check"]), QUICK);
     if check.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("unavailable")) {
         return Some(Err("adb on this computer cannot look for phones on the Wi-Fi. Pair with a code below instead.".into()));
     }
@@ -60,8 +74,12 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
         while std::time::Instant::now() < end
             && (!stoppable || QR_WAIT.load(Ordering::Relaxed) == id)
         {
-            let out = logged(adb().args(["mdns", "services"])).ok()?;
-            if let Some(addr) = find_service(&String::from_utf8_lossy(&out.stdout), service, want) {
+            // One adb call that fails or hangs is tried again on the next round, not taken as
+            // "no phone".
+            if let Ok(out) = logged_for(adb().args(["mdns", "services"]), QUICK)
+                && let Some(addr) =
+                    find_service(&String::from_utf8_lossy(&out.stdout), service, want)
+            {
                 return Some(addr);
             }
             std::thread::sleep(Duration::from_secs(1));
