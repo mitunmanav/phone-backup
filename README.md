@@ -41,7 +41,7 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 
 - **Back up** photos, videos, files, SD cards and apps, plus contacts, call history, messages and the calendar. Later backups copy only what changed.
 - **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice.
-- **Phone to phone:** copy one phone straight to another, after seeing what will change.
+- **Phone to phone:** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
 - **Read and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
 - **Tools** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts and free up phone space once files are safely backed up.
 
