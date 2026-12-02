@@ -833,32 +833,3 @@ impl eframe::App for App {
         }
     }
 }
-
-/// The word helpers come from the library; these stay here only until `src/words.rs` has its
-/// own tests for them.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counts_with_commas() {
-        assert_eq!(count(0), "0");
-        assert_eq!(count(999), "999");
-        assert_eq!(count(1280), "1,280");
-        assert_eq!(count(1234567), "1,234,567");
-        assert_eq!(files(1), "1 file");
-        assert_eq!(files(1280), "1,280 files");
-    }
-
-    #[test]
-    fn joins_choices_with_or() {
-        assert_eq!(phone_backup::words::were(1), "was");
-        assert_eq!(phone_backup::words::were(2), "were");
-        assert_eq!(or_list(&["call history".into()]), "call history");
-        assert_eq!(
-            or_list(&["call history".into(), "messages".into()]),
-            "call history or messages"
-        );
-        assert_eq!(or_list(&["a".into(), "b".into(), "c".into()]), "a, b or c");
-    }
-}
