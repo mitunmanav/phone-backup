@@ -2,15 +2,25 @@
 //! this session. The file holds the Argon2id settings and salt, the data key wrapped by the
 //! password's key, what the password protects, and the data key wrapped by the recovery key.
 //! It never holds the password or the data key itself.
+//!
+//! Every sealed file depends on this one small file, so it is saved like this: written whole
+//! and synced under a staging name, renamed into place, then the same again for a second copy,
+//! `encryption.json.bak`. If the first is ever damaged, the copy still opens the backup.
 
+use crate::disk::write_whole;
 use crate::password::crypt::{self, Key};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
+use zeroize::Zeroizing;
 
 /// The file that marks a backup as password protected.
 pub const LOCK: &str = "encryption.json";
+
+/// The second copy of [`LOCK`], read when the first cannot be.
+pub const LOCK_COPY: &str = "encryption.json.bak";
 
 /// What a backup's password protects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +87,8 @@ impl Lock {
         serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
     }
 
+    /// Reads a password file. Settings that would make Argon2id take terabytes of memory or
+    /// hours, and keys of the wrong size, are refused as damage before anything runs.
     fn from_json(text: &str) -> Result<Lock, String> {
         let bad = || format!("{LOCK} is damaged or from a newer version of Phone Backup.");
         let v: serde_json::Value = serde_json::from_str(text).map_err(|_| bad())?;
@@ -89,13 +101,14 @@ impl Lock {
                 .ok_or_else(bad)
         };
         let bytes = |k: &str| v[k].as_str().and_then(unhex).ok_or_else(bad);
-        Ok(Lock {
+        let key = |b: Vec<u8>| (b.len() == crypt::WRAPPED).then_some(b).ok_or_else(bad);
+        let lock = Lock {
             id: v["id"].as_str().ok_or_else(bad)?.to_string(),
             salt: bytes("salt")?,
             m: num("m")?,
             t: num("t")?,
             p: num("p")?,
-            wrapped: bytes("key")?,
+            wrapped: key(bytes("key")?)?,
             scope: match v["scope"].as_str() {
                 Some("data") => Scope::Data,
                 Some("all") => Scope::All,
@@ -103,14 +116,18 @@ impl Lock {
             },
             recovery: match &v["recovery"] {
                 serde_json::Value::Null => None,
-                r => Some(r.as_str().and_then(unhex).ok_or_else(bad)?),
+                r => Some(key(r.as_str().and_then(unhex).ok_or_else(bad)?)?),
             },
             pending: match v["unfinished"].as_str() {
                 Some("protect") => Some(Pending::Protect),
                 Some("remove") => Some(Pending::Remove),
                 _ => None,
             },
-        })
+        };
+        if !crypt::sane_settings(lock.m, lock.t, lock.p, lock.salt.len()) {
+            return Err(bad());
+        }
+        Ok(lock)
     }
 }
 
@@ -146,10 +163,58 @@ fn keys() -> std::sync::MutexGuard<'static, BTreeMap<String, Key>> {
     KEYS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Held while a password file is read, changed and saved, so two changes at once (a tool and a
+/// job, say) cannot undo each other.
+static SAVING: Mutex<()> = Mutex::new(());
+
+/// Password files already read, by backup folder, with the size and time they had. Reading a
+/// thousand sealed files then reads `encryption.json` once, not a thousand times.
+type Cache = HashMap<PathBuf, (u64, SystemTime, Lock)>;
+static READ: Mutex<Option<Cache>> = Mutex::new(None);
+
+fn read_cache() -> std::sync::MutexGuard<'static, Option<Cache>> {
+    READ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn forget_read(root: &Path) {
+    if let Some(cache) = read_cache().as_mut() {
+        cache.remove(root);
+    }
+}
+
 /// The backup's password file, or None when it has no password. Err when the file is there
 /// but cannot be read: such a backup must be treated as protected, never written as plain.
+/// When `encryption.json` is damaged or missing, its second copy answers for it.
 pub fn lock_of(root: &Path) -> Result<Option<Lock>, String> {
-    match fs::read_to_string(root.join(LOCK)) {
+    let main = root.join(LOCK);
+    let stamp = fs::metadata(&main)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    if let Some((len, time)) = stamp
+        && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(root))
+        && (*l, *t) == (len, time)
+    {
+        return Ok(Some(lock.clone()));
+    }
+    match read_lock(&main) {
+        Ok(Some(lock)) => {
+            if let Some((len, time)) = stamp {
+                read_cache()
+                    .get_or_insert_default()
+                    .insert(root.to_path_buf(), (len, time, lock.clone()));
+            }
+            Ok(Some(lock))
+        }
+        Ok(None) => read_lock(&root.join(LOCK_COPY)),
+        Err(e) => match read_lock(&root.join(LOCK_COPY)) {
+            Ok(Some(copy)) => Ok(Some(copy)),
+            _ => Err(e),
+        },
+    }
+}
+
+fn read_lock(path: &Path) -> Result<Option<Lock>, String> {
+    match fs::read_to_string(path) {
         Ok(text) => Lock::from_json(&text).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Cannot read {LOCK}: {e}")),
@@ -158,25 +223,53 @@ pub fn lock_of(root: &Path) -> Result<Option<Lock>, String> {
 
 /// True when the backup has a password, or a password file that cannot be read.
 pub fn has_password(root: &Path) -> bool {
-    root.join(LOCK).exists()
+    root.join(LOCK).exists() || root.join(LOCK_COPY).exists()
 }
 
+/// Saves both copies, each synced before it replaces the old one.
 fn save(root: &Path, lock: &Lock) -> Result<(), String> {
-    let part = root.join(format!("{LOCK}.part"));
-    fs::write(&part, lock.to_json())
-        .and_then(|()| fs::rename(&part, root.join(LOCK)))
-        .map_err(|e| {
-            let _ = fs::remove_file(&part);
-            format!("Cannot save {LOCK}: {e}")
-        })
+    let text = lock.to_json();
+    let saved = write_whole(&root.join(LOCK), text.as_bytes())
+        .and_then(|()| write_whole(&root.join(LOCK_COPY), text.as_bytes()));
+    forget_read(root);
+    saved.map_err(|e| format!("Cannot save {LOCK}: {e}"))
+}
+
+/// Reads the backup's password file, lets `change` change it, and saves it, with no other
+/// change in between.
+fn update<T>(
+    root: &Path,
+    change: impl FnOnce(&mut Lock) -> Result<T, String>,
+) -> Result<T, String> {
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
+    let out = change(&mut lock)?;
+    save(root, &lock)?;
+    Ok(out)
+}
+
+/// True when a file under `root` is sealed. A backup whose password file went missing still
+/// has them, and a new password would not open them.
+fn has_sealed_files(root: &Path) -> bool {
+    let ending = format!(".{}", crypt::EXT);
+    crate::disk::walk(root, |_| false)
+        .files
+        .iter()
+        .any(|f| f.rel.ends_with(&ending))
 }
 
 /// Gives the backup a password: a new data key, wrapped by the password, saved in
 /// `encryption.json` and unlocked for this session. Files already in the backup are not
 /// changed here.
 pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), String> {
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if has_password(root) {
         return Err("This backup already has a password.".into());
+    }
+    if has_sealed_files(root) {
+        return Err(format!(
+            "This backup holds protected files, but its {LOCK} is gone, so a new password would not open them. Put {LOCK} back from a copy of the backup first."
+        ));
     }
     fs::create_dir_all(root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
     let (m, t, p) = settings();
@@ -198,7 +291,8 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
     Ok(())
 }
 
-/// Unlocks the backup for this session. Wrong passwords say so.
+/// Unlocks the backup for this session. Wrong passwords say so. Slow on purpose (Argon2id), so
+/// callers with a window run it away from the window's thread.
 pub fn unlock(root: &Path, password: &str) -> Result<(), String> {
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
     let with = crypt::from_password(password, &lock.salt, lock.m, lock.t, lock.p)?;
@@ -212,13 +306,16 @@ const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 const RECOVERY_INFO: &[u8] = b"phone-backup recovery key v1";
 
+/// Letters and digits in a recovery key: 20 bytes, 5 bits each.
+const RECOVERY_LEN: usize = 32;
+
 /// The key a recovery key's 20 bytes give. They are random, so no slow Argon2id is needed.
 fn recovery_key(bytes: &[u8]) -> Key {
-    let mut k = [0; 32];
+    let mut k = Zeroizing::new([0; 32]);
     hkdf::Hkdf::<sha2::Sha256>::new(None, bytes)
-        .expand(RECOVERY_INFO, &mut k)
+        .expand(RECOVERY_INFO, k.as_mut_slice())
         .expect("32 bytes is a valid HKDF length");
-    Key::from_bytes(k)
+    Key::from_bytes(*k)
 }
 
 /// 20 bytes as 32 letters and digits in groups of four: "ABCD-EFGH-…".
@@ -239,12 +336,21 @@ fn recovery_text(bytes: &[u8; 20]) -> String {
     out
 }
 
-/// Reads a typed recovery key. Spaces, dashes and letter case do not matter, and 0, 1 and 8
-/// are read as the letters O, I and B they look like.
-fn recovery_bytes(text: &str) -> Option<[u8; 20]> {
+/// Reads a typed recovery key: exactly 32 letters and digits. Spaces, dashes and letter case
+/// do not matter, and 0, 1 and 8 are read as the letters O, I and B they look like.
+fn recovery_bytes(text: &str) -> Option<Zeroizing<[u8; 20]>> {
+    let symbols: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if symbols.len() != RECOVERY_LEN {
+        return None;
+    }
     let mut bits = 0u64;
-    let (mut n, mut out) = (0, Vec::new());
-    for c in text.chars().filter(|c| !c.is_whitespace() && *c != '-') {
+    let mut n = 0;
+    let mut out = Zeroizing::new([0u8; 20]);
+    let mut at = 0;
+    for c in symbols {
         let c = match c.to_ascii_uppercase() {
             '0' => 'O',
             '1' => 'I',
@@ -256,21 +362,22 @@ fn recovery_bytes(text: &str) -> Option<[u8; 20]> {
         n += 5;
         if n >= 8 {
             n -= 8;
-            out.push((bits >> n) as u8);
+            out[at] = (bits >> n) as u8;
+            at += 1;
         }
     }
-    out.try_into().ok()
+    Some(out)
 }
 
 /// Makes a new recovery key for an unlocked backup and returns it to show once. A key made
 /// before stops working.
 pub fn make_recovery(root: &Path) -> Result<String, String> {
-    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
-    let data = key_of(&lock).ok_or("Unlock the backup first.")?;
-    let bytes: [u8; 20] = crypt::random();
-    lock.recovery = Some(crypt::wrap(&recovery_key(&bytes), &data));
-    save(root, &lock)?;
-    Ok(recovery_text(&bytes))
+    update(root, |lock| {
+        let data = key_of(lock).ok_or("Unlock the backup first.")?;
+        let bytes = Zeroizing::new(crypt::random::<20>());
+        lock.recovery = Some(crypt::wrap(&recovery_key(&*bytes), &data));
+        Ok(recovery_text(&bytes))
+    })
 }
 
 /// True when the backup has a recovery key.
@@ -286,48 +393,59 @@ pub fn unlock_with_recovery(root: &Path, text: &str) -> Result<(), String> {
         .as_ref()
         .ok_or("This backup has no recovery key.")?;
     let bytes = recovery_bytes(text).ok_or("A recovery key has 32 letters and digits.")?;
-    let data = crypt::unwrap(&recovery_key(&bytes), wrapped)
+    let data = crypt::unwrap(&recovery_key(&*bytes), wrapped)
         .ok_or("That recovery key does not open this backup.")?;
     keys().insert(lock.id, data);
     Ok(())
 }
 
-/// Replaces the password of an unlocked backup. Only the small wrapped key changes.
+/// Replaces the password of an unlocked backup. Only the small wrapped key changes: the data
+/// key stays, so an old copy of `encryption.json` still opens with the old password.
 pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
-    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
-    let data = key_of(&lock).ok_or("Unlock the backup first.")?;
     let (m, t, p) = settings();
     let salt: [u8; 16] = crypt::random();
-    lock.wrapped = crypt::wrap(&crypt::from_password(password, &salt, m, t, p)?, &data);
-    (lock.salt, lock.m, lock.t, lock.p) = (salt.to_vec(), m, t, p);
-    save(root, &lock)
+    let with = crypt::from_password(password, &salt, m, t, p)?;
+    update(root, |lock| {
+        let data = key_of(lock).ok_or("Unlock the backup first.")?;
+        lock.wrapped = crypt::wrap(&with, &data);
+        (lock.salt, lock.m, lock.t, lock.p) = (salt.to_vec(), m, t, p);
+        Ok(())
+    })
 }
 
 /// Sets what the password protects. Callers convert the files to match.
 pub fn set_scope(root: &Path, scope: Scope) -> Result<(), String> {
-    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
-    lock.scope = scope;
-    save(root, &lock)
+    update(root, |lock| {
+        lock.scope = scope;
+        Ok(())
+    })
 }
 
 /// Marks a change to the backup's files as started (Some) or finished (None).
 pub(crate) fn set_pending(root: &Path, pending: Option<Pending>) -> Result<(), String> {
-    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
-    lock.pending = pending;
-    save(root, &lock)
+    update(root, |lock| {
+        lock.pending = pending;
+        Ok(())
+    })
 }
 
-/// Removes the password file. Callers first open every protected file.
+/// Removes the password file and its copy. Callers first open every protected file. The copy
+/// goes first, so a stop in between still leaves the backup marked as protected.
 pub(crate) fn drop_password(root: &Path) -> Result<(), String> {
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(Some(lock)) = lock_of(root) {
         keys().remove(&lock.id);
     }
-    match fs::remove_file(root.join(LOCK)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("Cannot remove {LOCK}: {e}"))
+    forget_read(root);
+    for name in [LOCK_COPY, LOCK] {
+        match fs::remove_file(root.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("Cannot remove {name}: {e}"));
+            }
+            _ => {}
         }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 pub fn key_of(lock: &Lock) -> Option<Key> {
@@ -359,90 +477,144 @@ pub fn forget_keys() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("pb-lock-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    /// A backup folder that is deleted, and whose key is forgotten, when the test ends.
+    struct Folder(tempfile::TempDir);
+
+    impl Folder {
+        fn new() -> Folder {
+            Folder(tempfile::tempdir().unwrap())
+        }
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            forget(self.path());
+        }
+    }
+
+    fn sample() -> Lock {
+        Lock {
+            id: "ab".into(),
+            salt: vec![1; 16],
+            m: 8,
+            t: 1,
+            p: 1,
+            wrapped: vec![255; crypt::WRAPPED],
+            scope: Scope::All,
+            recovery: Some(vec![9; crypt::WRAPPED]),
+            pending: Some(Pending::Remove),
+        }
     }
 
     #[test]
     fn password_unlocks_and_wrong_password_does_not() {
-        let root = dir("unlock");
-        assert!(!has_password(&root) && !locked(&root));
-        set_password(&root, "pw one", Scope::Data).unwrap();
-        let data = key(&root).unwrap();
-        assert!(set_password(&root, "again", Scope::Data).is_err());
+        let root = Folder::new();
+        let root = root.path();
+        assert!(!has_password(root) && !locked(root));
+        set_password(root, "pw one", Scope::Data).unwrap();
+        let data = key(root).unwrap();
         let text = fs::read_to_string(root.join(LOCK)).unwrap();
         assert!(!text.contains("pw one"));
         assert!(!text.contains(&hex(data.bytes())));
 
-        forget(&root);
-        assert!(locked(&root));
+        forget(root);
+        assert!(locked(root));
         assert_eq!(
-            unlock(&root, "pw two"),
+            unlock(root, "pw two"),
             Err("That password does not open this backup.".into())
         );
-        unlock(&root, "pw one").unwrap();
-        assert_eq!(key(&root).unwrap().bytes(), data.bytes());
-        let _ = fs::remove_dir_all(&root);
+        unlock(root, "pw one").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn a_second_password_is_refused() {
+        let root = Folder::new();
+        set_password(root.path(), "pw", Scope::Data).unwrap();
+        assert!(set_password(root.path(), "again", Scope::Data).is_err());
+    }
+
+    #[test]
+    fn a_new_password_is_refused_while_sealed_files_have_no_password_file() {
+        let root = Folder::new();
+        fs::create_dir_all(root.path().join("data")).unwrap();
+        fs::write(root.path().join("data/sms.txt.pbenc"), "sealed").unwrap();
+        let err = set_password(root.path(), "pw", Scope::Data).unwrap_err();
+        assert!(err.contains("is gone"), "{err}");
+        assert!(!has_password(root.path()));
     }
 
     #[test]
     fn changing_the_password_keeps_the_data_key() {
-        let root = dir("change");
-        set_password(&root, "old", Scope::All).unwrap();
-        let data = key(&root).unwrap();
-        change_password(&root, "new").unwrap();
-        forget(&root);
-        assert!(unlock(&root, "old").is_err());
-        unlock(&root, "new").unwrap();
-        assert_eq!(key(&root).unwrap().bytes(), data.bytes());
-        assert_eq!(lock_of(&root).unwrap().unwrap().scope, Scope::All);
-        let _ = fs::remove_dir_all(&root);
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "old", Scope::All).unwrap();
+        let data = key(root).unwrap();
+        change_password(root, "new").unwrap();
+        forget(root);
+        assert!(unlock(root, "old").is_err());
+        unlock(root, "new").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        assert_eq!(lock_of(root).unwrap().unwrap().scope, Scope::All);
     }
 
     #[test]
     fn recovery_key_opens_the_backup_and_survives_a_password_change() {
-        let root = dir("recovery");
-        set_password(&root, "pw", Scope::Data).unwrap();
-        assert!(!has_recovery(&root));
-        let data = key(&root).unwrap();
-        let text = make_recovery(&root).unwrap();
-        assert!(has_recovery(&root));
-        assert_eq!(text.len(), 39);
-        assert_eq!(text.matches('-').count(), 7);
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        assert!(!has_recovery(root));
+        let data = key(root).unwrap();
+        let text = make_recovery(root).unwrap();
+        assert!(has_recovery(root));
         assert!(!fs::read_to_string(root.join(LOCK)).unwrap().contains(&text));
-        change_password(&root, "new password").unwrap();
+        change_password(root, "new password").unwrap();
+        forget(root);
 
-        forget(&root);
         let typed = text.replace('O', "0").to_lowercase().replace('-', " ");
-        unlock_with_recovery(&root, &typed).unwrap();
-        assert_eq!(key(&root).unwrap().bytes(), data.bytes());
-        forget(&root);
+        unlock_with_recovery(root, &typed).unwrap();
+
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn a_wrong_recovery_key_is_refused() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let text = make_recovery(root).unwrap();
+        forget(root);
         let mut wrong = text.clone();
         wrong.replace_range(0..1, if text.starts_with('A') { "B" } else { "A" });
         assert_eq!(
-            unlock_with_recovery(&root, &wrong),
+            unlock_with_recovery(root, &wrong),
             Err("That recovery key does not open this backup.".into())
         );
-        assert!(unlock_with_recovery(&root, "ABCD").is_err());
-        // A new key replaces the old one.
-        unlock(&root, "new password").unwrap();
-        let newer = make_recovery(&root).unwrap();
-        forget(&root);
-        assert!(unlock_with_recovery(&root, &text).is_err());
-        unlock_with_recovery(&root, &newer).unwrap();
-        forget(&root);
-        let _ = fs::remove_dir_all(&root);
+        assert!(unlock_with_recovery(root, "ABCD").is_err());
+    }
+
+    #[test]
+    fn a_new_recovery_key_replaces_the_old_one() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let old = make_recovery(root).unwrap();
+        let newer = make_recovery(root).unwrap();
+        forget(root);
+        assert!(unlock_with_recovery(root, &old).is_err());
+        unlock_with_recovery(root, &newer).unwrap();
     }
 
     #[test]
     fn recovery_text_round_trips() {
         for bytes in [[0u8; 20], [255; 20], crypt::random()] {
-            assert_eq!(recovery_bytes(&recovery_text(&bytes)), Some(bytes));
+            let text = recovery_text(&bytes);
+            assert_eq!((text.len(), text.matches('-').count()), (39, 7));
+            assert_eq!(recovery_bytes(&text).as_deref(), Some(&bytes));
         }
         assert_eq!(
             recovery_text(&[0; 20]),
@@ -451,37 +623,112 @@ mod tests {
     }
 
     #[test]
-    fn unlocked_key_follows_a_renamed_backup() {
-        let root = dir("rename");
-        set_password(&root, "pw", Scope::Data).unwrap();
-        let moved = root.with_file_name(format!("pb-lock-moved-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&moved);
-        fs::rename(&root, &moved).unwrap();
-        assert!(key(&moved).is_some());
-        let _ = fs::remove_dir_all(&moved);
+    fn a_recovery_key_with_a_letter_too_many_or_too_few_is_refused() {
+        let text = recovery_text(&[7; 20]);
+        assert!(recovery_bytes(&format!("{text}A")).is_none());
+        assert!(recovery_bytes(&text[..text.len() - 1]).is_none());
     }
 
     #[test]
-    fn json_round_trips_and_damage_is_refused() {
-        let lock = Lock {
-            id: "ab".into(),
-            salt: vec![1, 2],
-            m: 8,
-            t: 1,
-            p: 1,
-            wrapped: vec![255, 0],
-            scope: Scope::All,
-            recovery: Some(vec![9]),
-            pending: Some(Pending::Remove),
-        };
-        assert_eq!(Lock::from_json(&lock.to_json()).unwrap(), lock);
-        assert!(Lock::from_json("{}").is_err());
-        assert!(Lock::from_json(&lock.to_json().replace("\"all\"", "\"some\"")).is_err());
-        assert!(Lock::from_json(&lock.to_json().replace("\"0102\"", "\"0x\"")).is_err());
-        let root = dir("damaged");
-        fs::write(root.join(LOCK), "not json").unwrap();
-        assert!(has_password(&root) && locked(&root));
-        assert!(lock_of(&root).is_err());
-        let _ = fs::remove_dir_all(&root);
+    fn unlocked_key_follows_a_renamed_backup() {
+        let parent = tempfile::tempdir().unwrap();
+        let (root, moved) = (parent.path().join("a"), parent.path().join("b"));
+        set_password(&root, "pw", Scope::Data).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        assert!(key(&moved).is_some());
+        forget(&moved);
+    }
+
+    #[test]
+    fn json_round_trips() {
+        assert_eq!(Lock::from_json(&sample().to_json()).unwrap(), sample());
+    }
+
+    #[test]
+    fn damaged_json_is_refused() {
+        let good = sample().to_json();
+        for bad in [
+            "{}".to_string(),
+            good.replace("\"all\"", "\"some\""),
+            good.replace(&hex(&[1; 16]), "0x"),
+            good.replace(&hex(&[1; 16]), "01020304"),
+            good.replace("\"m\": 8", "\"m\": 2147483648"),
+            good.replace("\"t\": 1", "\"t\": 0"),
+            good.replace("\"t\": 1", "\"t\": 1000000"),
+            good.replace(&hex(&[255; crypt::WRAPPED]), "ffff"),
+        ] {
+            assert!(Lock::from_json(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_password_file_counts_as_locked() {
+        let root = Folder::new();
+        fs::write(root.path().join(LOCK), "not json").unwrap();
+        assert!(has_password(root.path()) && locked(root.path()));
+        assert!(lock_of(root.path()).is_err());
+    }
+
+    #[test]
+    fn the_second_copy_opens_a_backup_whose_password_file_is_damaged() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::All).unwrap();
+        forget(root);
+        fs::write(root.join(LOCK), "").unwrap();
+
+        unlock(root, "pw").unwrap();
+
+        assert_eq!(lock_of(root).unwrap().unwrap().scope, Scope::All);
+    }
+
+    #[test]
+    fn the_second_copy_answers_when_the_password_file_is_missing() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        fs::remove_file(root.join(LOCK)).unwrap();
+        assert!(has_password(root));
+        assert!(lock_of(root).unwrap().is_some());
+    }
+
+    #[test]
+    fn every_save_leaves_both_copies_alike_and_no_side_files() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        set_scope(root, Scope::All).unwrap();
+        assert_eq!(
+            fs::read(root.join(LOCK)).unwrap(),
+            fs::read(root.join(LOCK_COPY)).unwrap()
+        );
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_change_is_seen_at_once_by_the_next_read() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        assert_eq!(lock_of(root).unwrap().unwrap().pending, None);
+        set_pending(root, Some(Pending::Protect)).unwrap();
+        assert_eq!(
+            lock_of(root).unwrap().unwrap().pending,
+            Some(Pending::Protect)
+        );
+        set_pending(root, Some(Pending::Remove)).unwrap();
+        assert_eq!(
+            lock_of(root).unwrap().unwrap().pending,
+            Some(Pending::Remove)
+        );
+    }
+
+    #[test]
+    fn dropping_the_password_removes_both_copies() {
+        let root = Folder::new();
+        set_password(root.path(), "pw", Scope::Data).unwrap();
+        drop_password(root.path()).unwrap();
+        assert!(!has_password(root.path()));
+        assert_eq!(lock_of(root.path()), Ok(None));
     }
 }

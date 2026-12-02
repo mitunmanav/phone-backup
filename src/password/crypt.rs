@@ -83,11 +83,35 @@ pub fn random<const N: usize>() -> [u8; N] {
 pub fn from_password(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Key, String> {
     use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(m, t, p, Some(32)).map_err(|e| format!("Bad key settings: {e}"))?;
-    let mut out = [0; 32];
+    let mut out = Zeroizing::new([0; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .hash_password_into(password.as_bytes(), salt, out.as_mut_slice())
         .map_err(|e| format!("Could not make the key: {e}"))?;
-    Ok(Key::from_bytes(out))
+    Ok(Key(out))
+}
+
+/// Largest Argon2id memory setting read from a password file: 1 GiB, in KiB. A damaged or
+/// changed file could otherwise ask for terabytes and end the app.
+pub const MAX_ARGON_M: u32 = 1 << 20;
+
+/// Largest number of Argon2id passes read from a password file, so a damaged one cannot hang.
+pub const MAX_ARGON_T: u32 = 16;
+
+/// Largest number of Argon2id lanes read from a password file.
+pub const MAX_ARGON_P: u32 = 8;
+
+/// Shortest salt read from a password file. New passwords use 16 bytes.
+pub const MIN_SALT: usize = 16;
+
+/// Bytes of a key sealed by [`wrap`]: nonce, key and tag.
+pub const WRAPPED: usize = 12 + 32 + TAG;
+
+/// True when Argon2id settings read from a file are safe to run: within the limits above.
+pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
+    (1..=MAX_ARGON_P).contains(&p)
+        && (8 * p..=MAX_ARGON_M).contains(&m)
+        && (1..=MAX_ARGON_T).contains(&t)
+        && salt_len >= MIN_SALT
 }
 
 /// Seals `key` with `with`: a random 12-byte nonce, then the sealed key and its tag (60 bytes).
@@ -108,7 +132,12 @@ pub fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Key> {
             .decrypt(&Nonce::<Aes256Gcm>::from(nonce), sealed)
             .ok()?,
     );
-    Some(Key::from_bytes(open.as_slice().try_into().ok()?))
+    if open.len() != 32 {
+        return None;
+    }
+    let mut key = Zeroizing::new([0; 32]);
+    key.copy_from_slice(&open);
+    Some(Key(key))
 }
 
 /// The key for one file: HKDF-SHA256 of the data key, salted with the file's id.
@@ -141,10 +170,12 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// The key was already checked when the backup was unlocked, so a file that does not open is
+/// damaged, or was sealed for another backup.
 fn damaged() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "the password does not open it, or the file is damaged",
+        "the file is damaged, or it belongs to another backup",
     )
 }
 
@@ -195,19 +226,63 @@ fn encrypt_with_id(
 /// Opens a sealed stream from `r` into `w`. Fails, having maybe written part, when the key is
 /// wrong or the file was changed or cut short. Returns the number of plain bytes.
 pub fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
-    let mut head = [0; HEAD as usize];
-    if read_full(r, &mut head)? < head.len() || &head[..4] != MAGIC {
-        return Err(damaged());
+    let mut opener = Opener::new(key, r)?;
+    let mut total = 0;
+    while opener.open_next()? {
+        w.write_all(&opener.open)?;
+        total += opener.open.len() as u64;
     }
-    let id: [u8; ID] = head[4..].try_into().expect("HEAD is magic and id");
-    let cipher = file_cipher(key, &id);
-    let full = CHUNK + TAG;
-    let (mut cur, mut next) = (vec![0; full], vec![0; full]);
-    let mut n = read_full(r, &mut cur)?;
-    let (mut i, mut total) = (0u32, 0u64);
-    loop {
-        let m = if n == full {
-            read_full(r, &mut next)?
+    Ok(total)
+}
+
+/// Reads the plain bytes of a sealed stream, one chunk at a time, so a sealed file can be fed
+/// to another writer (sealed again under another key, hashed, zipped) without ever being held
+/// whole in memory. A read fails when the key is wrong or the file was changed or cut short;
+/// bytes before the bad chunk may already have been read.
+pub struct Opener<R: Read> {
+    r: R,
+    cipher: Aes256Gcm,
+    /// The sealed chunk to open next, and the one after it, read ahead to tell the last one.
+    cur: Vec<u8>,
+    next: Vec<u8>,
+    /// Bytes in `cur`; None once the last chunk is open.
+    n: Option<usize>,
+    i: u32,
+    /// The chunk opened last, handed out from `at`.
+    open: Zeroizing<Vec<u8>>,
+    at: usize,
+}
+
+impl<R: Read> Opener<R> {
+    /// Reads the head of the sealed stream. Fails when it is not a sealed file.
+    pub fn new(key: &Key, mut r: R) -> io::Result<Self> {
+        let mut head = [0; HEAD as usize];
+        if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
+            return Err(damaged());
+        }
+        let id: [u8; ID] = head[4..].try_into().expect("HEAD is magic and id");
+        let mut cur = vec![0; CHUNK + TAG];
+        let n = read_full(&mut r, &mut cur)?;
+        Ok(Opener {
+            r,
+            cipher: file_cipher(key, &id),
+            cur,
+            next: vec![0; CHUNK + TAG],
+            n: Some(n),
+            i: 0,
+            open: Zeroizing::new(Vec::new()),
+            at: 0,
+        })
+    }
+
+    /// Opens the next chunk into `open`. False when every chunk was opened.
+    fn open_next(&mut self) -> io::Result<bool> {
+        let Some(n) = self.n else {
+            return Ok(false);
+        };
+        // Only a short chunk, or a full one with nothing after it, is the last.
+        let m = if n == self.cur.len() {
+            read_full(&mut self.r, &mut self.next)?
         } else {
             0
         };
@@ -215,19 +290,40 @@ pub fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u
         if n < TAG {
             return Err(damaged());
         }
-        let open = Zeroizing::new(
-            cipher
-                .decrypt(&chunk_nonce(i, last), &cur[..n])
+        self.open = Zeroizing::new(
+            self.cipher
+                .decrypt(&chunk_nonce(self.i, last), &self.cur[..n])
                 .map_err(|_| damaged())?,
         );
-        w.write_all(&open)?;
-        total += open.len() as u64;
+        self.at = 0;
         if last {
-            return Ok(total);
+            self.n = None;
+        } else {
+            self.i = self.i.checked_add(1).ok_or_else(damaged)?;
+            std::mem::swap(&mut self.cur, &mut self.next);
+            self.n = Some(m);
         }
-        i = i.checked_add(1).ok_or_else(damaged)?;
-        std::mem::swap(&mut cur, &mut next);
-        n = m;
+        Ok(true)
+    }
+}
+
+impl<R: Read> Read for Opener<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.open.len() {
+            if !self.open_next()? {
+                return Ok(0);
+            }
+        }
+        let k = buf.len().min(self.open.len() - self.at);
+        buf[..k].copy_from_slice(&self.open[self.at..self.at + k]);
+        self.at += k;
+        Ok(k)
+    }
+}
+
+impl<R: Read> std::fmt::Debug for Opener<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opener(…)")
     }
 }
 
@@ -306,6 +402,69 @@ mod tests {
         }
     }
 
+    /// A reader that counts how many bytes were taken from it.
+    struct Counting<'a> {
+        bytes: &'a [u8],
+        taken: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            self.taken.set(self.taken.get() + n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn opener_streams_without_reading_far_ahead() {
+        let (k, plain) = (key(6), sample(3 * CHUNK + 7));
+        let sealed = encrypt_bytes(&k, &plain);
+        let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = Counting {
+            bytes: &sealed,
+            taken: taken.clone(),
+        };
+        let mut opener = Opener::new(&k, source).unwrap();
+
+        let mut first = [0; 1];
+        opener.read_exact(&mut first).unwrap();
+        let ahead_after_one_byte = taken.get();
+        let mut rest = Vec::new();
+        opener.read_to_end(&mut rest).unwrap();
+
+        assert!(ahead_after_one_byte <= HEAD as usize + 2 * (CHUNK + TAG));
+        assert_eq!([&first[..], &rest].concat(), plain);
+    }
+
+    #[test]
+    fn opener_fails_on_a_cut_file() {
+        let k = key(6);
+        let sealed = encrypt_bytes(&k, &sample(CHUNK + 3));
+        let mut opener = Opener::new(&k, &sealed[..sealed.len() - 1]).unwrap();
+        assert!(io::copy(&mut opener, &mut io::sink()).is_err());
+    }
+
+    #[test]
+    fn refuses_argon2_settings_that_could_end_the_app() {
+        assert!(sane_settings(ARGON_M, ARGON_T, ARGON_P, 16));
+        assert!(sane_settings(8, 1, 1, 16));
+        for (m, t, p, salt) in [
+            (1 << 31, 3, 1, 16),
+            (ARGON_M, 0, 1, 16),
+            (ARGON_M, 1_000_000, 1, 16),
+            (ARGON_M, 3, 0, 16),
+            (ARGON_M, 3, 64, 16),
+            (4, 1, 1, 16),
+            (ARGON_M, 3, 1, 4),
+        ] {
+            assert!(
+                !sane_settings(m, t, p, salt),
+                "m={m} t={t} p={p} salt={salt}"
+            );
+        }
+    }
+
     #[test]
     fn same_file_seals_differently_each_time() {
         let k = key(7);
@@ -381,26 +540,29 @@ mod tests {
         assert_ne!(a.bytes(), d.bytes());
     }
 
-    /// How fast files are sealed and opened. Run with
-    /// `cargo test --release speed -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn speed() {
-        let (k, plain) = (key(9), sample(256 << 20));
-        let t = std::time::Instant::now();
-        let sealed = encrypt_bytes(&k, &plain);
-        let seal = t.elapsed();
-        let t = std::time::Instant::now();
-        decrypt_bytes(&k, &sealed).unwrap();
-        let open = t.elapsed();
-        let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
-        println!("seal {:.0} MB/s, open {:.0} MB/s", mbs(seal), mbs(open));
-    }
-
     #[test]
     fn no_sealed_file_has_impossible_sizes() {
         assert_eq!(plain_len(0), None);
         assert_eq!(plain_len(HEAD + TAG as u64 - 1), None);
         assert_eq!(plain_len(HEAD + TAG as u64), Some(0));
+    }
+
+    mod speed {
+        use super::*;
+
+        /// How fast files are sealed and opened. Run with `cargo speed --release`.
+        #[test]
+        #[ignore = "timing run"]
+        fn seals_and_opens_256_mb() {
+            let (k, plain) = (key(9), sample(256 << 20));
+            let t = std::time::Instant::now();
+            let sealed = encrypt_bytes(&k, &plain);
+            let seal = t.elapsed();
+            let t = std::time::Instant::now();
+            decrypt_bytes(&k, &sealed).unwrap();
+            let open = t.elapsed();
+            let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
+            println!("seal {:.0} MB/s, open {:.0} MB/s", mbs(seal), mbs(open));
+        }
     }
 }

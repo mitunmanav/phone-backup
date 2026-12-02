@@ -5,8 +5,8 @@ mod lock;
 mod protect;
 
 pub use lock::{
-    LOCK, Lock, Pending, Scope, change_password, forget, forget_keys, has_password, has_recovery,
-    hex, key, key_of, lock_of, locked, make_recovery, set_password, set_scope, unlock,
-    unlock_with_recovery,
+    LOCK, LOCK_COPY, Lock, Pending, Scope, change_password, forget, forget_keys, has_password,
+    has_recovery, hex, key, key_of, lock_of, locked, make_recovery, set_password, set_scope,
+    unlock, unlock_with_recovery,
 };
 pub use protect::{protect, relist, unprotect};
