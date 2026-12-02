@@ -1,14 +1,14 @@
 //! Reading and writing files inside a backup, sealed or plain.
 
 use crate::backup::{rel, sha256_bytes};
-use crate::disk::{STAGING_PREFIX, Staged, write_whole};
+use crate::disk::{Staged, write_whole};
 use crate::job::LOCKED;
 use crate::library::HISTORY;
 use crate::password::{LOCK, LOCK_COPY, Scope, crypt, hex, key, key_of, lock_of, locked};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 /// `rel` (a path inside the backup, with `/`) without the `history/<run>/` in front.
 fn latest_rel(rel: &str) -> &str {
@@ -247,61 +247,6 @@ pub fn seal_in(root: &Path, path: &Path) -> io::Result<Option<crypt::Key>> {
     }
 }
 
-/// A new, empty file under a reserved staging name in `dest`'s folder, never one that exists:
-/// a phone file named `photo.jpg.part` is never reused or removed.
-fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, fs::File)> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    for _ in 0..16 {
-        let id = hex(&crypt::random::<8>());
-        let part = parent.join(format!(
-            "{STAGING_PREFIX}{}-seal-{id}.part",
-            std::process::id()
-        ));
-        match fs::File::create_new(&part) {
-            Ok(file) => return Ok((part, file)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "Could not reserve a unique staging file",
-    ))
-}
-
-/// Seals the plain file `tmp` into a staging file beside `sealed`, synced, with the file time
-/// `mtime` (Unix seconds) when given, and deletes `tmp`. Returns the staging file, for the
-/// caller to rename into place once the older copy is kept.
-pub fn seal_beside(
-    tmp: &Path,
-    sealed: &Path,
-    key: &crypt::Key,
-    mtime: Option<i64>,
-) -> io::Result<PathBuf> {
-    let (part, file) = reserve_beside(sealed)?;
-    let written = (|| {
-        let mut r = BufReader::new(fs::File::open(tmp)?);
-        let mut w = BufWriter::new(file);
-        crypt::encrypt(key, &mut r, &mut w)?;
-        let file = w.into_inner().map_err(|e| e.into_error())?;
-        if let Some(t) = mtime {
-            file.set_modified(UNIX_EPOCH + Duration::from_secs(t.max(0) as u64))?;
-        }
-        file.sync_all()
-    })();
-    let _ = fs::remove_file(tmp);
-    match written {
-        Ok(()) => Ok(part),
-        Err(e) => {
-            let _ = fs::remove_file(&part);
-            Err(e)
-        }
-    }
-}
-
 /// The plain size of the file stored at `path`, sealed or not.
 pub fn plain_size(path: &Path, stored_len: u64) -> Option<u64> {
     if is_sealed(path) {
@@ -390,6 +335,7 @@ mod tests {
     use super::*;
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
+    use std::time::UNIX_EPOCH;
 
     /// A backup folder with a password over `scope`, deleted and forgotten when the test ends.
     struct Protected(tempfile::TempDir);
@@ -543,31 +489,6 @@ mod tests {
         assert!(copy_plain(&at, &out.path().join("sms.txt"), None).is_err());
 
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn seal_beside_uses_a_staging_name_and_the_phone_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let k = Key::random();
-        let tmp = dir.path().join("pulled");
-        fs::write(&tmp, "photo").unwrap();
-        let sealed = dir.path().join("a.jpg.pbenc");
-
-        let part = seal_beside(&tmp, &sealed, &k, Some(1_700_000_000)).unwrap();
-
-        let name = part.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(crate::disk::is_staging(&name), "{name}");
-        assert!(!tmp.exists());
-        assert_eq!(
-            fs::metadata(&part).unwrap().modified().unwrap(),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
-        );
-        assert_eq!(
-            crypt::decrypt_bytes(&k, &fs::read(&part).unwrap())
-                .unwrap()
-                .as_slice(),
-            b"photo"
-        );
     }
 
     #[test]

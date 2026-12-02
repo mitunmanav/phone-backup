@@ -333,6 +333,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn seal_into_stages_a_sealed_copy_with_the_phone_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = crypt::Key::random();
+        let plain = dir.path().join("pulled");
+        fs::write(&plain, "photo").unwrap();
+        let sealed = dir.path().join("a.jpg.pbenc");
+
+        let staged = seal_into(&plain, &sealed, &k, 1_700_000_000).unwrap();
+
+        let name = staged.path().file_name().unwrap().to_string_lossy();
+        assert!(crate::disk::is_staging(&name), "{name}");
+        assert!(!sealed.exists());
+        staged.commit().unwrap();
+        assert_eq!(
+            fs::metadata(&sealed).unwrap().modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+        );
+        let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
+        assert_eq!(bytes.as_slice(), b"photo");
+    }
+
+    #[test]
     fn whole_files_take_their_place_and_nothing_is_left_behind() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
