@@ -254,11 +254,19 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             bad[what].push(path.as_str());
         }
     }
-    if bad.iter().all(Vec::is_empty) {
-        return Ok(format!(
+    let (older, history) = verify_history(root, report);
+    if stopped() {
+        return Err("You stopped the check. The backup was not changed.".into());
+    }
+    if bad.iter().all(Vec::is_empty) && history.is_empty() {
+        let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
-        ));
+        );
+        if older > 0 {
+            said += &format!(" The {} kept from older versions match too.", files(older));
+        }
+        return Ok(said);
     }
     let mut msg = String::new();
     for (list, what) in bad.iter().zip(["changed", "missing", "could not be read"]) {
@@ -278,8 +286,14 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if !bad[2].is_empty() {
         msg += "Close any program using them, or check the drive, then verify again.\n";
     }
-    if bad[0].is_empty() && bad[1].is_empty() {
-        return Err(msg.trim_end().into());
+    if !(bad[0].is_empty() && bad[1].is_empty()) {
+        msg += "Back up again to copy them from the phone, if it still has them.\n";
     }
-    Err(msg + "Back up again to copy them from the phone, if it still has them.")
+    for line in &history {
+        msg += &format!("{line}\n");
+    }
+    if !history.is_empty() {
+        msg += "Older versions cannot be copied again: the phone no longer has them.\n";
+    }
+    Err(msg.trim_end().to_string())
 }

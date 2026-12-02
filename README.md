@@ -39,8 +39,8 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 
 ## What it does
 
-- **Back up** photos, videos, files, SD cards and apps, plus contacts, call history, messages and the calendar. Later backups copy only what changed.
-- **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice.
+- **Back up** photos, videos, files, SD cards and apps, plus contacts, call history, messages and the calendar. Later backups copy only what changed, and keep the copies they replace, so earlier backups are never lost.
+- **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice. Pick **Version** to restore the backup as it was after any earlier backup.
 - **Phone to phone:** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
 - **Read and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
 - **Tools** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts and free up phone space once files are safely backed up.
@@ -78,7 +78,9 @@ More in the [FAQ](https://phonebackup.oddlybuilt.in/faq#privacy).
 
 ## Roadmap
 
-Coming next: putting contacts and messages back on a phone, backup history, password-protected backups, and WhatsApp. The full plan is in [docs/plans](docs/plans/README.md).
+Work after 1.0 is split into small groups. The `version-2` branch gathers the work in progress; what it holds and how far each part is are in [docs/VERSION-2.md](docs/VERSION-2.md). The plan for every group is in [docs/plans](docs/plans/README.md).
+
+Not planned: scheduled or cloud backups, app private data (Android blocks it without root), and anything that needs an account. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
 
 ## Help and contributing
 
