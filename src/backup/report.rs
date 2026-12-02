@@ -7,14 +7,12 @@ pub const RESTORE_REPORT: &str = "restore-report.txt";
 
 /// Saves a plain-text report the user can open, keep or share.
 pub fn save_report(path: &Path, title: &str, body: &str) -> std::io::Result<()> {
-    fs::write(
-        path,
-        format!(
-            "Phone Backup {}\n{title}, {}\n\n{body}\n",
-            env!("CARGO_PKG_VERSION"),
-            now_text()
-        ),
-    )
+    let text = format!(
+        "Phone Backup {}\n{title}, {}\n\n{body}\n",
+        env!("CARGO_PKG_VERSION"),
+        now_text()
+    );
+    write_whole(path, text.as_bytes())
 }
 
 /// Saves a page of what the phone says about itself, to print or show a buyer. The serial number
