@@ -1,7 +1,8 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, RENAMED, REPORT, RESTORE_REPORT, read_sums, rel, renamed, sums_lost, update_sums,
+    CHECKSUMS, RENAMED, REPORT, RESTORE_REPORT, load_renamed, load_sums, rel, sums_lost,
+    update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
@@ -14,6 +15,7 @@ use crate::store::{
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Gives a backup folder a new name in the same place. Returns its new path.
@@ -175,15 +177,22 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         .into_iter()
         .filter(|f| !OWN_FILES.contains(&f.rel.as_str()))
         .collect();
+    // Lists that cannot be read stop the merge before anything is copied: taken for empty
+    // ones, the target's would be written over and lose what they held.
+    let read = |e: io::Error| format!("Cannot read {e}");
     let (from_side, into_side) = (
         Side {
             root: from,
-            sums: read_sums(from),
+            sums: load_sums(from).map_err(read)?,
         },
         Side {
             root: into,
-            sums: read_sums(into),
+            sums: load_sums(into).map_err(read)?,
         },
+    );
+    let (from_names, mut map) = (
+        load_renamed(from).map_err(read)?,
+        load_renamed(into).map_err(read)?,
     );
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
@@ -259,8 +268,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         }
     }
     // Files that kept their name keep their real phone name too; " (2)" copies restore as named.
-    let mut map = renamed(into);
-    for (local, remote) in renamed(from) {
+    for (local, remote) in from_names {
         if kept_names.contains(&local) {
             map.entry(local).or_insert(remote);
         }
@@ -411,6 +419,21 @@ mod tests {
             "hidden"
         );
         assert!(!b.join("files/.phone-backup-9-0.part").exists());
+    }
+
+    #[test]
+    fn an_unreadable_rename_list_stops_the_merge_before_anything_is_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/new.txt", "new")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+        fs::write(b.join(RENAMED), [0xff]).unwrap();
+
+        let e = merge_backups(&a, &b, &|_| {}).unwrap_err();
+
+        assert!(e.starts_with("Cannot read") && e.contains(RENAMED), "{e}");
+        assert_eq!(fs::read(b.join(RENAMED)).unwrap(), [0xff]);
+        assert!(!b.join("files/new.txt").exists());
     }
 
     #[test]

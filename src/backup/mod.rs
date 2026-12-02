@@ -12,8 +12,8 @@ mod report;
 
 pub use adb::{Job, adb_backup, adb_backup_run, read_sizes, too_long};
 pub use checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, rel, renamed, sha256, sha256_bytes,
-    update_sums, verify, write_sums,
+    CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, rel, sha256, sha256_bytes, update_sums,
+    verify, write_sums,
 };
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;

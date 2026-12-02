@@ -13,13 +13,8 @@ use std::path::{Path, PathBuf};
 /// Lists files whose name was changed to be legal on Windows: "files/Docs/_CON.txt<TAB>/sdcard/Docs/CON.txt".
 pub const RENAMED: &str = "renamed.txt";
 
-/// The renamed files of a backup folder: path inside it (with `/`) to the phone path. A list
-/// that cannot be read counts as empty; a backup reads it with [`load_renamed`] instead.
-pub fn renamed(root: &Path) -> BTreeMap<String, String> {
-    load_renamed(root).unwrap_or_default()
-}
-
-/// [`renamed`], or why the list could not be read. A backup without one has none renamed.
+/// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
+/// the list could not be read. A backup without one has none renamed.
 pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
     Ok(read_or_empty(&root.join(RENAMED))?
         .lines()
@@ -69,7 +64,8 @@ pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::R
 pub const CHECKSUMS: &str = "checksums.sha256";
 
 /// The sums of a backup folder: path inside it (with `/`) to the hex SHA-256. A file that cannot
-/// be read counts as empty; anything that writes sums reads them with [`load_sums`] instead.
+/// be read counts as empty, so this is only for what is shown or noted, never for a list that
+/// is written back or a check: those read them with [`load_sums`].
 pub fn read_sums(root: &Path) -> BTreeMap<String, String> {
     load_sums(root).unwrap_or_default()
 }
@@ -483,7 +479,6 @@ mod tests {
         let dir = backup(&[]);
         fs::write(dir.path().join(RENAMED), [0xff]).unwrap();
         assert!(load_renamed(dir.path()).is_err());
-        assert!(renamed(dir.path()).is_empty());
     }
 
     #[test]

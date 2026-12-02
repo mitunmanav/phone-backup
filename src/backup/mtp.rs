@@ -1,7 +1,7 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, save_renamed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed, read_sums, save_renamed, update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::Disk;
@@ -66,8 +66,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
-    load_sums(&root).map_err(|e| cannot(CHECKSUMS, e))?;
-    let rec = Recorder::start(&root, "MTP");
+    let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
     let mut disk = Disk::read(&root);
     // Left by an older version that crashed mid-download; only this app names files so.
     disk.files.retain(|p, _| {
@@ -101,6 +100,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     if stopped() {
         return Err(STOPPED.into());
     }
+    // Only for the run's record: sums that cannot be read note nothing as gone.
     let sums = read_sums(&root);
     // Only a run that looked at everything can tell what the phone no longer has.
     if pick.limits().is_empty() && w.errors.is_empty() {

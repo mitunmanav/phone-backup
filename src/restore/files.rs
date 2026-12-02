@@ -1,6 +1,8 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
-use crate::backup::{CHECKSUMS, Job, Pick, RESTORE_REPORT, read_sums, rel, renamed, save_report};
+use crate::backup::{
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, save_report,
+};
 use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
@@ -86,7 +88,9 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
         ));
     }
     out.missing.sort();
-    let renamed = renamed(folder);
+    // A list that cannot be read stops here: taken for an empty one, renamed files would go
+    // back to the phone under their changed names, beside or instead of the real ones.
+    let renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
@@ -201,18 +205,20 @@ pub fn backup_files(
 
 /// Files of the latest backup in `root` that have no checksum although the backup keeps them:
 /// a copy cut off by a Stop or a crash never gets one, so it may not be whole. Empty for a
-/// backup from before checksums. Copies from history were moved there whole.
-fn not_whole(root: &Path, jobs: &[Job]) -> HashSet<PathBuf> {
-    if !root.join(CHECKSUMS).is_file() {
-        return HashSet::new();
+/// backup from before checksums. Copies from history were moved there whole. Err when the
+/// checksums are there but cannot be read: every file would then look cut off.
+fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
+    if !root.join(CHECKSUMS).exists() {
+        return Ok(HashSet::new());
     }
-    let sums = read_sums(root);
+    let sums = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
     let history = root.join(HISTORY);
-    jobs.iter()
+    Ok(jobs
+        .iter()
         .map(|j| &j.local)
         .filter(|p| !p.starts_with(&history) && !sums.contains_key(&rel(root, p)))
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// Lines for what the backup holds but cannot put back. `left_out` are files without a
@@ -384,7 +390,7 @@ pub fn restore_files(
         return Err(LOCKED.into());
     }
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
-    let cut = not_whole(backup_root(folder), &jobs);
+    let cut = not_whole(backup_root(folder), &jobs)?;
     let (left_out, mut jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
@@ -898,15 +904,36 @@ mod tests {
         )
         .unwrap();
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        let cut = not_whole(dir.path(), &jobs);
+        let cut = not_whole(dir.path(), &jobs).unwrap();
         assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
+    }
+
+    #[test]
+    fn unreadable_checksums_are_an_error_not_every_file_cut_off() {
+        let dir = backup(&["files/a.jpg"]);
+        fs::write(dir.path().join(CHECKSUMS), [0xff, b'\n']).unwrap();
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+
+        let e = not_whole(dir.path(), &jobs).unwrap_err();
+
+        assert!(e.starts_with("Cannot read") && e.contains(CHECKSUMS), "{e}");
+    }
+
+    #[test]
+    fn an_unreadable_rename_list_stops_the_listing() {
+        let dir = backup(&["files/_CON.txt"]);
+        fs::write(dir.path().join(crate::backup::RENAMED), [0xff]).unwrap();
+
+        let e = saved_files(dir.path(), None).unwrap_err();
+
+        assert!(e.contains(crate::backup::RENAMED), "{e}");
     }
 
     #[test]
     fn a_backup_from_before_checksums_is_trusted() {
         let dir = backup(&["files/a.jpg"]);
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        assert!(not_whole(dir.path(), &jobs).is_empty());
+        assert!(not_whole(dir.path(), &jobs).unwrap().is_empty());
     }
 
     #[test]

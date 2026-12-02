@@ -3,7 +3,7 @@
 //! its old file time, and only then is the old one deleted, so a stop or a crash loses nothing:
 //! running it again carries on where it ended.
 
-use crate::backup::{read_sums, rel, sha256, write_sums};
+use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::walk;
 use crate::job::{LOCKED, Msg, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
@@ -67,9 +67,13 @@ fn remove_source(path: &Path) -> io::Result<()> {
 }
 
 /// The SHA-256 each file had when it was listed (`checksums.sha256` for the latest files, each
-/// run's `run.json` for the copies it kept), by path inside the backup.
-fn listed_sums(root: &Path) -> HashMap<String, String> {
-    let mut sums: HashMap<String, String> = read_sums(root).into_iter().collect();
+/// run's `run.json` for the copies it kept), by path inside the backup. Err when the
+/// checksums cannot be read: a damaged file would then be listed with a fresh sum.
+fn listed_sums(root: &Path) -> Result<HashMap<String, String>, String> {
+    let mut sums: HashMap<String, String> = load_sums(root)
+        .map_err(|e| format!("Cannot read {e}"))?
+        .into_iter()
+        .collect();
     for run in runs(root) {
         for r in run.replaced {
             if let Some(sum) = r.sum {
@@ -77,7 +81,7 @@ fn listed_sums(root: &Path) -> HashMap<String, String> {
             }
         }
     }
-    sums
+    Ok(sums)
 }
 
 /// What one conversion did, for the lists and the message.
@@ -99,7 +103,7 @@ struct Converted {
 /// are), then renames them in the checksums and the history. Needs the backup unlocked.
 fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Converted, String> {
     let key = key(root).ok_or(LOCKED)?;
-    let listed = listed_sums(root);
+    let listed = listed_sums(root)?;
     let mut out = Converted::default();
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
@@ -208,7 +212,10 @@ fn settle_both(
     }
     let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified());
     let newer_is_f = time(f)? > time(other)?;
-    let rec = history.get_or_insert_with(|| Recorder::start(root, "Password change"));
+    let rec = match history {
+        Some(rec) => rec,
+        None => history.insert(Recorder::start(root, "Password change")?),
+    };
     out.moved += 1;
     if newer_is_f {
         rec.keep_old(other)?;
@@ -236,7 +243,8 @@ fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), Str
             rel.to_string()
         }
     };
-    let old = read_sums(root);
+    // A list that cannot be read is never taken for an empty one: its names would stay old.
+    let old = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
     let mut sums = BTreeMap::new();
     for (path, sum) in &old {
         let now = now_named(root, path);
@@ -368,7 +376,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{update_sums, verify};
+    use crate::backup::{CHECKSUMS, update_sums, verify};
     use crate::library::file_as_of;
     use crate::password::lock::{forget, has_password, set_password, set_scope};
     use crate::store::read_text;
@@ -475,6 +483,21 @@ mod tests {
         );
         assert!(verify(root, &|_| {}).is_ok());
         assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
+    }
+
+    #[test]
+    fn unreadable_checksums_stop_the_change_before_any_file_is_sealed() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("files/DCIM/a.jpg", "photo")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        fs::write(root.join(CHECKSUMS), [0xff, b'\n']).unwrap();
+
+        let e = protect(root, &|_| {}).unwrap_err();
+
+        assert!(e.starts_with("Cannot read") && e.contains(CHECKSUMS), "{e}");
+        assert!(root.join("files/DCIM/a.jpg").exists());
+        assert_eq!(fs::read(root.join(CHECKSUMS)).unwrap(), [0xff, b'\n']);
     }
 
     #[test]

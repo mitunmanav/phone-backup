@@ -299,7 +299,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let sms = root.join("data/sms.txt");
-        let rec = Recorder::start(root, "test");
+        let rec = Recorder::start(root, "test").unwrap();
         keep_data(&rec, &sms, "one").unwrap();
         keep_data(&rec, &sms, "one").unwrap();
         keep_data(&rec, &sms, "two").unwrap();

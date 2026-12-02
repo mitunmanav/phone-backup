@@ -4,7 +4,7 @@
 //! each file is encrypted with WinZip AES-256, which 7-Zip reads. Photos, videos and other
 //! files that are already compressed are stored as they are; text is compressed.
 
-use crate::backup::{CHECKSUMS, read_sums, rel, write_sums};
+use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
 use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, safe_name, walk};
 use crate::job::LOCKED;
 use crate::library::history::stamp;
@@ -184,7 +184,11 @@ pub fn save_archive(
     let list = archive_files(root)?;
     // Only files the backup lists are listed in the archive: its own reports and history
     // change on the next backup, and must not read as damage then.
-    let listed: HashSet<String> = read_sums(root).into_keys().collect();
+    // Checksums that cannot be read would make an archive that lists nothing to check.
+    let listed: HashSet<String> = load_sums(root)
+        .map_err(|e| format!("Cannot read {e}"))?
+        .into_keys()
+        .collect();
     let mut staged = Staged::new(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let file = staged
         .file()
@@ -608,7 +612,7 @@ fn unpack<R: Read + io::Seek>(
 /// name the files as they are now, all plain. A file whose bytes differ from the archive's
 /// sum keeps that sum, so Verify lists it. Returns how many differed.
 fn list_unpacked(folder: &Path, mut fresh: HashMap<PathBuf, String>) -> Result<usize, String> {
-    let listed = read_sums(folder);
+    let listed = load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
     let kept: BTreeMap<String, String> = listed
         .iter()
         .filter(|(path, _)| path.contains('/') && !path.starts_with("history/"))

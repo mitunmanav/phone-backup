@@ -3,7 +3,7 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
-use crate::backup::{read_sums, rel, sha256};
+use crate::backup::{load_sums, rel, sha256};
 use crate::disk::{walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key, lock_of};
@@ -329,7 +329,9 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub(crate) fn start(root: &Path, how: &str) -> Recorder {
+    /// Starts recording a run. Err when the backup's checksums cannot be read: the copies the
+    /// run moves aside would be kept without their sums, and could never be checked.
+    pub(crate) fn start(root: &Path, how: &str) -> std::io::Result<Recorder> {
         let when = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -344,12 +346,12 @@ impl Recorder {
         Recorder::with_name(root, how, name, when)
     }
 
-    fn with_name(root: &Path, how: &str, name: String, when: i64) -> Recorder {
+    fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
         let seq = runs(root).iter().map(|r| r.seq).max().unwrap_or(0) + 1;
-        Recorder {
+        Ok(Recorder {
             root: root.to_path_buf(),
             dir: root.join(HISTORY).join(&name),
-            sums: read_sums(root),
+            sums: load_sums(root)?,
             seal: lock_of(root)
                 .ok()
                 .flatten()
@@ -362,13 +364,13 @@ impl Recorder {
                 ..Run::default()
             }),
             saved: Cell::new(None),
-        }
+        })
     }
 
     /// A run with a set name and start time, for tests.
     #[cfg(test)]
     pub(crate) fn named(root: &Path, name: &str, when: i64) -> Recorder {
-        Recorder::with_name(root, "test", name.to_string(), when)
+        Recorder::with_name(root, "test", name.to_string(), when).unwrap()
     }
 
     /// Moves the copy at `path` aside before a new one takes its place. Same disk, so instant.
@@ -849,9 +851,9 @@ mod tests {
     fn a_stopped_empty_run_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        drop(Recorder::start(root, "test"));
+        drop(Recorder::start(root, "test").unwrap());
         assert!(runs(root).is_empty());
-        Recorder::start(root, "test").finish();
+        Recorder::start(root, "test").unwrap().finish();
         assert_eq!(runs(root).len(), 1);
         assert_eq!(runs(root)[0].said(), "Nothing changed");
     }

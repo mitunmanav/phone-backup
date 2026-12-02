@@ -37,9 +37,11 @@ impl Shell for Adb<'_> {
     }
 }
 
-/// Phone paths, backup sizes and backup checksums of the chosen files of a backup.
+/// Phone paths, backup sizes and backup checksums of the chosen files of a backup. Err when
+/// the backup's checksums cannot be read: without them no file could be checked against the
+/// phone's copy, and all would stay there for no reason the user could see.
 pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<OnPhone>, String> {
-    let sums = backup::read_sums(folder);
+    let sums = backup::load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
     let jobs: Vec<_> = restore::saved_files(folder, None)?
         .0
         .into_iter()
@@ -311,6 +313,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
         (dir, real)
+    }
+
+    #[test]
+    fn unreadable_checksums_are_an_error_not_files_without_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("files/a.jpg");
+        fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        fs::write(&photo, "abc").unwrap();
+        fs::write(dir.path().join(backup::CHECKSUMS), [0xff, b'\n']).unwrap();
+
+        let r = chosen_on_phone(dir.path(), &HashSet::from([photo]));
+
+        let e = r.unwrap_err();
+        assert!(
+            e.starts_with("Cannot read") && e.contains(backup::CHECKSUMS),
+            "{e}"
+        );
     }
 
     /// A phone that answers nothing, as one does when adb fails without unplugging.

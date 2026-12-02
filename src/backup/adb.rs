@@ -244,7 +244,7 @@ pub fn adb_backup_run(
     let _ = fs::remove_dir_all(root.join(PULLING));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let rec = Recorder::start(&root, "USB or Wi-Fi");
+    let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;
     let disk = Disk::read(&root);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
@@ -371,6 +371,7 @@ pub fn adb_backup_run(
         .into_iter()
         .filter(|top| top == "apps" || pick.limits().is_empty())
         .collect();
+    // Only for the run's record: sums that cannot be read note nothing as gone.
     let sums = read_sums(&root);
     let everything: HashSet<PathBuf> = listed.into_iter().collect();
     rec.gone(gone_from(&root, &sums, &tops, &everything));
@@ -883,7 +884,7 @@ mod tests {
                 )
             })
             .to_vec();
-        let rec = Recorder::start(root, "test");
+        let rec = Recorder::start(root, "test").unwrap();
         let got = copy_files(&phone, root, jobs, &before, &|_| true, &rec, None, &|_| {});
         assert_eq!(got.err().as_deref(), Some(STOPPED));
         let sums = read_sums(root);
@@ -904,7 +905,7 @@ mod tests {
             job(root, "/sdcard/A/a.txt", "files/A/a.txt", 5),
             job(root, "/sdcard/A/b.txt", "files/A/b.txt", 2),
         ];
-        let rec = Recorder::start(root, "test");
+        let rec = Recorder::start(root, "test").unwrap();
         let existed = |p: &Path| p.ends_with("a.txt");
         let got = copy_files(&phone, root, jobs, &before, &existed, &rec, None, &|_| {}).unwrap();
         assert_eq!(got.arrived.len(), 2);
