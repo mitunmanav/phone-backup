@@ -1,31 +1,43 @@
 //! HEIC photos to JPG, kept inside the backup.
 
 use super::STOP;
+use crate::job::LOCKED;
 use crate::words::files;
 use crate::{restore, store, words};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+/// The most Exif a JPG can hold: one APP1 segment of 65,535 bytes, less its length and name.
+const EXIF_MAX: usize = 65_527;
+
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
-/// date and location (its Exif) and the file's time. JPGs already there are kept.
+/// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
+/// the Tools page's Stop button is pressed.
 pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String> {
+    heic_until(folder, say, &|| STOP.load(Ordering::Relaxed))
+}
+
+/// [`heic_to_jpg`], ending early when `stop` answers true.
+fn heic_until(
+    folder: &Path,
+    say: &dyn Fn(String),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     let heic: Vec<PathBuf> = restore::backup_files(folder, None)?
         .into_iter()
         .map(|(p, ..)| p)
-        .filter(|p| {
-            store::plain_path(p)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"))
-        })
+        .filter(|p| is_heic(folder, p))
         .collect();
     if heic.is_empty() {
         return Ok("This backup has no HEIC photos.".into());
     }
-    let out_root = folder.join("jpg");
-    let (mut made, mut had, mut failed) = (0, 0, Vec::new());
-    for (i, src) in heic.iter().enumerate() {
-        if STOP.load(Ordering::Relaxed) {
+    let targets = targets(folder, &heic);
+    let (mut made, mut had, mut unread) = (0, 0, Vec::new());
+    let mut write_error = None;
+    for (i, (src, dst)) in heic.iter().zip(&targets).enumerate() {
+        if stop() {
             break;
         }
         say(format!(
@@ -33,33 +45,31 @@ pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String
             words::count(i + 1),
             files(heic.len())
         ));
-        let plain = store::plain_path(src);
-        let dst = out_root
-            .join(plain.strip_prefix(folder).unwrap_or(&plain))
-            .with_extension("jpg");
-        if store::stored(&dst).is_some() {
-            had += 1;
-            continue;
+        match converted_before(folder, dst) {
+            Ok(true) => {
+                had += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                write_error = Some((dst.clone(), e));
+                break;
+            }
         }
-        let _ = fs::create_dir_all(dst.parent().unwrap_or(&out_root));
-        // With scope "all" the JPG is sealed like the photo it came from.
-        let made_one = to_jpg(src, &dst).and_then(|()| match store::seal_in(folder, &dst) {
-            Ok(None) => Ok(()),
-            Ok(Some(k)) => store::copy_plain(&dst, &dst, Some(&k))
-                .and_then(|_| fs::remove_file(&dst))
-                .map_err(|e| e.to_string()),
+        let jpg = match store::read_file(src) {
+            Ok(data) => to_jpg_bytes(&data),
+            Err(e) if e.to_string() == LOCKED => return Err(LOCKED.into()),
             Err(e) => Err(e.to_string()),
-        });
-        match made_one {
+        };
+        let Ok(jpg) = jpg else {
+            unread.push(name(src));
+            continue;
+        };
+        match save(folder, src, dst, &jpg) {
             Ok(()) => made += 1,
-            Err(_) => {
-                let _ = fs::remove_file(&dst);
-                failed.push(
-                    src.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+            Err(e) => {
+                write_error = Some((dst.clone(), e));
+                break;
             }
         }
     }
@@ -67,29 +77,129 @@ pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String
     if had > 0 {
         msg += &format!(" {} {} converted before.", files(had), words::were(had));
     }
-    if !failed.is_empty() {
+    if !unread.is_empty() {
         msg += &format!(
             " {} could not be read, for example {}. This converter reads 8-bit HEIC photos only.",
-            files(failed.len()),
-            failed[..failed.len().min(3)].join(", ")
+            files(unread.len()),
+            unread[..unread.len().min(3)].join(", ")
         );
     }
-    if STOP.load(Ordering::Relaxed) {
+    if let Some((dst, e)) = write_error {
+        return Err(format!(
+            "{msg} Could not save {}: {e}. The rest were not converted.",
+            dst.display()
+        ));
+    }
+    if stop() {
         msg = format!("You stopped converting. {msg}");
     }
     Ok(msg)
 }
 
-fn to_jpg(src: &Path, dst: &Path) -> Result<(), String> {
-    use image::ImageEncoder;
+/// A HEIC or HEIF photo the Tools page converts: not hidden and not in the phone's trash,
+/// the same photos the export sorts.
+fn is_heic(folder: &Path, path: &Path) -> bool {
+    let plain = store::plain_path(path);
+    let hidden = plain
+        .strip_prefix(folder)
+        .unwrap_or(&plain)
+        .iter()
+        .any(|c| c.to_string_lossy().starts_with('.'));
+    !hidden
+        && plain
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"))
+}
+
+/// Where each photo's JPG goes: `jpg/<path>.jpg`. When two photos would share a JPG (`x.heic`
+/// and `x.heif`), the later ones keep their whole name: `x.heif.jpg`.
+fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
+    let out_root = folder.join("jpg");
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    heic.iter()
+        .map(|src| {
+            let plain = store::plain_path(src);
+            let rel = plain.strip_prefix(folder).unwrap_or(&plain);
+            let dst = out_root.join(rel).with_extension("jpg");
+            let n = seen
+                .entry(dst.to_string_lossy().to_lowercase())
+                .or_default();
+            *n += 1;
+            if *n == 1 {
+                return dst;
+            }
+            let mut whole = out_root.join(rel).into_os_string();
+            whole.push(".jpg");
+            PathBuf::from(whole)
+        })
+        .collect()
+}
+
+/// True when the JPG is already in the backup, whole. A plain JPG left in a backup whose
+/// password now protects it is sealed here. Err when it cannot be sealed.
+fn converted_before(folder: &Path, dst: &Path) -> Result<bool, String> {
+    let Some(at) = store::stored(dst) else {
+        return Ok(false);
+    };
+    if store::is_sealed(&at) {
+        return Ok(true);
+    }
+    // Earlier versions wrote the file in place, so a crash could leave half a JPG.
+    if !fs::read(&at).is_ok_and(|b| b.ends_with(&[0xff, 0xd9])) {
+        return Ok(false);
+    }
+    match store::seal_in(folder, &at).map_err(|e| e.to_string())? {
+        None => Ok(true),
+        Some(k) => {
+            let mtime = fs::metadata(&at).and_then(|m| m.modified()).ok();
+            let sealed = store::copy_plain(&at, &at, Some(&k)).map_err(|e| e.to_string())?;
+            fs::remove_file(&at).map_err(|e| e.to_string())?;
+            if let Some(t) = mtime {
+                set_time(&sealed, t);
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Writes the JPG whole, sealed when the backup's password protects it, with the photo's time.
+fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> Result<(), String> {
+    if let Some(dir) = dst.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let at = store::write_file(folder, dst, jpg).map_err(|e| e.to_string())?;
+    if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
+        set_time(&at, t);
+    }
+    Ok(())
+}
+
+fn set_time(path: &Path, t: std::time::SystemTime) {
+    if let Ok(f) = fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(t);
+    }
+}
+
+fn name(path: &Path) -> String {
+    store::plain_path(path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A HEIC photo's bytes as a JPG, upright, with its Exif.
+fn to_jpg_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     use zune_heic::zune_core::bytestream::ZCursor;
-    let data = store::read_file(src).map_err(|e| e.to_string())?;
-    let mut d = zune_heic::HeifDecoder::new(ZCursor::new(&data));
+    let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
         return Err("no size".into());
     };
-    let (w, h) = (w as u32, h as u32);
+    let (w, h) = (
+        u32::try_from(w).map_err(|_| "too wide")?,
+        u32::try_from(h).map_err(|_| "too tall")?,
+    );
     let img: Option<image::DynamicImage> = match cs.num_components() {
         1 => image::GrayImage::from_raw(w, h, pixels).map(Into::into),
         2 => image::GrayAlphaImage::from_raw(w, h, pixels).map(Into::into),
@@ -97,20 +207,27 @@ fn to_jpg(src: &Path, dst: &Path) -> Result<(), String> {
         4 => image::RgbaImage::from_raw(w, h, pixels).map(Into::into),
         _ => None,
     };
-    let rgb = img.ok_or("unexpected pixel layout")?.to_rgb8();
-    let out = fs::File::create(dst).map_err(|e| e.to_string())?;
-    let mut enc =
-        image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(&out), 90);
-    if let Some(exif) = d.exif_data() {
-        // The decoder has already turned the picture upright.
-        let _ = enc.set_exif_metadata(upright(exif.clone()));
+    let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
+    // The decoder has already turned the picture upright.
+    encode_jpg(&rgb, d.exif_data().map(|e| upright(e.clone())))
+}
+
+/// A picture as a JPG of quality 90 in memory. Exif too big for a JPG is left out.
+fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    if let Some(exif) = exif.filter(|e| e.len() <= EXIF_MAX) {
+        let _ = enc.set_exif_metadata(exif);
     }
-    enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
-        .map_err(|e| e.to_string())?;
-    if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
-        let _ = out.set_modified(t);
-    }
-    Ok(())
+    enc.write_image(
+        rgb,
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 /// Sets the Exif orientation (tag 0x0112 in the first IFD) to 1, "as stored", so viewers do not
@@ -153,15 +270,145 @@ fn upright(mut exif: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::password;
+
+    /// Little-endian Exif with one entry: orientation 6, padded to `len` bytes.
+    fn exif(len: usize) -> Vec<u8> {
+        let mut e = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+        e.resize(len.max(e.len()), 0);
+        e
+    }
+
+    fn picture() -> image::RgbImage {
+        image::RgbImage::from_pixel(4, 3, image::Rgb([200, 30, 30]))
+    }
+
+    fn put(root: &Path, rel: &str, body: &[u8]) -> PathBuf {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        path
+    }
 
     #[test]
     fn exif_orientation_becomes_upright() {
-        // Little-endian TIFF, IFD0 at 8 with one entry: orientation (SHORT) = 6.
-        let mut le = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0".to_vec();
-        le.extend([0, 0, 0, 0]);
-        assert_eq!(upright(le)[18..20], [1, 0]);
+        assert_eq!(upright(exif(0))[18..20], [1, 0]);
         let be = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0".to_vec();
         assert_eq!(upright(be)[18..20], [0, 1]);
         assert_eq!(upright(b"junk".to_vec()), b"junk");
+    }
+
+    #[test]
+    fn a_jpg_keeps_exif_that_fits() {
+        let jpg = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
+        assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 4);
+    }
+
+    #[test]
+    fn exif_too_big_for_a_jpg_is_left_out() {
+        let jpg = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        assert!(!jpg.windows(6).any(|w| w == b"Exif\0\0"));
+        let back = image::load_from_memory(&jpg).unwrap();
+        assert_eq!((back.width(), back.height()), (4, 3));
+    }
+
+    #[test]
+    fn heic_and_heif_of_one_name_get_their_own_jpg() {
+        let root = Path::new("backup");
+        let heic = [
+            root.join("files/DCIM/x.heic"),
+            root.join("files/DCIM/x.HEIF"),
+            root.join("files/DCIM/y.heic.pbenc"),
+        ];
+        let jpg = root.join("jpg/files/DCIM");
+        assert_eq!(
+            targets(root, &heic),
+            [jpg.join("x.jpg"), jpg.join("x.HEIF.jpg"), jpg.join("y.jpg")]
+        );
+    }
+
+    #[test]
+    fn skips_hidden_and_trashed_photos() {
+        let root = Path::new("backup");
+        assert!(is_heic(root, &root.join("files/DCIM/a.HEIC")));
+        assert!(is_heic(root, &root.join("files/DCIM/a.heif.pbenc")));
+        assert!(!is_heic(
+            root,
+            &root.join("files/DCIM/.trashed-1700000000-a.heic")
+        ));
+        assert!(!is_heic(root, &root.join("files/.thumbs/a.heic")));
+        assert!(!is_heic(root, &root.join("files/DCIM/a.jpg")));
+    }
+
+    #[test]
+    fn a_jpg_in_a_protected_backup_is_only_saved_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = put(root, "files/DCIM/x.heic", b"heic");
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let dst = root.join("jpg/files/DCIM/x.jpg");
+
+        save(root, &src, &dst, b"\xff\xd8jpg\xff\xd9").unwrap();
+        let read = store::read_file(&dst);
+        password::forget(root);
+
+        assert!(!dst.exists());
+        assert!(store::stored(&dst).is_some_and(|p| store::is_sealed(&p)));
+        assert_eq!(read.unwrap(), b"\xff\xd8jpg\xff\xd9");
+        let names: Vec<_> = fs::read_dir(dst.parent().unwrap()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn a_plain_jpg_left_in_a_protected_backup_is_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+
+        let before = converted_before(root, &dst);
+        password::forget(root);
+
+        assert_eq!(before, Ok(true));
+        assert!(!dst.exists());
+        assert!(store::stored(&dst).is_some_and(|p| store::is_sealed(&p)));
+    }
+
+    #[test]
+    fn half_a_jpg_or_a_side_file_is_not_converted_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dst = root.join("jpg/files/x.jpg");
+        put(root, "jpg/files/x.jpg.part", b"\xff\xd8jpg\xff\xd9");
+        assert_eq!(converted_before(root, &dst), Ok(false));
+        put(root, "jpg/files/x.jpg", b"\xff\xd8jp");
+        assert_eq!(converted_before(root, &dst), Ok(false));
+        put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        assert_eq!(converted_before(root, &dst), Ok(true));
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "files/DCIM/bad.heic", b"not a picture");
+        put(root, "files/DCIM/.trashed-1-x.heic", b"not a picture");
+
+        let msg = heic_until(root, &|_| {}, &|| false).unwrap();
+
+        assert_eq!(
+            msg,
+            "Saved 0 files as JPG in the backup's jpg folder. 1 file could not be read, for example bad.heic. This converter reads 8-bit HEIC photos only."
+        );
+        assert!(
+            !root
+                .join("jpg")
+                .join("files")
+                .join("DCIM")
+                .join("bad.jpg")
+                .exists()
+        );
     }
 }
