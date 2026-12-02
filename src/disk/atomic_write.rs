@@ -37,10 +37,14 @@ fn stage(path: &Path) -> io::Result<(PathBuf, File)> {
 /// Write and sync before replacing the destination. A failed write preserves the old file.
 /// A process crash may leave an orphan staging file; later writes never reuse it.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_with(path, |file| file.write_all(bytes))
+    write_streamed(path, |file| file.write_all(bytes))
 }
 
-fn write_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+/// Like [`write_whole`] for a payload written in parts: `write` gets the staging file.
+pub fn write_streamed(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let (part, mut file) = stage(path)?;
     let result = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
@@ -65,7 +69,7 @@ mod tests {
         fs::write(&dest, b"good").unwrap();
         fs::write(&unrelated, b"untouched").unwrap();
 
-        let error = write_with(&dest, |file| {
+        let error = write_streamed(&dest, |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("injected write failure"))
         });

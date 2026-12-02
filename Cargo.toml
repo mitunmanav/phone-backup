@@ -36,8 +36,21 @@ zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+# Temporary folders for tests that delete themselves, even when a test fails.
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
 winresource = "0.1.34"
+
+# Mistakes the compiler should refuse, on every target and in tests.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
 
 # The released exe: whole-program optimization and no debug symbols make it smaller and faster.
 # Panics still unwind, so a failing job reports its error instead of closing the window.

@@ -1,0 +1,12 @@
+# Test levels. Each is a shortcut for `cargo test` with the right options; see TESTING.md.
+#   cargo quick    unit tests inside src/: seconds, no phone, no internet
+#   cargo medium   quick + the scenario tests in tests/it/: real folders on disk, still no phone
+#   cargo full     medium + the slow and internet tests, all failures listed (no phone)
+#   cargo phone    the tests that change a real phone or emulator; set PB_E2E_SERIAL first
+#   cargo speed    timing runs, best with --release
+[alias]
+quick = "test --lib --bins"
+medium = "test --lib --bins --tests"
+full = "test --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed::"
+phone = "test --no-fail-fast -- --ignored --test-threads=1 on_phone::"
+speed = "test -- --ignored --nocapture speed::"
