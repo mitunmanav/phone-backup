@@ -148,7 +148,13 @@ impl App {
             Msg::Sizes(..) => {}
             Msg::Exported(folder, r) => {
                 self.finished(r.is_ok());
-                self.export_msg = Some((folder, r));
+                // The backup was locked after the export started: its password is asked for.
+                match (&r, folder.parent()) {
+                    (Err(e), Some(backup)) if e == job::LOCKED => {
+                        self.offer_ask(Ask::unlock(backup.to_path_buf(), None));
+                    }
+                    _ => self.export_msg = Some((folder, r)),
+                }
             }
             Msg::Done(r) => match r {
                 Ok(done) => self.backup_ended(done, Vec::new()),
@@ -217,6 +223,13 @@ impl App {
             self.tool_busy.take()
         }
         .unwrap_or("");
+        // A tool that found the backup locked asks for its password, as starting it does.
+        if locked_out(&done)
+            && let Some(folder) = self.chosen.clone()
+        {
+            self.offer_ask(Ask::unlock(folder, None));
+            return;
+        }
         match done {
             tools::Done::Status(s) => self.tool_status = s,
             tools::Done::Dupes(Ok(groups)) => self.show_dupes(groups),
@@ -275,6 +288,17 @@ impl App {
                     egui::UserAttentionType::Informational,
                 ));
         }
+    }
+}
+
+/// True when a Tools job ended because its backup's password was not entered.
+fn locked_out(done: &tools::Done) -> bool {
+    match done {
+        tools::Done::Text(Err(e))
+        | tools::Done::Book(Err(e))
+        | tools::Done::Dupes(Err(e))
+        | tools::Done::Matched(_, Err(e)) => e == job::LOCKED,
+        _ => false,
     }
 }
 
@@ -357,6 +381,39 @@ mod tests {
         app.on_msg(Msg::Locked("b".into()));
         assert!(matches!(app.ask, Some(Ask::Recovery(..))));
         assert!(matches!(app.asks_waiting[..], [Ask::Unlock(..)]));
+    }
+
+    #[test]
+    fn an_export_that_finds_the_backup_locked_asks_for_its_password() {
+        let mut app = app();
+        running(&mut app, Job::Export, 1);
+        let out = PathBuf::from("Pixel_1").join(export::EXPORTS);
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Exported(out, Err(job::LOCKED.into()))),
+        ));
+        assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
+        assert!(app.export_msg.is_none());
+    }
+
+    #[test]
+    fn a_tool_that_finds_the_backup_locked_asks_for_its_password() {
+        let mut app = app();
+        app.chosen = Some("Pixel_1".into());
+        app.tool_busy = Some("heic");
+        app.on_tool(tools::Done::Text(Err(job::LOCKED.into())));
+        assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
+        assert!(app.tool_msg.is_none());
+    }
+
+    #[test]
+    fn a_tools_other_error_is_shown() {
+        let mut app = app();
+        app.chosen = Some("Pixel_1".into());
+        app.tool_busy = Some("contacts");
+        app.on_tool(tools::Done::Text(Err("Cannot read".into())));
+        assert!(app.ask.is_none());
+        assert_eq!(app.tool_msg, Some(("contacts", Err("Cannot read".into()))));
     }
 
     #[test]
