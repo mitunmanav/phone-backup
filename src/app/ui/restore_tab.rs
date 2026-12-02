@@ -1583,7 +1583,7 @@ fn password_dialog(
                     error(ui, err);
                     checking(ui, t, busy);
                     ui.label(muted(
-                        "Only the password changes; the files stay as they are, so this is quick.",
+                        "The files stay sealed with the same key; only the password that opens it changes, so this is quick.",
                     ));
                 },
             )
