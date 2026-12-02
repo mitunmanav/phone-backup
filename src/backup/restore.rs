@@ -241,6 +241,7 @@ pub(crate) fn saved_files(
                         .get(&key)
                         .cloned()
                         .unwrap_or_else(|| format!("{remote_root}/{rel}"));
+                    validate_restore_destination(&remote_root, &remote)?;
                     let mtime = meta
                         .modified()
                         .ok()
@@ -258,6 +259,30 @@ pub(crate) fn saved_files(
     }
     jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
     Ok((jobs, missing))
+}
+
+/// Imported rename mappings must stay inside the selected shared-storage root.
+// See Android shared storage: https://developer.android.com/training/data-storage/shared
+fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> {
+    let relative = remote.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
+    let valid = relative.is_some_and(|p| {
+        !p.contains('\\')
+            && !p.chars().any(char::is_control)
+            && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
+            && !matches!(
+                p.to_ascii_lowercase()
+                    .split('/')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["android", "data" | "obb"]
+            )
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("Backup contains an unsafe restore destination. Nothing was restored.".into())
+    }
 }
 
 /// Every file a backup could restore, with its size and time (Unix seconds), in phone-path order.
@@ -692,6 +717,12 @@ pub fn transfer_now(
         let s = adb_backup(to.0, to.1, dest, all, report)
             .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
         missed = s.errors.len() + s.data.iter().filter(|d| !d.1).count();
+        if missed != 0 || !s.notes.is_empty() {
+            return Err(format!(
+                "Safety backup of {} is incomplete or has warnings. Nothing was restored. Review its report and retry.",
+                to.1
+            ));
+        }
         said = format!("Safety backup of {} saved in {}", to.1, s.root.display());
         said += &match missed {
             0 => ".\n".into(),
@@ -713,6 +744,28 @@ pub fn transfer_now(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_unsafe_restore_destinations() {
+        for path in [
+            "/data/local/file",
+            "/sdcard-other/file",
+            "/sdcard/../file",
+            "/sdcard/a/./file",
+            "/sdcard/a//file",
+            "/sdcard/Android/DATA/file",
+            "/sdcard/android/obb",
+            "/sdcard/a\\b",
+            "/sdcard/a\nfile",
+            "/sdcard/",
+        ] {
+            assert!(super::validate_restore_destination("/sdcard", path).is_err());
+        }
+        assert!(super::validate_restore_destination("/sdcard", "/sdcard/DCIM/a.jpg").is_ok());
+        assert!(
+            super::validate_restore_destination("/storage/ABCD", "/storage/ABCD/a.jpg").is_ok()
+        );
+    }
+
     #[test]
     fn transfer_words() {
         let said = super::as_transfer(

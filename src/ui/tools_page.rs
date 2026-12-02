@@ -748,7 +748,7 @@ impl App {
             Confirm::Phone(_, list, left) => {
                 let mut body = format!(
                     "This frees {} on the phone. Their copies in the backup are exactly the same and stay on this computer. Deleted files cannot be brought back on the phone except by restoring them.",
-                    size(list.iter().map(|(_, n, _)| n).sum())
+                    size(list.iter().map(|(_, n, _, _)| n).sum())
                 );
                 if *left > 0 {
                     body += &format!(

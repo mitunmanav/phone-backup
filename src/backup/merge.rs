@@ -135,9 +135,10 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             // A link to a folder is not followed: one pointing back up would never end.
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push(path);
-            } else if !(dir == from
-                && [REPORT, RESTORE_REPORT, RENAMED, CHECKSUMS]
-                    .contains(&&*entry.file_name().to_string_lossy()))
+            } else if entry.file_type().is_ok_and(|t| t.is_file())
+                && !(dir == from
+                    && [REPORT, RESTORE_REPORT, RENAMED, CHECKSUMS]
+                        .contains(&&*entry.file_name().to_string_lossy()))
             {
                 todo.push(path);
             }
@@ -214,11 +215,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             map.entry(local).or_insert(remote);
         }
     }
-    let names = fs::write(
-        into.join(RENAMED),
+    let names = write_whole(
+        &into.join(RENAMED),
         map.iter()
             .map(|(l, r)| format!("{l}\t{r}\n"))
-            .collect::<String>(),
+            .collect::<String>()
+            .as_bytes(),
     );
     let sums = sums(&targets);
     let mut msg = format!(

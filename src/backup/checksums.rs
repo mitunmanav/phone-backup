@@ -23,9 +23,9 @@ pub(super) fn save_renamed(
     more: impl IntoIterator<Item = (String, String)>,
 ) -> std::io::Result<()> {
     let mut map = renamed(root);
-    let before = map.len();
+    let before = map.clone();
     map.extend(more);
-    if map.len() == before && root.join(RENAMED).exists() {
+    if map == before && root.join(RENAMED).exists() {
         return Ok(());
     }
     let text: String = map
@@ -34,21 +34,6 @@ pub(super) fn save_renamed(
         .collect();
     fs::create_dir_all(root)?;
     write_whole(&root.join(RENAMED), text.as_bytes())
-}
-
-/// Writes `path` through a temporary file, so a crash or a full disk leaves the old one whole.
-pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut part = path.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    let written = fs::File::create(&part)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&part, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    written
 }
 
 /// SHA-256 of every file in a backup, in `sha256sum` format so `sha256sum -c` can check it too.
