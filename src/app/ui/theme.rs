@@ -34,10 +34,15 @@ pub(crate) static GREY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 pub(crate) const GREY_MAX: u8 = 28;
 
 pub(crate) fn tokens(dark: bool) -> Tokens {
+    tokens_with(dark, GREY.load(Ordering::Relaxed))
+}
+
+/// The colours for a theme and a dark-mode grey, without reading the setting.
+pub(crate) fn tokens_with(dark: bool, grey: u8) -> Tokens {
     let hex = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
     if dark {
         // Red, green and blue stay equal, so a lighter dark mode never leans to a colour.
-        let g = GREY.load(Ordering::Relaxed).min(GREY_MAX);
+        let g = grey.min(GREY_MAX);
         let n = |v: u8| Color32::from_gray(v + g);
         Tokens {
             bg: n(0x00),
@@ -157,8 +162,7 @@ mod tests {
     #[test]
     fn text_and_edges_stay_readable_in_both_themes() {
         for (dark, grey) in [(false, 0), (true, 0), (true, GREY_MAX)] {
-            GREY.store(grey, Ordering::Relaxed);
-            let t = tokens(dark);
+            let t = tokens_with(dark, grey);
             for back in [t.bg, t.surface, t.field, t.hover, t.info] {
                 for text in [t.ink, t.muted, t.accent, t.warning, t.error] {
                     assert!(contrast(text, back) >= 4.5, "{text:?} on {back:?}");
@@ -169,6 +173,5 @@ mod tests {
                 assert!(contrast(t.border, back) >= 3.0, "edge on {back:?}");
             }
         }
-        GREY.store(0, Ordering::Relaxed);
     }
 }
