@@ -342,7 +342,7 @@ fn attachment(
         return;
     };
     let mut clicked = false;
-    let sealed = backup::is_sealed(path);
+    let sealed = store::is_sealed(path);
     let hint = if sealed { "Open" } else { "Show in folder" };
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
@@ -357,11 +357,11 @@ fn attachment(
     clicked |= ui.link(name).on_hover_text(hint).clicked();
     // A sealed file means nothing in Explorer, so a plain copy opens instead.
     if clicked && sealed {
-        if let Ok(copy) = backup::open_copy(path) {
-            let _ = backup::explorer().arg(copy).spawn();
+        if let Ok(copy) = store::open_copy(path) {
+            let _ = phone::explorer().arg(copy).spawn();
         }
     } else if clicked {
-        let mut explorer = backup::explorer();
+        let mut explorer = phone::explorer();
         // Explorer reads this argument itself and does not accept it quoted as a whole.
         #[cfg(windows)]
         std::os::windows::process::CommandExt::raw_arg(

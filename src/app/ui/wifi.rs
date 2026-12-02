@@ -37,20 +37,20 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Wifi(backup::wifi(&args)));
+            let _ = tx.send(Msg::Wifi(phone::wifi(&args)));
             ctx.request_repaint();
         });
     }
 
     /// Shows a new QR code and waits in the background for the phone to scan it.
     pub(crate) fn show_qr(&mut self, ctx: &egui::Context) {
-        let (name, password, text) = backup::qr_code();
+        let (name, password, text) = phone::qr_code();
         self.qr = qrcodegen::QrCode::encode_text(&text, qrcodegen::QrCodeEcc::Medium).ok();
         self.wifi_msg = None;
-        let id = backup::QR_WAIT.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = phone::QR_WAIT.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         thread::spawn(move || {
-            if let Some(r) = backup::qr_pair(&name, &password, id) {
+            if let Some(r) = phone::qr_pair(&name, &password, id) {
                 let _ = tx.send(Msg::Wifi(r));
                 ctx.request_repaint();
             }
@@ -59,7 +59,7 @@ impl App {
 
     pub(crate) fn stop_qr(&mut self) {
         if self.qr.take().is_some() {
-            backup::QR_WAIT.fetch_add(1, Ordering::Relaxed);
+            phone::QR_WAIT.fetch_add(1, Ordering::Relaxed);
         }
     }
 

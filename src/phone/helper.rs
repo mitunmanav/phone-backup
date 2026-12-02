@@ -1,17 +1,21 @@
 //! Runs the Android helper app for one job: installed fresh, then removed again.
 //! See docs/android-design.md section 3.2.
 
-use super::*;
+use crate::job::stopped;
+use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run, shell};
 use serde_json::Value;
+use std::fs;
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::sync::atomic::AtomicU64;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Empty in a build made without the Android tools; see build.rs.
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
+
 const PACKAGE: &str = "org.phonebackup.companion";
+
 /// The port the helper listens on, on the phone.
 const PORT: u16 = 47621;
 
@@ -103,7 +107,7 @@ fn start_with(serial: &str, token: &str) -> Result<Helper, String> {
 
 /// 128 bits for the helper to tell this app from other apps on the phone. RandomState's keys come
 /// from the operating system's random source.
-pub(super) fn token() -> String {
+pub(crate) fn token() -> String {
     let word = || std::collections::hash_map::RandomState::new().hash_one(0u8);
     format!("{:016x}{:016x}", word(), word())
 }

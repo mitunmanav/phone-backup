@@ -1,4 +1,18 @@
-use super::*;
+//! Backing up a phone over MTP, for phones without USB debugging.
+
+use crate::backup::adb::unclashed;
+use crate::backup::checksums::{read_sums, rel, save_renamed, update_sums};
+use crate::backup::data::sums_lost;
+use crate::backup::report::write_report;
+use crate::backup::{Pick, Summary, is_junk};
+use crate::disk::safe_name;
+use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
+use crate::library::{Recorder, gone_from};
+use crate::password::{crypt, locked};
+use crate::store::{plain_size, seal_beside};
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
@@ -92,8 +106,11 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
                 };
                 files += 1;
                 // Names changed for Windows go back to the phone under their real names.
-                if n == 0 && super::rel(&base, &local) != path {
-                    renames.push((super::rel(&root, &local), format!("/sdcard/{path}")));
+                if n == 0 && super::checksums::rel(&base, &local) != path {
+                    renames.push((
+                        super::checksums::rel(&root, &local),
+                        format!("/sdcard/{path}"),
+                    ));
                 }
                 // A file sealed with the backup's password is compared by its plain size.
                 if let Ok(metadata) = fs::metadata(&local)
@@ -173,7 +190,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     kept.extend(copied.iter().cloned());
     let mut notes = match update_sums(&root, &copied, &kept, report) {
         Ok(()) => Vec::new(),
-        Err(e) => vec![super::adb::sums_lost(&e)],
+        Err(e) => vec![sums_lost(&e)],
     };
     if let Err(e) = save_renamed(&root, renames) {
         notes.push(format!(

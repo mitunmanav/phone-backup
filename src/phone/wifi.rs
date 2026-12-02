@@ -1,0 +1,172 @@
+//! Connecting a phone over Wi-Fi, by pairing code or QR code.
+
+use crate::phone::adb::{NO_ADB, adb, adb_installed, logged};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Runs `adb pair` or `adb connect` and returns what adb said.
+pub fn wifi(args: &[&str]) -> Result<String, String> {
+    match adb().args(args).output() {
+        Ok(o) => wifi_result(
+            args[0],
+            &format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+        ),
+        Err(_) => Err(NO_ADB.into()),
+    }
+}
+
+/// The QR code being waited for; bump it to stop that wait.
+pub static QR_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+/// A fresh service name and password, and the QR text Android's "Pair device with QR code"
+/// reads: `WIFI:T:ADB;S:<name>;P:<password>;;`.
+pub fn qr_code() -> (String, String, String) {
+    use std::hash::BuildHasher;
+    // Letters and digits only, so nothing needs escaping in the QR text; no 0/O or 1/l.
+    let word = |n: usize| {
+        let mut r =
+            std::collections::hash_map::RandomState::new().hash_one(std::time::SystemTime::now());
+        (0..n)
+            .map(|_| {
+                let c = b"abcdefghijkmnpqrstuvwxyz23456789"[(r % 32) as usize];
+                r /= 32;
+                c as char
+            })
+            .collect::<String>()
+    };
+    let (name, password) = (format!("phone-backup-{}", word(6)), word(10));
+    let text = format!("WIFI:T:ADB;S:{name};P:{password};;");
+    (name, password, text)
+}
+
+/// Waits for the phone that scanned the QR code to show up on the network, pairs with it and
+/// connects. None when the wait was stopped. `id` is the QR_WAIT value of this code.
+pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, String>> {
+    if !adb_installed() {
+        return Some(Err(NO_ADB.into()));
+    }
+    // adb started with mDNS off answers "ERROR: mdns daemon unavailable"; it would never see the phone.
+    let check = logged(adb().args(["mdns", "check"]));
+    if check.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("unavailable")) {
+        return Some(Err("adb on this computer cannot look for phones on the Wi-Fi. Pair with a code below instead.".into()));
+    }
+    // Only the wait for the scan can be stopped; once paired, the connect is seen through.
+    let find = |service: &str, secs: u64, stoppable: bool, want: &dyn Fn(&str, &str) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(secs);
+        while std::time::Instant::now() < end
+            && (!stoppable || QR_WAIT.load(Ordering::Relaxed) == id)
+        {
+            let out = logged(adb().args(["mdns", "services"])).ok()?;
+            if let Some(addr) = find_service(&String::from_utf8_lossy(&out.stdout), service, want) {
+                return Some(addr);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        None
+    };
+    let Some(pair) = find("_adb-tls-pairing", 120, true, &|n, _| n == name) else {
+        return (QR_WAIT.load(Ordering::Relaxed) == id).then(|| Err("No phone scanned the code in 2 minutes. Check that both are on the same Wi-Fi, then show a new code or pair with a code below.".into()));
+    };
+    if wifi(&["pair", &pair, password]).is_err() {
+        return Some(Err(
+            "The phone scanned the code but did not pair. Show a new code and scan it again."
+                .into(),
+        ));
+    }
+    // A paired phone announces its connect address on the same IP; adb may also connect by itself.
+    let ip = format!("{}:", pair.rsplit_once(':').map_or("", |(ip, _)| ip));
+    let connect = find("_adb-tls-connect", 20, false, &|_, a| a.starts_with(&ip));
+    Some(match connect {
+        Some(addr) => wifi(&["connect", &addr]),
+        None => Ok("Paired. Now connect with step 2.".into()),
+    })
+}
+
+/// The address of the first `adb mdns services` line for `service` whose name and address pass `want`.
+/// Lines hold a name, a service type and an address, like
+/// `phone-backup-abc _adb-tls-pairing._tcp 192.168.1.5:37145`, split by tabs.
+fn find_service(list: &str, service: &str, want: &dyn Fn(&str, &str) -> bool) -> Option<String> {
+    list.lines().find_map(|line| {
+        let mut w = line.split_whitespace();
+        let (name, kind, addr) = (w.next()?, w.next()?, w.next()?);
+        (kind.starts_with(service) && want(name, addr)).then(|| addr.to_string())
+    })
+}
+
+/// Turns what `adb pair` or `adb connect` printed into plain words. `adb connect` exits 0
+/// even when it could not connect, so the words are all there is to go on.
+pub fn wifi_result(cmd: &str, out: &str) -> Result<String, String> {
+    let out = out.to_lowercase();
+    match cmd {
+        "pair" if out.contains("successfully paired") => Ok("Paired. Now connect with step 2.".into()),
+        "pair" => Err("The phone did not pair. The code and port change each time the pairing screen opens, so type the ones it shows now.".into()),
+        // "connected to" and "already connected to"; the failures say "connect to".
+        _ if out.contains("connected to") => Ok("Connected. The phone shows up here in a moment.".into()),
+        _ if out.contains("authenticate") => Err("The phone did not accept this computer. Pair it first with step 1.".into()),
+        _ => Err("The phone did not answer at that address. Check that both are on the same Wi-Fi and the address matches the Wireless debugging screen.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_adb_wifi_output() {
+        assert!(
+            wifi_result(
+                "pair",
+                "Successfully paired to 192.168.1.5:37145 [guid=adb-R5CT-x]"
+            )
+            .is_ok()
+        );
+        assert!(wifi_result("pair", "Failed: Unable to start pairing client.").is_err());
+        assert!(wifi_result("connect", "connected to 192.168.1.5:41235").is_ok());
+        assert!(wifi_result("connect", "already connected to 192.168.1.5:41235").is_ok());
+        assert!(
+            wifi_result(
+                "connect",
+                "failed to connect to '192.168.1.5:41235': refused (10061)"
+            )
+            .is_err()
+        );
+        assert!(
+            wifi_result(
+                "connect",
+                "cannot connect to 192.168.1.5:41235: refused (10061)"
+            )
+            .is_err()
+        );
+        let auth =
+            wifi_result("connect", "failed to authenticate to 192.168.1.5:41235").unwrap_err();
+        assert!(auth.contains("Pair it first"));
+    }
+
+    #[test]
+    fn finds_qr_pairing_services() {
+        let (name, password, text) = qr_code();
+        assert_eq!(text, format!("WIFI:T:ADB;S:{name};P:{password};;"));
+        assert!(password.len() == 10 && password.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(qr_code().1, password);
+        // Newer adb drops the trailing dot after the service type.
+        let list = "List of discovered mdns services\n\
+            adb-R58M-AbCd\t_adb-tls-connect._tcp\t192.168.1.9:40001\n\
+            phone-backup-other\t_adb-tls-pairing._tcp.\t192.168.1.9:37001\n\
+            phone-backup-abc\t_adb-tls-pairing._tcp.\t192.168.1.5:37145\n\
+            adb-R5CT-XyZw\t_adb-tls-connect._tcp\t192.168.1.5:41235\n";
+        let pair = find_service(list, "_adb-tls-pairing", &|n, _| n == "phone-backup-abc");
+        assert_eq!(pair.as_deref(), Some("192.168.1.5:37145"));
+        let connect = find_service(list, "_adb-tls-connect", &|_, a| {
+            a.starts_with("192.168.1.5:")
+        });
+        assert_eq!(connect.as_deref(), Some("192.168.1.5:41235"));
+        assert_eq!(
+            find_service(list, "_adb-tls-pairing", &|n, _| n == "x"),
+            None
+        );
+    }
+}

@@ -1,0 +1,45 @@
+//! The connected phone: finding adb, spotting devices, Wi-Fi pairing, updates and the helper app.
+
+mod adb;
+mod devices;
+pub(crate) mod helper;
+mod setup;
+mod wifi;
+
+pub use adb::{
+    DISCONNECTED, adb, adb_installed, adb_path, connected, interrupted, logged, phone_id, run,
+    sh_quote, shell, shell_each,
+};
+pub use devices::detect;
+pub use setup::{check_update, explorer, get_adb, windows_tool};
+pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
+
+/// What kind of device an ADB device is: TVs and watches also have USB debugging.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Form {
+    #[default]
+    Phone,
+    Tv,
+    Watch,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Phone {
+    Adb {
+        serial: String,
+        model: String,
+        wifi: bool,
+        /// The battery level, only when it is under 20% and the phone is not charging.
+        battery: Option<u8>,
+        /// The battery level whenever the phone gives it.
+        level: Option<u8>,
+        form: Form,
+    },
+    /// Plugged in with USB debugging on, but "Allow" not tapped yet.
+    Unauthorized,
+    Mtp {
+        name: String,
+    },
+    /// No phone found, and Windows could not use some USB device: maybe this phone on a bad cable.
+    UsbFailed,
+}

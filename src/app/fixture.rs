@@ -14,7 +14,7 @@ pub(crate) enum Fixture {
 impl App {
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
-        let saved = |name: &str, files: bool, apps: bool, age: Option<u64>| backup::Saved {
+        let saved = |name: &str, files: bool, apps: bool, age: Option<u64>| library::Saved {
             path: PathBuf::from(format!(
                 r"C:\fixture\{name}_R5CT{:04X}",
                 age.unwrap_or(7) * 31
@@ -35,9 +35,9 @@ impl App {
             battery,
             level: battery.or(Some(82)),
             form: if model.contains("TV") {
-                backup::Form::Tv
+                phone::Form::Tv
             } else {
-                backup::Form::Phone
+                phone::Form::Phone
             },
         };
         self.restore_msg = None;
@@ -104,7 +104,7 @@ impl App {
                     full: true,
                     pick: Pick::default(),
                 }]));
-                self.wifi_msg = Some(backup::wifi_result(
+                self.wifi_msg = Some(phone::wifi_result(
                     "connect",
                     "failed to connect to 'aleksandras-redmi-note-13-pro-plus.northwind.local:41235': No connection could be made because the target machine actively refused it. (10061)",
                 ));

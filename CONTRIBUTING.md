@@ -17,28 +17,37 @@ cargo build --locked --release
 
 | To change | Look in |
 |---|---|
-| A screen or dialog | `src/ui/`, one file per screen; `src/ui/shell.rs` for the top bar and page frame |
-| Colors, sizes, fonts | `src/ui/theme.rs` |
-| Shared controls | `src/ui/widgets.rs` |
-| Starting a job, what it reports | `src/jobs.rs` |
-| Phone commands, backup over adb | `src/backup/adb.rs` |
+| A screen or dialog | `src/app/ui/`, one file per screen; `src/app/ui/shell.rs` for the top bar and page frame |
+| Colors, sizes, fonts | `src/app/ui/theme.rs` |
+| Shared controls | `src/app/ui/widgets.rs` |
+| Starting a job, what it reports | `src/app/jobs.rs` |
+| End-of-job sounds | `src/app/sound.rs` |
+| Progress messages, Stop and Pause | `src/job.rs` |
+| Sizes, counts and lists in messages | `src/words.rs` |
+| Free space, safe names, the Recycle Bin, safe writes | `src/disk/` |
+| Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`) |
+| Backup over adb | `src/backup/adb.rs`; messages and contacts during a backup in `src/backup/data.rs` |
 | Backup over MTP | `src/backup/mtp.rs` |
-| Restore and phone to phone | `src/backup/restore.rs` |
-| Checksums, reports, tidying backups | `src/backup/checksums.rs`, `report.rs`, `merge.rs` |
-| Older versions (`history/`, `run.json`), pruning | `src/backup/history.rs` |
-| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/backup/crypt.rs`, `src/backup/lock.rs` |
-| Turning a password on or off for files already saved | `src/backup/protect.rs` |
-| Saving and opening a backup as one zip | `src/backup/archive.rs` |
+| Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
+| Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
+| Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
+| Older versions (`history/`, `run.json`), pruning | `src/library/history.rs` |
+| Saving and opening a backup as one zip | `src/library/archive.rs` |
+| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs` |
+| Turning a password on or off for files already saved | `src/password/protect.rs` |
+| Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
 | Exports, Tools page work | `src/export.rs`, `src/tools.rs` |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds, only the helper is missing |
-| Starting, reading through and removing the helper | `src/backup/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
+| Starting, reading through and removing the helper | `src/phone/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 
-To add a screen: add its file in `src/ui/`, a line in `src/ui.rs`, and a branch where `src/ui/shell.rs` picks the page.
+Everything outside `src/app/` is the `phone_backup` library: it needs no window, and each folder's `mod.rs` lists what that part offers the rest. `src/app/` is the window program built on it.
+
+To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a branch where `src/app/ui/shell.rs` picks the page.
 
 ## Debugging
 
 - `PB_LOG=1` adds every adb command, with its exit code and time, to `phone-backup-adb.log` in the temp folder. It holds file names and the phone's serial number, so do not share it unredacted.
-- `PB_FIXTURE="<screen and options>"` opens a debug build on test data with no phone. The options are listed in `src/main.rs`.
+- `PB_FIXTURE="<screen and options>"` opens a debug build on test data with no phone. The options are listed in `src/app/main.rs`.
 
 ## Pull requests
 

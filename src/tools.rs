@@ -1,7 +1,8 @@
 //! The Tools page's jobs on one backup: duplicate files, HEIC photos to JPG, merging duplicate
 //! contacts, and deleting files from the phone that are safely in the backup.
 
-use crate::backup::{self, files, size};
+use crate::words::{files, size};
+use crate::{backup, disk, job, library, password, phone, restore, store, words};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,13 +28,13 @@ pub enum Done {
     /// A backup read for the Read page.
     Book(Result<crate::export::Book, String>),
     /// An archive unpacked into a new backup.
-    Opened(Result<backup::Opened, String>),
+    Opened(Result<library::Opened, String>),
 }
 
 /// Identical files in the backup's photos and files: same size first, then the same SHA-256.
 pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Vec<Vec<(PathBuf, u64)>>, String> {
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for (path, n, _) in backup::backup_files(folder, None)? {
+    for (path, n, _) in restore::backup_files(folder, None)? {
         if n > 0 {
             by_size.entry(n).or_default().push(path);
         }
@@ -45,11 +46,11 @@ pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Vec<Vec<(PathBu
         .flat_map(|(n, paths)| paths.into_iter().map(move |p| (p, n)))
         .collect();
     let mut said = usize::MAX;
-    let sums = backup::par_map(
+    let sums = job::par_map(
         &same,
         |(path, _)| {
             (!STOP.load(Ordering::Relaxed))
-                .then(|| backup::plain_sha256(path).ok())
+                .then(|| store::plain_sha256(path).ok())
                 .flatten()
         },
         &mut |done| {
@@ -57,7 +58,7 @@ pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Vec<Vec<(PathBu
                 said = done;
                 say(format!(
                     "Comparing {} of {}…",
-                    backup::count(done),
+                    words::count(done),
                     files(same.len())
                 ));
             }
@@ -91,7 +92,7 @@ pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Vec<Vec<(PathBu
 pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result<String, String> {
     let (mut gone, mut bytes, mut failed, mut differ) = (0, 0, 0, 0);
     for (path, n, keep) in paths {
-        if !backup::same_file(path, keep) {
+        if !disk::same_file(path, keep) {
             differ += 1;
             continue;
         }
@@ -134,7 +135,7 @@ pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result
 fn copies(n: usize) -> String {
     format!(
         "{} {}",
-        backup::count(n),
+        words::count(n),
         if n == 1 { "copy" } else { "copies" }
     )
 }
@@ -142,11 +143,11 @@ fn copies(n: usize) -> String {
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
 /// date and location (its Exif) and the file's time. JPGs already there are kept.
 pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String> {
-    let heic: Vec<PathBuf> = backup::backup_files(folder, None)?
+    let heic: Vec<PathBuf> = restore::backup_files(folder, None)?
         .into_iter()
         .map(|(p, ..)| p)
         .filter(|p| {
-            backup::plain_path(p)
+            store::plain_path(p)
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("heic") || e.eq_ignore_ascii_case("heif"))
         })
@@ -162,22 +163,22 @@ pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String
         }
         say(format!(
             "Converting {} of {}…",
-            backup::count(i + 1),
+            words::count(i + 1),
             files(heic.len())
         ));
-        let plain = backup::plain_path(src);
+        let plain = store::plain_path(src);
         let dst = out_root
             .join(plain.strip_prefix(folder).unwrap_or(&plain))
             .with_extension("jpg");
-        if backup::stored(&dst).is_some() {
+        if store::stored(&dst).is_some() {
             had += 1;
             continue;
         }
         let _ = fs::create_dir_all(dst.parent().unwrap_or(&out_root));
         // With scope "all" the JPG is sealed like the photo it came from.
-        let made_one = to_jpg(src, &dst).and_then(|()| match backup::seal_in(folder, &dst) {
+        let made_one = to_jpg(src, &dst).and_then(|()| match store::seal_in(folder, &dst) {
             Ok(None) => Ok(()),
-            Ok(Some(k)) => backup::copy_plain(&dst, &dst, Some(&k))
+            Ok(Some(k)) => store::copy_plain(&dst, &dst, Some(&k))
                 .and_then(|_| fs::remove_file(&dst))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
@@ -197,7 +198,7 @@ pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String
     }
     let mut msg = format!("Saved {} as JPG in the backup's jpg folder.", files(made));
     if had > 0 {
-        msg += &format!(" {} {} converted before.", files(had), backup::were(had));
+        msg += &format!(" {} {} converted before.", files(had), words::were(had));
     }
     if !failed.is_empty() {
         msg += &format!(
@@ -215,7 +216,7 @@ pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String
 fn to_jpg(src: &Path, dst: &Path) -> Result<(), String> {
     use image::ImageEncoder;
     use zune_heic::zune_core::bytestream::ZCursor;
-    let data = backup::read_file(src).map_err(|e| e.to_string())?;
+    let data = store::read_file(src).map_err(|e| e.to_string())?;
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(&data));
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
@@ -286,7 +287,7 @@ fn upright(mut exif: Vec<u8>) -> Vec<u8> {
 /// merged into one. `contacts.vcf` is left as it is, so deleting the merged file undoes it.
 pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     let src = folder.join("data").join("contacts.vcf");
-    let text = match backup::read_file(&src) {
+    let text = match store::read_file(&src) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e.to_string()),
         Err(_) => {
@@ -299,18 +300,18 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     let out = folder.join("data").join(MERGED);
     // A copy left from before the backup had a password goes, so only one is there.
     let _ = fs::remove_file(crypt_or_plain_other(&out));
-    backup::write_file(folder, &out, merged.as_bytes())
+    store::write_file(folder, &out, merged.as_bytes())
         .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
     Ok(if before == after {
         format!(
             "No duplicates among {} contacts. {MERGED} is a plain copy.",
-            backup::count(before)
+            words::count(before)
         )
     } else {
         format!(
             "Merged {} contacts into {}, saved as {MERGED} next to contacts.vcf. The original is unchanged.",
-            backup::count(before),
-            backup::count(after)
+            words::count(before),
+            words::count(after)
         )
     })
 }
@@ -320,16 +321,16 @@ pub const MERGED: &str = "contacts-merged.vcf";
 /// The merged contacts file of the other kind: the sealed copy if the backup now writes plain
 /// files, else the plain one. Both are removed by Undo.
 fn crypt_or_plain_other(out: &Path) -> PathBuf {
-    match backup::stored(out) {
-        Some(p) if backup::is_sealed(&p) => out.to_path_buf(),
-        _ => backup::crypt::sealed_path(out),
+    match store::stored(out) {
+        Some(p) if store::is_sealed(&p) => out.to_path_buf(),
+        _ => password::crypt::sealed_path(out),
     }
 }
 
 /// Removes the merged contacts file, plain or sealed.
 pub fn unmerge_contacts(folder: &Path) -> Result<String, String> {
     let out = folder.join("data").join(MERGED);
-    let at = backup::stored(&out).ok_or_else(|| format!("{MERGED} is already gone."))?;
+    let at = store::stored(&out).ok_or_else(|| format!("{MERGED} is already gone."))?;
     fs::remove_file(&at).map_err(|e| format!("Cannot remove {MERGED}: {e}"))?;
     Ok(format!("Removed {MERGED}. contacts.vcf was never changed."))
 }
@@ -432,14 +433,14 @@ pub fn chosen_on_phone(
     chosen: &std::collections::HashSet<PathBuf>,
 ) -> Result<Vec<OnPhone>, String> {
     let sums = backup::read_sums(folder);
-    Ok(backup::saved_files(folder, None)?
+    Ok(restore::saved_files(folder, None)?
         .0
         .into_iter()
         .filter(|j| chosen.contains(&j.local))
         .map(|j| {
             // The phone holds the file itself, so a sealed copy is opened and hashed again.
-            let sum = if backup::is_sealed(&j.local) {
-                backup::plain_sha256(&j.local)
+            let sum = if store::is_sealed(&j.local) {
+                store::plain_sha256(&j.local)
                     .map(|h| h.iter().map(|b| format!("{b:02x}")).collect())
                     .unwrap_or_default()
             } else {
@@ -509,11 +510,11 @@ fn local_copy_matches(file: &OnPhone) -> bool {
     }
     // A copy sealed with the backup's password is checked by the file inside it.
     if !fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && backup::plain_size(path, m.len()) == Some(*size))
+        .is_ok_and(|m| m.is_file() && store::plain_size(path, m.len()) == Some(*size))
     {
         return false;
     }
-    backup::plain_sha256(path).is_ok_and(|digest| {
+    store::plain_sha256(path).is_ok_and(|digest| {
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         hex.eq_ignore_ascii_case(sum)
     })
@@ -528,7 +529,7 @@ fn safe_to_delete(path: &str) -> bool {
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
 /// then same SHA-256), and how many it does not.
 pub fn match_on_phone(serial: &str, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>, usize), String> {
-    if !backup::connected(serial) {
+    if !phone::connected(serial) {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
     }
     let paths: Vec<&str> = wanted
@@ -538,10 +539,10 @@ pub fn match_on_phone(serial: &str, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>,
         .collect();
     let sized = same_size(
         wanted,
-        &backup::shell_each(serial, "stat -c '%s %n'", &paths),
+        &phone::shell_each(serial, "stat -c '%s %n'", &paths),
     );
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let mut found = same_sum(&sized, &backup::shell_each(serial, "sha256sum", &paths));
+    let mut found = same_sum(&sized, &phone::shell_each(serial, "sha256sum", &paths));
     found.retain(local_copy_matches);
     let left = wanted.len() - found.len();
     Ok((found, left))
@@ -554,14 +555,14 @@ pub fn delete_from_phone(serial: &str, confirmed: &[OnPhone]) -> Result<String, 
     // Recheck the actual PC copy again after the phone check. A saved digest is not a copy.
     matched.retain(local_copy_matches);
     let paths: Vec<&str> = matched.iter().map(|(p, ..)| p.as_str()).collect();
-    backup::shell_each(serial, "rm -f", &paths);
+    phone::shell_each(serial, "rm -f", &paths);
     let still: std::collections::HashSet<String> =
-        backup::shell_each(serial, "stat -c '%n'", &paths)
+        phone::shell_each(serial, "stat -c '%n'", &paths)
             .lines()
             .map(String::from)
             .collect();
     // A gone phone answers `stat` with nothing, which would look like every file was deleted.
-    if !backup::connected(serial) {
+    if !phone::connected(serial) {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
     }
     let gone: Vec<&OnPhone> = matched
@@ -569,7 +570,7 @@ pub fn delete_from_phone(serial: &str, confirmed: &[OnPhone]) -> Result<String, 
         .filter(|(p, ..)| !still.contains(p))
         .collect();
     if !gone.is_empty() {
-        backup::shell_each(
+        phone::shell_each(
             serial,
             "content call --uri content://media --method scan_volume --arg",
             &["external_primary"],
@@ -730,17 +731,17 @@ mod tests {
         let f = std::env::temp_dir().join(format!("pb-merge-vcf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&f);
         fs::create_dir_all(f.join("data")).unwrap();
-        backup::set_password(&f, "pw", backup::Scope::Data).unwrap();
+        password::set_password(&f, "pw", password::Scope::Data).unwrap();
         let card = "BEGIN:VCARD\nVERSION:3.0\nFN:Ann\nTEL:+15550100\nEND:VCARD\n";
-        backup::write_file(&f, &f.join("data/contacts.vcf"), card.repeat(2).as_bytes()).unwrap();
+        store::write_file(&f, &f.join("data/contacts.vcf"), card.repeat(2).as_bytes()).unwrap();
         let said = merge_contacts(&f).unwrap();
         assert!(said.starts_with("Merged 2 contacts into 1"), "{said}");
         let out = f.join("data").join(MERGED);
         assert!(!out.exists());
-        assert!(backup::read_text(&out).unwrap().contains("FN:Ann"));
+        assert!(store::read_text(&out).unwrap().contains("FN:Ann"));
         assert!(unmerge_contacts(&f).unwrap().starts_with("Removed"));
-        assert!(backup::stored(&out).is_none());
-        backup::forget(&f);
+        assert!(store::stored(&out).is_none());
+        password::forget(&f);
         assert!(merge_contacts(&f).unwrap_err().contains("password"));
         let _ = fs::remove_dir_all(&f);
     }
@@ -790,8 +791,8 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Dan\r\nEMAIL: \r\nEND:VCARD\r\n";
             )
             .unwrap();
         }
-        backup::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
-        let pushed = backup::adb()
+        phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
+        let pushed = phone::adb()
             .args(["-s", &serial, "push"])
             .arg(&free)
             .arg("/sdcard/E2E/")
@@ -800,7 +801,7 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Dan\r\nEMAIL: \r\nEND:VCARD\r\n";
         assert!(pushed.status.success(), "{pushed:?}");
         // A backup copy of the same size but other contents: that phone file must stay.
         fs::write(free.join("-dash.txt"), "SAME\n").unwrap();
-        let chosen: std::collections::HashSet<PathBuf> = backup::backup_files(&dir, None)
+        let chosen: std::collections::HashSet<PathBuf> = restore::backup_files(&dir, None)
             .unwrap()
             .into_iter()
             .map(|(p, ..)| p)
@@ -813,8 +814,8 @@ BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Dan\r\nEMAIL: \r\nEND:VCARD\r\n";
         let msg = delete_from_phone(&serial, &matched).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert!(msg.starts_with("Deleted 4 files"), "{msg}");
-        let on_phone = backup::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);
-        backup::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
+        let on_phone = phone::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);
+        phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
         assert_eq!(on_phone.trim(), "/sdcard/E2E/free/-dash.txt");
     }
 

@@ -17,17 +17,25 @@ use zeroize::Zeroizing;
 
 /// The name ending of a protected file.
 pub const EXT: &str = "pbenc";
+
 const MAGIC: &[u8; 4] = b"PBE1";
+
 const ID: usize = 32;
+
 /// Bytes before the first chunk: magic and file id.
 pub const HEAD: u64 = (MAGIC.len() + ID) as u64;
+
 const CHUNK: usize = 1 << 20;
+
 const TAG: usize = 16;
+
 const FILE_INFO: &[u8] = b"phone-backup file key v1";
 
 /// Argon2id settings: 64 MiB of memory, 3 passes, 1 lane.
 pub const ARGON_M: u32 = 64 * 1024;
+
 pub const ARGON_T: u32 = 3;
+
 pub const ARGON_P: u32 = 1;
 
 /// The key every file of one backup is sealed with. Wiped from memory when dropped.
@@ -40,11 +48,11 @@ impl Key {
         Key(Zeroizing::new(random()))
     }
 
-    pub(super) fn bytes(&self) -> &[u8; 32] {
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    pub(super) fn from_bytes(b: [u8; 32]) -> Key {
+    pub(crate) fn from_bytes(b: [u8; 32]) -> Key {
         Key(Zeroizing::new(b))
     }
 }

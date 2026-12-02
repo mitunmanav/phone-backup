@@ -1,0 +1,290 @@
+//! Spotting connected phones and reading their state, form and battery.
+
+use crate::phone::adb::{adb, listed_id, logged};
+use crate::phone::setup::windows_tool;
+use crate::phone::{Form, Phone};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Phones on ADB; if none, phones in "File transfer" (MTP) mode.
+pub fn detect() -> Vec<Phone> {
+    let out = logged(adb().args(["devices", "-l"]));
+    let mut phones = out
+        .map(|o| parse_adb_devices(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    // One phone on both USB and Wi-Fi is listed twice; keep the faster USB entry.
+    if phones
+        .iter()
+        .filter(|p| matches!(p, Phone::Adb { .. }))
+        .count()
+        > 1
+    {
+        phones.sort_by_key(|p| matches!(p, Phone::Adb { wifi: true, .. }));
+        let mut seen = std::collections::HashSet::new();
+        phones.retain(|p| match p {
+            Phone::Adb { serial, .. } => seen.insert(listed_id(serial)),
+            _ => true,
+        });
+    }
+    for p in &mut phones {
+        if let Phone::Adb {
+            serial,
+            battery,
+            level,
+            form,
+            ..
+        } = p
+        {
+            let out = phone_state(serial);
+            *battery = low_battery(&out);
+            *level = battery_level(&out);
+            *form = device_form(out.lines().last().unwrap_or(""));
+        }
+    }
+    if !phones.is_empty() {
+        return phones;
+    }
+    let mtp: Vec<Phone> = mtp_rs::mtp::MtpDevice::list_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| !NOT_PHONES.contains(&d.vendor_id))
+        .map(|d| Phone::Mtp {
+            name: d
+                .product
+                .or(d.manufacturer)
+                .unwrap_or_else(|| "Phone".into()),
+        })
+        .collect();
+    if !mtp.is_empty() {
+        return mtp;
+    }
+    if usb_problem() {
+        vec![Phone::UsbFailed]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Answers that change slowly, kept for a while so the phone list, which looks every 2 seconds,
+/// does not start a program on the phone or computer each time.
+pub(crate) struct Kept<T> {
+    at: Instant,
+    value: T,
+}
+
+pub(crate) fn kept<K: Ord + Clone, T: Clone>(
+    store: &Mutex<BTreeMap<K, Kept<T>>>,
+    key: &K,
+    for_secs: u64,
+    fetch: impl FnOnce() -> T,
+) -> T {
+    if let Some(k) = store.lock().unwrap_or_else(|e| e.into_inner()).get(key)
+        && k.at.elapsed().as_secs() < for_secs
+    {
+        return k.value.clone();
+    }
+    let value = fetch();
+    let at = Instant::now();
+    store.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key.clone(),
+        Kept {
+            at,
+            value: value.clone(),
+        },
+    );
+    value
+}
+
+/// The battery and the kind of device, as `dumpsys battery` and getprop print them. Read again
+/// every 20 seconds: the battery warning does not need to be quicker than that.
+fn phone_state(serial: &str) -> String {
+    static STATE: Mutex<BTreeMap<String, Kept<String>>> = Mutex::new(BTreeMap::new());
+    kept(&STATE, &serial.to_string(), 20, || {
+        // Not stoppable like `shell`, for the same reason as phone_id.
+        let out = logged(adb().args([
+            "-s",
+            serial,
+            "shell",
+            "dumpsys battery; getprop ro.build.characteristics",
+        ]))
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+        String::from_utf8_lossy(&out).into_owned()
+    })
+}
+
+/// Whether Windows could not use some USB device, asked every 10 seconds at most: pnputil is
+/// slow to start, and it only matters while no phone shows up at all.
+fn usb_problem() -> bool {
+    static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
+    kept(&SEEN, &(), 10, || {
+        let problems =
+            logged(windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]))
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+        usb_failed(&String::from_utf8_lossy(&problems))
+    })
+}
+
+/// In pnputil's list of devices with a problem: a USB device Windows could not read (it gets a
+/// made-up maker number of 0000), or one whose file transfer driver would not start (class WPD).
+/// Only these values stay the same in every Windows language; the labels beside them do not.
+fn usb_failed(pnputil: &str) -> bool {
+    pnputil.replace('\r', "").split("\n\n").any(|device| {
+        device.contains(r"USB\VID_0000&PID_")
+            || device.contains(r"USB\VID_") && device.lines().any(|l| l.ends_with(" WPD"))
+    })
+}
+
+/// USB makers of cameras and watches, which speak the same file protocol as phones.
+// shortcut: a list of makers that sell no Android phones; add one when its device shows up as a phone.
+const NOT_PHONES: [u16; 8] = [
+    0x04a9, // Canon
+    0x04b0, // Nikon
+    0x04cb, // Fujifilm
+    0x054c, // Sony cameras (Xperia phones use 0x0fce)
+    0x07b4, // Olympus, OM System
+    0x091e, // Garmin
+    0x25fb, // Pentax, Ricoh
+    0x2672, // GoPro
+];
+
+fn parse_adb_devices(text: &str) -> Vec<Phone> {
+    let mut phones = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut words = line.split_whitespace();
+        let (Some(serial), Some(state)) = (words.next(), words.next()) else {
+            continue;
+        };
+        match state {
+            "device" => {
+                let model = words
+                    .find_map(|w| w.strip_prefix("model:"))
+                    .unwrap_or(serial)
+                    .replace('_', " ");
+                let wifi = serial.contains(':') || serial.contains("._adb-tls-connect");
+                phones.push(Phone::Adb {
+                    serial: serial.into(),
+                    model,
+                    wifi,
+                    battery: None,
+                    level: None,
+                    form: Form::Phone,
+                });
+            }
+            // "authorizing" is the moment the Allow prompt is on screen.
+            "unauthorized" | "authorizing" => phones.push(Phone::Unauthorized),
+            _ => {}
+        }
+    }
+    phones
+}
+
+/// TV or watch from `ro.build.characteristics` (such as "nosdcard,watch"); anything else is a phone.
+fn device_form(characteristics: &str) -> Form {
+    let tags: Vec<&str> = characteristics.trim().split(',').collect();
+    if tags.contains(&"tv") {
+        Form::Tv
+    } else if tags.contains(&"watch") {
+        Form::Watch
+    } else {
+        Form::Phone
+    }
+}
+
+/// The level from `dumpsys battery`.
+fn battery_level(dumpsys: &str) -> Option<u8> {
+    dumpsys
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("level: ")?.parse().ok())
+}
+
+/// The level from `dumpsys battery` when it is under 20% and no charger (AC, USB, wireless,
+/// dock) is powering the phone.
+fn low_battery(dumpsys: &str) -> Option<u8> {
+    let mut level = None;
+    for line in dumpsys.lines().map(str::trim) {
+        if line.ends_with("powered: true") {
+            return None;
+        }
+        if let Some(l) = line.strip_prefix("level: ") {
+            level = l.parse().ok();
+        }
+    }
+    level.filter(|l| *l < 20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_adb_devices() {
+        let text = "List of devices attached\n\
+            emulator-5554  device product:sdk model:Pixel_8 device:emu transport_id:1\n\
+            adb-R58M-x._adb-tls-connect._tcp device product:p model:SM_G991B transport_id:2\n\
+            R58M  unauthorized usb:1-1 transport_id:3\n\
+            ZX1  offline\n\
+            ZX2  authorizing transport_id:4\n";
+        let phones = parse_adb_devices(text);
+        assert!(
+            phones[0]
+                == Phone::Adb {
+                    serial: "emulator-5554".into(),
+                    model: "Pixel 8".into(),
+                    wifi: false,
+                    battery: None,
+                    level: None,
+                    form: Form::Phone,
+                }
+        );
+        assert!(matches!(&phones[1], Phone::Adb { wifi: true, model, .. } if model == "SM G991B"));
+        assert!(phones[2] == Phone::Unauthorized);
+        assert!(phones[3] == Phone::Unauthorized);
+        assert_eq!(phones.len(), 4);
+    }
+
+    #[test]
+    fn tells_tvs_and_watches_from_phones() {
+        assert!(device_form("tv\n") == Form::Tv);
+        assert!(device_form("nosdcard,watch") == Form::Watch);
+        assert!(device_form("default") == Form::Phone);
+        assert!(device_form("") == Form::Phone);
+    }
+
+    #[test]
+    fn spots_a_usb_device_windows_could_not_read() {
+        let device = |id: &str, class: &str| {
+            format!(
+                "Instance ID:    {id}\r\nClass Name:     {class}\r\nStatus:     Problem\r\n\r\n"
+            )
+        };
+        let unread = device(r"USB\VID_0000&PID_0002\5&2d7e1a2c&0&3", "USB");
+        let file_transfer = device(r"USB\VID_22B8&PID_2E82\ABC123", "WPD");
+        let camera = device(r"USB\VID_30C9&PID_00C2&MI_00\6&1234ABCD", "Camera");
+        let other_bus = device(r"PCI\VEN_0000&DEV_0002\1", "WPD");
+        assert!(usb_failed(&unread));
+        assert!(usb_failed(&file_transfer));
+        assert!(!usb_failed(&camera));
+        assert!(!usb_failed(&other_bus));
+        // The class of one device must not count for the USB ID of another.
+        assert!(!usb_failed(&(camera + &other_bus)));
+        assert!(!usb_failed("No devices were found on the system.\r\n"));
+    }
+
+    #[test]
+    fn warns_only_on_low_battery_without_charger() {
+        let dump = |level: u8, usb: bool| {
+            format!(
+                "Current Battery Service state:\n  AC powered: false\n  USB powered: {usb}\n  Wireless powered: false\n  level: {level}\n"
+            )
+        };
+        assert_eq!(low_battery(&dump(12, false)), Some(12));
+        assert_eq!(low_battery(&dump(12, true)), None);
+        assert_eq!(low_battery(&dump(20, false)), None);
+        assert_eq!(low_battery(""), None);
+        assert_eq!(battery_level(&dump(82, true)), Some(82));
+        assert_eq!(battery_level(""), None);
+    }
+}

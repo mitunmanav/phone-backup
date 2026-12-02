@@ -6,13 +6,19 @@ mod jobs;
 mod sound;
 mod ui;
 
-use backup::{FLAGS, KINDS, Msg, Phone, Pick, Summary, Tally, count, files, or_list, size};
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, Rect, RichText, Stroke, StrokeKind,
     TextStyle, vec2,
 };
 use fixture::*;
-use phone_backup::{backup, export, tools};
+use phone_backup::backup::{KINDS, Pick, Summary, Tally};
+use phone_backup::job::Msg;
+use phone_backup::phone::Phone;
+use phone_backup::restore::FLAGS;
+use phone_backup::words::{count, files, or_list, size};
+use phone_backup::{
+    backup, disk, export, job, library, password, phone, restore, store, tools, words,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +72,7 @@ fn main() -> eframe::Result {
     )
 }
 
-/// The files in a backup: path, size and time, from `backup::backup_files`.
+/// The files in a backup: path, size and time, from `restore::backup_files`.
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 /// What `backup::measure` found: every file and its size, and the size of the apps.
 type Measured = (Vec<(String, u64)>, u64);
@@ -127,7 +133,7 @@ enum PwStep {
     Remove,
     /// Chosen in the menu: finish a change that was stopped, protect this much, lock now.
     Finish,
-    Scope(backup::Scope),
+    Scope(password::Scope),
     Lock,
     NewRecovery,
 }
@@ -161,7 +167,7 @@ enum Ask {
     /// The backup, and how many older versions go with it.
     Delete(PathBuf, usize),
     /// A backup's older versions, newest first, and the one ticked (None: the latest).
-    History(PathBuf, Vec<backup::Run>, Option<String>),
+    History(PathBuf, Vec<library::Run>, Option<String>),
     /// The folder, the name being typed, and why the last try was refused.
     Rename(PathBuf, String, Option<String>),
     /// The backup to copy from, and the one chosen to copy into.
@@ -280,13 +286,13 @@ struct App {
     checking: Option<Plan>,
     /// The last check and what it found. Restore now is offered only while the choices still match.
     preview: Option<(Plan, Result<String, String>)>,
-    backups: Vec<backup::Saved>,
+    backups: Vec<library::Saved>,
     /// The folder `backups` was read from.
     scanned: PathBuf,
     chosen: Option<PathBuf>,
     restore_files: bool,
     restore_apps: bool,
-    /// Which of `backup::PERSONAL` to restore.
+    /// Which of `restore::PERSONAL` to restore.
     restore_personal: [bool; 4],
     /// Files chosen in the picker for one backup folder: (folder, chosen, files it holds).
     only: Option<(PathBuf, Arc<HashSet<PathBuf>>, usize)>,
@@ -339,7 +345,7 @@ struct App {
 }
 
 /// A restore's choices: phone serial, backup folder, files, apps, the chosen files (None: all),
-/// and which of `backup::PERSONAL` to put back.
+/// and which of `restore::PERSONAL` to put back.
 type Plan = (
     String,
     PathBuf,
@@ -483,7 +489,7 @@ impl App {
                 let mut last = None;
                 loop {
                     if !busy.load(Ordering::Relaxed) {
-                        let seen = (backup::detect(), backup::adb_installed());
+                        let seen = (phone::detect(), phone::adb_installed());
                         if last.as_ref() != Some(&seen) {
                             if tx.send(Msg::Phones(seen.0.clone())).is_err() {
                                 break;
@@ -677,12 +683,12 @@ impl App {
                         let b = app.backups.first().map(|b| b.path.clone());
                         app.choose(b.clone());
                         let run =
-                            |name: &str, how: &str, added: usize, replaced: usize| backup::Run {
+                            |name: &str, how: &str, added: usize, replaced: usize| library::Run {
                                 name: name.into(),
                                 how: how.into(),
                                 added: vec![(String::new(), 0); added],
                                 replaced: vec![
-                                    backup::Replaced {
+                                    library::Replaced {
                                         path: String::new(),
                                         size: 0,
                                         sum: None,
@@ -751,7 +757,7 @@ impl App {
                     "wifi" => {
                         app.wifi_open = true;
                         app.qr = qrcodegen::QrCode::encode_text(
-                            &backup::qr_code().2,
+                            &phone::qr_code().2,
                             qrcodegen::QrCodeEcc::Medium,
                         )
                         .ok();
@@ -759,7 +765,7 @@ impl App {
                     "choose" => app.choosing = true,
                     "stopask" => (app.confirm_close, app.stop_only) = (true, true),
                     "paused" => {
-                        backup::PAUSE.store(true, Ordering::Relaxed);
+                        job::PAUSE.store(true, Ordering::Relaxed);
                         app.paused_at = Some(Instant::now());
                     }
                     "stoptool" => (app.tool_busy, app.stop_tool) = (Some("dupes"), true),
@@ -919,7 +925,7 @@ impl eframe::App for App {
                 Msg::Phones(_) if self.fixture != Fixture::Real => {}
                 Msg::Phones(p) => {
                     self.phones = Some(p);
-                    self.adb_ok = backup::adb_installed();
+                    self.adb_ok = phone::adb_installed();
                 }
                 Msg::Status(s) => {
                     self.status = s;
@@ -952,7 +958,7 @@ impl eframe::App for App {
                 }
                 Msg::GotAdb(r) => {
                     self.adb_working = false;
-                    self.adb_ok = backup::adb_installed();
+                    self.adb_ok = phone::adb_installed();
                     self.adb_err = r.err();
                 }
                 Msg::Update(r) => {
@@ -1137,7 +1143,7 @@ impl eframe::App for App {
                 ui.add(egui::Label::new(body).wrap());
             }) {
                 if yes {
-                    backup::STOP.store(true, Ordering::Relaxed);
+                    job::STOP.store(true, Ordering::Relaxed);
                     self.closing = !self.stop_only;
                 }
                 self.confirm_close = false;
@@ -1193,8 +1199,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // Unlocked backup keys are wiped from memory, and opened copies of sealed files deleted.
-        backup::forget_keys();
-        backup::remove_open_copies();
+        password::forget_keys();
+        store::remove_open_copies();
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -1258,8 +1264,8 @@ mod tests {
 
     #[test]
     fn words_for_counts_and_ages() {
-        assert_eq!(super::backup::were(1), "was");
-        assert_eq!(super::backup::were(2), "were");
+        assert_eq!(super::words::were(1), "was");
+        assert_eq!(super::words::were(2), "were");
         assert_eq!(super::or_list(&["call history".into()]), "call history");
         assert_eq!(
             super::or_list(&["call history".into(), "messages".into()]),

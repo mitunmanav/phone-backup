@@ -3,12 +3,20 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
-use super::*;
+use crate::backup::{read_sums, rel, sha256};
+use crate::job::{Msg, stopped};
+use crate::password::{Scope, crypt, key, lock_of};
+use crate::store::{protects, stored};
+use crate::words::{count, files};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// The folder inside a backup that holds older versions.
 pub const HISTORY: &str = "history";
+
 const RUN: &str = "run.json";
 
 /// A file a run replaced: its path inside the backup, and the size and SHA-256 of the copy
@@ -248,11 +256,7 @@ pub fn file_as_of(root: &Path, version: Option<&str>, path: &str) -> Option<Path
 /// Rewrites every run's file names with `name` (a sealed file's name changes when its
 /// backup's password is turned on or off). A replaced copy whose name changed, or that is in
 /// `fresh` (rewritten), gets the SHA-256 of its new bytes.
-pub(super) fn rename_in_runs(
-    root: &Path,
-    name: &dyn Fn(&Path, &str) -> String,
-    fresh: &HashSet<PathBuf>,
-) {
+pub fn rename_in_runs(root: &Path, name: &dyn Fn(&Path, &str) -> String, fresh: &HashSet<PathBuf>) {
     for mut run in runs(root) {
         let dir = root.join(HISTORY).join(&run.name);
         let before = run.clone();
@@ -277,7 +281,7 @@ pub(super) fn rename_in_runs(
 
 /// Records one run while it happens. Dropping it saves `run.json`, so a stopped or failed run
 /// still lists the copies it moved aside.
-pub(super) struct Recorder {
+pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
     /// The backup's checksums from before the run, for the sums of replaced copies.
@@ -288,7 +292,7 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn start(root: &Path, how: &str) -> Recorder {
+    pub(crate) fn start(root: &Path, how: &str) -> Recorder {
         let when = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -319,7 +323,7 @@ impl Recorder {
 
     /// Moves the copy at `path` aside before a new one takes its place. Same disk, so instant.
     /// Fails, leaving the file where it is, when it cannot be moved; then it must not be replaced.
-    pub(super) fn keep_old(&self, path: &Path) -> std::io::Result<()> {
+    pub(crate) fn keep_old(&self, path: &Path) -> std::io::Result<()> {
         let Ok(meta) = fs::metadata(path) else {
             return Ok(());
         };
@@ -343,13 +347,13 @@ impl Recorder {
     }
 
     /// The key to seal the file at `path` with, when the backup's password protects it.
-    pub(super) fn seal_for(&self, path: &Path) -> Option<&crypt::Key> {
+    pub(crate) fn seal_for(&self, path: &Path) -> Option<&crypt::Key> {
         let (key, scope) = self.seal.as_ref()?;
         protects(*scope, &rel(&self.root, path)).then_some(key)
     }
 
     /// Notes a file that is new in the backup.
-    pub(super) fn added(&self, path: &Path, size: u64) {
+    pub(crate) fn added(&self, path: &Path, size: u64) {
         self.run
             .borrow_mut()
             .added
@@ -358,14 +362,14 @@ impl Recorder {
 
     /// Notes files the phone no longer has (paths inside the backup). Ones an earlier run
     /// already noted are left out, so each run lists only what went since.
-    pub(super) fn gone(&self, mut paths: Vec<String>) {
+    pub(crate) fn gone(&self, mut paths: Vec<String>) {
         let before: HashSet<String> = runs(&self.root).into_iter().flat_map(|r| r.gone).collect();
         paths.retain(|p| !before.contains(p));
         self.run.borrow_mut().gone = paths;
     }
 
     /// The run ended as asked.
-    pub(super) fn finish(self) {
+    pub(crate) fn finish(self) {
         self.run.borrow_mut().finished = true;
     }
 }
@@ -391,7 +395,7 @@ impl Drop for Recorder {
 
 /// Paths in the backup's storage folders (and `apps` with `apps`) that a run did not list:
 /// the phone no longer has them. `listed` holds the run's files, with full paths.
-pub(super) fn gone_from(
+pub fn gone_from(
     root: &Path,
     sums: &BTreeMap<String, String>,
     tops: &[String],
@@ -437,7 +441,7 @@ pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<us
 
 /// Re-hashes every replaced copy kept in history. Returns (files checked, problems in words,
 /// one line per version that has any).
-pub(super) fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>) {
+pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>) {
     let runs = runs(root);
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
     let (mut checked, mut lines) = (0, Vec::new());
@@ -500,7 +504,7 @@ fn stamp_now() -> String {
 
 /// Unix seconds as "2026-11-10_143205" (UTC).
 #[cfg_attr(windows, allow(dead_code))]
-pub(super) fn stamp(secs: i64) -> String {
+pub(crate) fn stamp(secs: i64) -> String {
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's days-to-civil.
     let z = days + 719_468;
@@ -523,6 +527,9 @@ pub(super) fn stamp(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::{keep_data, update_sums};
+    use crate::password::{forget, set_password};
+    use crate::store::read_text;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pb-history-{name}-{}", std::process::id()));

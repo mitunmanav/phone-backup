@@ -67,8 +67,8 @@ impl App {
             _ => None,
         });
         match form {
-            Some(backup::Form::Tv) => ("\u{E7F4}", size * 0.63),
-            Some(backup::Form::Watch) => ("\u{E917}", size * 0.67),
+            Some(phone::Form::Tv) => ("\u{E7F4}", size * 0.63),
+            Some(phone::Form::Watch) => ("\u{E917}", size * 0.67),
             _ => ("\u{E8EA}", size),
         }
     }
@@ -133,7 +133,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             // Only while adb is missing: once found, checking again would show no change.
             if !self.adb_ok && quiet(ui, t, "Check again", true).clicked() {
-                self.adb_ok = backup::adb_installed();
+                self.adb_ok = phone::adb_installed();
             }
             if quiet(ui, t, "Connect over Wi-Fi…", !busy)
                 .on_disabled_hover_text("Wait for the job to finish.")
@@ -189,7 +189,7 @@ impl App {
                 thread::spawn(move || {
                     let r = backup::phone_report(&serial, &path);
                     if r.is_ok() {
-                        let _ = backup::explorer().arg(&path).spawn();
+                        let _ = phone::explorer().arg(&path).spawn();
                     }
                     let _ = tx.send(Msg::PhoneReport(r));
                     ctx.request_repaint();
@@ -223,7 +223,7 @@ impl App {
             self.adb_err = None;
             let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
             thread::spawn(move || {
-                let _ = tx.send(Msg::GotAdb(backup::get_adb()));
+                let _ = tx.send(Msg::GotAdb(phone::get_adb()));
                 ctx.request_repaint();
             });
         }

@@ -4,7 +4,18 @@
 //! each file is encrypted with WinZip AES-256, which 7-Zip reads. Photos, videos and other
 //! files that are already compressed are stored as they are; text is compressed.
 
-use super::*;
+use crate::backup::{CHECKSUMS, rel};
+use crate::disk::safe_name;
+use crate::job::LOCKED;
+use crate::library::history::stamp;
+use crate::password::{
+    LOCK, Scope, crypt, key, lock_of, make_recovery, protect, relist, set_password,
+};
+use crate::store::{is_sealed, plain_path, plain_size};
+use crate::words::{count, files, size};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Says what the archive was made from, so opening it can protect the backup again.
 const MARK: &str = "phone-backup-archive.json";
@@ -354,7 +365,7 @@ pub fn open_archive(
         }
     };
     // The archive's files are plain; the lists still name sealed copies.
-    super::protect::relist(&folder);
+    relist(&folder);
     let mut said = format!("Unpacked {} into {}.", files(n), folder.display());
     let scope = match mark.as_ref().and_then(|m| m["scope"].as_str()) {
         Some("data") => Some(Scope::Data),
@@ -364,7 +375,7 @@ pub fn open_archive(
     let mut recovery = None;
     if let (Some(scope), Some(pw)) = (scope, password.filter(|p| !p.is_empty())) {
         set_password(&folder, pw, scope)?;
-        super::protect::protect(&folder, &|_| {})?;
+        protect(&folder, &|_| {})?;
         recovery = make_recovery(&folder).ok();
         said += " It has the archive's password, as the backup it came from had one.";
     }
@@ -393,6 +404,9 @@ fn secs_of(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::{REPORT, update_sums, verify};
+    use crate::password::{forget, unlock};
+    use crate::store::read_text;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pb-zip-{name}-{}", std::process::id()));
@@ -448,7 +462,7 @@ mod tests {
         let (root, out) = (temp("sealed-src"), temp("sealed-out"));
         backup(&root);
         set_password(&root, "backup pw", Scope::Data).unwrap();
-        super::super::protect::protect(&root, &|_| {}).unwrap();
+        protect(&root, &|_| {}).unwrap();
         let zip = out.join("Locked.zip");
         assert!(save_archive(&root, &zip, None, &|_| {}, &|| false).is_err());
         assert!(!zip.exists());

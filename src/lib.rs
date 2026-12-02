@@ -2,5 +2,13 @@
 //! protection, exports and the Tools page's jobs. The window program in `src/app` is built on it.
 
 pub mod backup;
+pub mod disk;
 pub mod export;
+pub mod job;
+pub mod library;
+pub mod password;
+pub mod phone;
+pub mod restore;
+pub mod store;
 pub mod tools;
+pub mod words;

@@ -2,10 +2,16 @@
 //! helper app. Nothing on the phone is changed or removed; only what it lacks is added.
 //! See docs/plans/01-personal-data-restore.md.
 
-use super::*;
 use crate::export::{EVENT_KEYS, mms_files, mms_tables, number_key, rows};
+use crate::job::{Msg, hold, stopped};
+use crate::phone::{adb, connected, helper, run, shell_each};
+use crate::words::{count, were};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// What can come back, in the order the Restore page shows it.
 pub const PERSONAL: [&str; 4] = ["Contacts", "Call history", "Calendar", "Messages"];
@@ -37,7 +43,7 @@ pub fn has_personal(folder: &Path) -> [bool; 4] {
 }
 
 /// The saved items of one helper kind, in the shape the helper adds them.
-pub(super) fn saved_items(folder: &Path, kind: &str) -> Vec<Value> {
+fn saved_items(folder: &Path, kind: &str) -> Vec<Value> {
     let data = folder.join("data");
     let read = |name: &str| fs::read_to_string(data.join(name)).ok();
     // The helper's JSON holds every field; backups from before it, or from phones that refused
@@ -113,7 +119,7 @@ const CONTACT_KINDS: [&str; 12] = [
 
 /// Contact data rows, one per detail, as one item per contact: {"name", "rows": [{"mimetype",
 /// "data1"…}]}. Linked copies of a contact become one, each detail once.
-pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
+fn contacts(data_rows: &[Value]) -> Vec<Value> {
     type Details = Vec<Map<String, Value>>;
     let mut order = Vec::new();
     let mut by_id: HashMap<&str, (String, Details)> = HashMap::new();
@@ -168,7 +174,7 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
 /// Picture messages from mms.txt: {"date", "msg_box", "sub", "addresses": [{"address",
 /// "type"}], "parts": [{"ct", "cl", "text", "file"}]}. "file" names the attachment in data/mms;
 /// a part whose file was not saved is left out.
-pub(super) fn mms_items(folder: &Path, text: &str) -> Vec<Value> {
+fn mms_items(folder: &Path, text: &str) -> Vec<Value> {
     let Some((list, parts, addresses)) = mms_tables(text) else {
         return Vec::new();
     };
@@ -215,7 +221,7 @@ fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
 
 /// What makes an item the same as one already on the phone. The phone's own items give the same
 /// key, so restoring twice adds nothing twice.
-pub(super) fn record_key(kind: &str, item: &Value) -> String {
+fn record_key(kind: &str, item: &Value) -> String {
     let s = |k| str_of(item, k);
     match kind {
         "contacts" => {
@@ -287,11 +293,7 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
 
 /// How many different items `saved` holds (the same item saved twice counts once), and those the
 /// phone does not have yet, each once.
-pub(super) fn missing<'a>(
-    kind: &str,
-    saved: &'a [Value],
-    on_phone: &[Value],
-) -> (usize, Vec<&'a Value>) {
+fn missing<'a>(kind: &str, saved: &'a [Value], on_phone: &[Value]) -> (usize, Vec<&'a Value>) {
     let on_phone: HashSet<String> = on_phone.iter().map(|i| record_key(kind, i)).collect();
     let mut seen = HashSet::new();
     let mut new = Vec::new();
@@ -308,14 +310,7 @@ pub(super) fn missing<'a>(
 /// One kind's line in the check or the report: of `saved` different items, `new` were not on the
 /// phone; of those, `added` were added and `failed` could not be. The rest of `new` was not
 /// reached, after a Stop or a lost connection.
-pub(super) fn line(
-    name: &str,
-    saved: usize,
-    new: usize,
-    added: usize,
-    failed: usize,
-    check: bool,
-) -> String {
+fn line(name: &str, saved: usize, new: usize, added: usize, failed: usize, check: bool) -> String {
     let already = saved.saturating_sub(new);
     let are = if already == 1 { "is" } else { "are" };
     if check {
@@ -349,11 +344,12 @@ pub(super) fn line(
 }
 
 const DISCONNECTED_DATA: &str = "The phone was disconnected. What was added so far stays on the phone; plug it back in and restore again to add the rest.";
+
 const STOPPED_DATA: &str = "You stopped the restore. What was added so far stays on the phone; restore again to add the rest.";
 
 /// Adds the chosen `which` of `PERSONAL` from the backup in `folder` to the phone. With `check`,
 /// changes nothing and says what a restore would add. Also returns how many items failed.
-pub fn restore_personal(
+pub(crate) fn restore_personal(
     (serial, phone): (&str, &str),
     folder: &Path,
     which: [bool; 4],
@@ -595,6 +591,7 @@ fn push_attachments(serial: &str, folder: &Path, inbox: &str, items: &[&Value]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     const PHONE: &str = "vnd.android.cursor.item/phone_v2";
     const EMAIL: &str = "vnd.android.cursor.item/email_v2";

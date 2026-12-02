@@ -3,7 +3,16 @@
 //! file time, and only then is the old one deleted, so a stop or a crash loses nothing: running
 //! it again carries on where it ended.
 
-use super::*;
+use crate::backup::{read_sums, rel, sha256, write_sums};
+use crate::job::{LOCKED, Msg, stopped};
+use crate::library::rename_in_runs;
+use crate::password::crypt;
+use crate::password::lock::{Pending, Scope, drop_password, key, lock_of, locked, set_pending};
+use crate::store::{copy_plain, is_sealed, plain_path, protects};
+use crate::words::{count, files, were};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The other name of a backup file: `X` for `X.pbenc`, `X.pbenc` for `X`.
 fn other_name(rel: &str) -> String {
@@ -145,7 +154,7 @@ fn rename_lists(root: &Path, fresh: &HashSet<PathBuf>) {
 
 /// Points a backup's lists at its files as they are now and works out every sum again: for a
 /// backup unpacked from an archive, whose files are all plain.
-pub(super) fn relist(root: &Path) {
+pub fn relist(root: &Path) {
     let all: HashSet<PathBuf> = backup_files_all(root).into_iter().collect();
     rename_lists(root, &all);
 }
@@ -190,6 +199,11 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::{update_sums, verify};
+    use crate::library::{HISTORY, Recorder, file_as_of, runs};
+    use crate::password::lock::{forget, has_password, set_password, set_scope};
+    use crate::store::read_text;
+    use std::time::Duration;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pb-protect-{name}-{}", std::process::id()));

@@ -274,7 +274,7 @@ impl App {
                 } else {
                     self.adb_missing(ui, t);
                     if ui.button("Check again").clicked() {
-                        self.adb_ok = backup::adb_installed();
+                        self.adb_ok = phone::adb_installed();
                     }
                 }
             }

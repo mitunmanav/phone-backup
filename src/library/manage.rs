@@ -1,19 +1,15 @@
-use super::*;
+//! Renaming, deleting and merging saved backups.
 
-/// Total bytes of the files in a folder and the folders inside it.
-pub fn folder_size(path: &Path) -> u64 {
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        // DirEntry metadata does not follow links, so a link cannot loop the walk.
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => folder_size(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
-}
+use crate::backup::{CHECKSUMS, RENAMED, REPORT, RESTORE_REPORT, renamed, sums_lost, update_sums};
+use crate::disk::{recycle, safe_name, same_file, write_whole};
+use crate::job::{LOCKED, Msg, stopped};
+use crate::library::history::{HISTORY, runs};
+use crate::library::saved;
+use crate::password::{LOCK, Scope, lock_of, locked};
+use crate::store::{copy_plain, is_sealed, plain_path, plain_sha256, seal_in, stored};
+use crate::words::{count, files, were};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Gives a backup folder a new name in the same place. Returns its new path.
 pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
@@ -49,69 +45,6 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(format!("Moved {} to the Recycle Bin.", path.display()))
-}
-
-#[cfg(windows)]
-pub(super) fn recycle(path: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-        FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
-    };
-    // A list of paths that ends with two NULs.
-    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: from.as_ptr(),
-        fFlags: (FOF_ALLOWUNDO
-            | FOF_NOCONFIRMATION
-            | FOF_WANTNUKEWARNING
-            | FOF_SILENT
-            | FOF_NOERRORUI) as u16,
-        ..Default::default()
-    };
-    // SAFETY: `from` is double-NUL-terminated and outlives the call; the other pointers are null.
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if op.fAnyOperationsAborted != 0 {
-        Err("You chose to keep it, so the backup was not deleted.".into())
-    } else if code != 0 {
-        Err(format!(
-            "Windows could not delete {} (code {code}). Close any window showing files from it and try again.",
-            path.display()
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-pub(super) fn recycle(_: &Path) -> Result<(), String> {
-    Err("Deleting backups works on Windows only.".into())
-}
-
-/// True when both files hold the same bytes.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    use std::io::BufReader;
-    let (Ok(fa), Ok(fb)) = (fs::File::open(a), fs::File::open(b)) else {
-        return false;
-    };
-    if fa.metadata().map(|m| m.len()).ok() != fb.metadata().map(|m| m.len()).ok() {
-        return false;
-    }
-    let (mut ra, mut rb) = (BufReader::new(fa), BufReader::new(fb));
-    let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
-    loop {
-        let Ok(n) = ra.read(&mut ba) else {
-            return false;
-        };
-        // The sizes match, so the end of one file is the end of both.
-        if n == 0 {
-            return true;
-        }
-        if rb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
-            return false;
-        }
-    }
 }
 
 /// Copies every file of backup `from` into backup `into`. A file already there with the same
@@ -281,7 +214,152 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         );
     }
     if let Err(e) = sums {
-        msg += &format!(" {}", super::adb::sums_lost(&e));
+        msg += &format!(" {}", sums_lost(&e));
     }
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::folder_size;
+    use crate::password::{forget, set_password};
+    use crate::store::{read_file, write_file};
+
+    #[test]
+    fn merges_backups_without_overwriting() {
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-merge-test-{}", std::process::id()));
+        let (a, b) = (root.join("Old_A"), root.join("New_B"));
+        fs::create_dir_all(a.join("files/DCIM")).unwrap();
+        fs::create_dir_all(b.join("files/DCIM")).unwrap();
+        fs::write(a.join("files/DCIM/same.jpg"), "same").unwrap();
+        fs::write(b.join("files/DCIM/same.jpg"), "same").unwrap();
+        fs::write(a.join("files/DCIM/clash.jpg"), "from a").unwrap();
+        fs::write(b.join("files/DCIM/clash.jpg"), "from b").unwrap();
+        fs::write(a.join("files/DCIM/new.jpg"), "new").unwrap();
+        fs::write(a.join(REPORT), "a's report").unwrap();
+        fs::write(b.join(REPORT), "b's report").unwrap();
+        fs::write(a.join(CHECKSUMS), "a's sums").unwrap();
+        let msg = merge_backups(&a, &b, &|_| {}).unwrap();
+        // Running it again changes nothing: every file is now already there.
+        let again = merge_backups(&a, &b, &|_| {}).unwrap();
+        let read = |p: &str| fs::read_to_string(b.join(p)).unwrap();
+        let checks = (
+            read("files/DCIM/clash.jpg"),
+            read("files/DCIM/clash (2).jpg"),
+            read("files/DCIM/new.jpg"),
+            read(REPORT),
+            fs::read_to_string(a.join("files/DCIM/clash.jpg")).unwrap(),
+        );
+        // A's sums are not copied as a file; B's list gains the copied files.
+        let sums = (b.join("checksums (2).sha256").exists(), read(CHECKSUMS));
+        let refused = merge_backups(&a, &root, &|_| {});
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(checks.0, "from b");
+        assert_eq!(checks.1, "from a");
+        assert_eq!(checks.2, "new");
+        assert_eq!(checks.3, "b's report");
+        assert_eq!(checks.4, "from a");
+        assert!(!sums.0);
+        assert!(
+            sums.1.contains("new.jpg") && sums.1.contains("clash (2).jpg"),
+            "{}",
+            sums.1
+        );
+        assert!(
+            msg.starts_with("Copied 2 files. 1 file was already there."),
+            "{msg}"
+        );
+        assert!(again.starts_with("Copied 0 files. 3 files were"), "{again}");
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn copies_between_protected_backups_keep_files_protected() {
+        let root = std::env::temp_dir().join(format!("pb-merge-sealed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (a, b, plain) = (root.join("A_1"), root.join("B_2"), root.join("C_3"));
+        for d in [&a, &b, &plain] {
+            fs::create_dir_all(d.join("files")).unwrap();
+            fs::create_dir_all(d.join("data")).unwrap();
+        }
+        set_password(&a, "a", Scope::Data).unwrap();
+        set_password(&b, "b", Scope::Data).unwrap();
+        write_file(&a, &a.join("data/sms.txt"), b"from a").unwrap();
+        write_file(&b, &b.join("data/sms.txt"), b"from b").unwrap();
+        write_file(&a, &a.join("data/same.txt"), b"same").unwrap();
+        write_file(&b, &b.join("data/same.txt"), b"same").unwrap();
+        fs::write(a.join("files/x.jpg"), "photo").unwrap();
+        fs::write(plain.join("data/calls.txt"), "plain calls").unwrap();
+
+        // A protected backup never copies into one that would hold its data plain.
+        let refused = merge_backups(&a, &plain, &|_| {}).unwrap_err();
+        assert!(refused.contains("has a password"), "{refused}");
+        assert!(!plain.join("data/sms.txt").exists());
+
+        let msg = merge_backups(&a, &b, &|_| {}).unwrap();
+        assert!(msg.starts_with("Copied 2 files. 1 file was"), "{msg}");
+        // Sealed again with B's key, and kept apart from B's own sms.txt.
+        assert_eq!(read_file(&b.join("data/sms (2).txt")).unwrap(), b"from a");
+        assert_eq!(read_file(&b.join("data/sms.txt")).unwrap(), b"from b");
+        assert!(b.join("data/sms (2).txt.pbenc").exists());
+        assert_eq!(fs::read(b.join("files/x.jpg")).unwrap(), b"photo");
+        // B's password file is its own.
+        assert_ne!(
+            fs::read(a.join(LOCK)).unwrap(),
+            fs::read(b.join(LOCK)).unwrap()
+        );
+        // A plain backup's data is sealed when copied into a protected one.
+        merge_backups(&plain, &b, &|_| {}).unwrap();
+        assert!(b.join("data/calls.txt.pbenc").exists());
+        assert!(!b.join("data/calls.txt").exists());
+        assert_eq!(
+            read_file(&b.join("data/calls.txt")).unwrap(),
+            b"plain calls"
+        );
+
+        // A backup whose password was not entered asks for it first.
+        forget(&a);
+        let asked = std::cell::Cell::new(false);
+        let err = merge_backups(&a, &b, &|m| {
+            asked.set(asked.get() | matches!(m, Msg::Locked(_)))
+        })
+        .unwrap_err();
+        assert_eq!(err, LOCKED);
+        assert!(asked.get());
+        forget(&b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renames_and_deletes_backups() {
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-tidy-test-{}", std::process::id()));
+        let (a, b, other) = (
+            root.join("Pixel 8_A"),
+            root.join("Pixel 8_B"),
+            root.join("Notes"),
+        );
+        for d in [a.join("files"), b.join("files"), other.clone()] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(a.join("files/x.jpg"), "12345").unwrap();
+        fs::write(other.join("keep.txt"), "keep").unwrap();
+        let size = folder_size(&a);
+        let taken = rename_backup(&a, "Pixel 8_B");
+        let bad = rename_backup(&a, "Mum: old");
+        let moved = rename_backup(&a, " Mum's old phone ").unwrap();
+        let not_backup = delete_backup(&other);
+        let deleted = delete_backup(&moved);
+        let left = (moved.exists(), b.exists(), other.join("keep.txt").exists());
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(size, 5);
+        assert!(taken.is_err() && bad.is_err());
+        assert_eq!(moved, root.join("Mum's old phone"));
+        assert!(not_backup.is_err());
+        assert!(deleted.is_ok(), "{deleted:?}");
+        // Only the chosen backup went; its neighbour and the other folder stayed.
+        assert_eq!(left, (false, true, true));
+    }
 }

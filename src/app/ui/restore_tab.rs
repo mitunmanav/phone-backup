@@ -16,7 +16,7 @@ fn saved_when(days: Option<u64>) -> String {
 fn backup_card(
     ui: &mut egui::Ui,
     t: &Tokens,
-    b: &backup::Saved,
+    b: &library::Saved,
     label: &str,
     on: bool,
     locked: bool,
@@ -169,7 +169,7 @@ fn history_list(
     ui: &mut egui::Ui,
     t: &Tokens,
     root: &Path,
-    runs: &[backup::Run],
+    runs: &[library::Run],
     pick: &mut Option<String>,
 ) {
     let muted = |s: &str| RichText::new(s).color(t.muted);
@@ -207,8 +207,8 @@ fn history_list(
             ui.add_space(24.0);
             ui.label(muted(&run.said()));
             if !run.replaced.is_empty() && ui.link("Show replaced copies").clicked() {
-                let dir = root.join(backup::HISTORY).join(&run.name);
-                let _ = backup::explorer().arg(dir).spawn();
+                let dir = root.join(library::HISTORY).join(&run.name);
+                let _ = phone::explorer().arg(dir).spawn();
             }
         });
     }
@@ -544,7 +544,7 @@ impl App {
             let words = match &version {
                 Some(name) => format!(
                     "Version: {}…",
-                    backup::Run {
+                    library::Run {
                         name: name.clone(),
                         ..Default::default()
                     }
@@ -557,7 +557,7 @@ impl App {
                 .on_disabled_hover_text("Wait for the job to finish.")
                 .clicked()
             {
-                let mut runs = backup::runs(&b);
+                let mut runs = library::runs(&b);
                 runs.retain(|r| r.finished || !r.replaced.is_empty());
                 self.ask = Some(Ask::History(b, runs, version));
             }
@@ -589,7 +589,7 @@ impl App {
     }
 
     /// What can go onto a phone, as tiles. `has` says if there are (files, apps) to copy at all;
-    /// `personal`, which of `backup::PERSONAL` there are, or None where they cannot go yet.
+    /// `personal`, which of `restore::PERSONAL` there are, or None where they cannot go yet.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn onto_tiles(
         &mut self,
@@ -650,7 +650,7 @@ impl App {
                 for k in 0..4 {
                     let on = self.restore_personal[k] && has[k];
                     let said = line(has[k], on, LINES[k]);
-                    items.push((GLYPHS[k], backup::PERSONAL[k], said, on, !has[k]));
+                    items.push((GLYPHS[k], restore::PERSONAL[k], said, on, !has[k]));
                 }
             }
         }
@@ -749,7 +749,7 @@ impl App {
         }
         match action {
             Some((0, path)) => {
-                let _ = backup::explorer().arg(path).spawn();
+                let _ = phone::explorer().arg(path).spawn();
             }
             Some((1, path)) => {
                 let name = path
@@ -762,14 +762,14 @@ impl App {
             Some((3, path)) => self.export(ui.ctx(), path),
             Some((4, path)) => self.ask = Some(Ask::Copy(path, None)),
             Some((5, path)) => {
-                if !backup::has_password(&path) {
+                if !password::has_password(&path) {
                     self.ask = Some(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
                     self.ask = Some(Ask::Password(path, PwStep::Menu));
                 }
             }
             Some((_, path)) => {
-                let older = backup::runs(&path).len();
+                let older = library::runs(&path).len();
                 self.ask = Some(Ask::Delete(path, older));
             }
             None => {}
@@ -928,7 +928,7 @@ impl App {
                 ui.label(text.as_str());
                 ui.add_space(4.0);
                 if ui.button("Open folder").clicked() {
-                    let _ = backup::explorer().arg(folder).spawn();
+                    let _ = phone::explorer().arg(folder).spawn();
                 }
             });
         }
@@ -971,7 +971,7 @@ impl App {
 
     /// A backup's name in lists. Two phones of the same model: told apart by the end of the ID
     /// in "<model>_<id>".
-    pub(crate) fn label(all: &[backup::Saved], b: &backup::Saved) -> String {
+    pub(crate) fn label(all: &[library::Saved], b: &library::Saved) -> String {
         let twin = all.iter().filter(|o| o.name == b.name).count() > 1;
         let id = b
             .path
@@ -1049,7 +1049,7 @@ impl App {
                 } else {
                     format!("Password for {name}")
                 };
-                let can_recover = backup::has_recovery(path);
+                let can_recover = password::has_recovery(path);
                 confirm(ctx, &title, "Unlock", "Cancel", ready, |ui| {
                     ui.label(if *recovery {
                         "Type the recovery key you kept when the password was set."
@@ -1088,7 +1088,7 @@ impl App {
             }
             Ask::Archive(path, pw, again, err) => {
                 let (name, _) = label_of(path);
-                let must = backup::has_password(path);
+                let must = password::has_password(path);
                 let ready = !must || (!pw.is_empty() && !again.is_empty());
                 confirm(
                     ctx,
@@ -1195,9 +1195,9 @@ impl App {
                 Some(Ask::Password(path, step)) => self.password_step(ctx, path, step),
                 Some(Ask::Unlock(path, password, _, job, recovery)) => {
                     let opened = if recovery {
-                        backup::unlock_with_recovery(&path, &password)
+                        password::unlock_with_recovery(&path, &password)
                     } else {
-                        backup::unlock(&path, &password)
+                        password::unlock(&path, &password)
                     };
                     match opened {
                         Ok(()) => {
@@ -1234,7 +1234,7 @@ impl App {
                     }
                 }
                 Some(Ask::OpenArchive(zip, pw, _)) => self.open_zip(ctx, zip, Some(pw.to_string())),
-                Some(Ask::Rename(path, name, _)) => match backup::rename_backup(&path, &name) {
+                Some(Ask::Rename(path, name, _)) => match library::rename_backup(&path, &name) {
                     Ok(new) => {
                         self.choose(Some(new.clone()));
                         // A backup folder chosen on its own is listed under its new name.
@@ -1273,13 +1273,13 @@ impl App {
                 ..
             } => {
                 let scope = if all {
-                    backup::Scope::All
+                    password::Scope::All
                 } else {
-                    backup::Scope::Data
+                    password::Scope::Data
                 };
-                match check(&pw, &again).and_then(|()| backup::set_password(&path, &pw, scope)) {
+                match check(&pw, &again).and_then(|()| password::set_password(&path, &pw, scope)) {
                     Ok(()) => {
-                        let key = backup::make_recovery(&path);
+                        let key = password::make_recovery(&path);
                         self.protect(ctx, path.clone(), false);
                         if let Ok(key) = key {
                             self.ask = Some(Ask::Recovery(path, key.into(), false));
@@ -1299,7 +1299,7 @@ impl App {
                 }
             }
             PwStep::Change { pw, again, .. } => {
-                match check(&pw, &again).and_then(|()| backup::change_password(&path, &pw)) {
+                match check(&pw, &again).and_then(|()| password::change_password(&path, &pw)) {
                     Ok(()) => {
                         self.job = Job::Protect;
                         self.tidy_msg = Some(Ok(
@@ -1326,19 +1326,19 @@ impl App {
                 self.ask = Some(Ask::Password(path, step));
             }
             PwStep::Finish => {
-                let remove = backup::lock_of(&path)
-                    .is_ok_and(|l| l.is_some_and(|l| l.pending == Some(backup::Pending::Remove)));
+                let remove = password::lock_of(&path)
+                    .is_ok_and(|l| l.is_some_and(|l| l.pending == Some(password::Pending::Remove)));
                 self.protect(ctx, path, remove);
             }
-            PwStep::Scope(scope) => match backup::set_scope(&path, scope) {
+            PwStep::Scope(scope) => match password::set_scope(&path, scope) {
                 Ok(()) => self.protect(ctx, path, false),
                 Err(e) => {
                     self.job = Job::Protect;
                     self.tidy_msg = Some(Err(e));
                 }
             },
-            PwStep::Lock => backup::forget(&path),
-            PwStep::NewRecovery => match backup::make_recovery(&path) {
+            PwStep::Lock => password::forget(&path),
+            PwStep::NewRecovery => match password::make_recovery(&path) {
                 Ok(key) => self.ask = Some(Ask::Recovery(path, key.into(), false)),
                 Err(e) => {
                     self.job = Job::Protect;
@@ -1359,7 +1359,7 @@ impl App {
     /// entered: personal data, or with `files` files and apps too. True when it asked: the
     /// caller then waits for the next click.
     pub(crate) fn ask_password(&mut self, folder: &Path, files: bool) -> bool {
-        let ask = backup::needs_password(folder, files);
+        let ask = store::needs_password(folder, files);
         if ask {
             self.ask = Some(Ask::Unlock(
                 folder.to_path_buf(),
@@ -1376,7 +1376,7 @@ impl App {
         if let Some(path) = &self.restore_report {
             ui.add_space(4.0);
             if ui.button("Open report").clicked() {
-                let _ = backup::explorer().arg(path).spawn();
+                let _ = phone::explorer().arg(path).spawn();
             }
         }
     }
@@ -1468,8 +1468,10 @@ fn password_dialog(
             },
         ),
         _ => {
-            let lock = backup::lock_of(path).ok().flatten();
-            let all = lock.as_ref().is_some_and(|l| l.scope == backup::Scope::All);
+            let lock = password::lock_of(path).ok().flatten();
+            let all = lock
+                .as_ref()
+                .is_some_and(|l| l.scope == password::Scope::All);
             let pending = lock.as_ref().and_then(|l| l.pending);
             let mut next = None;
             let answer = confirm(
@@ -1488,10 +1490,10 @@ fn password_dialog(
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(match p {
-                                backup::Pending::Protect => {
+                                password::Pending::Protect => {
                                     "Protecting the files was stopped part way."
                                 }
-                                backup::Pending::Remove => {
+                                password::Pending::Remove => {
                                     "Removing the password was stopped part way."
                                 }
                             })
@@ -1503,14 +1505,14 @@ fn password_dialog(
                     }
                     ui.add_space(8.0);
                     let (widen, words) = if all {
-                        (backup::Scope::Data, "Protect only personal data")
+                        (password::Scope::Data, "Protect only personal data")
                     } else {
-                        (backup::Scope::All, "Protect everything")
+                        (password::Scope::All, "Protect everything")
                     };
                     if quiet(ui, t, words, pending.is_none()).clicked() {
                         next = Some(PwStep::Scope(widen));
                     }
-                    let (words, hint) = if backup::has_recovery(path) {
+                    let (words, hint) = if password::has_recovery(path) {
                         (
                             "New recovery key…",
                             "Makes a new recovery key. The old one stops working.",
@@ -1582,7 +1584,7 @@ fn recovery_dialog(
                         .save_file()
                     && fs::write(&file, recovery_page(name, key)).is_ok()
                 {
-                    let _ = backup::explorer().arg(&file).spawn();
+                    let _ = phone::explorer().arg(&file).spawn();
                 }
             });
             ui.label(muted("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup."));

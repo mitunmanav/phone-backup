@@ -36,7 +36,7 @@ fn stage(path: &Path) -> io::Result<(PathBuf, File)> {
 
 /// Write and sync before replacing the destination. A failed write preserves the old file.
 /// A process crash may leave an orphan staging file; later writes never reuse it.
-pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(path, |file| file.write_all(bytes))
 }
 

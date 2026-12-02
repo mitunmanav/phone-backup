@@ -60,7 +60,7 @@ impl App {
     fn settings_rows(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.busy.load(Ordering::Relaxed);
         if self.free.as_ref().is_none_or(|(d, _)| *d != self.dest) {
-            self.free = Some((self.dest.clone(), backup::free_on(&self.dest)));
+            self.free = Some((self.dest.clone(), disk::free_on(&self.dest)));
         }
         let free = self.free.as_ref().and_then(|f| f.1);
         let free = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
@@ -246,7 +246,7 @@ impl App {
                 self.update = None;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                 thread::spawn(move || {
-                    let _ = tx.send(Msg::Update(backup::check_update()));
+                    let _ = tx.send(Msg::Update(phone::check_update()));
                     ctx.request_repaint();
                 });
             }
@@ -300,7 +300,7 @@ impl App {
                     .save_file()
             {
                 let _ = fs::write(&path, backup::diagnostics(&self.dest));
-                let _ = backup::explorer().arg(&path).spawn();
+                let _ = phone::explorer().arg(&path).spawn();
             }
             muted(
                 ui,

@@ -1,7 +1,15 @@
-use super::*;
+//! The reports a backup and a restore leave beside the files, and facts for fixing problems.
+
+use crate::backup::Summary;
+use crate::disk::write_whole;
+use crate::phone::{adb, adb_path, logged, windows_tool};
+use crate::words::{count, files, size};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Rewritten by every backup; also tells the Restore tab when the last backup ran.
 pub const REPORT: &str = "report.txt";
+
 /// Written by every restore, next to the backup's own report.
 pub const RESTORE_REPORT: &str = "restore-report.txt";
 
@@ -40,7 +48,7 @@ pub fn phone_report(serial: &str, path: &Path) -> Result<(), String> {
 
 /// The report's lines from `getprop`, `dumpsys battery` and `df -k`. A value the phone does not
 /// give is left out, never guessed.
-pub(super) fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
+fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
     let prop = |key: &str| {
         getprop.lines().find_map(|l| {
             let value = l.strip_prefix(&format!("[{key}]: ["))?.strip_suffix(']')?;
@@ -94,7 +102,7 @@ pub(super) fn phone_report_body(getprop: &str, battery: &str, df: &str) -> Strin
 }
 
 /// The backup's report: what it holds, every file copied this time and every file that failed.
-pub(super) fn write_report(s: &Summary, copied: &[PathBuf]) {
+pub(crate) fn write_report(s: &Summary, copied: &[PathBuf]) {
     let held = s.files - s.errors.len().min(s.files);
     let mut body = format!(
         "Copied {} this time. The backup holds {}.\n",
@@ -137,7 +145,7 @@ pub(super) fn write_report(s: &Summary, copied: &[PathBuf]) {
 
 /// The local date and time as "2026-10-31 14:05".
 #[cfg(windows)]
-pub(super) fn now_text() -> String {
+fn now_text() -> String {
     // SAFETY: GetLocalTime only fills the struct it is given.
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -151,7 +159,7 @@ pub(super) fn now_text() -> String {
 }
 
 #[cfg(not(windows))]
-pub(super) fn now_text() -> String {
+fn now_text() -> String {
     String::new()
 }
 
@@ -175,4 +183,67 @@ pub fn diagnostics(dest: &Path) -> String {
         out(adb().arg("version")),
         out(adb().args(["devices", "-l"])),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backup::Pick;
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    #[test]
+    fn phone_report_shows_only_what_the_phone_gives() {
+        let getprop = "[ro.product.model]: [Pixel 8]\n[ro.serialno]: [SECRET]\n[ro.product.manufacturer]: []\n[ro.build.version.release]: [15]\n";
+        let battery =
+            "Current Battery Service state:\n  Capacity level: 3\n  health: 2\n  level: 85\n";
+        let df = "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-48\n 100000000 40000000 60000000 40% /data\n";
+        assert_eq!(
+            phone_report_body(getprop, battery, df),
+            "Model: Pixel 8\nAndroid version: 15\nStorage: 41.0 GB used, 61.4 GB free\nBattery level: 85%\nBattery condition, as the phone reports it: Good. This does not measure how worn the battery is."
+        );
+        // Unknown health, an unreadable df and a phone that says nothing at all.
+        assert_eq!(phone_report_body("", "health: 1", "df: /data: denied"), "");
+        assert_eq!(phone_report_body("", "", ""), "");
+    }
+
+    #[test]
+    fn writes_backup_report() {
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-report-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let s = Summary {
+            name: "Pixel 8".into(),
+            root: root.clone(),
+            files: 3,
+            copied: 1,
+            errors: vec![r"/sdcard/b.jpg -> C:\b.jpg".into()],
+            data: vec![("Contacts", true), ("Messages", false)],
+            notes: vec!["Some messages may be missing.".into()],
+            full: true,
+            pick: Pick {
+                apps: false,
+                folders: BTreeSet::from(["DCIM".to_string()]),
+                max_size: Some(1_000_000_000),
+                ..Pick::default()
+            },
+        };
+        write_report(&s, &[root.join("files").join("a.jpg")]);
+        let text = fs::read_to_string(root.join(REPORT)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(text.contains("Backup of Pixel 8, "));
+        assert!(
+            text.contains("Files chosen: Only DCIM. Skips files over 1.0 GB."),
+            "{text}"
+        );
+        assert!(text.contains("Copied 1 file this time. The backup holds 2 files."));
+        assert!(text.contains(
+            "Messages: the phone did not allow reading it\nSome messages may be missing.\n"
+        ));
+        assert!(text.contains("Could not copy (1):\n/sdcard/b.jpg"));
+        assert!(text.contains(&format!(
+            "Copied (1):\n{}",
+            Path::new("files").join("a.jpg").display()
+        )));
+    }
 }

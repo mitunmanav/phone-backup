@@ -1,0 +1,253 @@
+//! Copies an Android phone to this computer over ADB (USB or Wi-Fi) or MTP.
+//! Everything runs locally; nothing is sent to any server.
+
+mod adb;
+mod checksums;
+mod data;
+mod mtp;
+mod report;
+
+pub use adb::{Job, adb_backup, adb_backup_run, measure, too_long};
+pub use checksums::{
+    CHECKSUMS, RENAMED, read_sums, rel, renamed, sha256, sha256_bytes, update_sums, verify,
+    write_sums,
+};
+pub use data::{keep_data, sums_lost};
+pub use mtp::mtp_backup;
+pub use report::{REPORT, RESTORE_REPORT, diagnostics, phone_report, save_report};
+
+use crate::words::size;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+pub struct Summary {
+    pub name: String,
+    pub root: PathBuf,
+    pub files: usize,
+    pub copied: usize,
+    pub errors: Vec<String>,
+    /// (what, saved?) for contacts, call history, messages and the calendar. Empty for MTP.
+    pub data: Vec<(&'static str, bool)>,
+    /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
+    pub notes: Vec<String>,
+    pub full: bool,
+    /// What was asked for.
+    pub pick: Pick,
+}
+
+/// What the user chose to back up.
+#[derive(Clone, PartialEq)]
+pub struct Pick {
+    pub files: bool,
+    pub apps: bool,
+    pub data: bool,
+    /// Top-level folders to copy, matched on the phone and its SD cards; empty copies them all.
+    /// "" stands for files that are not in any folder.
+    pub folders: BTreeSet<String>,
+    /// Which of `KINDS` to copy.
+    pub kinds: [bool; 5],
+    /// Files bigger than this many bytes are skipped.
+    pub max_size: Option<u64>,
+    /// Restore only: which of `PERSONAL` to put back, when `data` is on.
+    pub personal: [bool; 4],
+}
+
+impl Default for Pick {
+    fn default() -> Self {
+        Pick {
+            files: true,
+            apps: true,
+            data: true,
+            folders: BTreeSet::new(),
+            kinds: [true; 5],
+            max_size: None,
+            personal: [true; 4],
+        }
+    }
+}
+
+impl Pick {
+    /// True when the file at `rel` (its path inside the phone's storage) is to be copied.
+    pub fn wants(&self, rel: &str, size: u64) -> bool {
+        self.kinds[kind(rel)] && self.max_size.is_none_or(|m| size <= m) && self.in_folders(rel)
+    }
+
+    /// The folder, type and size choices in words, or "" when they copy everything.
+    pub fn limits(&self) -> String {
+        let and = |items: Vec<String>| match items.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        let mut said = Vec::new();
+        if !self.folders.is_empty() {
+            let mut names: Vec<_> = self.folders.iter().collect();
+            names.sort_by_key(|f| f.is_empty());
+            let names = names
+                .into_iter()
+                .map(|f| {
+                    if f.is_empty() {
+                        "files not in a folder".into()
+                    } else {
+                        f.clone()
+                    }
+                })
+                .collect();
+            said.push(format!("Only {}.", and(names)));
+        }
+        if self.kinds != [true; 5] {
+            let kinds: Vec<_> = (0..5)
+                .filter(|&k| self.kinds[k])
+                .map(|k| KINDS[k].to_lowercase())
+                .collect();
+            said.push(if kinds.is_empty() {
+                "No files.".into()
+            } else {
+                format!("Only {}.", and(kinds))
+            });
+        }
+        if let Some(max) = self.max_size {
+            said.push(format!("Skips files over {}.", size(max)));
+        }
+        said.join(" ")
+    }
+
+    fn in_folders(&self, rel: &str) -> bool {
+        let top = rel.split_once('/').map_or("", |(top, _)| top);
+        self.folders.is_empty() || self.folders.contains(top)
+    }
+}
+
+pub const KINDS: [&str; 5] = ["Photos", "Videos", "Music", "Documents", "Other files"];
+
+/// Which of `KINDS` a file is, by its extension.
+pub(crate) fn kind(path: &str) -> usize {
+    let ext = path
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    [
+        &[
+            "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "dng", "tif", "tiff", "raw",
+        ][..],
+        &["mp4", "mkv", "mov", "3gp", "webm", "avi", "m4v", "ts"],
+        &[
+            "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "amr", "wma", "mid",
+        ],
+        &[
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "odt", "ods", "odp", "rtf",
+            "csv", "epub", "md",
+        ],
+    ]
+    .iter()
+    .position(|list| list.contains(&ext.as_str()))
+    .unwrap_or(4)
+}
+
+/// Sizes of each choice, for the files on the phone: (path inside its storage, size).
+/// A folder's size counts the chosen types; a type's size counts the chosen folders.
+pub struct Tally {
+    pub folders: BTreeMap<String, u64>,
+    pub kinds: [u64; 5],
+    pub total: u64,
+    pub count: usize,
+}
+
+pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
+    let mut t = Tally {
+        folders: BTreeMap::new(),
+        kinds: [0; 5],
+        total: 0,
+        count: 0,
+    };
+    for (rel, size) in files {
+        let k = kind(rel);
+        let fits = pick.max_size.is_none_or(|m| *size <= m);
+        let top = rel.split_once('/').map_or("", |(top, _)| top);
+        let folder = t.folders.entry(top.to_string()).or_default();
+        if fits && pick.kinds[k] {
+            *folder += size;
+        }
+        if fits && pick.in_folders(rel) {
+            t.kinds[k] += size;
+        }
+        if pick.wants(rel, *size) {
+            t.total += size;
+            t.count += 1;
+        }
+    }
+    t
+}
+
+// Paths in the listing that are caches, trash or copies, not user data: app caches, picture
+// previews, WhatsApp stickers and the copies WhatsApp keeps of media you sent.
+pub(crate) fn is_junk(path: &str) -> bool {
+    path.contains("/.thumbnails/")
+        || path.contains("/.trashed-")
+        || path.contains("/.pending-")
+        || path.contains("/.cache/")
+        || (path.contains("/Android/data/") && path.contains("/cache/"))
+        || (path.contains("/WhatsApp/Media/")
+            && (path.contains("/WhatsApp Stickers/") || path.contains("/Sent/")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_say_no_files_when_no_type_is_picked() {
+        let mut pick = Pick::default();
+        assert_eq!(pick.limits(), "");
+        pick.kinds = [true, false, false, true, false];
+        assert_eq!(pick.limits(), "Only photos and documents.");
+        pick.kinds = [false; 5];
+        assert_eq!(pick.limits(), "No files.");
+    }
+
+    #[test]
+    fn skips_junk() {
+        assert!(is_junk("/sdcard/DCIM/.thumbnails/1.jpg"));
+        assert!(is_junk("/sdcard/Android/data/com.x/cache/a"));
+        assert!(!is_junk("/sdcard/Documents/cache/notes.txt"));
+        assert!(!is_junk("/sdcard/DCIM/Camera/IMG_1.jpg"));
+        assert!(is_junk("/sdcard/Movies/.cache/x.bin"));
+        let wa = "/sdcard/Android/media/com.whatsapp/WhatsApp/Media";
+        assert!(is_junk(&format!("{wa}/WhatsApp Stickers/s.webp")));
+        assert!(is_junk(&format!("{wa}/WhatsApp Images/Sent/IMG-1.jpg")));
+        assert!(!is_junk(&format!("{wa}/WhatsApp Images/IMG-2.jpg")));
+        assert!(!is_junk("/sdcard/Documents/Sent/letter.pdf"));
+    }
+
+    #[test]
+    fn picks_folders_types_and_sizes() {
+        let files: Vec<(String, u64)> = [
+            ("DCIM/Camera/a.JPG", 10),
+            ("DCIM/b.mp4", 2000),
+            ("Music/s.mp3", 30),
+            ("notes.txt", 5),
+        ]
+        .iter()
+        .map(|(p, s)| (p.to_string(), *s))
+        .collect();
+        let mut pick = Pick::default();
+        assert_eq!(pick.limits(), "");
+        assert_eq!(tally(&files, &pick).total, 2045);
+        pick.folders = BTreeSet::from(["DCIM".to_string(), String::new()]);
+        pick.kinds[1] = false;
+        pick.max_size = Some(1000);
+        assert!(pick.wants("DCIM/x/y.png", 1000) && !pick.wants("DCIM/y.png", 1001));
+        assert!(!pick.wants("DCIM/v.mp4", 1) && !pick.wants("Music/s.mp3", 1));
+        assert!(pick.wants("notes.txt", 1));
+        let t = tally(&files, &pick);
+        // Unchosen folders still show their size, so the user sees what ticking them adds.
+        assert_eq!(t.folders["Music"], 30);
+        assert_eq!(t.folders["DCIM"], 10);
+        assert_eq!(t.kinds, [10, 0, 0, 5, 0]);
+        assert_eq!((t.total, t.count), (15, 2));
+        assert_eq!(
+            pick.limits(),
+            "Only DCIM and files not in a folder. Only photos, music, documents and other files. Skips files over 1 KB."
+        );
+    }
+}

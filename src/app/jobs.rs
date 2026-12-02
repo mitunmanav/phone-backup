@@ -19,7 +19,7 @@ impl App {
             // Older versions go only after a backup that copied everything it was asked to.
             let prune = |s: &mut backup::Summary| {
                 if s.errors.is_empty()
-                    && let Err(e) = backup::prune(&s.root, keep, months)
+                    && let Err(e) = library::prune(&s.root, keep, months)
                 {
                     s.notes
                         .push(format!("Older versions could not all be removed: {e}"));
@@ -48,7 +48,7 @@ impl App {
                         Err(e) => failed.push(e),
                     }
                     // Stop ends the whole backup, not just this phone's.
-                    if backup::STOP.load(Ordering::Relaxed) {
+                    if job::STOP.load(Ordering::Relaxed) {
                         break;
                     }
                 }
@@ -75,9 +75,9 @@ impl App {
         let fail = |e| Msg::Tidied(Err(e));
         self.spawn_job(ctx, fail, move |report| {
             Msg::Tidied(if remove {
-                backup::unprotect(&folder, report)
+                password::unprotect(&folder, report)
             } else {
-                backup::protect(&folder, report)
+                password::protect(&folder, report)
             })
         });
     }
@@ -85,8 +85,8 @@ impl App {
     /// Marks a job as running, before its worker starts.
     pub(crate) fn begin(&mut self, job: Job) {
         self.busy.store(true, Ordering::Relaxed);
-        backup::STOP.store(false, Ordering::Relaxed);
-        backup::PAUSE.store(false, Ordering::Relaxed);
+        job::STOP.store(false, Ordering::Relaxed);
+        job::PAUSE.store(false, Ordering::Relaxed);
         self.paused_at = None;
         self.job = job;
         self.status = "Starting…".into();
@@ -108,16 +108,16 @@ impl App {
     ) {
         let (tx, ctx, busy) = (self.tx.clone(), ctx.clone(), self.busy.clone());
         thread::spawn(move || {
-            backup::keep_awake(true);
+            job::keep_awake(true);
             let report = |m: Msg| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
             let done = caught(|| work(&report)).unwrap_or_else(fail);
-            backup::keep_awake(false);
+            job::keep_awake(false);
             // A stop or pause left on would cut short the size checks that run between jobs.
-            backup::STOP.store(false, Ordering::Relaxed);
-            backup::PAUSE.store(false, Ordering::Relaxed);
+            job::STOP.store(false, Ordering::Relaxed);
+            job::PAUSE.store(false, Ordering::Relaxed);
             busy.store(false, Ordering::Relaxed);
             report(done);
         });
@@ -158,7 +158,7 @@ impl App {
                 personal,
                 ..Pick::default()
             };
-            let result = backup::restore_version(
+            let result = restore::restore_version(
                 &serial,
                 &phone,
                 &folder,
@@ -220,7 +220,7 @@ impl App {
         self.spawn_job(ctx, fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {
-                let _ = backup::explorer().arg(&out).spawn();
+                let _ = phone::explorer().arg(&out).spawn();
             }
             Msg::Exported(out, result)
         });
@@ -264,7 +264,7 @@ impl App {
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
                 let fail = |e| Msg::Restored(Err(e));
                 self.spawn_job(ctx, fail, move |report| {
-                    let r = backup::transfer_now(
+                    let r = restore::transfer_now(
                         (&to, &to_model),
                         &dest,
                         &folder,
@@ -289,7 +289,7 @@ impl App {
                 self.restore_report = None;
                 let fail = |e| Msg::Transferred(None, Err(e));
                 self.spawn_job(ctx, fail, move |report| {
-                    let (folder, r) = backup::transfer_check(
+                    let (folder, r) = restore::transfer_check(
                         (&from, &from_model),
                         (&to, &to_model),
                         &dest,
@@ -317,8 +317,8 @@ impl App {
         let fail = |e| Msg::Tidied(Err(e));
         self.spawn_job(ctx, fail, move |report| {
             let r = match into {
-                Some(into) => backup::merge_backups(&from, &into, report),
-                None => backup::delete_backup(&from),
+                Some(into) => library::merge_backups(&from, &into, report),
+                None => library::delete_backup(&from),
             };
             Msg::Tidied(r)
         });

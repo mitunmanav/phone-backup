@@ -490,7 +490,7 @@ impl App {
                             .add_filter("Zip archive", &["zip"])
                             .pick_file()
                     {
-                        match backup::archive_has_password(&zip) {
+                        match library::archive_has_password(&zip) {
                             Ok(true) => {
                                 self.ask = Some(Ask::OpenArchive(zip, Default::default(), None))
                             }
@@ -506,7 +506,7 @@ impl App {
                         && f.join("jpg").is_dir()
                         && primary(ui, t, "Open jpg folder", true)
                     {
-                        let _ = backup::explorer().arg(f.join("jpg")).spawn();
+                        let _ = phone::explorer().arg(f.join("jpg")).spawn();
                     }
                     let start = if done {
                         quiet(ui, t, "Convert to JPG", can).clicked()
@@ -534,7 +534,7 @@ impl App {
                             self.tool_msg = Some(("contacts", tools::unmerge_contacts(f)));
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {
-                            let _ = backup::explorer().arg(&data).spawn();
+                            let _ = phone::explorer().arg(&data).spawn();
                         }
                     } else if primary(ui, t, "Merge duplicates", can)
                         && let Some(f) = folder.clone()
@@ -572,7 +572,7 @@ impl App {
                             let mut c = Command::new(exe);
                             c.args(["-s", serial.as_deref().unwrap_or_default()]);
                             // One adb for both apps: two different versions stop each other's server.
-                            if let Some(adb) = backup::adb_path() {
+                            if let Some(adb) = phone::adb_path() {
                                 c.env("ADB", adb);
                             }
                             #[cfg(windows)]
@@ -773,7 +773,7 @@ impl App {
         let password = password.map(zeroize::Zeroizing::new);
         self.run_tool(ctx, "zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
-            tools::Done::Text(backup::save_archive(
+            tools::Done::Text(library::save_archive(
                 &folder,
                 &to,
                 password.as_deref().map(|p| p.as_str()),
@@ -790,7 +790,7 @@ impl App {
         self.run_tool(ctx, "zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
             let _ = fs::create_dir_all(&dest);
-            tools::Done::Opened(backup::open_archive(
+            tools::Done::Opened(library::open_archive(
                 &zip,
                 &dest,
                 password.as_deref().map(|p| p.as_str()),

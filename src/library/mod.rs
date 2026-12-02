@@ -1,0 +1,118 @@
+//! Saved backups on this computer: finding, renaming, deleting, merging, history and archives.
+
+mod archive;
+mod history;
+mod manage;
+
+pub use archive::{Opened, archive_has_password, open_archive, save_archive};
+pub use history::{
+    AsOf, HISTORY, Recorder, Replaced, Run, as_of, file_as_of, gone_from, prune, rename_in_runs,
+    runs, verify_history,
+};
+pub use manage::{delete_backup, merge_backups, rename_backup};
+
+use crate::backup::REPORT;
+use crate::password::has_password;
+use crate::restore::has_personal;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// A phone's backup folder, as the Restore tab lists it.
+pub struct Saved {
+    pub path: PathBuf,
+    /// The phone model, from the folder name "<model>_<id>".
+    pub name: String,
+    pub files: bool,
+    pub apps: bool,
+    /// Which of `PERSONAL` it holds.
+    pub personal: [bool; 4],
+    /// Days since the last backup into it (its report is rewritten by every backup).
+    pub age_days: Option<u64>,
+    /// None until a worker has added it up.
+    pub bytes: Option<u64>,
+    /// It has a password.
+    pub password: bool,
+}
+
+/// The folder itself when it is a backup, else the backups inside it, newest first.
+pub fn saved_backups(folder: &Path) -> Vec<Saved> {
+    if let Some(one) = saved(folder) {
+        return vec![one];
+    }
+    let mut found: Vec<Saved> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| saved(&e.path()))
+        .collect();
+    found.sort_by_key(|s| s.age_days.unwrap_or(u64::MAX));
+    found
+}
+
+pub(crate) fn saved(path: &Path) -> Option<Saved> {
+    let dirs: Vec<String> = fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let files = dirs
+        .iter()
+        .any(|n| n == "files" || n.starts_with("sdcard_"));
+    let apps = dirs.iter().any(|n| n == "apps");
+    if !files && !apps {
+        return None;
+    }
+    // Backups made before reports existed have errors.log instead.
+    let stamp = fs::metadata(path.join(REPORT))
+        .or_else(|_| fs::metadata(path.join("errors.log")))
+        .or_else(|_| fs::metadata(path))
+        .and_then(|m| m.modified())
+        .ok();
+    let folder = path.file_name()?.to_string_lossy().into_owned();
+    Some(Saved {
+        path: path.to_path_buf(),
+        name: folder
+            .rsplit_once('_')
+            .map_or(folder.as_str(), |(model, _)| model)
+            .to_string(),
+        files,
+        apps,
+        personal: has_personal(path),
+        age_days: stamp
+            .and_then(|s| s.elapsed().ok())
+            .map(|d| d.as_secs() / 86_400),
+        bytes: None,
+        password: has_password(path),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_saved_backups() {
+        let root =
+            std::env::temp_dir().join(format!("phone-backup-list-test-{}", std::process::id()));
+        fs::create_dir_all(root.join("Pixel 8_ABC123").join("files")).unwrap();
+        fs::create_dir_all(root.join("SM G991B_R58M").join("apps")).unwrap();
+        fs::create_dir_all(root.join("Holiday photos")).unwrap();
+        let mut found = saved_backups(&root);
+        // A backup folder chosen directly is listed alone.
+        let one = saved_backups(&root.join("Pixel 8_ABC123"));
+        fs::remove_dir_all(&root).unwrap();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].name.as_str(), found[0].files, found[0].apps),
+            ("Pixel 8", true, false)
+        );
+        assert_eq!(
+            (found[1].name.as_str(), found[1].files, found[1].apps),
+            ("SM G991B", false, true)
+        );
+        assert_eq!(found[0].age_days, Some(0));
+        assert_eq!(one.len(), 1);
+    }
+}

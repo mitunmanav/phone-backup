@@ -433,7 +433,7 @@ impl App {
 
         // What each end says.
         if self.free.as_ref().is_none_or(|(d, _)| *d != self.dest) {
-            self.free = Some((self.dest.clone(), backup::free_on(&self.dest)));
+            self.free = Some((self.dest.clone(), disk::free_on(&self.dest)));
         }
         let free = self.free.as_ref().and_then(|f| f.1);
         let free_words = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
@@ -1076,7 +1076,7 @@ impl App {
                             } else if s.copied == 0 && s.errors.is_empty() {
                                 format!("Nothing new to copy. The backup already holds {in_backup}.")
                             } else {
-                                format!("Copied {} that {} new or changed. The backup now holds {in_backup}.", files(s.copied), backup::were(s.copied))
+                                format!("Copied {} that {} new or changed. The backup now holds {in_backup}.", files(s.copied), words::were(s.copied))
                             });
                         }
                         if !s.errors.is_empty() {
@@ -1107,10 +1107,10 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if quiet(ui, t, "Open backup folder", true).clicked() {
-                                let _ = backup::explorer().arg(&s.root).spawn();
+                                let _ = phone::explorer().arg(&s.root).spawn();
                             }
                             if quiet(ui, t, "Open report", true).clicked() {
-                                let _ = backup::explorer().arg(s.root.join(backup::REPORT)).spawn();
+                                let _ = phone::explorer().arg(s.root.join(backup::REPORT)).spawn();
                             }
                             // Copying shows nothing by itself, so the button says it worked for 2 s.
                             let id = egui::Id::unique("copied").with(&s.root);

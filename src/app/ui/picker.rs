@@ -11,7 +11,7 @@ pub(crate) struct Picker {
     pub(crate) folder: PathBuf,
     /// None while the worker reads the backup.
     pub(crate) files: Option<Listed>,
-    /// `backup::flags` of each file.
+    /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
     pub(crate) chosen: HashSet<PathBuf>,
     /// None: not a picture this app can show.
@@ -26,11 +26,11 @@ pub(crate) struct Picker {
 
 /// An 80 px square preview of a picture, turned the way the camera held it.
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
-    if !backup::is_sealed(path) {
+    if !store::is_sealed(path) {
         return small(image::ImageReader::open(path).ok()?);
     }
     // Only pictures are opened: a sealed video would be read whole for nothing.
-    let picture = backup::plain_path(path).extension().is_some_and(|e| {
+    let picture = store::plain_path(path).extension().is_some_and(|e| {
         ["jpg", "jpeg", "png", "webp", "gif"]
             .iter()
             .any(|p| e.eq_ignore_ascii_case(p))
@@ -38,7 +38,7 @@ pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
     if !picture || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20) {
         return None;
     }
-    let bytes = backup::read_file(path).ok()?;
+    let bytes = store::read_file(path).ok()?;
     small(image::ImageReader::new(std::io::Cursor::new(bytes)))
 }
 
@@ -72,7 +72,7 @@ impl App {
                 ctx.request_repaint();
                 tx.send(f).is_ok()
             };
-            if !send(Found::List(backup::backup_files(&dir, version.as_deref()))) {
+            if !send(Found::List(restore::backup_files(&dir, version.as_deref()))) {
                 return;
             }
             let mut todo = Vec::new();
@@ -128,7 +128,7 @@ impl App {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs() as i64);
-                        p.flags = backup::flags(list, now);
+                        p.flags = restore::flags(list, now);
                     }
                     p.files = Some(list);
                 }
@@ -281,7 +281,7 @@ impl App {
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().interact_size.y = 20.0;
                                             ui.spacing_mut().item_spacing.y = 0.0;
-                                            let name = backup::plain_path(path)
+                                            let name = store::plain_path(path)
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().into_owned())
                                                 .unwrap_or_default();
@@ -372,7 +372,7 @@ impl App {
         if self.fixture != Fixture::Real {
             return;
         }
-        self.backups = backup::saved_backups(folder);
+        self.backups = library::saved_backups(folder);
         self.scanned = folder.to_path_buf();
         let (tx, ctx, paths): (_, _, Vec<PathBuf>) = (
             self.tx.clone(),
@@ -384,7 +384,7 @@ impl App {
             let sizes = paths
                 .into_iter()
                 .map(|p| {
-                    let n = backup::folder_size(&p);
+                    let n = disk::folder_size(&p);
                     (p, n)
                 })
                 .collect();

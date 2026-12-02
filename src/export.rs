@@ -2,7 +2,9 @@
 //! open (CSV, HTML, TXT, ICS), and sorts its photos and videos into year and month folders.
 //! Reads the backup; writes only inside its `exports` folder.
 
-use crate::backup::{self, Msg, count, files};
+use crate::job::Msg;
+use crate::words::{count, files};
+use crate::{job, library, password, restore, store};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,7 @@ pub const EXPORTS: &str = "exports";
 pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
-    let read = |name: &str| backup::read_text(&root.join("data").join(name));
+    let read = |name: &str| store::read_text(&root.join("data").join(name));
     let write = |name: &str, text: String| {
         fs::write(out.join(name), text).map_err(|e| format!("Cannot write {name}: {e}"))
     };
@@ -77,7 +79,7 @@ pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
 
     let photos = sort_photos(root, &out.join("photos"), report)?;
-    if backup::STOP.load(Ordering::Relaxed) {
+    if job::STOP.load(Ordering::Relaxed) {
         return Err(format!(
             "You stopped the export. {} sorted so far are in the exports folder.",
             files(photos)
@@ -92,7 +94,7 @@ pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         ),
         _ => {
             let mut said = format!("Exported {} to {}.", made.join(", "), out.display());
-            if backup::has_password(root) {
+            if password::has_password(root) {
                 said += " Exports are ordinary files: the backup's password does not protect them.";
             }
             Ok(said)
@@ -130,8 +132,8 @@ pub struct Book {
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
 pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
     let read = |name: &str| {
-        backup::file_as_of(root, version, &format!("data/{name}"))
-            .and_then(|p| backup::read_text(&p))
+        library::file_as_of(root, version, &format!("data/{name}"))
+            .and_then(|p| store::read_text(&p))
             .unwrap_or_default()
     };
     let people = people(&read("contacts.txt"));
@@ -835,12 +837,12 @@ const MEDIA: [&str; 14] = [
 /// gave the file. Uses hard links: no extra space, and the backup's own files stay as they are.
 /// Returns how many files are sorted.
 fn sort_photos(root: &Path, to: &Path, report: &dyn Fn(Msg)) -> Result<usize, String> {
-    let all = backup::backup_files(root, None).unwrap_or_default();
+    let all = restore::backup_files(root, None).unwrap_or_default();
     let media: Vec<_> = all
         .iter()
         .map(|(p, ..)| p)
         .filter(|p| {
-            let ext = backup::plain_path(p)
+            let ext = store::plain_path(p)
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase());
             ext.is_some_and(|e| MEDIA.contains(&e.as_str()))
@@ -850,7 +852,7 @@ fn sort_photos(root: &Path, to: &Path, report: &dyn Fn(Msg)) -> Result<usize, St
         .collect();
     let mut taken = HashSet::new();
     for (i, path) in media.iter().enumerate() {
-        if backup::STOP.load(Ordering::Relaxed) {
+        if job::STOP.load(Ordering::Relaxed) {
             return Ok(i);
         }
         if i % 100 == 0 {
@@ -872,7 +874,7 @@ fn sort_photos(root: &Path, to: &Path, report: &dyn Fn(Msg)) -> Result<usize, St
         // shortcut: names are given in path order, so a same-named file added by a later backup
         // can shift which file gets " (2)"; fine while exports are rebuilt by hand when needed.
         // A sealed photo is exported opened, under its own name.
-        let plain = backup::plain_path(path);
+        let plain = store::plain_path(path);
         let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
         let ext = plain.extension().unwrap_or_default().to_string_lossy();
         let mut target = dir.join(plain.file_name().unwrap_or_default());
@@ -886,8 +888,8 @@ fn sort_photos(root: &Path, to: &Path, report: &dyn Fn(Msg)) -> Result<usize, St
         }
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         // Drives without hard links (FAT, exFAT, network shares) get a copy instead.
-        let copied = if backup::is_sealed(path) {
-            backup::copy_plain(path, &target, None).map(|_| ())
+        let copied = if store::is_sealed(path) {
+            store::copy_plain(path, &target, None).map(|_| ())
         } else if fs::hard_link(path, &target).is_ok() {
             Ok(())
         } else {
@@ -1109,12 +1111,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let data = root.join("data");
         fs::create_dir_all(data.join("mms")).unwrap();
-        backup::set_password(&root, "pw", backup::Scope::Data).unwrap();
+        password::set_password(&root, "pw", password::Scope::Data).unwrap();
         let sms = "Row: 0 address=+15550100, date=1767225600000, type=1, body=Secret hello\n";
-        backup::write_file(&root, &data.join("sms.txt"), sms.as_bytes()).unwrap();
+        store::write_file(&root, &data.join("sms.txt"), sms.as_bytes()).unwrap();
         let mms = "Row: 0 _id=7, date=1767225600, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=9, mid=7, ct=image/jpeg, cl=pic.jpg, text=NULL\n\nAddresses:\nRow: 0 msg_id=7, address=+15550100, type=137\n";
-        backup::write_file(&root, &data.join("mms.txt"), mms.as_bytes()).unwrap();
-        backup::write_file(&root, &data.join("mms").join("9_pic.jpg"), b"jpeg bytes").unwrap();
+        store::write_file(&root, &data.join("mms.txt"), mms.as_bytes()).unwrap();
+        store::write_file(&root, &data.join("mms").join("9_pic.jpg"), b"jpeg bytes").unwrap();
         assert!(!data.join("sms.txt").exists());
 
         let book = book_as_of(&root, None).unwrap();
@@ -1131,8 +1133,8 @@ mod tests {
             .flat_map(|m| m.files.iter())
             .find_map(|f| f.1.clone())
             .unwrap();
-        assert!(backup::is_sealed(&file));
-        let copy = backup::open_copy(&file).unwrap();
+        assert!(store::is_sealed(&file));
+        let copy = store::open_copy(&file).unwrap();
         assert!(!copy.starts_with(&root));
         assert_eq!(fs::read(&copy).unwrap(), b"jpeg bytes");
         assert_eq!(copy.file_name().unwrap(), "9_pic.jpg");
@@ -1142,7 +1144,7 @@ mod tests {
         let txt = fs::read_to_string(root.join(EXPORTS).join("messages.txt")).unwrap();
         assert!(txt.contains("Secret hello"));
 
-        backup::forget(&root);
+        password::forget(&root);
         assert!(book_as_of(&root, None).is_err());
         let _ = fs::remove_dir_all(&root);
     }

@@ -387,7 +387,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = self.busy.load(Ordering::Relaxed);
                     if busy {
-                        let stopping = backup::STOP.load(Ordering::Relaxed);
+                        let stopping = job::STOP.load(Ordering::Relaxed);
                         let label = if stopping { "Stopping…" } else { "Stop" };
                         if quiet(ui, t, label, !stopping && self.job != Job::Delete).clicked() {
                             // A stray click must not end a long job: ask first.
@@ -407,13 +407,13 @@ impl App {
                                     Some(at) => self.progress_from += at.elapsed(),
                                     None => self.paused_at = Some(Instant::now()),
                                 }
-                                backup::PAUSE.store(self.paused_at.is_some(), Ordering::Relaxed);
+                                job::PAUSE.store(self.paused_at.is_some(), Ordering::Relaxed);
                             }
                         }
                     } else if primary(ui, t, cmd.label, cmd.enabled) {
                         match (cmd.open, cmd.plan) {
                             (Some(path), _) => {
-                                let _ = backup::explorer().arg(path).spawn();
+                                let _ = phone::explorer().arg(path).spawn();
                             }
                             (_, plan) if self.tab == Tab::Transfer => self.transfer(ui.ctx(), plan),
                             (_, Some((plan, check))) => self.restore(ui.ctx(), plan, check),
