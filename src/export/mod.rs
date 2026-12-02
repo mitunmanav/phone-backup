@@ -14,7 +14,7 @@ pub use text::{Person, people, rows};
 
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
-pub(crate) use text::{EVENT_KEYS, mms_files, mms_tables, number_key};
+pub(crate) use text::{EVENT_KEYS, mms_tables, number_key};
 
 use crate::job::{LOCKED, Msg};
 use crate::words::files;
