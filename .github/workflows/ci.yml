@@ -48,6 +48,21 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release
 
+      # A test build to download from this run's page. Not a release: nobody gets it as an update.
+      # Its phone helper is signed with the debug key, so the app swaps out a released helper.
+      - name: Package test build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory test-build | Out-Null
+          Copy-Item "target/release/phone-backup.exe" "test-build/PhoneBackup-test-windows-x64.exe"
+          Copy-Item "companion/build/outputs/apk/release/companion-release.apk" "test-build/PhoneBackupHelper-test.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhoneBackup-test-build
+          path: test-build/
+          retention-days: 14
+
       # Merging a bot's pull request lists the bot as a contributor. The checks
       # above still show whether its update builds; copy it to your own branch.
       - name: Block merging Dependabot pull requests
