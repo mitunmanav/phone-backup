@@ -215,7 +215,7 @@ fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
 
 /// What makes an item the same as one already on the phone. The phone's own items give the same
 /// key, so restoring twice adds nothing twice.
-pub(super) fn key(kind: &str, item: &Value) -> String {
+pub(super) fn record_key(kind: &str, item: &Value) -> String {
     let s = |k| str_of(item, k);
     match kind {
         "contacts" => {
@@ -292,11 +292,11 @@ pub(super) fn missing<'a>(
     saved: &'a [Value],
     on_phone: &[Value],
 ) -> (usize, Vec<&'a Value>) {
-    let on_phone: HashSet<String> = on_phone.iter().map(|i| key(kind, i)).collect();
+    let on_phone: HashSet<String> = on_phone.iter().map(|i| record_key(kind, i)).collect();
     let mut seen = HashSet::new();
     let mut new = Vec::new();
     for item in saved {
-        let key = key(kind, item);
+        let key = record_key(kind, item);
         if !on_phone.contains(&key) && !seen.contains(&key) {
             new.push(item);
         }
@@ -801,7 +801,7 @@ mod tests {
         // b.jpg was not saved, so it cannot come back.
         assert_eq!(parts.len(), 3, "{parts:?}");
         assert_eq!(parts[2]["file"], "12_a.jpg");
-        assert_eq!(key("mms", m), "100|1|911|Look");
+        assert_eq!(record_key("mms", m), "100|1|911|Look");
         let _ = fs::remove_dir_all(&dir);
     }
 

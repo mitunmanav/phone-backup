@@ -154,6 +154,11 @@ pub(crate) fn update_sums_with(
     if sums == old {
         return Ok(());
     }
+    write_sums(root, &sums)
+}
+
+/// Saves the backup's checksums whole: a failed write leaves the old file as it was.
+pub(super) fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> std::io::Result<()> {
     let text: String = sums
         .iter()
         .map(|(path, sum)| format!("{sum}  {path}\n"))

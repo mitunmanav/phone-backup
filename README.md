@@ -43,7 +43,8 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 - **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice. Pick **Version** to restore the backup as it was after any earlier backup.
 - **Phone to phone:** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
 - **Read and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
-- **Tools** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts and free up phone space once files are safely backed up.
+- **Password:** Lock encrypts a backup with your password (AES-256-GCM, Argon2id), and a recovery key opens it if the password is forgotten. Verify still works without the password.
+- **Tools** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and save a backup as one `.zip` and open it again.
 
 Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your phone's brand.
 
@@ -72,7 +73,7 @@ Needs Windows 10 or 11 (64-bit) and an Android phone. For apps, contacts and mes
 - No account, ads or tracking. Your data is never sent anywhere.
 - The app only goes online when you click **Get adb** (downloads it from Google) or **Check for updates** (asks GitHub).
 - To read contacts, calls, messages and the calendar, it installs a small open-source helper on the phone and removes it afterwards.
-- Backups are not encrypted yet, so keep them on a drive only you use.
+- Backups are plain files unless you give one a password with **Lock**. The password is never saved; only the recovery key can stand in for it.
 
 More in the [FAQ](https://phonebackup.oddlybuilt.in/faq#privacy).
 

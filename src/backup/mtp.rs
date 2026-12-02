@@ -15,6 +15,10 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let root = dest.join(safe_name(&format!("{}_{}", info.model, info.serial_number)));
     let (mut files, mut copied, mut errors) = (0, Vec::new(), Vec::new());
     let mut kept = Vec::new();
+    if locked(&root) {
+        report(Msg::Locked(root.clone()));
+        return Err(LOCKED.into());
+    }
     // Files whose Windows name differs from the phone's: (path in the backup, phone path).
     let mut renames = Vec::new();
     let rec = Recorder::start(&root, "MTP");
@@ -80,13 +84,21 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
                 if is_junk(&format!("/sdcard/{path}")) || !pick.wants(&path, obj.size) {
                     continue;
                 }
+                // With scope "all", the file is kept sealed as X.pbenc.
+                let seal = rec.seal_for(&local);
+                let local = match seal {
+                    Some(_) => crypt::sealed_path(&local),
+                    None => local,
+                };
                 files += 1;
                 // Names changed for Windows go back to the phone under their real names.
                 if n == 0 && super::rel(&base, &local) != path {
                     renames.push((super::rel(&root, &local), format!("/sdcard/{path}")));
                 }
-                if let Ok(metadata) = fs::metadata(&local) {
-                    let backup_size = metadata.len();
+                // A file sealed with the backup's password is compared by its plain size.
+                if let Ok(metadata) = fs::metadata(&local)
+                    && let Some(backup_size) = plain_size(&local, metadata.len())
+                {
                     let (phone_time, backup_time) = if backup_size == obj.size {
                         let phone_time = local_phone_time_seconds(obj.modified.as_ref());
                         let backup_time = metadata
@@ -128,9 +140,18 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
                             .map_err(|e| e.to_string())?;
                     }
                     drop(out);
+                    let ready = match seal {
+                        Some(key) => {
+                            seal_beside(&part, &local, key, None).map_err(|e| e.to_string())?
+                        }
+                        None => part.clone(),
+                    };
                     // Only a fully downloaded file gets its real name, once the older copy is kept.
-                    rec.keep_old(&local).map_err(|e| e.to_string())?;
-                    fs::rename(&part, &local).map_err(|e| e.to_string())
+                    if let Err(e) = rec.keep_old(&local) {
+                        let _ = fs::remove_file(&ready);
+                        return Err(e.to_string());
+                    }
+                    fs::rename(&ready, &local).map_err(|e| e.to_string())
                 }
                 .await;
                 match result {
