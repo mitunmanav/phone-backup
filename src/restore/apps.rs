@@ -1,11 +1,13 @@
 //! Restoring saved apps to a phone.
 
+use super::scratch::Scratch;
+use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold};
 use crate::password::locked;
 use crate::phone::{adb, connected, run, shell};
-use crate::store::{copy_plain, is_sealed, plain_path, root_of};
+use crate::store::{is_sealed, plain_path, root_of};
 use crate::words::{count, were};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,35 +15,36 @@ use std::path::{Path, PathBuf};
 pub(super) const NO_APPS: &str = "This folder has no saved apps.";
 
 /// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
+/// Links and junctions are left alone: an installer is only ever taken from the backup itself.
 pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
-    let apps = if folder.join("apps").is_dir() {
-        folder.join("apps")
-    } else {
-        folder.to_path_buf()
+    let inner = folder.join("apps");
+    let apps = match fs::symlink_metadata(&inner) {
+        Ok(m) if m.is_dir() => inner,
+        _ => folder.to_path_buf(),
     };
-    let mut packages: Vec<(String, Vec<PathBuf>)> = fs::read_dir(&apps)
-        .map_err(|e| format!("Cannot open {}: {e}", apps.display()))?
-        .flatten()
-        .filter_map(|d| {
-            let apks: Vec<PathBuf> = fs::read_dir(d.path())
-                .ok()?
-                .flatten()
-                .map(|f| f.path())
-                .filter(|p| {
-                    plain_path(p)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
-                })
-                .collect();
-            (!apks.is_empty()).then(|| (d.file_name().to_string_lossy().into_owned(), apks))
-        })
-        .collect();
+    if let Err(e) = fs::read_dir(&apps) {
+        return Err(format!("Cannot open {}: {e}", apps.display()));
+    }
+    // Only `<package>/<file>`: deeper folders are not part of a saved app.
+    let found = walk(&apps, |rel| rel.contains('/'));
+    let mut by_package: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for f in found.files {
+        let Some((pkg, _)) = f.rel.split_once('/') else {
+            continue;
+        };
+        let apk = plain_path(&f.path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+        if apk {
+            by_package.entry(pkg.to_string()).or_default().push(f.path);
+        }
+    }
+    let packages: Vec<(String, Vec<PathBuf>)> = by_package.into_iter().collect();
     if packages.is_empty() {
         return Err(format!(
             "{NO_APPS} Choose the phone's backup folder, the one that holds the apps folder."
         ));
     }
-    packages.sort();
     Ok(packages)
 }
 
@@ -83,6 +86,14 @@ pub fn restore_apps(
         return Err(DISCONNECTED_APPS.into());
     }
     let installed = shell(serial, "pm list packages");
+    // Every phone lists the system itself; without it the list did not come, and each app
+    // would look missing.
+    if !installed.lines().any(|l| l.trim() == "package:android") {
+        if !connected(serial) {
+            return Err(DISCONNECTED_APPS.into());
+        }
+        return Err("The phone did not say which apps it has, so no app was installed. Unlock the phone, then restore again.".into());
+    }
     let total = packages.len();
     packages.retain(|(pkg, _)| {
         !installed
@@ -103,6 +114,8 @@ pub fn restore_apps(
         return Ok((said, 0));
     }
     let (mut done, mut failed) = (0, Vec::new());
+    // Plain copies of sealed installers and of those whose path is too long for adb.exe.
+    let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
         if hold() {
             return Err("You stopped the restore. Apps installed so far stay on the phone.".into());
@@ -112,28 +125,24 @@ pub fn restore_apps(
             n + 1,
             packages.len()
         )));
-        // Sealed installers are opened into a temporary folder first, and deleted after.
-        let tmp = std::env::temp_dir().join(format!("phone-backup-apks-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        // One folder per app, deleted after; an installer that cannot be opened fails the app.
+        let into = scratch.as_mut().and_then(|s| s.batch().ok());
         let opened: Vec<PathBuf> = apks
             .iter()
-            .map(|a| match is_sealed(a) {
-                false => Ok(a.clone()),
-                true => fs::create_dir_all(&tmp).and_then(|()| {
-                    copy_plain(
-                        a,
-                        &tmp.join(plain_path(a).file_name().unwrap_or_default()),
-                        None,
-                    )
-                }),
+            .map(|a| {
+                let name = plain_path(a);
+                let name = name.file_name().unwrap_or_default().to_string_lossy();
+                Scratch::pushable(a, &name, 0, into.as_deref())
             })
             .collect::<Result<_, _>>()
             .unwrap_or_default();
+        // Without -r an app that is already there fails instead of being replaced.
         let mut c = adb();
-        c.args(["-s", serial, "install-multiple", "-r"])
-            .args(&opened);
+        c.args(["-s", serial, "install-multiple"]).args(&opened);
         let installed = !opened.is_empty() && String::from_utf8_lossy(&run(c)).contains("Success");
-        let _ = fs::remove_dir_all(&tmp);
+        if let Some(dir) = into {
+            let _ = fs::remove_dir_all(dir);
+        }
         if installed {
             done += 1;
         } else if !connected(serial) {
@@ -167,21 +176,61 @@ mod tests {
 
     #[test]
     fn finds_saved_apps() {
-        let root = std::env::temp_dir().join(format!("phone-backup-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let app = root.join("apps").join("com.example");
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("base.apk"), "").unwrap();
         fs::write(app.join("split_config.en.APK"), "").unwrap();
         fs::write(app.join("notes.txt"), "").unwrap();
         fs::create_dir_all(root.join("apps").join("empty")).unwrap();
-        let found = saved_apps(&root).unwrap();
-        // The apps folder itself works as well as the phone's folder.
-        assert_eq!(saved_apps(&root.join("apps")).unwrap().len(), 1);
-        fs::remove_dir_all(&root).unwrap();
+        let found = saved_apps(root).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "com.example");
         assert_eq!(found[0].1.len(), 2);
-        assert!(saved_apps(&root).is_err());
+    }
+
+    #[test]
+    fn the_apps_folder_itself_can_be_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("apps").join("com.example");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("base.apk"), "").unwrap();
+        assert_eq!(saved_apps(&dir.path().join("apps")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_folder_without_saved_apps_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(saved_apps(dir.path()).err().unwrap().starts_with(NO_APPS));
+    }
+
+    #[test]
+    fn installers_in_deeper_folders_are_not_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("apps").join("com.example").join("old");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("base.apk"), "").unwrap();
+        assert!(saved_apps(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_app_folders_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("base.apk"), "").unwrap();
+        let apps = dir.path().join("backup").join("apps");
+        fs::create_dir_all(apps.join("com.real")).unwrap();
+        fs::write(apps.join("com.real").join("base.apk"), "").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, apps.join("com.linked")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("base.apk"), apps.join("com.real/split.apk"))
+            .unwrap();
+        let found = saved_apps(&dir.path().join("backup")).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "com.real");
+        assert_eq!(found[0].1, [apps.join("com.real").join("base.apk")]);
     }
 
     #[test]
