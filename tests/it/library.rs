@@ -1,0 +1,121 @@
+//! Saved backups as a whole: passwords, archives and merging working together on real folders.
+
+use crate::common::{folder, put};
+use phone_backup::backup::{update_sums, verify};
+use phone_backup::library::{merge_backups, open_archive, save_archive};
+use phone_backup::password::{
+    LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
+};
+use phone_backup::store::read_text;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Forgets a backup's unlocked key when the test ends, pass or fail.
+struct Unlocked(PathBuf);
+
+impl Drop for Unlocked {
+    fn drop(&mut self) {
+        forget(&self.0);
+    }
+}
+
+/// A backup at `root` holding `files`, with checksums for them, like one a backup run made.
+fn backup(root: &Path, files: &[(&str, &str)]) {
+    put(root, files);
+    let all: Vec<PathBuf> = files.iter().map(|(p, _)| root.join(p)).collect();
+    update_sums(root, &all, &all, &|_| {}).expect("write checksums");
+}
+
+const PHONE: [(&str, &str); 5] = [
+    ("files/DCIM/a.jpg", "photo"),
+    ("files/WhatsApp/Media/.Statuses/s.jpg", "status"),
+    ("files/.nomedia", ""),
+    ("files/Download/film.mp4.part", "half a download"),
+    ("data/sms.txt", "Row: 0 body=hello\n"),
+];
+
+#[test]
+fn a_fully_protected_backup_survives_an_archive_round_trip_and_password_removal() {
+    let (dir, out) = (folder(), folder());
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    set_password(&root, "pw", Scope::All).unwrap();
+    let _keys = Unlocked(root.clone());
+    protect(&root, &|_| {}).unwrap();
+    let zip = out.path().join("Pixel.zip");
+
+    save_archive(&root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+    let opened = open_archive(&zip, out.path(), Some("zip pw"), &|_| {}, &|| false).unwrap();
+    let _opened_keys = Unlocked(opened.folder.clone());
+    assert!(verify(&opened.folder, &|_| {}).is_ok());
+    unprotect(&opened.folder, &|_| {}).unwrap();
+
+    assert!(!has_password(&opened.folder));
+    for (rel, text) in PHONE {
+        assert_eq!(
+            fs::read_to_string(opened.folder.join(rel)).unwrap(),
+            text,
+            "{rel}"
+        );
+    }
+    assert!(verify(&opened.folder, &|_| {}).is_ok());
+}
+
+#[test]
+fn a_damaged_password_file_does_not_lose_the_backup() {
+    let dir = folder();
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    set_password(&root, "pw", Scope::Data).unwrap();
+    let _keys = Unlocked(root.clone());
+    protect(&root, &|_| {}).unwrap();
+    forget(&root);
+
+    fs::write(root.join(LOCK), "{ half wri").unwrap();
+    unlock(&root, "pw").unwrap();
+
+    assert_eq!(
+        read_text(&root.join("data/sms.txt")).as_deref(),
+        Some("Row: 0 body=hello\n")
+    );
+}
+
+#[test]
+fn merging_two_protected_backups_keeps_both_verifiable() {
+    let dir = folder();
+    let (a, b) = (dir.path().join("A_1"), dir.path().join("B_2"));
+    backup(&a, &[("files/DCIM/a.jpg", "from a"), ("data/sms.txt", "a")]);
+    backup(&b, &[("files/DCIM/b.jpg", "from b"), ("data/sms.txt", "b")]);
+    for (root, pw) in [(&a, "pw a"), (&b, "pw b")] {
+        set_password(root, pw, Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+    }
+    let _keys = (Unlocked(a.clone()), Unlocked(b.clone()));
+
+    let said = merge_backups(&a, &b, &|_| {}).unwrap();
+
+    assert!(said.starts_with("Copied 2 files."), "{said}");
+    assert_eq!(
+        read_text(&b.join("files/DCIM/a.jpg")).as_deref(),
+        Some("from a")
+    );
+    assert_eq!(read_text(&b.join("data/sms (2).txt")).as_deref(), Some("a"));
+    assert!(b.join("files/DCIM/a.jpg.pbenc").exists());
+    assert!(verify(&a, &|_| {}).is_ok());
+    assert!(verify(&b, &|_| {}).is_ok());
+}
+
+#[test]
+fn an_archive_opened_elsewhere_merges_back_as_already_there() {
+    let (dir, out) = (folder(), folder());
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    let zip = out.path().join("Pixel.zip");
+    save_archive(&root, &zip, None, &|_| {}, &|| false).unwrap();
+    let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+    let said = merge_backups(&opened.folder, &root, &|_| {}).unwrap();
+
+    assert!(said.starts_with("Copied 0 files. 5 files were"), "{said}");
+    assert!(verify(&root, &|_| {}).is_ok());
+}
