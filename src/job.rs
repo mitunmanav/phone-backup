@@ -97,7 +97,7 @@ pub enum Msg {
     /// The phone report was saved and opened, or why it was not.
     PhoneReport(Result<(), String>),
     Done(Result<Vec<Summary>, String>),
-    /// What `measure` found on the phone with this serial.
+    /// What `backup::read_sizes` found on the phone with this serial.
     Sizes(String, Vec<(String, u64)>, u64),
     /// A restore or transfer ended: what it did and how many files and apps failed, or why it stopped.
     Restored(Result<(String, usize), String>),

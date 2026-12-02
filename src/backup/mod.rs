@@ -10,7 +10,7 @@ mod names;
 mod pull;
 mod report;
 
-pub use adb::{Job, adb_backup, adb_backup_run, measure, read_sizes, too_long};
+pub use adb::{Job, adb_backup, adb_backup_run, read_sizes, too_long};
 pub use checksums::{
     CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, rel, renamed, sha256, sha256_bytes,
     update_sums, verify, write_sums,

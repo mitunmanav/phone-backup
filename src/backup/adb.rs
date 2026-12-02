@@ -138,18 +138,12 @@ fn storages(ask: &dyn Fn(&str) -> String) -> Vec<(String, String)> {
     all
 }
 
-/// The longest one reading for `measure` may take, so a phone that hangs does not keep the
+/// The longest one reading for `read_sizes` may take, so a phone that hangs does not keep the
 /// sizes "being read" for ever.
 const MEASURE_MOST: Duration = Duration::from_secs(300);
 
 const NOT_MEASURED: &str =
     "The sizes on the phone could not be read. Unlock the phone and keep it unlocked.";
-
-/// `read_sizes`, with nothing at all when the phone did not finish the reading.
-// shortcut: kept so the app builds until it calls read_sizes and shows its error.
-pub fn measure(serial: &str) -> (Vec<(String, u64)>, u64) {
-    read_sizes(serial).unwrap_or_default()
-}
 
 /// What the phone holds, to show the size of each choice before a backup: every file as
 /// (path inside its storage, size), and the total size of the installed apps. Stop does not cut

@@ -79,7 +79,7 @@ fn main() -> eframe::Result {
 
 /// The files in a backup: path, size and time, from `restore::backup_files`.
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
-/// What `backup::measure` found: every file and its size, and the size of the apps.
+/// What `backup::read_sizes` found: every file and its size, and the size of the apps.
 type Measured = (Vec<(String, u64)>, u64);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -269,8 +269,10 @@ struct App {
     size_cache: HashMap<PathBuf, u64>,
     /// Bumped whenever the folder sizes may have changed, so a walk started before is not kept.
     size_gen: u64,
-    /// No reading of the phone's sizes before this time: the last one came back empty.
+    /// No reading of the phone's sizes before this time: the last one was cut short or failed.
     measure_after: Option<Instant>,
+    /// Why the phone with this serial could not tell its sizes, until a reading works.
+    sizes_err: Option<(String, String)>,
     /// The number of the newest Wi-Fi request; older answers are dropped.
     wifi_req: u64,
     /// Diagnostics are being written.
@@ -293,7 +295,7 @@ struct App {
     report_err: Option<String>,
     dest: PathBuf,
     pick: Pick,
-    /// What `backup::measure` found on a phone, by serial; None while it runs.
+    /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
     tally: Option<(Pick, Tally)>,
@@ -624,6 +626,7 @@ impl App {
             size_cache: HashMap::new(),
             size_gen: 0,
             measure_after: None,
+            sizes_err: None,
             wifi_req: 0,
             diag_working: false,
             diag_err: None,

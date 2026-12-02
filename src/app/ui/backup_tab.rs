@@ -59,16 +59,23 @@ pub(crate) fn finished_with(n: usize) -> String {
     format!("Finished with {n} {}", plural(n, "problem"))
 }
 
-/// How long after a reading of the phone's sizes that was cut short it is read again.
+/// How long after a reading of the phone's sizes that was cut short or failed it is read again.
 const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
-/// A reading of the phone's sizes is kept only when no job ran meanwhile (a job's Stop cuts
-/// the phone's listing short) and the phone gave something back: a phone that answered
-/// nothing has not been read.
-fn measure_whole(undisturbed: bool, files: &[(String, u64)], apps: u64) -> bool {
-    undisturbed && (!files.is_empty() || apps > 0)
+/// What a reading of the phone's sizes leaves: the sizes, or why there are none. A reading
+/// beside a job (its Stop cuts the phone's listing short) is dropped without a word; both are
+/// read again a little later.
+fn sizes_reading(
+    undisturbed: bool,
+    r: Result<Measured, String>,
+) -> Result<Measured, Option<String>> {
+    match r {
+        _ if !undisturbed => Err(None),
+        Ok(sizes) => Ok(sizes),
+        Err(why) => Err(Some(why)),
+    }
 }
 
 /// A tile's word while its backup runs, or after it stopped: bytes copied of bytes to copy.
@@ -594,6 +601,7 @@ impl App {
         } else {
             None
         };
+        let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
 
         // The cable takes what the tiles leave, so it grows with the window. The same height with
         // or without a phone, so plugging one in moves nothing.
@@ -615,7 +623,8 @@ impl App {
                     }
                 )
             })
-            .count() as f32;
+            .count() as f32
+            + f32::from(u8::from(sizes_err.is_some()));
         let limits_row = if self.pick.limits().is_empty() {
             0.0
         } else {
@@ -635,6 +644,9 @@ impl App {
         self.hero(ui, t, hero);
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
+        if let Some(why) = sizes_err {
+            ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
+        }
 
         let phase = self.phase();
         if ready {
@@ -882,8 +894,9 @@ impl App {
     }
 
     /// Reads the sizes on the phone in the background, unless they are known or being read.
-    /// A reading cut short (a job ran meanwhile, or nothing came back) is not kept as the
-    /// phone's sizes: it is read again a little later.
+    /// A reading cut short (a job ran meanwhile, or the phone did not finish it) is not kept as
+    /// the phone's sizes: it is read again a little later, and a phone that did not finish says
+    /// why above the tiles.
     pub(crate) fn measure(&mut self) {
         let Some((serial, _)) = self.adb_phone() else {
             return;
@@ -898,22 +911,23 @@ impl App {
         self.sizes = Some((serial.clone(), None));
         let (started, asked) = (self.job_id, serial.clone());
         self.later(
-            move || backup::measure(&asked),
+            move || backup::read_sizes(&asked),
             move |app, r| {
                 let undisturbed = started == app.job_id && !app.running();
-                let whole = r
-                    .ok()
-                    .filter(|(list, apps)| measure_whole(undisturbed, list, *apps));
-                match whole {
+                match sizes_reading(undisturbed, r.and_then(|r| r)) {
                     // Sizes for a phone that was swapped for another while they were read are
                     // dropped.
-                    Some((list, apps)) if app.sizes.as_ref().is_some_and(|(s, _)| *s == serial) => {
-                        app.sizes = Some((serial, Some((list, apps))));
+                    Ok(sizes) if app.sizes.as_ref().is_some_and(|(s, _)| *s == serial) => {
+                        app.sizes = Some((serial, Some(sizes)));
                         app.tally = None;
                         app.measure_after = None;
+                        app.sizes_err = None;
                     }
-                    Some(_) => {}
-                    None => {
+                    Ok(_) => {}
+                    Err(why) => {
+                        if let Some(why) = why {
+                            app.sizes_err = Some((serial.clone(), why));
+                        }
                         app.sizes.take_if(|(s, m)| *s == serial && m.is_none());
                         app.measure_after = Some(Instant::now() + MEASURE_AGAIN);
                         app.ctx.request_repaint_after(MEASURE_AGAIN);
@@ -921,6 +935,13 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Why the sizes of the one USB-debugging phone could not be read, while none are known.
+    fn sizes_problem(&self, adb_phones: usize, measured: bool) -> Option<String> {
+        let (serial, why) = self.sizes_err.as_ref()?;
+        let current = self.adb_phone().is_some_and(|(s, _)| s == *serial);
+        (adb_phones == 1 && current && !measured).then(|| why.clone())
     }
 
     /// The room left on the backup folder's drive, read in the background and again after a
@@ -1237,12 +1258,24 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_cut_short_is_not_kept_as_the_phones_sizes() {
-        let files = vec![("DCIM/a.jpg".to_string(), 10)];
-        assert!(measure_whole(true, &files, 0));
-        assert!(measure_whole(true, &[], 5));
-        assert!(!measure_whole(true, &[], 0), "nothing came back");
-        assert!(!measure_whole(false, &files, 5), "a job ran meanwhile");
+    fn a_reading_beside_a_job_is_dropped_without_a_word() {
+        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        assert_eq!(sizes_reading(false, Ok(sizes)), Err(None));
+        assert_eq!(sizes_reading(false, Err("locked".into())), Err(None));
+    }
+
+    #[test]
+    fn a_reading_the_phone_did_not_finish_keeps_its_reason() {
+        assert_eq!(
+            sizes_reading(true, Err("locked".into())),
+            Err(Some("locked".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_finished_reading_is_kept_even_when_the_phone_is_empty() {
+        let empty = (Vec::new(), 0);
+        assert_eq!(sizes_reading(true, Ok(empty.clone())), Ok(empty));
     }
 
     #[test]
