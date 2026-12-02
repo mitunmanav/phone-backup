@@ -151,6 +151,29 @@ fn a_locked_backup_asks_for_its_password_before_exporting() {
 }
 
 #[test]
+fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    password::set_password(root, "pw", password::Scope::Data).unwrap();
+    let sms = "Row: 0 address=+15550100, date=1767225600000, type=1, body=Hi\n";
+    let sealed = store::write_file(root, &root.join("data/sms.txt"), sms.as_bytes()).unwrap();
+    fs::remove_file(root.join("data/sms.txt")).unwrap();
+    let mut bytes = fs::read(&sealed).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&sealed, bytes).unwrap();
+
+    let said = export(root, &|_| {});
+    password::forget(root);
+
+    let said = said.unwrap_err();
+    assert!(said.contains("Cannot read"), "{said}");
+    assert!(said.contains("sms.txt"), "{said}");
+    assert!(!root.join(EXPORTS).join("messages.csv").exists());
+}
+
+#[test]
 fn reads_and_exports_a_protected_backup() {
     let root = folder();
     let root = root.path();
