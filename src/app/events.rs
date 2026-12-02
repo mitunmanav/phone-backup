@@ -1,0 +1,427 @@
+//! What the window does with the news workers send it. Kept apart from drawing, so it can be
+//! tested without a window.
+
+use crate::jobs::{End, Event, backup_outcome};
+use crate::*;
+
+/// The progress line and how full the bar is, for `done` of `total` items of `job`.
+/// The bar never passes the end, even when files appear while the job runs.
+pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Option<f32>) {
+    let (verb, past) = match job {
+        Job::Verify => ("Checking", "checked"),
+        Job::Protect => ("Changing", "changed"),
+        _ => ("Copying", "copied"),
+    };
+    if total > 0 {
+        let line = format!("{verb} {} of {}…", count(done.min(total)), files(total));
+        (line, Some((done as f32 / total as f32).min(1.0)))
+    } else {
+        (format!("{} {past} so far", files(done)), None)
+    }
+}
+
+impl App {
+    /// Takes in one piece of news from a worker. Messages of a job other than the one running
+    /// (or last run) are dropped: they would land on the wrong job's page.
+    pub(crate) fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Then(apply) => apply(self),
+            Event::Msg(job, _) if job != 0 && job != self.job_id => {}
+            Event::Msg(_, msg) => self.on_msg(msg),
+            Event::End(job, _) if job != self.job_id => {}
+            Event::End(_, end) => {
+                self.busy.store(false, Ordering::Relaxed);
+                self.phone_job.store(false, Ordering::Relaxed);
+                // Whatever the job wrote, the folder sizes shown may have changed.
+                self.sizes_changed();
+                match end {
+                    End::Msg(msg) => self.on_msg(msg),
+                    End::Backup(done, failed) => self.backup_ended(done, failed),
+                }
+            }
+        }
+    }
+
+    fn backup_ended(&mut self, done: Vec<Summary>, failed: Vec<String>) {
+        let (result, failed) = backup_outcome(done, failed);
+        let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
+        self.finished(clean);
+        self.result = Some(result);
+        self.phones_failed = failed;
+        self.stopped_at = self.fraction;
+        self.free = None;
+        // A reading of the phone cut short by the backup's Stop would otherwise stay.
+        self.sizes = None;
+        self.tally = None;
+    }
+
+    pub(crate) fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Phones(_) if self.fixture != Fixture::Real => {}
+            Msg::Phones(p) => {
+                self.phones = Some(p);
+                self.adb_ok = phone::adb_installed();
+            }
+            Msg::Status(s) => {
+                self.status = s;
+                self.now.clear();
+                self.fraction = None;
+            }
+            Msg::Tiles(done, total) => self.tiles = Some((done, total)),
+            Msg::Progress { done, total, now } => {
+                self.now = now;
+                let (line, fraction) = progress_words(self.job, done, total);
+                self.status = line;
+                if fraction.is_some() && self.fraction.is_none() {
+                    self.progress_from = Instant::now();
+                }
+                self.fraction = fraction;
+            }
+            Msg::Wifi(r) => {
+                self.wifi_working = false;
+                self.wifi_msg = Some(r);
+            }
+            Msg::GotAdb(r) => {
+                self.adb_working = false;
+                self.adb_ok = phone::adb_installed();
+                self.adb_err = r.err();
+            }
+            Msg::Update(r) => {
+                self.update_working = false;
+                self.update = Some(r);
+            }
+            Msg::PhoneReport(r) => {
+                self.report_working = false;
+                self.report_err = r.err();
+            }
+            Msg::Transferred(Some((from, folder, ran)), r) => {
+                let ran = Arc::new(ran);
+                if let Some(plan) = &mut self.checking {
+                    plan.1 = folder.clone();
+                    plan.4 = Some(ran.clone());
+                }
+                self.source = Some((from, folder, ran));
+                if let Some(plan) = self.checking.take() {
+                    self.preview = Some((plan, r));
+                }
+            }
+            // The first phone's backup did not get far enough to check anything: there is no
+            // plan to hang the error on, so it shows as the transfer having stopped.
+            Msg::Transferred(None, r) => {
+                self.checking = None;
+                self.finished(false);
+                self.restore_msg = Some(Err(match r {
+                    Ok(m) | Err(m) => m,
+                }));
+                self.stopped_at = self.fraction;
+            }
+            Msg::Tidied(r) => {
+                self.finished(r.is_ok());
+                if r.is_ok() {
+                    self.tidied();
+                }
+                self.tidy_msg = Some(r);
+                let dir = self.scanned.clone();
+                self.scan(&dir);
+            }
+            Msg::Locked(root) => {
+                let ask = Ask::unlock(root, Some(self.job));
+                self.offer_ask(ask);
+            }
+            Msg::FolderSizes(sizes) => self.got_sizes(sizes),
+            Msg::Restored(r) => match self.checking.take() {
+                Some(plan) => self.preview = Some((plan, r.map(|(m, _)| m))),
+                None => {
+                    // Some files or apps not restored is a problem too.
+                    self.finished(matches!(r, Ok((_, 0))));
+                    self.restore_msg = Some(r);
+                    self.stopped_at = self.fraction;
+                }
+            },
+            // Sizes for a phone that was swapped for another while they were read are dropped.
+            Msg::Sizes(serial, list, apps)
+                if self.sizes.as_ref().is_some_and(|(s, _)| *s == serial) =>
+            {
+                self.sizes = Some((serial, Some((list, apps))));
+                self.tally = None;
+            }
+            Msg::Sizes(..) => {}
+            Msg::Exported(folder, r) => {
+                self.finished(r.is_ok());
+                self.export_msg = Some((folder, r));
+            }
+            Msg::Done(r) => match r {
+                Ok(done) => self.backup_ended(done, Vec::new()),
+                Err(e) => self.backup_ended(Vec::new(), vec![e]),
+            },
+            Msg::Verified(folder, r) => {
+                self.finished(r.is_ok());
+                self.verified = Some((folder, r));
+            }
+        }
+    }
+
+    /// A copy or delete finished well: what was chosen for a backup now gone or changed must
+    /// not carry over to another under the same name.
+    fn tidied(&mut self) {
+        let Some((from, into)) = self.tidying.take() else {
+            return;
+        };
+        match (self.job, into) {
+            (Job::Delete, _) => self.forget_backup(&from),
+            // The backup copied into holds more now: an earlier check or verify no longer fits.
+            (Job::Copy, Some(into)) => {
+                self.verified.take_if(|(f, _)| *f == into);
+                self.preview.take_if(|(p, _)| p.1 == into);
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets everything chosen for or found about the backup at `path`, deleted or renamed:
+    /// folder names repeat, and a new backup there must start clean.
+    pub(crate) fn forget_backup(&mut self, path: &Path) {
+        self.only.take_if(|(f, ..)| f == path);
+        self.version.take_if(|(f, _)| f == path);
+        self.verified.take_if(|(f, _)| f == path);
+        self.preview.take_if(|(p, _)| p.1 == path);
+        self.source.take_if(|(_, f, _)| f == path);
+        self.free_pick.take_if(|(f, _)| f == path);
+        self.export_msg.take_if(|(f, _)| f.starts_with(path));
+        self.size_cache.remove(path);
+    }
+
+    /// A job may have changed what the backups hold: their sizes are added up again, and a walk
+    /// running now is not kept.
+    pub(crate) fn sizes_changed(&mut self) {
+        self.size_cache.clear();
+        self.size_gen += 1;
+    }
+
+    /// Shows a dialog that comes from a worker. An open dialog is never replaced: a recovery
+    /// key on screen would be lost for good. The new one waits until that one closes.
+    pub(crate) fn offer_ask(&mut self, ask: Ask) {
+        if self.ask.is_none() {
+            self.ask = Some(ask);
+        } else {
+            self.asks_waiting.push(ask);
+        }
+    }
+
+    /// A Tools job's news.
+    pub(crate) fn on_tool(&mut self, done: tools::Done) {
+        let which = if matches!(done, tools::Done::Status(_)) {
+            self.tool_busy
+        } else {
+            self.sizes_changed();
+            self.tool_busy.take()
+        }
+        .unwrap_or("");
+        match done {
+            tools::Done::Status(s) => self.tool_status = s,
+            tools::Done::Dupes(Ok(groups)) => self.show_dupes(groups),
+            tools::Done::Dupes(Err(e))
+            | tools::Done::Matched(_, Err(e))
+            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
+            tools::Done::Book(Ok(book)) => {
+                let name = self
+                    .backups
+                    .iter()
+                    .find(|b| Some(&b.path) == self.chosen.as_ref())
+                    .map_or(String::new(), |b| b.name.clone());
+                self.go(Tab::Read);
+                self.reading = Some(Reading::new(name, book));
+            }
+            tools::Done::Matched(_, Ok((list, left))) if list.is_empty() => {
+                self.tool_msg = Some((
+                    which,
+                    Err(format!(
+                        "None of the {} chosen match their backup copy on the phone, so nothing was deleted.",
+                        files(left)
+                    )),
+                ))
+            }
+            tools::Done::Matched(serial, Ok((list, left))) => {
+                self.confirm = Some(Confirm::Phone(serial, list, left));
+            }
+            tools::Done::Text(r) => self.tool_msg = Some((which, r)),
+            tools::Done::Opened(r) => {
+                let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
+                self.tool_msg = Some((which, said));
+                if let Ok(o) = r {
+                    let dir = self.scanned.clone();
+                    self.scan(&dir);
+                    if let Some(key) = o.recovery {
+                        self.offer_ask(Ask::Recovery(o.folder, key.into(), false));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A job ended: the chosen sound, or the problem sound if it did not end well, and a taskbar
+    /// flash if the window is in the background.
+    pub(crate) fn finished(&self, ok: bool) {
+        if self.sound {
+            sound::play_sound(if ok {
+                sound::SOUNDS[self.sound_pick].1
+            } else {
+                sound::PROBLEM
+            });
+        }
+        if !self.ctx.input(|i| i.focused) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::with(
+            egui::Context::default(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        )
+    }
+
+    /// As `begin` does, without its checks: a job numbered `id` is running.
+    fn running(app: &mut App, job: Job, id: u64) {
+        app.job_id = id;
+        app.job = job;
+        app.busy.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_finished_job_is_marked_done_when_its_result_arrives() {
+        let mut app = app();
+        running(&mut app, Job::Verify, 3);
+        let folder = PathBuf::from("backup");
+        app.on_event(Event::End(
+            3,
+            End::Msg(Msg::Verified(folder, Ok("ok".into()))),
+        ));
+        assert!(!app.running());
+        assert!(app.verified.is_some());
+    }
+
+    #[test]
+    fn an_older_jobs_result_does_not_land_on_the_new_job() {
+        let mut app = app();
+        running(&mut app, Job::Restore, 2);
+        let plan: Plan = ("serial".into(), "b".into(), true, true, None, [true; 4]);
+        app.checking = Some(plan);
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Restored(Ok(("old".into(), 0)))),
+        ));
+        assert!(app.running(), "the new job is still running");
+        assert!(app.preview.is_none() && app.restore_msg.is_none());
+        assert!(app.checking.is_some());
+    }
+
+    #[test]
+    fn an_older_jobs_progress_is_dropped() {
+        let mut app = app();
+        running(&mut app, Job::Backup, 5);
+        app.on_event(Event::Msg(4, Msg::Status("old job".into())));
+        assert_eq!(app.status, "");
+        app.on_event(Event::Msg(5, Msg::Status("this job".into())));
+        assert_eq!(app.status, "this job");
+    }
+
+    #[test]
+    fn a_failed_transfer_check_shows_its_error() {
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.checking = Some(("to".into(), PathBuf::new(), true, true, None, [true; 4]));
+        app.fraction = Some(0.25);
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Transferred(None, Err("unplugged".into()))),
+        ));
+        assert_eq!(app.restore_msg, Some(Err("unplugged".into())));
+        assert_eq!(app.stopped_at, Some(0.25));
+        assert!(app.checking.is_none());
+    }
+
+    #[test]
+    fn a_locked_backup_does_not_replace_a_recovery_key_on_screen() {
+        let mut app = app();
+        let key = "KEY".to_string().into();
+        app.ask = Some(Ask::Recovery("a".into(), key, false));
+        app.on_msg(Msg::Locked("b".into()));
+        assert!(matches!(app.ask, Some(Ask::Recovery(..))));
+        assert!(matches!(app.asks_waiting[..], [Ask::Unlock(..)]));
+    }
+
+    #[test]
+    fn a_backup_of_two_phones_keeps_the_one_that_worked() {
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        let one = Summary {
+            name: "One".into(),
+            root: "One_1".into(),
+            files: 3,
+            copied: 3,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+        };
+        let failed = vec!["Two: The phone was disconnected.".to_string()];
+        app.on_event(Event::End(1, End::Backup(vec![one], failed.clone())));
+        assert_eq!(
+            app.result.as_ref().map(|r| r.as_ref().map(|d| d.len())),
+            Some(Ok(1))
+        );
+        assert_eq!(app.phones_failed, failed);
+    }
+
+    #[test]
+    fn a_finished_backup_reads_the_phone_sizes_again() {
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.sizes = Some(("serial".into(), Some((Vec::new(), 0))));
+        app.on_event(Event::End(
+            1,
+            End::Backup(Vec::new(), vec!["stopped".into()]),
+        ));
+        assert!(app.sizes.is_none());
+    }
+
+    #[test]
+    fn deleting_a_backup_forgets_what_was_chosen_for_it() {
+        let mut app = app();
+        let gone = PathBuf::from("Pixel_1");
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((gone.clone(), None));
+        app.only = Some((gone.clone(), Arc::new(HashSet::new()), 3));
+        app.version = Some((gone.clone(), "2026-01-01_000000".into()));
+        app.free_pick = Some((gone.clone(), HashSet::new()));
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
+        assert!(app.only.is_none() && app.free_pick.is_none());
+        assert_eq!(app.version_of(&gone), None);
+    }
+
+    #[test]
+    fn progress_never_passes_the_end() {
+        let (line, fraction) = progress_words(Job::Backup, 11, 10);
+        assert_eq!(fraction, Some(1.0));
+        assert_eq!(line, "Copying 10 of 10 files…");
+    }
+
+    #[test]
+    fn progress_without_a_total_names_the_jobs_own_work() {
+        assert_eq!(
+            progress_words(Job::Verify, 3, 0).0,
+            "3 files checked so far"
+        );
+        assert_eq!(progress_words(Job::Backup, 1, 0).0, "1 file copied so far");
+    }
+}

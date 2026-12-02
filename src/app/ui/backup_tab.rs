@@ -59,6 +59,18 @@ pub(crate) fn finished_with(n: usize) -> String {
     format!("Finished with {n} {}", plural(n, "problem"))
 }
 
+/// How long after a reading of the phone's sizes that was cut short it is read again.
+const MEASURE_AGAIN: Duration = Duration::from_secs(30);
+/// How often the room left on the backup folder's drive is read again.
+const FREE_AGAIN: Duration = Duration::from_secs(30);
+
+/// A reading of the phone's sizes is kept only when no job ran meanwhile (a job's Stop cuts
+/// the phone's listing short) and the phone gave something back: a phone that answered
+/// nothing has not been read.
+fn measure_whole(undisturbed: bool, files: &[(String, u64)], apps: u64) -> bool {
+    undisturbed && (!files.is_empty() || apps > 0)
+}
+
 /// A tile's word while its backup runs, or after it stopped: bytes copied of bytes to copy.
 fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     // None on the phone, or all of it already in the backup.
@@ -115,7 +127,8 @@ impl App {
         match &self.result {
             _ if self.busy.load(Ordering::Relaxed) => Phase::Running,
             None => Phase::Idle,
-            Some(Ok(done)) => Phase::Done(problems(done)),
+            // A phone that could not be backed up beside one that was is a problem too.
+            Some(Ok(done)) => Phase::Done(problems(done) + self.phones_failed.len()),
             Some(Err(_)) => Phase::Stopped,
         }
     }
@@ -432,10 +445,7 @@ impl App {
         }
 
         // What each end says.
-        if self.free.as_ref().is_none_or(|(d, _)| *d != self.dest) {
-            self.free = Some((self.dest.clone(), disk::free_on(&self.dest)));
-        }
-        let free = self.free.as_ref().and_then(|f| f.1);
+        let free = self.free_space();
         let free_words = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
         let dest_name = self.dest.file_name().map_or_else(
             || self.dest.display().to_string(),
@@ -576,7 +586,7 @@ impl App {
         // File transfer mode can only reach files.
         let mtp_only = adb.is_empty() && mtp.is_some();
         if !adb.is_empty() && !busy {
-            self.measure(ui.ctx());
+            self.measure();
         }
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
@@ -778,15 +788,17 @@ impl App {
     /// How to get a phone connected: the help page, and Wi-Fi when `wifi`. Without adb, the way
     /// to get it comes first.
     pub(crate) fn connect_help(&mut self, ui: &mut egui::Ui, t: &Tokens, wifi: bool) {
+        // While a job runs the page cannot change, so the links that open another page wait.
+        let free = !self.running();
         ui.horizontal_wrapped(|ui| {
-            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", true).clicked() {
+            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", free).clicked() {
                 self.go(Tab::Settings);
             }
             if quiet(ui, t, "How to turn on USB debugging", true).clicked() {
                 self.help_from = self.tab;
                 self.go(Tab::Help);
             }
-            if wifi && quiet(ui, t, "Connect over Wi-Fi", true).clicked() {
+            if wifi && quiet(ui, t, "Connect over Wi-Fi", free).clicked() {
                 self.wifi_open = true;
             }
         });
@@ -870,20 +882,72 @@ impl App {
     }
 
     /// Reads the sizes on the phone in the background, unless they are known or being read.
-    pub(crate) fn measure(&mut self, ctx: &egui::Context) {
+    /// A reading cut short (a job ran meanwhile, or nothing came back) is not kept as the
+    /// phone's sizes: it is read again a little later.
+    pub(crate) fn measure(&mut self) {
         let Some((serial, _)) = self.adb_phone() else {
             return;
         };
-        if self.fixture != Fixture::Real || self.sizes.as_ref().is_some_and(|(s, _)| *s == serial) {
+        if self.fixture != Fixture::Real
+            || self.running()
+            || self.sizes.as_ref().is_some_and(|(s, _)| *s == serial)
+            || self.measure_after.is_some_and(|t| Instant::now() < t)
+        {
             return;
         }
         self.sizes = Some((serial.clone(), None));
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        thread::spawn(move || {
-            let (list, apps) = backup::measure(&serial);
-            let _ = tx.send(Msg::Sizes(serial, list, apps));
-            ctx.request_repaint();
-        });
+        let (started, asked) = (self.job_id, serial.clone());
+        self.later(
+            move || backup::measure(&asked),
+            move |app, r| {
+                let undisturbed = started == app.job_id && !app.running();
+                let whole = r
+                    .ok()
+                    .filter(|(list, apps)| measure_whole(undisturbed, list, *apps));
+                match whole {
+                    // Sizes for a phone that was swapped for another while they were read are
+                    // dropped.
+                    Some((list, apps)) if app.sizes.as_ref().is_some_and(|(s, _)| *s == serial) => {
+                        app.sizes = Some((serial, Some((list, apps))));
+                        app.tally = None;
+                        app.measure_after = None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        app.sizes.take_if(|(s, m)| *s == serial && m.is_none());
+                        app.measure_after = Some(Instant::now() + MEASURE_AGAIN);
+                        app.ctx.request_repaint_after(MEASURE_AGAIN);
+                    }
+                }
+            },
+        );
+    }
+
+    /// The room left on the backup folder's drive, read in the background and again after a
+    /// while; None until it is known.
+    pub(crate) fn free_space(&mut self) -> Option<u64> {
+        let stale = match &self.free {
+            Some((dest, _, at)) => *dest != self.dest || at.elapsed() > FREE_AGAIN,
+            None => true,
+        };
+        if stale {
+            let dest = self.dest.clone();
+            // The last reading stays shown for the same folder while it is read again.
+            let old = self.free.take().filter(|f| f.0 == dest).and_then(|f| f.1);
+            self.free = Some((dest.clone(), old, Instant::now()));
+            let asked = dest.clone();
+            self.later(
+                move || disk::free_on(&asked),
+                move |app, r| {
+                    if let Some((d, free, _)) = &mut app.free
+                        && *d == dest
+                    {
+                        *free = r.ok().flatten();
+                    }
+                },
+            );
+        }
+        self.free.as_ref().and_then(|f| f.1)
     }
 
     /// The connected phone's apps size and the sizes for the current choices, once measured.
@@ -1047,6 +1111,20 @@ impl App {
                 });
             }
             Some(Ok(summaries)) => {
+                if !self.phones_failed.is_empty() {
+                    ui.add_space(16.0);
+                    result_box(t).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("Backup stopped")
+                                .font(semibold(16.0))
+                                .color(t.error),
+                        );
+                        for e in &self.phones_failed {
+                            ui.label(e);
+                        }
+                    });
+                }
                 for s in summaries {
                     // A clean backup has said all it needs in the command bar.
                     let clean = s.errors.is_empty()
@@ -1156,6 +1234,15 @@ mod tests {
             ]),
             4
         );
+    }
+
+    #[test]
+    fn a_reading_cut_short_is_not_kept_as_the_phones_sizes() {
+        let files = vec![("DCIM/a.jpg".to_string(), 10)];
+        assert!(measure_whole(true, &files, 0));
+        assert!(measure_whole(true, &[], 5));
+        assert!(!measure_whole(true, &[], 0), "nothing came back");
+        assert!(!measure_whole(false, &files, 5), "a job ran meanwhile");
     }
 
     #[test]

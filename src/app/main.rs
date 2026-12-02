@@ -1,8 +1,11 @@
 // No console window behind the app on Windows.
 #![windows_subsystem = "windows"]
 
+mod events;
 mod fixture;
 mod jobs;
+mod lifecycle;
+mod prefs;
 mod sound;
 mod ui;
 
@@ -11,6 +14,8 @@ use eframe::egui::{
     TextStyle, vec2,
 };
 use fixture::*;
+use jobs::Event;
+use lifecycle::remove_old_open_copies;
 use phone_backup::backup::{KINDS, Pick, Summary, Tally};
 use phone_backup::job::Msg;
 use phone_backup::phone::Phone;
@@ -22,7 +27,7 @@ use phone_backup::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -94,7 +99,7 @@ enum Tab {
 }
 
 /// What the running (or last) job is.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Job {
     Backup,
     /// Restores, checks and phone-to-phone transfers: they all end in a restore.
@@ -122,8 +127,14 @@ enum PwStep {
         sure: bool,
         err: Option<String>,
     },
-    /// What to do with a backup that has a password.
-    Menu,
+    /// What to do with a backup that has a password: whether it protects everything, a change
+    /// that was stopped part way, and whether a recovery key was made. Read once when the
+    /// dialog opens, not on every frame.
+    Menu {
+        all: bool,
+        pending: Option<password::Pending>,
+        recovery: bool,
+    },
     Change {
         pw: zeroize::Zeroizing<String>,
         again: zeroize::Zeroizing<String>,
@@ -146,6 +157,18 @@ impl PwStep {
             all: false,
             sure: false,
             err: None,
+        }
+    }
+
+    /// The menu of a backup that has a password, as its lock file says now.
+    fn menu(path: &Path) -> PwStep {
+        let lock = password::lock_of(path).ok().flatten();
+        PwStep::Menu {
+            all: lock
+                .as_ref()
+                .is_some_and(|l| l.scope == password::Scope::All),
+            pending: lock.as_ref().and_then(|l| l.pending),
+            recovery: password::has_recovery(path),
         }
     }
 }
@@ -173,37 +196,87 @@ enum Ask {
     /// The backup to copy from, and the one chosen to copy into.
     Copy(PathBuf, Option<PathBuf>),
     /// A backup's password is needed: the backup, the password (or recovery key) being typed,
-    /// why the last try failed, the job to run again once it is unlocked, and whether the
-    /// recovery key is typed instead of the password.
+    /// why the last try failed, the job to run again once it is unlocked, whether the
+    /// recovery key is typed instead of the password, and whether the backup has one.
     Unlock(
         PathBuf,
         zeroize::Zeroizing<String>,
         Option<String>,
         Option<Job>,
         bool,
+        bool,
     ),
     /// A new recovery key, shown once, and whether the user ticked that they kept it.
     Recovery(PathBuf, zeroize::Zeroizing<String>, bool),
     /// Saving a backup as one zip: the backup, the password typed twice (none for a plain
-    /// archive), and why the last try was refused.
+    /// archive), why the last try was refused, and whether the backup has a password (then the
+    /// archive must have one too).
     Archive(
         PathBuf,
         zeroize::Zeroizing<String>,
         zeroize::Zeroizing<String>,
         Option<String>,
+        bool,
     ),
     /// Opening a zip that has a password: the file, the password, why the last try failed.
     OpenArchive(PathBuf, zeroize::Zeroizing<String>, Option<String>),
     /// The password dialog of a backup.
     Password(PathBuf, PwStep),
+    /// Something went wrong that the user must hear of: a title and what to do.
+    Note(String, String),
+}
+
+impl Ask {
+    /// Asks for the password of `root`, then runs `job` again when it stopped for it.
+    fn unlock(root: PathBuf, job: Option<Job>) -> Ask {
+        let recovery = password::has_recovery(&root);
+        Ask::Unlock(root, Default::default(), None, job, false, recovery)
+    }
 }
 
 struct App {
     /// Wakes the window when a worker has news for it.
     ctx: egui::Context,
-    tx: mpsc::Sender<Msg>,
-    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Event>,
+    rx: mpsc::Receiver<Event>,
+    /// A job of the command bar runs; cleared when its last message reaches the window.
     busy: Arc<AtomicBool>,
+    /// The running job reads or writes a phone: phone detection waits meanwhile.
+    phone_job: Arc<AtomicBool>,
+    /// The number of the running or last job; messages of other jobs are dropped.
+    job_id: u64,
+    /// What the running copy or delete works on: the backup, and the one copied into.
+    tidying: Option<(PathBuf, Option<PathBuf>)>,
+    /// Phones that failed in a backup that saved another phone: one line each.
+    phones_failed: Vec<String>,
+    /// Dialogs from workers that wait for the open one to close.
+    asks_waiting: Vec<Ask>,
+    /// The open dialog's answer is being worked out (a password checked): its buttons wait.
+    ask_busy: bool,
+    /// When Stop and close was chosen, while the job is still stopping.
+    closing_since: Option<Instant>,
+    /// The user chose Close anyway: the window closes without waiting for the job.
+    force_close: bool,
+    /// The newest listing of the backup folder; older ones that arrive late are dropped.
+    scan_id: u64,
+    /// The backup folder is being listed.
+    scanning: bool,
+    /// A worker is adding up backup folder sizes; another walk waits for it.
+    sizing: bool,
+    /// The folders were listed again while sizes were being added up: add up once more.
+    size_again: bool,
+    /// Folder sizes already added up, kept until a job may have changed them.
+    size_cache: HashMap<PathBuf, u64>,
+    /// Bumped whenever the folder sizes may have changed, so a walk started before is not kept.
+    size_gen: u64,
+    /// No reading of the phone's sizes before this time: the last one came back empty.
+    measure_after: Option<Instant>,
+    /// The number of the newest Wi-Fi request; older answers are dropped.
+    wifi_req: u64,
+    /// Diagnostics are being written.
+    diag_working: bool,
+    /// Why the last diagnostics could not be saved.
+    diag_err: Option<String>,
     /// None until the first check has finished.
     phones: Option<Vec<Phone>>,
     adb_ok: bool,
@@ -233,8 +306,9 @@ struct App {
     stopped_at: Option<f32>,
     /// The running or last backup's bytes copied and to copy, per tile (`Msg::Tiles`).
     tiles: Option<([u64; 6], [u64; 6])>,
-    /// The folder last asked about and the room left for it; None after a backup changes that.
-    free: Option<(PathBuf, Option<u64>)>,
+    /// The folder last asked about, the room left on it (None while it is read, or unknown), and
+    /// when it was read; None after a backup changes that.
+    free: Option<(PathBuf, Option<u64>, Instant)>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// When Pause was pressed, while the job is paused.
@@ -473,17 +547,18 @@ impl App {
                 ..egui::style::ScrollStyle::solid()
             };
         });
-        if let Some(g) = cc.storage.and_then(|s| s.get_string("grey")?.parse().ok()) {
-            GREY.store(g, Ordering::Relaxed);
-        }
         ctx.set_visuals_of(egui::Theme::Light, visuals(false));
         ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
-        let (tx, rx) = mpsc::channel();
-        let (tool_tx, tool_rx) = mpsc::channel();
-        let busy = Arc::new(AtomicBool::new(false));
+        let read = |key: &str| cc.storage.and_then(|s| s.get_string(key));
+        let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
+        GREY.store(prefs.grey, Ordering::Relaxed);
+        let mut app = App::with(ctx.clone(), prefs);
+        if app.auto_zoom.is_some() {
+            app.auto_zoom = Some(ctx.zoom_factor());
+        }
         {
-            // Looks for phones every 2 seconds, except while a backup is using the phone.
-            let (tx, ctx, busy) = (tx.clone(), ctx.clone(), busy.clone());
+            // Looks for phones every 2 seconds, except while a job is using a phone.
+            let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
             thread::spawn(move || {
                 // The window hears only of changes, so it stays asleep while nothing happens.
                 let mut last = None;
@@ -491,7 +566,7 @@ impl App {
                     if !busy.load(Ordering::Relaxed) {
                         let seen = (phone::detect(), phone::adb_installed());
                         if last.as_ref() != Some(&seen) {
-                            if tx.send(Msg::Phones(seen.0.clone())).is_err() {
+                            if tx.send(Event::Msg(0, Msg::Phones(seen.0.clone()))).is_err() {
                                 break;
                             }
                             last = Some(seen);
@@ -505,45 +580,53 @@ impl App {
                 }
             });
         }
+        // Plain copies of locked files left by a run that crashed or was killed.
+        remove_old_open_copies(&env::temp_dir(), std::process::id());
+        // A crash of the window itself still deletes this run's plain copies.
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if thread::current().name() == Some("main") {
+                store::remove_open_copies();
+            }
+            before(info);
+        }));
+        if cfg!(debug_assertions) && test_run() {
+            app.intro = None;
+            let spec = env::var("PB_FIXTURE").unwrap_or_default();
+            for word in app.apply_fixture(ctx, &spec) {
+                eprintln!("PB_FIXTURE: unknown word {word:?}");
+            }
+        }
+        app
+    }
 
-        // Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
-        let default_dest = PathBuf::from(env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
-            .join("Phone backups");
-        let dest = cc
-            .storage
-            .and_then(|s| s.get_string("dest"))
-            .map(PathBuf::from)
-            .unwrap_or(default_dest);
-        // Stored as three 0/1 digits: files, apps, data. Everything is on by default.
-        let bits: Vec<bool> = cc
-            .storage
-            .and_then(|s| s.get_string("pick"))
-            .unwrap_or_default()
-            .chars()
-            .map(|c| c != '0')
-            .collect();
-        let on = |i: usize| bits.get(i).copied().unwrap_or(true);
-        // Then the five types; folders one per line (none: all); the size limit in bytes.
-        let get = |key: &str| {
-            cc.storage
-                .and_then(|s| s.get_string(key))
-                .unwrap_or_default()
-        };
-        let pick = Pick {
-            files: on(0),
-            apps: on(1),
-            data: on(2),
-            folders: get("folders").lines().map(str::to_string).collect(),
-            kinds: std::array::from_fn(|k| on(3 + k)),
-            max_size: get("max_size").parse().ok(),
-            ..Pick::default()
-        };
-
-        let mut app = Self {
-            ctx: ctx.clone(),
+    /// The window's state before anything is shown, with the settings `prefs`.
+    fn with(ctx: egui::Context, prefs: prefs::Prefs) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (tool_tx, tool_rx) = mpsc::channel();
+        Self {
+            ctx,
             tx,
             rx,
-            busy,
+            busy: Arc::new(AtomicBool::new(false)),
+            phone_job: Arc::new(AtomicBool::new(false)),
+            job_id: 0,
+            tidying: None,
+            phones_failed: Vec::new(),
+            asks_waiting: Vec::new(),
+            ask_busy: false,
+            closing_since: None,
+            force_close: false,
+            scan_id: 0,
+            scanning: false,
+            sizing: false,
+            size_again: false,
+            size_cache: HashMap::new(),
+            size_gen: 0,
+            measure_after: None,
+            wifi_req: 0,
+            diag_working: false,
+            diag_err: None,
             phones: None,
             adb_ok: true,
             adb_agreed: false,
@@ -553,8 +636,8 @@ impl App {
             update: None,
             report_working: false,
             report_err: None,
-            dest,
-            pick,
+            dest: prefs.dest,
+            pick: prefs.pick,
             sizes: None,
             tally: None,
             choosing: false,
@@ -567,15 +650,9 @@ impl App {
             progress_from: Instant::now(),
             paused_at: None,
             result: None,
-            pair_addr: cc
-                .storage
-                .and_then(|s| s.get_string("pair_addr"))
-                .unwrap_or_default(),
+            pair_addr: prefs.pair_addr,
             pair_code: String::new(),
-            connect_addr: cc
-                .storage
-                .and_then(|s| s.get_string("connect_addr"))
-                .unwrap_or_default(),
+            connect_addr: prefs.connect_addr,
             wifi_msg: None,
             wifi_working: false,
             wifi_open: false,
@@ -591,17 +668,9 @@ impl App {
             logo: None,
             motion: motion_on(),
             // A first run has no saved backup folder yet.
-            intro: cc
-                .storage
-                .is_some_and(|s| s.get_string("dest").is_none())
-                .then_some(0),
-            sound: cc.storage.and_then(|s| s.get_string("sound")).as_deref() == Some("1"),
-            sound_pick: cc
-                .storage
-                .and_then(|s| s.get_string("sound_pick"))
-                .and_then(|s| s.parse().ok())
-                .filter(|&i| i < sound::SOUNDS.len())
-                .unwrap_or(0),
+            intro: prefs.first_run.then_some(0),
+            sound: prefs.sound,
+            sound_pick: prefs.sound_pick,
             restore_report: None,
             job: Job::Backup,
             verified: None,
@@ -616,13 +685,8 @@ impl App {
             restore_apps: true,
             restore_personal: [true; 4],
             only: None,
+            keep: prefs.keep,
             version: None,
-            keep: cc
-                .storage
-                .and_then(|s| s.get_string("keep"))
-                .and_then(|s| s.parse().ok())
-                .filter(|&i| i < KEEP.len())
-                .unwrap_or(0),
             picker: None,
             from: None,
             to: None,
@@ -635,12 +699,8 @@ impl App {
             tool: 0,
             tool_busy: None,
             stop_tool: false,
-            auto_zoom: (cc
-                .storage
-                .and_then(|s| s.get_string("auto_zoom"))
-                .as_deref()
-                != Some("off"))
-            .then(|| ctx.zoom_factor()),
+            // Off for good once the user zoomed by hand; `new` sets the factor itself.
+            auto_zoom: prefs.auto_zoom.then_some(1.0),
             tool_status: String::new(),
             tool_msg: None,
             dupes: None,
@@ -652,247 +712,22 @@ impl App {
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
-        };
-        // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
-        // [delete|rename|copy|password|password-menu|unlock|recovery] [light|dark] [wifi] [busy [paused]] [stopask] [stoptool] [choose] [done] [stopped] [noadb[=working|failed]] [badusb] [zoom=<factor>] [scroll=<px>] [pick=<backup folder>]
-        // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>]" opens
-        // straight on test data; delete, rename and copy open that dialog for the first backup; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; pick= opens the file picker on a real folder; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
-        // picture of the window and closes.
-        // update=working|new|same|failed also shows that result of Check for updates.
-        if cfg!(debug_assertions) && test_run() {
-            app.intro = None;
-            let spec = env::var("PB_FIXTURE").unwrap_or_default();
-            for word in spec.split_whitespace() {
-                match word {
-                    "privacy" => app.tab = Tab::Privacy,
-                    "license" => app.tab = Tab::License,
-                    "help" => app.tab = Tab::Help,
-                    _ if word.starts_with("intro") => {
-                        app.intro = Some(word.get(6..).and_then(|n| n.parse().ok()).unwrap_or(0))
-                    }
-                    "worst" => app.load_fixture(Fixture::Worst),
-                    "empty" => app.load_fixture(Fixture::Empty),
-                    "one" => app.load_fixture(Fixture::One),
-                    "many" => app.load_fixture(Fixture::Many),
-                    "pixel" => app.load_fixture(Fixture::Pixel),
-                    "checked" => app.fixture_checked(),
-                    "restore" => app.tab = Tab::Restore,
-                    "transfer" => app.tab = Tab::Transfer,
-                    "history" => {
-                        app.tab = Tab::Restore;
-                        let b = app.backups.first().map(|b| b.path.clone());
-                        app.choose(b.clone());
-                        let run =
-                            |name: &str, how: &str, added: usize, replaced: usize| library::Run {
-                                name: name.into(),
-                                how: how.into(),
-                                added: vec![(String::new(), 0); added],
-                                replaced: vec![
-                                    library::Replaced {
-                                        path: String::new(),
-                                        size: 0,
-                                        sum: None,
-                                    };
-                                    replaced
-                                ],
-                                finished: true,
-                                ..Default::default()
-                            };
-                        let runs = vec![
-                            run("2026-09-02_191407", "USB or Wi-Fi", 4210, 0),
-                            run("2026-10-14_082233", "MTP", 312, 6),
-                            run("2026-11-10_143205", "USB or Wi-Fi", 57, 3),
-                        ];
-                        let pick = Some(runs[1].name.clone());
-                        app.ask = Some(Ask::History(b.unwrap_or_default(), runs, pick));
-                    }
-                    "delete" | "rename" | "copy" | "password" | "password-menu" | "unlock"
-                    | "recovery" => {
-                        app.tab = Tab::Restore;
-                        let b = app
-                            .backups
-                            .first()
-                            .map(|b| b.path.clone())
-                            .unwrap_or_default();
-                        let into = app.backups.get(1).map(|b| b.path.clone());
-                        app.ask = Some(match word {
-                            "delete" => Ask::Delete(b, 3),
-                            "rename" => Ask::Rename(
-                                b,
-                                "Mum's old phone: before the reset".into(),
-                                Some("Windows does not allow that name.".into()),
-                            ),
-                            "password" => Ask::Password(b, PwStep::new()),
-                            "password-menu" => Ask::Password(b, PwStep::Menu),
-                            "unlock" => Ask::Unlock(
-                                b,
-                                Default::default(),
-                                Some("That password does not open this backup.".into()),
-                                None,
-                                false,
-                            ),
-                            "recovery" => Ask::Recovery(
-                                b,
-                                "K7QF-M2XA-PL4D-RRTE-WB3N-C6HJ-ZS5V-GU2Y".to_string().into(),
-                                false,
-                            ),
-                            _ => Ask::Copy(b, into),
-                        });
-                    }
-                    "tools" => app.tab = Tab::Tools,
-                    _ if word.starts_with("tool=") => app.tool = word[5..].parse().unwrap_or(0),
-                    "settings" => app.tab = Tab::Settings,
-                    "sound" => app.sound = true,
-                    _ if word.starts_with("update=") => {
-                        app.update_working = word == "update=working";
-                        app.update = match &word[7..] {
-                            "new" => Some(Ok(Some("12.34.56".into()))),
-                            "same" => Some(Ok(None)),
-                            "failed" => Some(Err("Could not reach GitHub (curl: (28) Connection timed out after 30002 milliseconds). Check the internet connection, then try again.".into())),
-                            _ => None,
-                        };
-                    }
-                    "light" => ctx.set_theme(egui::Theme::Light),
-                    "dark" => ctx.set_theme(egui::Theme::Dark),
-                    "wifi" => {
-                        app.wifi_open = true;
-                        app.qr = qrcodegen::QrCode::encode_text(
-                            &phone::qr_code().2,
-                            qrcodegen::QrCodeEcc::Medium,
-                        )
-                        .ok();
-                    }
-                    "choose" => app.choosing = true,
-                    "stopask" => (app.confirm_close, app.stop_only) = (true, true),
-                    "paused" => {
-                        job::PAUSE.store(true, Ordering::Relaxed);
-                        app.paused_at = Some(Instant::now());
-                    }
-                    "stoptool" => (app.tool_busy, app.stop_tool) = (Some("dupes"), true),
-                    "badusb" => app.phones = Some(vec![Phone::UsbFailed]),
-                    _ if word.starts_with("noadb") => {
-                        app.adb_ok = false;
-                        app.adb_working = word == "noadb=working";
-                        if word == "noadb=failed" {
-                            app.adb_err = Some(r"Cannot save to C:\Users\Bartholomew Fitzgerald\AppData\Local\Programs\Phone Backup: Access is denied. (os error 5). Move this app to a folder you can change, such as your Desktop, then try again.".into());
-                        }
-                    }
-                    "report=working" => app.report_working = true,
-                    "report=failed" => {
-                        app.report_err = Some("The phone did not answer. Check that it is still connected, then try again.".into());
-                    }
-                    "busy" => {
-                        app.busy.store(true, Ordering::Relaxed);
-                        if app.tab != Tab::Backup {
-                            app.job = Job::Restore;
-                        }
-                        app.status = "Copying 48,213 of 128,456 files…".into();
-                        app.now = r"/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4".into();
-                        app.fraction = Some(0.375);
-                        app.progress_from = Instant::now() - Duration::from_secs(431);
-                        app.tiles = Some((
-                            [19_200_000_000, 0, 0, 0, 0, 0],
-                            [
-                                31_400_000_000,
-                                9_800_000_000,
-                                0,
-                                1_200_000_000,
-                                2_600_000_000,
-                                3_100_000_000,
-                            ],
-                        ));
-                    }
-                    "done" if app.tab != Tab::Backup => {
-                        app.restore_msg = Some(Ok(("Copied 1,093 files back to the phone. 47,120 files were already there.".into(), 0)));
-                        app.restore_report = Some(app.dest.join("restore-report.txt"));
-                    }
-                    "stopped" if app.tab != Tab::Backup => {
-                        app.restore_msg = Some(Err(
-                            "You stopped the restore. Files copied so far stay on the phone."
-                                .into(),
-                        ));
-                        app.stopped_at = Some(0.62);
-                    }
-                    "done" => {
-                        app.result = Some(Ok(vec![Summary {
-                            name: "Phone".into(),
-                            root: app.dest.clone(),
-                            files: 128_456,
-                            copied: 1_093,
-                            errors: vec![],
-                            data: vec![("Contacts", true), ("Messages", true)],
-                            notes: vec![],
-                            full: true,
-                            pick: Pick::default(),
-                        }]));
-                    }
-                    "stopped" => {
-                        app.result = Some(Err("You stopped the backup. Files copied so far are kept; press Try again to continue.".into()));
-                        app.stopped_at = Some(0.62);
-                        app.tiles = Some((
-                            [31_400_000_000, 2_100_000_000, 0, 0, 0, 0],
-                            [
-                                31_400_000_000,
-                                9_800_000_000,
-                                0,
-                                1_200_000_000,
-                                2_600_000_000,
-                                3_100_000_000,
-                            ],
-                        ));
-                    }
-                    _ if word.starts_with("zoom=") => {
-                        app.auto_zoom = None;
-                        ctx.set_zoom_factor(word[5..].parse().unwrap_or(1.0))
-                    }
-                    _ if word.starts_with("pick=") => app.open_picker(ctx, word[5..].into(), false),
-                    _ if word.starts_with("read=") => {
-                        if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
-                            app.reading = Some(Reading::new("Test backup".into(), book));
-                            app.tab = Tab::Read;
-                        }
-                    }
-                    "contacts" | "calls" | "calendar" => {
-                        if let Some(r) = &mut app.reading {
-                            r.part = match word {
-                                "contacts" => Part::Contacts,
-                                "calls" => Part::Calls,
-                                _ => Part::Calendar,
-                            };
-                            r.refilter();
-                        }
-                    }
-                    _ if word.starts_with("shot=") => app.shot = Some(word[5..].into()),
-                    _ if word.starts_with("size=") => {
-                        if let Some((w, h)) = word[5..].split_once('x')
-                            && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
-                        }
-                    }
-                    _ => app.scroll = word.strip_prefix("scroll=").and_then(|n| n.parse().ok()),
-                }
-            }
         }
-        app
     }
-}
 
-impl App {
-    /// A job ended: the chosen sound, or the problem sound if it did not end well, and a taskbar
-    /// flash if the window is in the background.
-    fn finished(&self, ctx: &egui::Context, ok: bool) {
-        if self.sound {
-            sound::play_sound(if ok {
-                sound::SOUNDS[self.sound_pick].1
-            } else {
-                sound::PROBLEM
-            });
-        }
-        if !ctx.input(|i| i.focused) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
+    /// The settings to save, as they stand now.
+    fn prefs(&self) -> prefs::Prefs {
+        prefs::Prefs {
+            dest: self.dest.clone(),
+            first_run: false,
+            pick: self.pick.clone(),
+            pair_addr: self.pair_addr.clone(),
+            connect_addr: self.connect_addr.clone(),
+            sound: self.sound,
+            sound_pick: self.sound_pick,
+            keep: self.keep,
+            grey: GREY.load(Ordering::Relaxed),
+            auto_zoom: self.auto_zoom.is_some(),
         }
     }
 }
@@ -920,235 +755,14 @@ impl eframe::App for App {
         if self.shot.is_some() {
             ui.ctx().request_repaint();
         }
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Phones(_) if self.fixture != Fixture::Real => {}
-                Msg::Phones(p) => {
-                    self.phones = Some(p);
-                    self.adb_ok = phone::adb_installed();
-                }
-                Msg::Status(s) => {
-                    self.status = s;
-                    self.now.clear();
-                    self.fraction = None;
-                }
-                Msg::Tiles(done, total) => self.tiles = Some((done, total)),
-                Msg::Progress { done, total, now } => {
-                    self.now = now;
-                    if total > 0 {
-                        let verb = match self.job {
-                            Job::Verify => "Checking",
-                            Job::Protect => "Changing",
-                            _ => "Copying",
-                        };
-                        self.status = format!("{verb} {} of {}…", count(done), files(total));
-                        if self.fraction.is_none() {
-                            self.progress_from = Instant::now();
-                        }
-                        self.fraction = Some(done as f32 / total as f32);
-                    } else {
-                        self.status = format!("{} copied so far", files(done));
-                        self.fraction = None;
-                    }
-                }
-                Msg::Wifi(r) => {
-                    self.wifi_working = false;
-                    self.qr = None;
-                    self.wifi_msg = Some(r);
-                }
-                Msg::GotAdb(r) => {
-                    self.adb_working = false;
-                    self.adb_ok = phone::adb_installed();
-                    self.adb_err = r.err();
-                }
-                Msg::Update(r) => {
-                    self.update_working = false;
-                    self.update = Some(r);
-                }
-                Msg::PhoneReport(r) => {
-                    self.report_working = false;
-                    self.report_err = r.err();
-                }
-                Msg::Transferred(folder, r) => {
-                    if let Some((from, folder, ran)) = folder {
-                        let ran = Arc::new(ran);
-                        if let Some(plan) = &mut self.checking {
-                            plan.1 = folder.clone();
-                            plan.4 = Some(ran.clone());
-                        }
-                        self.source = Some((from, folder, ran));
-                    }
-                    if let Some(plan) = self.checking.take() {
-                        self.preview = Some((plan, r));
-                    }
-                }
-                Msg::Tidied(r) => {
-                    self.finished(ui.ctx(), r.is_ok());
-                    self.tidy_msg = Some(r);
-                    let dir = self.scanned.clone();
-                    self.scan(&dir);
-                }
-                Msg::Locked(root) => {
-                    let job = Some(self.job);
-                    self.ask = Some(Ask::Unlock(root, Default::default(), None, job, false));
-                }
-                Msg::FolderSizes(sizes) => {
-                    for (path, n) in sizes {
-                        if let Some(b) = self.backups.iter_mut().find(|b| b.path == path) {
-                            b.bytes = Some(n);
-                        }
-                    }
-                }
-                Msg::Restored(r) => match self.checking.take() {
-                    Some(plan) => self.preview = Some((plan, r.map(|(m, _)| m))),
-                    None => {
-                        // Some files or apps not restored is a problem too.
-                        self.finished(ui.ctx(), matches!(r, Ok((_, 0))));
-                        self.restore_msg = Some(r);
-                        self.stopped_at = self.fraction;
-                    }
-                },
-                // Sizes for a phone that was swapped for another while they were read are dropped.
-                Msg::Sizes(serial, list, apps)
-                    if self.sizes.as_ref().is_some_and(|(s, _)| *s == serial) =>
-                {
-                    self.sizes = Some((serial, Some((list, apps))));
-                    self.tally = None;
-                }
-                Msg::Sizes(..) => {}
-                Msg::Exported(folder, r) => {
-                    self.finished(ui.ctx(), r.is_ok());
-                    self.export_msg = Some((folder, r));
-                }
-                Msg::Done(r) => {
-                    self.finished(ui.ctx(), r.as_ref().is_ok_and(|d| ui::problems(d) == 0));
-                    self.result = Some(r);
-                    self.stopped_at = self.fraction;
-                    self.free = None;
-                }
-                Msg::Verified(folder, r) => {
-                    self.finished(ui.ctx(), r.is_ok());
-                    self.verified = Some((folder, r));
-                }
-            }
+        while let Ok(ev) = self.rx.try_recv() {
+            self.on_event(ev);
         }
-
         while let Ok(done) = self.tool_rx.try_recv() {
-            let which = if matches!(done, tools::Done::Status(_)) {
-                self.tool_busy
-            } else {
-                self.tool_busy.take()
-            }
-            .unwrap_or("");
-            match done {
-                tools::Done::Status(s) => self.tool_status = s,
-                tools::Done::Dupes(Ok(groups)) => self.show_dupes(groups),
-                tools::Done::Dupes(Err(e))
-                | tools::Done::Matched(_, Err(e))
-                | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
-                tools::Done::Book(Ok(book)) => {
-                    let name = self
-                        .backups
-                        .iter()
-                        .find(|b| Some(&b.path) == self.chosen.as_ref())
-                        .map_or(String::new(), |b| b.name.clone());
-                    self.go(Tab::Read);
-                    self.reading = Some(Reading::new(name, book));
-                }
-                tools::Done::Matched(_, Ok((list, left))) if list.is_empty() => {
-                    self.tool_msg = Some((
-                        which,
-                        Err(format!(
-                            "None of the {} chosen match their backup copy on the phone, so nothing was deleted.",
-                            files(left)
-                        )),
-                    ))
-                }
-                tools::Done::Matched(serial, Ok((list, left))) => {
-                    self.confirm = Some(Confirm::Phone(serial, list, left));
-                }
-                tools::Done::Text(r) => self.tool_msg = Some((which, r)),
-                tools::Done::Opened(r) => {
-                    let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
-                    self.tool_msg = Some((which, said));
-                    if let Ok(o) = r {
-                        let dir = self.scanned.clone();
-                        self.scan(&dir);
-                        if let Some(key) = o.recovery {
-                            self.ask = Some(Ask::Recovery(o.folder, key.into(), false));
-                        }
-                    }
-                }
-            }
+            self.on_tool(done);
         }
 
-        // Closing mid-backup asks first, then stops adb cleanly instead of leaving it running.
-        let busy = self.busy.load(Ordering::Relaxed);
-        if ui.ctx().input(|i| i.viewport().close_requested()) && busy {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
-            self.stop_only = false;
-        }
-        if self.closing && !busy {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        // The job ended while Stop was being asked about: nothing is left to stop.
-        if self.stop_only && !busy {
-            self.confirm_close = false;
-        }
-        if self.confirm_close {
-            let transfer = self.tab == Tab::Transfer && self.job == Job::Restore;
-            let (title, body) = match self.job {
-                _ if transfer => ("Stop the transfer?", "Files copied so far are kept."),
-                Job::Restore => (
-                    "Stop restoring?",
-                    "Everything restored so far stays on the phone.",
-                ),
-                Job::Backup => (
-                    "Stop the backup?",
-                    "Files copied so far are kept. The next backup continues where this one stopped.",
-                ),
-                Job::Copy => ("Stop copying?", "Files copied so far stay in the backup."),
-                Job::Verify => (
-                    "Stop checking the backup?",
-                    "The backup is not changed. You can check it again later.",
-                ),
-                Job::Export => (
-                    "Stop exporting?",
-                    "Files exported so far are kept. The backup itself is not changed.",
-                ),
-                Job::Protect => (
-                    "Stop changing the backup?",
-                    "Files changed so far are kept. Choose Lock on the backup again to finish.",
-                ),
-                Job::Delete => (
-                    "Close when the delete ends?",
-                    "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
-                ),
-            };
-            let (go, stay) = match self.job {
-                _ if transfer => ("Stop and close", "Keep transferring"),
-                Job::Restore => ("Stop and close", "Keep restoring"),
-                Job::Backup => ("Stop and close", "Keep backing up"),
-                Job::Copy => ("Stop and close", "Keep copying"),
-                Job::Delete => ("Close when done", "Keep open"),
-                Job::Verify => ("Stop and close", "Keep checking"),
-                Job::Export => ("Stop and close", "Keep exporting"),
-                Job::Protect => ("Stop and close", "Keep going"),
-            };
-            let go = if self.stop_only { "Stop" } else { go };
-            // Esc or a click outside means keep going, the safe answer.
-            if let Some(yes) = confirm(ui.ctx(), title, go, stay, true, |ui| {
-                ui.add(egui::Label::new(body).wrap());
-            }) {
-                if yes {
-                    job::STOP.store(true, Ordering::Relaxed);
-                    self.closing = !self.stop_only;
-                }
-                self.confirm_close = false;
-            }
-        }
+        self.closing_window(ui.ctx());
         let t = tokens(ui.visuals().dark_mode);
         if self.wifi_open {
             self.wifi_dialog(ui.ctx(), &t);
@@ -1211,100 +825,37 @@ impl eframe::App for App {
         if test_run() {
             return;
         }
-        storage.set_string("dest", self.dest.display().to_string());
-        let bit = |b: bool| if b { '1' } else { '0' };
-        storage.set_string("pair_addr", self.pair_addr.clone());
-        storage.set_string("connect_addr", self.connect_addr.clone());
-        storage.set_string("sound", bit(self.sound).to_string());
-        storage.set_string("sound_pick", self.sound_pick.to_string());
-        storage.set_string("keep", self.keep.to_string());
-        storage.set_string("grey", GREY.load(Ordering::Relaxed).to_string());
-        storage.set_string(
-            "auto_zoom",
-            if self.auto_zoom.is_some() {
-                "on"
-            } else {
-                "off"
-            }
-            .into(),
-        );
-        storage.set_string(
-            "pick",
-            [self.pick.files, self.pick.apps, self.pick.data]
-                .iter()
-                .chain(&self.pick.kinds)
-                .map(|&b| bit(b))
-                .collect(),
-        );
-        // Each folder ends its line, so {""} (top-level files only) saves as a blank line, not
-        // as nothing, which would load back as all folders.
-        let folders: String = self.pick.folders.iter().map(|f| format!("{f}\n")).collect();
-        storage.set_string("folders", folders);
-        storage.set_string(
-            "max_size",
-            self.pick
-                .max_size
-                .map(|m| m.to_string())
-                .unwrap_or_default(),
-        );
+        for (key, value) in self.prefs().to_kv() {
+            storage.set_string(key, value);
+        }
     }
 }
 
+/// The word helpers come from the library; these stay here only until `src/words.rs` has its
+/// own tests for them.
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn counts_with_commas() {
-        assert_eq!(super::count(0), "0");
-        assert_eq!(super::count(999), "999");
-        assert_eq!(super::count(1280), "1,280");
-        assert_eq!(super::count(1234567), "1,234,567");
-        assert_eq!(super::files(1), "1 file");
-        assert_eq!(super::files(1280), "1,280 files");
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1280), "1,280");
+        assert_eq!(count(1234567), "1,234,567");
+        assert_eq!(files(1), "1 file");
+        assert_eq!(files(1280), "1,280 files");
     }
 
     #[test]
-    fn words_for_counts_and_ages() {
-        assert_eq!(super::words::were(1), "was");
-        assert_eq!(super::words::were(2), "were");
-        assert_eq!(super::or_list(&["call history".into()]), "call history");
+    fn joins_choices_with_or() {
+        assert_eq!(phone_backup::words::were(1), "was");
+        assert_eq!(phone_backup::words::were(2), "were");
+        assert_eq!(or_list(&["call history".into()]), "call history");
         assert_eq!(
-            super::or_list(&["call history".into(), "messages".into()]),
+            or_list(&["call history".into(), "messages".into()]),
             "call history or messages"
         );
-        assert_eq!(
-            super::or_list(&["a".into(), "b".into(), "c".into()]),
-            "a, b or c"
-        );
-        assert_eq!(super::days_ago(Some(1)), "yesterday");
-        assert_eq!(super::days_ago(Some(44)), "44 days ago");
-        assert_eq!(super::days_ago(Some(45)), "2 months ago");
-        assert_eq!(super::days_ago(Some(344)), "11 months ago");
-        assert_eq!(super::days_ago(Some(345)), "1 year ago");
-        assert_eq!(super::days_ago(Some(365)), "1 year ago");
-        assert_eq!(super::days_ago(Some(1284)), "3 years ago");
-    }
-
-    #[test]
-    fn says_time_left() {
-        assert_eq!(super::time_left(30), "less than a minute left");
-        assert_eq!(super::time_left(690), "about 12 min left");
-        assert_eq!(super::time_left(3540), "about 59 min left");
-        assert_eq!(super::time_left(3600), "about 1 h left");
-        assert_eq!(super::time_left(7800), "about 2 h 10 min left");
-    }
-
-    #[test]
-    fn previews_pictures_only() {
-        let dir = std::env::temp_dir().join(format!("pb-thumb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (pic, text) = (dir.join("wide.png"), dir.join("note.jpg"));
-        image::RgbImage::new(120, 60).save(&pic).unwrap();
-        // A wrong extension does not fool it: the contents decide.
-        std::fs::write(&text, "not a picture").unwrap();
-        let thumb = super::thumbnail(&pic).unwrap();
-        let none = super::thumbnail(&text);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(thumb.size, [80, 80]);
-        assert!(none.is_none());
+        assert_eq!(or_list(&["a".into(), "b".into(), "c".into()]), "a, b or c");
     }
 }

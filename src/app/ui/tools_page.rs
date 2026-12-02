@@ -15,6 +15,9 @@ struct Tool {
 
 const ICON_PHONE: &str = "\u{E8EA}";
 
+/// How many tools the Tools page offers.
+pub(crate) const TOOL_COUNT: usize = TOOLS.len();
+
 const TOOLS: [Tool; 7] = [
     Tool {
         id: "read",
@@ -98,8 +101,8 @@ impl App {
         })
     }
 
-    /// Deleting must never pick one of several phones by guesswork.
-    fn many_phones(&self) -> bool {
+    /// Deleting or restoring must never pick one of several phones by guesswork.
+    pub(crate) fn many_phones(&self) -> bool {
         self.phones
             .iter()
             .flatten()
@@ -108,25 +111,31 @@ impl App {
             > 1
     }
 
-    /// Runs a tool on a worker thread; `which` is the panel that shows its progress and result.
+    /// Runs a tool on a worker thread and keeps the computer awake until it ends; `which` is
+    /// the panel that shows its progress and result. Nothing runs while another job does, or on
+    /// test data, where it would act on made-up folders.
     pub(crate) fn run_tool(
         &mut self,
-        ctx: &egui::Context,
         which: &'static str,
-        job: impl FnOnce(&dyn Fn(String)) -> tools::Done + Send + 'static,
+        work: impl FnOnce(&dyn Fn(String)) -> tools::Done + Send + 'static,
     ) {
+        if self.running() || self.fixture != Fixture::Real {
+            return;
+        }
         tools::STOP.store(false, Ordering::Relaxed);
         self.tool_busy = Some(which);
         self.tool_status = "Working…".into();
         self.tool_msg = None;
-        let (tx, ctx) = (self.tool_tx.clone(), ctx.clone());
+        let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
         thread::spawn(move || {
+            job::keep_awake(true);
             let say = |s: String| {
                 let _ = tx.send(tools::Done::Status(s));
                 ctx.request_repaint();
             };
             let done =
-                crate::jobs::caught(|| job(&say)).unwrap_or_else(|e| tools::Done::Text(Err(e)));
+                crate::jobs::caught(|| work(&say)).unwrap_or_else(|e| tools::Done::Text(Err(e)));
+            job::keep_awake(false);
             let _ = tx.send(done);
             ctx.request_repaint();
         });
@@ -158,7 +167,7 @@ impl App {
 
     pub(crate) fn tools_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let width = ui.available_width();
-        let locked = self.tool_busy.is_some();
+        let locked = self.running();
         // One row when it fits, else rows of four and three; very narrow windows get three.
         let cols: f32 = match width {
             w if w >= 760.0 => TOOLS.len() as f32,
@@ -269,7 +278,7 @@ impl App {
         let wrapped = |ui: &mut egui::Ui, text: RichText| {
             ui.add(egui::Label::new(text).wrap());
         };
-        let running = self.tool_busy.is_some();
+        let running = self.running();
         let full = ui.available_width().min(680.0);
         ui.set_max_width(full);
         wrapped(ui, txt(k.name, 18.0, 600.0, t.ink));
@@ -455,9 +464,8 @@ impl App {
             if self.tool_busy == Some(k.id) {
                 let stopping = tools::STOP.load(Ordering::Relaxed);
                 let label = if stopping { "Stopping…" } else { "Stop" };
-                // Only these two look at tools::STOP; the others end on their own, so get no button.
-                if matches!(k.id, "dupes" | "heic" | "zip")
-                    && quiet(ui, t, label, !stopping).clicked()
+                // Only these look at tools::STOP; the others end on their own, so get no button.
+                if crate::lifecycle::tool_can_stop(k.id) && quiet(ui, t, label, !stopping).clicked()
                 {
                     self.stop_tool = true;
                 }
@@ -470,7 +478,7 @@ impl App {
                         && !self.ask_password(&f, false)
                     {
                         let version = self.version_of(&f);
-                        self.run_tool(ui.ctx(), "read", move |say| {
+                        self.run_tool("read", move |say| {
                             say("Reading the backup…".into());
                             tools::Done::Book(export::book_as_of(&f, version.as_deref()))
                         });
@@ -483,7 +491,8 @@ impl App {
                         && !self.ask_password(&f, false)
                     {
                         let (pw, again) = (Default::default(), Default::default());
-                        self.ask = Some(Ask::Archive(f, pw, again, None));
+                        let must = password::has_password(&f);
+                        self.ask = Some(Ask::Archive(f, pw, again, None, must));
                     }
                     if quiet(ui, t, "Open a .zip…", !running).clicked()
                         && let Some(zip) = rfd::FileDialog::new()
@@ -494,7 +503,7 @@ impl App {
                             Ok(true) => {
                                 self.ask = Some(Ask::OpenArchive(zip, Default::default(), None))
                             }
-                            Ok(false) => self.open_zip(ui.ctx(), zip, None),
+                            Ok(false) => self.open_zip(zip, None),
                             Err(e) => self.tool_msg = Some(("zip", Err(e))),
                         }
                     }
@@ -517,7 +526,7 @@ impl App {
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, true)
                     {
-                        self.run_tool(ui.ctx(), "heic", move |say| {
+                        self.run_tool("heic", move |say| {
                             tools::Done::Text(tools::heic_to_jpg(&f, say))
                         });
                     }
@@ -540,7 +549,7 @@ impl App {
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
-                        self.run_tool(ui.ctx(), "contacts", move |_| {
+                        self.run_tool("contacts", move |_| {
                             tools::Done::Text(tools::merge_contacts(&f))
                         });
                     }
@@ -551,7 +560,7 @@ impl App {
                         && let (Some(f), Some(serial)) = (folder.clone(), serial.clone())
                         && !self.ask_password(&f, true)
                     {
-                        self.run_tool(ui.ctx(), "phone", move |say| {
+                        self.run_tool("phone", move |say| {
                             say("Checking the files on the phone…".into());
                             tools::Done::Matched(
                                 serial.clone(),
@@ -739,19 +748,14 @@ impl App {
             && !self.ask_password(&f, true)
         {
             self.dupes = None;
-            self.run_tool(ui.ctx(), "dupes", move |say| {
+            self.run_tool("dupes", move |say| {
                 tools::Done::Dupes(tools::duplicates(&f, say))
             });
         }
     }
 
     /// Saves backup `folder` as a zip the user names, encrypted when `password` is given.
-    pub(crate) fn save_zip(
-        &mut self,
-        ctx: &egui::Context,
-        folder: PathBuf,
-        password: Option<String>,
-    ) {
+    pub(crate) fn save_zip(&mut self, folder: PathBuf, password: Option<String>) {
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -771,7 +775,7 @@ impl App {
             return;
         }
         let password = password.map(zeroize::Zeroizing::new);
-        self.run_tool(ctx, "zip", move |say| {
+        self.run_tool("zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
             tools::Done::Text(library::save_archive(
                 &folder,
@@ -784,10 +788,10 @@ impl App {
     }
 
     /// Unpacks a zip into the backup folder as a new backup.
-    pub(crate) fn open_zip(&mut self, ctx: &egui::Context, zip: PathBuf, password: Option<String>) {
+    pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<String>) {
         let dest = self.dest.clone();
         let password = password.map(zeroize::Zeroizing::new);
-        self.run_tool(ctx, "zip", move |say| {
+        self.run_tool("zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
             let _ = fs::create_dir_all(&dest);
             tools::Done::Opened(library::open_archive(
@@ -872,7 +876,7 @@ impl App {
                 self.dupes = None;
                 // Copies are only listed for the chosen backup.
                 let folder = self.chosen.clone().unwrap_or_default();
-                self.run_tool(ctx, "dupes", move |_| {
+                self.run_tool("dupes", move |_| {
                     tools::Done::Text(tools::delete_copies(&folder, &list))
                 });
             }
@@ -884,7 +888,7 @@ impl App {
             }
             Some(Confirm::Phone(serial, list, _)) if yes => {
                 self.free_pick = None;
-                self.run_tool(ctx, "phone", move |say| {
+                self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
                     tools::Done::Text(tools::delete_from_phone(&serial, &list))
                 });

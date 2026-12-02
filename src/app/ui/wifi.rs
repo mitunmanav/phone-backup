@@ -1,10 +1,21 @@
 use crate::*;
 
-/// "192.168.1.5:37145" or "phone.local:5555": a host, a colon and a port number.
+/// "192.168.1.5:37145", "phone.local:5555" or "[fe80::1]:5555": a host, a colon and a port
+/// number. An IPv6 host needs its brackets, and a web address is not a host.
 pub(crate) fn valid_addr(addr: &str) -> bool {
     addr.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty() && !host.contains(' ') && port.parse::<u16>().is_ok_and(|p| p > 0)
+        let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => !v6.is_empty() && v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':'),
+            None => !host.is_empty() && !host.contains([' ', ':', '/', '[', ']']),
+        };
+        host_ok && port.parse::<u16>().is_ok_and(|p| p > 0)
     })
+}
+
+/// A Wi-Fi answer counts only for the latest request: a late one from an earlier QR code or
+/// pairing must not hide a new code or end a pairing that is still running.
+pub(crate) fn wifi_answer_counts(asked: u64, latest: u64) -> bool {
+    asked == latest
 }
 
 /// The QR code with its 4-module quiet border, black on white in both themes so phone cameras
@@ -30,31 +41,48 @@ pub(crate) fn qr_image(ui: &mut egui::Ui, qr: &qrcodegen::QrCode) {
 }
 
 impl App {
-    pub(crate) fn run_wifi(&mut self, ctx: &egui::Context, args: Vec<String>) {
+    pub(crate) fn run_wifi(&mut self, args: Vec<String>) {
         self.stop_qr();
         self.wifi_working = true;
         self.wifi_msg = None;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        thread::spawn(move || {
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let _ = tx.send(Msg::Wifi(phone::wifi(&args)));
-            ctx.request_repaint();
-        });
+        self.wifi_req += 1;
+        let asked = self.wifi_req;
+        self.later(
+            move || {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                phone::wifi(&args)
+            },
+            move |app, r| {
+                if wifi_answer_counts(asked, app.wifi_req) {
+                    app.wifi_working = false;
+                    app.wifi_msg = Some(r.and_then(|r| r));
+                }
+            },
+        );
     }
 
     /// Shows a new QR code and waits in the background for the phone to scan it.
-    pub(crate) fn show_qr(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_qr(&mut self) {
         let (name, password, text) = phone::qr_code();
         self.qr = qrcodegen::QrCode::encode_text(&text, qrcodegen::QrCodeEcc::Medium).ok();
         self.wifi_msg = None;
+        self.wifi_req += 1;
+        let asked = self.wifi_req;
         let id = phone::QR_WAIT.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        thread::spawn(move || {
-            if let Some(r) = phone::qr_pair(&name, &password, id) {
-                let _ = tx.send(Msg::Wifi(r));
-                ctx.request_repaint();
-            }
-        });
+        self.later(
+            move || phone::qr_pair(&name, &password, id),
+            move |app, r| {
+                let r = match r {
+                    Ok(None) => return,
+                    Ok(Some(r)) => r,
+                    Err(e) => Err(e),
+                };
+                if wifi_answer_counts(asked, app.wifi_req) {
+                    app.qr = None;
+                    app.wifi_msg = Some(r);
+                }
+            },
+        );
     }
 
     pub(crate) fn stop_qr(&mut self) {
@@ -89,7 +117,7 @@ impl App {
             .add_enabled(!working, egui::Button::new("Show QR code"))
             .clicked()
         {
-            self.show_qr(ui.ctx());
+            self.show_qr();
         }
         ui.add_space(8.0);
         ui.label(muted(
@@ -128,7 +156,7 @@ impl App {
             let addr = self.pair_addr.trim().to_string();
             let code = self.pair_code.trim().to_string();
             if valid_addr(&addr) && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
-                self.run_wifi(ui.ctx(), vec!["pair".into(), addr, code]);
+                self.run_wifi(vec!["pair".into(), addr, code]);
             } else {
                 self.wifi_msg = Some(Err(
                     "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code."
@@ -153,7 +181,7 @@ impl App {
         {
             let addr = self.connect_addr.trim().to_string();
             if valid_addr(&addr) {
-                self.run_wifi(ui.ctx(), vec!["connect".into(), addr]);
+                self.run_wifi(vec!["connect".into(), addr]);
             } else {
                 self.wifi_msg = Some(Err(
                     "Type the address with its port, like 192.168.1.5:41235.".into(),
@@ -186,5 +214,18 @@ mod tests {
         assert!(!super::valid_addr("192.168.1.5"));
         assert!(!super::valid_addr("192.168.1.5:99999"));
         assert!(!super::valid_addr("192.168.1.5:0"));
+        assert!(super::valid_addr("[fe80::1]:5555"));
+        assert!(!super::valid_addr("fe80::1"), "IPv6 needs its brackets");
+        assert!(
+            !super::valid_addr("fe80::1:5555"),
+            "IPv6 needs its brackets"
+        );
+        assert!(!super::valid_addr("http://1.2.3.4:5555"));
+    }
+
+    #[test]
+    fn a_late_wifi_answer_is_dropped() {
+        assert!(super::wifi_answer_counts(3, 3));
+        assert!(!super::wifi_answer_counts(2, 3));
     }
 }

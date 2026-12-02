@@ -13,7 +13,7 @@ impl App {
 
     /// The backup folder in a read-only box, with Change… beside it.
     pub(crate) fn folder_row(&mut self, ui: &mut egui::Ui, t: &Tokens) {
-        let busy = self.busy.load(Ordering::Relaxed);
+        let busy = self.running();
         if ui
             .add_enabled(!busy, egui::Button::new("Change…"))
             .on_disabled_hover_text("Wait for the job to finish")
@@ -58,11 +58,8 @@ impl App {
     }
 
     fn settings_rows(&mut self, ui: &mut egui::Ui, t: &Tokens) {
-        let busy = self.busy.load(Ordering::Relaxed);
-        if self.free.as_ref().is_none_or(|(d, _)| *d != self.dest) {
-            self.free = Some((self.dest.clone(), disk::free_on(&self.dest)));
-        }
-        let free = self.free.as_ref().and_then(|f| f.1);
+        let busy = self.running();
+        let free = self.free_space();
         let free = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
         let full = self.dest.display().to_string();
         // Under 400 inside its frame a plate wraps its words, so only the wide one needs a cut.
@@ -246,7 +243,7 @@ impl App {
                 self.update = None;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                 thread::spawn(move || {
-                    let _ = tx.send(Msg::Update(phone::check_update()));
+                    let _ = tx.send(Event::Msg(0, Msg::Update(phone::check_update())));
                     ctx.request_repaint();
                 });
             }
@@ -294,13 +291,36 @@ impl App {
                 self.intro = Some(0);
                 self.tab_at = Instant::now();
             }
-            if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
+            // Asking adb about phones can take seconds, or hang: off the window's thread.
+            if self.diag_working {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(16.0));
+                    ui.label("Saving diagnostics…");
+                });
+            } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("phone-backup-diagnostics.txt")
                     .save_file()
             {
-                let _ = fs::write(&path, backup::diagnostics(&self.dest));
-                let _ = phone::explorer().arg(&path).spawn();
+                self.diag_working = true;
+                self.diag_err = None;
+                let dest = self.dest.clone();
+                let file = path.clone();
+                self.later(
+                    move || fs::write(&file, backup::diagnostics(&dest)),
+                    move |app, r| {
+                        app.diag_working = false;
+                        match r.and_then(|r| r.map_err(|e| e.to_string())) {
+                            Ok(()) => {
+                                let _ = phone::explorer().arg(&path).spawn();
+                            }
+                            Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
+                        }
+                    },
+                );
+            }
+            if let Some(e) = &self.diag_err {
+                ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
             }
             muted(
                 ui,

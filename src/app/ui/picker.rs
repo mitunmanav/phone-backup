@@ -25,6 +25,18 @@ pub(crate) struct Picker {
 }
 
 /// An 80 px square preview of a picture, turned the way the camera held it.
+/// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
+/// must not keep them all in memory.
+const THUMBS_KEPT: usize = 400;
+
+/// Frees the thumbnails not on screen once more than `keep` are loaded. They are made again
+/// when scrolled back to.
+fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: usize) {
+    if thumbs.len() > keep {
+        thumbs.retain(|path, _| shown.contains(path));
+    }
+}
+
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
     if !store::is_sealed(path) {
         return small(image::ImageReader::open(path).ok()?);
@@ -141,6 +153,7 @@ impl App {
             }
         }
         let mut wanted = Vec::new();
+        let mut shown = Vec::new();
         let close = dialog(
             ctx,
             "picker",
@@ -244,6 +257,7 @@ impl App {
                                             vec2(40.0, 40.0),
                                             egui::Sense::hover(),
                                         );
+                                        shown.push(path.clone());
                                         match p.thumbs.get(path) {
                                             Some(Some(tex)) => {
                                                 egui::Image::new(tex)
@@ -338,6 +352,7 @@ impl App {
                 }
             },
         );
+        forget_thumbs(&mut p.thumbs, &shown, THUMBS_KEPT);
         if wanted != p.asked {
             let _ = p.ask.send(wanted.clone());
             p.asked = wanted;
@@ -367,36 +382,120 @@ impl App {
         }
     }
 
-    /// Re-reads the backups in `folder` and keeps the choice when it is still there.
+    /// Re-reads the backups in `folder` off the window's thread (a network folder may be slow or
+    /// gone) and keeps the choice when it is still there. A listing that arrives after a newer
+    /// one was asked for is dropped.
     pub(crate) fn scan(&mut self, folder: &std::path::Path) {
         if self.fixture != Fixture::Real {
             return;
         }
-        self.backups = library::saved_backups(folder);
         self.scanned = folder.to_path_buf();
-        let (tx, ctx, paths): (_, _, Vec<PathBuf>) = (
-            self.tx.clone(),
-            self.ctx.clone(),
-            self.backups.iter().map(|b| b.path.clone()).collect(),
+        self.scan_id += 1;
+        self.scanning = true;
+        let (asked, dir) = (self.scan_id, folder.to_path_buf());
+        self.later(
+            move || library::saved_backups(&dir),
+            move |app, r| {
+                if asked != app.scan_id {
+                    return;
+                }
+                app.scanning = false;
+                app.backups = r.unwrap_or_default();
+                app.show_sizes();
+                if !app
+                    .backups
+                    .iter()
+                    .any(|b| Some(&b.path) == app.chosen.as_ref())
+                {
+                    app.choose(app.backups.first().map(|b| b.path.clone()));
+                }
+                app.add_up_sizes();
+            },
         );
-        // Adding up 100,000 files takes seconds, so off the window's thread.
-        thread::spawn(move || {
-            let sizes = paths
-                .into_iter()
-                .map(|p| {
-                    let n = disk::folder_size(&p);
-                    (p, n)
-                })
-                .collect();
-            let _ = tx.send(Msg::FolderSizes(sizes));
-            ctx.request_repaint();
-        });
-        if !self
+    }
+
+    /// Adds up the size of each listed backup not already known. Adding up 100,000 files takes
+    /// seconds, so it runs off the window's thread, one walk at a time: a listing that comes
+    /// meanwhile waits for it instead of starting another.
+    fn add_up_sizes(&mut self) {
+        if self.sizing {
+            self.size_again = true;
+            return;
+        }
+        let paths: Vec<PathBuf> = self
             .backups
             .iter()
-            .any(|b| Some(&b.path) == self.chosen.as_ref())
-        {
-            self.choose(self.backups.first().map(|b| b.path.clone()));
+            .map(|b| b.path.clone())
+            .filter(|p| !self.size_cache.contains_key(p))
+            .collect();
+        if paths.is_empty() {
+            return;
         }
+        self.sizing = true;
+        let generation = self.size_gen;
+        self.later(
+            move || {
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let n = disk::folder_size(&p);
+                        (p, n)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |app, r| {
+                app.sizing = false;
+                // A job that changed the backups meanwhile makes these sizes old.
+                if generation == app.size_gen
+                    && let Ok(sizes) = r
+                {
+                    app.got_sizes(sizes);
+                }
+                if std::mem::take(&mut app.size_again) && !app.running() {
+                    app.add_up_sizes();
+                }
+            },
+        );
+    }
+
+    /// Keeps added-up folder sizes and shows them on the listed backups.
+    pub(crate) fn got_sizes(&mut self, sizes: Vec<(PathBuf, u64)>) {
+        self.size_cache.extend(sizes);
+        self.show_sizes();
+    }
+
+    fn show_sizes(&mut self) {
+        for b in &mut self.backups {
+            if let Some(n) = self.size_cache.get(&b.path) {
+                b.bytes = Some(*n);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_pictures_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pic, text) = (dir.path().join("wide.png"), dir.path().join("note.jpg"));
+        image::RgbImage::new(120, 60).save(&pic).unwrap();
+        // A wrong extension does not fool it: the contents decide.
+        fs::write(&text, "not a picture").unwrap();
+        assert_eq!(thumbnail(&pic).unwrap().size, [80, 80]);
+        assert!(thumbnail(&text).is_none());
+    }
+
+    #[test]
+    fn thumbnails_off_screen_are_freed_once_too_many_are_loaded() {
+        let path = |n: usize| PathBuf::from(format!("{n}.jpg"));
+        let mut thumbs: HashMap<PathBuf, ()> = (0..5).map(|n| (path(n), ())).collect();
+        forget_thumbs(&mut thumbs, &[path(3)], 10);
+        assert_eq!(thumbs.len(), 5, "few enough to keep");
+        forget_thumbs(&mut thumbs, &[path(3), path(4)], 4);
+        assert_eq!(thumbs.len(), 2);
+        assert!(thumbs.contains_key(&path(3)) && thumbs.contains_key(&path(4)));
     }
 }

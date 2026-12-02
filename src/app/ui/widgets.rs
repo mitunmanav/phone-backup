@@ -856,6 +856,29 @@ pub(crate) fn confirm(
     can: bool,
     body: impl FnOnce(&mut egui::Ui),
 ) -> Option<bool> {
+    modal(ctx, title, yes, Some(no), can, body)
+}
+
+/// Like `confirm`, but with no way out except `yes`: Esc and a click outside do nothing. For
+/// what must not be lost by a slip, such as a recovery key shown once.
+pub(crate) fn must_confirm(
+    ctx: &egui::Context,
+    title: &str,
+    yes: &str,
+    can: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    modal(ctx, title, yes, None, can, body) == Some(true)
+}
+
+fn modal(
+    ctx: &egui::Context,
+    title: &str,
+    yes: &str,
+    no: Option<&str>,
+    can: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> Option<bool> {
     let modal = egui::Modal::new(egui::Id::unique("confirm").with(title))
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
@@ -870,14 +893,17 @@ pub(crate) fn confirm(
             ui.add_space(12.0);
             let t = tokens(ui.visuals().dark_mode);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if quiet(ui, &t, no, true).clicked() {
+                if let Some(no) = no
+                    && quiet(ui, &t, no, true).clicked()
+                {
                     return Some(false);
                 }
                 primary(ui, &t, yes, can).then_some(true)
             })
             .inner
         });
-    modal.inner.or(modal.should_close().then_some(false))
+    let closed = no.is_some() && modal.should_close();
+    modal.inner.or(closed.then_some(false))
 }
 
 /// Windows 11 dialogs: 24 px from the edge to the content; egui's popup margin is 6.
@@ -896,9 +922,21 @@ pub(crate) fn short_path(ui: &egui::Ui, path: &str) -> String {
             .x
             <= ui.available_width()
     };
+    short_path_fitting(path, fits)
+}
+
+/// `short_path` with the test of what fits given: the longest cut of `path` that `fits`.
+fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
     let parts: Vec<&str> = path.split('\\').collect();
-    // A network path keeps "\\server\share" whole; a drive path keeps "C:".
-    let root = if path.starts_with("\\\\") { 4 } else { 1 };
+    // A network path keeps "\\server\share" whole, "\\?\C:" its drive and "\\?\UNC\server\share"
+    // its share; a drive path keeps "C:".
+    let root = if path.starts_with(r"\\?\UNC\") {
+        6
+    } else if path.starts_with(r"\\") {
+        4
+    } else {
+        1
+    };
     if fits(path) || parts.len() < root + 2 {
         return path.into();
     }
@@ -938,7 +976,50 @@ pub(crate) fn time_left(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{logo_pixels, tile_grid};
+    use super::{days_ago, logo_pixels, short_path_fitting, tile_grid, time_left};
+
+    #[test]
+    fn says_how_long_ago() {
+        assert_eq!(days_ago(Some(1)), "yesterday");
+        assert_eq!(days_ago(Some(44)), "44 days ago");
+        assert_eq!(days_ago(Some(45)), "2 months ago");
+        assert_eq!(days_ago(Some(344)), "11 months ago");
+        assert_eq!(days_ago(Some(345)), "1 year ago");
+        assert_eq!(days_ago(Some(1284)), "3 years ago");
+        assert_eq!(days_ago(None), "at an unknown date");
+    }
+
+    #[test]
+    fn says_time_left() {
+        assert_eq!(time_left(30), "less than a minute left");
+        assert_eq!(time_left(690), "about 12 min left");
+        assert_eq!(time_left(3540), "about 59 min left");
+        assert_eq!(time_left(3600), "about 1 h left");
+        assert_eq!(time_left(7800), "about 2 h 10 min left");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_root_and_last_folders() {
+        let fits = |s: &str| s.chars().count() <= 24;
+        let cut = |p: &str| short_path_fitting(p, fits);
+        assert_eq!(
+            cut(r"C:\Users\Jo\Documents\Phone backups"),
+            r"C:\…\Phone backups"
+        );
+        assert_eq!(
+            cut(r"\\server\share\a\b\Phone backups"),
+            r"\\server\share\…\Phone backups"
+        );
+        assert_eq!(
+            cut(r"\\?\C:\Users\Jo\Phone backups"),
+            r"\\?\C:\…\Phone backups"
+        );
+        assert_eq!(
+            cut(r"\\?\UNC\server\share\a\Phone backups"),
+            r"\\?\UNC\server\share\…\Phone backups"
+        );
+        assert_eq!(cut(r"C:\Phone backups"), r"C:\Phone backups");
+    }
 
     #[test]
     fn logo_is_opaque_inside_and_clear_at_the_corners() {

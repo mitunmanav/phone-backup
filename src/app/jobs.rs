@@ -1,14 +1,60 @@
 use crate::*;
 
+/// What a worker tells the window.
+pub(crate) enum Event {
+    /// A library message. The number is the job it comes from (`App::job_id`), or 0 when it is
+    /// about no job, such as the phones plugged in.
+    Msg(u64, Msg),
+    /// A job's last word. The window counts the job as finished only when this arrives, so a
+    /// new job cannot start in between and take this result for its own.
+    End(u64, End),
+    /// Work done off the window's thread, finished on it.
+    Then(Box<dyn FnOnce(&mut App) + Send>),
+}
+
+/// How a job ended.
+pub(crate) enum End {
+    Msg(Msg),
+    /// A backup ended: the phones backed up, and for each phone that failed, why.
+    Backup(Vec<Summary>, Vec<String>),
+}
+
+/// What the window shows for a backup that ended: the result, and the phones that failed while
+/// others were backed up. With nothing backed up, the failures are the result.
+pub(crate) fn backup_outcome(
+    done: Vec<Summary>,
+    failed: Vec<String>,
+) -> (Result<Vec<Summary>, String>, Vec<String>) {
+    if done.is_empty() && !failed.is_empty() {
+        (Err(failed.join("\n")), Vec::new())
+    } else {
+        (Ok(done), failed)
+    }
+}
+
+/// Jobs that read or write a phone; phone detection waits while one runs.
+fn uses_phone(job: Job) -> bool {
+    matches!(job, Job::Backup | Job::Restore)
+}
+
 impl App {
-    pub(crate) fn start(&mut self, ctx: &egui::Context) {
+    /// A backup, a restore or another job of the command bar, or a Tools job, is running. Only
+    /// one runs at a time: two could change the same backup or phone at once.
+    pub(crate) fn running(&self) -> bool {
+        self.busy.load(Ordering::Relaxed) || self.tool_busy.is_some()
+    }
+
+    pub(crate) fn start(&mut self) {
         let phones = self.phones.clone().unwrap_or_default();
         let (dest, pick) = (self.dest.clone(), self.pick.clone());
         let (_, keep, months) = KEEP[self.keep];
-        self.begin(Job::Backup);
+        if !self.begin(Job::Backup) {
+            return;
+        }
         self.result = None;
-        let fail = |e| Msg::Done(Err(e));
-        self.spawn_job(ctx, fail, move |report| {
+        self.phones_failed.clear();
+        let fail = |e| End::Backup(Vec::new(), vec![e]);
+        self.spawn_job(fail, move |report| {
             let adb: Vec<_> = phones
                 .iter()
                 .filter_map(|p| match p {
@@ -25,19 +71,22 @@ impl App {
                         .push(format!("Older versions could not all be removed: {e}"));
                 }
             };
-            let result = if let Err(e) = fs::create_dir_all(&dest) {
-                Err(format!(
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            if let Err(e) = fs::create_dir_all(&dest) {
+                failed.push(format!(
                     "Cannot use the folder {}: {e}. Choose another folder.",
                     dest.display()
-                ))
+                ));
             } else if adb.is_empty() {
-                backup::mtp_backup(&dest, &pick, report).map(|mut s| {
-                    prune(&mut s);
-                    vec![s]
-                })
+                match backup::mtp_backup(&dest, &pick, report) {
+                    Ok(mut s) => {
+                        prune(&mut s);
+                        done.push(s);
+                    }
+                    Err(e) => failed.push(e),
+                }
             } else {
                 // One phone failing (say, unplugged) must not skip the others.
-                let (mut done, mut failed) = (Vec::new(), Vec::new());
                 for (serial, model) in &adb {
                     match backup::adb_backup(serial, model, &dest, pick.clone(), report) {
                         Ok(mut s) => {
@@ -52,39 +101,36 @@ impl App {
                         break;
                     }
                 }
-                if failed.is_empty() {
-                    Ok(done)
-                } else {
-                    let names: Vec<_> = done.iter().map(|s| s.name.clone()).collect();
-                    let ok = if names.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{} backed up fine.", names.join(", "))
-                    };
-                    Err(failed.join("\n") + &ok)
-                }
-            };
-            Msg::Done(result)
+            }
+            End::Backup(done, failed)
         });
     }
 
     /// Seals or opens a backup's files to match its password; `remove` opens them all and
     /// then removes the password.
-    pub(crate) fn protect(&mut self, ctx: &egui::Context, folder: PathBuf, remove: bool) {
-        self.begin(Job::Protect);
-        let fail = |e| Msg::Tidied(Err(e));
-        self.spawn_job(ctx, fail, move |report| {
-            Msg::Tidied(if remove {
+    pub(crate) fn protect(&mut self, folder: PathBuf, remove: bool) {
+        if !self.begin(Job::Protect) {
+            return;
+        }
+        let fail = |e| End::Msg(Msg::Tidied(Err(e)));
+        self.spawn_job(fail, move |report| {
+            End::Msg(Msg::Tidied(if remove {
                 password::unprotect(&folder, report)
             } else {
                 password::protect(&folder, report)
-            })
+            }))
         });
     }
 
-    /// Marks a job as running, before its worker starts.
-    pub(crate) fn begin(&mut self, job: Job) {
+    /// Marks a job as running, before its worker starts. False when another job is running, or
+    /// on test data, where a job would act on made-up folders and phones.
+    pub(crate) fn begin(&mut self, job: Job) -> bool {
+        if self.running() || self.fixture != Fixture::Real {
+            return false;
+        }
+        self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
+        self.phone_job.store(uses_phone(job), Ordering::Relaxed);
         job::STOP.store(false, Ordering::Relaxed);
         job::PAUSE.store(false, Ordering::Relaxed);
         self.paused_at = None;
@@ -93,33 +139,49 @@ impl App {
         self.now.clear();
         self.fraction = None;
         self.tiles = None;
+        self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;
+        true
     }
 
-    /// Runs a job on a worker and keeps the computer awake until it ends. Its result goes to the
-    /// window last, after the job is marked finished. If the job panics, `fail` turns the panic
-    /// into that job's error result, so the window never stays stuck on "busy".
+    /// Runs a job on a worker and keeps the computer awake until it ends. Its messages carry
+    /// the job's number, so the window can tell them from an older job's. If the job panics,
+    /// `fail` turns the panic into that job's result, so the window never stays stuck on "busy".
     fn spawn_job(
         &self,
-        ctx: &egui::Context,
-        fail: impl FnOnce(String) -> Msg + Send + 'static,
-        work: impl FnOnce(&dyn Fn(Msg)) -> Msg + Send + 'static,
+        fail: impl FnOnce(String) -> End + Send + 'static,
+        work: impl FnOnce(&dyn Fn(Msg)) -> End + Send + 'static,
     ) {
-        let (tx, ctx, busy) = (self.tx.clone(), ctx.clone(), self.busy.clone());
+        let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), self.job_id);
         thread::spawn(move || {
             job::keep_awake(true);
             let report = |m: Msg| {
-                let _ = tx.send(m);
+                let _ = tx.send(Event::Msg(id, m));
                 ctx.request_repaint();
             };
-            let done = caught(|| work(&report)).unwrap_or_else(fail);
+            let end = caught(|| work(&report)).unwrap_or_else(fail);
             job::keep_awake(false);
             // A stop or pause left on would cut short the size checks that run between jobs.
             job::STOP.store(false, Ordering::Relaxed);
             job::PAUSE.store(false, Ordering::Relaxed);
-            busy.store(false, Ordering::Relaxed);
-            report(done);
+            let _ = tx.send(Event::End(id, end));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Runs `work` on a worker thread, so the window does not freeze, and hands its result (or
+    /// its panic, as an error) to `then` on the window's thread.
+    pub(crate) fn later<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut App, Result<T, String>) + Send + 'static,
+    ) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            let r = caught(work);
+            let _ = tx.send(Event::Then(Box::new(move |app: &mut App| then(app, r))));
+            ctx.request_repaint();
         });
     }
 
@@ -140,8 +202,10 @@ impl App {
     /// Restores photos and files first, then apps, then contacts, calls, calendar and messages,
     /// from one backup folder.
     /// With `check`, changes nothing on the phone and reports what a restore would do.
-    pub(crate) fn restore(&mut self, ctx: &egui::Context, plan: Plan, check: bool) {
-        self.begin(Job::Restore);
+    pub(crate) fn restore(&mut self, plan: Plan, check: bool) {
+        if !self.begin(Job::Restore) {
+            return;
+        }
         self.restore_msg = None;
         self.preview = None;
         self.checking = check.then(|| plan.clone());
@@ -149,8 +213,8 @@ impl App {
         let phone = self.model_of(&serial);
         let version = self.version_of(&folder);
         self.restore_report = (!check).then(|| folder.join(backup::RESTORE_REPORT));
-        let fail = |e| Msg::Restored(Err(e));
-        self.spawn_job(ctx, fail, move |report| {
+        let fail = |e| End::Msg(Msg::Restored(Err(e)));
+        self.spawn_job(fail, move |report| {
             let pick = Pick {
                 files,
                 apps,
@@ -168,7 +232,7 @@ impl App {
                 check,
                 report,
             );
-            Msg::Restored(result)
+            End::Msg(Msg::Restored(result))
         });
     }
 
@@ -195,40 +259,43 @@ impl App {
     }
 
     /// Re-hashes a backup's files in a worker and compares them with its checksums.
-    pub(crate) fn verify(&mut self, ctx: &egui::Context, folder: PathBuf) {
-        self.begin(Job::Verify);
+    pub(crate) fn verify(&mut self, folder: PathBuf) {
+        if !self.begin(Job::Verify) {
+            return;
+        }
         self.verified = None;
         let failed = folder.clone();
-        let fail = |e| Msg::Verified(failed, Err(e));
-        self.spawn_job(ctx, fail, move |report| {
+        let fail = |e| End::Msg(Msg::Verified(failed, Err(e)));
+        self.spawn_job(fail, move |report| {
             let result = backup::verify(&folder, report);
-            Msg::Verified(folder, result)
+            End::Msg(Msg::Verified(folder, result))
         });
     }
 
     /// Exports the backup's contacts, calls, messages, calendar and photos to its exports folder,
     /// then opens that folder.
-    pub(crate) fn export(&mut self, ctx: &egui::Context, folder: PathBuf) {
-        if self.ask_password(&folder, true) {
+    pub(crate) fn export(&mut self, folder: PathBuf) {
+        // Contacts, calls, messages and calendar are sealed under any password, so a locked
+        // backup is always unlocked first: unread, they would be left out without a word.
+        if self.ask_password(&folder, false) || !self.begin(Job::Export) {
             return;
         }
-        self.begin(Job::Export);
         self.export_msg = None;
         let out = folder.join(export::EXPORTS);
         let failed = out.clone();
-        let fail = |e| Msg::Exported(failed, Err(e));
-        self.spawn_job(ctx, fail, move |report| {
+        let fail = |e| End::Msg(Msg::Exported(failed, Err(e)));
+        self.spawn_job(fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {
                 let _ = phone::explorer().arg(&out).spawn();
             }
-            Msg::Exported(out, result)
+            End::Msg(Msg::Exported(out, result))
         });
     }
 
     /// Phone to phone. Without a checked plan: backs up the first phone and checks what
     /// restoring it to the second would do. With one: the safety backup, then the restore.
-    pub(crate) fn transfer(&mut self, ctx: &egui::Context, plan: Option<(Plan, bool)>) {
+    pub(crate) fn transfer(&mut self, plan: Option<(Plan, bool)>) {
         let (Some(from), Some(to)) = (self.from.clone(), self.to.clone()) else {
             return;
         };
@@ -240,7 +307,9 @@ impl App {
             personal: self.restore_personal,
             ..Pick::default()
         };
-        self.begin(Job::Restore);
+        if !self.begin(Job::Restore) {
+            return;
+        }
         self.restore_msg = None;
         self.preview = None;
         let (dest, safety) = (self.dest.clone(), self.safety);
@@ -262,8 +331,8 @@ impl App {
                 };
                 self.checking = None;
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
-                let fail = |e| Msg::Restored(Err(e));
-                self.spawn_job(ctx, fail, move |report| {
+                let fail = |e| End::Msg(Msg::Restored(Err(e)));
+                self.spawn_job(fail, move |report| {
                     let r = restore::transfer_now(
                         (&to, &to_model),
                         &dest,
@@ -273,7 +342,7 @@ impl App {
                         safety,
                         report,
                     );
-                    Msg::Restored(r)
+                    End::Msg(Msg::Restored(r))
                 });
             }
             _ => {
@@ -287,8 +356,8 @@ impl App {
                     pick.personal,
                 ));
                 self.restore_report = None;
-                let fail = |e| Msg::Transferred(None, Err(e));
-                self.spawn_job(ctx, fail, move |report| {
+                let fail = |e| End::Msg(Msg::Transferred(None, Err(e)));
+                self.spawn_job(fail, move |report| {
                     let (folder, r) = restore::transfer_check(
                         (&from, &from_model),
                         (&to, &to_model),
@@ -296,31 +365,28 @@ impl App {
                         pick,
                         report,
                     );
-                    Msg::Transferred(folder.map(|(f, ran)| (from, f, ran)), r)
+                    End::Msg(Msg::Transferred(folder.map(|(f, ran)| (from, f, ran)), r))
                 });
             }
         }
     }
 
     /// Copies one backup into another, or deletes one, on a worker.
-    pub(crate) fn tidy(
-        &mut self,
-        ctx: &egui::Context,
-        job: Job,
-        from: PathBuf,
-        into: Option<PathBuf>,
-    ) {
-        self.begin(job);
+    pub(crate) fn tidy(&mut self, job: Job, from: PathBuf, into: Option<PathBuf>) {
+        if !self.begin(job) {
+            return;
+        }
+        self.tidying = Some((from.clone(), into.clone()));
         if job == Job::Delete {
             self.status = "Moving the backup to the Recycle Bin…".into();
         }
-        let fail = |e| Msg::Tidied(Err(e));
-        self.spawn_job(ctx, fail, move |report| {
+        let fail = |e| End::Msg(Msg::Tidied(Err(e)));
+        self.spawn_job(fail, move |report| {
             let r = match into {
                 Some(into) => library::merge_backups(&from, &into, report),
                 None => library::delete_backup(&from),
             };
-            Msg::Tidied(r)
+            End::Msg(Msg::Tidied(r))
         });
     }
 }
@@ -332,19 +398,54 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| e.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
+            .unwrap_or_else(|| "unknown error".into());
         format!("Stopped because of an internal error ({why}). Please report it.")
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::caught;
+    use super::*;
+
+    fn summary(name: &str) -> Summary {
+        Summary {
+            name: name.into(),
+            root: PathBuf::from(name),
+            files: 1,
+            copied: 1,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+        }
+    }
 
     #[test]
     fn caught_turns_a_panic_into_an_error() {
         assert_eq!(caught(|| 1), Ok(1));
         let e = caught(|| -> u8 { panic!("boom") }).unwrap_err();
         assert!(e.contains("boom") && e.contains("Please report it"), "{e}");
+    }
+
+    #[test]
+    fn caught_names_a_panic_that_is_not_text() {
+        let e = caught(|| std::panic::panic_any(5)).unwrap_err();
+        assert!(e.contains("(unknown error)"), "{e}");
+    }
+
+    #[test]
+    fn a_phone_that_failed_beside_one_backed_up_is_kept_beside_it() {
+        let (result, failed) = backup_outcome(vec![summary("One")], vec!["Two: unplugged".into()]);
+        assert_eq!(result.map(|d| d.len()), Ok(1));
+        assert_eq!(failed, ["Two: unplugged"]);
+    }
+
+    #[test]
+    fn a_backup_with_no_phone_backed_up_is_an_error() {
+        let failed = vec!["One: locked".to_string(), "Two: unplugged".to_string()];
+        let (result, left) = backup_outcome(Vec::new(), failed);
+        assert_eq!(result.err().as_deref(), Some("One: locked\nTwo: unplugged"));
+        assert!(left.is_empty());
     }
 }

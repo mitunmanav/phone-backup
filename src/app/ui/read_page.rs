@@ -26,11 +26,15 @@ pub(crate) struct Reading {
     open_shown: Vec<usize>,
     /// How many of the open conversation's newest messages are drawn.
     limit: usize,
-    /// Attachment previews, made on a worker when a conversation first opens. None: not a picture.
+    /// Previews of the open conversation's attachments on screen, made on a worker. None: not
+    /// a picture. Another conversation drops them.
     previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    previews_asked: HashSet<usize>,
-    preview_tx: mpsc::Sender<(PathBuf, Option<egui::ColorImage>)>,
-    preview_rx: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
+    /// The conversation, messages drawn and messages found that previews were asked for.
+    previews_for: Option<(usize, usize, usize)>,
+    /// The newest preview request; a worker making older ones stops, and what it made is dropped.
+    preview_gen: Arc<AtomicU64>,
+    preview_tx: mpsc::Sender<(u64, PathBuf, Option<egui::ColorImage>)>,
+    preview_rx: mpsc::Receiver<(u64, PathBuf, Option<egui::ColorImage>)>,
     /// Everything search looks in, in lower case, made at the first search instead of on
     /// every key press.
     lower: Option<Lower>,
@@ -80,7 +84,8 @@ impl Reading {
             open_shown: Vec::new(),
             limit: PAGE,
             previews: HashMap::new(),
-            previews_asked: HashSet::new(),
+            previews_for: None,
+            preview_gen: Arc::new(AtomicU64::new(0)),
             preview_tx,
             preview_rx,
             lower: None,
@@ -227,27 +232,47 @@ impl Reading {
             });
     }
 
-    /// Takes in finished previews, and starts making a conversation's the first time it opens.
+    /// Takes in finished previews, and asks for those of the messages on screen whenever they
+    /// change: another conversation, Show earlier, or a search.
     fn load_previews(&mut self, ctx: &egui::Context, index: usize) {
-        while let Ok((path, image)) = self.preview_rx.try_recv() {
+        let newest = self.preview_gen.load(Ordering::Relaxed);
+        while let Ok((asked, path, image)) = self.preview_rx.try_recv() {
+            if asked != newest {
+                continue;
+            }
             let texture = image.map(|img| {
                 ctx.load_texture(path.to_string_lossy(), img, egui::TextureOptions::LINEAR)
             });
             self.previews.insert(path, texture);
         }
-        if !self.previews_asked.insert(index) {
+        let want = (index, self.limit, self.open_shown.len());
+        if self.previews_for == Some(want) {
             return;
         }
-        // Newest first: those are on screen. The worker ends once the page has closed.
-        let messages = self.book.threads[index].messages.iter().rev();
-        let paths: Vec<PathBuf> = messages
-            .flat_map(|m| m.files.iter().filter_map(|f| f.1.clone()))
-            .collect();
-        let (tx, ctx) = (self.preview_tx.clone(), ctx.clone());
+        if self.previews_for.is_none_or(|(i, ..)| i != index) {
+            self.previews.clear();
+        }
+        self.previews_for = Some(want);
+        let from = self.open_shown.len().saturating_sub(self.limit);
+        let paths = preview_paths(
+            &self.book.threads[index].messages,
+            &self.open_shown[from..],
+            &self.previews,
+        );
+        let asked = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, ctx, newest) = (
+            self.preview_tx.clone(),
+            ctx.clone(),
+            self.preview_gen.clone(),
+        );
+        // One worker at a time: it stops once a newer request is made or the page closes.
         thread::spawn(move || {
             for path in paths {
+                if newest.load(Ordering::Relaxed) != asked {
+                    break;
+                }
                 let image = thumbnail(&path);
-                if tx.send((path, image)).is_err() {
+                if tx.send((asked, path, image)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -329,6 +354,24 @@ impl Reading {
     }
 }
 
+/// The attachments of the messages on screen (`shown`) that have no preview yet, newest
+/// first: those are at the bottom, where the conversation opens.
+fn preview_paths<T>(
+    messages: &[crate::export::Said],
+    shown: &[usize],
+    known: &HashMap<PathBuf, T>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for &m in shown.iter().rev() {
+        for path in messages[m].files.iter().filter_map(|f| f.1.as_ref()) {
+            if !known.contains_key(path) && !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    paths
+}
+
 /// A picture message's attachment: a preview if it is a picture, and its name. Clicking shows the
 /// file in its folder rather than opening it: the sender chose its type and name.
 fn attachment(
@@ -356,9 +399,24 @@ fn attachment(
     }
     clicked |= ui.link(name).on_hover_text(hint).clicked();
     // A sealed file means nothing in Explorer, so a plain copy opens instead.
+    // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
     if clicked && sealed {
-        if let Ok(copy) = store::open_copy(path) {
-            let _ = phone::explorer().arg(copy).spawn();
+        static OPENING: AtomicBool = AtomicBool::new(false);
+        if !OPENING.swap(true, Ordering::Relaxed) {
+            let path = path.to_path_buf();
+            thread::spawn(move || {
+                // Cleared however the thread ends, so a failure never blocks the next click.
+                struct Opened;
+                impl Drop for Opened {
+                    fn drop(&mut self) {
+                        OPENING.store(false, Ordering::Relaxed);
+                    }
+                }
+                let _opened = Opened;
+                if let Ok(copy) = store::open_copy(&path) {
+                    let _ = phone::explorer().arg(copy).spawn();
+                }
+            });
         }
     } else if clicked {
         let mut explorer = phone::explorer();
@@ -468,6 +526,22 @@ impl App {
 mod tests {
     use super::*;
     use crate::export::Thread;
+
+    #[test]
+    fn previews_are_made_only_for_messages_on_screen_newest_first() {
+        let said = |file: &str| crate::export::Said {
+            when: String::new(),
+            me: false,
+            text: String::new(),
+            files: vec![(file.into(), Some(PathBuf::from(file)))],
+        };
+        let messages = [said("a.jpg"), said("b.jpg"), said("c.jpg"), said("d.jpg")];
+        let mut known: HashMap<PathBuf, ()> = HashMap::new();
+        known.insert(PathBuf::from("c.jpg"), ());
+        // Messages 1 to 3 are drawn; c.jpg already has its preview.
+        let paths = preview_paths(&messages, &[1, 2, 3], &known);
+        assert_eq!(paths, [PathBuf::from("d.jpg"), PathBuf::from("b.jpg")]);
+    }
 
     #[test]
     fn search_narrows_the_list_and_the_open_conversation() {

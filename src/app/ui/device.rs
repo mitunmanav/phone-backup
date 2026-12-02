@@ -129,7 +129,7 @@ impl App {
     /// Connect over Wi-Fi and a report button per phone, drawn by `button`, with how the report
     /// is going.
     pub(crate) fn phone_actions(&mut self, ui: &mut egui::Ui, t: &Tokens) {
-        let busy = self.busy.load(Ordering::Relaxed);
+        let busy = self.running();
         ui.horizontal_wrapped(|ui| {
             // Only while adb is missing: once found, checking again would show no change.
             if !self.adb_ok && quiet(ui, t, "Check again", true).clicked() {
@@ -191,7 +191,7 @@ impl App {
                     if r.is_ok() {
                         let _ = phone::explorer().arg(&path).spawn();
                     }
-                    let _ = tx.send(Msg::PhoneReport(r));
+                    let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
                     ctx.request_repaint();
                 });
             }
@@ -223,7 +223,7 @@ impl App {
             self.adb_err = None;
             let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
             thread::spawn(move || {
-                let _ = tx.send(Msg::GotAdb(phone::get_adb()));
+                let _ = tx.send(Event::Msg(0, Msg::GotAdb(phone::get_adb())));
                 ctx.request_repaint();
             });
         }

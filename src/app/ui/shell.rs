@@ -56,8 +56,12 @@ impl App {
         egui::emath::easing::cubic_out(p.min(1.0))
     }
 
-    /// Opens a page, reading the backup folder for the pages that list its backups.
+    /// Opens a page, reading the backup folder for the pages that list its backups. While a job
+    /// runs, only Help opens (and leads back): the job's Stop is on its own page.
     pub(crate) fn go(&mut self, tab: Tab) {
+        if self.running() && !open_while_running(self.tab, tab, self.help_from) {
+            return;
+        }
         // Messages stay in memory only while they are on screen.
         self.reading = None;
         if matches!(tab, Tab::Restore | Tab::Tools) {
@@ -200,6 +204,7 @@ impl App {
                 .hline(area.x_range(), area.bottom(), Stroke::new(1.0, t.line));
         }
         // The page cannot change while a job runs: its progress and Stop are on it.
+        let locked = self.running();
         let busy = self.busy.load(Ordering::Relaxed);
         let mut lit = area;
         let mut focused = false;
@@ -224,15 +229,15 @@ impl App {
                 || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
                 || (*tab == Tab::Tools && self.tab == Tab::Read)
                 || (*tab == self.help_from && self.tab == Tab::Help);
-            let sense = if busy {
+            let sense = if locked {
                 egui::Sense::hover()
             } else {
                 egui::Sense::click()
             };
             let r = ui.interact(rect, egui::Id::unique(("nav", i)), sense);
-            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !busy, on, *name));
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !locked, on, *name));
             focused |= r.has_focus();
-            let hover = if busy {
+            let hover = if locked {
                 0.0
             } else {
                 ui.ctx()
@@ -318,7 +323,7 @@ impl App {
             if r.clicked() && self.tab != *tab {
                 self.go(*tab);
             }
-            if !busy {
+            if !locked {
                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
         }
@@ -410,14 +415,14 @@ impl App {
                                 job::PAUSE.store(self.paused_at.is_some(), Ordering::Relaxed);
                             }
                         }
-                    } else if primary(ui, t, cmd.label, cmd.enabled) {
+                    } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {
                         match (cmd.open, cmd.plan) {
                             (Some(path), _) => {
                                 let _ = phone::explorer().arg(path).spawn();
                             }
-                            (_, plan) if self.tab == Tab::Transfer => self.transfer(ui.ctx(), plan),
-                            (_, Some((plan, check))) => self.restore(ui.ctx(), plan, check),
-                            _ => self.start(ui.ctx()),
+                            (_, plan) if self.tab == Tab::Transfer => self.transfer(plan),
+                            (_, Some((plan, check))) => self.restore(plan, check),
+                            _ => self.start(),
                         }
                     }
                     // A finished or stopped job must not be the end of the road.
@@ -426,6 +431,7 @@ impl App {
                         if link(ui, t, "Start again") {
                             if self.tab == Tab::Backup {
                                 self.result = None;
+                                self.phones_failed.clear();
                             } else {
                                 self.restore_msg = None;
                                 self.preview = None;
@@ -461,5 +467,35 @@ impl App {
             self.bar_h = h;
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// Whether page `to` may open from page `from` while a job runs: the job's page stays on
+/// screen, with its Stop, except for Help and the way back from it.
+fn open_while_running(from: Tab, to: Tab, help_from: Tab) -> bool {
+    to == from || to == Tab::Help || (from == Tab::Help && to == help_from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_help_opens_while_a_job_runs() {
+        assert!(!open_while_running(Tab::Backup, Tab::Settings, Tab::Backup));
+        assert!(open_while_running(Tab::Backup, Tab::Help, Tab::Backup));
+        assert!(open_while_running(Tab::Help, Tab::Backup, Tab::Backup));
+        assert!(!open_while_running(Tab::Help, Tab::Settings, Tab::Backup));
+    }
+
+    #[test]
+    fn a_running_job_keeps_its_page() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.busy.store(true, Ordering::Relaxed);
+        app.go(Tab::Settings);
+        assert!(app.tab == Tab::Backup);
     }
 }

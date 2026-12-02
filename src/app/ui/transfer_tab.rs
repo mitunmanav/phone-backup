@@ -16,7 +16,7 @@ impl App {
 
     /// Phone to phone: which phone to copy from and to, and what to copy.
     pub(crate) fn transfer_tab(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Cmd {
-        let busy = self.busy.load(Ordering::Relaxed);
+        let busy = self.running();
         let adb: Vec<(String, String)> = self
             .phones
             .iter()

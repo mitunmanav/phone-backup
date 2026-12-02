@@ -206,3 +206,277 @@ impl App {
         });
     }
 }
+
+impl App {
+    // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
+    // [delete|rename|copy|password|password-menu|unlock|recovery] [light|dark] [wifi] [busy [paused]] [stopask] [stoptool] [choose] [done] [stopped] [noadb[=working|failed]] [badusb] [zoom=<factor>] [scroll=<px>] [pick=<backup folder>]
+    // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>]" opens
+    // straight on test data; delete, rename and copy open that dialog for the first backup; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; pick= opens the file picker on a real folder; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
+    // picture of the window and closes.
+    // update=working|new|same|failed also shows that result of Check for updates.
+    /// Returns the words it does not know.
+    pub(crate) fn apply_fixture(&mut self, ctx: &egui::Context, spec: &str) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for word in spec.split_whitespace() {
+            match word {
+                "privacy" => self.tab = Tab::Privacy,
+                "license" => self.tab = Tab::License,
+                "help" => self.tab = Tab::Help,
+                _ if word.starts_with("intro") => {
+                    self.intro = Some(word.get(6..).and_then(|n| n.parse().ok()).unwrap_or(0))
+                }
+                "worst" => self.load_fixture(Fixture::Worst),
+                "empty" => self.load_fixture(Fixture::Empty),
+                "one" => self.load_fixture(Fixture::One),
+                "many" => self.load_fixture(Fixture::Many),
+                "pixel" => self.load_fixture(Fixture::Pixel),
+                "checked" => self.fixture_checked(),
+                "restore" => self.tab = Tab::Restore,
+                "transfer" => self.tab = Tab::Transfer,
+                "history" => {
+                    self.tab = Tab::Restore;
+                    let b = self.backups.first().map(|b| b.path.clone());
+                    self.choose(b.clone());
+                    let run = |name: &str, how: &str, added: usize, replaced: usize| library::Run {
+                        name: name.into(),
+                        how: how.into(),
+                        added: vec![(String::new(), 0); added],
+                        replaced: vec![
+                            library::Replaced {
+                                path: String::new(),
+                                size: 0,
+                                sum: None,
+                            };
+                            replaced
+                        ],
+                        finished: true,
+                        ..Default::default()
+                    };
+                    let runs = vec![
+                        run("2026-09-02_191407", "USB or Wi-Fi", 4210, 0),
+                        run("2026-10-14_082233", "MTP", 312, 6),
+                        run("2026-11-10_143205", "USB or Wi-Fi", 57, 3),
+                    ];
+                    let pick = Some(runs[1].name.clone());
+                    self.ask = Some(Ask::History(b.unwrap_or_default(), runs, pick));
+                }
+                "delete" | "rename" | "copy" | "password" | "password-menu" | "unlock"
+                | "recovery" => {
+                    self.tab = Tab::Restore;
+                    let b = self
+                        .backups
+                        .first()
+                        .map(|b| b.path.clone())
+                        .unwrap_or_default();
+                    let into = self.backups.get(1).map(|b| b.path.clone());
+                    self.ask = Some(match word {
+                        "delete" => Ask::Delete(b, 3),
+                        "rename" => Ask::Rename(
+                            b,
+                            "Mum's old phone: before the reset".into(),
+                            Some("Windows does not allow that name.".into()),
+                        ),
+                        "password" => Ask::Password(b, PwStep::new()),
+                        "password-menu" => Ask::Password(
+                            b,
+                            PwStep::Menu {
+                                all: false,
+                                pending: None,
+                                recovery: false,
+                            },
+                        ),
+                        "unlock" => Ask::Unlock(
+                            b,
+                            Default::default(),
+                            Some("That password does not open this backup.".into()),
+                            None,
+                            false,
+                            false,
+                        ),
+                        "recovery" => Ask::Recovery(
+                            b,
+                            "K7QF-M2XA-PL4D-RRTE-WB3N-C6HJ-ZS5V-GU2Y".to_string().into(),
+                            false,
+                        ),
+                        _ => Ask::Copy(b, into),
+                    });
+                }
+                "tools" => self.tab = Tab::Tools,
+                _ if word.starts_with("tool=") => {
+                    self.tool = word[5..].parse::<usize>().unwrap_or(0).min(TOOL_COUNT - 1)
+                }
+                "settings" => self.tab = Tab::Settings,
+                "sound" => self.sound = true,
+                _ if word.starts_with("update=") => {
+                    self.update_working = word == "update=working";
+                    self.update = match &word[7..] {
+                            "new" => Some(Ok(Some("12.34.56".into()))),
+                            "same" => Some(Ok(None)),
+                            "failed" => Some(Err("Could not reach GitHub (curl: (28) Connection timed out after 30002 milliseconds). Check the internet connection, then try again.".into())),
+                            _ => None,
+                        };
+                }
+                "light" => ctx.set_theme(egui::Theme::Light),
+                "dark" => ctx.set_theme(egui::Theme::Dark),
+                "wifi" => {
+                    self.wifi_open = true;
+                    self.qr = qrcodegen::QrCode::encode_text(
+                        &phone::qr_code().2,
+                        qrcodegen::QrCodeEcc::Medium,
+                    )
+                    .ok();
+                }
+                "choose" => self.choosing = true,
+                "stopask" => (self.confirm_close, self.stop_only) = (true, true),
+                "paused" => {
+                    job::PAUSE.store(true, Ordering::Relaxed);
+                    self.paused_at = Some(Instant::now());
+                }
+                "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
+                "badusb" => self.phones = Some(vec![Phone::UsbFailed]),
+                _ if word.starts_with("noadb") => {
+                    self.adb_ok = false;
+                    self.adb_working = word == "noadb=working";
+                    if word == "noadb=failed" {
+                        self.adb_err = Some(r"Cannot save to C:\Users\Bartholomew Fitzgerald\AppData\Local\Programs\Phone Backup: Access is denied. (os error 5). Move this app to a folder you can change, such as your Desktop, then try again.".into());
+                    }
+                }
+                "report=working" => self.report_working = true,
+                "report=failed" => {
+                    self.report_err = Some("The phone did not answer. Check that it is still connected, then try again.".into());
+                }
+                "busy" => {
+                    self.busy.store(true, Ordering::Relaxed);
+                    if self.tab != Tab::Backup {
+                        self.job = Job::Restore;
+                    }
+                    self.status = "Copying 48,213 of 128,456 files…".into();
+                    self.now = r"/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4".into();
+                    self.fraction = Some(0.375);
+                    self.progress_from = Instant::now() - Duration::from_secs(431);
+                    self.tiles = Some((
+                        [19_200_000_000, 0, 0, 0, 0, 0],
+                        [
+                            31_400_000_000,
+                            9_800_000_000,
+                            0,
+                            1_200_000_000,
+                            2_600_000_000,
+                            3_100_000_000,
+                        ],
+                    ));
+                }
+                "done" if self.tab != Tab::Backup => {
+                    self.restore_msg = Some(Ok((
+                        "Copied 1,093 files back to the phone. 47,120 files were already there."
+                            .into(),
+                        0,
+                    )));
+                    self.restore_report = Some(self.dest.join("restore-report.txt"));
+                }
+                "stopped" if self.tab != Tab::Backup => {
+                    self.restore_msg = Some(Err(
+                        "You stopped the restore. Files copied so far stay on the phone.".into(),
+                    ));
+                    self.stopped_at = Some(0.62);
+                }
+                "done" => {
+                    self.result = Some(Ok(vec![Summary {
+                        name: "Phone".into(),
+                        root: self.dest.clone(),
+                        files: 128_456,
+                        copied: 1_093,
+                        errors: vec![],
+                        data: vec![("Contacts", true), ("Messages", true)],
+                        notes: vec![],
+                        full: true,
+                        pick: Pick::default(),
+                    }]));
+                }
+                "stopped" => {
+                    self.result = Some(Err("You stopped the backup. Files copied so far are kept; press Try again to continue.".into()));
+                    self.stopped_at = Some(0.62);
+                    self.tiles = Some((
+                        [31_400_000_000, 2_100_000_000, 0, 0, 0, 0],
+                        [
+                            31_400_000_000,
+                            9_800_000_000,
+                            0,
+                            1_200_000_000,
+                            2_600_000_000,
+                            3_100_000_000,
+                        ],
+                    ));
+                }
+                _ if word.starts_with("zoom=") => {
+                    self.auto_zoom = None;
+                    ctx.set_zoom_factor(word[5..].parse().unwrap_or(1.0))
+                }
+                _ if word.starts_with("pick=") => self.open_picker(ctx, word[5..].into(), false),
+                _ if word.starts_with("read=") => {
+                    if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
+                        self.reading = Some(Reading::new("Test backup".into(), book));
+                        self.tab = Tab::Read;
+                    }
+                }
+                "contacts" | "calls" | "calendar" => {
+                    if let Some(r) = &mut self.reading {
+                        r.part = match word {
+                            "contacts" => Part::Contacts,
+                            "calls" => Part::Calls,
+                            _ => Part::Calendar,
+                        };
+                        r.refilter();
+                    }
+                }
+                _ if word.starts_with("shot=") => self.shot = Some(word[5..].into()),
+                _ if word.starts_with("size=") => {
+                    if let Some((w, h)) = word[5..].split_once('x')
+                        && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
+                    }
+                }
+                _ if word.starts_with("scroll=") => self.scroll = word[7..].parse().ok(),
+                _ => unknown.push(word.to_string()),
+            }
+        }
+        unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> App {
+        App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        )
+    }
+
+    #[test]
+    fn a_tool_number_too_big_shows_the_last_tool() {
+        let mut app = app();
+        let ctx = app.ctx.clone();
+        app.apply_fixture(&ctx, "tool=99");
+        assert_eq!(app.tool, TOOL_COUNT - 1);
+    }
+
+    #[test]
+    fn unknown_words_are_reported_and_change_nothing() {
+        let mut app = app();
+        let ctx = app.ctx.clone();
+        assert_eq!(app.apply_fixture(&ctx, "scroll=40 wat"), ["wat"]);
+        assert_eq!(app.scroll, Some(40.0));
+    }
+
+    #[test]
+    fn made_up_backups_start_no_job() {
+        let mut app = app();
+        app.load_fixture(Fixture::One);
+        assert!(!app.begin(Job::Delete));
+        assert!(!app.running());
+    }
+}
