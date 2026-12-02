@@ -5,7 +5,7 @@ use crate::backup::checksums::{
     update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
-use crate::backup::local::{Disk, PULLING};
+use crate::backup::local::{Disk, OLD_PULLING, PULLING};
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{AdbPhone, Source, pull};
 use crate::backup::report::{held_files, write_report};
@@ -240,8 +240,11 @@ pub fn adb_backup_run(
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
     let sums_before = load_sums(&root).map_err(|e| cannot(CHECKSUMS, e))?;
-    // Left by a backup that crashed; only this app writes there.
-    let _ = fs::remove_dir_all(root.join(PULLING));
+    // Left by a backup that crashed, or by a test build that named it `.pulling`; only this
+    // app writes there.
+    for left in [PULLING, OLD_PULLING] {
+        let _ = fs::remove_dir_all(root.join(left));
+    }
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
     let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;

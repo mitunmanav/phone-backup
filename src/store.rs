@@ -33,10 +33,10 @@ pub fn protects(scope: Scope, rel: &str) -> bool {
     }
 }
 
-/// Folders at the top of a backup that hold no phone files: exports made from it, and the
-/// folder a USB backup pulls into before files reach their place.
+/// Folders at the top of a backup that hold no phone files: exports made from it. The folder a
+/// USB backup pulls into has a staging name, which every walk leaves out by itself.
 pub fn is_scratch_folder(rel: &str) -> bool {
-    rel == crate::export::EXPORTS || rel == ".pulling"
+    rel == crate::export::EXPORTS
 }
 
 /// The error for a sealed file whose backup is not unlocked.

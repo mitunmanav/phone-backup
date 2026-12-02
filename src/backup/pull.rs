@@ -1,6 +1,6 @@
 //! Copying files from the phone into the backup without ever leaving half a file under a real
-//! name. Each file is pulled into the backup's `.pulling` folder first; only a whole file takes
-//! its place, and only once the older copy has moved into history.
+//! name. Each file is pulled into the backup's staging folder (`PULLING`) first; only a whole
+//! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
 use crate::backup::local::PULLING;
@@ -213,7 +213,7 @@ fn take_place(
         }
         return staged.commit().map_err(|e| e.to_string());
     }
-    // adb named the file, so it is staged in `.pulling` rather than beside its place; it is
+    // adb named the file, so it is staged in `PULLING` rather than beside its place; it is
     // flushed to the drive before the rename, as `Staged::commit` does.
     fs::OpenOptions::new()
         .write(true)

@@ -1,7 +1,7 @@
 //! One way to list the files in a folder tree. It never follows a symbolic link or a Windows
 //! junction, so a link can not loop the walk or lead it outside the folder, and it skips this
-//! app's own unfinished copies (see [`super::staging`]). Everything else is listed, hidden
-//! (dot) files and phone files that end in `.part` included.
+//! app's own unfinished copies and staging folders (see [`super::staging`]). Everything else is
+//! listed, hidden (dot) files and phone files and folders that end in `.part` included.
 
 use super::staging::is_staging;
 use std::fs;
@@ -68,7 +68,7 @@ pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
             if kind.is_symlink() {
                 out.links.push(entry.path());
             } else if kind.is_dir() {
-                if !skip_dir(&child) {
+                if !is_staging(&name) && !skip_dir(&child) {
                     stack.push((entry.path(), child));
                 }
             } else if !is_staging(&name) {
@@ -106,6 +106,18 @@ mod tests {
         assert_eq!(rels(&walk), ["a/.hidden/x", "a/clip.mp4.part"]);
         assert_eq!(walk.files[1].len, 2);
         assert!(walk.errors.is_empty());
+    }
+
+    #[test]
+    fn skips_staging_folders_but_not_a_phone_folder_ending_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        for p in [".phone-backup-pulling.part/a.jpg", "files/old.part/b.jpg"] {
+            let path = dir.path().join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "1").unwrap();
+        }
+        let walk = walk(dir.path(), |_| false);
+        assert_eq!(rels(&walk), ["files/old.part/b.jpg"]);
     }
 
     #[test]

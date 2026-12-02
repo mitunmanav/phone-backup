@@ -1,6 +1,6 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
-use crate::backup::local::{Disk, HISTORY, PULLING};
+use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::verify_history;
@@ -273,7 +273,7 @@ pub(crate) fn holds_phone_files(rel: &str) -> bool {
 
 /// Files of the backup's phone folders that have no sum, so Verify cannot check them.
 fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Vec<String> {
-    walk(root, |rel| rel == HISTORY || rel == PULLING)
+    walk(root, |rel| rel == HISTORY)
         .files
         .into_iter()
         .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))

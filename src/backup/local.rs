@@ -10,16 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
-/// Where a backup pulls files before they take their place; removed when the pull ends.
-pub(crate) const PULLING: &str = ".pulling";
+/// Where a backup pulls files before they take their place; removed when the pull ends. A
+/// staging name, so every walk of the backup leaves it out.
+pub(crate) const PULLING: &str = ".phone-backup-pulling.part";
+/// The same folder as named by test builds before version 2; removed when a backup starts.
+pub(crate) const OLD_PULLING: &str = ".pulling";
 
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
 
 /// Every file in a backup folder with its size and time, from one walk of its folders. On
 /// Windows a folder listing already holds both, so this is many times faster than asking for
-/// each file. Older versions (`history`) and unfinished copies are left out; links are not
-/// followed.
+/// each file. Older versions (`history`) and unfinished copies and staging folders are left
+/// out; links are not followed.
 #[derive(Default)]
 pub(crate) struct Disk {
     pub(crate) files: HashMap<PathBuf, Stamp>,
@@ -33,7 +36,7 @@ impl Disk {
             files: HashMap::new(),
             complete: true,
         };
-        let skip = [root.join(HISTORY), root.join(PULLING)];
+        let history = root.join(HISTORY);
         let mut todo = vec![root.to_path_buf()];
         while let Some(dir) = todo.pop() {
             let entries = match fs::read_dir(&dir) {
@@ -53,7 +56,7 @@ impl Disk {
                 match entry.file_type() {
                     Ok(t) if t.is_dir() => {
                         let path = entry.path();
-                        if !skip.contains(&path) {
+                        if path != history && !is_staging(&entry.file_name().to_string_lossy()) {
                             todo.push(path);
                         }
                     }
@@ -217,7 +220,7 @@ mod tests {
             "files/a.jpg.part",
             "files/.phone-backup-1-0.part",
             "history/run/files/a.jpg",
-            ".pulling/a.jpg",
+            ".phone-backup-pulling.part/a.jpg",
         ] {
             let path = root.join(p);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
