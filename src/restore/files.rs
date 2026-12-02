@@ -142,7 +142,9 @@ pub fn saved_files(
     ))
 }
 
-/// Imported rename mappings must stay inside the selected shared-storage root.
+/// Imported rename mappings must stay inside the selected shared-storage root. The error
+/// names the path and says nothing of what the caller then does, as listings, restores and
+/// the Tools all use it.
 // See Android shared storage: https://developer.android.com/training/data-storage/shared
 fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> {
     let relative = remote.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
@@ -162,7 +164,9 @@ fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> 
     if valid {
         Ok(())
     } else {
-        Err("Backup contains an unsafe restore destination. Nothing was restored.".into())
+        Err(format!(
+            "The backup names a phone path that is not safe to write to: {remote}"
+        ))
     }
 }
 
@@ -1053,5 +1057,12 @@ mod tests {
         }
         assert!(validate_restore_destination("/sdcard", "/sdcard/DCIM/a.jpg").is_ok());
         assert!(validate_restore_destination("/storage/ABCD", "/storage/ABCD/a.jpg").is_ok());
+    }
+
+    #[test]
+    fn an_unsafe_destination_names_the_path_and_not_a_restore() {
+        let e = validate_restore_destination("/sdcard", "/sdcard/../x").unwrap_err();
+        assert!(e.ends_with(": /sdcard/../x"), "{e}");
+        assert!(!e.contains("restore"), "{e}");
     }
 }
