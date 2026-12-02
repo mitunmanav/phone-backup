@@ -43,13 +43,21 @@ pub fn scrcpy_path() -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf));
-    let on_path = std::env::var_os("PATH")
+    find_scrcpy(beside, std::env::var_os("PATH"))
+}
+
+/// scrcpy in `beside` (or its `scrcpy` folder), then in the folders of `path`. An empty or
+/// relative PATH entry would mean the working folder, where anyone could put a scrcpy, so
+/// only full paths count.
+fn find_scrcpy(beside: Option<PathBuf>, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let on_path = path
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
     beside
         .iter()
         .flat_map(|d| [d.clone(), d.join("scrcpy")])
         .chain(on_path)
+        .filter(|d| d.is_absolute())
         .map(|d| {
             d.join(if cfg!(windows) {
                 "scrcpy.exe"
@@ -58,4 +66,49 @@ pub fn scrcpy_path() -> Option<PathBuf> {
             })
         })
         .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name() -> &'static str {
+        if cfg!(windows) {
+            "scrcpy.exe"
+        } else {
+            "scrcpy"
+        }
+    }
+
+    #[test]
+    fn finds_scrcpy_beside_the_app_then_on_path() {
+        let app = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join(name()), "").unwrap();
+        let path = std::env::join_paths([bin.path()]).unwrap();
+
+        assert_eq!(
+            find_scrcpy(Some(app.path().into()), Some(path.clone())),
+            Some(bin.path().join(name()))
+        );
+        std::fs::create_dir(app.path().join("scrcpy")).unwrap();
+        std::fs::write(app.path().join("scrcpy").join(name()), "").unwrap();
+        assert_eq!(
+            find_scrcpy(Some(app.path().into()), Some(path)),
+            Some(app.path().join("scrcpy").join(name()))
+        );
+    }
+
+    #[test]
+    fn never_finds_scrcpy_through_a_relative_path_entry() {
+        // The tests run in the crate folder; a scrcpy planted in a folder of it is ignored.
+        let here = tempfile::tempdir_in(".").unwrap();
+        std::fs::write(here.path().join(name()), "").unwrap();
+        let relative = here.path().file_name().unwrap().to_os_string();
+        let mut path = relative.clone();
+        path.push(if cfg!(windows) { ";;" } else { "::" });
+
+        assert!(Path::new(&relative).join(name()).is_file());
+        assert_eq!(find_scrcpy(None, Some(path)), None);
+    }
 }
