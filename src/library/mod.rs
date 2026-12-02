@@ -98,15 +98,14 @@ mod tests {
 
     #[test]
     fn lists_saved_backups() {
-        let root =
-            std::env::temp_dir().join(format!("phone-backup-list-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         fs::create_dir_all(root.join("Pixel 8_ABC123").join("files")).unwrap();
         fs::create_dir_all(root.join("SM G991B_R58M").join("apps")).unwrap();
         fs::create_dir_all(root.join("Holiday photos")).unwrap();
-        let mut found = saved_backups(&root);
+        let mut found = saved_backups(root);
         // A backup folder chosen directly is listed alone.
         let one = saved_backups(&root.join("Pixel 8_ABC123"));
-        fs::remove_dir_all(&root).unwrap();
         found.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(found.len(), 2);
         assert_eq!(
