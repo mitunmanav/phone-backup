@@ -7,7 +7,7 @@ use crate::disk::{remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
 use crate::password::locked;
-use crate::phone::{DISCONNECTED, Device, sh_quote};
+use crate::phone::{DISCONNECTED, Device, STORAGES, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
@@ -432,8 +432,11 @@ pub fn restore_files(
     if !device.connected() {
         return Err(DISCONNECTED.into());
     }
-    let volumes = device.shell("ls /storage").unwrap_or_default();
-    let mut scan = scan_as_of(folder, Some(&volumes), version)?;
+    // A failed check would look like a phone without its SD card.
+    let Some(volumes) = storage_names(&device.shell(STORAGES).unwrap_or_default()) else {
+        return Err(device.interrupted().unwrap_or(NO_STORAGES).into());
+    };
+    let mut scan = scan_as_of(folder, Some(&volumes.join(" ")), version)?;
     let mut jobs = std::mem::take(&mut scan.jobs);
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
     if let Some(sealed) = jobs.iter().find(|j| is_sealed(&j.local))
@@ -476,6 +479,7 @@ pub fn restore_files(
     let to_copy = jobs.len();
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
     // Each storage (the phone, an SD card) has its own free space.
+    let mut space_said = Vec::new();
     for root in &roots {
         let here: u64 = jobs
             .iter()
@@ -488,24 +492,12 @@ pub fn restore_files(
         let free = device
             .shell(&format!("stat -f -c '%a %S' {}", sh_quote(root)))
             .unwrap_or_default();
-        if let Some(free) = free
-            .split_once(' ')
-            .and_then(|(a, b)| Some(a.parse::<u64>().ok()? * b.trim().parse::<u64>().ok()?))
-        {
-            let place = if root == "/sdcard" {
-                "the phone"
-            } else {
-                "the SD card"
-            };
-            // 200 MB spare so the phone itself is not left with full storage.
-            if here + 200_000_000 > free {
-                return Err(format!(
-                    "Not enough space on {place}: the restore needs {}, but only {} is free. Free up space on {place} first.",
-                    size(here),
-                    size(free)
-                ));
-            }
-        }
+        let place = if root == "/sdcard" {
+            "the phone"
+        } else {
+            "the SD card"
+        };
+        space_said.extend(room(place, here, &free)?);
     }
     if check {
         let msg = format!(
@@ -516,6 +508,7 @@ pub fn restore_files(
         );
         return Ok((
             std::iter::once(msg)
+                .chain(space_said)
                 .chain(left_out_said)
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -700,12 +693,40 @@ pub fn restore_files(
     if copied > 0 && sdk < 29 {
         msg += " Restart the phone so the Gallery shows the restored photos.";
     }
-    for line in left_out_said {
+    for line in space_said.into_iter().chain(left_out_said) {
         msg += " ";
         msg += &line;
     }
     Ok((msg, broken.len() + unchecked.len() + left_out.len()))
 }
+
+/// Whether `place` ("the phone" or "the SD card") has room for `needed` bytes, from what
+/// `stat -f -c '%a %S'` printed there: Err when it has not, a line to say when the phone did not
+/// say, as the restore then goes on unchecked.
+fn room(place: &str, needed: u64, stat: &str) -> Result<Option<String>, String> {
+    let free = stat
+        .trim()
+        .split_once(' ')
+        .and_then(|(a, b)| a.parse::<u64>().ok()?.checked_mul(b.trim().parse().ok()?));
+    let Some(free) = free else {
+        return Ok(Some(format!(
+            "The phone did not say how much space is free on {place}; make sure it has room for {}.",
+            size(needed)
+        )));
+    };
+    // 200 MB spare so the phone itself is not left with full storage.
+    if needed + 200_000_000 > free {
+        return Err(format!(
+            "Not enough space on {place}: the restore needs {}, but only {} is free. Free up space on {place} first.",
+            size(needed),
+            size(free)
+        ));
+    }
+    Ok(None)
+}
+
+/// The error of a restore when the phone did not say which storages it has.
+const NO_STORAGES: &str = "The phone did not say which storages it has, so nothing was copied. Unlock the phone, then restore again.";
 
 const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so far stay on the phone; plug it back in and restore again to continue.";
 
@@ -1164,6 +1185,28 @@ mod tests {
         let group: Vec<&Job> = videos.iter().collect();
         let plan: Vec<usize> = plan_pushes(&group).iter().map(Vec::len).collect();
         assert_eq!(plan, [1, 1, 1]);
+    }
+
+    #[test]
+    fn unknown_free_space_is_said_not_skipped() {
+        let said = room("the SD card", 5_000, "").unwrap().unwrap();
+
+        assert_eq!(
+            said,
+            "The phone did not say how much space is free on the SD card; make sure it has room for 5 KB."
+        );
+    }
+
+    #[test]
+    fn too_little_free_space_stops_the_restore() {
+        let e = room("the phone", 300_000_000, "100000 4096\n").unwrap_err();
+
+        assert!(e.starts_with("Not enough space on the phone"), "{e}");
+    }
+
+    #[test]
+    fn enough_free_space_says_nothing() {
+        assert_eq!(room("the phone", 5_000, "1000000 4096\n"), Ok(None));
     }
 
     #[test]

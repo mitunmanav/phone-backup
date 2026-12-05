@@ -67,6 +67,7 @@ phone.add_app("com.example", &[("base.apk", "installer")]);
 phone.unplug_after_pulls(1);   // or stop_after_pulls(1), or unplug() now
 phone.save_during_push("/sdcard/DCIM/a.jpg", "new");  // another app saves while a push runs
 phone.break_pushes();          // pushes copy half; stick(path): rm cannot remove it; mend()
+phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
 let root = back_up(&phone, dest.path());                  // common.rs: files only
 ```
 

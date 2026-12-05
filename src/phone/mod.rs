@@ -8,8 +8,8 @@ mod setup;
 mod wifi;
 
 pub use adb::{
-    DISCONNECTED, LINE, adb, adb_installed, adb_path, connected, interrupted, logged, phone_id,
-    run, sh_quote, shell, shell_each, step_lines,
+    DISCONNECTED, LINE, STORAGES, adb, adb_installed, adb_path, connected, interrupted, logged,
+    phone_id, run, sh_quote, shell, shell_each, step_lines, storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use device::{AdbDevice, Device, Each};

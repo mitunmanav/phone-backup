@@ -69,10 +69,32 @@ pub fn shell(serial: &str, cmd: &str) -> String {
 /// Unlike `output()`, this kills the command on Stop: a long `find` or `adb pull` would
 /// otherwise keep running after the window closes.
 pub fn run(mut c: Command) -> Vec<u8> {
-    let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
-        return Vec::new();
+    let started = Instant::now();
+    let ran = run_with(&mut c);
+    log_adb(&c, ran.code, &ran.err, started);
+    ran.out
+}
+
+/// What a command run by `run_with` did.
+#[derive(Debug, Default)]
+struct Ran {
+    /// What it printed.
+    out: Vec<u8>,
+    /// Its exit code; None when it was ended or could not start.
+    code: Option<i32>,
+    /// The end of its error output, at most [`ERR_TAIL`] bytes, for the debug log.
+    err: String,
+}
+
+/// How much of a command's error output is kept: its last words say why it failed.
+const ERR_TAIL: usize = 4096;
+
+/// `run`, keeping the exit code and the end of the error output too.
+fn run_with(c: &mut Command) -> Ran {
+    let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+        return Ran::default();
     };
-    // Read in a thread so a big listing cannot fill the pipe and stall the command.
+    // Read in threads so a big listing cannot fill a pipe and stall the command.
     let mut stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -81,7 +103,7 @@ pub fn run(mut c: Command) -> Vec<u8> {
         }
         out
     });
-    let started = Instant::now();
+    let errors = tail(child.stderr.take(), ERR_TAIL);
     let mut code = None;
     // Most adb commands end within milliseconds: check often at first, then less often, so a
     // quick command is not held up and a long pull does not keep a core busy.
@@ -104,8 +126,28 @@ pub fn run(mut c: Command) -> Vec<u8> {
             Err(_) => break,
         }
     }
-    log_adb(&c, code, started);
-    reader.join().unwrap_or_default()
+    Ran {
+        out: reader.join().unwrap_or_default(),
+        code,
+        err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
+    }
+}
+
+/// Reads `pipe` to its end in a thread, keeping only its last `keep` bytes.
+fn tail(pipe: Option<impl Read + Send + 'static>, keep: usize) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut buf = [0; 8192];
+        if let Some(mut pipe) = pipe {
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > keep {
+                    kept.drain(..kept.len() - keep);
+                }
+            }
+        }
+        kept
+    })
 }
 
 /// How long a quick question to adb may take, such as whether the phone is still there. A phone
@@ -122,7 +164,14 @@ pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Ou
     let started = Instant::now();
     let out = output_within(c, limit);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
-    log_adb(c, code, started);
+    let err = out
+        .as_ref()
+        .map(|o| {
+            let from = o.stderr.len().saturating_sub(ERR_TAIL);
+            String::from_utf8_lossy(&o.stderr[from..]).into_owned()
+        })
+        .unwrap_or_default();
+    log_adb(c, code, &err, started);
     out
 }
 
@@ -172,8 +221,9 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
     })
 }
 
-/// With PB_LOG set, adds the command, its exit code and its time to a file in the temp folder.
-fn log_adb(c: &Command, code: Option<i32>, started: Instant) {
+/// With PB_LOG set, adds the command, its exit code, its time and the end of its error output
+/// to a file in the temp folder.
+fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     use std::io::Write;
     if std::env::var_os("PB_LOG").is_some()
         && let Ok(mut log) = fs::File::options()
@@ -182,7 +232,11 @@ fn log_adb(c: &Command, code: Option<i32>, started: Instant) {
             .open(std::env::temp_dir().join("phone-backup-adb.log"))
     {
         let ms = started.elapsed().as_millis();
-        let _ = writeln!(log, "{code:?} {ms} ms {c:?}");
+        let err = err.trim();
+        let _ = match err.is_empty() {
+            true => writeln!(log, "{code:?} {ms} ms {c:?}"),
+            false => writeln!(log, "{code:?} {ms} ms {c:?} said: {err:?}"),
+        };
     }
 }
 
@@ -204,6 +258,26 @@ pub fn interrupted(serial: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Lists the phone's storages, then an end line with the exit code, so a check that failed or
+/// was cut short is never read as "no SD card".
+pub const STORAGES: &str = "ls /storage; echo __pb_end=$?";
+
+/// The names in the phone's `/storage` from what [`STORAGES`] printed, or None when the phone
+/// did not answer in full. Every phone lists its own storage there as `emulated`, so an answer
+/// without it is no answer.
+pub fn storage_names(out: &str) -> Option<Vec<String>> {
+    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.pop() != Some("__pb_end=0") {
+        return None;
+    }
+    let names: Vec<String> = lines
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .map(String::from)
+        .collect();
+    names.iter().any(|n| n == "emulated").then_some(names)
 }
 
 /// ro.serialno is the same over USB and Wi-Fi, unlike the adb serial.
@@ -325,6 +399,47 @@ mod tests {
             c.arg("hi");
             c
         }
+    }
+
+    /// A command that says "oops" on its error output and exits with code 3.
+    fn failing() -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo oops 1>&2 & exit 3"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo oops >&2; exit 3"]);
+            c
+        }
+    }
+
+    #[test]
+    fn a_failed_command_keeps_its_exit_code_and_error_text() {
+        let ran = run_with(&mut failing());
+
+        assert_eq!(ran.code, Some(3));
+        assert_eq!(ran.err.trim(), "oops");
+    }
+
+    #[test]
+    fn storage_list_without_emulated_counts_as_no_answer() {
+        assert_eq!(storage_names("self\n__pb_end=0\n"), None);
+        assert_eq!(storage_names("__pb_end=0\n"), None);
+    }
+
+    #[test]
+    fn a_storage_list_without_its_end_line_counts_as_no_answer() {
+        assert_eq!(storage_names("emulated\nself\n1234-AB\n"), None);
+        assert_eq!(storage_names("emulated\n__pb_end=1\n"), None);
+    }
+
+    #[test]
+    fn a_whole_storage_list_names_every_storage() {
+        assert_eq!(
+            storage_names("emulated\r\nself\r\n1234-AB\r\n__pb_end=0\r\n"),
+            Some(vec!["emulated".into(), "self".into(), "1234-AB".into()])
+        );
     }
 
     #[test]

@@ -47,6 +47,8 @@ struct State {
     stuck: BTreeSet<String>,
     /// A file another app saves at a path the moment the file there is moved away.
     on_move: BTreeMap<String, Vec<u8>>,
+    /// Starts of shell lines whose answer loses its last line, as if cut short.
+    cut_answers: Vec<String>,
     pushed: Vec<String>,
     installed: Vec<Vec<String>>,
 }
@@ -157,6 +159,12 @@ impl FakePhone {
             .insert(path.into(), bytes.as_ref().to_vec());
     }
 
+    /// From now on, the answer to each shell line that starts with `start` loses its last line,
+    /// as when the phone's answer is cut short.
+    pub fn cut_answers(&self, start: &str) {
+        self.state().cut_answers.push(start.into());
+    }
+
     /// Undoes `break_pushes` and `stick`: the phone works as it should again.
     pub fn mend(&self) {
         let mut s = self.state();
@@ -196,10 +204,16 @@ impl FakePhone {
         }
         s.lines.push(line.into());
         // The end line a batch of commands prints, so a cut-off answer shows.
-        Ok(match line.strip_suffix("; echo phone-backup-done") {
+        let said = match line.strip_suffix("; echo phone-backup-done") {
             Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
             None => answer(&mut s, &self.id, line),
-        })
+        };
+        Ok(
+            match s.cut_answers.iter().any(|c| line.starts_with(c.as_str())) {
+                true => without_last_line(&said),
+                false => said,
+            },
+        )
     }
 }
 
@@ -392,20 +406,23 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .filter_map(|step| delete_if_same(s, step))
             .collect();
     }
-    match (arg(0), arg(1)) {
-        ("ls", "/storage") => {
-            let cards: BTreeSet<&str> = s
-                .files
-                .keys()
-                .filter_map(|p| p.strip_prefix("/storage/")?.split('/').next())
-                .filter(|card| !["emulated", "self"].contains(card))
-                .collect();
-            let mut out = "emulated\nself\n".to_string();
-            for card in cards {
-                out += &format!("{card}\n");
-            }
-            out
+    if let Some(end) = line.strip_prefix("ls /storage") {
+        let cards: BTreeSet<&str> = s
+            .files
+            .keys()
+            .filter_map(|p| p.strip_prefix("/storage/")?.split('/').next())
+            .filter(|card| !["emulated", "self"].contains(card))
+            .collect();
+        let mut out = "emulated\nself\n".to_string();
+        for card in cards {
+            out += &format!("{card}\n");
         }
+        if end == "; echo __pb_end=$?" {
+            out += "__pb_end=0\n";
+        }
+        return out;
+    }
+    match (arg(0), arg(1)) {
         ("pm", "list") => {
             let mut out = "package:android\n".to_string();
             for pkg in &s.apps {
@@ -431,6 +448,15 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         ("getprop", "ro.build.version.sdk") => "34\n".into(),
         ("getprop", "ro.serialno") => format!("{id}\n"),
         _ => String::new(),
+    }
+}
+
+/// `text` without its last line.
+fn without_last_line(text: &str) -> String {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    match body.rfind('\n') {
+        Some(at) => body[..=at].to_string(),
+        None => String::new(),
     }
 }
 

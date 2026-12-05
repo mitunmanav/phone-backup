@@ -298,3 +298,16 @@ fn a_broken_copy_that_could_not_be_removed_is_named_not_skipped_next_time() {
     assert!(second.starts_with("Copied 3 files back"), "{second}");
     assert_eq!(new.paths(), old.paths());
 }
+
+#[test]
+fn a_restore_stops_when_the_phone_does_not_say_which_storages_it_has() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("ls /storage");
+
+    let e = restore_files(&new, &root, None, None, false, &quiet).unwrap_err();
+
+    assert!(e.contains("did not say which storages"), "{e}");
+    assert!(new.pushed().is_empty());
+}
