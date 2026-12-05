@@ -1,0 +1,41 @@
+# Fuzz targets for the parsers that read what a phone answers: random text must never crash
+# them or hang them. Linux and nightly Rust only; run by the "Fuzz" workflow, or locally:
+#   cargo install cargo-fuzz --locked
+#   cargo +nightly fuzz run listing
+[package]
+name = "phone-backup-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+phone-backup = { path = "..", features = ["fuzzing"] }
+
+# Its own workspace, so the app's cargo commands never build it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "listing"
+path = "fuzz_targets/listing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "apps"
+path = "fuzz_targets/apps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sums"
+path = "fuzz_targets/sums.rs"
+test = false
+doc = false
+bench = false

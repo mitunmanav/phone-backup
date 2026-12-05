@@ -36,6 +36,10 @@ zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+# Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
+[features]
+fuzzing = []
+
 # Temporary folders for tests that delete themselves, even when a test fails.
 [dev-dependencies]
 tempfile = "3"

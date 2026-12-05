@@ -1,0 +1,46 @@
+name: Fuzz
+
+# By hand only: feeds random text to the parsers that read what a phone answers (file listing,
+# app list, checksum file) and fails if any of them crashes or hangs. The targets are in fuzz/.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each parser
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [listing, apps, sums]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # cargo-fuzz needs nightly Rust.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Fuzz
+        env:
+          SECONDS_EACH: ${{ inputs.seconds }}
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS_EACH"
+
+      # The input that crashed it, to replay with `cargo fuzz run <target> <file>`.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/

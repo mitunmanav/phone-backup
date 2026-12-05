@@ -105,6 +105,12 @@ impl SumFile {
     }
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a checksum file.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_sums(text: &str) {
+    let _ = parse_sums(text);
+}
+
 /// The backup's checksum file, or why it could not be read.
 pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
     Ok(parse_sums(&read_or_empty(&root.join(CHECKSUMS))?))

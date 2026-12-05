@@ -25,6 +25,12 @@ pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use {
+    adb::{fuzz_apps, fuzz_listing},
+    checksums::fuzz_sums,
+};
 
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};

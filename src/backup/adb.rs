@@ -198,6 +198,18 @@ fn parse_apps(out: &str) -> Option<Vec<Apk>> {
     ended.then_some(apks)
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a phone's file listing.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_listing(out: &str) {
+    let _ = parse_listing(out);
+}
+
+/// For the fuzz targets in fuzz/: reads any text as a phone's app list.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_apps(out: &str) {
+    let _ = parse_apps(out);
+}
+
 /// The phone's shared storage and any SD cards: (folder on the phone, folder in the backup),
 /// and false when the phone did not say which SD cards it has. `ask` runs a command on the
 /// phone.
