@@ -1121,6 +1121,14 @@ impl App {
                             }
                         });
                 });
+                heading(ui, "Checking");
+                ui.checkbox(&mut pick.check_contents, "Check file contents");
+                ui.label(
+                    RichText::new(
+                        "Also copies a file that changed without a new size or date. Slower: every file is read again.",
+                    )
+                    .color(t.muted),
+                );
                 if let Some((.., total, n)) = tally {
                     ui.add_space(8.0);
                     ui.label(format!(

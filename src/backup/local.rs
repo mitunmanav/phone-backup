@@ -2,8 +2,8 @@
 
 use crate::backup::Job;
 use crate::disk::{is_fat, is_staging};
-use crate::store::{plain_path, plain_size};
-use std::collections::HashMap;
+use crate::store::{is_sealed, plain_path, plain_sha256, plain_size};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -145,6 +145,39 @@ pub(crate) fn differs(job: &Job, &(len, mtime): &Stamp, fat: bool) -> bool {
     plain_size(&job.local, len) != Some(job.size) || times_differ(job.mtime, mtime, fat)
 }
 
+/// The phone's SHA-256 of each file, by phone path, from `sha256sum` output. A name `sha256sum`
+/// escapes starts its line with `\` and is left out, so its file counts as not checked.
+pub(crate) fn phone_sums(out: &str) -> HashMap<&str, &str> {
+    out.lines()
+        .filter(|l| !l.starts_with('\\'))
+        .filter_map(|l| l.split_once("  "))
+        .map(|(sum, path)| (path, sum))
+        .collect()
+}
+
+/// The SHA-256 the backup holds for the phone file kept at `local`: its line in `sums`, or for a
+/// copy sealed with the backup's password, that of the file inside it. None when there is none.
+pub(crate) fn backup_sum(
+    root: &Path,
+    sums: &BTreeMap<String, String>,
+    local: &Path,
+) -> Option<String> {
+    if is_sealed(local) {
+        let digest = plain_sha256(local).ok()?;
+        return Some(digest.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    sums.get(&crate::backup::rel(root, local)).cloned()
+}
+
+/// With "Check file contents" on: true when a file the quick check would skip must be copied
+/// all the same, as its SHA-256 on the phone is not the backup's, or either is not known.
+pub(crate) fn contents_differ(phone: Option<&str>, backup: Option<&str>) -> bool {
+    match (phone, backup) {
+        (Some(p), Some(b)) => !p.eq_ignore_ascii_case(b),
+        _ => true,
+    }
+}
+
 /// True when a phone file's time and its copy's time differ by more than the drive explains.
 /// Times may be off by up to 2 s on any drive, as a phone gives whole seconds and FAT and exFAT
 /// drives store times in 2-second steps. On a FAT or exFAT drive (`fat`) they may also be off
@@ -274,6 +307,47 @@ mod tests {
         rels.sort();
         assert_eq!(rels, ["files/a.jpg", "files/a.jpg.part"]);
         assert!(disk.complete);
+    }
+
+    #[test]
+    fn a_same_size_same_time_file_with_a_different_phone_sum_is_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("files/a.txt");
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(&local, "old").unwrap();
+        let (len, mtime) = stamp(&fs::metadata(&local).unwrap());
+        let job = Job {
+            remote: "/sdcard/a.txt".into(),
+            size: len,
+            mtime,
+            local: local.clone(),
+        };
+        assert!(
+            !Disk::read(root).needs_copy(&job),
+            "the quick check skips it"
+        );
+        let ours = crate::backup::sha256(&local).unwrap();
+        let sums = BTreeMap::from([("files/a.txt".to_string(), ours.clone())]);
+        let backup = backup_sum(root, &sums, &local);
+        let other = "f".repeat(64);
+        let out = format!("{other}  /sdcard/a.txt\n");
+        let same = format!("{}  /sdcard/a.txt\n", ours.to_uppercase());
+        let check = |out: &str| {
+            contents_differ(
+                phone_sums(out).get("/sdcard/a.txt").copied(),
+                backup.as_deref(),
+            )
+        };
+
+        assert!(check(&out), "a different phone sum is copied");
+        assert!(!check(&same), "the same sum is not");
+        assert!(check(""), "a phone that gave no sum is copied");
+        assert!(
+            contents_differ(Some(&ours), None),
+            "no backup sum is copied"
+        );
+        assert!(check(&format!("\\{other}  /sdcard/a\\nb.txt\n")));
     }
 
     #[test]

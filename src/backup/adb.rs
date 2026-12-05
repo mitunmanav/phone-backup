@@ -5,7 +5,7 @@ use crate::backup::checksums::{
     save_renamed, unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
-use crate::backup::local::{Disk, OLD_PULLING, PULLING};
+use crate::backup::local::{Disk, OLD_PULLING, PULLING, backup_sum, contents_differ, phone_sums};
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::pull;
 use crate::backup::report::{held_files, write_report};
@@ -474,7 +474,13 @@ pub fn adb_backup_run(
     let files = jobs.len();
     // Every file this run looked at, copied or already there.
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-    jobs.retain(|j| disk.needs_copy(j));
+    let changed = if pick.check_contents {
+        status(format!("Checking file contents on {model}…"));
+        changed_inside(phone, &root, &jobs, &disk, &sums_before)?
+    } else {
+        HashSet::new()
+    };
+    jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
     if let Some(free) = free_space(dest) {
         // 200 MB spare so Windows itself is not left with a full disk.
@@ -589,6 +595,38 @@ pub fn adb_backup_run(
         .map(|sums| held_files(&sums));
     write_report(&mut s, &copied, held);
     Ok((s, ran))
+}
+
+/// The phone paths of the `jobs` the quick check would skip (same size and time) whose
+/// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
+/// compared with the backup's. A file the phone gave no sum for, or the backup has none for,
+/// counts as changed. Err when Stop was pressed or the phone went away meanwhile.
+fn changed_inside(
+    phone: &dyn Device,
+    root: &Path,
+    jobs: &[Job],
+    disk: &Disk,
+    sums: &BTreeMap<String, String>,
+) -> Result<HashSet<String>, String> {
+    let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
+    let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
+    // Each line runs until it ends, unless Stop or an unplug ends it first.
+    let out = crate::phone::each("sha256sum", &paths, |line| match phone.interrupted() {
+        Some(_) => None,
+        None => phone.shell(line).ok(),
+    });
+    if let Some(why) = phone.interrupted() {
+        return Err(why.into());
+    }
+    let on_phone = phone_sums(&out);
+    Ok(same
+        .into_iter()
+        .filter(|j| {
+            let backup = backup_sum(root, sums, &j.local);
+            contents_differ(on_phone.get(j.remote.as_str()).copied(), backup.as_deref())
+        })
+        .map(|j| j.remote.clone())
+        .collect())
 }
 
 /// Lists one storage of the phone and plans its picked files. Every listed file is named, picked

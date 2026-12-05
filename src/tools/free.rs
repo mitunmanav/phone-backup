@@ -7,7 +7,7 @@
 //! that moment is never the one deleted.
 
 use super::OnPhone;
-use crate::phone::{Device, LINE, step_lines};
+use crate::phone::{Device, step_lines};
 use crate::words::{files, size};
 use crate::{backup, disk, job, phone, restore, store};
 use std::collections::{HashMap, HashSet};
@@ -126,38 +126,10 @@ fn local_copies_match(wanted: Vec<OnPhone>) -> Vec<OnPhone> {
         .collect()
 }
 
-/// `<cmd> 'path' 'path'...` lines, as few as fit in [`LINE`] bytes each.
-fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
-    let words: Vec<String> = paths.iter().map(|p| phone::sh_quote(p)).collect();
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in words {
-        if !line.is_empty() && line.len() + word.len() + 1 > LINE {
-            lines.push(std::mem::take(&mut line));
-        }
-        if line.is_empty() {
-            line = cmd.to_string();
-        }
-        line.push(' ');
-        line += &word;
-    }
-    lines.extend((!line.is_empty()).then_some(line));
-    lines
-}
-
 /// Runs one shell line on the phone, to the end even after Stop: a delete that was started
 /// must report what it did. None when it did not run.
 fn run(phone: &dyn Device, line: &str) -> Option<String> {
     phone.shell_to_end(line).ok()
-}
-
-/// What the phone printed for `<cmd> 'path'...` over all paths. A batch that did not run
-/// adds nothing, so its files simply do not match.
-fn each(phone: &dyn Device, cmd: &str, paths: &[&str]) -> String {
-    command_lines(cmd, paths)
-        .iter()
-        .filter_map(|line| run(phone, line))
-        .collect()
 }
 
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
@@ -175,9 +147,11 @@ pub fn match_on_phone(
         .map(|(p, ..)| p.as_str())
         .filter(|p| safe_to_delete(p))
         .collect();
-    let sized = same_size(wanted, &each(phone, "stat -c '%s %n'", &paths));
+    // A batch that did not run adds nothing, so its files simply do not match.
+    let each = |cmd, paths: &[&str]| phone::each(cmd, paths, |line| run(phone, line));
+    let sized = same_size(wanted, &each("stat -c '%s %n'", &paths));
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let found = local_copies_match(same_sum(&sized, &each(phone, "sha256sum", &paths)));
+    let found = local_copies_match(same_sum(&sized, &each("sha256sum", &paths)));
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -513,24 +487,6 @@ mod tests {
             "{msg}"
         );
         assert!(!msg.contains("because it changed there"), "{msg}");
-    }
-
-    #[test]
-    fn long_lists_go_in_lines_the_phone_accepts() {
-        let long = format!("/sdcard/{}", "x".repeat(1000));
-        let paths = vec![long.as_str(); 7];
-        let lines = command_lines("stat", &paths);
-        assert!(lines.len() > 1);
-        assert!(
-            lines
-                .iter()
-                .all(|l| l.len() <= LINE && l.starts_with("stat '"))
-        );
-        assert_eq!(
-            lines.iter().map(|l| l.matches(" '").count()).sum::<usize>(),
-            7
-        );
-        assert!(command_lines("stat", &[]).is_empty());
     }
 
     #[test]

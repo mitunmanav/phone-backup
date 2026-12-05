@@ -379,6 +379,26 @@ fn a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times()
 }
 
 #[test]
+fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "NOTES", TIME);
+    let quick = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+    assert_eq!(quick.copied, 0, "the quick check cannot see this edit");
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "NOTES");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
 fn a_file_rewritten_while_it_is_copied_is_not_kept_and_is_copied_next_time() {
     let phone = phone_with_photos();
     phone.save_during_pull("/sdcard/Documents/notes.txt", "NOTES", TIME + 60);

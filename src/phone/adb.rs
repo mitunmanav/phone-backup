@@ -497,6 +497,35 @@ pub fn batches<'p, 'a>(cmd: &str, paths: &'p [&'a str], max: usize) -> Vec<&'p [
     out
 }
 
+/// `<cmd> 'path' 'path'...` lines, as few as fit in [`LINE`] bytes each.
+fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
+    let words: Vec<String> = paths.iter().map(|p| sh_quote(p)).collect();
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in words {
+        if !line.is_empty() && line.len() + word.len() + 1 > LINE {
+            lines.push(std::mem::take(&mut line));
+        }
+        if line.is_empty() {
+            line = cmd.to_string();
+        }
+        line.push(' ');
+        line += &word;
+    }
+    lines.extend((!line.is_empty()).then_some(line));
+    lines
+}
+
+/// What the phone printed for `<cmd> 'path'...` over all paths, each line sent with `run`. A
+/// line that did not run adds nothing, so a caller must treat a path missing from the answer
+/// as not checked.
+pub fn each(cmd: &str, paths: &[&str], run: impl Fn(&str) -> Option<String>) -> String {
+    command_lines(cmd, paths)
+        .iter()
+        .filter_map(|line| run(line))
+        .collect()
+}
+
 /// Runs `<cmd> 'path' 'path' ...` on the phone in batches that fit one command line, to the
 /// end even after Stop (cleanup must finish), and returns everything it printed.
 pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
@@ -507,6 +536,24 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::phone::device::answered;
+
+    #[test]
+    fn long_lists_go_in_lines_the_phone_accepts() {
+        let long = format!("/sdcard/{}", "x".repeat(1000));
+        let paths = vec![long.as_str(); 7];
+        let lines = command_lines("stat", &paths);
+        assert!(lines.len() > 1);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.len() <= LINE && l.starts_with("stat '"))
+        );
+        assert_eq!(
+            lines.iter().map(|l| l.matches(" '").count()).sum::<usize>(),
+            7
+        );
+        assert!(command_lines("stat", &[]).is_empty());
+    }
 
     #[test]
     fn quotes_shell_paths() {

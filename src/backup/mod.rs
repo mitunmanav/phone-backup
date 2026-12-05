@@ -71,6 +71,9 @@ pub struct Pick {
     pub kinds: [bool; 5],
     /// Files bigger than this many bytes are skipped.
     pub max_size: Option<u64>,
+    /// Backup only: a file whose size and time are unchanged is still compared by contents, and
+    /// copied when they differ. Off by default, as it reads every file again.
+    pub check_contents: bool,
     /// Restore only: which of `PERSONAL` to put back, when `data` is on.
     pub personal: [bool; 4],
     /// Restore only: copy files even though the phone did not say how much space is free, as
@@ -87,6 +90,7 @@ impl Default for Pick {
             folders: BTreeSet::new(),
             kinds: [true; 5],
             max_size: None,
+            check_contents: false,
             personal: [true; 4],
             space_unknown_ok: false,
         }

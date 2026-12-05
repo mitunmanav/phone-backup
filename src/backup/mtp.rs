@@ -1,11 +1,11 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, unhashed,
-    update_sums,
+    CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, sha256,
+    unhashed, update_sums,
 };
 use crate::backup::data::sums_lost;
-use crate::backup::local::{Disk, system_time, times_differ};
+use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
@@ -95,9 +95,10 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
-    let damaged = load_sum_file(&root)
-        .map_err(|e| cannot(CHECKSUMS, e))?
-        .damage_note();
+    let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
+    let damaged = sum_file.damage_note();
+    // Only "Check file contents" compares a file the quick check skips with the backup's sum.
+    let sums_before = pick.check_contents.then_some(sum_file.sums);
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
@@ -108,7 +109,16 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 
     let mut w = Walked::default();
     let walked = walk(
-        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
+        &device,
+        &root,
+        pick,
+        &disk,
+        exact,
+        sums_before.as_ref(),
+        &rec,
+        &mut names,
+        &mut w,
+        report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
@@ -211,7 +221,10 @@ fn only_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Result<&T, &'stat
 }
 
 /// Walks every storage of the phone and copies the picked files that changed. With `exact`,
-/// every copy in the backup carries the phone's time, so any other time means a change.
+/// every copy in the backup carries the phone's time, so any other time means a change. With
+/// `sums` (the backup's checksums, given when "Check file contents" is on), a file whose size
+/// and time are unchanged is downloaded again, as the phone cannot hash it in this mode, and
+/// replaces the backup's copy only when its contents differ.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
     device: &MtpDevice,
@@ -219,6 +232,7 @@ async fn walk(
     pick: &Pick,
     disk: &Disk,
     exact: bool,
+    sums: Option<&BTreeMap<String, String>>,
     rec: &Recorder,
     names: &mut Names,
     w: &mut Walked,
@@ -332,23 +346,44 @@ async fn walk(
                     exact,
                     fat: disk.fat,
                 };
-                if let Some((len, mtime)) = had
-                    && let Some(size) = plain_size(&local, len)
-                    && !should_copy(obj.size, size, mtime, &time)
-                {
-                    if !redate(&local, phone_time, mtime, disk.fat) {
+                let same = had.filter(|&(len, mtime)| {
+                    plain_size(&local, len)
+                        .is_some_and(|size| !should_copy(obj.size, size, mtime, &time))
+                });
+                let keep = |local: PathBuf, w: &mut Walked| {
+                    if let Some((_, mtime)) = same
+                        && !redate(&local, phone_time, mtime, disk.fat)
+                    {
                         w.undated += 1;
                     }
                     w.kept.push(local);
+                };
+                if same.is_some() && sums.is_none() {
+                    keep(local, w);
                     continue;
                 }
+                // The backup's sum of a copy the quick check calls the same; with none, the
+                // download replaces the copy.
+                let same_as = same
+                    .and(sums)
+                    .and_then(|sums| backup_sum(root, sums, &local));
                 // Pause waits between files, never inside a download.
                 if hold() {
                     return Err(STOPPED.into());
                 }
-                let got = download(storage, obj.handle, obj.size, phone_time, &local, seal, rec);
+                let got = download(
+                    storage,
+                    obj.handle,
+                    obj.size,
+                    phone_time,
+                    &local,
+                    seal,
+                    same_as.as_deref(),
+                    rec,
+                );
                 match got.await {
-                    Ok(()) => {
+                    Ok(false) => keep(local, w),
+                    Ok(true) => {
                         if had.is_none() {
                             rec.added(&local, obj.size);
                         }
@@ -405,7 +440,8 @@ impl From<mtp_rs::Error> for Fail {
 
 /// Downloads one file beside its place and, once it is whole, puts it there after the older
 /// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
-/// keeps `phone_time`, the file's time on the phone, when the phone gave one.
+/// keeps `phone_time`, the file's time on the phone, when the phone gave one. When the download
+/// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays: Ok(false).
 #[allow(clippy::too_many_arguments)]
 async fn download(
     storage: &Storage,
@@ -414,8 +450,9 @@ async fn download(
     phone_time: Option<i64>,
     local: &Path,
     seal: Option<&crypt::Key>,
+    same_as: Option<&str>,
     rec: &Recorder,
-) -> Result<(), Fail> {
+) -> Result<bool, Fail> {
     let plain = plain_path(local);
     if let Some(dir) = plain.parent() {
         fs::create_dir_all(dir)?;
@@ -449,6 +486,11 @@ async fn download(
     if !unchanged_during_copy((size, phone_time), after) {
         return Err(Fail::Other(CHANGED.into()));
     }
+    if let Some(sum) = same_as
+        && sha256(staged.path())?.eq_ignore_ascii_case(sum)
+    {
+        return Ok(false);
+    }
     let ready = ready_copy(staged, local, seal, phone_time)?;
     rec.keep_old(local)?;
     // A plain copy left from before the password moves aside too, so the backup never holds
@@ -457,7 +499,7 @@ async fn download(
         rec.move_old(&plain)?;
     }
     ready.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 /// True when a file's size and phone time after its download are those the walk listed. A

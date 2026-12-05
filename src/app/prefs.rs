@@ -66,6 +66,7 @@ impl Prefs {
             folders: text("folders").lines().map(str::to_string).collect(),
             kinds: std::array::from_fn(|k| on(3 + k)),
             max_size: text("max_size").parse().ok(),
+            check_contents: text("check_contents") == "1",
             ..Pick::default()
         };
         Prefs {
@@ -115,6 +116,7 @@ impl Prefs {
                 "max_size",
                 p.max_size.map(|m| m.to_string()).unwrap_or_default(),
             ),
+            ("check_contents", bit(p.check_contents).to_string()),
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
@@ -149,6 +151,7 @@ mod tests {
                 folders: [String::new(), "DCIM".into()].into(),
                 kinds: [true, false, true, false, true],
                 max_size: Some(4_000_000_000),
+                check_contents: true,
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),
