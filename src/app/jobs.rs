@@ -51,6 +51,7 @@ impl App {
         if !self.begin(Job::Backup) {
             return;
         }
+        self.forget_transfer_check();
         self.result = None;
         self.phones_failed.clear();
         let fail = |e| End::Backup(Vec::new(), vec![e]);
@@ -112,6 +113,7 @@ impl App {
         if !self.begin(Job::Protect) {
             return;
         }
+        self.forget_transfer_check();
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
             End::Msg(Msg::Tidied(if remove {

@@ -5,11 +5,11 @@ use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
 use phone_backup::backup::{Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
-use phone_backup::password::{Scope, forget, set_password};
+use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::LINE;
 use phone_backup::restore::{
     SPACE_UNKNOWN, backup_files, backup_listing, has_personal, restore_apps, restore_files,
-    restore_version,
+    restore_version, transfer_check, transfer_now,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -570,4 +570,40 @@ fn a_duplicate_removed_by_tools_can_still_come_back_from_an_old_version() {
         new.file("/sdcard/DCIM/b.jpg").as_deref(),
         Some(&b"draft"[..])
     );
+}
+
+#[test]
+fn sealing_a_checked_backup_makes_the_transfer_ask_for_a_new_check() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::new();
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (root, ran) = made.unwrap();
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+
+    let r = transfer_now(
+        (&new, "New"),
+        dest.path(),
+        &root,
+        &ran,
+        files_only(),
+        false,
+        &quiet,
+    );
+
+    forget(&root);
+    assert_eq!(
+        r,
+        Err("The backup changed since the check. Press Check transfer again.".into())
+    );
+    assert!(new.pushed().is_empty());
 }

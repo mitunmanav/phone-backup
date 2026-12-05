@@ -18,6 +18,9 @@ type RunFiles = (PathBuf, HashSet<PathBuf>);
 /// move as if it were today's; `transfer_now` leaves those kinds out as the check said.
 static UNREAD: Mutex<Option<HashMap<PathBuf, [bool; 4]>>> = Mutex::new(None);
 
+/// Why a checked transfer did not start: a file the check counted is gone from the backup.
+const CHANGED: &str = "The backup changed since the check. Press Check transfer again.";
+
 /// Phone to phone, first step: backs up `from` (phone, model), then checks what restoring that
 /// backup to `to` would do. Returns the new backup's folder and the files and apps of this run, once
 /// made, and what was found. Only that run moves: the folder holds earlier backups of the phone too.
@@ -199,6 +202,11 @@ pub fn transfer_now(
     safety: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
+    // A backup or a password change since the check moves or seals what it named: what moves
+    // would no longer be what the check showed.
+    if ran.iter().any(|f| f.symlink_metadata().is_err()) {
+        return Err(CHANGED.into());
+    }
     let (mut said, mut missed) = (String::new(), 0);
     if safety {
         let s = adb_backup(to.0, to.1, dest, Pick::default(), report)
@@ -228,6 +236,7 @@ pub fn transfer_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::AdbDevice;
 
     fn summary(errors: &[&str], data: &[(&'static str, bool)], notes: &[&str]) -> Summary {
         Summary {
@@ -243,6 +252,28 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn transfer_stops_when_a_checked_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Old_1");
+        let kept = folder.join("files/Old/DCIM/a.jpg");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "a").unwrap();
+        let ran = HashSet::from([kept, folder.join("files/Old/DCIM/b.jpg")]);
+
+        let r = transfer_now(
+            (&AdbDevice::new("no-phone"), "New"),
+            dir.path(),
+            &folder,
+            &ran,
+            Pick::default(),
+            true,
+            &|_| {},
+        );
+
+        assert_eq!(r, Err(CHANGED.into()));
     }
 
     const EMPTY_SMS: &str = "Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.";

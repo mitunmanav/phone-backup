@@ -211,6 +211,13 @@ impl App {
         self.size_cache.remove(path);
     }
 
+    /// A backup or a password change is starting: it may add to or seal the backup a transfer
+    /// was checked against, so that check no longer says what would move.
+    pub(crate) fn forget_transfer_check(&mut self) {
+        self.source = None;
+        self.preview.take_if(|(p, _)| p.4.is_some());
+    }
+
     /// A job may have changed what the backups hold: their sizes are added up again, and a walk
     /// running now is not kept.
     pub(crate) fn sizes_changed(&mut self) {
@@ -385,6 +392,26 @@ mod tests {
         assert_eq!(app.restore_msg, Some(Err("unplugged".into())));
         assert_eq!(app.stopped_at, Some(0.25));
         assert!(app.checking.is_none());
+    }
+
+    #[test]
+    fn a_backup_started_after_a_transfer_check_drops_the_check() {
+        let mut app = app();
+        let ran = Arc::new(HashSet::from([PathBuf::from("Old_1/files/a.jpg")]));
+        let plan: Plan = (
+            "to".into(),
+            "Old_1".into(),
+            true,
+            true,
+            Some(ran.clone()),
+            [true; 4],
+        );
+        app.source = Some(("from".into(), "Old_1".into(), ran));
+        app.preview = Some((plan, Ok("checked".into())));
+
+        app.forget_transfer_check();
+
+        assert!(app.source.is_none() && app.preview.is_none());
     }
 
     #[test]
