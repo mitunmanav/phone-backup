@@ -11,7 +11,7 @@ use crate::phone::adb::{NO_ADB, adb, interrupted, logged, shell};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -63,13 +63,20 @@ impl Failure {
 struct Conn {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
+    /// The longest answer line taken, in bytes.
+    most: u64,
 }
+
+/// The longest answer line taken from the helper. One item is a few KB; a line that never ends
+/// must not fill this computer's memory.
+const MAX_LINE: u64 = 16 << 20;
 
 impl Conn {
     fn new(socket: TcpStream) -> std::io::Result<Self> {
         Ok(Self {
             reader: BufReader::new(socket.try_clone()?),
             writer: socket,
+            most: MAX_LINE,
         })
     }
 
@@ -83,11 +90,13 @@ impl Conn {
         writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
     }
 
-    /// The next answer line; Lost at the end of the connection, on a timeout or a cut line.
+    /// The next answer line; Lost at the end of the connection, on a timeout, a cut line or
+    /// one longer than `most`.
     fn next(&mut self) -> Result<Value, Failure> {
         let mut line = String::new();
-        match self.reader.read_line(&mut line) {
+        match (&mut self.reader).take(self.most + 1).read_line(&mut line) {
             Ok(0) | Err(_) => Err(Failure::Lost),
+            Ok(n) if n as u64 > self.most => Err(Failure::Lost),
             Ok(_) => serde_json::from_str(&line).map_err(|_| Failure::Lost),
         }
     }
@@ -599,6 +608,18 @@ mod tests {
             list_from("{\"id\":\"@ID\",\"item\":{\"a\":\"1"),
             Err(Failure::Lost)
         );
+    }
+
+    #[test]
+    fn an_answer_line_longer_than_the_limit_is_lost_not_kept() {
+        let long = format!(
+            "{{\"id\":\"@ID\",\"item\":{{\"a\":\"{}\"}}}}\n{{\"id\":\"@ID\",\"end\":true,\"count\":1}}\n",
+            "x".repeat(200)
+        );
+        let mut conn = fake(&[&long]);
+        conn.most = 100;
+
+        assert_eq!(list_all(&mut conn, "contacts"), Err(Failure::Lost));
     }
 
     #[test]
