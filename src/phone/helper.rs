@@ -10,6 +10,7 @@ use crate::password::{crypt, hex};
 use crate::phone::adb::{NO_ADB, adb, interrupted, logged, shell};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -315,40 +316,41 @@ pub struct SmsRole {
     pub answer: String,
 }
 
+/// The helper's kind for a data file, and the keys its `content query` text holds. None for a
+/// file the helper does not read.
+pub fn kind_of(file: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match file {
+        "contacts.txt" => (
+            "contacts",
+            &["contact_id", "mimetype", "display_name", "data1"],
+        ),
+        "sms.txt" => ("sms", &["address", "date", "type", "body"]),
+        "call_log.txt" => ("calllog", &["number", "name", "date", "duration", "type"]),
+        "calendar.txt" => (
+            "calendar",
+            &[
+                "title",
+                "dtstart",
+                "dtend",
+                "allDay",
+                "eventLocation",
+                "description",
+                "rrule",
+            ],
+        ),
+        _ => return None,
+    })
+}
+
 impl Helper {
-    /// What goes in this data file, as (`content query` text, so the old method's readers keep
-    /// working; the helper's full JSON). None when the helper does not read that file, or unless
-    /// the whole list arrived: a part must never replace the last full copy.
-    pub fn read(&self, file: &str) -> Option<(String, String)> {
-        let (kind, keys): (&str, &[&str]) = match file {
-            "contacts.txt" => (
-                "contacts",
-                &["contact_id", "mimetype", "display_name", "data1"],
-            ),
-            "sms.txt" => ("sms", &["address", "date", "type", "body"]),
-            "call_log.txt" => ("calllog", &["number", "name", "date", "duration", "type"]),
-            "calendar.txt" => (
-                "calendar",
-                &[
-                    "title",
-                    "dtstart",
-                    "dtend",
-                    "allDay",
-                    "eventLocation",
-                    "description",
-                    "rrule",
-                ],
-            ),
-            _ => return None,
-        };
+    /// Every item that goes in this data file, with all its fields. None when the helper does
+    /// not read that file, or unless the whole list arrived: a part must never replace the last
+    /// full copy.
+    pub fn read(&self, file: &str) -> Option<Vec<Value>> {
+        let (kind, _) = kind_of(file)?;
         // An empty list may mean hidden: a phone can answer "nothing" without an error, so the
         // old method has to confirm it.
-        let items = self.items(kind).ok().filter(|i| !i.is_empty())?;
-        let json: Vec<String> = items.iter().map(Value::to_string).collect();
-        Some((
-            text_rows(&items, keys),
-            format!("[\n{}\n]\n", json.join(",\n")),
-        ))
+        self.items(kind).ok().filter(|i| !i.is_empty())
     }
 
     /// Everything of one kind on the phone now, even none, or why the whole list did not arrive.
@@ -463,14 +465,77 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
     (out, too_big)
 }
 
-/// The helper's answer, unless the old method sees more rows: a phone can hide rows from an
-/// ordinary app without saying so, and a backup must not shrink because of it.
-pub fn fuller(old: String, helper: Option<(String, String)>) -> (String, Option<String>) {
-    let rows = |text: &str| text.lines().filter(|l| l.starts_with("Row: ")).count();
-    match helper {
-        Some((text, json)) if rows(&text) >= rows(&old) => (text, Some(json)),
-        _ => (old, None),
+/// What is saved of one data file: the text `content query` would print, the helper's JSON
+/// when it read the file, and how many items were saved with only their text fields.
+#[derive(Debug, PartialEq)]
+pub struct Fuller {
+    pub text: String,
+    pub json: Option<String>,
+    pub plain: usize,
+}
+
+/// The helper's `items`, unless the old method sees more rows: a phone can hide rows from an
+/// ordinary app without saying so, and a backup must not shrink because of it. Then each row
+/// the helper did not give is added to its items with the fields of `old`'s text (`keys`), so
+/// no row is lost and the others keep every detail. When the helper gave a row `old` lacks, the
+/// two disagree beyond hiding and `old` alone is kept.
+pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
+    let as_old = |old: String| Fuller {
+        plain: old.lines().filter(|l| l.starts_with("Row: ")).count(),
+        text: old,
+        json: None,
+    };
+    let Some(mut items) = items else {
+        return Fuller {
+            text: old,
+            json: None,
+            plain: 0,
+        };
+    };
+    let old_rows = crate::export::rows(&old, keys);
+    let helper_rows = crate::export::rows(&text_rows(&items, keys), keys);
+    let mut plain = 0;
+    if old_rows.len() > helper_rows.len() {
+        let mut left: HashMap<&Vec<String>, usize> = HashMap::new();
+        for row in &old_rows {
+            *left.entry(row).or_default() += 1;
+        }
+        for row in &helper_rows {
+            match left.get_mut(row) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => return as_old(old),
+            }
+        }
+        for row in &old_rows {
+            let Some(n) = left.get_mut(row).filter(|n| **n > 0) else {
+                continue;
+            };
+            *n -= 1;
+            let fields = keys.iter().zip(row).filter(|(_, v)| !v.is_empty());
+            items.push(Value::Object(
+                fields
+                    .map(|(k, v)| (k.to_string(), v.as_str().into()))
+                    .collect(),
+            ));
+            plain += 1;
+        }
     }
+    let json: Vec<String> = items.iter().map(Value::to_string).collect();
+    Fuller {
+        text: text_rows(&items, keys),
+        json: Some(format!("[\n{}\n]\n", json.join(",\n"))),
+        plain,
+    }
+}
+
+/// What the user hears when `plain` of a kind's items were saved with only their text fields.
+pub fn plain_note(label: &str, plain: usize) -> Option<String> {
+    (plain > 0).then(|| {
+        format!(
+            "{label}: {} saved with only their basic details; the phone gave Phone Backup Helper a shorter or different list.",
+            crate::words::count(plain)
+        )
+    })
 }
 
 /// What the user must hear about one data file, given what `content query` gave (`old`), what is
@@ -537,6 +602,7 @@ pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::net::TcpListener;
 
     /// A fake helper on this computer, listening on the returned port. It answers each request
@@ -738,24 +804,102 @@ mod tests {
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "{t}");
     }
 
+    fn items(v: Value) -> Option<Vec<Value>> {
+        Some(v.as_array().unwrap().clone())
+    }
+
     #[test]
     fn the_fuller_answer_wins() {
-        let helper = |text: &str| Some((text.to_string(), "json".to_string()));
-        let two = "Row: 0 a=1\nRow: 1 a=2\n";
-        let one = "Row: 0 a=1\n";
+        let two = items(json!([{"a":"1"},{"a":"2"}]));
+        let text = "Row: 0 a=1\nRow: 1 a=2\n";
         let refused = "Error: permission denied\n";
         let none = "No result found.\n";
-        for old in [refused, none, one, two] {
-            assert_eq!(
-                fuller(old.to_string(), helper(two)),
-                (two.to_string(), Some("json".to_string()))
-            );
-        }
+        let one = "Row: 0 a=1\n";
+
+        let saved: Vec<String> = [refused, none, one]
+            .map(|old| fuller(old.to_string(), &["a"], two.clone()).text)
+            .into();
+
+        assert_eq!(saved, [text; 3]);
+    }
+
+    #[test]
+    fn without_the_helper_the_old_text_is_kept() {
+        let old = "Row: 0 a=1\n";
+
+        let saved = fuller(old.to_string(), &["a"], None);
+
         assert_eq!(
-            fuller(two.to_string(), helper(one)),
-            (two.to_string(), None)
+            saved,
+            Fuller {
+                text: old.into(),
+                json: None,
+                plain: 0
+            }
         );
-        assert_eq!(fuller(one.to_string(), None), (one.to_string(), None));
+    }
+
+    #[test]
+    fn helper_answer_is_kept_when_it_has_as_many_rows() {
+        let old = "Row: 0 a=1\nRow: 1 a=2\n";
+        let helper = items(json!([{"a":"2","b":"x"},{"a":"1","b":"y"}]));
+
+        let saved = fuller(old.to_string(), &["a"], helper);
+
+        assert_eq!(saved.text, "Row: 0 a=2\nRow: 1 a=1\n");
+        assert_eq!(saved.plain, 0);
+    }
+
+    #[test]
+    fn extra_rows_from_the_old_method_keep_the_helpers_details() {
+        let old = "Row: 0 a=1, c=NULL\nRow: 1 a=2, c=NULL\nRow: 2 a=1, c=NULL\n";
+        let helper = items(json!([{"a":"1","c":"","b":"x"}]));
+
+        let saved = fuller(old.to_string(), &["a", "c"], helper);
+
+        let json: Value = serde_json::from_str(&saved.json.unwrap()).unwrap();
+        assert_eq!(
+            (json, saved.plain),
+            (json!([{"a":"1","c":"","b":"x"},{"a":"1"},{"a":"2"}]), 2)
+        );
+    }
+
+    #[test]
+    fn merged_text_and_json_still_match() {
+        let keys = ["a", "c"];
+        let old = "Row: 0 a=1, c=NULL\nRow: 1 a=2, c=z\n";
+        let helper = items(json!([{"a":"2","c":"z","b":"x"}]));
+
+        let saved = fuller(old.to_string(), &keys, helper);
+
+        let json: Vec<Value> = serde_json::from_str(&saved.json.unwrap()).unwrap();
+        let text_of_json = crate::export::rows(&text_rows(&json, &keys), &keys);
+        assert_eq!(crate::export::rows(&saved.text, &keys), text_of_json);
+    }
+
+    #[test]
+    fn a_helper_row_the_old_method_lacks_keeps_the_old_list() {
+        let old = "Row: 0 a=1\nRow: 1 a=2\n";
+        let helper = items(json!([{"a":"3"}]));
+
+        let saved = fuller(old.to_string(), &["a"], helper);
+
+        assert_eq!(
+            (saved.text.as_str(), saved.json, saved.plain),
+            (old, None, 2)
+        );
+    }
+
+    #[test]
+    fn items_saved_with_fewer_details_are_named() {
+        let note = plain_note("Messages", 3);
+
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "Messages: 3 saved with only their basic details; the phone gave Phone Backup Helper a shorter or different list."
+            )
+        );
     }
 
     #[test]
@@ -930,7 +1074,8 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
             );
-            let (text, json) = start(&serial).unwrap().read("contacts.txt").unwrap();
+            let items = start(&serial).unwrap().read("contacts.txt").unwrap();
+            let text = text_rows(&items, kind_of("contacts.txt").unwrap().1);
             assert!(!crate::export::people(&old).is_empty());
             // The two methods may list a contact's fields in a different order.
             let sorted = |rows: &str| {
@@ -939,7 +1084,6 @@ mod tests {
                 people
             };
             assert_eq!(sorted(&text), sorted(&old));
-            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
             // The old method folds linked copies of a contact into one row; the helper keeps each.
             assert!(items.len() >= old.matches("Row: ").count());
         }
@@ -955,16 +1099,16 @@ mod tests {
                 &serial,
                 "content query --uri content://sms --projection address:date:type:body",
             );
-            let (text, json) = start(&serial).unwrap().read("sms.txt").unwrap();
+            let items = start(&serial).unwrap().read("sms.txt").unwrap();
+            let text = text_rows(&items, kind_of("sms.txt").unwrap().1);
             let keys = ["address", "date", "type", "body"];
             let old_rows = crate::export::rows(&old, &keys);
             let rows = crate::export::rows(&text, &keys);
             assert!(rows.iter().any(|m| m[3] == "E2E incoming"), "{text}");
             assert!(rows.iter().all(|m| old_rows.contains(m)), "{text}\n{old}");
-            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
             assert_eq!(items.len(), rows.len());
 
-            let (kept, _) = fuller(old, Some((text, json)));
+            let kept = fuller(old, &keys, Some(items)).text;
             assert!(kept.contains("E2E hello, 日本"), "{kept}");
             assert!(kept.contains("E2E incoming"), "{kept}");
         }
@@ -978,7 +1122,8 @@ mod tests {
                 &serial,
                 "content query --uri content://call_log/calls --projection number:name:date:duration:type",
             );
-            let (text, json) = start(&serial).unwrap().read("call_log.txt").unwrap();
+            let items = start(&serial).unwrap().read("call_log.txt").unwrap();
+            let text = text_rows(&items, kind_of("call_log.txt").unwrap().1);
             let sorted = |rows: &str| {
                 let mut calls =
                     crate::export::rows(rows, &["number", "name", "date", "duration", "type"]);
@@ -990,7 +1135,6 @@ mod tests {
                 sorted(&text).iter().any(|c| c[1] == "E2E, caller"),
                 "{text}"
             );
-            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
             assert_eq!(items.len(), sorted(&text).len());
         }
 
@@ -1003,7 +1147,8 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
             );
-            let (text, json) = start(&serial).unwrap().read("calendar.txt").unwrap();
+            let items = start(&serial).unwrap().read("calendar.txt").unwrap();
+            let text = text_rows(&items, kind_of("calendar.txt").unwrap().1);
             let sorted = |rows: &str| {
                 let keys = [
                     "title",
@@ -1023,7 +1168,6 @@ mod tests {
                 sorted(&text).iter().any(|e| e[0] == "E2E dentist"),
                 "{text}"
             );
-            let items: Vec<Value> = serde_json::from_str(&json).unwrap();
             assert_eq!(items.len(), sorted(&text).len());
         }
     }

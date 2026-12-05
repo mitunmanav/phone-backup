@@ -961,7 +961,13 @@ fn save_personal(
         // A list the phone broke off partway, or one cut short, must not replace the last full
         // copy: it is read as no answer.
         let old = complete(&said).unwrap_or_default().to_string();
-        let (text, json) = helper::fuller(old.clone(), helper.as_ref().and_then(|h| h.read(file)));
+        let keys = helper::kind_of(file).map_or(&[][..], |(_, keys)| keys);
+        let fuller = helper::fuller(
+            old.clone(),
+            keys,
+            helper.as_ref().and_then(|h| h.read(file)),
+        );
+        let (text, json) = (fuller.text, fuller.json);
         // A cut-off answer still starts with "Row:" and would replace the last full copy.
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
@@ -971,6 +977,9 @@ fn save_personal(
         if let Some(note) = helper::note(file, &old, &text, ok, why.as_deref())
             && !out.notes.contains(&note)
         {
+            out.notes.push(note);
+        }
+        if ok && let Some(note) = helper::plain_note(label, fuller.plain) {
             out.notes.push(note);
         }
         // Read from the phone and every file of it saved.
