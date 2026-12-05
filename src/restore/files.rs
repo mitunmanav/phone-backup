@@ -3,7 +3,7 @@
 use crate::backup::{
     CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, save_report,
 };
-use crate::disk::{remove_stale_staging, stale_staging_note, walk};
+use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
 use crate::password::locked;
@@ -215,6 +215,10 @@ fn scan_as_of(folder: &Path, volumes: Option<&str>, version: Option<&str>) -> Re
             .filter_map(|mut j| {
                 let local = v.file(root, &rel(root, &j.local))?;
                 if local != j.local {
+                    // A copy reached through a link or junction could be anywhere on this computer.
+                    if !no_link_below(root, &local) {
+                        return None;
+                    }
                     let meta = fs::symlink_metadata(&local).ok().filter(|m| m.is_file())?;
                     j.size = plain_size(&local, meta.len())?;
                     j.mtime = mtime_of(&local);

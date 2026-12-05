@@ -3,7 +3,7 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
-use crate::backup::{load_sums, rel, sha256};
+use crate::backup::{inside, load_sums, rel, sha256};
 use crate::disk::{Staged, no_link_below, walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key, lock_of};
@@ -53,6 +53,9 @@ pub struct Run {
     /// own time, so a File transfer backup can compare times exactly. Copies saved in File
     /// transfer mode by older versions carry the day they were downloaded instead.
     pub phone_times: bool,
+    /// Entries of `run.json` left out because their path is missing or leads outside the
+    /// backup. The app never writes such an entry; one there was changed by hand or damaged.
+    pub bad_paths: usize,
 }
 
 impl Run {
@@ -115,11 +118,21 @@ impl Run {
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 
+    /// Reads a run's record. An entry whose path is missing or would lead outside the backup
+    /// is left out and counted in `bad_paths`, so nothing reads or hashes a file elsewhere.
     fn from_json(name: &str, text: &str) -> Option<Run> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
-        let path = |e: &serde_json::Value| e["path"].as_str().map(str::to_string);
+        let bad = Cell::new(0);
+        let safe = |p: Option<&str>| match p {
+            Some(p) if inside(p) => Some(p.to_string()),
+            _ => {
+                bad.set(bad.get() + 1);
+                None
+            }
+        };
+        let path = |e: &serde_json::Value| safe(e["path"].as_str());
         let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
-        Some(Run {
+        let mut run = Run {
             name: name.to_string(),
             when: v["started"].as_i64().unwrap_or(0),
             seq: v["seq"].as_u64().unwrap_or(0),
@@ -142,9 +155,12 @@ impl Run {
                 .collect(),
             gone: list("gone")
                 .iter()
-                .filter_map(|e| e.as_str().map(str::to_string))
+                .filter_map(|e| safe(e.as_str()))
                 .collect(),
-        })
+            bad_paths: 0,
+        };
+        run.bad_paths = bad.get();
+        Some(run)
     }
 }
 
@@ -279,7 +295,8 @@ pub fn file_as_of(root: &Path, version: Option<&str>, path: &str) -> Option<Path
         None => root.join(path),
         Some(name) => as_of(root, name).file(root, path)?,
     };
-    stored(&at)
+    // A copy reached through a link or junction could be any file on this computer.
+    stored(&at).filter(|p| no_link_below(root, p))
 }
 
 /// Rewrites every run's file names with `name` (a sealed file's name changes when its
@@ -303,7 +320,8 @@ pub fn rename_in_runs(
             if let Some(sum) = fresh.get(&at) {
                 r.sum = Some(sum.clone());
             } else if new != r.path {
-                r.sum = sha256(&at).ok();
+                // Never a file reached through a link: it could be anywhere on this computer.
+                r.sum = no_link_below(root, &at).then(|| sha256(&at).ok()).flatten();
             }
             r.path = new;
         }
@@ -673,6 +691,17 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
                     list.iter().take(3).copied().collect::<Vec<_>>().join(", ")
                 ));
             }
+        }
+        if run.bad_paths > 0 {
+            lines.push(format!(
+                "Version {}: its record lists {} that would lead outside the backup, so {} left out.",
+                run.title(),
+                match run.bad_paths {
+                    1 => "1 file".to_string(),
+                    n => format!("{} files", count(n)),
+                },
+                if run.bad_paths == 1 { "it was" } else { "they were" }
+            ));
         }
     }
     (checked, lines)
@@ -1099,6 +1128,57 @@ mod tests {
 
         assert_eq!(checked, 0);
         assert!(lines[0].contains("1 file could not be read"), "{lines:?}");
+    }
+
+    #[test]
+    fn unsafe_paths_in_run_json_are_ignored_and_counted() {
+        let text = r#"{"added": [{"path": "files/a.txt"}, {"path": "../x"}, {"size": 3}],
+            "replaced": [{"path": "/etc/passwd"}, {"path": "files/b.txt"}],
+            "gone": ["files/c.txt", "C:/x", "files/../../y"]}"#;
+
+        let run = Run::from_json("r1", text).unwrap();
+
+        assert_eq!(run.added, [("files/a.txt".to_string(), 0)]);
+        assert_eq!(run.replaced.len(), 1);
+        assert_eq!(run.gone, ["files/c.txt"]);
+        assert_eq!(run.bad_paths, 5);
+    }
+
+    #[test]
+    fn verify_names_a_run_record_with_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("history/r1")).unwrap();
+        let record = r#"{"seq": 1, "replaced": [{"path": "../../secret", "sha256": "00"}]}"#;
+        fs::write(root.join("history/r1/run.json"), record).unwrap();
+
+        let (_, lines) = verify_history(root, &|_| {});
+
+        assert_eq!(
+            lines,
+            [
+                "Version r1: its record lists 1 file that would lead outside the backup, so it was left out."
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_history_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.txt.pbenc"), "elsewhere").unwrap();
+        fs::remove_dir_all(root.join("history/r2/files")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("history/r2/files")).unwrap();
+        let sealed = |_: &Path, p: &str| format!("{}.pbenc", plain_rel(p));
+
+        rename_in_runs(root, &sealed, &HashMap::new()).unwrap();
+
+        assert_eq!(runs(root)[1].replaced[0].sum, None);
+        assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), None);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
 }
 
 /// True for a path that stays inside the backup: relative, with no `..`, drive or `\`.
-fn inside(path: &str) -> bool {
+pub(crate) fn inside(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', ':'])
