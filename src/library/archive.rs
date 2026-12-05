@@ -331,7 +331,7 @@ struct Survey {
 
 /// Looks over every entry first: an archive mixing files with and without a password, or
 /// holding two files whose names differ only in case (one would overwrite the other on
-/// Windows), is refused.
+/// Windows), or a file whose name would land outside the folder, is refused.
 fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, String> {
     let (mut names, mut seen) = (Vec::new(), HashSet::new());
     let (mut with, mut without, mut unpacked) = (0, 0, 0u64);
@@ -339,6 +339,13 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
         let damaged = || "This file is not a zip archive, or it is damaged.".to_string();
         let f = a.by_index_raw(i).map_err(|_| damaged())?;
         let name = f.name().map_err(|_| damaged())?.into_owned();
+        // Phone Backup never writes such a name, so the archive was made or changed elsewhere:
+        // leaving the file out without a word would lose it quietly.
+        if f.enclosed_name().is_none() {
+            return Err(format!(
+                "This archive holds a file named {name} that would land outside its folder, so it was not opened."
+            ));
+        }
         names.push(name.clone());
         if f.is_dir() {
             continue;
@@ -601,10 +608,10 @@ fn unpack<R: Read + io::Seek>(
             a.by_index(i)
         }
         .map_err(|_| "That password does not open this archive.".to_string())?;
-        // Names that climb out of the folder are never written.
-        let Some(name) = f.enclosed_name() else {
-            continue;
-        };
+        // The survey refused names that climb out of the folder.
+        let name = f
+            .enclosed_name()
+            .ok_or_else(|| "This archive is damaged.".to_string())?;
         if f.is_dir() {
             continue;
         }
@@ -932,21 +939,30 @@ mod tests {
     }
 
     #[test]
-    fn entries_that_climb_out_and_password_files_are_skipped() {
+    fn entries_that_climb_out_refuse_the_archive() {
         let out = tempfile::tempdir().unwrap();
         let zip = out.path().join("odd.zip");
-        zip_with(
-            &zip,
-            &[
-                ("files/a.jpg", None),
-                ("../outside.txt", None),
-                ("/abs.txt", None),
-                (LOCK, None),
-            ],
+        zip_with(&zip, &[("files/a.jpg", None), ("../outside.txt", None)]);
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            err,
+            "This archive holds a file named ../outside.txt that would land outside its folder, so it was not opened."
         );
+        assert!(!out.path().join("outside.txt").exists());
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn password_files_in_an_archive_are_skipped() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("odd.zip");
+        zip_with(&zip, &[("files/a.jpg", None), (LOCK, None)]);
         let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
         assert!(opened.folder.join("files/a.jpg").exists());
-        assert!(!out.path().join("outside.txt").exists());
         assert!(!opened.folder.join(LOCK).exists());
         assert!(!crate::password::has_password(&opened.folder));
     }
