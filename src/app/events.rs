@@ -439,6 +439,7 @@ mod tests {
             problems: Vec::new(),
             full: true,
             pick: Pick::default(),
+            report_saved: true,
         };
         let failed = vec!["Two: The phone was disconnected.".to_string()];
         app.on_event(Event::End(1, End::Backup(vec![one], failed.clone())));
@@ -493,6 +494,7 @@ mod tests {
             problems: Vec::new(),
             full: true,
             pick: Pick::default(),
+            report_saved: true,
         };
 
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));

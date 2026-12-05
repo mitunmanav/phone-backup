@@ -148,7 +148,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         rec.phone_times();
     }
     problems.extend(rec.finish());
-    let s = Summary {
+    let mut s = Summary {
         name,
         root,
         files: w.files,
@@ -164,13 +164,14 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             data: false,
             ..pick.clone()
         },
+        report_saved: true,
     };
     // Checksums that were not saved or do not read give no true total.
     let held = sums_saved
         .then(|| load_sums(&s.root).ok())
         .flatten()
         .map(|sums| held_files(&sums));
-    write_report(&s, &w.copied, held);
+    write_report(&mut s, &w.copied, held);
     Ok(s)
 }
 

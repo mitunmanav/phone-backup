@@ -241,6 +241,7 @@ mod tests {
             problems: Vec::new(),
             full: true,
             pick: Pick::default(),
+            report_saved: true,
         }
     }
 

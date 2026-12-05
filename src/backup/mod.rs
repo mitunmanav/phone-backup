@@ -19,7 +19,7 @@ pub use checksums::{
 };
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;
-pub use report::{REPORT, RESTORE_REPORT, diagnostics, phone_report, save_report};
+pub use report::{REPORT, RESTORE_REPORT, diagnostics, phone_report, report_lost, save_report};
 
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +42,9 @@ pub struct Summary {
     pub full: bool,
     /// What was asked for.
     pub pick: Pick,
+    /// False when report.txt could not be saved: the one there, if any, is from an earlier
+    /// backup, so the screen must not send the user to it.
+    pub report_saved: bool,
 }
 
 /// What the user chose to back up.

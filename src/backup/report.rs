@@ -115,8 +115,9 @@ pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
 
 /// The backup's report: what it holds (`held` files, None when its checksums could not be
 /// saved or read, so the total is not known), what went wrong besides the copies, every file
-/// copied this time and every file that failed.
-pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: Option<usize>) {
+/// copied this time and every file that failed. When it cannot be saved, `s` says so instead:
+/// the report.txt there, if any, is an earlier one.
+pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usize>) {
     let mut body = format!("Copied {} this time.", files(copied.len()));
     if let Some(held) = held {
         body += &format!(" The backup holds {}.", files(held));
@@ -150,11 +151,19 @@ pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: Option<usize>)
             .map(|p| p.strip_prefix(&s.root).unwrap_or(p).display().to_string())
             .collect(),
     );
-    let _ = save_report(
+    if let Err(e) = save_report(
         &s.root.join(REPORT),
         &format!("Backup of {}", s.name),
         &body,
-    );
+    ) {
+        s.problems.push(report_lost(REPORT, "backup", &e));
+        s.report_saved = false;
+    }
+}
+
+/// The line for a report `file` that could not be saved after a `what` ("backup", "restore").
+pub fn report_lost(file: &str, what: &str, e: &std::io::Error) -> String {
+    format!("The report could not be saved ({e}), so {file} does not describe this {what}.")
 }
 
 /// The local date and time as "2026-10-31 14:05".
@@ -225,7 +234,7 @@ mod tests {
     fn writes_backup_report() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let s = Summary {
+        let mut s = Summary {
             name: "Pixel 8".into(),
             root: root.clone(),
             files: 3,
@@ -241,8 +250,9 @@ mod tests {
                 max_size: Some(1_000_000_000),
                 ..Pick::default()
             },
+            report_saved: true,
         };
-        write_report(&s, &[root.join("files").join("a.jpg")], Some(1_280));
+        write_report(&mut s, &[root.join("files").join("a.jpg")], Some(1_280));
         let text = fs::read_to_string(root.join(REPORT)).unwrap();
         assert!(text.contains("Backup of Pixel 8, "));
         assert!(
@@ -263,7 +273,7 @@ mod tests {
     #[test]
     fn the_report_lists_problems_under_their_own_heading() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Summary {
+        let mut s = Summary {
             name: "Pixel 8".into(),
             root: dir.path().to_path_buf(),
             files: 1,
@@ -274,9 +284,10 @@ mod tests {
             problems: vec!["The checksum file could not be saved.".into()],
             full: false,
             pick: Pick::default(),
+            report_saved: true,
         };
 
-        write_report(&s, &[], Some(1));
+        write_report(&mut s, &[], Some(1));
 
         let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
         assert!(
@@ -288,7 +299,7 @@ mod tests {
     #[test]
     fn report_leaves_out_the_total_when_checksums_could_not_be_read() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Summary {
+        let mut s = Summary {
             name: "Pixel 8".into(),
             root: dir.path().to_path_buf(),
             files: 1,
@@ -299,12 +310,41 @@ mod tests {
             problems: vec![],
             full: false,
             pick: Pick::default(),
+            report_saved: true,
         };
 
-        write_report(&s, &[], None);
+        write_report(&mut s, &[], None);
 
         let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
         assert!(text.contains("\nCopied 0 files this time.\n"), "{text}");
+    }
+
+    #[test]
+    fn a_report_that_cannot_be_saved_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(REPORT).join("x")).unwrap();
+        let mut s = Summary {
+            name: "Pixel 8".into(),
+            root: dir.path().to_path_buf(),
+            files: 1,
+            copied: 0,
+            errors: vec![],
+            data: vec![],
+            notes: vec![],
+            problems: vec![],
+            full: false,
+            pick: Pick::default(),
+            report_saved: true,
+        };
+
+        write_report(&mut s, &[], Some(1));
+
+        assert!(!s.report_saved);
+        assert!(
+            s.problems[0].starts_with("The report could not be saved ("),
+            "{:?}",
+            s.problems
+        );
     }
 
     #[test]

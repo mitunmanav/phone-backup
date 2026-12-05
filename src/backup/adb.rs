@@ -557,7 +557,7 @@ pub fn adb_backup_run(
     problems.extend(rec.finish());
 
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
-    let s = Summary {
+    let mut s = Summary {
         name: model.to_string(),
         root,
         files,
@@ -568,13 +568,14 @@ pub fn adb_backup_run(
         problems,
         full: true,
         pick,
+        report_saved: true,
     };
     // Checksums that were not saved or do not read give no true total.
     let held = sums_saved
         .then(|| load_sums(&s.root).ok())
         .flatten()
         .map(|sums| held_files(&sums));
-    write_report(&s, &copied, held);
+    write_report(&mut s, &copied, held);
     Ok((s, ran))
 }
 

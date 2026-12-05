@@ -59,6 +59,20 @@ pub(crate) fn finished_with(n: usize) -> String {
     format!("Finished with {n} {}", plural(n, "problem"))
 }
 
+/// How many files that could not be copied are named on screen when the report was not saved.
+const SHOWN_ERRORS: usize = 20;
+
+/// The line under a finished backup's title: where its `problems` are listed. A report that
+/// could not be saved is never pointed to: the one there is from an earlier backup.
+fn done_note(problems: usize, report_saved: bool) -> &'static str {
+    match (problems, report_saved) {
+        (0, true) => "No errors. Report saved.",
+        (0, false) => "No errors.",
+        (_, true) => "The list is in the report.",
+        (_, false) => "The list is below.",
+    }
+}
+
 /// How long after a reading of the phone's sizes that was cut short or failed it is read again.
 const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
@@ -750,6 +764,8 @@ impl App {
                 _ => format!("About {}", size(bytes)),
             }
         });
+        let report_saved =
+            matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
             Phase::Running => (
                 self.status.clone(),
@@ -758,8 +774,8 @@ impl App {
                     _ => "Keep the phone plugged in and unlocked.".into(),
                 },
             ),
-            Phase::Done(0) => ("Backup finished".into(), "No errors. Report saved.".into()),
-            Phase::Done(n) => (finished_with(n), "The list is in the report.".into()),
+            Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
+            Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
             Phase::Stopped => (
                 self.stopped_at.map_or("Backup stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
@@ -1184,10 +1200,20 @@ impl App {
                             });
                         }
                         if !s.errors.is_empty() {
+                            let list = if s.report_saved { " The list is in report.txt." } else { "" };
                             ui.label(
-                                RichText::new(format!("{} could not be copied. Back up again to retry them. The list is in report.txt.", files(s.errors.len())))
+                                RichText::new(format!("{} could not be copied. Back up again to retry them.{list}", files(s.errors.len())))
                                     .color(t.error),
                             );
+                        }
+                        // With no report saved, the screen is the only list of what failed.
+                        if !s.report_saved {
+                            for e in s.errors.iter().take(SHOWN_ERRORS) {
+                                ui.label(RichText::new(e).color(t.error));
+                            }
+                            if s.errors.len() > SHOWN_ERRORS {
+                                ui.label(muted(&format!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
+                            }
                         }
                         for problem in &s.problems {
                             ui.label(RichText::new(problem).color(t.warning));
@@ -1216,7 +1242,7 @@ impl App {
                             if quiet(ui, t, "Open backup folder", true).clicked() {
                                 let _ = phone::explorer().arg(&s.root).spawn();
                             }
-                            if quiet(ui, t, "Open report", true).clicked() {
+                            if s.report_saved && quiet(ui, t, "Open report", true).clicked() {
                                 let _ = phone::explorer().arg(s.root.join(backup::REPORT)).spawn();
                             }
                             // Copying shows nothing by itself, so the button says it worked for 2 s.
@@ -1255,6 +1281,7 @@ mod tests {
             problems: vec![],
             full,
             pick: Pick::default(),
+            report_saved: true,
         }
     }
 
@@ -1299,6 +1326,13 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn finished_backup_does_not_claim_the_report_was_saved_when_it_was_not() {
+        let notes = [done_note(0, false), done_note(2, false)];
+
+        assert_eq!(notes, ["No errors.", "The list is below."]);
     }
 
     #[test]
@@ -1351,6 +1385,7 @@ mod tests {
             problems: vec![],
             full: true,
             pick: Pick::default(),
+            report_saved: true,
         };
         assert_eq!(problems(&[summary(0, vec![("Contacts", true)])]), 0);
         assert_eq!(

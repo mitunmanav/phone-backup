@@ -106,6 +106,7 @@ impl App {
                     ],
                     full: true,
                     pick: Pick::default(),
+                    report_saved: true,
                 }]));
                 self.wifi_msg = Some(phone::wifi_result(
                     "connect",
@@ -395,6 +396,7 @@ impl App {
                         problems: vec![],
                         full: true,
                         pick: Pick::default(),
+                        report_saved: true,
                     }]));
                 }
                 "stopped" => {

@@ -1,7 +1,7 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, save_report,
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, report_lost, save_report,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
@@ -1046,7 +1046,7 @@ pub(crate) fn restore_in(
         )
         .map(&mut keep);
     }
-    let result = match result {
+    let mut result = match result {
         Ok(()) => Ok((
             said.into_iter()
                 .filter(|s| !s.is_empty())
@@ -1057,12 +1057,17 @@ pub(crate) fn restore_in(
         Err(e) => Err(said.into_iter().chain([e]).collect::<Vec<_>>().join("\n")),
     };
     if !check {
-        let (Ok((text, _)) | Err(text)) = &result;
-        let _ = save_report(
+        let (Ok((text, _)) | Err(text)) = &mut result;
+        if let Err(e) = save_report(
             &folder.join(RESTORE_REPORT),
             &format!("Restore to {phone}"),
             text,
-        );
+        ) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&report_lost(RESTORE_REPORT, "restore", &e));
+        }
     }
     result
 }
