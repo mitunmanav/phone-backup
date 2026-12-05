@@ -5,7 +5,7 @@ use crate::backup::{
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
-use crate::library::{HISTORY, as_of};
+use crate::library::{AsOf, HISTORY, as_of};
 use crate::password::locked;
 use crate::phone::{DISCONNECTED, Device, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
@@ -222,16 +222,20 @@ fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> 
     }
 }
 
-/// `scan` as the backup was right after run `version`; None for the latest. A file a later
-/// run replaced is read from that run's history, even when the latest folder no longer has
-/// it (the Duplicates tool or a hand deletion took it out); one added later is left out.
-fn scan_as_of(folder: &Path, volumes: Option<&str>, version: Option<&str>) -> Result<Scan, String> {
+/// `scan` as the backup was right after an older version, found with [`as_of`]; None for the
+/// latest. A file a later run replaced is read from that run's history, even when the latest
+/// folder no longer has it (the Duplicates tool or a hand deletion took it out); one added
+/// later is left out.
+fn scan_as_of(
+    folder: &Path,
+    volumes: Option<&str>,
+    version: Option<&AsOf>,
+) -> Result<Scan, String> {
     let mut scan = scan(folder, volumes)?;
-    let Some(name) = version else {
+    let Some(v) = version else {
         return Ok(scan);
     };
     let root = backup_root(folder);
-    let v = as_of(root, name)?;
     let mut latest = HashSet::new();
     let mut missing_old = Vec::new();
     scan.jobs = std::mem::take(&mut scan.jobs)
@@ -327,7 +331,10 @@ pub fn backup_files(
     folder: &Path,
     version: Option<&str>,
 ) -> Result<Vec<(PathBuf, u64, i64)>, String> {
-    Ok(scan_as_of(folder, None, version)?
+    let version = version
+        .map(|name| as_of(backup_root(folder), name))
+        .transpose()?;
+    Ok(scan_as_of(folder, None, version.as_ref())?
         .jobs
         .into_iter()
         .map(|j| (j.local, j.size, j.mtime))
@@ -524,13 +531,13 @@ fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
 /// Copies the photos and files of a backup back to the phone, skipping any file the phone
 /// already has, so restoring twice copies nothing twice and nothing on the phone is replaced.
 /// With `check`, copies nothing and says what a restore would do. `only` limits it to those
-/// files of the backup, and `version` to the backup as of that run. Also returns how many files
-/// could not be copied.
+/// files of the backup, and `version` to the backup as of that older version, found with
+/// [`as_of`]. Also returns how many files could not be copied.
 pub fn restore_files(
     device: &dyn Device,
     folder: &Path,
     only: Option<&HashSet<PathBuf>>,
-    version: Option<&str>,
+    version: Option<&AsOf>,
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
@@ -1023,8 +1030,15 @@ pub(crate) fn restore_in(
         said.push(m);
         failed += n;
     };
-    let mut result = Ok(());
-    if pick.files {
+    // The history is read once for the whole restore. A version a later backup removed stops
+    // it: it must not quietly become the latest.
+    let found = version
+        .map(|name| as_of(backup_root(folder), name))
+        .transpose();
+    let mut result = found.as_ref().map(|_| ()).map_err(String::clone);
+    let version = found.ok().flatten();
+    let version = version.as_ref();
+    if pick.files && result.is_ok() {
         result = restore_files(device, folder, only, version, check, report)
             .or_else(|e| none_saved("Files", e))
             .map(&mut keep);
@@ -1118,7 +1132,7 @@ mod tests {
     fn an_old_version_of_a_file_deleted_from_latest_is_offered() {
         let dir = b_left_in_r2();
 
-        let scan = scan_as_of(dir.path(), None, Some("r1")).unwrap();
+        let scan = scan_as_of(dir.path(), None, Some(&as_of(dir.path(), "r1").unwrap())).unwrap();
 
         assert_eq!(
             remotes(&scan.jobs),
@@ -1135,7 +1149,7 @@ mod tests {
         let dir = b_left_in_r2();
         fs::remove_file(dir.path().join("history/r2/files/DCIM/b.jpg")).unwrap();
 
-        let scan = scan_as_of(dir.path(), None, Some("r1")).unwrap();
+        let scan = scan_as_of(dir.path(), None, Some(&as_of(dir.path(), "r1").unwrap())).unwrap();
 
         assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/a.jpg"]);
         assert_eq!(

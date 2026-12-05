@@ -4,6 +4,7 @@
 //! is worked out in `items`; this is the talking to the phone.
 
 use crate::job::{LOCKED, Msg, PAUSE, stopped};
+use crate::library::AsOf;
 use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::{self, Failure, Helper};
@@ -126,44 +127,40 @@ struct Saved {
     unreadable: Vec<&'static str>,
 }
 
-fn read_saved(folder: &Path, which: [bool; 4], version: Option<&str>) -> Result<Saved, String> {
+fn read_saved(folder: &Path, which: [bool; 4], version: Option<&AsOf>) -> Saved {
     let mut saved = Saved {
         items: Vec::new(),
         unreadable: Vec::new(),
     };
     for (kind, name, _) in KINDS.iter().filter(|(.., k)| which[*k]) {
-        match saved_items(folder, version, kind)? {
+        match saved_items(folder, version, kind) {
             None => saved.unreadable.push(name),
             Some(items) if items.is_empty() => {}
             Some(items) => saved.items.push((kind, name, items)),
         }
     }
-    Ok(saved)
+    saved
 }
 
-/// Adds the chosen `which` of `PERSONAL` from the backup in `folder`, as of run `version` (None:
-/// the latest), to the phone. With `check`, changes nothing and says what a restore would add.
+/// Adds the chosen `which` of `PERSONAL` from the backup in `folder`, as of the older version
+/// `version` (None: the latest), to the phone. With `check`, changes nothing and says what a restore would add.
 /// Also returns how many items failed.
 pub(crate) fn restore_personal(
     (device, phone): (&dyn Device, &str),
     folder: &Path,
     which: [bool; 4],
-    version: Option<&str>,
+    version: Option<&AsOf>,
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     if !which.contains(&true) {
         return Ok((String::new(), 0));
     }
-    // A version a later backup removed must not quietly become the latest.
-    if let Some(name) = version {
-        crate::library::as_of(folder, name)?;
-    }
     // Sealed copies need the backup's password before anything else.
     let sealed = KINDS
         .iter()
         .filter(|(.., k)| which[*k])
-        .filter_map(|(kind, ..)| data_path(folder, version, data_file(kind)).ok().flatten())
+        .filter_map(|(kind, ..)| data_path(folder, version, data_file(kind)))
         .find(|p| is_sealed(p));
     if let Some(root) = sealed.as_deref().and_then(root_of)
         && locked(&root)
@@ -171,7 +168,7 @@ pub(crate) fn restore_personal(
         report(Msg::Locked(root));
         return Err(LOCKED.into());
     }
-    let Saved { items, unreadable } = read_saved(folder, which, version)?;
+    let Saved { items, unreadable } = read_saved(folder, which, version);
     let mut said: Vec<String> = unreadable
         .iter()
         .map(|name| format!("{name}: the backup's copy could not be read, so they were left out."))
@@ -344,7 +341,7 @@ fn check_notes(adds: &dyn Fn(&[&str]) -> bool) -> Vec<String> {
 struct Adding<'a> {
     device: &'a dyn Device,
     folder: &'a Path,
-    version: Option<&'a str>,
+    version: Option<&'a AsOf>,
     helper: &'a Helper,
     kind: &'a str,
     name: &'a str,
@@ -431,10 +428,8 @@ struct Attachments {
 }
 
 impl Attachments {
-    fn new(folder: &Path, version: Option<&str>) -> Self {
-        // The version was checked when the restore began.
+    fn new(folder: &Path, version: Option<&AsOf>) -> Self {
         let by_name = attachments(folder, version)
-            .unwrap_or_default()
             .into_values()
             .filter_map(|p| {
                 let name = plain_path(&p).file_name()?.to_string_lossy().into_owned();

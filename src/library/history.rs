@@ -408,10 +408,17 @@ pub fn file_as_of(
     version: Option<&str>,
     path: &str,
 ) -> Result<Option<PathBuf>, String> {
-    Ok(match version {
+    let v = version.map(|name| as_of(root, name)).transpose()?;
+    Ok(file_in(root, v.as_ref(), path))
+}
+
+/// [`file_as_of`] for a version already found with [`as_of`] (None: the latest), so a job that
+/// reads many files reads the history once.
+pub fn file_in(root: &Path, version: Option<&AsOf>, path: &str) -> Option<PathBuf> {
+    match version {
         None => inside_copy(root, &root.join(path)),
-        Some(name) => as_of(root, name)?.stored(root, path),
-    })
+        Some(v) => v.stored(root, path),
+    }
 }
 
 /// The copy at `at` or its sealed copy, unless a link or junction is on its way: then it could
@@ -1156,6 +1163,23 @@ mod tests {
 
         assert_eq!(old, root.join("history/r2/files/a.jpg.pbenc"));
         assert_eq!(fs::read_to_string(old).unwrap(), "old");
+    }
+
+    #[test]
+    fn a_version_found_once_reads_the_same_files_as_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        let paths = ["files/a.txt", "files/b.txt", "files/c.txt"];
+        let v = as_of(root, "r1").unwrap();
+
+        let found: Vec<_> = paths.iter().map(|p| file_in(root, Some(&v), p)).collect();
+
+        let by_name: Vec<_> = paths
+            .iter()
+            .map(|p| file_as_of(root, Some("r1"), p).unwrap())
+            .collect();
+        assert_eq!(found, by_name);
     }
 
     #[test]
