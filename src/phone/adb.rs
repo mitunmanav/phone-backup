@@ -95,7 +95,13 @@ struct Watch {
     idle: Option<Duration>,
     /// How often to ask adb whether the phone the command names is still there.
     every: Duration,
+    /// The most it may print, in bytes.
+    most: usize,
 }
+
+/// The most one phone command may print: far above a listing of a million files, but a
+/// command that never stops printing must not fill this computer's memory.
+const MAX_OUTPUT: usize = 1 << 30;
 
 /// The longest a shell command may print nothing. Even a phone listing a million files prints
 /// every few seconds; five minutes of silence means the phone stopped answering.
@@ -106,6 +112,7 @@ pub(crate) const IDLE: Duration = Duration::from_secs(300);
 const COPY: Watch = Watch {
     idle: None,
     every: Duration::from_secs(15),
+    most: MAX_OUTPUT,
 };
 
 /// Shell commands print as they go: one silent for [`IDLE`] is ended too.
@@ -123,7 +130,8 @@ struct Ran {
     code: Option<i32>,
     /// The end of its error output, at most [`ERR_TAIL`] bytes, for the debug log.
     err: String,
-    /// It was ended because it printed nothing for too long, so what it printed is cut short.
+    /// It was ended because it printed nothing for too long or far too much, so what it
+    /// printed is cut short.
     stalled: bool,
 }
 
@@ -132,7 +140,7 @@ const ERR_TAIL: usize = 4096;
 
 /// Runs `c` to its end, keeping its exit code and the end of its error output. It is ended on
 /// Stop, when the phone it names (`-s`) is gone, and when it prints nothing for longer than
-/// `watch` allows; then the phone counts as stalled.
+/// `watch` allows or more than it allows; then the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
         return Ran::default();
@@ -147,7 +155,13 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
         let mut buf = [0; 8192];
         if let Some(s) = stdout.as_mut() {
             while let Ok(n @ 1..) = s.read(&mut buf) {
-                out.extend_from_slice(&buf[..n]);
+                let room = watch.most - out.len();
+                out.extend_from_slice(&buf[..n.min(room)]);
+                if n > room {
+                    // One past the most marks the answer as too long.
+                    counter.store(watch.most + 1, Ordering::Relaxed);
+                    break;
+                }
                 counter.store(out.len(), Ordering::Relaxed);
             }
         }
@@ -166,7 +180,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                 if now != seen {
                     (seen, heard) = (now, Instant::now());
                 }
-                stalled = watch.idle.is_some_and(|idle| heard.elapsed() > idle);
+                stalled = now > watch.most || watch.idle.is_some_and(|idle| heard.elapsed() > idle);
                 let gone = asked.elapsed() > watch.every
                     && serial.as_deref().is_some_and(|s| {
                         asked = Instant::now();
@@ -187,6 +201,8 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
             Err(_) => break,
         }
     }
+    // A command can end by itself once the reader stops taking its output.
+    stalled |= printed.load(Ordering::Relaxed) > watch.most;
     if stalled && let Some(serial) = &serial {
         stall(serial);
     }
@@ -581,6 +597,30 @@ mod tests {
 
         assert!(!ran.stalled);
         assert_eq!(ran.code, Some(0));
+    }
+
+    /// A command that prints for ever.
+    fn endless() -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "for /l %i in (0,0,1) do @echo y"]);
+            c
+        } else {
+            Command::new("yes")
+        }
+    }
+
+    #[test]
+    fn output_past_the_limit_ends_the_command_and_counts_as_cut() {
+        let watch = Watch {
+            most: 10_000,
+            ..TEXT
+        };
+
+        let ran = run_with(&mut endless(), watch);
+
+        assert!(ran.stalled);
+        assert_eq!(ran.out.len(), 10_000);
     }
 
     #[test]
