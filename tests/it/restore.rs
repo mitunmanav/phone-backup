@@ -34,9 +34,8 @@ fn a_restore_pushes_exactly_the_backed_up_files() {
 
     assert_eq!(failed, 0, "{said}");
     assert!(said.starts_with("Copied 3 files back"), "{said}");
-    let mut pushed = new.pushed();
-    pushed.sort();
-    assert_eq!(pushed, old.paths());
+    assert_eq!(new.pushed().len(), 3);
+    assert_eq!(new.paths(), old.paths());
     for path in old.paths() {
         assert_eq!(new.file(&path), old.file(&path), "{path}");
     }
@@ -239,4 +238,63 @@ fn a_file_transfer_backup_with_an_sd_card_lists_both_storages_for_restore() {
         phone.file("/storage/1234-ABCD/DCIM/b.jpg").as_deref(),
         Some(&b"photo b"[..])
     );
+}
+
+#[test]
+fn a_file_made_on_the_phone_during_a_restore_is_left_as_it_was() {
+    let dest = folder();
+    let (old, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.save_during_push("/sdcard/DCIM/Camera/a.jpg", "taken just now");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Copied 2 files back"), "{said}");
+    assert!(said.contains("1 file was already there"), "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/Camera/a.jpg").as_deref(),
+        Some(&b"taken just now"[..])
+    );
+    assert_eq!(new.paths(), old.paths());
+}
+
+#[test]
+fn a_broken_copy_is_removed_without_touching_a_file_another_app_made() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.break_pushes();
+    new.save_during_push("/sdcard/DCIM/Camera/b.jpg", "taken just now");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert!(said.contains("3 files could not be copied"), "{said}");
+    assert_eq!(failed, 3, "{said}");
+    assert_eq!(new.paths(), ["/sdcard/DCIM/Camera/b.jpg"]);
+    assert_eq!(
+        new.file("/sdcard/DCIM/Camera/b.jpg").as_deref(),
+        Some(&b"taken just now"[..])
+    );
+}
+
+#[test]
+fn a_broken_copy_that_could_not_be_removed_is_named_not_skipped_next_time() {
+    let dest = folder();
+    let (old, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.break_pushes();
+    new.stick("/sdcard/DCIM");
+    let (first, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    new.mend();
+
+    let (second, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert!(
+        first.contains("1 temporary folder that a restore made could not be removed from the phone, for example /sdcard/DCIM/Camera/.phone-backup-restore-"),
+        "{first}"
+    );
+    assert_eq!(failed, 0, "{second}");
+    assert!(second.starts_with("Copied 3 files back"), "{second}");
+    assert_eq!(new.paths(), old.paths());
 }

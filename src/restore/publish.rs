@@ -1,0 +1,336 @@
+//! Putting restored files in their place on the phone without ever replacing one. Each batch is
+//! pushed into a folder of the restore's own beside its files and checked there; then each file
+//! is moved to its place only if no file has its name by then, so a file another app saved there
+//! during the restore is never replaced. Clean-up removes only those folders, never a file at
+//! its real name: a copy that broke off never reaches its place.
+//!
+//! Android's shell has no move that refuses to replace (toybox `mv -n` also checks first), so a
+//! file saved in the same microsecond as the move can still be replaced; nothing closer is
+//! possible without root.
+
+use crate::disk::write_whole;
+use crate::phone::{Device, sh_quote, step_lines};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Start of the name of each folder a restore pushes into on the phone; it ends in `.part`.
+const TEMP: &str = ".phone-backup-restore-";
+
+/// The phone folders a restore made and may not have removed, as `<phone id>\t<phone path>`
+/// lines, in the backup folder: the next restore to that phone removes them, and nothing else.
+pub(super) const PENDING: &str = ".phone-backup-restoring.part";
+
+/// The last line of every publish or clean-up line: without it the answer was cut short.
+const DONE: &str = "phone-backup-done";
+
+/// A folder of this restore's own for each batch, beside the files of `dirs` (one per batch).
+pub(super) fn temp_folders(dirs: &[&str]) -> Vec<String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let run = format!("{}-{stamp}", std::process::id());
+    dirs.iter()
+        .enumerate()
+        .map(|(n, dir)| format!("{dir}/{TEMP}{run}-{n}.part"))
+        .collect()
+}
+
+/// The shell step that moves the copy pushed to `temp` to its place `to`, when it has `size`
+/// bytes: it prints `OK:<i>` when moved, and `HAD:<i>` when a file was at `to` by then, which is
+/// left as it is. A copy of the wrong size prints nothing and stays in the temp folder.
+pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> String {
+    let (t, f) = (sh_quote(temp), sh_quote(to));
+    format!(
+        "[ \"$(stat -c %s {t})\" = {size} ] && {{ [ -e {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }}"
+    )
+}
+
+/// What the phone said about the publish steps.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Published {
+    /// Steps whose file is now in its place.
+    pub(super) moved: HashSet<usize>,
+    /// Steps whose place already held a file: nothing was moved.
+    pub(super) had: HashSet<usize>,
+    /// Steps of lines whose answer was cut short: the file may or may not be in its place.
+    pub(super) unanswered: HashSet<usize>,
+}
+
+/// Reads the answer `out` to the publish line holding steps `steps`.
+pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Published) {
+    let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.last() != Some(&DONE) {
+        into.unanswered.extend(steps);
+        return;
+    }
+    for line in lines {
+        let number = |tag: &str| line.strip_prefix(tag)?.parse::<usize>().ok();
+        if let Some(i) = number("OK:").filter(|i| steps.contains(i)) {
+            into.moved.insert(i);
+        } else if let Some(i) = number("HAD:").filter(|i| steps.contains(i)) {
+            into.had.insert(i);
+        }
+    }
+}
+
+/// Runs the publish steps on the phone, to the end even after Stop, and reads what each did.
+pub(super) fn publish(device: &dyn Device, steps: &[String]) -> Published {
+    let mut out = Published::default();
+    for (range, line) in step_lines(steps, DONE) {
+        let said = device.shell_to_end(&line).unwrap_or_default();
+        published(&said, range, &mut out);
+    }
+    out
+}
+
+/// The shell lines that remove the phone folders `folders` and print each one still there.
+fn clean_up_lines(folders: &[String]) -> Vec<(std::ops::Range<usize>, String)> {
+    let steps: Vec<String> = folders
+        .iter()
+        .map(|d| {
+            let d = sh_quote(d);
+            format!("rm -rf {d}; [ -e {d} ] && echo {d}")
+        })
+        .collect();
+    step_lines(&steps, DONE)
+}
+
+/// Removes the phone folders `folders`. Returns those still there, counting every folder of a
+/// line whose answer was cut short.
+fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
+    let mut left = Vec::new();
+    for (range, line) in clean_up_lines(folders) {
+        let said = device.shell_to_end(&line).unwrap_or_default();
+        let lines: Vec<&str> = said.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let answered = lines.last() == Some(&DONE);
+        left.extend(
+            folders[range]
+                .iter()
+                .filter(|d| !answered || lines.contains(&d.as_str()))
+                .cloned(),
+        );
+    }
+    left
+}
+
+/// The lines of the pending list in `root`, as (phone id, phone folder).
+fn pending_lines(root: &Path) -> Vec<(String, String)> {
+    fs::read_to_string(root.join(PENDING))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (id, dir) = l.split_once('\t')?;
+            // Only folders a restore names so, in case the list was edited.
+            let name = dir.rsplit('/').next()?;
+            (name.starts_with(TEMP) && name.ends_with(".part") && !dir.contains(".."))
+                .then(|| (id.to_string(), dir.to_string()))
+        })
+        .collect()
+}
+
+/// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines.
+fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
+    let mut text: String = pending_lines(root)
+        .into_iter()
+        .filter(|(other, _)| other != id)
+        .map(|(other, dir)| format!("{other}\t{dir}\n"))
+        .collect();
+    for dir in folders {
+        text += &format!("{id}\t{dir}\n");
+    }
+    if text.is_empty() {
+        return match fs::remove_file(root.join(PENDING)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    write_whole(&root.join(PENDING), text.as_bytes())
+}
+
+/// This restore's folders on one phone, listed in the backup folder before anything is pushed
+/// into them, so a restore cut short by an unplug or a crash leaves nothing the next one does
+/// not remove.
+pub(super) struct Temps {
+    root: std::path::PathBuf,
+    id: String,
+    folders: Vec<String>,
+}
+
+impl Temps {
+    /// Removes the folders earlier restores left on this phone, then lists `folders` (this
+    /// restore's) with any that could not be removed.
+    pub(super) fn start(device: &dyn Device, root: &Path, folders: Vec<String>) -> Temps {
+        let id = device.id();
+        let earlier: Vec<String> = pending_lines(root)
+            .into_iter()
+            .filter(|(other, _)| *other == id)
+            .map(|(_, dir)| dir)
+            .collect();
+        let mut all = remove_folders(device, &earlier);
+        all.extend(folders);
+        // Without the list the folders are still removed at the end; only a restore cut short
+        // would then leave them.
+        let _ = save_pending(root, &id, &all);
+        Temps {
+            root: root.to_path_buf(),
+            id,
+            folders: all,
+        }
+    }
+
+    /// Removes the folders. Returns those still on the phone, which stay listed for the next
+    /// restore.
+    pub(super) fn finish(self, device: &dyn Device) -> Vec<String> {
+        let left = remove_folders(device, &self.folders);
+        let _ = save_pending(&self.root, &self.id, &left);
+        left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn run(step: &str, dir: &Path) -> String {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(step)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_step_never_moves_over_a_file_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("t")).unwrap();
+        fs::write(at("t/a.jpg"), "restored").unwrap();
+        fs::write(at("a.jpg"), "made by another app").unwrap();
+        let step = publish_step(
+            0,
+            &format!("{}/t/a.jpg", dir.path().display()),
+            &at("a.jpg").display().to_string(),
+            8,
+        );
+
+        let said = run(&step, dir.path());
+
+        assert_eq!(said, "HAD:0\n");
+        assert_eq!(
+            fs::read_to_string(at("a.jpg")).unwrap(),
+            "made by another app"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_step_moves_a_whole_copy_into_a_free_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("t")).unwrap();
+        fs::write(at("t/a.jpg"), "restored").unwrap();
+        let temp = format!("{}/t/a.jpg", dir.path().display());
+
+        let said = run(
+            &publish_step(3, &temp, &at("a.jpg").display().to_string(), 8),
+            dir.path(),
+        );
+
+        assert_eq!(said, "OK:3\n");
+        assert_eq!(fs::read_to_string(at("a.jpg")).unwrap(), "restored");
+        assert!(!at("t/a.jpg").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_step_leaves_a_broken_copy_out_of_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("t")).unwrap();
+        fs::write(at("t/a.jpg"), "rest").unwrap();
+        let temp = format!("{}/t/a.jpg", dir.path().display());
+
+        let said = run(
+            &publish_step(0, &temp, &at("a.jpg").display().to_string(), 8),
+            dir.path(),
+        );
+
+        assert_eq!(said, "");
+        assert!(!at("a.jpg").exists());
+    }
+
+    #[test]
+    fn a_file_found_at_publish_counts_as_already_there() {
+        let mut got = Published::default();
+
+        published("OK:0\nHAD:1\nphone-backup-done\n", 0..2, &mut got);
+
+        assert_eq!(got.moved, HashSet::from([0]));
+        assert_eq!(got.had, HashSet::from([1]));
+        assert!(got.unanswered.is_empty());
+    }
+
+    #[test]
+    fn a_publish_answer_cut_short_leaves_its_files_unanswered() {
+        let mut got = Published::default();
+
+        published("OK:4\n", 4..6, &mut got);
+
+        assert!(got.moved.is_empty());
+        assert_eq!(got.unanswered, HashSet::from([4, 5]));
+    }
+
+    #[test]
+    fn clean_up_names_only_the_restores_own_folder() {
+        let folders = temp_folders(&["/sdcard/DCIM", "/sdcard/Music"]);
+
+        let lines = clean_up_lines(&folders);
+
+        let named: Vec<String> = lines
+            .iter()
+            .flat_map(|(_, l)| l.split("rm -rf ").skip(1))
+            .map(|s| s.split(';').next().unwrap().trim_matches('\'').to_string())
+            .collect();
+        assert_eq!(named, folders);
+        assert!(
+            named
+                .iter()
+                .all(|d| d.rsplit('/').next().unwrap().starts_with(TEMP))
+        );
+    }
+
+    #[test]
+    fn the_pending_list_keeps_other_phones_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = temp_folders(&["/sdcard/DCIM"]);
+        let theirs = temp_folders(&["/sdcard/Music"]);
+        save_pending(dir.path(), "OTHER", &theirs).unwrap();
+
+        save_pending(dir.path(), "MINE", &mine).unwrap();
+        save_pending(dir.path(), "MINE", &[]).unwrap();
+
+        assert_eq!(
+            pending_lines(dir.path()),
+            [("OTHER".to_string(), theirs[0].clone())]
+        );
+    }
+
+    #[test]
+    fn the_pending_list_never_names_a_folder_a_restore_did_not_make() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(PENDING),
+            "P\t/sdcard/DCIM\nP\t/sdcard/../.phone-backup-restore-1.part\n",
+        )
+        .unwrap();
+
+        assert!(pending_lines(dir.path()).is_empty());
+    }
+}

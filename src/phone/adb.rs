@@ -233,6 +233,31 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Longest shell line sent to the phone at once: Android 6 and older refuse lines over 4 KB.
+pub const LINE: usize = 3000;
+
+/// Shell steps joined with `; ` into as few lines as fit in [`LINE`] bytes, each line ending
+/// with `echo <end>` so that an answer cut short shows. Each line comes with the numbers of
+/// the steps in it. A step longer than a line goes alone.
+pub fn step_lines(steps: &[String], end: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let tail = format!("echo {end}");
+    let mut lines = Vec::new();
+    let mut first = 0;
+    let mut line = String::new();
+    for (i, step) in steps.iter().enumerate() {
+        if !line.is_empty() && line.len() + step.len() + tail.len() + 4 > LINE {
+            lines.push((first..i, std::mem::take(&mut line) + &tail));
+            first = i;
+        }
+        line += step;
+        line += "; ";
+    }
+    if !line.is_empty() {
+        lines.push((first..steps.len(), line + &tail));
+    }
+    lines
+}
+
 /// Runs `<cmd> 'path' 'path' ...` on the phone in batches that fit one command line, to the
 /// end even after Stop (cleanup must finish), and returns everything it printed.
 pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
@@ -247,6 +272,23 @@ mod tests {
     fn quotes_shell_paths() {
         assert_eq!(sh_quote("/sdcard/a b.jpg"), "'/sdcard/a b.jpg'");
         assert_eq!(sh_quote("/sdcard/it's $x.jpg"), r"'/sdcard/it'\''s $x.jpg'");
+    }
+
+    #[test]
+    fn steps_are_joined_into_lines_that_fit_and_end_with_their_mark() {
+        let steps: Vec<String> = (0..300).map(|i| format!("echo {i:020}")).collect();
+
+        let lines = step_lines(&steps, "END");
+
+        assert!(lines.len() > 1);
+        assert!(
+            lines
+                .iter()
+                .all(|(_, l)| l.len() <= LINE && l.ends_with("; echo END"))
+        );
+        let covered: Vec<usize> = lines.iter().flat_map(|(r, _)| r.clone()).collect();
+        assert_eq!(covered, (0..300).collect::<Vec<_>>());
+        assert_eq!(lines[0].1.matches("; ").count(), lines[0].0.len());
     }
 
     /// A command that waits about five seconds.

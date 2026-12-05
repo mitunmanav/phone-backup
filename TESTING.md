@@ -65,6 +65,8 @@ phone.put("/sdcard/DCIM/a.jpg", "photo");                 // dated TIME
 phone.put_at("/sdcard/DCIM/a.jpg", "edited", TIME + 60);  // changed later
 phone.add_app("com.example", &[("base.apk", "installer")]);
 phone.unplug_after_pulls(1);   // or stop_after_pulls(1), or unplug() now
+phone.save_during_push("/sdcard/DCIM/a.jpg", "new");  // another app saves while a push runs
+phone.break_pushes();          // pushes copy half; stick(path): rm cannot remove it; mend()
 let root = back_up(&phone, dest.path());                  // common.rs: files only
 ```
 

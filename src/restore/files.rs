@@ -10,10 +10,11 @@ use crate::password::locked;
 use crate::phone::{DISCONNECTED, Device, sh_quote};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
+use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{is_sealed, plain_path, plain_size, root_of};
 use crate::words::{count, files, or_list, size, were};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -373,6 +374,11 @@ fn alone(job: &Job) -> bool {
     plain_path(&job.local).file_name().and_then(|n| n.to_str()) != job.remote.rsplit('/').next()
 }
 
+/// The file name at the end of a phone path.
+fn phone_name(remote: &str) -> &str {
+    remote.rsplit('/').next().unwrap_or(remote)
+}
+
 /// At most this many files go in one `adb push`: 100 paths of at most 240 characters stay
 /// under Windows' 32,767-character command line.
 const BATCH_FILES: usize = 100;
@@ -517,7 +523,8 @@ pub fn restore_files(
         ));
     }
 
-    // One `adb push` per folder, like the backup. With several files adb needs the folder to exist.
+    // One `adb push` per folder, like the backup, into a folder of the restore's own beside
+    // the files: a file reaches its real name only once it is whole there.
     let mut by_dir: BTreeMap<&str, Vec<&Job>> = BTreeMap::new();
     for job in &jobs {
         by_dir
@@ -525,100 +532,107 @@ pub fn restore_files(
             .or_default()
             .push(job);
     }
-    device.shell_each("mkdir -p", &by_dir.keys().copied().collect::<Vec<_>>());
+    let batches: Vec<(&str, Vec<&Job>)> = by_dir
+        .iter()
+        .flat_map(|(dir, group)| plan_pushes(group).into_iter().map(move |b| (*dir, b)))
+        .collect();
+    let dirs: Vec<&str> = batches.iter().map(|(dir, _)| *dir).collect();
+    let temps = temp_folders(&dirs);
+    // Listed before anything is pushed, so the next restore removes what this one leaves.
+    let pending = Temps::start(device, backup_root(folder), temps.clone());
+    let make: Vec<&str> = by_dir
+        .keys()
+        .copied()
+        .chain(temps.iter().map(String::as_str))
+        .collect();
+    device.shell_each("mkdir -p", &make);
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
     let mut tried: Vec<&Job> = Vec::new();
-    // Files found on the phone only just before their push, and files not sent because the
-    // phone could not say whether they were there.
+    let (mut copied, mut broken) = (0, Vec::new());
+    // Files found on the phone only just before their push or their move into place, and
+    // files moved by a line whose answer was cut short: they may or may not be there.
     let (mut late, mut unchecked): (usize, Vec<&Job>) = (0, Vec::new());
-    'dirs: for (dir, group) in &by_dir {
-        for batch in plan_pushes(group) {
-            report(Msg::Progress {
-                done: tried.len(),
-                total: to_copy,
-                now: dir.to_string(),
-            });
-            if hold() {
-                break 'dirs;
-            }
-            // The list read before may have missed a folder the phone would not show; a file
-            // there now is never replaced. When the phone cannot say, the batch is not sent.
-            let there = present(device, batch.iter().map(|j| j.remote.as_str()));
-            if stopped() {
-                break 'dirs;
-            }
-            let Some(there) = there else {
-                unchecked.extend(batch);
-                continue;
-            };
-            let (now_there, batch): (Vec<&Job>, Vec<&Job>) =
-                batch.iter().partition(|j| there.contains(&j.remote));
-            late += now_there.len();
-            if batch.is_empty() {
-                continue;
-            }
-            // A file that cannot be opened is not sent; it counts as failed below.
-            let into = scratch.as_mut().and_then(|s| s.batch().ok());
-            let (mut sources, mut sending) = (Vec::new(), Vec::new());
-            for job in batch {
-                let name = plain_path(&job.local);
-                let name = name.file_name().unwrap_or_default().to_string_lossy();
-                match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref()) {
-                    Ok(src) => {
-                        sources.push(src);
-                        sending.push(job);
-                    }
-                    // Not sent: the check below finds it missing and counts it as failed.
-                    Err(_) => tried.push(job),
+    for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
+        report(Msg::Progress {
+            done: tried.len(),
+            total: to_copy,
+            now: dir.to_string(),
+        });
+        if hold() {
+            break;
+        }
+        // The list read before may have missed a folder the phone would not show; a file
+        // there now is never replaced. When the phone cannot say, the batch is not sent.
+        let there = present(device, batch.iter().map(|j| j.remote.as_str()));
+        if stopped() {
+            break;
+        }
+        let Some(there) = there else {
+            broken.extend(batch);
+            continue;
+        };
+        let (now_there, batch): (Vec<&Job>, Vec<&Job>) =
+            batch.iter().partition(|j| there.contains(&j.remote));
+        late += now_there.len();
+        if batch.is_empty() {
+            continue;
+        }
+        // A file that cannot be opened is not sent; it counts as failed.
+        let into = scratch.as_mut().and_then(|s| s.batch().ok());
+        let (mut sources, mut sending) = (Vec::new(), Vec::new());
+        for job in batch {
+            let name = plain_path(&job.local);
+            let name = name.file_name().unwrap_or_default().to_string_lossy();
+            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref()) {
+                Ok(src) => {
+                    sources.push(src);
+                    sending.push(job);
                 }
+                Err(_) => broken.push(job),
             }
-            let Some(first) = sending.first() else {
-                continue;
-            };
-            let to = if alone(first) {
-                first.remote.clone()
+            tried.push(job);
+        }
+        let Some(first) = sending.first() else {
+            continue;
+        };
+        let to = if alone(first) {
+            format!("{temp}/{}", phone_name(&first.remote))
+        } else {
+            format!("{temp}/")
+        };
+        let _ = device.push(&sources, &to);
+        // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
+        // temp folder and goes with it.
+        let steps: Vec<String> = sending
+            .iter()
+            .enumerate()
+            .map(|(i, j)| {
+                let at = format!("{temp}/{}", phone_name(&j.remote));
+                publish_step(i, &at, &j.remote, j.size)
+            })
+            .collect();
+        let done = publish(device, &steps);
+        for (i, job) in sending.into_iter().enumerate() {
+            if done.moved.contains(&i) {
+                copied += 1;
+            } else if done.had.contains(&i) {
+                late += 1;
+            } else if done.unanswered.contains(&i) {
+                unchecked.push(job);
             } else {
-                format!("{dir}/")
-            };
-            let _ = device.push(&sources, &to);
-            tried.extend(sending);
+                broken.push(job);
+            }
         }
     }
     drop(scratch);
+    let left_on_phone = pending.finish(device);
     report(Msg::Progress {
         done: tried.len(),
         total: to_copy,
         now: String::new(),
     });
-
-    // Check every file sent. A wrong size means the copy broke off (Stop or a pulled cable);
-    // the phone did not have that file before, so removing the broken copy loses nothing.
-    let sent: Vec<&str> = tried.iter().map(|j| j.remote.as_str()).collect();
-    let sizes: HashMap<String, u64> = device
-        .shell_each("stat -c '%s %n'", &sent)
-        .lines()
-        .filter_map(|l| {
-            l.split_once(' ')
-                .and_then(|(s, p)| Some((p.to_string(), s.parse().ok()?)))
-        })
-        .collect();
-    let mut broken: Vec<&Job> = tried
-        .iter()
-        .copied()
-        .filter(|j| sizes.get(&j.remote) != Some(&j.size))
-        .collect();
-    device.shell_each(
-        "rm -f",
-        &broken
-            .iter()
-            .filter(|j| sizes.contains_key(&j.remote))
-            .map(|j| j.remote.as_str())
-            .collect::<Vec<_>>(),
-    );
-    let copied = tried.len() - broken.len();
-    broken.extend(unchecked);
     let skipped = skipped + late;
 
     // Android 10+ rescans on request so the Gallery shows the files; older phones do it on restart.
@@ -650,12 +664,35 @@ pub fn restore_files(
         files(skipped),
         were(skipped)
     );
+    let example = |list: &[&Job]| {
+        list.iter()
+            .take(3)
+            .map(|j| j.remote.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if !broken.is_empty() {
-        let names: Vec<&str> = broken.iter().take(3).map(|j| j.remote.as_str()).collect();
         msg += &format!(
             " {} could not be copied, for example {}. Restore again to retry.",
             files(broken.len()),
-            names.join(", ")
+            example(&broken)
+        );
+    }
+    if !unchecked.is_empty() {
+        msg += &format!(
+            " {} could not be checked on the phone, for example {}. Restore again to make sure they are there.",
+            files(unchecked.len()),
+            example(&unchecked)
+        );
+    }
+    if !left_on_phone.is_empty() {
+        let (n, them) = match left_on_phone.len() {
+            1 => ("1 temporary folder".to_string(), "it"),
+            n => (format!("{} temporary folders", count(n)), "them"),
+        };
+        msg += &format!(
+            " {n} that a restore made could not be removed from the phone, for example {}. The next restore to this phone removes {them}.",
+            left_on_phone[0]
         );
     }
     if copied > 0 && sdk < 29 {
@@ -665,7 +702,7 @@ pub fn restore_files(
         msg += " ";
         msg += &line;
     }
-    Ok((msg, broken.len() + left_out.len()))
+    Ok((msg, broken.len() + unchecked.len() + left_out.len()))
 }
 
 const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so far stay on the phone; plug it back in and restore again to continue.";

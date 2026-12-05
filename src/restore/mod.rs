@@ -4,6 +4,7 @@ mod apps;
 mod files;
 mod items;
 mod personal;
+mod publish;
 mod scratch;
 mod transfer;
 

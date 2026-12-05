@@ -39,6 +39,12 @@ struct State {
     gone: bool,
     stopped: bool,
     lines: Vec<String>,
+    /// Files another app saves on the phone while the next push runs.
+    during_push: Vec<(String, Vec<u8>)>,
+    /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
+    short_pushes: bool,
+    /// Paths that `rm` cannot remove, with everything under them.
+    stuck: BTreeSet<String>,
     pushed: Vec<String>,
     installed: Vec<Vec<String>>,
 }
@@ -123,6 +129,30 @@ impl FakePhone {
     pub fn stop_after_pulls(&self, n: usize) {
         let mut s = self.state();
         s.cut = Some((s.pulls + n, Cut::Stop));
+    }
+
+    /// Another app saves `bytes` at `path` while the next push runs.
+    pub fn save_during_push(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        self.state()
+            .during_push
+            .push((path.into(), bytes.as_ref().to_vec()));
+    }
+
+    /// From now on, each push copies only half of every file.
+    pub fn break_pushes(&self) {
+        self.state().short_pushes = true;
+    }
+
+    /// From now on, `rm` cannot remove `path` or anything under it.
+    pub fn stick(&self, path: &str) {
+        self.state().stuck.insert(path.into());
+    }
+
+    /// Undoes `break_pushes` and `stick`: the phone works as it should again.
+    pub fn mend(&self) {
+        let mut s = self.state();
+        s.short_pushes = false;
+        s.stuck.clear();
     }
 
     /// Unplugs the phone now.
@@ -225,8 +255,15 @@ impl Device for FakePhone {
                 ),
                 None => to.to_string(),
             };
+            let bytes = match s.short_pushes {
+                true => bytes[..bytes.len() / 2].to_vec(),
+                false => bytes,
+            };
             s.pushed.push(at.clone());
             s.files.insert(at, (bytes, mtime));
+        }
+        for (path, bytes) in std::mem::take(&mut s.during_push) {
+            s.files.insert(path, (bytes, TIME));
         }
         Ok(())
     }
@@ -329,6 +366,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out;
     }
+    if line.starts_with("rm -rf ") && line.contains("[ -e ") {
+        return clean_up(s, line);
+    }
+    if line.contains("echo HAD:") {
+        return publish(s, line);
+    }
     if line.starts_with("[ ") {
         let mut out = String::new();
         for step in line.split("; [ ") {
@@ -370,8 +413,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .collect(),
         ("rm", _) => {
             for p in w[1..].iter().filter(|p| !p.starts_with('-')) {
-                let inside = format!("{p}/");
-                s.files.retain(|f, _| f != p && !f.starts_with(&inside));
+                remove(s, p);
             }
             String::new()
         }
@@ -379,6 +421,79 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         ("getprop", "ro.serialno") => format!("{id}\n"),
         _ => String::new(),
     }
+}
+
+/// Removes the file or folder `path`, but nothing `stick` holds.
+fn remove(s: &mut State, path: &str) {
+    let inside = format!("{path}/");
+    let stuck = s.stuck.clone();
+    let held = |f: &str| {
+        stuck
+            .iter()
+            .any(|h| f == h || f.starts_with(&format!("{h}/")))
+    };
+    s.files
+        .retain(|f, _| held(f) || (f != path && !f.starts_with(&inside)));
+}
+
+/// True when the phone has the file `path`, or a folder there with files in it.
+fn exists(s: &State, path: &str) -> bool {
+    let inside = format!("{path}/");
+    s.files.contains_key(path) || s.files.keys().any(|f| f.starts_with(&inside))
+}
+
+/// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`, then the end line.
+fn clean_up(s: &mut State, line: &str) -> String {
+    let (steps, end) = line.rsplit_once("echo ").unwrap_or((line, ""));
+    let mut out = String::new();
+    for step in steps.split("rm -rf ").skip(1) {
+        let Some(dir) = words(step).into_iter().next() else {
+            continue;
+        };
+        let dir = dir.trim_end_matches(';').to_string();
+        remove(s, &dir);
+        if exists(s, &dir) {
+            out += &format!("{dir}\n");
+        }
+    }
+    out + &format!("{}\n", end.trim())
+}
+
+/// A restore's publish line: each step moves `T` to `F` when `T` has the given size and no
+/// file is at `F`, printing `OK:i`, or `HAD:i` when one is; then the end line.
+fn publish(s: &mut State, line: &str) -> String {
+    let (steps, end) = line.rsplit_once("echo ").unwrap_or((line, ""));
+    let mut out = String::new();
+    for step in steps.split("[ \"$(stat").skip(1) {
+        let w = words(step);
+        let after = |key: &str| {
+            let at = w.iter().position(|x| x == key)?;
+            w.get(at + 1).cloned()
+        };
+        let (Some(size), Some(to), Some(n)) = (after("="), after("-e"), after("echo")) else {
+            continue;
+        };
+        let Some(i) = n.strip_prefix("HAD:") else {
+            continue;
+        };
+        let Some(temp) = after("mv") else {
+            continue;
+        };
+        let whole = s
+            .files
+            .get(&temp)
+            .is_some_and(|(b, _)| b.len().to_string() == size);
+        if !whole {
+            continue;
+        }
+        if exists(s, &to) {
+            out += &format!("HAD:{i}\n");
+        } else if let Some(file) = s.files.remove(&temp) {
+            s.files.insert(to, file);
+            out += &format!("OK:{i}\n");
+        }
+    }
+    out + &format!("{}\n", end.trim())
 }
 
 /// Runs one step of Free up space's delete line: removes the file only when its SHA-256 is
