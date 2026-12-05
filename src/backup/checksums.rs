@@ -1,7 +1,7 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{walk, write_whole};
+use crate::disk::{no_link_below, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::verify_history;
 use crate::words::{count, files};
@@ -296,7 +296,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     // Stop leaves the rest unread.
     let found = par_map(
         &list,
-        |(path, sum)| match (!stopped()).then(|| sha256(&root.join(path))) {
+        |(path, sum)| match (!stopped()).then(|| read_inside(root, path)) {
             None => None,
             Some(Ok(s)) if s == **sum => None,
             Some(Ok(_)) => Some(0),
@@ -380,6 +380,16 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         msg += "Older versions cannot be copied again: the phone no longer has them.\n";
     }
     Err(msg.trim_end().to_string())
+}
+
+/// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
+/// it could lead anywhere on this computer, so the file counts as one that could not be read.
+fn read_inside(root: &Path, path: &str) -> io::Result<String> {
+    let at = root.join(path);
+    if !no_link_below(root, &at) {
+        return Err(io::Error::other("a link or junction is on its way"));
+    }
+    sha256(&at)
 }
 
 /// "for example a, b, c": the first three paths.
@@ -550,6 +560,48 @@ mod tests {
         let err = verify(dir.path(), &quiet).unwrap_err();
         assert!(
             err.contains("1 file could not be checked because it has no checksum, for example data/mms/1_pic.jpg."),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_backup_is_not_followed_by_verify() {
+        let dir = backup(&[]);
+        let outside = backup(&[("a.jpg", "abc")]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
+        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        write_sums(dir.path(), &sums).unwrap();
+
+        let err = verify(dir.path(), &quiet).unwrap_err();
+
+        assert!(
+            err.contains("1 file could not be read, for example files/a.jpg."),
+            "{err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_inside_the_backup_is_not_followed_by_verify() {
+        let dir = backup(&[]);
+        let outside = backup(&[("a.jpg", "abc")]);
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(dir.path().join("files"))
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        write_sums(dir.path(), &sums).unwrap();
+
+        let err = verify(dir.path(), &quiet).unwrap_err();
+
+        assert!(
+            err.contains("1 file could not be read, for example files/a.jpg."),
             "{err}"
         );
     }

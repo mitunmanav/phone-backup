@@ -9,7 +9,7 @@
 use super::OnPhone;
 use crate::phone::{Device, LINE, step_lines};
 use crate::words::{files, size};
-use crate::{backup, job, phone, restore, store};
+use crate::{backup, disk, job, phone, restore, store};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,21 +93,11 @@ fn local_copy_matches(file: &OnPhone) -> bool {
     if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    // Reject links and Windows reparse points along the local path.
-    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        let Ok(meta) = fs::symlink_metadata(component) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() {
-            return false;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 {
-                return false;
-            }
-        }
+    // Reject links and Windows reparse points anywhere along the local path: the phone file is
+    // deleted on the strength of this copy.
+    let top = path.ancestors().last().unwrap_or(path);
+    if !disk::no_link_below(top, path) {
+        return false;
     }
     // A copy sealed with the backup's password is checked by the file inside it.
     if !fs::metadata(path)
@@ -417,6 +407,20 @@ mod tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&file.3, &link).unwrap();
         assert!(!local_copy_matches(&(file.0, file.1, file.2, link)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_local_copy_in_a_linked_folder() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/a", "abc");
+        let linked = dir.join("linked");
+        std::os::unix::fs::symlink(&dir, &linked).unwrap();
+        let through = linked.join(file.3.file_name().unwrap());
+
+        let matches = local_copy_matches(&(file.0, file.1, file.2, through));
+
+        assert!(!matches);
     }
 
     #[test]

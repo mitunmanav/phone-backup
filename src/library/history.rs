@@ -4,7 +4,7 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use crate::backup::{load_sums, rel, sha256};
-use crate::disk::{Staged, walk, write_whole};
+use crate::disk::{Staged, no_link_below, walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key, lock_of};
 use crate::store::{plain_path, protects, stored};
@@ -622,14 +622,15 @@ fn prune_at(
 
 /// Re-hashes every replaced copy kept in history. Returns (files checked against a recorded
 /// sum, problems in words, one line per version that has any). A copy with no recorded sum
-/// (from a run that crashed before saving its record) is only checked to be there.
+/// (from a run that crashed before saving its record) is only checked to be there. A copy
+/// reached through a link or junction is not read: it could be anywhere on this computer.
 pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>) {
     let runs = runs(root);
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
     let (mut done, mut checked, mut lines) = (0, 0, Vec::new());
     for run in &runs {
         let dir = root.join(HISTORY).join(&run.name);
-        let (mut changed, mut missing) = (Vec::new(), Vec::new());
+        let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for r in &run.replaced {
             if stopped() {
                 return (checked, lines);
@@ -641,6 +642,10 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
             });
             done += 1;
             let at = dir.join(&r.path);
+            if !no_link_below(root, &at) {
+                unread.push(r.path.as_str());
+                continue;
+            }
             match &r.sum {
                 Some(want) => match sha256(&at) {
                     Err(_) => missing.push(r.path.as_str()),
@@ -655,7 +660,11 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
                 None => {}
             }
         }
-        for (list, what) in [(&changed, "changed"), (&missing, "missing")] {
+        for (list, what) in [
+            (&changed, "changed"),
+            (&missing, "missing"),
+            (&unread, "could not be read"),
+        ] {
             if !list.is_empty() {
                 lines.push(format!(
                     "Version {}: {} {what}, for example {}.",
@@ -1072,6 +1081,24 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("1 file changed") && lines[0].contains("files/a.txt"));
         assert!(lines[1].contains("missing") && lines[1].contains("files/b.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_history_copy_reached_through_a_link_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.txt"), "one").unwrap();
+        fs::remove_dir_all(root.join("history/r2/files")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("history/r2/files")).unwrap();
+
+        let (checked, lines) = verify_history(root, &|_| {});
+
+        assert_eq!(checked, 0);
+        assert!(lines[0].contains("1 file could not be read"), "{lines:?}");
     }
 
     #[test]

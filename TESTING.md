@@ -46,7 +46,8 @@ Add `--nocapture` after `--` to see what the test prints.
 | Windows only | in the normal `mod tests` | `#[cfg(windows)]`; runs in quick on Windows |
 
 The Windows-only tests today: `library::manage::tests::deletes_only_the_chosen_backup`,
-`disk::tests::reads_free_space`, `phone::setup::tests::installs_adb_only_when_the_download_is_whole`.
+`disk::tests::reads_free_space`, `phone::setup::tests::installs_adb_only_when_the_download_is_whole`,
+`backup::checksums::tests::a_junction_inside_the_backup_is_not_followed_by_verify`.
 Windows CI runs them.
 
 The layout check (`tests/it/layout.rs`, part of medium) fails when a feature has no scenario

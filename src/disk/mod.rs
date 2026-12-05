@@ -12,7 +12,7 @@ pub use walk::{Found, Walk, walk};
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Bytes the current user may still write on the drive holding `path`.
 #[cfg(windows)]
@@ -144,6 +144,41 @@ fn shortened(name: String) -> String {
         .collect();
     out.push_str(&ext);
     out
+}
+
+/// True when `path` lies inside `root` and no part of it below `root`, `path` itself included,
+/// is a symbolic link, a Windows junction or another reparse point: opening `path` then reads
+/// a file inside `root`. `root` and the folders above it are not looked at, so a backup kept
+/// in a linked folder is still read. A part that is not there counts as no link; opening it
+/// then fails on its own.
+pub fn no_link_below(root: &Path, path: &Path) -> bool {
+    let Ok(below) = path.strip_prefix(root) else {
+        return false;
+    };
+    below
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        && path
+            .ancestors()
+            .take_while(|p| *p != root)
+            .all(|p| !is_link(p))
+}
+
+/// True when `path` is a link or a Windows reparse point (a junction, a mount point, a file
+/// kept in the cloud). Not there, or unreadable: false.
+fn is_link(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
 }
 
 /// Total bytes of the files in a folder and the folders inside it.
@@ -297,6 +332,49 @@ mod tests {
         fs::write(dir.path().join("a/b/y"), "45").unwrap();
         assert_eq!(folder_size(dir.path()), 5);
         assert_eq!(folder_size(&dir.path().join("missing")), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_under_a_linked_folder_still_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("backup/files")).unwrap();
+        fs::write(real.join("backup/files/a.jpg"), "abc").unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("linked")).unwrap();
+        let root = dir.path().join("linked/backup");
+        crate::backup::update_sums(&root, &[], &[root.join("files/a.jpg")], &|_| {}).unwrap();
+
+        let said = crate::backup::verify(&root, &|_| {});
+
+        assert!(
+            said.as_deref()
+                .is_ok_and(|s| s.starts_with("All 1 file match")),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_below_the_root_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("a.jpg"), "abc").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
+
+        let safe = no_link_below(dir.path(), &dir.path().join("files/a.jpg"));
+
+        assert!(!safe);
+    }
+
+    #[test]
+    fn a_path_that_climbs_out_of_the_root_is_not_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+
+        let below = no_link_below(dir.path(), &dir.path().join("files/../../x"));
+
+        assert!(!below);
     }
 
     #[cfg(windows)]
