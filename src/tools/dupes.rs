@@ -23,7 +23,7 @@ fn duplicates_until(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Dupes, String> {
     let listing = restore::backup_listing(folder, None)?;
-    let unread = listing.note();
+    let mut unread: Vec<String> = listing.note().into_iter().collect();
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     for (path, n, _) in listing.files {
         if n > 0 {
@@ -54,6 +54,15 @@ fn duplicates_until(
     if stop() {
         return Err("You stopped the search. Nothing was changed.".into());
     }
+    // A file that could not be read is not compared, and the search says so.
+    let failed = sums.iter().filter(|s| s.is_none()).count();
+    if failed > 0 {
+        unread.push(format!(
+            "{} could not be read, so {} not compared.",
+            files(failed),
+            if failed == 1 { "it was" } else { "they were" }
+        ));
+    }
     let mut by_hash: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for ((path, n), sum) in same.into_iter().zip(sums) {
         if let Some(sum) = sum {
@@ -70,7 +79,7 @@ fn duplicates_until(
         .collect();
     let waste = |g: &Vec<(PathBuf, u64)>| g[0].1 * (g.len() as u64 - 1);
     groups.sort_by(|a, b| waste(b).cmp(&waste(a)).then_with(|| a[0].0.cmp(&b[0].0)));
-    Ok((groups, unread))
+    Ok((groups, (!unread.is_empty()).then(|| unread.join(" "))))
 }
 
 /// Deletes the ticked copies from the backup on this computer, and their checksums, so
@@ -353,6 +362,30 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(msg.starts_with("Deleted 1 copy from the backup"), "{msg}");
         assert!(!b.exists() && a.exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_counted_in_the_duplicate_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        store::write_file(root, &root.join("files/a.jpg"), b"same").unwrap();
+        let b = store::write_file(root, &root.join("files/b.jpg"), b"same").unwrap();
+        // Damaged: the same size, but it no longer opens.
+        let mut bytes = fs::read(&b).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&b, bytes).unwrap();
+
+        let (groups, unread) = duplicates_until(root, &|_| {}, &|| false).unwrap();
+        password::forget(root);
+
+        assert!(groups.is_empty());
+        assert_eq!(
+            unread.as_deref(),
+            Some("1 file could not be read, so it was not compared.")
+        );
     }
 
     #[test]
