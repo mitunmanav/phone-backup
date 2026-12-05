@@ -186,7 +186,11 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         s.lines.push(line.into());
-        Ok(answer(&mut s, &self.id, line))
+        // The end line a batch of commands prints, so a cut-off answer shows.
+        Ok(match line.strip_suffix("; echo phone-backup-done") {
+            Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
+            None => answer(&mut s, &self.id, line),
+        })
     }
 }
 
@@ -442,11 +446,10 @@ fn exists(s: &State, path: &str) -> bool {
     s.files.contains_key(path) || s.files.keys().any(|f| f.starts_with(&inside))
 }
 
-/// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`, then the end line.
+/// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`.
 fn clean_up(s: &mut State, line: &str) -> String {
-    let (steps, end) = line.rsplit_once("echo ").unwrap_or((line, ""));
     let mut out = String::new();
-    for step in steps.split("rm -rf ").skip(1) {
+    for step in line.split("rm -rf ").skip(1) {
         let Some(dir) = words(step).into_iter().next() else {
             continue;
         };
@@ -456,15 +459,14 @@ fn clean_up(s: &mut State, line: &str) -> String {
             out += &format!("{dir}\n");
         }
     }
-    out + &format!("{}\n", end.trim())
+    out
 }
 
 /// A restore's publish line: each step moves `T` to `F` when `T` has the given size and no
-/// file is at `F`, printing `OK:i`, or `HAD:i` when one is; then the end line.
+/// file is at `F`, printing `OK:i`, or `HAD:i` when one is.
 fn publish(s: &mut State, line: &str) -> String {
-    let (steps, end) = line.rsplit_once("echo ").unwrap_or((line, ""));
     let mut out = String::new();
-    for step in steps.split("[ \"$(stat").skip(1) {
+    for step in line.split("[ \"$(stat").skip(1) {
         let w = words(step);
         let after = |key: &str| {
             let at = w.iter().position(|x| x == key)?;
@@ -493,7 +495,7 @@ fn publish(s: &mut State, line: &str) -> String {
             out += &format!("OK:{i}\n");
         }
     }
-    out + &format!("{}\n", end.trim())
+    out
 }
 
 /// Runs one step of Free up space's delete line: removes the file only when its SHA-256 is

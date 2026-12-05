@@ -261,12 +261,13 @@ pub fn step_lines(steps: &[String], end: &str) -> Vec<(std::ops::Range<usize>, S
 /// Runs `<cmd> 'path' 'path' ...` on the phone in batches that fit one command line, to the
 /// end even after Stop (cleanup must finish), and returns everything it printed.
 pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
-    AdbDevice::new(serial).shell_each(cmd, paths)
+    AdbDevice::new(serial).shell_each(cmd, paths).out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::device::answered;
 
     #[test]
     fn quotes_shell_paths() {
@@ -289,6 +290,15 @@ mod tests {
         let covered: Vec<usize> = lines.iter().flat_map(|(r, _)| r.clone()).collect();
         assert_eq!(covered, (0..300).collect::<Vec<_>>());
         assert_eq!(lines[0].1.matches("; ").count(), lines[0].0.len());
+    }
+
+    #[test]
+    fn a_batch_without_its_end_line_counts_as_unanswered() {
+        assert_eq!(answered("a\nb\nphone-backup-done\n"), Some("a\nb\n"));
+        assert_eq!(answered("phone-backup-done\r\n"), Some(""));
+        assert_eq!(answered("a\nb\n"), None);
+        assert_eq!(answered(""), None);
+        assert_eq!(answered("not phone-backup-done\n"), None);
     }
 
     /// A command that waits about five seconds.

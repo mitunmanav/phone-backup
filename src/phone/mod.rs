@@ -12,7 +12,7 @@ pub use adb::{
     run, sh_quote, shell, shell_each, step_lines,
 };
 pub(crate) use adb::{QUICK, logged_for};
-pub use device::{AdbDevice, Device};
+pub use device::{AdbDevice, Device, Each};
 pub use devices::detect;
 pub(crate) use devices::{is_phone, is_wifi};
 pub use setup::{check_update, explorer, get_adb, windows_tool};

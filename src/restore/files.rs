@@ -545,6 +545,7 @@ pub fn restore_files(
         .copied()
         .chain(temps.iter().map(String::as_str))
         .collect();
+    // A folder that was not made fails its push; the copies then count as not copied.
     device.shell_each("mkdir -p", &make);
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
@@ -638,6 +639,7 @@ pub fn restore_files(
     // Android 10+ rescans on request so the Gallery shows the files; older phones do it on restart.
     let sdk: u32 = device
         .shell_each("getprop", &["ro.build.version.sdk"])
+        .out
         .trim()
         .parse()
         .unwrap_or(0);

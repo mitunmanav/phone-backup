@@ -362,7 +362,9 @@ impl Adding<'_> {
                 None => Vec::new(),
             };
             let answer = self.helper.insert(kind, &batch);
-            // The helper has read them; they need not wait on the phone.
+            // The helper has read them; they need not wait on the phone. A batch the phone
+            // did not answer leaves its copies in the helper's own folder, which goes when the
+            // helper is removed, so nothing is said.
             let pushed: Vec<&str> = pushed.iter().map(String::as_str).collect();
             self.device.shell_each("rm -f", &pushed);
             match answer {

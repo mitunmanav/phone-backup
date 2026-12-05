@@ -25,19 +25,22 @@ pub trait Device: Send + Sync {
     fn shell_to_end(&self, line: &str) -> Result<String, String>;
 
     /// Runs `<cmd> 'path' 'path' ...` in batches that fit one command line, each to the end
-    /// even after Stop, and returns everything it printed. A batch that did not run adds nothing.
-    fn shell_each(&self, cmd: &str, paths: &[&str]) -> String {
-        let mut out = String::new();
+    /// even after Stop, and returns everything it printed, with the paths of every batch whose
+    /// answer did not come back whole: those may or may not have been acted on.
+    fn shell_each(&self, cmd: &str, paths: &[&str]) -> Each {
+        let mut each = Each::default();
         for batch in paths.chunks(100) {
             let line = std::iter::once(cmd.to_string())
                 .chain(batch.iter().map(|p| sh_quote(p)))
                 .collect::<Vec<_>>()
                 .join(" ");
-            if let Ok(o) = self.shell_to_end(&line) {
-                out += &o;
+            let said = self.shell_to_end(&format!("{line}; echo {EACH_END}"));
+            match said.ok().as_deref().and_then(answered) {
+                Some(o) => each.out += o,
+                None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),
             }
         }
-        out
+        each
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several
@@ -67,6 +70,25 @@ pub trait Device: Send + Sync {
             None
         }
     }
+}
+
+/// What `Device::shell_each` got back.
+#[derive(Debug, Default, PartialEq)]
+pub struct Each {
+    /// Everything the batches that answered printed.
+    pub out: String,
+    /// The paths of batches whose answer was cut short or never came.
+    pub unanswered: Vec<String>,
+}
+
+/// The last line of each `shell_each` batch: without it the answer was cut short.
+const EACH_END: &str = "phone-backup-done";
+
+/// What a batch printed before its end line, or None when the end line is missing.
+pub(crate) fn answered(out: &str) -> Option<&str> {
+    let body = out.trim_end_matches(['\r', '\n']);
+    let body = body.strip_suffix(EACH_END)?;
+    (body.is_empty() || body.ends_with('\n')).then_some(body)
 }
 
 /// A phone reached through adb.
@@ -137,5 +159,64 @@ impl Device for AdbDevice {
 
     fn interrupted(&self) -> Option<&'static str> {
         interrupted(&self.serial)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phone whose answer to any line naming `cut` stops before its end line.
+    struct CutShort {
+        cut: &'static str,
+    }
+
+    impl Device for CutShort {
+        fn serial(&self) -> &str {
+            "cut"
+        }
+
+        fn id(&self) -> String {
+            "cut".into()
+        }
+
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.shell_to_end(line)
+        }
+
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            let (cmd, end) = line.rsplit_once("; echo ").unwrap();
+            if cmd.contains(self.cut) {
+                Ok("half\n".into())
+            } else {
+                Ok(format!("{cmd}\n{end}\n"))
+            }
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_batch_that_did_not_answer_names_its_paths() {
+        let paths: Vec<String> = (0..150).map(|i| format!("/sdcard/{i}")).collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let each = CutShort { cut: "/sdcard/120" }.shell_each("rm -f", &paths);
+
+        assert_eq!(each.unanswered, paths[100..]);
+        assert!(each.out.starts_with("rm -f '/sdcard/0'"));
+        assert!(!each.out.contains("half"));
     }
 }
