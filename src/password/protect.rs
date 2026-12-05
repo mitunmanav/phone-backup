@@ -12,7 +12,7 @@ use crate::password::lock::{
     Pending, Scope, drop_password, hex, key, lock_of, locked, set_pending,
 };
 use crate::store::{copy_hashed, is_scratch_folder, is_sealed, plain_path, plain_sha256, protects};
-use crate::words::{count, files, were};
+use crate::words::{changed_since_backup, count, files, were};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
@@ -330,13 +330,8 @@ fn damaged_note(damaged: &[String]) -> String {
         return String::new();
     }
     format!(
-        " {} had changed since {} backed up, for example {}; Verify will keep listing {}.",
-        files(damaged.len()),
-        if damaged.len() == 1 {
-            "it was"
-        } else {
-            "they were"
-        },
+        " {}, for example {}; Verify will keep listing {}.",
+        changed_since_backup(damaged.len()),
         damaged
             .iter()
             .take(3)

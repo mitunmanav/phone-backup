@@ -13,7 +13,7 @@ use crate::password::{
     set_password,
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
-use crate::words::{count, files, size};
+use crate::words::{changed_since_backup, count, files, size};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -186,17 +186,14 @@ pub fn save_archive(
     // Only files the backup lists are listed in the archive: its own reports and history
     // change on the next backup, and must not read as damage then.
     // Checksums that cannot be read would make an archive that lists nothing to check.
-    let listed: HashSet<String> = load_sums(root)
-        .map_err(|e| format!("Cannot read {e}"))?
-        .into_keys()
-        .collect();
+    let listed = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
     let mut staged = Staged::new(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let file = staged
         .file()
         .map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let mut zip = zip::ZipWriter::new(BufWriter::new(file));
     let mut sums = String::new();
-    let mut total = 0;
+    let (mut total, mut changed) = (0, 0);
     for (n, f) in list.iter().enumerate() {
         if stop() {
             return Err(STOPPED_SAVE.into());
@@ -231,8 +228,16 @@ pub fn save_archive(
         }
         added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
-        if listed.contains(&rel(root, f)) {
-            sums += &format!("{sum}  {name}\n");
+        if let Some(old) = listed.get(&rel(root, f)) {
+            // A plain file that rotted since its backup keeps its old sum, so the damage
+            // still shows. A sealed file that opened is whole: its seal is checked.
+            let kept = if !is_sealed(f) && *old != sum {
+                changed += 1;
+                old
+            } else {
+                &sum
+            };
+            sums += &format!("{kept}  {name}\n");
         }
         total += size;
     }
@@ -266,6 +271,19 @@ pub fn save_archive(
         size(total),
         to.display()
     );
+    if changed > 0 {
+        said += &format!(
+            " {}; the archive keeps {} old {}, so Verify will list {}.",
+            changed_since_backup(changed),
+            if changed == 1 { "its" } else { "their" },
+            if changed == 1 {
+                "checksum"
+            } else {
+                "checksums"
+            },
+            if changed == 1 { "it" } else { "them" }
+        );
+    }
     said += if password.is_some() {
         " Windows cannot open an archive with a password; 7-Zip can, or open it here."
     } else {
@@ -787,6 +805,30 @@ mod tests {
         assert_eq!(read("files/.hidden/a.jpg"), "hidden");
         assert_eq!(read("files/b.part"), "partial");
         assert!(!opened.folder.join("files/.phone-backup-1-0.part").exists());
+    }
+
+    #[test]
+    fn a_damaged_plain_file_keeps_its_old_checksum_in_the_archive() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let old = load_sums(root.path()).unwrap()["files/DCIM/a.jpg"].clone();
+        fs::write(root.path().join("files/DCIM/a.jpg"), "phot0").unwrap();
+        let zip = out.path().join("Pixel.zip");
+
+        let said = save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+
+        assert!(
+            said.contains("1 file had changed since it was backed up; the archive keeps its old checksum, so Verify will list it."),
+            "{said}"
+        );
+        let mut text = String::new();
+        open_zip(&zip)
+            .unwrap()
+            .by_name(CHECKSUMS)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(text.contains(&format!("{old}  files/DCIM/a.jpg")), "{text}");
     }
 
     #[test]

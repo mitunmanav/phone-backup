@@ -125,6 +125,23 @@ fn an_archive_opened_elsewhere_merges_back_as_already_there() {
 }
 
 #[test]
+fn a_file_damaged_before_archiving_is_listed_by_verify_after_opening() {
+    let (dir, out) = (folder(), folder());
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    // The photo rots on disk after its backup: same size, other bytes.
+    fs::write(root.join("files/DCIM/a.jpg"), "phot0").unwrap();
+    let zip = out.path().join("Pixel.zip");
+
+    let said = save_archive(&root, &zip, None, &|_| {}, &|| false).unwrap();
+    let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+    assert!(said.contains("1 file had changed"), "{said}");
+    let found = verify(&opened.folder, &|_| {}).unwrap_err();
+    assert!(found.contains("files/DCIM/a.jpg"), "{found}");
+}
+
+#[test]
 fn deleting_a_folder_that_only_looks_like_a_backup_is_refused() {
     let dir = folder();
     let mine = dir.path().join("My projects");

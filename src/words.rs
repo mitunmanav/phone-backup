@@ -34,6 +34,16 @@ pub fn were(n: usize) -> &'static str {
     if n == 1 { "was" } else { "were" }
 }
 
+/// 1 -> "1 file had changed since it was backed up", 2 -> "2 files had changed since they were
+/// backed up": for files that no longer match the checksum the backup lists.
+pub fn changed_since_backup(n: usize) -> String {
+    format!(
+        "{} had changed since {} backed up",
+        files(n),
+        if n == 1 { "it was" } else { "they were" }
+    )
+}
+
 /// ["a"] -> "a", ["a", "b"] -> "a or b", ["a", "b", "c"] -> "a, b or c"
 pub fn or_list(items: &[String]) -> String {
     match items.split_last() {
