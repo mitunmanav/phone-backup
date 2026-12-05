@@ -12,6 +12,16 @@ use std::sync::atomic::Ordering;
 /// The most Exif a JPG can hold: one APP1 segment of 65,535 bytes, less its length and name.
 const EXIF_MAX: usize = 65_527;
 
+/// The biggest HEIC file converted: the whole file is read into memory first.
+const MAX_FILE: u64 = 100 * 1024 * 1024;
+
+/// The most pixels converted: decoding needs about 3 bytes for each, so a picture over this (or
+/// a damaged or made-up size) could use up the computer's memory and close the app.
+const MAX_PIXELS: u64 = 250_000_000;
+
+/// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXELS`].
+const TOO_LARGE: &str = "too large";
+
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
 /// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
 /// the Tools page's Stop button is pressed.
@@ -28,19 +38,19 @@ fn heic_until(
     let listing = restore::backup_listing(folder, None)?;
     // What could not be read may hold HEIC photos too.
     let left_out = listing.note().map(|n| format!(" {n}")).unwrap_or_default();
-    let heic: Vec<PathBuf> = listing
+    let (heic, sizes): (Vec<PathBuf>, Vec<u64>) = listing
         .files
         .into_iter()
-        .map(|(p, ..)| p)
-        .filter(|p| is_heic(folder, p))
-        .collect();
+        .filter(|(p, ..)| is_heic(folder, p))
+        .map(|(p, n, _)| (p, n))
+        .unzip();
     if heic.is_empty() {
         return Ok(format!("This backup has no HEIC photos.{left_out}"));
     }
     let targets = targets(folder, &heic);
-    let (mut made, mut had, mut unread) = (0, 0, Vec::new());
+    let (mut made, mut had, mut unread, mut too_big) = (0, 0, Vec::new(), Vec::new());
     let mut write_error = None;
-    for (i, (src, dst)) in heic.iter().zip(&targets).enumerate() {
+    for (i, ((src, dst), &bytes)) in heic.iter().zip(&targets).zip(&sizes).enumerate() {
         if stop() {
             break;
         }
@@ -60,14 +70,25 @@ fn heic_until(
                 break;
             }
         }
+        if bytes > MAX_FILE {
+            too_big.push(name(src));
+            continue;
+        }
         let jpg = match store::read_file(src) {
             Ok(data) => to_jpg_bytes(&data),
             Err(e) if e.to_string() == LOCKED => return Err(LOCKED.into()),
             Err(e) => Err(e.to_string()),
         };
-        let Ok(jpg) = jpg else {
-            unread.push(name(src));
-            continue;
+        let jpg = match jpg {
+            Ok(jpg) => jpg,
+            Err(e) if e == TOO_LARGE => {
+                too_big.push(name(src));
+                continue;
+            }
+            Err(_) => {
+                unread.push(name(src));
+                continue;
+            }
         };
         match save(folder, src, dst, &jpg) {
             Ok(()) => made += 1,
@@ -86,6 +107,14 @@ fn heic_until(
             " {} could not be read, for example {}. This converter reads 8-bit HEIC photos only.",
             files(unread.len()),
             unread[..unread.len().min(3)].join(", ")
+        );
+    }
+    if !too_big.is_empty() {
+        msg += &format!(
+            " {} {} too large to convert, for example {}.",
+            files(too_big.len()),
+            words::were(too_big.len()),
+            too_big[..too_big.len().min(3)].join(", ")
         );
     }
     if let Some((dst, e)) = write_error {
@@ -197,6 +226,13 @@ fn name(path: &Path) -> String {
 fn to_jpg_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     use zune_heic::zune_core::bytestream::ZCursor;
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+    // The picture's size is read from its header, before any pixels are made.
+    d.decode_headers().map_err(|e| format!("{e:?}"))?;
+    if let (Some(w), Some(h)) = (d.width(), d.height())
+        && too_many_pixels(w, h)
+    {
+        return Err(TOO_LARGE.into());
+    }
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
         return Err("no size".into());
@@ -215,6 +251,11 @@ fn to_jpg_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
     // The decoder has already turned the picture upright.
     encode_jpg(&rgb, d.exif_data().map(|e| upright(e.clone())))
+}
+
+/// True when a picture of `w` by `h` pixels is over [`MAX_PIXELS`].
+fn too_many_pixels(w: usize, h: usize) -> bool {
+    (w as u64).saturating_mul(h as u64) > MAX_PIXELS
 }
 
 /// A picture as a JPG of quality 90 in memory. Exif too big for a JPG is left out.
@@ -414,6 +455,29 @@ mod tests {
                 .join("DCIM")
                 .join("bad.jpg")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn a_photo_too_large_to_convert_is_skipped_and_named() {
+        assert!(too_many_pixels(20_000, 20_000));
+        assert!(too_many_pixels(usize::MAX, usize::MAX));
+        assert!(!too_many_pixels(8_064, 6_048));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let big = put(root, "files/DCIM/huge.heic", b"");
+        fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+
+        let msg = heic_until(root, &|_| {}, &|| false).unwrap();
+
+        assert_eq!(
+            msg,
+            "Saved 0 files as JPG in the backup's jpg folder. 1 file was too large to convert, for example huge.heic."
         );
     }
 }
