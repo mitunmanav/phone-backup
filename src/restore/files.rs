@@ -79,10 +79,14 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     let mut out = Scan::default();
     let mut roots = Vec::new();
     let mut transferred = Vec::new();
-    for entry in fs::read_dir(folder)
-        .map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
-        .flatten()
+    for entry in
+        fs::read_dir(folder).map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
     {
+        // An entry that cannot be read may be a whole storage: it is counted, never dropped.
+        let Some(entry) = entry.ok().filter(|e| e.file_type().is_ok()) else {
+            out.unreadable += 1;
+            continue;
+        };
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
@@ -325,20 +329,86 @@ fn in_app_folder(inner: &str) -> bool {
     }
 }
 
+/// Every file a backup could restore, and what could not be listed.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Each file with its size and time (Unix seconds), in phone-path order.
+    pub files: Vec<(PathBuf, u64, i64)>,
+    /// Files and folders in the backup that could not be read.
+    pub unreadable: usize,
+    /// Links and junctions in the backup, left alone.
+    pub links: usize,
+}
+
+impl Listing {
+    /// What the list leaves out because it could not be read or is a link, or None.
+    pub fn note(&self) -> Option<String> {
+        let lines = unread_lines(self.unreadable, self.links, "left out");
+        (!lines.is_empty()).then(|| lines.join(" "))
+    }
+}
+
+/// [`backup_files`] with what could not be listed.
+pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, String> {
+    let version = version
+        .map(|name| as_of(backup_root(folder), name))
+        .transpose()?;
+    let scan = scan_as_of(folder, None, version.as_ref())?;
+    Ok(Listing {
+        files: scan
+            .jobs
+            .into_iter()
+            .map(|j| (j.local, j.size, j.mtime))
+            .collect(),
+        unreadable: scan.unreadable,
+        links: scan.links,
+    })
+}
+
 /// Every file a backup could restore, with its size and time (Unix seconds), in phone-path
-/// order, as of run `version` (None: the latest).
+/// order, as of run `version` (None: the latest). Folders it could not read are left out
+/// without a word: [`backup_listing`] counts them.
 pub fn backup_files(
     folder: &Path,
     version: Option<&str>,
 ) -> Result<Vec<(PathBuf, u64, i64)>, String> {
-    let version = version
-        .map(|name| as_of(backup_root(folder), name))
-        .transpose()?;
-    Ok(scan_as_of(folder, None, version.as_ref())?
-        .jobs
-        .into_iter()
-        .map(|j| (j.local, j.size, j.mtime))
-        .collect())
+    Ok(backup_listing(folder, version)?.files)
+}
+
+/// True when `e`, from a listing, says the backup holds no phone files at all.
+pub fn no_files_saved(e: &str) -> bool {
+    e.starts_with(NO_FILES)
+}
+
+/// Lines for the files and folders of a backup that could not be read and the links left
+/// alone; what they hold is `what` ("not put back", "left out").
+fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
+    let mut said = Vec::new();
+    if unreadable > 0 {
+        said.push(format!(
+            "{} in the backup could not be read, so what {} is {what}.",
+            match unreadable {
+                1 => "1 file or folder".to_string(),
+                n => format!("{} files or folders", count(n)),
+            },
+            if unreadable == 1 {
+                "it holds"
+            } else {
+                "they hold"
+            }
+        ));
+    }
+    if links > 0 {
+        said.push(format!(
+            "{} in the backup {} left alone: a link can lead anywhere on this computer.",
+            match links {
+                1 => "1 link or shortcut folder".to_string(),
+                n => format!("{} links or shortcut folders", count(n)),
+            },
+            were(links)
+        ));
+    }
+    said
 }
 
 /// The checksums of the backup `root`, or None for a backup from before checksums. Err when the
@@ -405,25 +475,7 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
             examples(&mut scan.missing_old.iter().map(String::as_str))
         ));
     }
-    if scan.unreadable > 0 {
-        said.push(format!(
-            "{} in the backup could not be read, so what they hold is not put back.",
-            match scan.unreadable {
-                1 => "1 file or folder".to_string(),
-                n => format!("{} files or folders", count(n)),
-            }
-        ));
-    }
-    if scan.links > 0 {
-        said.push(format!(
-            "{} in the backup {} left alone: a link can lead anywhere on this computer.",
-            match scan.links {
-                1 => "1 link or shortcut folder".to_string(),
-                n => format!("{} links or shortcut folders", count(n)),
-            },
-            were(scan.links)
-        ));
-    }
+    said.extend(unread_lines(scan.unreadable, scan.links, "not put back"));
     if !scan.missing.is_empty() {
         let cards: Vec<String> = scan.missing.iter().map(|(c, _)| c.clone()).collect();
         let held: usize = scan.missing.iter().map(|(_, n)| n).sum();
@@ -1523,6 +1575,29 @@ mod tests {
         let scan = scan(dir.path(), None).unwrap();
         assert_eq!(remotes(&scan.jobs), ["/sdcard/a.jpg"]);
         assert_eq!(scan.links, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_listing_counts_folders_it_could_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = backup(&["files/a.jpg", "files/Locked/b.jpg"]);
+        let locked = dir.path().join("files/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            eprintln!("this user reads any folder: nothing checked");
+            return;
+        }
+
+        let listing = backup_listing(dir.path(), None);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let listing = listing.unwrap();
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(
+            listing.note().unwrap(),
+            "1 file or folder in the backup could not be read, so what it holds is left out."
+        );
     }
 
     #[test]

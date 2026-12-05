@@ -142,7 +142,7 @@ impl App {
     }
 
     /// Lists the groups found; every copy but the first of each group starts ticked.
-    pub(crate) fn show_dupes(&mut self, groups: Vec<Vec<(PathBuf, u64)>>) {
+    pub(crate) fn show_dupes(&mut self, groups: tools::Groups, unread: Option<String>) {
         self.ticked = groups
             .iter()
             .flat_map(|g| g.iter().skip(1).map(|(p, _)| p.clone()))
@@ -154,7 +154,7 @@ impl App {
                 std::iter::once((i, None)).chain((0..g.len()).map(move |f| (i, Some(f))))
             })
             .collect();
-        self.dupes = Some((groups, rows));
+        self.dupes = Some((groups, rows, unread));
     }
 
     /// What this tool's last job said, while it stands for the chosen backup.
@@ -609,12 +609,15 @@ impl App {
 
     /// The copies found, with a tick on each one to delete.
     fn dupes_list(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<&Path>, running: bool) {
-        let Some((groups, rows)) = &self.dupes else {
+        let Some((groups, rows, unread)) = &self.dupes else {
             return;
         };
         let wrapped = |ui: &mut egui::Ui, text: RichText| {
             ui.add(egui::Label::new(text).wrap());
         };
+        if let Some(unread) = unread {
+            wrapped(ui, txt(unread, 12.0, 400.0, t.error));
+        }
         if groups.is_empty() {
             wrapped(ui, txt("No duplicates found", 18.0, 600.0, t.accent));
             return;
@@ -714,7 +717,7 @@ impl App {
     fn ticked_copies(&self) -> Vec<(PathBuf, u64, PathBuf)> {
         self.dupes
             .iter()
-            .flat_map(|(groups, _)| groups)
+            .flat_map(|(groups, ..)| groups)
             .flat_map(|g| {
                 let keep = g.iter().find(|(p, _)| !self.ticked.contains(p));
                 g.iter()
@@ -727,7 +730,7 @@ impl App {
     fn dupes_buttons(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<PathBuf>, can: bool) {
         let any = self.dupes.as_ref().is_some_and(|d| !d.0.is_empty());
         let start = if any {
-            let all_gone = self.dupes.iter().any(|(groups, _)| {
+            let all_gone = self.dupes.iter().any(|(groups, ..)| {
                 groups
                     .iter()
                     .any(|g| g.iter().all(|(p, _)| self.ticked.contains(p)))

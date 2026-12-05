@@ -2,7 +2,7 @@ use crate::*;
 
 /// What the file picker's worker sends back.
 pub(crate) enum Found {
-    List(Listed),
+    List(Result<restore::Listing, String>),
     Thumb(PathBuf, Option<egui::ColorImage>),
 }
 
@@ -11,6 +11,8 @@ pub(crate) struct Picker {
     pub(crate) folder: PathBuf,
     /// None while the worker reads the backup.
     pub(crate) files: Option<Listed>,
+    /// What the list leaves out because it could not be read.
+    pub(crate) note: Option<String>,
     /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
     pub(crate) chosen: HashSet<PathBuf>,
@@ -84,7 +86,10 @@ impl App {
                 ctx.request_repaint();
                 tx.send(f).is_ok()
             };
-            if !send(Found::List(restore::backup_files(&dir, version.as_deref()))) {
+            if !send(Found::List(restore::backup_listing(
+                &dir,
+                version.as_deref(),
+            ))) {
                 return;
             }
             let mut todo = Vec::new();
@@ -110,6 +115,7 @@ impl App {
         self.picker = Some(Picker {
             folder,
             files: None,
+            note: None,
             flags: Vec::new(),
             chosen: HashSet::new(),
             thumbs: HashMap::new(),
@@ -124,7 +130,11 @@ impl App {
         let Some(p) = &mut self.picker else { return };
         while let Ok(found) = p.rx.try_recv() {
             match found {
-                Found::List(list) => {
+                Found::List(listing) => {
+                    let list = listing.map(|l| {
+                        p.note = l.note();
+                        l.files
+                    });
                     if let Ok(list) = &list {
                         p.chosen = match (&self.only, &self.free_pick) {
                             // Nothing is chosen for deleting until the user ticks it.
@@ -198,6 +208,9 @@ impl App {
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
+                        if let Some(note) = &p.note {
+                            ui.add(egui::Label::new(RichText::new(note).color(t.error)).wrap());
+                        }
                         // Files that may not be worth restoring, one button per reason.
                         let flagged: Vec<_> = FLAGS
                             .iter()

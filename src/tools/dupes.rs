@@ -1,5 +1,6 @@
 //! Finding identical files in a backup and deleting the extra copies.
 
+use super::Dupes;
 use super::STOP;
 use crate::words::{files, size};
 use crate::{backup, disk, job, restore, store, words};
@@ -9,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// Identical files in the backup's photos and files: same size first, then the same SHA-256.
-/// Stops when the Tools page's Stop button is pressed.
-pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Vec<Vec<(PathBuf, u64)>>, String> {
+/// Also what could not be read, so was not looked at. Stops when the Tools page's Stop button is
+/// pressed.
+pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Dupes, String> {
     duplicates_until(folder, say, &|| STOP.load(Ordering::Relaxed))
 }
 
@@ -19,9 +21,11 @@ fn duplicates_until(
     folder: &Path,
     say: &dyn Fn(String),
     stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Vec<Vec<(PathBuf, u64)>>, String> {
+) -> Result<Dupes, String> {
+    let listing = restore::backup_listing(folder, None)?;
+    let unread = listing.note();
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for (path, n, _) in restore::backup_files(folder, None)? {
+    for (path, n, _) in listing.files {
         if n > 0 {
             by_size.entry(n).or_default().push(path);
         }
@@ -66,7 +70,7 @@ fn duplicates_until(
         .collect();
     let waste = |g: &Vec<(PathBuf, u64)>| g[0].1 * (g.len() as u64 - 1);
     groups.sort_by(|a, b| waste(b).cmp(&waste(a)).then_with(|| a[0].0.cmp(&b[0].0)));
-    Ok(groups)
+    Ok((groups, unread))
 }
 
 /// Deletes the ticked copies from the backup on this computer, and their checksums, so
@@ -274,7 +278,7 @@ mod tests {
         put(root, "files/empty1", "");
         put(root, "files/empty2", "");
 
-        let groups = duplicates_until(root, &|_| {}, &|| false).unwrap();
+        let (groups, _) = duplicates_until(root, &|_| {}, &|| false).unwrap();
 
         let names: Vec<Vec<PathBuf>> = groups
             .iter()
@@ -342,7 +346,7 @@ mod tests {
         let b = store::write_file(root, &root.join("files/b.jpg"), b"same").unwrap();
         assert!(store::is_sealed(&a) && store::is_sealed(&b));
 
-        let groups = duplicates_until(root, &|_| {}, &|| false).unwrap();
+        let (groups, _) = duplicates_until(root, &|_| {}, &|| false).unwrap();
         let msg = delete_copies(root, &[(b.clone(), 4, a.clone())]).unwrap();
         password::forget(root);
 

@@ -57,7 +57,7 @@ fn sealed_copies_of_one_photo_are_found_as_duplicates() {
     write_file(root, &root.join("files/DCIM/b.jpg"), b"photo bytes").unwrap();
     write_file(root, &root.join("files/DCIM/c.jpg"), b"other bytes").unwrap();
     // Each sealed copy has its own bytes; the photos inside are what match.
-    let dupes = phone_backup::tools::duplicates(root, &|_| {}).unwrap();
+    let (dupes, _) = phone_backup::tools::duplicates(root, &|_| {}).unwrap();
     assert_eq!(dupes.len(), 1);
     assert_eq!(dupes[0].len(), 2);
     forget(root);

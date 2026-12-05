@@ -81,7 +81,7 @@ fn main() -> eframe::Result {
     )
 }
 
-/// The files in a backup: path, size and time, from `restore::backup_files`.
+/// The files in a backup: path, size and time, from `restore::backup_listing`.
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 /// What `backup::read_sizes` found: every file and its size, and the size of the apps.
 type Measured = (Vec<(String, u64)>, u64);
@@ -408,8 +408,9 @@ struct App {
     tool_status: String,
     /// What the last tool said, and in which panel.
     tool_msg: Option<(&'static str, Result<String, String>)>,
-    /// Groups of identical files, and the rows of the list showing them.
-    dupes: Option<(tools::Groups, Rows)>,
+    /// Groups of identical files, the rows of the list showing them, and what the search could
+    /// not read in the backup.
+    dupes: Option<(tools::Groups, Rows, Option<String>)>,
     /// Copies ticked for deleting; the first of each group starts unticked.
     ticked: HashSet<PathBuf>,
     /// Files chosen to delete from the phone: (backup folder, files).

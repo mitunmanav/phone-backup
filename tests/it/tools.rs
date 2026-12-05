@@ -1,9 +1,11 @@
 //! The Tools page's jobs on a backup and its phone: Free up space deletes from the phone only
 //! what the backup holds whole.
 
-use crate::common::{FakePhone, back_up, folder};
+use crate::common::{FakePhone, back_up, folder, put};
 use phone_backup::restore::backup_files;
-use phone_backup::tools::{OnPhone, chosen_on_phone, delete_from_phone, match_on_phone};
+use phone_backup::tools::{
+    OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg, match_on_phone,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -110,5 +112,42 @@ fn free_up_space_names_a_changed_file_kept_under_another_name() {
     assert_eq!(
         phone.file(&kept[0]).as_deref(),
         Some(&b"photo b, edited on the phone"[..])
+    );
+}
+
+/// A backup of one photo with a sealed copy too short to be one beside it, so its size cannot
+/// be read.
+fn with_an_unreadable_copy(dest: &Path) -> PathBuf {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let root = back_up(&phone, dest);
+    put(&root, &[("files/DCIM/b.heic.pbenc", "x")]);
+    root
+}
+
+#[test]
+fn duplicates_say_what_they_could_not_read() {
+    let dest = folder();
+    let root = with_an_unreadable_copy(dest.path());
+
+    let (groups, unread) = duplicates(&root, &|_| {}).unwrap();
+
+    assert!(groups.is_empty());
+    assert_eq!(
+        unread.as_deref(),
+        Some("1 file or folder in the backup could not be read, so what it holds is left out.")
+    );
+}
+
+#[test]
+fn heic_to_jpg_says_what_it_could_not_read() {
+    let dest = folder();
+    let root = with_an_unreadable_copy(dest.path());
+
+    let said = heic_to_jpg(&root, &|_| {}).unwrap();
+
+    assert_eq!(
+        said,
+        "This backup has no HEIC photos. 1 file or folder in the backup could not be read, so what it holds is left out."
     );
 }

@@ -21,6 +21,9 @@ pub static STOP: AtomicBool = AtomicBool::new(false);
 /// Groups of identical files, each sorted by path, biggest waste first.
 pub type Groups = Vec<Vec<(PathBuf, u64)>>;
 
+/// What a search for copies found, and what it could not read in the backup, so left out.
+pub type Dupes = (Groups, Option<String>);
+
 /// A file to free: phone path, size, recorded SHA-256 and the original local backup path.
 pub type OnPhone = (String, u64, String, PathBuf);
 
@@ -28,7 +31,7 @@ pub type OnPhone = (String, u64, String, PathBuf);
 pub enum Done {
     /// A line saying how far it is.
     Status(String),
-    Dupes(Result<Groups, String>),
+    Dupes(Result<Dupes, String>),
     /// The phone checked, its files whose backup copy matches, and how many chosen files did not.
     Matched(String, Result<(Vec<OnPhone>, usize), String>),
     Text(Result<String, String>),

@@ -8,7 +8,8 @@ use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, set_password};
 use phone_backup::phone::LINE;
 use phone_backup::restore::{
-    SPACE_UNKNOWN, backup_files, has_personal, restore_apps, restore_files, restore_version,
+    SPACE_UNKNOWN, backup_files, backup_listing, has_personal, restore_apps, restore_files,
+    restore_version,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -292,6 +293,22 @@ fn a_protected_photo_is_offered_once_and_its_unfinished_copy_never() {
     let names: Vec<_> = files.iter().map(|f| plain_path(&f.0)).collect();
     assert_eq!(names, [r.join("files/DCIM/a.jpg")]);
     assert!(is_sealed(&files[0].0));
+}
+
+#[test]
+fn the_picker_list_says_what_it_could_not_read() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    // A sealed copy too short to be one: its size cannot be read.
+    put(&root, &[("files/DCIM/Camera/c.jpg.pbenc", "x")]);
+
+    let listing = backup_listing(&root, None).unwrap();
+
+    assert_eq!(listing.files.len(), 3);
+    assert_eq!(
+        listing.note().unwrap(),
+        "1 file or folder in the backup could not be read, so what it holds is left out."
+    );
 }
 
 #[cfg(unix)]

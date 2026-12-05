@@ -25,13 +25,17 @@ fn heic_until(
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let heic: Vec<PathBuf> = restore::backup_files(folder, None)?
+    let listing = restore::backup_listing(folder, None)?;
+    // What could not be read may hold HEIC photos too.
+    let left_out = listing.note().map(|n| format!(" {n}")).unwrap_or_default();
+    let heic: Vec<PathBuf> = listing
+        .files
         .into_iter()
         .map(|(p, ..)| p)
         .filter(|p| is_heic(folder, p))
         .collect();
     if heic.is_empty() {
-        return Ok("This backup has no HEIC photos.".into());
+        return Ok(format!("This backup has no HEIC photos.{left_out}"));
     }
     let targets = targets(folder, &heic);
     let (mut made, mut had, mut unread) = (0, 0, Vec::new());
@@ -90,6 +94,7 @@ fn heic_until(
             dst.display()
         ));
     }
+    msg += &left_out;
     if stop() {
         msg = format!("You stopped converting. {msg}");
     }

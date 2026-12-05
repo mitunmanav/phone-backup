@@ -246,7 +246,7 @@ impl App {
         }
         match done {
             tools::Done::Status(s) => self.tool_status = s,
-            tools::Done::Dupes(Ok(groups)) => self.show_dupes(groups),
+            tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
             | tools::Done::Matched(_, Err(e))
             | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),

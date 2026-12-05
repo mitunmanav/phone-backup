@@ -147,7 +147,7 @@ impl App {
                         at(r"Pictures\Telegram\IMG_1.jpg", 3_400_000),
                         at(r"Download\ünïcødé 日本 IMG_1.jpg", 3_400_000),
                     ],
-                ]);
+                ], None);
                 self.tool_msg = Some(("contacts", Ok("Merged 1,284 contacts into 1,190, saved as contacts-merged.vcf next to contacts.vcf. The original is unchanged.".into())));
                 self.free_pick = Some((self.backups[0].path.clone(), [root.join("x")].into()));
             }

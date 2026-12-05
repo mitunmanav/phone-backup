@@ -172,7 +172,10 @@ fn export_until(
         }
     }
 
-    let photos = photos::sort_photos(root, &out.join("photos"), report, stop);
+    let photos = photos::sort_photos(root, &out.join("photos"), report, stop).unwrap_or_else(|e| {
+        problems.push(format!("Photos and videos were not sorted: {e}"));
+        photos::Sorted::default()
+    });
     if stop() {
         return Err(format!(
             "You stopped the export. {} sorted so far are in the exports folder.",
@@ -183,6 +186,7 @@ fn export_until(
         made.push("photos and videos");
     }
     problems.extend(photos.problem());
+    problems.extend(photos.unread);
     said(root, &out, &made, &problems)
 }
 

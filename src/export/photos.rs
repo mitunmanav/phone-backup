@@ -31,6 +31,8 @@ pub(crate) struct Sorted {
     pub sorted: usize,
     /// Files that could not be copied, with why.
     pub failed: Vec<(PathBuf, String)>,
+    /// What could not be read in the backup, so was not sorted.
+    pub unread: Option<String>,
 }
 
 impl Sorted {
@@ -49,14 +51,20 @@ impl Sorted {
 /// own date, or else the date the phone gave the file. The backup's own files are only read:
 /// changing an exported copy never changes the backup. A copy already there from an earlier
 /// export is kept; a same-named file that is not this photo gets " (2)", " (3)"... instead.
+/// Err when the backup's files cannot be listed: that is not a backup without photos.
 pub(crate) fn sort_photos(
     root: &Path,
     to: &Path,
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
-) -> Sorted {
-    let all = restore::backup_files(root, None).unwrap_or_default();
-    let media: Vec<_> = all
+) -> Result<Sorted, String> {
+    let listing = match restore::backup_listing(root, None) {
+        Ok(listing) => listing,
+        Err(e) if restore::no_files_saved(&e) => restore::Listing::default(),
+        Err(e) => return Err(e),
+    };
+    let media: Vec<_> = listing
+        .files
         .iter()
         .filter(|(p, ..)| {
             let ext = extension(p);
@@ -65,7 +73,10 @@ pub(crate) fn sort_photos(
                 && !p.strip_prefix(root).unwrap_or(p).iter().any(|c| c.to_string_lossy().starts_with('.'))
         })
         .collect();
-    let mut done = Sorted::default();
+    let mut done = Sorted {
+        unread: listing.note(),
+        ..Sorted::default()
+    };
     let mut taken = HashSet::new();
     for (i, (path, size, mtime)) in media.iter().enumerate() {
         if stop() {
@@ -98,7 +109,7 @@ pub(crate) fn sort_photos(
         }
         done.sorted += 1;
     }
-    done
+    Ok(done)
 }
 
 /// The lowercase extension of a file's own name (a sealed file's name without `.pbenc`).
@@ -284,7 +295,7 @@ fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
 /// `sort_photos` for tests in other modules.
 #[cfg(test)]
 pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {
-    let done = sort_photos(root, to, &|_| {}, &|| false);
+    let done = sort_photos(root, to, &|_| {}, &|| false).unwrap();
     assert!(done.failed.is_empty(), "{:?}", done.failed);
 }
 
@@ -330,6 +341,28 @@ mod tests {
     }
 
     #[test]
+    fn photo_export_of_an_unreadable_backup_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("files/DCIM")).unwrap();
+        fs::write(root.path().join("files/DCIM/a.jpg"), "one").unwrap();
+        fs::write(root.path().join(crate::backup::RENAMED), [0xff]).unwrap();
+
+        let e = sort_photos(root.path(), &root.path().join("out"), &|_| {}, &never).unwrap_err();
+
+        assert!(e.contains(crate::backup::RENAMED), "{e}");
+    }
+
+    #[test]
+    fn a_backup_without_phone_files_has_no_photos_to_sort() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("data")).unwrap();
+
+        let done = sort_photos(root.path(), &root.path().join("out"), &|_| {}, &never).unwrap();
+
+        assert_eq!(done.sorted, 0);
+    }
+
+    #[test]
     fn sorts_photos_by_month_without_touching_the_backup() {
         let root = tempfile::tempdir().unwrap();
         let camera = root.path().join("files/DCIM/Camera");
@@ -345,7 +378,7 @@ mod tests {
         set_time(&pictures.join("A.JPG"), 1_768_478_400);
         let to = root.path().join("exports/photos");
 
-        let first = sort_photos(root.path(), &to, &|_| {}, &never);
+        let first = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(first.sorted, 2);
         assert_eq!(names_in(&to.join("2026/01")), ["A (2).JPG", "a.jpg"]);
@@ -360,9 +393,9 @@ mod tests {
         fs::write(camera.join("a.jpg"), "one").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_400);
         let to = root.path().join("exports/photos");
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
-        let again = sort_photos(root.path(), &to, &|_| {}, &never);
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(again.sorted, 1);
         assert_eq!(names_in(&to.join("2026/01")), ["a.jpg"]);
@@ -376,7 +409,7 @@ mod tests {
         fs::write(camera.join("a.jpg"), "one").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_400);
         let to = root.path().join("exports/photos");
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         let mut exported = fs::File::options()
             .append(true)
@@ -395,11 +428,11 @@ mod tests {
         fs::write(camera.join("a.jpg"), "one").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_400);
         let to = root.path().join("exports/photos");
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
         fs::write(camera.join("a.jpg"), "newer").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_500);
 
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         let month = to.join("2026/01");
         assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
@@ -417,13 +450,13 @@ mod tests {
         fs::write(files.join("DCIM/a.jpg"), "dcim").unwrap();
         set_time(&files.join("DCIM/a.jpg"), 1_768_478_400);
         let to = root.path().join("exports/photos");
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
         // Sorts before DCIM, so it is looked at first.
         fs::create_dir_all(files.join("Album")).unwrap();
         fs::write(files.join("Album/a.jpg"), "album").unwrap();
         set_time(&files.join("Album/a.jpg"), 1_768_478_400);
 
-        let again = sort_photos(root.path(), &to, &|_| {}, &never);
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         let month = to.join("2026/01");
         assert_eq!(again.sorted, 2);
@@ -443,7 +476,7 @@ mod tests {
         set_time(&camera.join("a.png"), 0);
         let to = root.path().join("exports/photos");
 
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(names_in(&to), ["Unknown date"]);
     }
@@ -457,7 +490,7 @@ mod tests {
         set_time(&camera.join("a.jpg"), 1_768_478_400);
         let to = root.path().join("exports/photos");
 
-        sort_photos(root.path(), &to, &|_| {}, &never);
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(names_in(&to.join("2019/05")), ["a.jpg"]);
     }
@@ -468,7 +501,7 @@ mod tests {
         fs::create_dir_all(root.path().join("files")).unwrap();
         fs::write(root.path().join("files/a.jpg"), "one").unwrap();
 
-        let done = sort_photos(root.path(), &root.path().join("out"), &|_| {}, &|| true);
+        let done = sort_photos(root.path(), &root.path().join("out"), &|_| {}, &|| true).unwrap();
 
         assert_eq!(done.sorted, 0);
         assert!(!root.path().join("out").exists());
@@ -486,7 +519,7 @@ mod tests {
         assert!(store::is_sealed(&sealed));
         let to = root.join("exports/photos");
 
-        let done = sort_photos(root, &to, &|_| {}, &never);
+        let done = sort_photos(root, &to, &|_| {}, &never).unwrap();
 
         assert!(done.failed.is_empty(), "{:?}", done.failed);
         let copy = fs::read(to.join("2020/02/a.jpg")).unwrap();
