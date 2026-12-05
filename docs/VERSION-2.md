@@ -51,6 +51,52 @@ Spec and acceptance tests: [plans/00-safety-fixes.md](plans/00-safety-fixes.md).
    phone, Version, Lock and unlock, Free up space. `docs/e2e-seed.sh` fills a test phone.
 4. Merge `version-2` into `main`. The Release workflow then publishes 2.0.0.
 
+## Fix batches 8 to 11
+
+Each line is one commit on this branch.
+
+Batch 8, archives and merging:
+
+- Saving as an archive keeps the old checksum of a plain file that changed since its backup.
+- An archive with a file named to land outside its folder is refused.
+- Opening an archive says how many files its checksums list that it does not hold.
+- An archive entry bigger than its stated size stops the unpack as a damaged archive.
+- Opening a protected archive says when its recovery key could not be made.
+- Merging reads the target's file again even when both backups list the same checksum.
+
+Batch 9, exports and tools:
+
+- Photo export tests make sure a damaged backup is a problem, never "no photos".
+- Exporting photos again compares contents before calling a photo already exported.
+- The duplicate search says how many files it could not read.
+- HEIC to JPG skips photos too large to convert safely and names them.
+- HEIC to JPG says how many JPGs were saved without the photo's date and location.
+
+Batch 10, CI and releases:
+
+- CI runs on every push to `version-2`, and its test build names its commit.
+- CI runs the library and scenario tests on Linux too.
+- Workflows pin every action to a commit and keep no token on disk.
+- Releases carry build proof that anyone can check with `gh attestation verify`.
+- CI checks dependencies for security advisories; a manual workflow fuzzes the phone-answer
+  parsers.
+- Phone tests run on Android emulators by hand and every week.
+
+Batch 11, file checks:
+
+- New setting, off by default: Check file contents (Choose files, under Checking). A backup
+  also copies a file that changed without a new size or date. File transfer mode downloads
+  each such file again and keeps it only if it changed.
+- WhatsApp's copies of sent media and the phone's own trash are now backed up.
+- New setting, on by default: Check files before restoring (Restore tab). A file that changed
+  on this computer since the backup is not put back, and the result says to run Verify.
+- New setting, on by default: Check restored files on the phone (Restore tab). The phone
+  hashes each copy, and one that arrived damaged is removed and counted as not copied.
+  A phone without `sha256sum` is checked by size only, and the result says so.
+
+Both restore settings apply to Transfer too. All three are saved with the other settings.
+Real-phone steps for batch 11 are 65 to 71 in [PHONE-CHECKLIST.md](PHONE-CHECKLIST.md).
+
 ## Checked on this branch
 
 On Linux: formatting and Clippy clean, 126 tests pass. Three tests fail on Linux and on

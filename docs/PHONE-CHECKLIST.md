@@ -205,3 +205,31 @@ step that does not match.
 63. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
 64. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.
+
+## File checks (version 2, batch 11)
+
+65. Back up the seeded phone, then change one file in place without changing its size or date:
+    `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
+    (it turns `c2` into `X2`). Back up again with Check file
+    contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
+    copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
+    off again and close and reopen the app: the setting stays off.
+66. Do step 65 again in File transfer mode (USB debugging off). Look for: with Check file
+    contents on, the backup takes about as long as reading every file, copies only the changed
+    file, and the history gets no copies of unchanged files.
+67. Send a photo in WhatsApp, delete a photo in the Gallery (so it sits in the phone's trash),
+    then back up. Look for: the backup holds `WhatsApp Images/Sent/...` and the `.trashed-`
+    file; thumbnails and `.cache` folders are still left out.
+68. Back up, then on the PC change the bytes of one backed-up photo, same size (open it in a
+    hex editor, change one byte), and restore to a phone without it. Look for: that photo is not
+    put back, and the result says 1 file changed on this computer since the backup and to run
+    Verify; every other file is copied. Untick Check files before restoring and restore again:
+    the changed photo now goes back.
+69. With `cargo phone`, run `restored_files_match_their_backup_hash`. Then restore a backup of
+    a few GB to a real phone with both restore checks on, and again with both off. Look for:
+    the test passes; both restores copy every file; the result never says "checked by size
+    only" on Android 7 or later; note how much slower the checked restore is.
+70. Restore to an Android 6 or older phone or emulator. Look for: the restore works, and if the
+    phone has no `sha256sum` the result says the copies were checked by size only.
+71. Untick both restore checks, close and reopen the app. Look for: both stay unticked, and a
+    phone move (Transfer) also skips both checks.
