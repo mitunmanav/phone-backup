@@ -408,7 +408,9 @@ pub fn unlock_with_recovery(root: &Path, text: &str) -> Result<(), String> {
 }
 
 /// Replaces the password of an unlocked backup. Only the small wrapped key changes: the data
-/// key stays, so an old copy of `encryption.json` still opens with the old password.
+/// key stays, so an old copy of `encryption.json` still opens with the old password, and that
+/// key opens files sealed after the change too. Removing the password and setting a new one
+/// makes a new key; the change dialog says so for when someone may know the old password.
 pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
     let (m, t, p) = settings();
     let salt: [u8; 16] = crypt::random();
@@ -568,6 +570,19 @@ mod tests {
         unlock(root, "new").unwrap();
         assert_eq!(key(root).unwrap().bytes(), data.bytes());
         assert_eq!(lock_of(root).unwrap().unwrap().scope, Scope::All);
+    }
+
+    #[test]
+    fn a_new_password_after_removing_the_old_one_uses_a_new_key() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "old", Scope::Data).unwrap();
+        let before = key(root).unwrap();
+        drop_password(root).unwrap();
+
+        set_password(root, "new", Scope::Data).unwrap();
+
+        assert_ne!(key(root).unwrap().bytes(), before.bytes());
     }
 
     #[test]

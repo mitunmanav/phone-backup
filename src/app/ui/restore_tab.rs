@@ -1634,7 +1634,10 @@ fn password_dialog(
                     error(ui, err);
                     checking(ui, t, busy);
                     ui.label(muted(
-                        "The files stay sealed with the same key; only the password that opens it changes, so this is quick.",
+                        "The files stay sealed with the same key; only the password that opens it changes, so this is quick. A copy of this backup made earlier still opens with the old password.",
+                    ));
+                    ui.label(muted(
+                        "If someone may know the old password, remove the password and set a new one instead: that makes a new key.",
                     ));
                 },
             )
