@@ -7,7 +7,7 @@ use crate::backup::{
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
 use crate::library::history::{HISTORY, runs};
-use crate::library::saved;
+use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
 use crate::store::{
     copy_plain, is_scratch_folder, is_sealed, plain_path, plain_sha256, plain_size, seal_in, stored,
@@ -18,6 +18,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Why a folder that looks like a backup but holds none of this app's files is not changed.
+const NOT_OURS: &str = "This folder has none of Phone Backup's own files, so it was left alone.";
+
 /// Gives a backup folder a new name in the same place. Returns its new path.
 pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
@@ -26,6 +29,9 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     }
     if safe_name(name) != name {
         return Err(r#"Windows does not allow that name. Leave out \ / : * ? " < > | and do not end it with a dot."#.into());
+    }
+    if !is_ours(path) {
+        return Err(NOT_OURS.into());
     }
     let new = path.with_file_name(name);
     if new.exists() {
@@ -43,6 +49,9 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     // Never anything but a backup, whatever the caller passes.
     if saved(path).is_none() {
         return Err("This folder is not a phone backup, so it was left alone.".into());
+    }
+    if !is_ours(path) {
+        return Err(NOT_OURS.into());
     }
     recycle(path)?;
     if path.exists() {
@@ -151,6 +160,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     }
     if from == into {
         return Err("Choose two different backups.".into());
+    }
+    if let Some(b) = [from, into].into_iter().find(|b| !is_ours(b)) {
+        return Err(format!(
+            "{} has none of Phone Backup's own files, so nothing was merged.",
+            b.display()
+        ));
     }
     for b in [from, into] {
         if locked(b) {
@@ -343,6 +358,10 @@ mod tests {
     use crate::store::{read_file, write_file};
 
     fn put(root: &Path, files: &[(&str, &str)]) {
+        fs::create_dir_all(root).unwrap();
+        if !root.join(REPORT).exists() {
+            fs::write(root.join(REPORT), "").unwrap();
+        }
         for (path, text) in files {
             let p = root.join(path);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -537,6 +556,7 @@ mod tests {
         for d in [&a, &b, &plain] {
             fs::create_dir_all(d.join("files")).unwrap();
             fs::create_dir_all(d.join("data")).unwrap();
+            fs::write(d.join(REPORT), "").unwrap();
         }
         set_password(&a, "a", Scope::Data).unwrap();
         set_password(&b, "b", Scope::Data).unwrap();

@@ -11,9 +11,9 @@ pub use history::{
 };
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
-use crate::backup::REPORT;
+use crate::backup::{CHECKSUMS, RENAMED, REPORT};
 use crate::disk::is_staging;
-use crate::password::has_password;
+use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,19 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
         .collect();
     found.sort_by_key(|s| s.age_days.unwrap_or(u64::MAX));
     found
+}
+
+/// True when `path` holds a file only this app writes at the top of a backup, or a run in its
+/// history. A folder of the user's own that merely has a `files` or `apps` folder has none, so
+/// deleting, renaming and merging leave it alone.
+pub(crate) fn is_ours(path: &Path) -> bool {
+    let own = [REPORT, "errors.log", CHECKSUMS, RENAMED, LOCK];
+    own.iter().any(|name| path.join(name).is_file())
+        || fs::read_dir(path.join(HISTORY))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|run| run.path().join(history::RUN).is_file())
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
@@ -97,6 +110,19 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_with_a_checksum_list_is_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("Pixel 8_A"), dir.path().join("Holiday"));
+        for d in [&ours, &theirs] {
+            fs::create_dir_all(d.join("files")).unwrap();
+        }
+        fs::write(ours.join(CHECKSUMS), "").unwrap();
+
+        assert!(is_ours(&ours));
+        assert!(!is_ours(&theirs));
+    }
 
     #[test]
     fn lists_saved_backups() {

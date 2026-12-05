@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 /// The folder inside a backup that holds older versions.
 pub const HISTORY: &str = "history";
 
-const RUN: &str = "run.json";
+pub(super) const RUN: &str = "run.json";
 
 /// A file a run replaced: its path inside the backup, and the size and SHA-256 of the copy
 /// that was replaced, which now lives in the run's history folder.

@@ -2,7 +2,7 @@
 
 use crate::common::{folder, put};
 use phone_backup::backup::{update_sums, verify};
-use phone_backup::library::{merge_backups, open_archive, save_archive};
+use phone_backup::library::{delete_backup, merge_backups, open_archive, save_archive};
 use phone_backup::password::{
     LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
 };
@@ -118,4 +118,25 @@ fn an_archive_opened_elsewhere_merges_back_as_already_there() {
 
     assert!(said.starts_with("Copied 0 files. 5 files were"), "{said}");
     assert!(verify(&root, &|_| {}).is_ok());
+}
+
+#[test]
+fn deleting_a_folder_that_only_looks_like_a_backup_is_refused() {
+    let dir = folder();
+    let mine = dir.path().join("My projects");
+    put(
+        &mine,
+        &[("files/plan.txt", "plan"), ("apps/notes.txt", "notes")],
+    );
+
+    let e = delete_backup(&mine).unwrap_err();
+
+    assert_eq!(
+        e,
+        "This folder has none of Phone Backup's own files, so it was left alone."
+    );
+    assert_eq!(
+        fs::read_to_string(mine.join("files/plan.txt")).unwrap(),
+        "plan"
+    );
 }
