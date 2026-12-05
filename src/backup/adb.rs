@@ -990,29 +990,42 @@ fn save_personal(
                     break;
                 }
             }
-            let mut texts = Vec::new();
-            if file == "contacts.txt" {
-                texts.push((dir.join("contacts.vcf"), vcard(&text)));
-            }
-            if let Some(json) = json {
-                texts.push((dir.join(file).with_extension("json"), json));
-            }
-            texts.push((dir.join(file), text));
-            for (path, text) in texts {
-                match keep_data(rec, &path, &text) {
-                    Ok(at) => out.written.push(at),
-                    Err(e) => {
-                        saved = false;
-                        out.notes.push(format!(
-                            "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
-                        ));
-                    }
-                }
+            if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), &mut out.written) {
+                saved = false;
+                out.notes.push(format!(
+                    "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
+                ));
             }
         }
         out.saved.push((label, saved));
     }
     out
+}
+
+/// Saves one kind of personal data in `dir`: the helper's JSON, then the text a restore reads,
+/// then for contacts the vCard people open or import. Stops at the first file that fails, so the
+/// vCard is never from a later backup than the text (a JSON that is, restore sees and leaves).
+/// Each file saved goes into `written`.
+fn write_kind(
+    rec: &Recorder,
+    dir: &Path,
+    file: &str,
+    text: &str,
+    json: Option<&str>,
+    written: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    if let Some(json) = json {
+        written.push(keep_data(
+            rec,
+            &dir.join(file).with_extension("json"),
+            json,
+        )?);
+    }
+    written.push(keep_data(rec, &dir.join(file), text)?);
+    if file == "contacts.txt" {
+        written.push(keep_data(rec, &dir.join("contacts.vcf"), &vcard(text))?);
+    }
+    Ok(())
 }
 
 /// Paths near Windows' 260-character limit, which adb.exe cannot write to. Windows counts
@@ -1493,6 +1506,23 @@ mod tests {
     /// PB_E2E_SERIAL (such as emulator-5554). They expect the files that docs/e2e-seed.sh puts in
     /// /sdcard/E2E and touch only that folder on the phone. They set Stop, so they run one at a
     /// time.
+    #[test]
+    fn the_contacts_card_is_not_written_when_the_text_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(data.join("contacts.txt")).unwrap();
+        let rec = Recorder::start(dir.path(), "test").unwrap();
+        let rows = "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann, data1=555\n";
+        let mut written = Vec::new();
+
+        let saved = write_kind(&rec, &data, "contacts.txt", rows, Some("[]"), &mut written);
+        rec.finish();
+
+        assert!(saved.is_err());
+        assert_eq!(written, [data.join("contacts.json")]);
+        assert!(!data.join("contacts.vcf").exists());
+    }
+
     #[test]
     fn rows_followed_by_a_provider_error_are_not_saved() {
         let said = "Row: 0 address=1, date=5, type=1, body=hi\n\n__pb_end=1\n";
