@@ -25,6 +25,12 @@ struct Scan {
     jobs: Vec<Job>,
     /// SD cards the phone lacks, each with how many files the backup holds for it.
     missing: Vec<(String, usize)>,
+    /// Storages saved in File transfer mode (`storage_<name>`) that cannot be put back, each
+    /// with how many files the backup holds for it: that mode does not say which SD card a
+    /// storage is, so only a phone with exactly one card can take them.
+    unplaced: Vec<(String, usize)>,
+    /// How many SD cards the phone has.
+    cards: usize,
     /// Phone paths from `renamed.txt` that are not safe to write to.
     unsafe_names: Vec<String>,
     /// Folders and files in the backup that could not be read.
@@ -57,12 +63,14 @@ fn mtime_of(path: &Path) -> i64 {
 }
 
 /// The files saved in a backup folder and the phone path each goes back to: `files` goes to
-/// /sdcard, `sdcard_<card>` to that SD card when the phone has it. `volumes` lists the phone's
-/// cards (`ls /storage`); None keeps every card.
+/// /sdcard, `sdcard_<card>` to that SD card when the phone has it, and `storage_<name>` (an SD
+/// card saved in File transfer mode) to the phone's SD card when it has exactly one. `volumes`
+/// lists the phone's cards (`ls /storage`); None keeps every card.
 fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     let folder = backup_root(folder);
     let mut out = Scan::default();
     let mut roots = Vec::new();
+    let mut transferred = Vec::new();
     for entry in fs::read_dir(folder)
         .map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
         .flatten()
@@ -80,9 +88,29 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 let held = walk(&entry.path(), app_folder).files.len();
                 out.missing.push((card.to_string(), held));
             }
+        } else if let Some(name) = name.strip_prefix("storage_") {
+            transferred.push((entry.path(), name.to_string()));
         }
     }
-    if roots.is_empty() && out.missing.is_empty() {
+    let cards: Option<Vec<&str>> = volumes.map(|v| {
+        v.split_whitespace()
+            .filter(|v| !["emulated", "self"].contains(v))
+            .collect()
+    });
+    out.cards = cards.as_ref().map_or(0, Vec::len);
+    // After the phone's own folders, so a file saved both ways goes back once, from them.
+    transferred.sort();
+    for (path, name) in transferred {
+        match cards.as_deref() {
+            Some([card]) => roots.push((path, format!("/storage/{card}"))),
+            None => roots.push((path, format!("/storage/{name}"))),
+            Some(_) => {
+                let held = walk(&path, app_folder).files.len();
+                out.unplaced.push((name, held));
+            }
+        }
+    }
+    if roots.is_empty() && out.missing.is_empty() && out.unplaced.is_empty() {
         return Err(format!(
             "{NO_FILES} Choose the phone's backup folder, the one that holds the files folder."
         ));
@@ -91,6 +119,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     // A list that cannot be read stops here: taken for an empty one, renamed files would go
     // back to the phone under their changed names, beside or instead of the real ones.
     let renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
+    let mut taken = HashSet::new();
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
@@ -114,6 +143,9 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 out.unsafe_names.push(remote);
                 continue;
             }
+            if !taken.insert(remote.clone()) {
+                continue;
+            }
             out.jobs.push(Job {
                 remote,
                 size: len,
@@ -127,8 +159,8 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
 }
 
 /// Files saved in a backup folder and the phone path each goes back to: `files` goes to
-/// /sdcard, `sdcard_<card>` to that SD card when the phone has it. Also returns the cards the
-/// phone lacks. App folders (Android/data, Android/obb) are left out: the apps own those, and so
+/// /sdcard, `sdcard_<card>` to that SD card when the phone has it, and an SD card saved in File
+/// transfer mode to the phone's only SD card. Also returns the cards the phone lacks. App folders (Android/data, Android/obb) are left out: the apps own those, and so
 /// are links, junctions and files whose phone name is not safe to write to.
 /// `volumes` lists the phone's cards (`ls /storage`); None keeps every card.
 pub fn saved_files(
@@ -277,6 +309,18 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
             or_list(&cards),
             files(held)
         ));
+    }
+    for (name, held) in &scan.unplaced {
+        said.push(match scan.cards {
+            0 => format!(
+                "This phone has no SD card, so the {} saved from {name} in File transfer mode cannot be restored.",
+                files(*held)
+            ),
+            _ => format!(
+                "This phone has more than one SD card, and File transfer mode does not say which one {name} was, so the {} saved from it cannot be restored.",
+                files(*held)
+            ),
+        });
     }
     said
 }
@@ -808,6 +852,59 @@ mod tests {
     }
 
     #[test]
+    fn sd_card_files_saved_over_file_transfer_go_to_the_phones_only_card() {
+        let dir = backup(&["files/DCIM/a.jpg", "storage_SD card/DCIM/b.jpg"]);
+
+        let (jobs, missing) = saved_files(dir.path(), Some("emulated self 1234-AB")).unwrap();
+
+        assert_eq!(
+            remotes(&jobs),
+            ["/sdcard/DCIM/a.jpg", "/storage/1234-AB/DCIM/b.jpg"]
+        );
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn sd_card_files_saved_over_file_transfer_are_named_when_the_phone_has_no_card() {
+        let dir = backup(&["files/DCIM/a.jpg", "storage_SD card/DCIM/b.jpg"]);
+
+        let scan = scan(dir.path(), Some("emulated self")).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/a.jpg"]);
+        assert_eq!(
+            left_out_lines(&scan, &[]),
+            [
+                "This phone has no SD card, so the 1 file saved from SD card in File transfer mode cannot be restored."
+            ]
+        );
+    }
+
+    #[test]
+    fn sd_card_files_saved_over_file_transfer_are_named_when_the_phone_has_two_cards() {
+        let dir = backup(&["storage_SD card/DCIM/b.jpg"]);
+
+        let scan = scan(dir.path(), Some("emulated self 1234-AB 5678-CD")).unwrap();
+
+        assert!(scan.jobs.is_empty());
+        assert_eq!(
+            left_out_lines(&scan, &[]),
+            [
+                "This phone has more than one SD card, and File transfer mode does not say which one SD card was, so the 1 file saved from it cannot be restored."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_file_saved_both_ways_goes_back_once() {
+        let dir = backup(&["sdcard_1234-AB/DCIM/b.jpg", "storage_SD card/DCIM/b.jpg"]);
+
+        let (jobs, _) = saved_files(dir.path(), Some("1234-AB")).unwrap();
+
+        assert_eq!(remotes(&jobs), ["/storage/1234-AB/DCIM/b.jpg"]);
+        assert!(jobs[0].local.starts_with(dir.path().join("sdcard_1234-AB")));
+    }
+
+    #[test]
     fn the_files_folder_itself_can_be_picked() {
         let dir = backup(&["files/DCIM/a.jpg", "sdcard_1234-AB/b.jpg"]);
         let (jobs, _) = saved_files(&dir.path().join("files"), Some("")).unwrap();
@@ -816,8 +913,8 @@ mod tests {
 
     #[test]
     fn the_picker_lists_files_of_every_card() {
-        let dir = backup(&["files/a.jpg", "sdcard_9999-ZZ/x"]);
-        assert_eq!(backup_files(dir.path(), None).unwrap().len(), 2);
+        let dir = backup(&["files/a.jpg", "sdcard_9999-ZZ/x", "storage_SD card/y"]);
+        assert_eq!(backup_files(dir.path(), None).unwrap().len(), 3);
     }
 
     #[test]

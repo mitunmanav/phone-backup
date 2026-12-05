@@ -64,49 +64,52 @@ step that does not match.
     phone's calendar.
 18. Restore files from a protected backup in batches. Look for: the restored files keep their
     dates on the phone.
-19. Restore apps to a phone that already has one of them. Look for: the one already there is
+19. Back up a phone with an SD card in File transfer mode, then restore that backup to it over
+    USB debugging. Look for: the SD card's files go back to the SD card; on a phone with no SD
+    card the result names them as not restored.
+20. Restore apps to a phone that already has one of them. Look for: the one already there is
     not replaced; the others install.
-20. Press Pause for over a minute during a restore of messages, then go on. Look for: the
+21. Press Pause for over a minute during a restore of messages, then go on. Look for: the
     restore carries on without losing the helper.
-21. Phone to phone with two phones (or the emulator on USB and TCP). Look for: only this run's
+22. Phone to phone with two phones (or the emulator on USB and TCP). Look for: only this run's
     files move; a safety backup of the second phone is made first.
 
 ## Tools and exports
 
-22. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
+23. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
     accepts, and the chosen files are deleted.
-23. Free up space, and change one chosen file on the phone between the check and the delete.
+24. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
-24. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+25. Unplug the phone while Free up space deletes. Look for: the result says the phone was
     disconnected and to choose the files again.
-25. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-26. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+26. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+27. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-27. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+28. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-28. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-29. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+29. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+30. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
 
 ## Window
 
-30. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+31. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-31. End the app with Task Manager during a restore, then start it again. Look for: temporary
+32. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-32. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+33. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-33. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-34. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+34. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+35. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-35. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-36. Open a big video from a locked backup on the Read page. Look for: the password is asked
+36. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+37. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-37. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+38. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-38. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-39. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+39. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+40. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

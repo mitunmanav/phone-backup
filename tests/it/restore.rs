@@ -2,7 +2,7 @@
 //! goes to a phone: protected backups, unfinished copies and links together.
 
 use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
-use phone_backup::backup::{Pick, adb_backup};
+use phone_backup::backup::{Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, set_password};
@@ -215,4 +215,28 @@ fn nothing_outside_the_backup_is_offered_through_a_link() {
     let apps = saved_apps(root.path()).unwrap();
     let packages: Vec<_> = apps.iter().map(|a| a.0.as_str()).collect();
     assert_eq!(packages, ["com.real"]);
+}
+
+#[test]
+fn a_file_transfer_backup_with_an_sd_card_lists_both_storages_for_restore() {
+    let dest = folder();
+    let root = dest.path();
+    let saved = ["files/DCIM/a.jpg", "storage_SD card/DCIM/b.jpg"];
+    put(root, &[(saved[0], "photo a"), (saved[1], "photo b")]);
+    let every: Vec<_> = saved.iter().map(|rel| root.join(rel)).collect();
+    update_sums(root, &[], &every, &quiet).unwrap();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/Music/song.mp3", "song");
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        phone.file("/sdcard/DCIM/a.jpg").as_deref(),
+        Some(&b"photo a"[..])
+    );
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/DCIM/b.jpg").as_deref(),
+        Some(&b"photo b"[..])
+    );
 }
