@@ -1,0 +1,90 @@
+# Testing
+
+Five commands, one per level. Each is a shortcut for `cargo test` with the right options,
+defined in `.cargo/config.toml`.
+
+| Command | Runs | Needs | When |
+|---|---|---|---|
+| `cargo quick` | unit tests inside `src/` (library and window program) | nothing; seconds | after every change |
+| `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone, well under a minute | before every commit |
+| `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::` and `speed::` | internet for the `online` tests | before a release |
+| `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand |
+| `cargo speed` | timing runs, printed | best with `--release` | when a change may be slow |
+
+Also before a commit: `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings`. On
+Linux, the Windows code is checked with
+`cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
+
+## Running one test
+
+Give part of its name after `--`:
+
+```sh
+cargo quick -- quotes_shell_paths
+cargo medium -- restore::a_version_restore
+cargo test --test it -- tools::            # every scenario of one feature
+```
+
+One phone test, by its full path (`cargo phone` itself runs them all):
+
+```sh
+PB_E2E_SERIAL=emulator-5554 cargo test -- --ignored --exact backup::adb::tests::on_phone::history_keeps_every_version
+```
+
+Add `--nocapture` after `--` to see what the test prints.
+
+## Where each kind of test goes
+
+| Kind | Where | Marked |
+|---|---|---|
+| Unit (quick): one function or one file | `#[cfg(test)] mod tests` at the end of the file it tests | nothing |
+| Scenario (medium): several parts on real folders, with the fake phone | `tests/it/<feature>.rs`, one file per feature folder of `src/`, listed in `tests/it/main.rs` | nothing |
+| Needs a real phone or emulator | `mod on_phone` inside the file's `mod tests` | `#[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]`, plus a numbered step in `docs/PHONE-CHECKLIST.md` |
+| Needs the internet | `mod online` inside `mod tests` | `#[ignore = "needs internet"]` |
+| Big files (over 4 GB) | `mod big` inside `mod tests` | `#[ignore = "big files: run with cargo full"]` |
+| Timing run | `mod speed` | `#[ignore = "timing run"]` |
+| Windows only | in the normal `mod tests` | `#[cfg(windows)]`; runs in quick on Windows |
+
+The Windows-only tests today: `library::manage::tests::deletes_only_the_chosen_backup`,
+`disk::tests::reads_free_space`, `phone::setup::tests::installs_adb_only_when_the_download_is_whole`.
+Windows CI runs them.
+
+The layout check (`tests/it/layout.rs`, part of medium) fails when a feature has no scenario
+file, an ignored test gives no reason, or a phone test is outside `on_phone`. Its message says
+what to fix.
+
+## The fake phone
+
+`tests/it/common/fake_phone.rs` holds `FakePhone`, a phone made of files in memory. It
+implements `phone_backup::phone::Device`, the trait the library uses for every phone, so a
+scenario passes `&phone` where the app passes an `AdbDevice`.
+
+```rust
+let phone = FakePhone::new();
+phone.put("/sdcard/DCIM/a.jpg", "photo");                 // dated TIME
+phone.put_at("/sdcard/DCIM/a.jpg", "edited", TIME + 60);  // changed later
+phone.add_app("com.example", &[("base.apk", "installer")]);
+phone.unplug_after_pulls(1);   // or stop_after_pulls(1), or unplug() now
+let root = back_up(&phone, dest.path());                  // common.rs: files only
+```
+
+It answers the shell lines backup, restore and Free up space send (listing, `stat`,
+`sha256sum`, the delete line, `rm`, `pm list packages`, ...), and records what the job did:
+`pulls()`, `pushed()`, `installed()`, `shell_lines()`, `file(path)`, `paths()`. A line it does
+not know prints nothing. The helper app (contacts, messages) is not faked: scenarios leave
+personal data out (`common::files_only()`).
+
+Unit tests inside `src/` cannot reach `tests/it/`; a file that needs a phone there keeps a tiny
+stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
+
+## Rules for every test
+
+- One behaviour per test. The name says it in plain words, as a snake_case sentence:
+  `a_restore_never_replaces_a_file_already_on_the_phone`.
+- Arrange, act, assert, with a blank line between; no comments that repeat the code.
+- Folders come from `tempfile::tempdir()` (`common::folder()` in scenarios), so they are
+  removed even when the test fails.
+- No sleeps, no real phone, no internet outside the marked groups.
+- Outside `on_phone`, no test sets the global Stop or Pause flag: tests run side by side. The
+  fake phone's `stop_after_pulls` stands in for Stop.
+- A password test calls `password::forget(root)` at the end.

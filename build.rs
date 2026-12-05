@@ -1,4 +1,4 @@
-//! Puts the helper APK where src/backup/helper.rs embeds it from. Without a built APK (no Android
+//! Puts the helper APK where src/phone/helper.rs embeds it from. Without a built APK (no Android
 //! tools on this computer) the file is empty: the app still builds, only the helper is missing.
 //! Also gives the exe its icon, the one Explorer and shortcuts show.
 

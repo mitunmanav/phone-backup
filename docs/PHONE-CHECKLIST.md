@@ -1,0 +1,108 @@
+# Real phone checklist
+
+What only a real phone, an emulator or Windows can show. Run it before a release, on a phone
+or emulator whose data you can lose, with the app built from the branch (`cargo build
+--release`, or the test build from a CI run). Each step says what to look for; write down any
+step that does not match.
+
+## Setting up
+
+1. Fill the phone with test data: `adb shell < docs/e2e-seed.sh`. It makes `/sdcard/E2E` with
+   awkward names, junk folders, 450 small files, a deep folder, a contact, a call, a calendar
+   event, a text and a picture message.
+2. For the phone-to-phone and unplug tests, also reach the same emulator over TCP:
+   `adb connect 127.0.0.1:5555` and tap Allow on its screen.
+3. Build the helper app once, so its tests can install it:
+   `companion\gradlew.bat -p companion assembleRelease`.
+
+## The automatic phone tests
+
+4. Run every `on_phone` test against an emulator:
+
+   ```powershell
+   $env:PB_E2E_SERIAL = "emulator-5554"
+   cargo phone
+   ```
+
+   On Linux or macOS: `PB_E2E_SERIAL=emulator-5554 cargo phone`. They run one at a time and
+   touch only `/sdcard/E2E`, a test contact, call and event, and the helper app. Look for: every
+   test passes. A real phone works too: use its serial from `adb devices`.
+
+## Backup
+
+5. Back up the seeded phone. While it runs, the backup folder holds
+   `.phone-backup-pulling.part`; afterwards it is gone. Look for: no `.part` file or folder
+   left anywhere in the backup, and no `.pulling` folder from an older test build.
+6. On Android 12 or later, back up with folders the phone refuses (`Android/data`). Look for:
+   the backup finishes, and the report does not call it incomplete for those folders.
+7. On a phone that does not list its apps to adb (seen on some locked phones), back up with
+   apps picked. Look for: the result says apps were not backed up this time.
+8. Connect a camera and the phone over MTP (File transfer). Look for: the backup uses the
+   phone, not the camera.
+9. Unplug during an MTP backup. Look for: the backup ends as failed, with no half files under
+   real names.
+10. Start a backup while adb's server is still starting (`adb kill-server` just before). Look
+    for: the backup waits for adb and goes on, or says why it could not.
+11. Back up to a FAT32 or exFAT USB drive, then again the next day, and across a
+    daylight-saving change. Look for: unchanged files are not copied again.
+12. Pair over Wi-Fi with the QR code. Look for: the phone appears and backs up.
+13. Lock the phone before the sizes are read. Look for: the app says why the sizes could not be
+    read.
+
+## Restore and phone to phone
+
+14. Restore contacts, calls and the calendar. Look for: the helper proves itself before the PC
+    trusts it, and a second restore adds nothing.
+15. Restore messages. Look for: adding messages is refused until Phone Backup Helper is the
+    default SMS app; tapping "Don't allow" on the phone is reported in words; the old messages
+    app is offered back at the end.
+16. Restore a calendar event that has no end. Look for: it is added once and shows in the
+    phone's calendar.
+17. Restore files from a protected backup in batches. Look for: the restored files keep their
+    dates on the phone.
+18. Restore apps to a phone that already has one of them. Look for: the one already there is
+    not replaced; the others install.
+19. Press Pause for over a minute during a restore of messages, then go on. Look for: the
+    restore carries on without losing the helper.
+20. Phone to phone with two phones (or the emulator on USB and TCP). Look for: only this run's
+    files move; a safety backup of the second phone is made first.
+
+## Tools and exports
+
+21. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
+    accepts, and the chosen files are deleted.
+22. Free up space, and change one chosen file on the phone between the check and the delete.
+    Look for: that file stays on the phone and the result says so.
+23. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+    disconnected and to choose the files again.
+24. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+25. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+    shows and controls the phone finds it.
+
+## Passwords and saved backups
+
+26. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+    sealed, then plain again, and Verify passes both times.
+27. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+28. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+    the right file times.
+
+## Window
+
+29. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+    asks first, and "Close anyway" closes it.
+30. End the app with Task Manager during a restore, then start it again. Look for: temporary
+    copies from the crashed run are cleaned up.
+31. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+    until the tool ends.
+32. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+33. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+    phone's backup still finishes, and the failing one is named.
+34. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+35. Open a big video from a locked backup on the Read page. Look for: the password is asked
+    for, and the video opens.
+36. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+    the app says why not.
+37. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+38. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+    and the job runs once the password is entered.
