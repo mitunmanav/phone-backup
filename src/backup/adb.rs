@@ -1,7 +1,7 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sums, read_sums, rel, save_renamed,
+    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sums, read_sums, rel, save_renamed, unhashed,
     update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
@@ -528,8 +528,10 @@ pub fn adb_backup_run(
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
-    if let Err(e) = copy.save_sums_known(&root, &written, &known, report) {
-        problems.push(sums_lost(&e));
+    match copy.save_sums_known(&root, &written, &known, report) {
+        Ok(0) => {}
+        Ok(n) => problems.push(unhashed(n)),
+        Err(e) => problems.push(sums_lost(&e)),
     }
     if stopped() {
         return Err(STOPPED.into());
@@ -748,7 +750,7 @@ impl Copied {
         written: &[PathBuf],
         known: &[PathBuf],
         report: &dyn Fn(Msg),
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<usize> {
         let mut fresh: Vec<PathBuf> = self.arrived.iter().map(|j| j.local.clone()).collect();
         fresh.extend(written.iter().cloned());
         let mut known = known.to_vec();

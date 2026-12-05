@@ -124,14 +124,15 @@ pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
 
 /// Drops the sums of `fresh` files (just rewritten) and of files gone from the folder, then
 /// hashes each `known` file that has no sum. Old sums of untouched files are kept, so a later
-/// backup hashes only what it copied. A checksum file that cannot be read is an error and is
-/// left as it is; a failed write leaves the old file whole.
+/// backup hashes only what it copied. Returns how many files could not be read to hash, Stop
+/// aside: they have no sum until a later backup reads them. A checksum file that cannot be
+/// read is an error and is left as it is; a failed write leaves the old file whole.
 pub fn update_sums(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     report: &dyn Fn(Msg),
-) -> io::Result<()> {
+) -> io::Result<usize> {
     update_sums_with(root, fresh, known, HashMap::new(), report)
 }
 
@@ -141,9 +142,21 @@ pub(crate) fn update_sums_with(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
-    mut ready: HashMap<PathBuf, String>,
+    ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
-) -> io::Result<()> {
+) -> io::Result<usize> {
+    update_sums_by(root, fresh, known, ready, &sha256, report)
+}
+
+/// `update_sums_with`, with `hash` making each new sum.
+fn update_sums_by(
+    root: &Path,
+    fresh: &[PathBuf],
+    known: &[PathBuf],
+    mut ready: HashMap<PathBuf, String>,
+    hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
+    report: &dyn Fn(Msg),
+) -> io::Result<usize> {
     let old = load_sums(root)?;
     let mut sums = old.clone();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
@@ -172,31 +185,45 @@ pub(crate) fn update_sums_with(
         }
     }
     let mut said = usize::MAX;
-    let hashed = par_map(
-        &todo,
-        // A file that failed to copy is not there to hash; it gets its sum next time.
-        |p| (!stopped()).then(|| sha256(p).ok()).flatten(),
-        &mut |n| {
-            // Many files: say how far it got, a few times a second at most.
-            if todo.len() > 100 && n / 100 != said / 100 {
-                said = n;
-                report(Msg::Status(format!(
-                    "Saving checksums: {} of {}…",
-                    count(n),
-                    files(todo.len())
-                )));
-            }
-        },
-    );
+    // None when Stop left the file unread, Err when it could not be read.
+    let hashed = par_map(&todo, |p| (!stopped()).then(|| hash(p)), &mut |n| {
+        // Many files: say how far it got, a few times a second at most.
+        if todo.len() > 100 && n / 100 != said / 100 {
+            said = n;
+            report(Msg::Status(format!(
+                "Saving checksums: {} of {}…",
+                count(n),
+                files(todo.len())
+            )));
+        }
+    });
+    let mut unread = 0;
     for (p, sum) in todo.iter().zip(hashed) {
-        if let Some(sum) = sum {
-            sums.insert(rel(root, p), sum);
+        match sum {
+            Some(Ok(sum)) => {
+                sums.insert(rel(root, p), sum);
+            }
+            Some(Err(_)) => unread += 1,
+            None => {}
         }
     }
-    if sums == old {
-        return Ok(());
+    if sums != old {
+        write_sums(root, &sums)?;
     }
-    write_sums(root, &sums)
+    Ok(unread)
+}
+
+/// The problem note for `n` files that got no checksum because they could not be read.
+pub fn unhashed(n: usize) -> String {
+    let (them, their) = if n == 1 {
+        ("it", "its")
+    } else {
+        ("them", "their")
+    };
+    format!(
+        "{} could not be read to save {their} checksum, so a restore leaves {them} out until the next backup. Close any program using {them}, then back up again.",
+        files(n)
+    )
 }
 
 /// Saves the backup's checksums whole: a failed write leaves the old file as it was.
@@ -631,6 +658,28 @@ mod tests {
         let sums = read_sums(dir.path());
         assert_eq!(sums["files/a.jpg"], earlier);
         assert_eq!(sums["files/b.jpg"], sha256(&b).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_hashed_is_counted() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "xyz")]);
+        let (a, b) = (
+            dir.path().join("files/a.jpg"),
+            dir.path().join("files/b.jpg"),
+        );
+        let locked = |p: &Path| match p.ends_with("b.jpg") {
+            true => Err(io::ErrorKind::PermissionDenied.into()),
+            false => sha256(p),
+        };
+
+        let unread =
+            update_sums_by(dir.path(), &[], &[a, b], HashMap::new(), &locked, &quiet).unwrap();
+
+        assert_eq!(unread, 1);
+        assert_eq!(
+            read_sums(dir.path()).keys().collect::<Vec<_>>(),
+            ["files/a.jpg"]
+        );
     }
 
     #[test]

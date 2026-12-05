@@ -1,7 +1,7 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, read_sums, save_renamed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed, read_sums, save_renamed, unhashed, update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, system_time, times_differ};
@@ -116,8 +116,10 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
-    if let Err(e) = update_sums(&root, &w.copied, &known, report) {
-        problems.push(sums_lost(&e));
+    match update_sums(&root, &w.copied, &known, report) {
+        Ok(0) => {}
+        Ok(n) => problems.push(unhashed(n)),
+        Err(e) => problems.push(sums_lost(&e)),
     }
     walked?;
     if stopped() {

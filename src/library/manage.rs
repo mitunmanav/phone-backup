@@ -2,7 +2,7 @@
 
 use crate::backup::{
     CHECKSUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed, load_sums, rel, sums_lost,
-    update_sums,
+    unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
@@ -352,8 +352,10 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             " The list of renamed files could not be saved ({e}), so a restore may use the Windows names."
         );
     }
-    if let Err(e) = sums {
-        msg += &format!(" {}", sums_lost(&e));
+    match sums {
+        Ok(0) => {}
+        Ok(n) => msg += &format!(" {}", unhashed(n)),
+        Err(e) => msg += &format!(" {}", sums_lost(&e)),
     }
     Ok(msg)
 }

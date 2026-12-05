@@ -463,3 +463,30 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
     assert_eq!(s.root, root);
     assert!(s.notes.is_empty(), "{:?}", s.notes);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_backup_with_an_unhashable_file_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    fs::remove_file(root.join(CHECKSUMS)).unwrap();
+    let photo = root.join("files/DCIM/a.jpg");
+    fs::set_permissions(&photo, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&photo).is_ok() {
+        eprintln!("this user reads any file: nothing checked");
+        return;
+    }
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(
+        s.problems
+            .iter()
+            .any(|p| p.starts_with("1 file could not be read to save its checksum")),
+        "{:?}",
+        s.problems
+    );
+}
