@@ -505,6 +505,31 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     }
 }
 
+/// How many saved contacts the phone already has, but with fewer details: a phone contact
+/// covers each (see `missing`), yet none that does holds all its other details, such as an
+/// address, a company, a note or a birthday. Restore leaves those contacts as they are.
+pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
+    let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
+    for c in on_phone.iter().map(Contact::of) {
+        by_name.entry(c.name.clone()).or_default().push(c);
+    }
+    let mut seen = HashSet::new();
+    saved
+        .iter()
+        .map(Contact::of)
+        .filter(|c| seen.insert(c.clone()))
+        .filter(|c| {
+            let covering: Vec<&Contact> = by_name
+                .get(&c.name)
+                .into_iter()
+                .flatten()
+                .filter(|p| p.covers(c))
+                .collect();
+            !covering.is_empty() && !covering.iter().any(|p| p.others.is_superset(&c.others))
+        })
+        .count()
+}
+
 /// The keys a phone item can be matched by: its own, and for an event also the key without its
 /// length, which a saved event that lacks its length goes by.
 fn phone_keys(kind: &str, item: &Value) -> Vec<String> {
@@ -749,6 +774,26 @@ mod tests {
             list(json!([{"contact_id":"5","mimetype":NOTE,"data1":"gate code"}])),
         );
         assert_eq!(missing("contacts", &saved, &phone).1.len(), 1);
+    }
+
+    #[test]
+    fn a_covered_contact_with_more_details_is_counted() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"display_name":"Ann","data1":"555"},
+            {"contact_id":"1","mimetype":POSTAL,"display_name":"Ann","data1":"1 High St"},
+            {"contact_id":"2","mimetype":PHONE,"display_name":"Bo","data1":"777"},
+        ])));
+        let phone = as_saved(
+            "contacts",
+            list(json!([
+                {"contact_id":"5","mimetype":PHONE,"display_name":"Ann","data1":"555"},
+                {"contact_id":"6","mimetype":PHONE,"display_name":"Bo","data1":"777"},
+            ])),
+        );
+
+        let fewer = more_details(&saved, &phone);
+
+        assert_eq!(fewer, 1);
     }
 
     #[test]

@@ -9,7 +9,8 @@ use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::{self, Failure, Helper};
 use crate::restore::items::{
-    as_saved, attachments, data_file, data_path, has_rows, missing, saved_items, unsendable,
+    as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
+    unsendable,
 };
 use crate::restore::scratch::Scratch;
 use crate::store::{is_sealed, plain_path, root_of};
@@ -229,6 +230,8 @@ pub(crate) fn restore_personal(
     };
     let mut todo = Vec::new();
     let mut asked_permissions = false;
+    // Contacts the phone has with fewer details than the backup; they are not changed.
+    let mut fewer = 0;
     for (kind, name, saved) in &items {
         report(Msg::Status(format!(
             "Checking {} on the phone…",
@@ -248,13 +251,16 @@ pub(crate) fn restore_personal(
             }
         };
         let (count, new) = missing(kind, saved, &on_phone);
+        if *kind == "contacts" {
+            fewer = more_details(saved, &on_phone);
+        }
         // Picture messages whose pictures were not saved cannot come back.
         let (lost, new): (Vec<&Value>, Vec<&Value>) =
             new.into_iter().partition(|i| i["lost"] == true);
         todo.push((*kind, *name, count, new, lost.len()));
     }
     if check {
-        for (_, name, saved, new, lost) in &todo {
+        for (kind, name, saved, new, lost) in &todo {
             let mut l = line(name, *saved, new.len() + lost, 0, 0, Said::Check);
             if *lost > 0 {
                 l += &format!(
@@ -263,6 +269,9 @@ pub(crate) fn restore_personal(
                 );
             }
             said.push(l);
+            if *kind == "contacts" {
+                said.extend(fewer_details(fewer, true));
+            }
         }
         let adds = |kinds: &[&str]| {
             todo.iter()
@@ -282,6 +291,9 @@ pub(crate) fn restore_personal(
         for (kind, name, saved, new, lost) in &todo {
             if new.is_empty() {
                 said.push(line(name, *saved, *lost, 0, *lost, Said::Done));
+                if *kind == "contacts" {
+                    said.extend(fewer_details(fewer, false));
+                }
                 failed_all += lost;
                 continue;
             }
@@ -320,6 +332,9 @@ pub(crate) fn restore_personal(
                     Said::Unconfirmed
                 },
             ));
+            if *kind == "contacts" {
+                said.extend(fewer_details(fewer, false));
+            }
             match end {
                 Some(Ok(note)) => said.push(note),
                 Some(Err(e)) => {
@@ -348,6 +363,26 @@ pub(crate) fn restore_personal(
         Ok(()) => Ok((said.join("\n"), failed_all)),
         Err(e) => Err(said.into_iter().chain([e]).collect::<Vec<_>>().join("\n")),
     }
+}
+
+/// What a check or a restore says of `n` contacts already on the phone that lack details the
+/// backup has: they are left as they are, not changed.
+fn fewer_details(n: usize, check: bool) -> Option<String> {
+    let left = match (n == 1, check) {
+        (true, true) => "a restore leaves it as it is",
+        (true, false) => "it was left as it is",
+        (false, true) => "a restore leaves them as they are",
+        (false, false) => "they were left as they are",
+    };
+    let (contacts, have) = if n == 1 {
+        ("contact", "has")
+    } else {
+        ("contacts", "have")
+    };
+    (n > 0).then(|| format!(
+        "{} {contacts} already on the phone {have} details in the backup that the phone lacks, such as an address or company; {left}.",
+        count(n)
+    ))
 }
 
 /// What a check says after its lines, given which of the helper's kinds it would add items to.
@@ -709,6 +744,18 @@ mod tests {
     fn a_lost_or_stopped_helper_ends_the_restore() {
         assert_eq!(refused("Contacts", &Failure::Lost), None);
         assert_eq!(refused("Contacts", &Failure::Stopped), None);
+    }
+
+    #[test]
+    fn the_restore_names_contacts_left_with_fewer_details() {
+        let said = fewer_details(2, false);
+
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "2 contacts already on the phone have details in the backup that the phone lacks, such as an address or company; they were left as they are."
+            )
+        );
     }
 
     #[test]
