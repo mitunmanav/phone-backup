@@ -93,8 +93,9 @@ step that does not match.
 25. Restore files from a protected backup in batches. Look for: the restored files keep their
     dates on the phone.
 26. Back up a phone with an SD card in File transfer mode, then restore that backup to it over
-    USB debugging. Look for: the SD card's files go back to the SD card; on a phone with no SD
-    card the result names them as not restored.
+    USB debugging. Look for: the backup's `files` folder holds the phone's own storage and a
+    `storage_` folder the card, even on a phone that lists the card first; the SD card's files
+    go back to the SD card; on a phone with no SD card the result names them as not restored.
 27. Restore apps to a phone that already has one of them. Look for: the one already there is
     not replaced; the others install.
 28. Press Pause for over a minute during a restore of messages, then go on. Look for: the

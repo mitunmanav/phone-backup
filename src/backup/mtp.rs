@@ -15,7 +15,7 @@ use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
-use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage};
+use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageType};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -210,16 +210,17 @@ async fn walk(
             phone(e)
         }
     })?;
+    let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
+    let main = main_storage(&types);
     for (n, storage) in storages.iter().enumerate() {
-        // The first storage is the phone's own: the same folder an ADB backup uses. Two cards
-        // with the same name would share one folder and skip each other's files.
-        let top = match n {
-            0 => "files".to_string(),
-            _ => {
-                let desc = safe_name(&storage.info().description);
-                let dir = unclashed(&mut seen, Path::new(&format!("storage_{desc}")));
-                dir.to_string_lossy().into_owned()
-            }
+        // The phone's own storage goes in the same folder an ADB backup uses. Two cards with the
+        // same name would share one folder and skip each other's files.
+        let top = if n == main {
+            "files".to_string()
+        } else {
+            let desc = safe_name(&storage.info().description);
+            let dir = unclashed(&mut seen, Path::new(&format!("storage_{desc}")));
+            dir.to_string_lossy().into_owned()
         };
         w.tops.push(top.clone());
         // The folder's path inside the storage goes along, for the folder and type choices.
@@ -269,9 +270,10 @@ async fn walk(
                 }
                 // Every listed file is named, picked or not, so each keeps its path.
                 let own = format!("{top}/{path}");
-                let local = match n {
-                    0 => names.claim(&format!("/sdcard/{path}"), &own, &natural(&top, &path)),
-                    _ => cards.claim(&own, &own, &natural(&top, &path)),
+                let local = if n == main {
+                    names.claim(&format!("/sdcard/{path}"), &own, &natural(&top, &path))
+                } else {
+                    cards.claim(&own, &own, &natural(&top, &path))
                 };
                 if !pick.wants(&path, obj.size) {
                     continue;
@@ -317,6 +319,16 @@ async fn walk(
         }
     }
     Ok(())
+}
+
+/// Which of the phone's storages, by their `types`, is its own (the one an ADB backup reads as
+/// /sdcard): the first that is not removable. Some phones and drivers list an SD card first.
+/// The first storage when none says what it is.
+fn main_storage(types: &[StorageType]) -> usize {
+    types
+        .iter()
+        .position(|t| matches!(t, StorageType::FixedRam | StorageType::FixedRom))
+        .unwrap_or(0)
 }
 
 /// Why a download did not take its place.
@@ -642,6 +654,21 @@ mod tests {
         let devices = [(CANON, "camera")];
 
         assert_eq!(only_phone(&devices, |d| d.0).err(), Some(NO_PHONE));
+    }
+
+    #[test]
+    fn a_removable_storage_listed_first_never_becomes_the_files_folder() {
+        let types = [StorageType::RemovableRam, StorageType::FixedRam];
+
+        assert_eq!(main_storage(&types), 1);
+    }
+
+    #[test]
+    fn with_no_type_given_the_first_storage_is_the_phones_own() {
+        let types = [StorageType::Undefined, StorageType::Undefined];
+
+        assert_eq!(main_storage(&types), 0);
+        assert_eq!(main_storage(&[]), 0);
     }
 
     #[test]
