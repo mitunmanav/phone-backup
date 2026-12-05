@@ -68,14 +68,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
     let mut disk = Disk::read(&root);
-    // Left by an older version that crashed mid-download; only this app names files so.
-    disk.files.retain(|p, _| {
-        let partial = p.to_string_lossy().ends_with(OLD_PART);
-        if partial {
-            let _ = fs::remove_file(p);
-        }
-        !partial
-    });
+    set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
 
@@ -127,6 +120,16 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     write_report(&s, &w.copied, held_files(&sums));
     Ok(s)
+}
+
+/// Moves files whose name ends in `.part-download` into this run's history. An older version
+/// left such files when it crashed mid-download, but a phone file can carry the name too, so
+/// none is deleted: a real one is copied again this run, and the old copy stays in history.
+fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
+    disk.files.retain(|p, _| {
+        let partial = p.to_string_lossy().ends_with(OLD_PART);
+        !(partial && rec.keep_old(p).is_ok())
+    });
 }
 
 /// The phone side failed, so the advice is about the phone.
@@ -556,6 +559,27 @@ mod tests {
                 "{phone} {backup} {phone_time:?} {backup_time:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_old_part_download_file_is_moved_into_history_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let partial = root.join("files").join("notes.part-download");
+        fs::create_dir_all(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, "only copy").unwrap();
+        let mut disk = Disk::read(root);
+
+        {
+            let rec = Recorder::named(root, "r1", 1);
+            set_aside_old_partials(&mut disk, &rec);
+            rec.finish();
+        }
+
+        let kept = root.join("history/r1/files/notes.part-download");
+        assert!(!partial.exists());
+        assert_eq!(fs::read_to_string(kept).unwrap(), "only copy");
+        assert!(!disk.files.contains_key(&partial));
     }
 
     #[test]
