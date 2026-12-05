@@ -10,5 +10,5 @@ mod transfer;
 
 pub use apps::{restore_apps, saved_apps};
 pub use files::{FLAGS, backup_files, flags, restore_files, restore_version, saved_files};
-pub use personal::{PERSONAL, has_personal};
+pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
 pub use transfer::{transfer_check, transfer_now};

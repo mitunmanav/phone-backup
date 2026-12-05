@@ -839,7 +839,15 @@ impl App {
                 ("Choose a backup to restore".into(), String::new())
             }
             Phase::Idle if plan.is_none() => ("Pick something to restore".into(), String::new()),
-            Phase::Idle if checked => ("Ready to restore".into(), "Nothing changes yet.".into()),
+            Phase::Idle if checked => (
+                "Ready to restore".into(),
+                match self.preview_for(plan.as_ref()) {
+                    Some(Ok(said)) if said.contains(restore::PICTURE_MESSAGES) => {
+                        "Picture messages sent to you during it may not arrive.".into()
+                    }
+                    _ => "Nothing changes yet.".into(),
+                },
+            ),
             Phase::Idle => (
                 "Ready to check".into(),
                 "Changes nothing on the phone.".into(),

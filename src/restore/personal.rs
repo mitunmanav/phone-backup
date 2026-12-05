@@ -15,12 +15,17 @@ use crate::store::{is_sealed, plain_path, root_of};
 use crate::words::{count, were};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// What can come back, in the order the Restore page shows it.
 pub const PERSONAL: [&str; 4] = ["Contacts", "Call history", "Calendar", "Messages"];
+
+/// What a messages restore warns of first: while the helper is the phone's messages app, Android
+/// hands it the picture messages that arrive, and it cannot keep them.
+pub const PICTURE_MESSAGES: &str = "Picture messages sent to you in those minutes may not arrive: if one is missing, ask the sender to send it again.";
 
 /// The helper's kinds, each with its line's name and which of `PERSONAL` it belongs to.
 const KINDS: [(&str, &str, usize); 5] = [
@@ -241,14 +246,7 @@ pub(crate) fn restore_personal(
             todo.iter()
                 .any(|(k, _, _, new, _)| kinds.contains(k) && !new.is_empty())
         };
-        if adds(&["calendar"]) {
-            said.push(
-                "Events go into a new calendar on the phone, \"Restored by Phone Backup\".".into(),
-            );
-        }
-        if adds(&["sms", "mms"]) {
-            said.push("For messages, the phone asks to make Phone Backup Helper its messages app for a few minutes. You switch back at the end.".into());
-        }
+        said.extend(check_notes(&adds));
         return Ok((said.join("\n"), 0));
     }
 
@@ -257,50 +255,53 @@ pub(crate) fn restore_personal(
     // The messages app before the helper was asked to take over, once it was asked.
     let mut previous: Option<Previous> = None;
     let mut result = Ok(());
-    for (kind, name, saved, new, lost) in &todo {
-        if new.is_empty() {
-            said.push(line(name, *saved, *lost, 0, *lost, false));
-            failed_all += lost;
-            continue;
-        }
-        if matches!(*kind, "sms" | "mms")
-            && previous.is_none()
-            && let Err(e) = take_sms_role(&helper, phone, report, &mut previous)
-        {
-            result = Err(e);
-            break;
-        }
-        report(Msg::Status(format!("Adding {}…", name.to_lowercase())));
-        let mut adding = Adding {
-            device,
-            folder,
-            version,
-            helper: &helper,
-            kind,
-            name,
-            report,
-            total,
-            done: &mut done,
-        };
-        let (added, failed, end) = adding.all(new);
-        failed_all += failed + lost;
-        said.push(line(
-            name,
-            *saved,
-            new.len() + lost,
-            added,
-            failed + lost,
-            false,
-        ));
-        match end {
-            Some(Ok(note)) => said.push(note),
-            Some(Err(e)) => {
+    // A panic still gives the messages app back below, then goes on.
+    let adding_all = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        for (kind, name, saved, new, lost) in &todo {
+            if new.is_empty() {
+                said.push(line(name, *saved, *lost, 0, *lost, false));
+                failed_all += lost;
+                continue;
+            }
+            if matches!(*kind, "sms" | "mms")
+                && previous.is_none()
+                && let Err(e) = take_sms_role(&helper, phone, report, &mut previous)
+            {
                 result = Err(e);
                 break;
             }
-            None => {}
+            report(Msg::Status(format!("Adding {}…", name.to_lowercase())));
+            let mut adding = Adding {
+                device,
+                folder,
+                version,
+                helper: &helper,
+                kind,
+                name,
+                report,
+                total,
+                done: &mut done,
+            };
+            let (added, failed, end) = adding.all(new);
+            failed_all += failed + lost;
+            said.push(line(
+                name,
+                *saved,
+                new.len() + lost,
+                added,
+                failed + lost,
+                false,
+            ));
+            match end {
+                Some(Ok(note)) => said.push(note),
+                Some(Err(e)) => {
+                    result = Err(e);
+                    break;
+                }
+                None => {}
+            }
         }
-    }
+    }));
     report(Msg::Progress {
         done,
         total,
@@ -312,10 +313,27 @@ pub(crate) fn restore_personal(
     {
         said.push(note);
     }
+    if let Err(panic) = adding_all {
+        std::panic::resume_unwind(panic);
+    }
     match result {
         Ok(()) => Ok((said.join("\n"), failed_all)),
         Err(e) => Err(said.into_iter().chain([e]).collect::<Vec<_>>().join("\n")),
     }
+}
+
+/// What a check says after its lines, given which of the helper's kinds it would add items to.
+fn check_notes(adds: &dyn Fn(&[&str]) -> bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    if adds(&["calendar"]) {
+        notes.push(
+            "Events go into a new calendar on the phone, \"Restored by Phone Backup\".".into(),
+        );
+    }
+    if adds(&["sms", "mms"]) {
+        notes.push(format!("For messages, the phone asks to make Phone Backup Helper its messages app for a few minutes. You switch back at the end. {PICTURE_MESSAGES}"));
+    }
+    notes
 }
 
 /// Adding the new items of one kind, in batches.
@@ -578,6 +596,18 @@ mod tests {
             line("Contacts", 5, 0, 0, 0, false),
             "Contacts: added 0 of 5. 5 were already on the phone."
         );
+    }
+
+    #[test]
+    fn messages_restore_warns_about_picture_messages_first() {
+        let messages = check_notes(&|kinds| kinds.contains(&"sms"));
+        let contacts_only = check_notes(&|_| false);
+
+        assert!(
+            messages.iter().any(|n| n.contains(PICTURE_MESSAGES)),
+            "{messages:?}"
+        );
+        assert!(contacts_only.is_empty());
     }
 
     #[test]
