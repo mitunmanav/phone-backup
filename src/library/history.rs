@@ -12,6 +12,7 @@ use crate::words::{count, files};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -19,6 +20,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const HISTORY: &str = "history";
 
 pub(super) const RUN: &str = "run.json";
+
+/// Beside `run.json` while a run goes on: one line per copy kept and per file added, each on
+/// the drive before the backup goes on, so a kill or a power cut between two saves of
+/// `run.json` loses none. Removed once `run.json` holds it all.
+const LOG: &str = "run.log";
 
 /// A file a run replaced: its path inside the backup, and the size and SHA-256 of the copy
 /// that was replaced, which now lives in the run's history folder.
@@ -172,33 +178,78 @@ pub fn runs(root: &Path) -> Vec<Run> {
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let dir = e.path();
-            fs::read_to_string(dir.join(RUN))
-                .ok()
-                .and_then(|t| Run::from_json(&name, &t))
-                .unwrap_or_else(|| Run {
-                    when: fs::metadata(&dir)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64),
-                    replaced: kept_in(&dir)
-                        .into_iter()
-                        .map(|(path, size)| Replaced {
-                            path,
-                            size,
-                            sum: None,
-                        })
-                        .collect(),
-                    name,
-                    ..Run::default()
-                })
-        })
+        .map(|e| read_run(e.file_name().to_string_lossy().into_owned(), &e.path()))
         .collect();
     in_order(&mut runs);
     runs
+}
+
+/// One run from its folder: `run.json`, with what its `run.log` adds, and every copy in the
+/// folder that neither lists counted as replaced, its checksum unknown. A run stopped by a
+/// crash or a power cut so still links each copy it kept to its version.
+fn read_run(name: String, dir: &Path) -> Run {
+    let mut run = fs::read_to_string(dir.join(RUN))
+        .ok()
+        .and_then(|t| Run::from_json(&name, &t))
+        .unwrap_or_else(|| Run {
+            when: fs::metadata(dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64),
+            name,
+            ..Run::default()
+        });
+    add_logged(&mut run, dir);
+    let listed: HashSet<String> = run
+        .replaced
+        .iter()
+        .map(|r| plain_rel(&r.path).to_string())
+        .collect();
+    for (path, size) in kept_in(dir) {
+        if !listed.contains(plain_rel(&path)) {
+            run.replaced.push(Replaced {
+                path,
+                size,
+                sum: None,
+            });
+        }
+    }
+    run
+}
+
+/// Adds the lines of the run's `run.log` that `run` does not list. A copy the log names but
+/// that is not in the folder was never made: the run ended before it.
+fn add_logged(run: &mut Run, dir: &Path) {
+    let Ok(text) = fs::read_to_string(dir.join(LOG)) else {
+        return;
+    };
+    let mut added: HashSet<String> = run.added.iter().map(|(p, _)| p.clone()).collect();
+    let mut replaced: HashSet<String> = run.replaced.iter().map(|r| r.path.clone()).collect();
+    // A line cut short by a power cut does not read, and is left out.
+    for v in text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    {
+        let path =
+            |e: &serde_json::Value| e["path"].as_str().filter(|p| inside(p)).map(String::from);
+        if let Some(path) = path(&v["added"]) {
+            if added.insert(path.clone()) {
+                run.added
+                    .push((path, v["added"]["size"].as_u64().unwrap_or(0)));
+            }
+        } else if let Some(path) = path(&v["replaced"])
+            && fs::symlink_metadata(dir.join(&path)).is_ok()
+            && replaced.insert(path.clone())
+        {
+            let e = &v["replaced"];
+            run.replaced.push(Replaced {
+                path,
+                size: e["size"].as_u64().unwrap_or(0),
+                sum: e["sha256"].as_str().map(str::to_string),
+            });
+        }
+    }
 }
 
 /// Sorts runs oldest first. The clock places them; runs that recorded their place (`seq`) then
@@ -217,12 +268,12 @@ fn in_order(runs: &mut [Run]) {
     }
 }
 
-/// Every file under a run's folder but `run.json`, as (path inside it with `/`, size).
+/// Every file under a run's folder but its record, as (path inside it with `/`, size).
 fn kept_in(dir: &Path) -> Vec<(String, u64)> {
-    walk(dir, |rel| rel == RUN)
+    walk(dir, |_| false)
         .files
         .into_iter()
-        .filter(|f| f.rel != RUN)
+        .filter(|f| f.rel != RUN && f.rel != LOG)
         .map(|f| (f.rel, f.len))
         .collect()
 }
@@ -328,18 +379,21 @@ pub fn rename_in_runs(
         if run != before {
             write_whole(&dir.join(RUN), run.to_json().as_bytes())
                 .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
+            // Its lines are in run.json now, under the new names.
+            let _ = fs::remove_file(dir.join(LOG));
         }
     }
     Ok(())
 }
 
-/// How often a run's record is saved while it goes on, so a crash or a power cut loses at most
-/// this much of its list of new files.
+/// How often a run's whole record is saved while it goes on. Between saves, each change is in
+/// the run's log.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 
-/// Records one run while it happens. Its `run.json` is saved soon after the first change, then
-/// at most every [`SAVE_EVERY`], and once more when it is dropped, so a stopped, failed or
-/// crashed run still lists the copies it moved aside and the files it added.
+/// Records one run while it happens. Each copy kept and each file added goes into the run's
+/// log on the drive as it happens; `run.json` is saved soon after the first change, then at
+/// most every [`SAVE_EVERY`], and once more when the run ends, so a stopped, failed, crashed or
+/// powered-off run still lists the copies it moved aside and the files it added.
 pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
@@ -350,6 +404,12 @@ pub struct Recorder {
     seal: Option<(crypt::Key, Scope)>,
     /// When `run.json` was last saved, if it was.
     saved: Cell<Option<Instant>>,
+    /// The run's log, once open.
+    log: RefCell<Option<fs::File>>,
+    /// Why the record could not be saved, the first time it could not.
+    failed: RefCell<Option<String>>,
+    /// The last save is done.
+    ended: Cell<bool>,
 }
 
 impl Recorder {
@@ -388,6 +448,9 @@ impl Recorder {
                 ..Run::default()
             }),
             saved: Cell::new(None),
+            log: RefCell::new(None),
+            failed: RefCell::new(None),
+            ended: Cell::new(false),
         })
     }
 
@@ -412,13 +475,14 @@ impl Recorder {
         path: &Path,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let Some((key, to, meta)) = self.place_in_history(path)? else {
+        let Some((kept, to, meta)) = self.place_in_history(path)? else {
             return Ok(());
         };
+        self.log_replaced(&kept);
         if link(path, &to).is_err() {
             copy_with_time(path, &to, &meta)?;
         }
-        self.note_replaced(key, meta.len());
+        self.note_replaced(kept);
         Ok(())
     }
 
@@ -426,25 +490,26 @@ impl Recorder {
     /// latest folder. Same disk, so instant. Fails, leaving the file where it is, when it
     /// cannot be moved.
     pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
-        let Some((key, to, meta)) = self.place_in_history(path)? else {
+        let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
             return match fs::metadata(path) {
                 Ok(_) => fs::remove_file(path),
                 Err(_) => Ok(()),
             };
         };
+        self.log_replaced(&kept);
         fs::rename(path, &to)?;
-        self.note_replaced(key, meta.len());
+        self.note_replaced(kept);
         Ok(())
     }
 
-    /// The path inside the backup, the place in this run's history and the metadata of the
-    /// copy at `path`. None when there is no such file, or this run already kept a copy of
-    /// it: a file replaced twice in one run keeps the copy from before the run.
+    /// The copy at `path` as this run keeps it, its place in this run's history and its
+    /// metadata. None when there is no such file, or this run already kept a copy of it: a
+    /// file replaced twice in one run keeps the copy from before the run.
     fn place_in_history(
         &self,
         path: &Path,
-    ) -> std::io::Result<Option<(String, PathBuf, fs::Metadata)>> {
+    ) -> std::io::Result<Option<(Replaced, PathBuf, fs::Metadata)>> {
         let Ok(meta) = fs::metadata(path) else {
             return Ok(None);
         };
@@ -456,17 +521,25 @@ impl Recorder {
         if to.exists() {
             return Ok(None);
         }
-        Ok(Some((key, to, meta)))
+        let kept = Replaced {
+            sum: self.sums.get(&key).cloned(),
+            path: key,
+            size: meta.len(),
+        };
+        Ok(Some((kept, to, meta)))
     }
 
-    fn note_replaced(&self, key: String, size: u64) {
-        let sum = self.sums.get(&key).cloned();
-        self.run.borrow_mut().replaced.push(Replaced {
-            path: key,
-            size,
-            sum,
-        });
+    fn note_replaced(&self, kept: Replaced) {
+        self.run.borrow_mut().replaced.push(kept);
         self.save_soon();
+    }
+
+    /// Logs a copy before it is made, so it is linked to this run even if the app ends the
+    /// next moment. A logged copy that was never made is not listed.
+    fn log_replaced(&self, kept: &Replaced) {
+        self.log(serde_json::json!({
+            "replaced": { "path": kept.path, "size": kept.size, "sha256": kept.sum }
+        }));
     }
 
     /// The key to seal the file at `path` with, when the backup's password protects it.
@@ -475,12 +548,11 @@ impl Recorder {
         protects(*scope, &rel(&self.root, path)).then_some(key)
     }
 
-    /// Notes a file that is new in the backup.
+    /// Notes a file that is new in the backup, once it is there.
     pub(crate) fn added(&self, path: &Path, size: u64) {
-        self.run
-            .borrow_mut()
-            .added
-            .push((rel(&self.root, path), size));
+        let path = rel(&self.root, path);
+        self.log(serde_json::json!({ "added": { "path": path, "size": size } }));
+        self.run.borrow_mut().added.push((path, size));
         self.save_soon();
     }
 
@@ -497,30 +569,61 @@ impl Recorder {
         self.run.borrow_mut().phone_times = true;
     }
 
-    /// The run ended as asked.
-    pub(crate) fn finish(self) {
+    /// The run ended as asked. Saves its record; returns a problem note for the backup when
+    /// the record could not be saved at some point of the run.
+    pub(crate) fn finish(self) -> Option<String> {
         self.run.borrow_mut().finished = true;
+        self.save_last();
+        self.failed.borrow_mut().take()
+    }
+
+    /// Appends one line to the run's log, written in one go and synced to the drive before
+    /// the backup goes on, so a power cut right after still finds it.
+    fn log(&self, line: serde_json::Value) {
+        let mut log = self.log.borrow_mut();
+        let written = (|| {
+            if log.is_none() {
+                fs::create_dir_all(&self.dir)?;
+                *log = Some(
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.dir.join(LOG))?,
+                );
+            }
+            let Some(file) = log.as_mut() else {
+                return Ok(());
+            };
+            file.write_all(format!("{line}\n").as_bytes())?;
+            file.sync_data()
+        })();
+        if let Err(e) = written {
+            self.failed_with(&e);
+        }
     }
 
     /// Saves `run.json` when it was never saved, or not for [`SAVE_EVERY`].
     fn save_soon(&self) {
         let due = self.saved.get().is_none_or(|t| t.elapsed() >= SAVE_EVERY);
         if due {
-            self.save(&self.run.borrow());
+            if let Err(e) = self.save(&self.run.borrow()) {
+                self.failed_with(&e);
+            }
             self.saved.set(Some(Instant::now()));
         }
     }
 
-    fn save(&self, run: &Run) {
-        if fs::create_dir_all(&self.dir).is_ok() {
-            let _ = write_whole(&self.dir.join(RUN), run.to_json().as_bytes());
-        }
+    fn save(&self, run: &Run) -> std::io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        write_whole(&self.dir.join(RUN), run.to_json().as_bytes())
     }
-}
 
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        let run = self.run.get_mut();
+    /// The last save of the run's record, once: then its log is no longer needed.
+    fn save_last(&self) {
+        if self.ended.replace(true) {
+            return;
+        }
+        let mut run = self.run.borrow_mut();
         let empty = run.added.is_empty() && run.replaced.is_empty() && run.gone.is_empty();
         // A run that did nothing before it stopped is not a version worth listing.
         if (empty && !run.finished) || !self.root.is_dir() {
@@ -529,8 +632,32 @@ impl Drop for Recorder {
         run.added.sort();
         run.replaced.sort_by(|a, b| a.path.cmp(&b.path));
         run.gone.sort();
-        let run = run.clone();
-        self.save(&run);
+        match self.save(&run) {
+            Ok(()) => {
+                // Closed first: Windows does not delete a file that is open.
+                self.log.borrow_mut().take();
+                let _ = fs::remove_file(self.dir.join(LOG));
+            }
+            Err(e) => self.failed_with(&e),
+        }
+    }
+
+    fn failed_with(&self, e: &std::io::Error) {
+        let mut failed = self.failed.borrow_mut();
+        if failed.is_none() {
+            *failed = Some(format!(
+                "The record of this backup's changes could not be saved in {} ({e}), so restoring an earlier version may give some newer files.",
+                Path::new(HISTORY)
+                    .join(self.dir.file_name().unwrap_or_default())
+                    .display()
+            ));
+        }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.save_last();
     }
 }
 
@@ -959,6 +1086,115 @@ mod tests {
 
         assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), None);
         assert!(!runs(root)[1].finished);
+    }
+
+    #[test]
+    fn a_run_killed_before_its_save_still_links_its_old_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(
+            root,
+            "r1",
+            1,
+            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+        );
+        let (a, b) = (root.join("files/a.txt"), root.join("files/b.txt"));
+        let rec = Recorder::named(root, "r2", 2);
+        rec.keep_old(&b).unwrap();
+        replace(&b, "bea");
+        rec.keep_old(&a).unwrap();
+        replace(&a, "two");
+
+        std::mem::forget(rec);
+
+        let r2 = &runs(root)[1];
+        let kept = r2
+            .replaced
+            .iter()
+            .find(|r| r.path == "files/a.txt")
+            .unwrap();
+        assert_eq!(kept.sum.as_deref(), Some(sha256_text("one").as_str()));
+        let old = file_as_of(root, Some("r1"), "files/a.txt").unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "one");
+    }
+
+    #[test]
+    fn an_older_version_skips_a_file_added_just_before_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let rec = Recorder::named(root, "r2", 2);
+        let a = root.join("files/a.txt");
+        rec.keep_old(&a).unwrap();
+        replace(&a, "two");
+        let new = root.join("files/new.txt");
+        fs::write(&new, "new").unwrap();
+        rec.added(&new, 3);
+
+        std::mem::forget(rec);
+
+        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), None);
+    }
+
+    #[test]
+    fn a_copy_its_record_does_not_list_still_counts_as_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(
+            root,
+            "r1",
+            1,
+            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+        );
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::rename(
+            root.join("files/b.txt"),
+            root.join("history/r2/files/b.txt"),
+        )
+        .unwrap();
+
+        let r2 = &runs(root)[1];
+
+        assert_eq!(r2.replaced.len(), 2);
+        assert_eq!(r2.replaced[1].path, "files/b.txt");
+        assert_eq!(r2.replaced[1].sum, None);
+    }
+
+    #[test]
+    fn a_failed_history_save_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+        fs::create_dir_all(root.join("history")).unwrap();
+        fs::write(
+            root.join("history/r1"),
+            "a file where the run's folder goes",
+        )
+        .unwrap();
+        fs::write(root.join("files/a.txt"), "one").unwrap();
+        rec.added(&root.join("files/a.txt"), 3);
+
+        let said = rec.finish();
+
+        assert!(
+            said.as_deref().is_some_and(
+                |s| s.starts_with("The record of this backup's changes could not be saved")
+            ),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_finished_run_leaves_no_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+
+        assert!(!root.join("history/r2").join(LOG).exists());
+        assert!(root.join("history/r2").join(RUN).exists());
     }
 
     #[test]

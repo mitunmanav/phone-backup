@@ -133,7 +133,7 @@ fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Co
             }
         }
         if let Some(rec) = history {
-            rec.finish();
+            out.failed.extend(rec.finish());
         }
         if out.moved == moved_before || stopped() {
             break;

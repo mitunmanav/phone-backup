@@ -548,7 +548,7 @@ pub fn adb_backup_run(
     let sums = read_sums(&root);
     let everything: HashSet<PathBuf> = listed.into_iter().collect();
     rec.gone(gone_from(&root, &sums, &tops, &everything));
-    rec.finish();
+    problems.extend(rec.finish());
 
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
     let s = Summary {

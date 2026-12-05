@@ -1,11 +1,14 @@
 //! Saved backups as a whole: passwords, archives and merging working together on real folders.
 
-use crate::common::{folder, put};
+use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
 use phone_backup::backup::{update_sums, verify};
-use phone_backup::library::{delete_backup, merge_backups, open_archive, save_archive};
+use phone_backup::library::{
+    HISTORY, delete_backup, merge_backups, open_archive, runs, save_archive,
+};
 use phone_backup::password::{
     LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
 };
+use phone_backup::restore::restore_version;
 use phone_backup::store::read_text;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -168,5 +171,47 @@ fn verify_after_a_kill_before_checksums_were_saved_names_only_the_new_files() {
     assert!(
         !said.contains(".phone-backup-") && !said.contains("a.jpg"),
         "{said}"
+    );
+}
+
+#[test]
+fn restoring_an_old_version_after_a_crash_gives_the_old_file() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let [first, second] = &runs(&root)[..] else {
+        panic!("two runs");
+    };
+    // As saved before the old copy was moved aside, when the app was then killed.
+    let record = format!(
+        r#"{{"version": 1, "seq": {}, "started": {}}}"#,
+        second.seq, second.when
+    );
+    fs::write(
+        root.join(HISTORY).join(&second.name).join("run.json"),
+        record,
+    )
+    .unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first.name),
+        false,
+        &|_| {},
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/Documents/notes.txt").as_deref(),
+        Some(&b"notes"[..])
     );
 }

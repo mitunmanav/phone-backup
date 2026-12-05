@@ -140,7 +140,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     if exact || (everything && w.undated == 0) {
         rec.phone_times();
     }
-    rec.finish();
+    problems.extend(rec.finish());
     let s = Summary {
         name,
         root,
