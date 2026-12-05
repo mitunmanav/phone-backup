@@ -54,21 +54,66 @@ struct Listing {
     /// False when some folder could not be read for another reason than being an app's private
     /// folder: then a file missing from `rows` may still be on the phone.
     complete: bool,
+    /// Files whose name has a line break: the backup's lists keep one file a line, so they are
+    /// not backed up, and named.
+    broken_names: Vec<String>,
 }
 
-/// Lists every file under `root` with its size and time, then the exit code. Errors go into the
-/// listing too, so a folder that could not be read is seen.
+/// Starts and ends the names with a line break that `listing_command` prints, each ending in a
+/// NUL byte.
+const NAMES: &str = "__pb_names_start";
+const NAMES_END: &str = "__pb_names_end";
+
+/// Lists every file under `root` with its size and time, then the exit code, then the names
+/// that hold a line break (LF or CR), which split their line of the listing. Errors go into
+/// the listing too, so a folder that could not be read is seen.
 fn listing_command(root: &str) -> String {
+    let root = sh_quote(root);
     format!(
-        "find {}/ -type f -exec stat -c '%s %Y %n' {{}} + 2>&1; echo {END}$?",
-        sh_quote(root)
+        r#"find {root}/ -type f -exec stat -c '%s %Y %n' {{}} + 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -name "*$nl*" -o -name "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
+}
+
+/// What `listing_command` printed, split into the listing and the names with a line break, the
+/// lines those names made taken out of the listing; None when it was cut short.
+fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
+    let (listed, rest) = out.split_once(NAMES)?;
+    let (names, _) = rest.rsplit_once(NAMES_END)?;
+    let names = names
+        .strip_prefix("\r\n")
+        .or_else(|| names.strip_prefix('\n'))
+        .unwrap_or(names);
+    let names: Vec<String> = names
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .collect();
+    let mut listed = listed.to_string();
+    for name in &names {
+        // Its line is `<size> <time> <name>`, with the name's line breaks in it.
+        let mut from = 0;
+        while let Some(at) = listed[from..].find(&format!(" {name}")).map(|i| i + from) {
+            let end = at + 1 + name.len();
+            let start = listed[..at].rfind('\n').map_or(0, |i| i + 1);
+            let numbers = listed[start..at]
+                .split_once(' ')
+                .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<i64>().is_ok());
+            let whole = matches!(listed[end..].chars().next(), None | Some('\n' | '\r'));
+            if numbers && whole {
+                listed.replace_range(start..end, "");
+                break;
+            }
+            from = end;
+        }
+    }
+    Some((listed, names))
 }
 
 /// Reads what `listing_command` printed; None when it was cut short. "Permission denied" is
 /// how Android keeps apps' private folders shut and does not make a listing incomplete; any
 /// other folder refused does.
 fn parse_listing(out: &str) -> Option<Listing> {
+    let (out, broken_names) = without_broken_names(out)?;
     let (mut rows, mut code, mut denied, mut failed) = (Vec::new(), None, false, false);
     for line in out.lines().map(|l| l.trim_end_matches('\r')) {
         if let Some(rc) = line.strip_prefix(END) {
@@ -84,13 +129,21 @@ fn parse_listing(out: &str) -> Option<Listing> {
                 failed = true;
             }
         }
-        // shortcut: a line of a file name with a newline in it is skipped; rare, would need find -print0.
     }
     let code = code?;
     Some(Listing {
         rows,
         complete: !failed && (code == 0 || denied),
+        broken_names: broken_names.into_iter().filter(|n| !is_junk(n)).collect(),
     })
+}
+
+/// The line for a phone file whose name has a line break, shown as ⏎.
+fn not_backed_up(name: &str) -> String {
+    let shown = name.replace("\r\n", "⏎").replace(['\n', '\r'], "⏎");
+    format!(
+        "{shown} was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
+    )
 }
 
 /// True for a "Permission denied" line of `find` or `stat` about an app's private folder
@@ -470,6 +523,8 @@ fn plan_storage(
     } else if !plan.problems.iter().any(|n| n == PARTLY_READ) {
         plan.problems.push(PARTLY_READ.into());
     }
+    plan.problems
+        .extend(list.broken_names.iter().map(|n| not_backed_up(n)));
     let prefix = format!("{remote_root}/");
     let mut rows = list.rows;
     // The same order on every run, so new clashes are numbered the same way.
@@ -804,10 +859,22 @@ mod tests {
         (size, 1_700_000_000, path.to_string())
     }
 
+    /// What `listing_command` prints for `listed`, with `names` (each ending in NUL) after it.
+    fn printed(listed: &str, names: &str) -> String {
+        format!("{listed}{NAMES}\n{names}{NAMES_END}\n")
+    }
+
     #[test]
     fn a_listing_without_its_end_line_was_cut_short() {
-        assert_eq!(parse_listing("5 1700000000 /sdcard/a.jpg\n"), None);
+        assert_eq!(
+            parse_listing(&printed("5 1700000000 /sdcard/a.jpg\n", "")),
+            None
+        );
         assert_eq!(parse_listing(""), None);
+        assert_eq!(
+            parse_listing("5 1700000000 /sdcard/a.jpg\n__pb_end=0\n"),
+            None
+        );
     }
 
     #[test]
@@ -816,10 +883,11 @@ mod tests {
         let want = Listing {
             rows: vec![row(5, "/sdcard/a.jpg")],
             complete: true,
+            broken_names: Vec::new(),
         };
-        assert_eq!(parse_listing(out), Some(want));
+        assert_eq!(parse_listing(&printed(out, "")), Some(want));
         assert_eq!(
-            parse_listing("__pb_end=0\n").map(|l| l.complete),
+            parse_listing(&printed("__pb_end=0\n", "")).map(|l| l.complete),
             Some(true)
         );
     }
@@ -827,7 +895,10 @@ mod tests {
     #[test]
     fn app_folders_kept_shut_do_not_make_a_listing_incomplete() {
         let out = "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Android/data/com.x': Permission denied\n__pb_end=1\n";
-        assert_eq!(parse_listing(out).map(|l| l.complete), Some(true));
+        assert_eq!(
+            parse_listing(&printed(out, "")).map(|l| l.complete),
+            Some(true)
+        );
     }
 
     #[test]
@@ -835,7 +906,10 @@ mod tests {
         let out =
             "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Private': Permission denied\n__pb_end=1\n";
 
-        assert_eq!(parse_listing(out).map(|l| l.complete), Some(false));
+        assert_eq!(
+            parse_listing(&printed(out, "")).map(|l| l.complete),
+            Some(false)
+        );
     }
 
     #[test]
@@ -861,7 +935,11 @@ mod tests {
             "5 1700000000 /sdcard/a.jpg\n__pb_end=1\n",
         ];
         for out in cases {
-            assert_eq!(parse_listing(out).map(|l| l.complete), Some(false), "{out}");
+            assert_eq!(
+                parse_listing(&printed(out, "")).map(|l| l.complete),
+                Some(false),
+                "{out}"
+            );
         }
     }
 
@@ -882,6 +960,35 @@ mod tests {
             ("/storage/1234-AB".into(), "sdcard_1234-AB".into())
         );
         assert!(checked);
+    }
+
+    #[test]
+    fn a_file_name_with_a_line_break_is_named_as_not_backed_up() {
+        let out = printed(
+            "5 1700000000 /sdcard/a.jpg\n7 1700000000 /sdcard/odd\nname.jpg\n__pb_end=0\n",
+            "/sdcard/odd\nname.jpg\0",
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(list.broken_names, ["/sdcard/odd\nname.jpg"]);
+        assert_eq!(
+            not_backed_up(&list.broken_names[0]),
+            "/sdcard/odd⏎name.jpg was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
+        );
+    }
+
+    #[test]
+    fn parts_of_a_name_with_a_line_break_never_become_files() {
+        let out = printed(
+            "5 1700000000 /sdcard/a\n7 1700000000 /sdcard/a\n9 9 /sdcard/b\r\n__pb_end=0\n",
+            "/sdcard/a\n9 9 /sdcard/b\r\0",
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(list.rows, [(5, 1_700_000_000, "/sdcard/a".to_string())]);
+        assert!(list.complete);
     }
 
     #[test]

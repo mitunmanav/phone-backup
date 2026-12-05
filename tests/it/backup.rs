@@ -327,3 +327,21 @@ fn a_half_copy_a_killed_run_left_is_removed_by_the_next_backup() {
     assert!(!half.exists());
     assert!(root.join("files/DCIM/a.jpg.part").exists());
 }
+
+#[test]
+fn a_file_named_with_a_line_break_is_named_and_the_rest_is_saved() {
+    let phone = phone_with_photos();
+    phone.put("/sdcard/DCIM/Camera/a.jpg\nb.jpg", "odd");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!(s.copied, 3);
+    assert_eq!(
+        s.problems,
+        [
+            "/sdcard/DCIM/Camera/a.jpg⏎b.jpg was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
+        ]
+    );
+}

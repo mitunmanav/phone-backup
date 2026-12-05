@@ -360,17 +360,26 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     let under = |root: &str| format!("{}/", root.trim_end_matches('/'));
     if line.starts_with("find ") && line.contains("-exec stat") {
         let root = under(arg(1));
+        // Then the names with a line break, each ending in NUL.
+        let names = |out: String| -> String {
+            let broken: String = s
+                .files
+                .keys()
+                .filter(|p| p.starts_with(&root) && p.contains(['\n', '\r']))
+                .map(|p| format!("{p}\0"))
+                .collect();
+            format!("{out}__pb_names_start\n{broken}__pb_names_end\n")
+        };
         if s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
-            return format!("find: '{root}': Input/output error\n__pb_end=1\n");
+            return names(format!("find: '{root}': Input/output error\n__pb_end=1\n"));
         }
-        let mut out: String = s
+        let out: String = s
             .files
             .iter()
             .filter(|(p, _)| p.starts_with(&root))
             .map(|(p, (b, t))| format!("{} {t} {p}\n", b.len()))
             .collect();
-        out += "__pb_end=0\n";
-        return out;
+        return names(out + "__pb_end=0\n");
     }
     if line.starts_with("find ") {
         let root = under(arg(1));
