@@ -882,6 +882,61 @@ struct Personal {
     stop: Option<&'static str>,
 }
 
+/// Each kind of personal data: its name, its file in `data`, and how `content query` lists it.
+const QUERIES: [(&str, &str, &str); 5] = [
+    (
+        "Contacts",
+        "contacts.txt",
+        "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
+    ),
+    (
+        "Call history",
+        "call_log.txt",
+        "content query --uri content://call_log/calls --projection number:name:date:duration:type",
+    ),
+    (
+        "Messages",
+        "sms.txt",
+        "content query --uri content://sms --projection address:date:type:body",
+    ),
+    (
+        "Calendar",
+        "calendar.txt",
+        "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
+    ),
+    // Senders live under each message (mms/<id>/addr), so one loop on the phone reads them all.
+    (
+        "Picture messages",
+        "mms.txt",
+        "content query --uri content://mms --projection _id:date:msg_box:sub; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type; done",
+    ),
+];
+
+/// The start of the last line [`ended`] prints: `0` follows when the phone printed no error.
+const DATA_END: &str = "__pb_end=";
+
+/// `query`, ending with a line that says whether the phone printed an error. `content` ends
+/// well even when its provider fails partway, and its error text never reaches this computer,
+/// so the phone looks at that text itself.
+pub(crate) fn ended(query: &str) -> String {
+    format!(
+        "{{ e=$( {{ {query}; }} 2>&1 >&3 ); }} 3>&1; echo; case \"$e\" in *Exception*|*Error*) echo {DATA_END}1;; *) echo {DATA_END}0;; esac"
+    )
+}
+
+/// What a line made by [`ended`] printed before its end line, exactly as the query alone would
+/// have; None when that line is missing (the answer was cut short) or says the phone printed an
+/// error.
+pub(crate) fn complete(said: &str) -> Option<&str> {
+    let (body, last) = said.trim_end_matches(['\r', '\n']).rsplit_once('\n')?;
+    (last.trim_end() == format!("{DATA_END}0")).then(|| body.strip_suffix('\r').unwrap_or(body))
+}
+
+/// True for a whole answer of `content query`: rows, or none.
+fn listed(text: &str) -> bool {
+    text.starts_with("Row:") || text.starts_with("No result")
+}
+
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
 /// helper app where it starts. Many phones refuse these to ADB; the summary says so. The helper
 /// and the picture message files are reached through adb itself, by the phone's serial.
@@ -901,42 +956,18 @@ fn save_personal(
     status("Saving contacts, calls, messages and calendar…");
     let dir = root.join("data");
     let mut out = Personal::default();
-    for (label, file, query) in [
-        (
-            "Contacts",
-            "contacts.txt",
-            "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
-        ),
-        (
-            "Call history",
-            "call_log.txt",
-            "content query --uri content://call_log/calls --projection number:name:date:duration:type",
-        ),
-        (
-            "Messages",
-            "sms.txt",
-            "content query --uri content://sms --projection address:date:type:body",
-        ),
-        (
-            "Calendar",
-            "calendar.txt",
-            "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
-        ),
-        // Senders live under each message (mms/<id>/addr), so one loop on the phone reads them all.
-        (
-            "Picture messages",
-            "mms.txt",
-            "content query --uri content://mms --projection _id:date:msg_box:sub; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type; done",
-        ),
-    ] {
-        let old = phone.shell(query).unwrap_or_default();
+    for (label, file, query) in QUERIES {
+        let said = phone.shell(&ended(query)).unwrap_or_default();
+        // A list the phone broke off partway, or one cut short, must not replace the last full
+        // copy: it is read as no answer.
+        let old = complete(&said).unwrap_or_default().to_string();
         let (text, json) = helper::fuller(old.clone(), helper.as_ref().and_then(|h| h.read(file)));
         // A cut-off answer still starts with "Row:" and would replace the last full copy.
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
             break;
         }
-        let ok = text.starts_with("Row:") || text.starts_with("No result");
+        let ok = listed(&text);
         if let Some(note) = helper::note(file, &old, &text, ok, why.as_deref())
             && !out.notes.contains(&note)
         {
@@ -1462,6 +1493,34 @@ mod tests {
     /// PB_E2E_SERIAL (such as emulator-5554). They expect the files that docs/e2e-seed.sh puts in
     /// /sdcard/E2E and touch only that folder on the phone. They set Stop, so they run one at a
     /// time.
+    #[test]
+    fn rows_followed_by_a_provider_error_are_not_saved() {
+        let said = "Row: 0 address=1, date=5, type=1, body=hi\n\n__pb_end=1\n";
+
+        assert_eq!(complete(said), None);
+    }
+
+    #[test]
+    fn a_list_without_its_end_line_is_not_saved() {
+        let said = "Row: 0 address=1, date=5, type=1, body=hi\nRow: 1 address=2, date=6, ";
+
+        assert_eq!(complete(said), None);
+    }
+
+    #[test]
+    fn an_empty_provider_still_counts_as_saved() {
+        let said = "No result found.\n\n__pb_end=0\n";
+
+        assert!(complete(said).is_some_and(listed));
+    }
+
+    #[test]
+    fn a_whole_list_is_kept_as_the_phone_printed_it() {
+        let rows = "Row: 0 address=1, date=5, type=1, body=two\r\nlines\r\n";
+
+        assert_eq!(complete(&format!("{rows}\r\n__pb_end=0\r\n")), Some(rows));
+    }
+
     mod on_phone {
         use super::super::*;
         use crate::backup::checksums::verify;
@@ -1486,6 +1545,20 @@ mod tests {
         }
 
         fn quiet(_: Msg) {}
+
+        /// The older way of reading contacts, used when the helper does not start, gives the
+        /// same rows with its end line as without.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn shell_contacts_list_ends_with_its_marker() {
+            let (_, _, contacts) = QUERIES[0];
+
+            let said = shell(&serial(), &ended(contacts));
+
+            let list = complete(&said).expect("the end line, saying no error");
+            assert!(list.starts_with("Row:"), "{said}");
+            assert_eq!(list, shell(&serial(), contacts));
+        }
 
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
