@@ -548,6 +548,8 @@ pub fn restore_files(
     // Files found on the phone only just before their push or their move into place, and
     // files moved by a line whose answer was cut short: they may or may not be there.
     let (mut late, mut unchecked): (usize, Vec<&Job>) = (0, Vec::new());
+    // Files in a folder the phone would not let the restore look into.
+    let mut hidden: Vec<&Job> = Vec::new();
     for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
         report(Msg::Progress {
             done: tried.len(),
@@ -567,8 +569,14 @@ pub fn restore_files(
             broken.extend(batch);
             continue;
         };
-        let (now_there, batch): (Vec<&Job>, Vec<&Job>) =
-            batch.iter().partition(|j| there.contains(&j.remote));
+        // A file the phone cannot say is there may be: it is never sent.
+        let (unsure, batch): (Vec<&Job>, Vec<&Job>) = batch
+            .iter()
+            .partition(|j| there.unknown.contains(&j.remote));
+        hidden.extend(unsure);
+        let (now_there, batch): (Vec<&Job>, Vec<&Job>) = batch
+            .into_iter()
+            .partition(|j| there.there.contains(&j.remote));
         late += now_there.len();
         if batch.is_empty() {
             continue;
@@ -680,6 +688,19 @@ pub fn restore_files(
             example(&unchecked)
         );
     }
+    if !hidden.is_empty() {
+        msg += &format!(
+            " {} {} not copied because the phone would not show whether {} already there, for example {}.",
+            files(hidden.len()),
+            were(hidden.len()),
+            if hidden.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            example(&hidden)
+        );
+    }
     if !left_on_phone.is_empty() {
         let (n, them) = match left_on_phone.len() {
             1 => ("1 temporary folder".to_string(), "it"),
@@ -697,7 +718,10 @@ pub fn restore_files(
         msg += " ";
         msg += &line;
     }
-    Ok((msg, broken.len() + unchecked.len() + left_out.len()))
+    Ok((
+        msg,
+        broken.len() + unchecked.len() + hidden.len() + left_out.len(),
+    ))
 }
 
 /// Whether `place` ("the phone" or "the SD card") has room for `needed` bytes, from what
@@ -733,33 +757,54 @@ const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so 
 /// The error of `scan` for a folder with no saved files.
 const NO_FILES: &str = "This folder has no saved files.";
 
-/// Which of `remotes` exist on the phone now, or None when the phone did not answer in full.
-/// Asked in lines short enough for any phone.
-fn present<'a>(
-    device: &dyn Device,
-    remotes: impl Iterator<Item = &'a str>,
-) -> Option<HashSet<String>> {
-    let remotes: Vec<&str> = remotes.collect();
-    let mut there = HashSet::new();
-    for part in batches(&present_line(&[]), &remotes, LINE) {
-        let out = device.shell(&present_line(part)).unwrap_or_default();
-        let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
-        // The last line proves the whole check ran; a cut-off answer could miss a file.
-        if lines.pop() != Some(END) {
-            return None;
-        }
-        there.extend(lines.into_iter().map(String::from));
-    }
-    Some(there)
+/// What the phone said about some paths: which exist now, and which it could not say, as a
+/// folder on the way is one the shell may not look into.
+#[derive(Debug, Default, PartialEq)]
+struct Present {
+    there: HashSet<String>,
+    unknown: HashSet<String>,
 }
 
-/// The shell line that prints which of `remotes` exist, then `END`.
+/// What the phone says about `remotes` now, or None when it did not answer in full. Asked in
+/// lines short enough for any phone.
+fn present<'a>(device: &dyn Device, remotes: impl Iterator<Item = &'a str>) -> Option<Present> {
+    let remotes: Vec<&str> = remotes.collect();
+    let mut out = Present::default();
+    for part in batches(&present_line(&[]), &remotes, LINE) {
+        let said = parse_present(&device.shell(&present_line(part)).unwrap_or_default())?;
+        out.there.extend(said.there);
+        out.unknown.extend(said.unknown);
+    }
+    Some(out)
+}
+
+/// The shell line that prints `Y <path>` for each of `remotes` there (a link that leads
+/// nowhere too), `? <path>` for each the phone cannot say, as the nearest folder on its way
+/// that exists cannot be looked into, then `END`.
 fn present_line(remotes: &[&str]) -> String {
     let quoted: Vec<String> = remotes.iter().map(|r| sh_quote(r)).collect();
     format!(
-        r#"for f in {}; do [ -e "$f" ] && echo "$f"; done; echo {END}"#,
+        r#"for f in {}; do if [ -e "$f" ] || [ -L "$f" ]; then echo "Y $f"; else d="${{f%/*}}"; while [ -n "$d" ] && ! [ -e "$d" ]; do d="${{d%/*}}"; done; [ -x "${{d:-/}}" ] || echo "? $f"; fi; done; echo {END}"#,
         quoted.join(" ")
     )
+}
+
+/// Reads what `present_line` printed; None when its last line is missing, as the check was
+/// then cut short and could miss a file.
+fn parse_present(out: &str) -> Option<Present> {
+    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.pop() != Some(END) {
+        return None;
+    }
+    let mut said = Present::default();
+    for line in lines {
+        if let Some(path) = line.strip_prefix("Y ") {
+            said.there.insert(path.to_string());
+        } else if let Some(path) = line.strip_prefix("? ") {
+            said.unknown.insert(path.to_string());
+        }
+    }
+    Some(said)
 }
 
 const END: &str = "phone-backup-checked";
@@ -1222,6 +1267,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_answer_is_not_taken_for_absent() {
+        let said = parse_present("Y /sdcard/a.jpg\n? /sdcard/Hidden/b.jpg\nphone-backup-checked\n");
+
+        assert_eq!(
+            said,
+            Some(Present {
+                there: HashSet::from(["/sdcard/a.jpg".to_string()]),
+                unknown: HashSet::from(["/sdcard/Hidden/b.jpg".to_string()]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_cut_off_answer_is_none() {
+        assert_eq!(parse_present("Y /sdcard/a.jpg\n"), None);
+        assert_eq!(parse_present(""), None);
+    }
+
+    #[test]
     fn storage_is_the_phone_or_its_card() {
         assert_eq!(storage_of("/sdcard/DCIM/a.jpg"), "/sdcard");
         assert_eq!(
@@ -1258,5 +1322,31 @@ mod tests {
         let e = validate_restore_destination("/sdcard", "/sdcard/../x").unwrap_err();
         assert!(e.ends_with(": /sdcard/../x"), "{e}");
         assert!(!e.contains("restore"), "{e}");
+    }
+
+    /// Against a real phone or emulator; they touch only `/data/local/tmp`.
+    mod on_phone {
+        use super::*;
+        use crate::phone::{AdbDevice, shell};
+
+        fn serial() -> String {
+            std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn present_sees_a_dangling_link() {
+            let serial = serial();
+            let link = "/data/local/tmp/phone-backup-dangling";
+            shell(
+                &serial,
+                &format!("rm -f {link}; ln -s /data/local/tmp/phone-backup-nothing {link}"),
+            );
+
+            let said = present(&AdbDevice::new(&serial), [link].into_iter());
+
+            shell(&serial, &format!("rm -f {link}"));
+            assert!(said.unwrap().there.contains(link));
+        }
     }
 }

@@ -385,8 +385,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .map_or("", |(l, _)| l);
         let mut out: String = words(list)
             .into_iter()
-            .filter(|p| s.files.contains_key(p))
-            .map(|p| format!("{p}\n"))
+            .filter(|p| exists(s, p))
+            .map(|p| format!("Y {p}\n"))
             .collect();
         if let Some((_, end)) = line.rsplit_once("echo ") {
             out += &format!("{}\n", end.trim());
