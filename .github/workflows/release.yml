@@ -27,6 +27,9 @@ concurrency:
 jobs:
   release:
     name: Build Windows release
+    # Only main is ever published. Run workflow lets any branch be picked, and that branch's own
+    # copy of this file runs, so every branch keeps this guard.
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -102,7 +105,8 @@ jobs:
           $asset, $helper | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content "SHA256SUMS.txt" -Encoding ascii
 
       - name: Publish GitHub Release
-        if: steps.version.outputs.new == 'true'
+        # Repeats the job's guard, so one mistyped line cannot publish another branch.
+        if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
