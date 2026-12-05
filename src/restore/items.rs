@@ -254,7 +254,8 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
 /// Picture messages from mms.txt: {"date", "msg_box", "sub", "addresses": [{"address",
 /// "type"}], "parts": [{"ct", "cl", "text", "file"}]}. "file" names the attachment in data/mms
 /// by its own (unsealed) name; a part whose file was not saved, or was saved for another message,
-/// is left out. A message whose pictures, videos or other files were all left unsaved gets
+/// is left out and named in "unsaved" ({"ct", "cl"}), so the message still matches itself on
+/// the phone. A message whose pictures, videos or other files were all left unsaved gets
 /// "lost": it cannot come back. `saved` are the attachments by part id (see `attachments`).
 pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<Value> {
     let Some((list, parts, addresses)) = mms_tables(text) else {
@@ -279,6 +280,7 @@ pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<
                 .map(|a| json!({"address": a[1], "type": a[2].trim()}))
                 .collect();
             let (mut media, mut kept_media) = (0, 0);
+            let mut unsaved = Vec::new();
             let parts: Vec<Value> = parts_of
                 .get(m[0].as_str())
                 .into_iter()
@@ -288,12 +290,18 @@ pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<
                     let mut part = json!({"ct": p[2], "cl": p[3], "text": p[4]});
                     if !["text/plain", "application/smil"].contains(&p[2].as_str()) {
                         media += 1;
-                        let file = saved.get(&p[0]).filter(|a| {
-                            a.of.as_ref()
-                                .is_none_or(|(mid, date)| *mid == p[1] && *date == m[1])
-                        })?;
-                        let file = plain_path(&file.at);
-                        part["file"] = file.file_name()?.to_string_lossy().into_owned().into();
+                        let name = saved
+                            .get(&p[0])
+                            .filter(|a| {
+                                a.of.as_ref()
+                                    .is_none_or(|(mid, date)| *mid == p[1] && *date == m[1])
+                            })
+                            .and_then(|a| Some(plain_path(&a.at).file_name()?.to_owned()));
+                        let Some(name) = name else {
+                            unsaved.push(json!({"ct": p[2], "cl": p[3]}));
+                            return None;
+                        };
+                        part["file"] = name.to_string_lossy().into_owned().into();
                         kept_media += 1;
                     }
                     Some(part)
@@ -302,6 +310,9 @@ pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<
             let mut item = json!({"date": m[1], "msg_box": m[2], "sub": m[3], "addresses": addresses, "parts": parts});
             if media > 0 && kept_media == 0 {
                 item["lost"] = true.into();
+            }
+            if !unsaved.is_empty() {
+                item["unsaved"] = unsaved.into();
             }
             item
         })
@@ -488,37 +499,8 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
                 s("body")
             )
         }
-        // Attachments are not compared: one that was not saved is not put back either.
-        "mms" => {
-            let list = |k: &str| item[k].as_array().map_or(&[][..], Vec::as_slice);
-            let mut people: Vec<String> = list("addresses")
-                .iter()
-                .map(|a| str_of(a, "address"))
-                .filter(|a| !a.is_empty() && *a != "insert-address-token")
-                .map(number_key)
-                .collect();
-            people.sort();
-            people.dedup();
-            let text: Vec<&str> = list("parts")
-                .iter()
-                .filter(|p| p["ct"] == "text/plain")
-                .map(|p| match str_of(p, "text") {
-                    "NULL" => "",
-                    t => t,
-                })
-                .collect();
-            // A restored outbox message is filed as failed; it is still the same message.
-            let box_ = match s("msg_box") {
-                "4" => "5",
-                b => b,
-            };
-            format!(
-                "{}|{box_}|{}|{}",
-                s("date"),
-                people.join(","),
-                text.join("\n")
-            )
-        }
+        // Attachments go by their type and name, not their bytes.
+        "mms" => format!("{}|{}", message_key(item), media_key(item, true)),
         _ => String::new(),
     }
 }
@@ -533,13 +515,68 @@ fn phone_keys(kind: &str, item: &Value) -> Vec<String> {
     keys
 }
 
-/// The key a saved item is matched by, and whether it is the looser one of an event saved
-/// without its length.
-fn saved_key(kind: &str, item: &Value) -> (String, bool) {
+/// A picture message's date, box, people and text.
+fn message_key(item: &Value) -> String {
+    let s = |k| str_of(item, k);
+    let list = |k: &str| item[k].as_array().map_or(&[][..], Vec::as_slice);
+    let mut people: Vec<String> = list("addresses")
+        .iter()
+        .map(|a| str_of(a, "address"))
+        .filter(|a| !a.is_empty() && *a != "insert-address-token")
+        .map(number_key)
+        .collect();
+    people.sort();
+    people.dedup();
+    let text: Vec<&str> = list("parts")
+        .iter()
+        .filter(|p| p["ct"] == "text/plain")
+        .map(|p| match str_of(p, "text") {
+            "NULL" => "",
+            t => t,
+        })
+        .collect();
+    // A restored outbox message is filed as failed; it is still the same message.
+    let box_ = match s("msg_box") {
+        "4" => "5",
+        b => b,
+    };
+    format!(
+        "{}|{box_}|{}|{}",
+        s("date"),
+        people.join(","),
+        text.join("\n")
+    )
+}
+
+/// A picture message's pictures, videos and other files, each by its type and name, sorted;
+/// `with_unsaved` also counts those the backup could not save.
+fn media_key(item: &Value, with_unsaved: bool) -> String {
+    let list = |k: &str| item[k].as_array().map_or(&[][..], Vec::as_slice);
+    let unsaved = if with_unsaved { list("unsaved") } else { &[] };
+    let mut media: Vec<String> = list("parts")
+        .iter()
+        .chain(unsaved)
+        .filter(|p| !matches!(text_of(p, "ct"), "" | "text/plain" | "application/smil"))
+        .map(|p| format!("{}:{}", text_of(p, "ct"), text_of(p, "cl")))
+        .collect();
+    media.sort();
+    media.join(",")
+}
+
+/// The keys a saved item is matched by, the first that a phone item still free has wins, and
+/// whether they are the looser one of an event saved without its length. A picture message
+/// whose files were not all saved matches the one it came from, or a copy restored without
+/// those files.
+fn saved_keys(kind: &str, item: &Value) -> (Vec<String>, bool) {
     if kind == "calendar" && event_length(item).is_none() {
-        return (event_key(item), true);
+        return (vec![event_key(item)], true);
     }
-    (record_key(kind, item), false)
+    let own = record_key(kind, item);
+    if kind == "mms" && item.get("unsaved").is_some() {
+        let restored = format!("{}|{}", message_key(item), media_key(item, false));
+        return (vec![own, restored], false);
+    }
+    (vec![own], false)
 }
 
 /// How many items `saved` holds, and those the phone does not have yet. Contacts go by what
@@ -585,13 +622,13 @@ pub(super) fn missing<'a>(
         }
         None
     };
-    let keys: Vec<(String, bool)> = saved.iter().map(|i| saved_key(kind, i)).collect();
+    let keys: Vec<(Vec<String>, bool)> = saved.iter().map(|i| saved_keys(kind, i)).collect();
     let mut found = vec![false; saved.len()];
     // Exact keys first, so a looser one never takes the phone item an exact one needs.
     for loose in [false, true] {
-        for (i, (key, is_loose)) in keys.iter().enumerate() {
+        for (i, (keys, is_loose)) in keys.iter().enumerate() {
             if *is_loose == loose {
-                found[i] = take(key).is_some();
+                found[i] = keys.iter().any(|key| take(key).is_some());
             }
         }
     }
@@ -870,6 +907,44 @@ mod tests {
         assert_eq!(new, [&saved[1], &saved[2]]);
     }
 
+    fn photo_message(file: &str) -> Value {
+        json!({"date":"100","msg_box":"1","addresses":[{"address":"+911","type":"137"}],
+            "parts":[{"ct":"text/plain","cl":"t.txt","text":"Look"},{"ct":"image/jpeg","cl":file,"text":""}]})
+    }
+
+    #[test]
+    fn photo_messages_alike_but_for_the_file_both_come_back() {
+        let saved = [photo_message("a.jpg"), photo_message("b.jpg")];
+        let on_phone = [photo_message("a.jpg")];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
+
+        assert_eq!(new, [&saved[1]]);
+    }
+
+    #[test]
+    fn two_identical_photo_messages_both_come_back() {
+        let saved = [photo_message("a.jpg"), photo_message("a.jpg")];
+
+        let (count, new) = missing("mms", &saved, &[]);
+
+        assert_eq!((count, new.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_restored_photo_message_matches_its_saved_copy() {
+        let at = PathBuf::from("data/mms/12_a.jpg");
+        let files = HashMap::from([("12".to_string(), Attachment { at, of: None })]);
+        let saved = mms_items(&files, MMS);
+        // The phone lists it as the helper put it back: without b.jpg, which was not saved.
+        let on_phone = json!([{"date":"100","msg_box":"1","sub":"","addresses":[{"address":"+911","type":"137"}],
+            "parts":[{"ct":"application/smil","cl":"smil.xml","text":"<smil/>"},{"ct":"text/plain","cl":"text_0.txt","text":"Look"},{"ct":"image/jpeg","cl":"a.jpg","text":""}]}]);
+
+        let (_, new) = missing("mms", &saved, on_phone.as_array().unwrap());
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
     #[test]
     fn outbox_and_queued_messages_go_back_as_failed() {
         let sms = |t: &str| json!({"address":"1","type":t});
@@ -994,7 +1069,10 @@ mod tests {
         assert_eq!(parts.len(), 3, "{parts:?}");
         assert_eq!(parts[2]["file"], "12_a.jpg");
         assert!(m.get("lost").is_none());
-        assert_eq!(record_key("mms", m), "100|1|911|Look");
+        assert_eq!(
+            record_key("mms", m),
+            "100|1|911|Look|image/jpeg:a.jpg,image/jpeg:b.jpg"
+        );
     }
 
     #[test]
