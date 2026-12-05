@@ -85,105 +85,110 @@ step that does not match.
     (`shell_contacts_list_ends_with_its_marker`). Then, with a build made where the Android tools
     are missing (it has no helper), back up contacts, calls, messages and the calendar. Look
     for: each kind is saved, with the same rows as in a backup made with the helper.
+23. With `cargo phone`, check that the seeded picture message's attachment is saved with exactly
+    the bytes the phone gives (`attachment_bytes_match_the_phones_file`). Then back up a phone
+    with picture messages and pull the cable while their attachments are being saved; back up
+    again. Look for: the first backup ends saying the phone was disconnected; after the second,
+    every attachment in `data\mms` opens.
 
 ## Restore and phone to phone
 
-23. Restore contacts, calls and the calendar. Look for: the helper proves itself before the PC
+24. Restore contacts, calls and the calendar. Look for: the helper proves itself before the PC
     trusts it, and a second restore adds nothing.
-24. Restore messages. Look for: adding messages is refused until Phone Backup Helper is the
+25. Restore messages. Look for: adding messages is refused until Phone Backup Helper is the
     default SMS app; tapping "Don't allow" on the phone is reported in words; the old messages
     app is offered back at the end.
-25. Check, then restore, messages, and from another phone send a picture message while the
+26. Check, then restore, messages, and from another phone send a picture message while the
     helper is the messages app. Look for: the check and the Restore bar both say picture
     messages sent meanwhile may not arrive; texts sent meanwhile arrive; the messages app is
     offered back as soon as the messages are added.
-26. Restore a calendar event that has no end. Look for: it is added once and shows in the
+27. Restore a calendar event that has no end. Look for: it is added once and shows in the
     phone's calendar.
-27. In Settings, under Apps (with system apps shown), turn off Calendar Storage, then restore
+28. In Settings, under Apps (with system apps shown), turn off Calendar Storage, then restore
     the calendar. Look for: the result says the calendar was left out, no event is added, and
     after turning Calendar Storage back on a second restore adds nothing twice. `cargo phone`
     checks the helper's answer (`a_disabled_calendar_provider_is_an_error_not_an_empty_calendar`)
     and turns Calendar Storage on again.
-28. Restore files from a protected backup in batches. Look for: the restored files keep their
+29. Restore files from a protected backup in batches. Look for: the restored files keep their
     dates on the phone.
-29. Back up a phone with an SD card in File transfer mode, then restore that backup to it over
+30. Back up a phone with an SD card in File transfer mode, then restore that backup to it over
     USB debugging. Look for: the backup's `files` folder holds the phone's own storage and a
     `storage_` folder the card, even on a phone that lists the card first; the SD card's files
     go back to the SD card; on a phone with no SD card the result names them as not restored.
-30. Restore apps to a phone that already has one of them. Look for: the one already there is
+31. Restore apps to a phone that already has one of them. Look for: the one already there is
     not replaced; the others install.
-31. Press Pause for over a minute during a restore of messages, then go on. Look for: the
+32. Press Pause for over a minute during a restore of messages, then go on. Look for: the
     restore carries on without losing the helper.
-32. Phone to phone with two phones (or the emulator on USB and TCP). Look for: only this run's
+33. Phone to phone with two phones (or the emulator on USB and TCP). Look for: only this run's
     files move; a safety backup of the second phone is made first.
-33. Unplug the phone during a restore of files, plug it back in and restore again. Look for: no
+34. Unplug the phone during a restore of files, plug it back in and restore again. Look for: no
     `.phone-backup-restore-` folder is left on the phone afterwards, and every file is back.
-34. Restore files to a phone on Android 7 or older, and to a phone's SD card. Look for: every
+35. Restore files to a phone on Android 7 or older, and to a phone's SD card. Look for: every
     file reaches its own folder with its own date, and no `.phone-backup-restore-` folder is left.
-35. On an Android 6 emulator, restore a folder of 150 files with long names (over 80
+36. On an Android 6 emulator, restore a folder of 150 files with long names (over 80
     characters each). Look for: all 150 are copied and counted, none named as not copied.
-36. With `cargo phone`, check that a link at a file's place counts as a file there, even when it
+37. With `cargo phone`, check that a link at a file's place counts as a file there, even when it
     leads nowhere (`present_sees_a_dangling_link`, in `/data/local/tmp`). Look for: it passes,
     and no `phone-backup-dangling` link is left in `/data/local/tmp`.
-37. With `cargo phone`, check that the free space of the phone's storage is read
+38. With `cargo phone`, check that the free space of the phone's storage is read
     (`restore_reads_free_space`). Then, on a phone that gives no free space to `stat -f` or
     `df -k` (Android 5 and older may not), check a restore and press Restore now. Look for: the check says the free space was not read; Restore now asks
     "Restore without knowing the free space?" before anything is copied; Cancel copies nothing,
     and "Restore anyway" restores and says it went ahead as you chose.
-38. SD card restore: on Android 10 or later with an SD card (an emulator with one will do), run
+39. SD card restore: on Android 10 or later with an SD card (an emulator with one will do), run
     `restored_sd_photos_appear_in_media_store` with `cargo phone`, then restore a backup with
     photos saved from the SD card. Look for: the test passes, and the restored photos show in
     the Gallery without a restart.
 
 ## Tools and exports
 
-39. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
+40. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
     accepts, and the chosen files are deleted.
-40. Free up space, and change one chosen file on the phone between the check and the delete.
+41. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
-41. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
+42. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
     is deleted, and no `.phone-backup-del-` file is left in the folder unless the result names it.
     `cargo phone` checks one file replaced at that moment
     (`free_up_space_keeps_a_file_replaced_just_before_its_delete`).
-42. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+43. Unplug the phone while Free up space deletes. Look for: the result says the phone was
     disconnected and to choose the files again, and no `.phone-backup-del-` file is left.
-43. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
+44. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
     a million small files. Look for: both run to their end even when the phone prints nothing
     for more than five minutes, and neither says the phone stopped answering.
-44. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-45. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+45. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+46. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-46. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+47. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-47. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-48. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+48. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+49. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
 
 ## Window
 
-49. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+50. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-50. End the app with Task Manager during a restore, then start it again. Look for: temporary
+51. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-51. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+52. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-52. During a restore of messages, once the phone has made Phone Backup Helper its messages
+53. During a restore of messages, once the phone has made Phone Backup Helper its messages
     app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
     to choose the messages app again in Settings, under Default apps.
-53. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+54. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-54. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-55. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+55. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+56. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-56. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-57. Open a big video from a locked backup on the Read page. Look for: the password is asked
+57. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+58. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-58. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+59. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-59. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-60. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+60. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+61. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

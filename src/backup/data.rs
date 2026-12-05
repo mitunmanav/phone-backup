@@ -73,12 +73,7 @@ pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key
     );
     let read = |id: u64| {
         let mut c = adb();
-        c.args([
-            "-s",
-            serial,
-            "exec-out",
-            &format!("content read --uri content://mms/part/{id}"),
-        ]);
+        c.args(["-s", serial, "exec-out", &read_part(id)]);
         let bytes = run(c);
         // Stop or an unplug cuts the read short; a short file would be kept for good.
         match interrupted(serial) {
@@ -87,6 +82,25 @@ pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key
         }
     };
     save_attachments(&parts, dir, seal, &read)
+}
+
+/// What follows an attachment's bytes when [`read_part`] read it to the end and the phone printed
+/// no error.
+const READ_END: &[u8] = b"\n__pb_read=0\n";
+
+/// The shell line that prints the bytes of picture message part `id`, then a line saying
+/// whether the phone printed an error. `content read` says nothing when it fails partway, and
+/// `exec-out` mixes its error text into the bytes, so the phone looks at that text itself.
+fn read_part(id: u64) -> String {
+    format!(
+        "{{ e=$(content read --uri content://mms/part/{id} 2>&1 >&3); }} 3>&1; case \"$e\" in *Exception*|*Error*) r=1;; *) r=0;; esac; printf '\\n__pb_read=%s\\n' $r"
+    )
+}
+
+/// The attachment's own bytes from what [`read_part`] printed; None when the end line is
+/// missing (the read was cut short) or says the phone printed an error.
+fn split_trailer(said: &[u8]) -> Option<&[u8]> {
+    said.strip_suffix(READ_END)
 }
 
 /// Words `content read` prints instead of the file when it fails. `exec-out` passes them on as
@@ -122,20 +136,22 @@ fn save_attachments(
             out.held.push(there.clone());
             continue;
         }
-        let bytes = match read(id) {
-            Ok(bytes) => bytes,
+        let said = match read(id) {
+            Ok(said) => said,
             Err(why) => {
                 out.stop = Some(why);
                 return out;
             }
         };
-        if READ_FAILED.iter().any(|e| bytes.starts_with(e)) {
+        let Some(bytes) =
+            split_trailer(&said).filter(|b| !READ_FAILED.iter().any(|e| b.starts_with(e)))
+        else {
             out.all_saved = false;
             continue;
-        }
+        };
         let bytes = match seal {
-            Some(k) => crypt::encrypt_bytes(k, &bytes),
-            None => bytes,
+            Some(k) => crypt::encrypt_bytes(k, bytes),
+            None => bytes.to_vec(),
         };
         // An empty part is saved too: picture messages can hold an empty file.
         let same = fs::read(file).is_ok_and(|old| old == bytes);
@@ -241,11 +257,16 @@ mod tests {
     const PARTS: &str =
         "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n";
 
+    /// What the phone prints for an attachment `bytes` read to the end with no error.
+    fn whole(bytes: &[u8]) -> Vec<u8> {
+        [bytes, READ_END].concat()
+    }
+
     #[test]
     fn saves_new_attachments_and_lists_the_ones_held() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("1_a.jpg"), "saved before").unwrap();
-        let read = |id: u64| Ok(format!("part {id}").into_bytes());
+        let read = |id: u64| Ok(whole(format!("part {id}").as_bytes()));
         let got = save_attachments(PARTS, dir.path(), None, &read);
         assert!(got.all_saved && got.stop.is_none());
         assert_eq!(got.written, [dir.path().join("2_b.png")]);
@@ -260,18 +281,42 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_attachment_counts_as_saved() {
+    fn an_empty_attachment_that_read_cleanly_is_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(Vec::new()));
+
+        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(whole(b"")));
+
         assert!(got.all_saved);
         assert_eq!(got.held.len(), 2);
         assert_eq!(fs::metadata(dir.path().join("1_a.jpg")).unwrap().len(), 0);
     }
 
     #[test]
+    fn a_read_without_its_end_line_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(b"half a pho".to_vec()));
+
+        assert!(!got.all_saved);
+        assert!(got.held.is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_read_that_reports_an_error_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |_| Ok(b"half a pho\n__pb_read=1\n".to_vec());
+
+        let got = save_attachments(PARTS, dir.path(), None, &read);
+
+        assert!(!got.all_saved);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn an_error_printed_by_the_phone_is_not_saved_as_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let read = |_| Ok(b"Error while accessing provider:mms".to_vec());
+        let read = |_| Ok(whole(b"Error while accessing provider:mms"));
         let got = save_attachments(PARTS, dir.path(), None, &read);
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
@@ -283,7 +328,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let read = |id: u64| {
             if id == 1 {
-                Ok(b"one".to_vec())
+                Ok(whole(b"one"))
             } else {
                 Err(STOPPED)
             }
@@ -310,5 +355,37 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         // Only the file itself is in the data folder: no staging file is left.
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+    }
+
+    /// Against a real phone or emulator with the seeded picture message (docs/e2e-seed.sh). It
+    /// only reads.
+    mod on_phone {
+        use super::*;
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn attachment_bytes_match_the_phones_file() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let dir = tempfile::tempdir().unwrap();
+
+            let got = mms_attachments(&serial, dir.path(), None);
+
+            assert!(got.all_saved && got.stop.is_none(), "{got:?}");
+            let seed = got
+                .held
+                .iter()
+                .find(|f| f.to_string_lossy().ends_with("_e2e.jpg"))
+                .expect("the seeded picture");
+            let name = seed.file_name().unwrap().to_string_lossy();
+            let id = name.split('_').next().unwrap();
+            let mut c = adb();
+            c.args([
+                "-s",
+                &serial,
+                "exec-out",
+                &format!("content read --uri content://mms/part/{id}"),
+            ]);
+            assert_eq!(fs::read(seed).unwrap(), run(c));
+        }
     }
 }
