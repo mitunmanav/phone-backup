@@ -341,7 +341,7 @@ pub fn adb_backup_run(
     // An app update can drop a split installer; an old one left beside the new ones would make
     // the restore install a mix of versions.
     for old in stale_apks(disk.files.keys(), &apps) {
-        let _ = rec.keep_old(&old);
+        let _ = rec.move_old(&old);
     }
     let arrived: HashSet<&PathBuf> = copy.arrived.iter().map(|j| &j.local).collect();
     let failed: HashSet<&PathBuf> = copy.tried.iter().filter(|p| !arrived.contains(p)).collect();
@@ -584,7 +584,14 @@ fn copy_files(
         report(Msg::Tiles(done, total));
     };
     let new: HashSet<PathBuf> = tried.iter().filter(|p| !existed(p)).cloned().collect();
-    let keep = |old: &Path| rec.keep_old(old).is_ok();
+    let keep = |old: &Path, replaced: bool| {
+        let kept = if replaced {
+            rec.keep_old(old)
+        } else {
+            rec.move_old(old)
+        };
+        kept.is_ok()
+    };
     let pulled = pull(phone, jobs, root, seal, &keep, report, &each);
     for j in &pulled.arrived {
         if new.contains(&j.local) {

@@ -31,15 +31,16 @@ const BATCH_CHARS: usize = 20_000;
 
 /// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
 /// slower). A file whose name in the backup differs from the phone's is pulled alone.
-/// `keep` moves an older copy aside before a new one replaces it; false leaves the old one and
-/// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
+/// `keep(old, replaced)` keeps an older copy in history: with `replaced` a new copy is then
+/// renamed over it, so it stays in place until then; otherwise it moves out of the latest
+/// folder. False leaves the old one and the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
 /// `.pbenc` path is sealed with `seal` as it takes its place.
 pub(crate) fn pull(
     phone: &dyn Device,
     jobs: Vec<Job>,
     root: &Path,
     seal: Option<&crypt::Key>,
-    keep: &dyn Fn(&Path) -> bool,
+    keep: &dyn Fn(&Path, bool) -> bool,
     report: &dyn Fn(Msg),
     each: &dyn Fn(&[Job]),
 ) -> Pulled {
@@ -164,7 +165,7 @@ fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
-    keep: &dyn Fn(&Path) -> bool,
+    keep: &dyn Fn(&Path, bool) -> bool,
 ) -> Result<(), String> {
     let len = fs::metadata(pulled)
         .map_err(|_| "did not arrive".to_string())?
@@ -183,7 +184,7 @@ fn take_place(
         let staged = staged?;
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
-        if !keep(&job.local) || !keep(&crate::store::plain_path(&job.local)) {
+        if !keep(&job.local, true) || !keep(&crate::store::plain_path(&job.local), false) {
             return Err("the older copy could not be moved into history".into());
         }
         return staged.commit().map_err(|e| e.to_string());
@@ -195,7 +196,7 @@ fn take_place(
         .open(pulled)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
-    if !keep(&job.local) {
+    if !keep(&job.local, true) {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
@@ -330,7 +331,7 @@ pub(crate) mod tests {
     fn quiet(_: Msg) {}
 
     fn pull_all(phone: &FakePhone, jobs: Vec<Job>, root: &Path) -> Pulled {
-        pull(phone, jobs, root, None, &|_| true, &quiet, &|_| {})
+        pull(phone, jobs, root, None, &|_, _| true, &quiet, &|_| {})
     }
 
     #[test]
@@ -416,7 +417,7 @@ pub(crate) mod tests {
             job(root, "/sdcard/D/old.jpg", "files/D/old.jpg", 7),
         ];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path| {
+        let keep = |p: &Path, _: bool| {
             kept.borrow_mut().push(p.to_path_buf());
             true
         };
@@ -466,7 +467,7 @@ pub(crate) mod tests {
                 .borrow_mut()
                 .extend(js.iter().map(|j| j.remote.clone()))
         };
-        let got = pull(&phone, jobs, root, None, &|_| true, &quiet, &each);
+        let got = pull(&phone, jobs, root, None, &|_, _| true, &quiet, &each);
         assert_eq!(*heard.borrow(), ["/sdcard/D/a.jpg"]);
         assert_eq!(got.errors.len(), 1);
         assert!(
@@ -485,7 +486,7 @@ pub(crate) mod tests {
         fs::write(root.join("files/a.txt"), "old").unwrap();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "new")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt", 3)];
-        let got = pull(&phone, jobs, root, None, &|_| false, &quiet, &|_| {});
+        let got = pull(&phone, jobs, root, None, &|_, _| false, &quiet, &|_| {});
         assert!(got.arrived.is_empty());
         assert_eq!(fs::read_to_string(root.join("files/a.txt")).unwrap(), "old");
     }
@@ -497,7 +498,15 @@ pub(crate) mod tests {
         let key = crypt::Key::random();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
-        let got = pull(&phone, jobs, root, Some(&key), &|_| true, &quiet, &|_| {});
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            Some(&key),
+            &|_, _| true,
+            &quiet,
+            &|_| {},
+        );
         assert_eq!(got.arrived.len(), 1, "{:?}", got.errors);
         let sealed = fs::read(root.join("files/a.txt.pbenc")).unwrap();
         assert_eq!(
@@ -519,7 +528,7 @@ pub(crate) mod tests {
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path| {
+        let keep = |p: &Path, _: bool| {
             kept.borrow_mut().push(p.to_path_buf());
             let _ = fs::remove_file(p);
             true

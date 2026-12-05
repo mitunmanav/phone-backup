@@ -40,10 +40,10 @@ pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<Pat
     // Dropped on any error below, which removes it and leaves the older copy in place.
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
+    rec.keep_old(&target)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
-    let other = (key.is_some() && path.exists()).then_some(path);
-    for old in [Some(target.as_path()), other].into_iter().flatten() {
-        rec.keep_old(old)?;
+    if key.is_some() && path.exists() {
+        rec.move_old(path)?;
     }
     staged.commit()?;
     if old.is_none() {

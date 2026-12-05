@@ -4,7 +4,7 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use crate::backup::{load_sums, rel, sha256};
-use crate::disk::{walk, write_whole};
+use crate::disk::{Staged, walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key, lock_of};
 use crate::store::{plain_path, protects, stored};
@@ -373,30 +373,76 @@ impl Recorder {
         Recorder::with_name(root, "test", name.to_string(), when).unwrap()
     }
 
-    /// Moves the copy at `path` aside before a new one takes its place. Same disk, so instant.
-    /// Fails, leaving the file where it is, when it cannot be moved; then it must not be replaced.
+    /// Keeps the copy at `path` in history before a new one is renamed over it. The copy stays
+    /// where it is until then, so the latest folder never lacks the file, even when the
+    /// rename fails or the app ends first. History gets a second name for the same file (a
+    /// hard link, instant); a drive without hard links (exFAT, FAT32) gets a full copy.
+    /// Fails when it cannot be kept; then it must not be replaced.
     pub(crate) fn keep_old(&self, path: &Path) -> std::io::Result<()> {
-        let Ok(meta) = fs::metadata(path) else {
+        self.keep_old_with(path, |from, to| fs::hard_link(from, to))
+    }
+
+    /// `keep_old`, with `link` making the second name.
+    fn keep_old_with(
+        &self,
+        path: &Path,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let Some((key, to, meta)) = self.place_in_history(path)? else {
             return Ok(());
+        };
+        if link(path, &to).is_err() {
+            copy_with_time(path, &to, &meta)?;
+        }
+        self.note_replaced(key, meta.len());
+        Ok(())
+    }
+
+    /// Moves the copy at `path` into history when nothing takes its place: it leaves the
+    /// latest folder. Same disk, so instant. Fails, leaving the file where it is, when it
+    /// cannot be moved.
+    pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
+        let Some((key, to, meta)) = self.place_in_history(path)? else {
+            // Kept earlier in this run: only the latest name goes.
+            return match fs::metadata(path) {
+                Ok(_) => fs::remove_file(path),
+                Err(_) => Ok(()),
+            };
+        };
+        fs::rename(path, &to)?;
+        self.note_replaced(key, meta.len());
+        Ok(())
+    }
+
+    /// The path inside the backup, the place in this run's history and the metadata of the
+    /// copy at `path`. None when there is no such file, or this run already kept a copy of
+    /// it: a file replaced twice in one run keeps the copy from before the run.
+    fn place_in_history(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Option<(String, PathBuf, fs::Metadata)>> {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
         };
         let key = rel(&self.root, path);
         let to = self.dir.join(&key);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        // A file replaced twice in one run keeps the copy from before the run.
         if to.exists() {
-            return fs::remove_file(path);
+            return Ok(None);
         }
+        Ok(Some((key, to, meta)))
+    }
+
+    fn note_replaced(&self, key: String, size: u64) {
         let sum = self.sums.get(&key).cloned();
-        fs::rename(path, &to)?;
         self.run.borrow_mut().replaced.push(Replaced {
             path: key,
-            size: meta.len(),
+            size,
             sum,
         });
         self.save_soon();
-        Ok(())
     }
 
     /// The key to seal the file at `path` with, when the backup's password protects it.
@@ -457,6 +503,18 @@ impl Drop for Recorder {
         let run = run.clone();
         self.save(&run);
     }
+}
+
+/// Copies `from` to `to` whole and with its time (`meta` is `from`'s), through a staging file,
+/// so a crash never leaves half a copy under the real name.
+fn copy_with_time(from: &Path, to: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    let mut staged = Staged::new(to)?;
+    let out = staged.file()?;
+    std::io::copy(&mut fs::File::open(from)?, out)?;
+    if let Ok(t) = meta.modified() {
+        out.set_modified(t)?;
+    }
+    staged.commit()
 }
 
 /// Paths in the backup's storage folders (and `apps` with `apps`) that a run did not list:
@@ -665,11 +723,18 @@ mod tests {
             } else {
                 rec.added(&p, text.len() as u64);
             }
-            fs::write(&p, text).unwrap();
+            replace(&p, text);
             written.push(p.clone());
         }
         update_sums(root, &written, &written, &|_| {}).unwrap();
         rec.finish();
+    }
+
+    /// Puts a new file with `text` at `path` the way a backup does: renamed over the old one.
+    fn replace(path: &Path, text: &str) {
+        let mut staged = Staged::new(path).unwrap();
+        std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
+        staged.commit().unwrap();
     }
 
     /// Three runs: a.txt "one" then "two" then "three"; b.txt in run 1, c.txt in run 3.
@@ -1038,5 +1103,112 @@ mod tests {
             gone_from_with(&root, &sums, &tops, &listed, false),
             ["files/IMG.JPG"]
         );
+    }
+
+    #[test]
+    fn a_replaced_file_is_never_missing_from_the_latest_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let latest = root.join("files/a.txt");
+        let rec = Recorder::named(root, "r2", 2);
+
+        rec.keep_old(&latest).unwrap();
+        {
+            let mut failed = Staged::new(&latest).unwrap();
+            std::io::Write::write_all(failed.file().unwrap(), b"two").unwrap();
+        }
+        rec.finish();
+
+        assert_eq!(fs::read_to_string(&latest).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn a_new_copy_renamed_in_leaves_the_old_one_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+
+        assert_eq!(read_text(&root.join("files/a.txt")).unwrap(), "two");
+        assert_eq!(
+            fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn a_drive_without_hard_links_gets_a_whole_copy_in_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let latest = root.join("files/a.txt");
+        let when = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&latest)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let rec = Recorder::named(root, "r2", 2);
+
+        let no_links = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        rec.keep_old_with(&latest, no_links).unwrap();
+        rec.finish();
+
+        let kept = root.join("history/r2/files/a.txt");
+        assert_eq!(fs::read_to_string(&latest).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "one");
+        assert_eq!(fs::metadata(&kept).unwrap().modified().unwrap(), when);
+        assert_eq!(runs(root)[1].replaced[0].path, "files/a.txt");
+    }
+
+    #[test]
+    fn a_file_that_leaves_the_latest_folder_is_moved_into_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let latest = root.join("files/a.txt");
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.move_old(&latest).unwrap();
+        rec.finish();
+
+        assert!(!latest.exists());
+        assert_eq!(
+            fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
+            "one"
+        );
+    }
+
+    mod big {
+        use super::*;
+
+        /// Set `PB_EXFAT_DIR` to a folder on an exFAT or FAT32 drive; without it the test
+        /// says so and checks nothing.
+        #[test]
+        #[ignore = "needs an exFAT drive: set PB_EXFAT_DIR"]
+        fn keep_old_on_exfat_falls_back_to_a_copy() {
+            let Some(drive) = std::env::var_os("PB_EXFAT_DIR") else {
+                eprintln!("PB_EXFAT_DIR is not set: nothing checked");
+                return;
+            };
+            let dir = tempfile::tempdir_in(drive).unwrap();
+            let root = dir.path();
+            backup(root, "r1", 1, &[("files/a.txt", "one")]);
+
+            backup(root, "r2", 2, &[("files/a.txt", "two")]);
+
+            assert_eq!(read_text(&root.join("files/a.txt")).unwrap(), "two");
+            assert_eq!(
+                fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
+                "one"
+            );
+        }
     }
 }

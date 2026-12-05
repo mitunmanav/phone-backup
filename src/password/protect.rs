@@ -218,11 +218,11 @@ fn settle_both(
     };
     out.moved += 1;
     if newer_is_f {
-        rec.keep_old(other)?;
+        rec.move_old(other)?;
         Ok(true)
     } else {
         // The older copy goes to history in the form it has; the next round converts it there.
-        rec.keep_old(f)?;
+        rec.move_old(f)?;
         out.fresh.insert(other.to_path_buf(), sha256(other)?);
         Ok(false)
     }
@@ -416,7 +416,10 @@ mod tests {
             } else {
                 rec.added(&p, text.len() as u64);
             }
-            fs::write(&p, text).unwrap();
+            // Renamed over the old copy, as a backup does: history keeps the old file itself.
+            let mut staged = crate::disk::Staged::new(&p).unwrap();
+            std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
+            staged.commit().unwrap();
             written.push(p);
         }
         update_sums(root, &written, &written, &|_| {}).unwrap();

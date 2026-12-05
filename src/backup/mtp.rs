@@ -128,7 +128,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
     disk.files.retain(|p, _| {
         let partial = p.to_string_lossy().ends_with(OLD_PART);
-        !(partial && rec.keep_old(p).is_ok())
+        !(partial && rec.move_old(p).is_ok())
     });
 }
 
@@ -349,7 +349,7 @@ async fn download(
     // A plain copy left from before the password moves aside too, so the backup never holds
     // the file both plain and sealed.
     if seal.is_some() {
-        rec.keep_old(&plain)?;
+        rec.move_old(&plain)?;
     }
     ready.commit()?;
     Ok(())
