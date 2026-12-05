@@ -4,7 +4,7 @@ mod archive;
 mod history;
 mod manage;
 
-pub use archive::{Opened, archive_has_password, open_archive, save_archive};
+pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
 pub use history::{
     AsOf, HISTORY, HistoryCheck, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from,
     prune, rename_in_runs, runs, verify_history,

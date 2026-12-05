@@ -3,13 +3,14 @@
 use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
 use phone_backup::backup::{update_sums, verify};
 use phone_backup::library::{
-    HISTORY, delete_backup, merge_backups, open_archive, runs, save_archive,
+    HISTORY, delete_backup, merge_backups, open_archive, runs, save_archive, saved_backups,
 };
 use phone_backup::password::{
     LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
 };
 use phone_backup::restore::restore_version;
 use phone_backup::store::read_text;
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -246,4 +247,35 @@ fn restoring_a_pruned_version_stops_with_a_message() {
             first.title()
         ))
     );
+}
+
+#[test]
+fn an_opened_protected_archive_has_its_password_before_it_is_listed() {
+    let (dir, out) = (folder(), folder());
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    set_password(&root, "pw", Scope::Data).unwrap();
+    let _keys = Unlocked(root.clone());
+    protect(&root, &|_| {}).unwrap();
+    let zip = out.path().join("Pixel.zip");
+    save_archive(&root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+    let sealing = Cell::new(0);
+    let listed_meanwhile = Cell::new(0);
+    let say = |words: String| {
+        if words.starts_with("Protecting") {
+            sealing.set(sealing.get() + 1);
+        }
+        listed_meanwhile.set(listed_meanwhile.get() + saved_backups(out.path()).len());
+    };
+
+    let opened = open_archive(&zip, out.path(), Some("zip pw"), &say, &|| false).unwrap();
+    let _opened_keys = Unlocked(opened.folder.clone());
+
+    assert!(sealing.get() > 0);
+    assert_eq!(listed_meanwhile.get(), 0);
+    let listed = saved_backups(out.path());
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].password);
+    assert!(opened.folder.join("data/sms.txt.pbenc").exists());
+    assert!(!opened.folder.join("data/sms.txt").exists());
 }

@@ -5,11 +5,12 @@
 //! files that are already compressed are stored as they are; text is compressed.
 
 use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
-use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, safe_name, walk};
-use crate::job::LOCKED;
+use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, process_alive, safe_name, walk};
+use crate::job::{LOCKED, Msg};
 use crate::library::history::stamp;
 use crate::password::{
-    LOCK, LOCK_COPY, Scope, crypt, hex, key, lock_of, make_recovery, protect, relist, set_password,
+    LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect, relist,
+    set_password,
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
 use crate::words::{count, files, size};
@@ -17,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Says what the archive was made from, so opening it can protect the backup again.
 const MARK: &str = "phone-backup-archive.json";
@@ -406,16 +407,22 @@ pub fn open_archive(
         ));
     }
     let stem = safe_name(&zip_file.file_stem().unwrap_or_default().to_string_lossy());
-    remove_stale_unpacks(dest, SystemTime::now() - Duration::from_secs(86_400));
-    // Everything is unpacked under a staging name, which the backup list never shows, and
-    // takes the real name only once it is whole: a stop or a crash never leaves half a backup.
+    remove_stale_unpacks(dest);
+    // Everything is unpacked, and protected again, under a staging name, which the backup
+    // list never shows, and takes the real name only once it is whole and sealed: a stop, a
+    // crash or a failed seal never leaves half a backup, nor one without its password.
     let staging = reserve_unpack_folder(dest)
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
-    let unpacked = unpack(&mut a, &survey, &staging, pw, say, stop)
-        .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)));
-    let (n, mismatched, mark) = match unpacked {
+    let made = unpack(&mut a, &survey, &staging, pw, say, stop)
+        .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)))
+        .and_then(|(n, mismatched, mark)| {
+            let sealed = seal_again(&staging, mark.as_ref(), password, say)?;
+            Ok((n, mismatched, sealed))
+        });
+    let (n, mismatched, sealed) = match made {
         Ok(done) => done,
         Err(e) => {
+            forget(&staging);
             let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }
@@ -423,6 +430,7 @@ pub fn open_archive(
     let folder = match move_into_place(&staging, dest, &stem) {
         Ok(folder) => folder,
         Err(e) => {
+            forget(&staging);
             let _ = fs::remove_dir_all(&staging);
             return Err(format!("Cannot name the unpacked folder: {e}"));
         }
@@ -434,23 +442,74 @@ pub fn open_archive(
             files(mismatched)
         );
     }
-    let scope = match mark.as_ref().and_then(|m| m["scope"].as_str()) {
-        Some("data") => Some(Scope::Data),
-        Some("all") => Some(Scope::All),
-        _ => None,
-    };
     let mut recovery = None;
-    if let (Some(scope), Some(pw)) = (scope, password.filter(|p| !p.is_empty())) {
-        set_password(&folder, pw, scope)?;
-        protect(&folder, &|_| {})?;
-        recovery = make_recovery(&folder).ok();
+    if let Some(made) = sealed {
         said += " It has the archive's password, as the backup it came from had one.";
+        recovery = made.ok();
     }
     Ok(Opened {
         folder,
         said,
         recovery,
     })
+}
+
+/// A new recovery key, or why none could be made.
+type Recovery = Result<String, String>;
+
+/// Gives the unpacked backup in `staging` the archive's password again and seals what it
+/// protected, when the backup it came from had one (its `mark` says how much). Some with its
+/// recovery key; None when it had no password.
+fn seal_again(
+    staging: &Path,
+    mark: Option<&serde_json::Value>,
+    password: Option<&str>,
+    say: &dyn Fn(String),
+) -> Result<Option<Recovery>, String> {
+    let scope = match mark.and_then(|m| m["scope"].as_str()) {
+        Some("data") => Scope::Data,
+        Some("all") => Scope::All,
+        _ => return Ok(None),
+    };
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    set_password(staging, pw, scope)?;
+    protect(staging, &|m| {
+        if let Msg::Progress { done, total, now } = m {
+            say(format!(
+                "Protecting {} of {}: {now}",
+                count(done + 1),
+                files(total)
+            ));
+        }
+    })?;
+    Ok(Some(make_recovery(staging)))
+}
+
+/// Removes unpacks that a crash or a power cut cut short in the backups folder `dest`: staging
+/// folders whose run has ended. Their files may be plain copies of protected ones, so they go
+/// at the app's start, not only before the next unpack.
+pub fn remove_stale_unpacks(dest: &Path) {
+    let me = std::process::id();
+    for entry in fs::read_dir(dest).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ended = is_staging(&name)
+            && unpacked_by(&name).is_some_and(|pid| pid != me && !process_alive(pid))
+            && entry.file_type().is_ok_and(|t| t.is_dir());
+        if ended {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// The process that reserved an unpack folder, from its name.
+fn unpacked_by(name: &str) -> Option<u32> {
+    name.strip_prefix(STAGING_PREFIX)?
+        .split_once(UNPACKING)?
+        .0
+        .parse()
+        .ok()
 }
 
 /// Marks a staging folder that holds an archive being unpacked.
@@ -475,24 +534,6 @@ fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "Could not reserve a unique folder",
     ))
-}
-
-/// Removes unpacks that a crash or a power cut cut short: staging folders not changed since
-/// `before`.
-fn remove_stale_unpacks(dest: &Path, before: SystemTime) {
-    for entry in fs::read_dir(dest).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let stale = is_staging(&name)
-            && name.contains(UNPACKING)
-            && entry.file_type().is_ok_and(|t| t.is_dir())
-            && entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t < before);
-        if stale {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
 }
 
 /// Renames the whole unpack to `stem`, or "stem (2)" and so on when that name is taken.
@@ -941,24 +982,107 @@ mod tests {
         assert_eq!(fs::read_dir(out.path().join("Pixel")).unwrap().count(), 0);
     }
 
+    /// A process that runs until its input is closed.
+    fn waiting_process() -> std::process::Child {
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("findstr");
+            c.arg("x");
+            c
+        } else {
+            std::process::Command::new("cat")
+        };
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// An unpack folder in `dest` as process `pid` reserves it, holding a plain file.
+    fn unpack_of(dest: &Path, pid: u32) -> PathBuf {
+        let at = dest.join(format!("{STAGING_PREFIX}{pid}{UNPACKING}aa.part"));
+        fs::create_dir_all(at.join("data")).unwrap();
+        fs::write(at.join("data/sms.txt"), "Row: 0 body=hello\n").unwrap();
+        at
+    }
+
     #[test]
-    fn unpacks_a_crash_cut_short_are_removed_later() {
+    fn an_unpack_whose_run_ended_is_removed() {
         let out = tempfile::tempdir().unwrap();
-        let old = out.path().join(".phone-backup-1-open-aa.part");
-        let other = out.path().join(".phone-backup-1-seal-bb.part");
-        fs::create_dir_all(old.join("files")).unwrap();
+        let mut ended = waiting_process();
+        drop(ended.stdin.take());
+        ended.wait().unwrap();
+        let old = unpack_of(out.path(), ended.id());
+
+        remove_stale_unpacks(out.path());
+
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn an_unpack_still_running_is_kept() {
+        let out = tempfile::tempdir().unwrap();
+        let mut running = waiting_process();
+        let theirs = unpack_of(out.path(), running.id());
+        let mine = unpack_of(out.path(), std::process::id());
+
+        remove_stale_unpacks(out.path());
+
+        let kept = theirs.exists() && mine.exists();
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        assert!(kept);
+    }
+
+    #[test]
+    fn only_unpack_folders_are_removed_as_stale() {
+        let out = tempfile::tempdir().unwrap();
+        let mut ended = waiting_process();
+        drop(ended.stdin.take());
+        ended.wait().unwrap();
+        let pid = ended.id();
+        let other = out
+            .path()
+            .join(format!("{STAGING_PREFIX}{pid}-seal-bb.part"));
         fs::create_dir_all(&other).unwrap();
         fs::create_dir(out.path().join("Pixel")).unwrap();
-        let later = SystemTime::now() + Duration::from_secs(60);
-        remove_stale_unpacks(out.path(), later);
-        assert!(!old.exists());
+
+        remove_stale_unpacks(out.path());
+
         assert!(other.exists());
         assert!(out.path().join("Pixel").exists());
-        // One still being written is kept.
-        let fresh = out.path().join(".phone-backup-2-open-cc.part");
-        fs::create_dir(&fresh).unwrap();
-        remove_stale_unpacks(out.path(), SystemTime::UNIX_EPOCH);
-        assert!(fresh.exists());
+    }
+
+    /// Writes a plain zip at `path` holding `entries` (name, contents).
+    fn zip_texts(path: &Path, entries: &[(&str, &str)]) {
+        let mut w = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, text) in entries {
+            w.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn a_protected_archive_that_cannot_be_sealed_leaves_no_backup() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        zip_texts(
+            &zip,
+            &[
+                ("files/x.jpg.pbenc", "sealed by some other backup"),
+                ("files/a.jpg", "photo"),
+                (MARK, r#"{"version": 1, "scope": "all"}"#),
+            ],
+        );
+
+        let err = open_archive(&zip, out.path(), Some("pw"), &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert!(err.contains("is gone"), "{err}");
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
     }
 
     #[test]

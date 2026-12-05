@@ -590,8 +590,11 @@ impl App {
                 }
             });
         }
-        // Plain copies of locked files left by a run that crashed or was killed.
+        // Plain copies of locked files left by a run that crashed or was killed, and archives
+        // it was unpacking (a slow or network drive must not hold up the window).
         remove_old_open_copies(&env::temp_dir(), std::process::id());
+        let dest = app.dest.clone();
+        thread::spawn(move || library::remove_stale_unpacks(&dest));
         // A crash of the window itself still deletes this run's plain copies.
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
