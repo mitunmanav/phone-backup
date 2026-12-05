@@ -440,3 +440,37 @@ fn an_attachment_saved_for_another_message_is_named_as_not_saved() {
     let txt = read(&root.path().join(EXPORTS).join("messages.txt"));
     assert!(txt.contains("[pic.jpg (not saved)]"), "{txt}");
 }
+
+#[test]
+fn a_damaged_renamed_list_is_an_export_problem_not_no_photos() {
+    let root = folder();
+    put(root.path(), &[("files/DCIM/a.jpg", "photo")]);
+    // A folder where the renamed list goes: it is there but cannot be read.
+    fs::create_dir_all(root.path().join("renamed.txt")).unwrap();
+
+    let said = export(root.path(), &|_| {}).unwrap_err();
+
+    assert!(said.contains("Photos and videos were not sorted"), "{said}");
+    assert!(said.contains("renamed.txt"), "{said}");
+}
+
+#[test]
+fn a_photo_that_cannot_be_read_is_reported_by_the_export() {
+    let root = folder();
+    let root = root.path();
+    fs::create_dir_all(root.join("files/DCIM")).unwrap();
+    password::set_password(root, "pw", password::Scope::All).unwrap();
+    store::write_file(root, &root.join("files/DCIM/a.jpg"), b"photo one").unwrap();
+    let sealed = store::write_file(root, &root.join("files/DCIM/b.jpg"), b"photo two").unwrap();
+    let bytes = fs::read(&sealed).unwrap();
+    fs::write(&sealed, &bytes[..bytes.len() - 3]).unwrap();
+
+    let said = export(root, &|_| {});
+    password::forget(root);
+
+    let said = said.unwrap_err();
+    // The good photo is exported; the damaged one is named, never dropped without a word.
+    assert!(said.contains("1 file could not be copied"), "{said}");
+    assert!(said.contains("b.jpg"), "{said}");
+    assert!(root.join(EXPORTS).join("photos").is_dir());
+}
