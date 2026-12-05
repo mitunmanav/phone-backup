@@ -592,4 +592,24 @@ mod tests {
             ["files/img.jpg"]
         );
     }
+
+    mod big {
+        use super::*;
+
+        #[test]
+        #[ignore = "big files: run with cargo full"]
+        fn checksums_a_file_over_4_gb() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("big.bin");
+            fs::File::create(&path)
+                .unwrap()
+                .set_len((4 << 30) + 1)
+                .unwrap();
+
+            assert_eq!(
+                sha256(&path).unwrap(),
+                "fbb82f7b353676bb562eb82157fcf0ea42c36492ca13ee56dbf82c08b6802c5c"
+            );
+        }
+    }
 }
