@@ -60,8 +60,8 @@ pub(crate) const NO_ADB: &str =
 
 /// Runs a shell command on the phone and returns its stdout. Stderr (e.g. "Permission denied"
 /// for unreadable folders) is ignored on purpose: we keep whatever could be read. A command
-/// that prints nothing for [`IDLE`] is ended, and the phone counts as stalled (see
-/// `interrupted`).
+/// that prints nothing for [`IDLE`] is ended only when the phone then fails to answer a quick
+/// command of its own, and the phone counts as stalled (see `interrupted`).
 pub fn shell(serial: &str, cmd: &str) -> String {
     let mut c = adb();
     c.args(["-s", serial, "shell", cmd]);
@@ -91,8 +91,11 @@ fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
 /// When `run_with` gives up on a command that is still running.
 #[derive(Clone, Copy)]
 struct Watch {
-    /// The longest it may print nothing; None for a copy, which prints nothing while it works.
+    /// How long it may print nothing before the phone is asked whether it still answers; None
+    /// for a copy, which prints nothing while it works.
     idle: Option<Duration>,
+    /// Whether the phone still answers a quick command of its own.
+    answers: fn(&str) -> bool,
     /// How often to ask adb whether the phone the command names is still there.
     every: Duration,
     /// The most it may print, in bytes.
@@ -103,19 +106,35 @@ struct Watch {
 /// command that never stops printing must not fill this computer's memory.
 const MAX_OUTPUT: usize = 1 << 30;
 
-/// The longest a shell command may print nothing. Even a phone listing a million files prints
-/// every few seconds; five minutes of silence means the phone stopped answering.
+/// How long a shell command may print nothing before the phone is asked whether it still
+/// answers. A healthy phone can be silent far longer (hashing a big video, looking through a
+/// folder of a million files), so silence alone never ends a command: only silence and no
+/// answer to a quick command of its own.
 pub(crate) const IDLE: Duration = Duration::from_secs(300);
+
+/// The longest the phone may take to answer while it is busy with a slow command.
+const ANSWER_WITHIN: Duration = Duration::from_secs(30);
+
+/// Whether the phone runs a quick command of its own: a phone busy with a slow command still
+/// does, a phone that stopped answering does not.
+fn answers(serial: &str) -> bool {
+    logged_for(
+        adb().args(["-s", serial, "shell", "echo", "phone-backup-here"]),
+        ANSWER_WITHIN,
+    )
+    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("phone-backup-here"))
+}
 
 /// Copies, installs and reads print nothing while they work: only a phone that is gone ends
 /// them.
 const COPY: Watch = Watch {
     idle: None,
+    answers,
     every: Duration::from_secs(15),
     most: MAX_OUTPUT,
 };
 
-/// Shell commands print as they go: one silent for [`IDLE`] is ended too.
+/// Shell commands: one silent for [`IDLE`] on a phone that no longer answers is ended too.
 const TEXT: Watch = Watch {
     idle: Some(IDLE),
     ..COPY
@@ -130,8 +149,8 @@ struct Ran {
     code: Option<i32>,
     /// The end of its error output, at most [`ERR_TAIL`] bytes, for the debug log.
     err: String,
-    /// It was ended because it printed nothing for too long or far too much, so what it
-    /// printed is cut short.
+    /// It was ended because it printed nothing for too long while the phone did not answer, or
+    /// printed far too much, so what it printed is cut short.
     stalled: bool,
 }
 
@@ -139,8 +158,9 @@ struct Ran {
 const ERR_TAIL: usize = 4096;
 
 /// Runs `c` to its end, keeping its exit code and the end of its error output. It is ended on
-/// Stop, when the phone it names (`-s`) is gone, and when it prints nothing for longer than
-/// `watch` allows or more than it allows; then the phone counts as stalled.
+/// Stop, when the phone it names (`-s`) is gone, when it prints more than `watch` allows, and
+/// when it prints nothing for longer than `watch` allows and the phone then does not answer;
+/// in the last two cases the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
         return Ran::default();
@@ -180,7 +200,14 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                 if now != seen {
                     (seen, heard) = (now, Instant::now());
                 }
-                stalled = now > watch.most || watch.idle.is_some_and(|idle| heard.elapsed() > idle);
+                let silent = watch.idle.is_some_and(|idle| heard.elapsed() > idle);
+                // A slow command on a healthy phone is silent too: it goes on while the phone
+                // still answers, and the phone is asked again after the next silent stretch.
+                let lost = silent && !serial.as_deref().is_some_and(watch.answers);
+                if silent && !lost {
+                    heard = Instant::now();
+                }
+                stalled = now > watch.most || lost;
                 let gone = asked.elapsed() > watch.every
                     && serial.as_deref().is_some_and(|s| {
                         asked = Instant::now();
@@ -642,6 +669,50 @@ mod tests {
         assert!(ran.stalled);
         assert_eq!(ran.code, None);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// A command for the phone `serial` that prints nothing for a while, then "done".
+    fn silent_on(serial: &str) -> Command {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "ping -n 3 127.0.0.1 >nul & echo done & rem"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 1; echo done"]);
+            c
+        };
+        c.args(["-s", serial]);
+        c
+    }
+
+    #[test]
+    fn a_silent_command_on_a_phone_that_still_answers_runs_to_its_end() {
+        let watch = Watch {
+            idle: Some(Duration::from_millis(100)),
+            answers: |_| true,
+            ..TEXT
+        };
+
+        let ran = run_with(&mut silent_on("busy-test-phone"), watch);
+
+        assert!(!ran.stalled);
+        assert_eq!(ran.code, Some(0));
+        assert_eq!(String::from_utf8_lossy(&ran.out).trim(), "done");
+    }
+
+    #[test]
+    fn a_silent_command_on_a_phone_that_does_not_answer_is_ended() {
+        let watch = Watch {
+            idle: Some(Duration::from_millis(100)),
+            answers: |_| false,
+            ..TEXT
+        };
+
+        let ran = run_with(&mut silent_on("lost-test-phone"), watch);
+
+        assert!(ran.stalled);
+        assert_eq!(ran.code, None);
     }
 
     #[test]

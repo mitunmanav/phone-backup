@@ -57,7 +57,7 @@ step that does not match.
     for: the result names `/sdcard/E2E/two⏎lines.txt` as not backed up because of the line
     break, no copy error names a part of it, and every other file is saved.
 16. Back up over Wi-Fi, and turn the phone's Wi-Fi off halfway through the file list or the
-    copy. Look for: the job ends on its own (within about five minutes at most) saying the
+    copy. Look for: the job ends on its own (within about six minutes at most) saying the
     phone stopped answering or was disconnected, files copied so far are kept, and the next
     backup starts normally.
 
@@ -112,40 +112,43 @@ step that does not match.
     (`free_up_space_keeps_a_file_replaced_just_before_its_delete`).
 34. Unplug the phone while Free up space deletes. Look for: the result says the phone was
     disconnected and to choose the files again, and no `.phone-backup-del-` file is left.
-35. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-36. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+35. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
+    a million small files. Look for: both run to their end even when the phone prints nothing
+    for more than five minutes, and neither says the phone stopped answering.
+36. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+37. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-37. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+38. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-38. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-39. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+39. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+40. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
 
 ## Window
 
-40. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+41. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-41. End the app with Task Manager during a restore, then start it again. Look for: temporary
+42. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-42. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+43. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-43. During a restore of messages, once the phone has made Phone Backup Helper its messages
+44. During a restore of messages, once the phone has made Phone Backup Helper its messages
     app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
     to choose the messages app again in Settings, under Default apps.
-44. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+45. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-45. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-46. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+46. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+47. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-47. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-48. Open a big video from a locked backup on the Read page. Look for: the password is asked
+48. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+49. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-49. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+50. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-50. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-51. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+51. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+52. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.
