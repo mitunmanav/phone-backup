@@ -34,6 +34,8 @@ private const val PORT = 47621
 private const val PROTO = 1
 private const val IDLE_MS = 10 * 60 * 1000
 private const val MAX_LINE_CHARS = 64 * 1024
+/** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
+private const val PENDING = "phonebackup-pending"
 
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
@@ -248,8 +250,10 @@ class BridgeService : Service() {
      */
     private fun listMms(id: Any?, writer: BufferedWriter) {
         var count = 0
-        rowsOf(Telephony.Mms.CONTENT_URI, arrayOf("_id", "date", "msg_box", "sub")).use { rows ->
+        rowsOf(Telephony.Mms.CONTENT_URI, arrayOf("_id", "date", "msg_box", "sub", "tr_id")).use { rows ->
             while (rows.moveToNext()) {
+                // A half-added one of ours is removed before the next insert, not counted as there.
+                if (rows.getString(4) == PENDING) continue
                 val mid = rows.getString(0)
                 val item = JSONObject()
                     .put("date", rows.getString(1) ?: "")
@@ -298,6 +302,14 @@ class BridgeService : Service() {
             "sms" -> this::addSms
             "mms" -> this::addMms
             else -> return writer.send(error(id, "unknown_kind"))
+        }
+        // A picture message this app was still adding when it was stopped is half there: remove it.
+        if (kind == "mms") {
+            try {
+                contentResolver.delete(Telephony.Mms.CONTENT_URI, "tr_id=?", arrayOf(PENDING))
+            } catch (_: Exception) {
+                // Left for the next restore to try; the messages are still added.
+            }
         }
         var inserted = 0
         for (i in 0 until items.length()) {
@@ -439,6 +451,7 @@ class BridgeService : Service() {
             put("m_type", if (box == 1) 132 else 128)
             put("v", 18)
             put("text_only", if (files.isEmpty()) 1 else 0)
+            put("tr_id", PENDING)
             item.optString("sub").takeIf { it.isNotEmpty() }?.let {
                 put("sub", it)
                 put("sub_cs", 106)
@@ -478,6 +491,8 @@ class BridgeService : Service() {
                     } ?: error("no part file")
                 }
             }
+            val done = ContentValues().apply { putNull("tr_id") }
+            if (contentResolver.update(uri, done, null, null) < 1) error("still pending")
         } catch (_: Exception) {
             contentResolver.delete(uri, null, null)
             return false

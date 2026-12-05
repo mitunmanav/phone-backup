@@ -716,8 +716,8 @@ mod tests {
         assert_eq!(failed, 0);
     }
 
-    /// Against a real phone or emulator. It adds one test contact, call and event, named with
-    /// the time, and nothing else.
+    /// Against a real phone or emulator. It adds one test contact, call, event and picture
+    /// message, named with the time, and nothing else.
     mod on_phone {
         use super::*;
         use std::fs;
@@ -778,6 +778,59 @@ mod tests {
             let (said, _) =
                 restore_personal(phone, dir.path(), which, None, false, &quiet).unwrap();
             assert_eq!(said.matches("added 0 of 1").count(), 3, "{said}");
+        }
+
+        /// Tap to make Phone Backup Helper the messages app when the phone asks, and to choose
+        /// the old one again at the end.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_message_left_pending_is_removed_before_the_next_restore() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let device = AdbDevice::new(serial);
+            let secs = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let sub = format!("E2E-pending-{secs}");
+            device
+                .shell(&format!(
+                    "content insert --uri content://mms --bind msg_box:i:1 --bind date:l:{secs} --bind sub:s:{sub} --bind m_type:i:132 --bind tr_id:s:phonebackup-pending"
+                ))
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(
+                data.join("mms.txt"),
+                format!(
+                    "Row: 0 _id=1, date={secs}, msg_box=1, sub={sub}\n\nParts:\nRow: 0 _id=1, mid=1, ct=text/plain, cl=text_0.txt, text=Whole\n\nAddresses:\nRow: 0 msg_id=1, address=+15550199, type=137\n"
+                ),
+            )
+            .unwrap();
+            let phone = (&device as &dyn Device, "E2E phone");
+
+            let (said, _) = restore_personal(
+                phone,
+                dir.path(),
+                [false, false, false, true],
+                None,
+                false,
+                &|_| {},
+            )
+            .unwrap();
+
+            let left = device
+                .shell(&format!(
+                    "content query --uri content://mms --projection _id:tr_id --where \"sub='{sub}'\""
+                ))
+                .unwrap();
+            device
+                .shell(&format!(
+                    "content delete --uri content://mms --where \"sub='{sub}'\""
+                ))
+                .unwrap();
+            assert_eq!(left.matches("Row:").count(), 1, "{said}\n{left}");
+            assert!(!left.contains("phonebackup-pending"), "{left}");
         }
     }
 }
