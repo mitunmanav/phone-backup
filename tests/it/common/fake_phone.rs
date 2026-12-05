@@ -41,6 +41,10 @@ struct State {
     lines: Vec<String>,
     /// Files another app saves on the phone while the next push runs.
     during_push: Vec<(String, Vec<u8>)>,
+    /// Files another app saves on the phone while the next pull of them runs: (contents, time).
+    during_pull: BTreeMap<String, (Vec<u8>, i64)>,
+    /// Files whose pulls copy only half of them.
+    half_pulls: BTreeSet<String>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Paths that `rm` cannot remove, with everything under them.
@@ -146,6 +150,19 @@ impl FakePhone {
             .push((path.into(), bytes.as_ref().to_vec()));
     }
 
+    /// Another app saves `bytes`, dated `mtime`, at `path` while the next pull of that file runs:
+    /// the pull copies the old bytes, and the phone then lists the new file.
+    pub fn save_during_pull(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
+        self.state()
+            .during_pull
+            .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+    }
+
+    /// From now on, each pull of `path` copies only half of it, as when that one file fails.
+    pub fn break_pull(&self, path: &str) {
+        self.state().half_pulls.insert(path.into());
+    }
+
     /// From now on, each push copies only half of every file.
     pub fn break_pushes(&self) {
         self.state().short_pushes = true;
@@ -175,10 +192,11 @@ impl FakePhone {
         self.state().read_only.insert(folder.into());
     }
 
-    /// Undoes `break_pushes` and `stick`: the phone works as it should again.
+    /// Undoes `break_pushes`, `break_pull` and `stick`: the phone works as it should again.
     pub fn mend(&self) {
         let mut s = self.state();
         s.short_pushes = false;
+        s.half_pulls.clear();
         s.stuck.clear();
     }
 
@@ -255,9 +273,9 @@ impl Device for FakePhone {
             let Some((bytes, mtime)) = s.files.get(*remote) else {
                 continue;
             };
-            let bytes = match cut {
-                Some(_) => &bytes[..bytes.len() / 2],
-                None => &bytes[..],
+            let bytes = match cut.is_some() || s.half_pulls.contains(*remote) {
+                true => &bytes[..bytes.len() / 2],
+                false => &bytes[..],
             };
             let at = match remotes {
                 [_] => to.to_path_buf(),
@@ -265,6 +283,11 @@ impl Device for FakePhone {
             };
             fs::write(&at, bytes).expect("write a pulled file");
             set_time(&at, *mtime);
+        }
+        for remote in remotes {
+            if let Some(file) = s.during_pull.remove(*remote) {
+                s.files.insert(remote.to_string(), file);
+            }
         }
         match cut {
             Some(Cut::Unplug) => s.gone = true,
@@ -467,7 +490,13 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         ("stat", "-f") => format!("{} 4096\n", FREE / 4096),
         ("stat", "-c") => w[3..]
             .iter()
-            .filter_map(|p| Some(format!("{} {p}\n", s.files.get(p)?.0.len())))
+            .filter_map(|p| {
+                let (bytes, t) = s.files.get(p)?;
+                Some(match arg(2) {
+                    "%s %Y %n" => format!("{} {t} {p}\n", bytes.len()),
+                    _ => format!("{} {p}\n", bytes.len()),
+                })
+            })
             .collect(),
         ("sha256sum", _) => w[1..]
             .iter()

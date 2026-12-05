@@ -3,12 +3,13 @@
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
+use crate::backup::adb::parse_stat;
 use crate::backup::local::{PULLING, system_time};
 use crate::disk::Staged;
 use crate::job::{Msg, STOPPED, hold};
 use crate::password::crypt;
 use crate::phone::Device;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,19 @@ const BATCH: usize = 200;
 /// Most characters of phone paths in one `adb pull`, well under Windows' 32,767 per command line.
 const BATCH_CHARS: usize = 20_000;
 
+/// Why a file that arrived whole is still not kept.
+const CHANGED: &str = "changed on the phone while copying; it will be copied next time";
+const UNCHECKED: &str =
+    "the phone did not say whether it changed while copying; it will be copied next time";
+const PIECE_FAILED: &str =
+    "another piece of this app did not arrive, so the older pieces were kept together";
+
 /// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
-/// slower). A file whose name in the backup differs from the phone's is pulled alone.
+/// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
+/// of one app (a folder under `apps`) go together: they take their place only when every one
+/// arrived, so an app is never left with old and new pieces mixed. After each pull the phone is
+/// asked again for each file's size and time, and a file that changed while it was copied is
+/// not kept.
 /// `keep(old, replaced)` keeps an older copy in history: with `replaced` a new copy is then
 /// renamed over it, so it stays in place until then; otherwise it moves out of the latest
 /// folder. False leaves the old one and the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
@@ -47,41 +59,51 @@ pub(crate) fn pull(
     let total = jobs.len();
     let tmp = root.join(PULLING);
     let mut out = Pulled::default();
-    let (batches, single) = group(jobs);
     let mut done = 0;
-    let mut step = |batch: &[Job], to: &Path, now: String, out: &mut Pulled| -> bool {
+    let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
         if hold() {
             out.stop = Some(STOPPED);
             return false;
         }
-        report(Msg::Progress { done, total, now });
-        let _ = fs::remove_dir_all(&tmp);
-        let ready = fs::create_dir_all(&tmp).and_then(|()| match batch {
-            [_] => Ok(()),
-            _ => fs::create_dir_all(to),
+        report(Msg::Progress {
+            done,
+            total,
+            now: unit.now.clone(),
         });
-        if let Err(e) = ready {
-            out.errors
-                .extend(batch.iter().map(|j| failure(j, &format!("{e}"))));
-            done += batch.len();
-            return true;
+        done += unit.jobs.len();
+        let pulled = match fresh_stage(&tmp).and_then(|()| fetch(phone, &unit.jobs, &tmp)) {
+            Ok(pulled) => pulled,
+            Err(e) => {
+                let why = format!("the folder for new copies could not be used ({e})");
+                out.errors
+                    .extend(unit.jobs.iter().map(|j| failure(j, &why)));
+                return true;
+            }
+        };
+        let now = second_look(phone, &unit.jobs);
+        let mut ready = Vec::new();
+        for (job, at) in unit.jobs.iter().zip(&pulled) {
+            match arrived_whole(at, job).and_then(|()| now.unchanged(job)) {
+                Ok(()) => ready.push((job, at)),
+                Err(e) => {
+                    let _ = fs::remove_file(at);
+                    out.errors.push(failure(job, &e));
+                }
+            }
         }
-        let remotes: Vec<&str> = batch.iter().map(|j| j.remote.as_str()).collect();
-        phone.pull(&remotes, to);
+        if unit.together && ready.len() < unit.jobs.len() {
+            out.errors
+                .extend(ready.drain(..).map(|(job, _)| failure(job, PIECE_FAILED)));
+        }
         let mut arrived = Vec::new();
-        for job in batch {
-            let pulled = match batch {
-                [_] => to.to_path_buf(),
-                _ => to.join(phone_name(&job.remote)),
-            };
-            match take_place(&pulled, job, seal, keep) {
+        for (job, at) in ready {
+            match take_place(at, job, seal, keep) {
                 Ok(()) => arrived.push(job.clone()),
                 Err(e) => out.errors.push(failure(job, &e)),
             }
         }
         each(&arrived);
-        done += batch.len();
-        let all = arrived.len() == batch.len();
+        let all = arrived.len() == unit.jobs.len();
         out.arrived.extend(arrived);
         // A file that did not arrive may mean the phone is gone: then every later pull fails too.
         if !all && let Some(why) = phone.interrupted() {
@@ -90,20 +112,9 @@ pub(crate) fn pull(
         }
         true
     };
-    'all: {
-        for (dir, jobs) in &batches {
-            let now = dir.strip_prefix(root).unwrap_or(dir).display().to_string();
-            for batch in split(jobs) {
-                if !step(batch, &tmp.join("batch"), now.clone(), &mut out) {
-                    break 'all;
-                }
-            }
-        }
-        for job in &single {
-            let one = std::slice::from_ref(job);
-            if !step(one, &tmp.join("one"), job.remote.clone(), &mut out) {
-                break 'all;
-            }
+    for unit in group(jobs, root) {
+        if !step(&unit, &mut out) {
+            break;
         }
     }
     let _ = fs::remove_dir_all(&tmp);
@@ -124,56 +135,179 @@ fn phone_name(remote: &str) -> &str {
     remote.rsplit('/').next().unwrap_or(remote)
 }
 
-/// Jobs that can share an `adb pull`, by the folder they go to, and the jobs that must go alone:
-/// adb names a pulled file after the phone's file, so one renamed for Windows is pulled alone.
-fn group(jobs: Vec<Job>) -> (BTreeMap<PathBuf, Vec<Job>>, Vec<Job>) {
+/// True when adb, which names a pulled file after the phone's file, gives it its backup name.
+fn same_name(job: &Job) -> bool {
+    let name = crate::store::plain_path(&job.local);
+    name.file_name().and_then(|n| n.to_str()) == Some(phone_name(&job.remote))
+}
+
+/// Files pulled and checked in one step.
+struct Unit {
+    jobs: Vec<Job>,
+    /// The pieces of one app: they take their place all together or not at all.
+    together: bool,
+    /// What the progress line names.
+    now: String,
+}
+
+/// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
+/// Windows alone, and the pieces of each app all in one step.
+fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
+    let apps_dir = root.join("apps");
+    let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
+    let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut single = Vec::new();
     for job in jobs {
-        let name = crate::store::plain_path(&job.local);
-        let same_name = name.file_name().and_then(|n| n.to_str()) == Some(phone_name(&job.remote));
-        match (same_name, job.local.parent()) {
-            (true, Some(dir)) => batches.entry(dir.to_path_buf()).or_default().push(job),
+        match job.local.parent() {
+            Some(dir) if dir.parent() == Some(apps_dir.as_path()) => {
+                apps.entry(dir.to_path_buf()).or_default().push(job)
+            }
+            Some(dir) if same_name(&job) => batches.entry(dir.to_path_buf()).or_default().push(job),
             _ => single.push(job),
         }
     }
-    (batches, single)
+    let mut units = Vec::new();
+    for (dir, jobs) in batches {
+        for range in split(&jobs) {
+            units.push(Unit {
+                jobs: jobs[range].to_vec(),
+                together: false,
+                now: shown(&dir),
+            });
+        }
+    }
+    for job in single {
+        units.push(Unit {
+            now: job.remote.clone(),
+            jobs: vec![job],
+            together: false,
+        });
+    }
+    for (dir, jobs) in apps {
+        units.push(Unit {
+            jobs,
+            together: true,
+            now: shown(&dir),
+        });
+    }
+    units
 }
 
-/// `jobs` cut into batches of at most `BATCH` files and `BATCH_CHARS` characters of paths.
-fn split(jobs: &[Job]) -> Vec<&[Job]> {
+/// `jobs` cut into ranges of at most `BATCH` files and `BATCH_CHARS` characters of paths.
+fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < jobs.len() {
         let (mut end, mut len) = (start, 0);
         while end < jobs.len()
             && end - start < BATCH
-            && (end == start || len + jobs[end].remote.len() < BATCH_CHARS)
+            && (end == start || len + jobs[end].borrow().remote.len() < BATCH_CHARS)
         {
-            len += jobs[end].remote.len() + 3;
+            len += jobs[end].borrow().remote.len() + 3;
             end += 1;
         }
-        out.push(&jobs[start..end]);
+        out.push(start..end);
         start = end;
     }
     out
 }
 
-/// Puts a pulled file in its job's place once it is whole: it must have the size the phone
-/// listed. The older copy moves into history first; when that fails the new copy is dropped.
+/// Makes the staging folder `tmp` new and empty. A folder that cannot be emptied, as when
+/// Windows still holds a file in it open, is an error: an old file left there must never be
+/// taken for a new download.
+fn fresh_stage(tmp: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::create_dir_all(tmp)?;
+    if fs::read_dir(tmp)?.next().is_some() {
+        return Err(io::Error::other("an older file is still in it"));
+    }
+    Ok(())
+}
+
+/// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
+/// came): files adb names right in one pull, each other file alone.
+fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf>> {
+    let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
+    let batch = tmp.join("batch");
+    let in_batch = together.len() > 1;
+    if in_batch {
+        fs::create_dir_all(&batch)?;
+        for range in split(&together) {
+            let remotes: Vec<&str> = together[range].iter().map(|j| j.remote.as_str()).collect();
+            phone.pull(&remotes, &batch);
+        }
+    }
+    let mut at = Vec::with_capacity(jobs.len());
+    for (i, job) in jobs.iter().enumerate() {
+        if in_batch && same_name(job) {
+            at.push(batch.join(phone_name(&job.remote)));
+        } else {
+            let one = tmp.join(format!("one-{i}"));
+            phone.pull(&[job.remote.as_str()], &one);
+            at.push(one);
+        }
+    }
+    Ok(at)
+}
+
+/// What the phone said of its files right after they were pulled.
+struct SecondLook {
+    /// Size and time by phone path.
+    now: HashMap<String, (u64, i64)>,
+    /// Paths the phone did not answer for.
+    unanswered: HashSet<String>,
+}
+
+/// Asks the phone for the size and time of each file of `jobs`, in as few lines as fit.
+fn second_look(phone: &dyn Device, jobs: &[Job]) -> SecondLook {
+    let remotes: Vec<&str> = jobs.iter().map(|j| j.remote.as_str()).collect();
+    let said = phone.shell_each("stat -c '%s %Y %n'", &remotes);
+    let now = said
+        .out
+        .lines()
+        .filter_map(|l| parse_stat(l.trim_end_matches('\r')))
+        .map(|(size, mtime, path)| (path.to_string(), (size, mtime)))
+        .collect();
+    SecondLook {
+        now,
+        unanswered: said.unanswered.into_iter().collect(),
+    }
+}
+
+impl SecondLook {
+    /// Ok when the phone still lists `job`'s file with the size and time it had before the copy.
+    fn unchanged(&self, job: &Job) -> Result<(), String> {
+        match self.now.get(&job.remote) {
+            Some(&(size, mtime)) if size == job.size && mtime == job.mtime => Ok(()),
+            None if self.unanswered.contains(&job.remote) => Err(UNCHECKED.into()),
+            _ => Err(CHANGED.into()),
+        }
+    }
+}
+
+/// Ok when the pulled file at `pulled` is whole: it has the size the phone listed.
+fn arrived_whole(pulled: &Path, job: &Job) -> Result<(), String> {
+    let len = fs::metadata(pulled)
+        .map_err(|_| "did not arrive".to_string())?
+        .len();
+    if len != job.size {
+        return Err(format!("arrived with {len} of {} bytes", job.size));
+    }
+    Ok(())
+}
+
+/// Puts a whole pulled file in its job's place. The older copy moves into history first; when
+/// that fails the new copy is dropped.
 fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
     keep: &dyn Fn(&Path, bool) -> bool,
 ) -> Result<(), String> {
-    let len = fs::metadata(pulled)
-        .map_err(|_| "did not arrive".to_string())?
-        .len();
-    if len != job.size {
-        let _ = fs::remove_file(pulled);
-        return Err(format!("arrived with {len} of {} bytes", job.size));
-    }
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -233,10 +367,12 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A phone made of files in memory. After `pulls_before_stop` pulls, the next one copies
-    /// only half of each file and the phone counts as stopped (or unplugged).
+    /// A phone made of files in memory, each dated `TIME` unless `times` says otherwise. After
+    /// `pulls_before_stop` pulls, the next one copies only half of each file and the phone
+    /// counts as stopped (or unplugged).
     pub(crate) struct FakePhone {
         pub(crate) files: HashMap<String, Vec<u8>>,
+        pub(crate) times: HashMap<String, i64>,
         pub(crate) pulls_before_stop: usize,
         pub(crate) why: &'static str,
         pub(crate) pulls: AtomicUsize,
@@ -250,6 +386,7 @@ pub(crate) mod tests {
                     .iter()
                     .map(|(p, b)| (p.to_string(), b.as_bytes().to_vec()))
                     .collect(),
+                times: HashMap::new(),
                 pulls_before_stop: usize::MAX,
                 why: STOPPED,
                 pulls: AtomicUsize::new(0),
@@ -275,8 +412,20 @@ pub(crate) mod tests {
             Ok(String::new())
         }
 
-        fn shell_to_end(&self, _: &str) -> Result<String, String> {
-            Ok(String::new())
+        /// Answers `stat -c '%s %Y %n'` for the files it has, as `shell_each` sends it.
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            let Some(paths) = line.strip_prefix("stat -c '%s %Y %n' ") else {
+                return Ok(String::new());
+            };
+            let (paths, end) = paths.rsplit_once("; echo ").unwrap();
+            let mut out = String::new();
+            for p in paths.split('\'').skip(1).step_by(2) {
+                if let Some(bytes) = self.files.get(p) {
+                    let time = self.times.get(p).copied().unwrap_or(TIME);
+                    out += &format!("{} {time} {p}\n", bytes.len());
+                }
+            }
+            Ok(out + end + "\n")
         }
 
         fn pull(&self, remotes: &[&str], to: &Path) {
@@ -319,11 +468,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The time the fake phone gives its files.
+    pub(crate) const TIME: i64 = 1_700_000_000;
+
     pub(crate) fn job(root: &Path, remote: &str, local: &str, size: usize) -> Job {
         Job {
             remote: remote.into(),
             size: size as u64,
-            mtime: 1_700_000_000,
+            mtime: TIME,
             local: root.join(local),
         }
     }
@@ -541,5 +693,168 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["a.txt.pbenc"]);
+    }
+
+    #[test]
+    fn a_file_that_changed_on_the_phone_while_copying_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut phone = FakePhone::new(&[("/sdcard/D/a.db", "aaaa"), ("/sdcard/D/b.jpg", "bb")]);
+        phone.times.insert("/sdcard/D/a.db".into(), TIME + 60);
+        let jobs = vec![
+            job(root, "/sdcard/D/a.db", "files/D/a.db", 4),
+            job(root, "/sdcard/D/b.jpg", "files/D/b.jpg", 2),
+        ];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert!(!root.join("files/D/a.db").exists());
+        assert_eq!(got.errors.len(), 1);
+        assert!(got.errors[0].contains(CHANGED), "{:?}", got.errors);
+        assert_eq!(got.arrived.len(), 1);
+    }
+
+    #[test]
+    fn an_unchanged_file_is_kept_after_the_second_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phone = FakePhone::new(&[("/sdcard/D/a.db", "aaaa")]);
+        let jobs = vec![job(root, "/sdcard/D/a.db", "files/D/a.db", 4)];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert!(got.errors.is_empty(), "{:?}", got.errors);
+        assert_eq!(
+            fs::read_to_string(root.join("files/D/a.db")).unwrap(),
+            "aaaa"
+        );
+    }
+
+    #[test]
+    fn a_file_the_phone_did_not_say_is_unchanged_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phone = FakePhone::new(&[("/sdcard/a.txt", "abc")]);
+        let mut now = second_look(&phone, &[]);
+        now.unanswered.insert("/sdcard/a.txt".into());
+
+        let said = now.unchanged(&job(root, "/sdcard/a.txt", "files/a.txt", 3));
+
+        assert_eq!(said, Err(UNCHECKED.to_string()));
+    }
+
+    #[test]
+    fn a_staging_folder_that_still_holds_old_files_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A leftover in place of the staging folder that cannot be removed as a folder.
+        fs::write(root.join(PULLING), "old").unwrap();
+        let phone = FakePhone::new(&[("/sdcard/a.txt", "new")]);
+        let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt", 3)];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(phone.pulls.load(Ordering::Relaxed), 0);
+        assert!(
+            got.errors[0].contains("could not be used"),
+            "{:?}",
+            got.errors
+        );
+        assert!(!root.join("files/a.txt").exists());
+    }
+
+    #[test]
+    fn a_fresh_staging_folder_must_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("stage");
+        fs::create_dir_all(tmp.join("batch")).unwrap();
+        fs::write(tmp.join("batch/a.jpg"), "old").unwrap();
+
+        fresh_stage(&tmp).unwrap();
+
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_staging_file_held_open_fails_the_batch_instead_of_being_reused() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let left = root.join(PULLING).join("one-0");
+        fs::create_dir_all(left.parent().unwrap()).unwrap();
+        fs::write(&left, "old").unwrap();
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&left)
+            .unwrap();
+        let phone = FakePhone::new(&[("/sdcard/a:b.txt", "new")]);
+        let jobs = vec![job(root, "/sdcard/a:b.txt", "files/a_b.txt", 3)];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(phone.pulls.load(Ordering::Relaxed), 0);
+        assert!(!root.join("files/a_b.txt").exists());
+    }
+
+    #[test]
+    fn an_app_whose_new_piece_fails_keeps_all_its_old_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("apps/com.x")).unwrap();
+        fs::write(root.join("apps/com.x/base.apk"), "old base").unwrap();
+        fs::write(root.join("apps/com.x/split.apk"), "old split").unwrap();
+        // The phone lists base.apk with 9 bytes, but only 8 come.
+        let phone = FakePhone::new(&[
+            ("/data/app/com.x/base.apk", "new base"),
+            ("/data/app/com.x/split.apk", "new split!"),
+        ]);
+        let jobs = vec![
+            job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 9),
+            job(
+                root,
+                "/data/app/com.x/split.apk",
+                "apps/com.x/split.apk",
+                10,
+            ),
+        ];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 2);
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("apps/com.x/base.apk"), "old base");
+        assert_eq!(read("apps/com.x/split.apk"), "old split");
+    }
+
+    #[test]
+    fn a_renamed_app_piece_goes_with_the_other_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phone = FakePhone::new(&[
+            ("/data/app/com.x/base.apk", "base"),
+            ("/data/app/com.x/BASE.apk", "other"),
+        ]);
+        let jobs = vec![
+            job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 4),
+            job(
+                root,
+                "/data/app/com.x/BASE.apk",
+                "apps/com.x/BASE (2).apk",
+                5,
+            ),
+        ];
+
+        let got = pull_all(&phone, jobs, root);
+
+        assert_eq!(got.arrived.len(), 2, "{:?}", got.errors);
+        assert_eq!(
+            fs::read_to_string(root.join("apps/com.x/BASE (2).apk")).unwrap(),
+            "other"
+        );
     }
 }

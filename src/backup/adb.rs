@@ -34,7 +34,7 @@ pub struct Job {
 }
 
 /// Parses a `stat -c '%s %Y %n'` line into (size, mtime, rest).
-fn parse_stat(line: &str) -> Option<(u64, i64, &str)> {
+pub(crate) fn parse_stat(line: &str) -> Option<(u64, i64, &str)> {
     let mut it = line.splitn(3, ' ');
     Some((
         it.next()?.parse().ok()?,
@@ -400,6 +400,7 @@ pub fn adb_backup_run(
         }
     }
     let seal = rec.seal_for(&root.join("files").join("x")).cloned();
+    let pieces = app_pieces(&jobs, &apps);
     let files = jobs.len();
     // Every file this run looked at, copied or already there.
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
@@ -430,13 +431,24 @@ pub fn adb_backup_run(
         copy.save_sums(&root, &[], report);
         return Err(why.into());
     }
-    // An app update can drop a split installer; an old one left beside the new ones would make
-    // the restore install a mix of versions.
-    for old in stale_apks(disk.files.keys(), &apps) {
-        let _ = rec.move_old(&old);
-    }
     let arrived: HashSet<&PathBuf> = copy.arrived.iter().map(|j| &j.local).collect();
     let failed: HashSet<&PathBuf> = copy.tried.iter().filter(|p| !arrived.contains(p)).collect();
+    // An app update can drop a split installer; an old one left beside the new ones would make
+    // the restore install a mix of versions. An app whose new pieces did not all arrive keeps
+    // its older set whole instead.
+    for old in stale_apks(disk.files.keys(), &apps, &failed) {
+        let _ = rec.move_old(&old);
+    }
+    let mut lists = Vec::new();
+    for (path, text) in piece_lists(&pieces, &failed) {
+        match keep_data(&rec, &path, &text) {
+            Ok(saved) => lists.push(saved),
+            Err(e) => problems.push(format!(
+                "The list of pieces in {} could not be saved ({e}), so a restore cannot check that app is whole.",
+                path.parent().unwrap_or(&root).display()
+            )),
+        }
+    }
     let mut ran: HashSet<PathBuf> = listed
         .iter()
         .filter(|p| !failed.contains(p))
@@ -449,15 +461,19 @@ pub fn adb_backup_run(
         Personal::default()
     };
     let notes = data.notes;
+    let mut written = lists.clone();
+    written.extend(data.written.iter().cloned());
     if let Some(why) = data.stop {
-        copy.save_sums(&root, &data.written, report);
+        copy.save_sums(&root, &written, report);
         return Err(why.into());
     }
     ran.extend(data.written.iter().cloned());
+    let mut listed = listed;
+    listed.extend(lists);
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
-    if let Err(e) = copy.save_sums_known(&root, &data.written, &known, report) {
+    if let Err(e) = copy.save_sums_known(&root, &written, &known, report) {
         problems.push(sums_lost(&e));
     }
     if stopped() {
@@ -571,12 +587,16 @@ fn plan_apps(root: &Path, mut apks: Vec<Apk>, plan: &mut Plan) {
 }
 
 /// Installers in the app folders of `listed` (folder to the names the phone listed, lower case)
-/// that the phone no longer lists for that app, among the backup's `files`.
+/// that the phone no longer lists for that app, among the backup's `files`. A folder holding a
+/// piece that `failed` to copy is left as it is.
 fn stale_apks<'a>(
     files: impl Iterator<Item = &'a PathBuf>,
     listed: &HashMap<PathBuf, HashSet<String>>,
+    failed: &HashSet<&PathBuf>,
 ) -> Vec<PathBuf> {
+    let broken: HashSet<&Path> = failed.iter().filter_map(|p| p.parent()).collect();
     files
+        .filter(|f| f.parent().is_none_or(|dir| !broken.contains(dir)))
         .filter(|f| {
             let name = plain_path(f)
                 .file_name()
@@ -588,6 +608,52 @@ fn stale_apks<'a>(
                     .is_some_and(|names| !names.contains(&name))
         })
         .cloned()
+        .collect()
+}
+
+/// The name of the list of an app's pieces, in its folder under `apps`.
+const PIECES: &str = "pieces.txt";
+
+/// Each app folder of `apps` with the pieces the phone listed for it: (name in the backup, size),
+/// from every planned job, copied this run or not.
+fn app_pieces(
+    jobs: &[Job],
+    apps: &HashMap<PathBuf, HashSet<String>>,
+) -> BTreeMap<PathBuf, Vec<(String, u64)>> {
+    let mut pieces: BTreeMap<PathBuf, Vec<(String, u64)>> = BTreeMap::new();
+    for j in jobs {
+        let plain = plain_path(&j.local);
+        if let (Some(dir), Some(name)) = (j.local.parent(), plain.file_name())
+            && apps.contains_key(dir)
+        {
+            let name = name.to_string_lossy().into_owned();
+            pieces
+                .entry(dir.to_path_buf())
+                .or_default()
+                .push((name, j.size));
+        }
+    }
+    pieces
+}
+
+/// The piece lists to save: `<folder>/pieces.txt` with one "name<TAB>size" line per piece, for
+/// each app none of whose pieces `failed`, so a list only ever names a whole set.
+fn piece_lists(
+    pieces: &BTreeMap<PathBuf, Vec<(String, u64)>>,
+    failed: &HashSet<&PathBuf>,
+) -> Vec<(PathBuf, String)> {
+    pieces
+        .iter()
+        .filter(|(dir, _)| !failed.iter().any(|f| f.parent() == Some(dir.as_path())))
+        .map(|(dir, list)| {
+            let mut list = list.clone();
+            list.sort();
+            let text = list
+                .iter()
+                .map(|(n, size)| format!("{n}\t{size}\n"))
+                .collect();
+            (dir.join(PIECES), text)
+        })
         .collect()
 }
 
@@ -1028,7 +1094,7 @@ mod tests {
             dir.join("notes.txt"),
             PathBuf::from("apps").join("com.y").join("old.apk"),
         ];
-        let stale = stale_apks(files.iter(), &listed);
+        let stale = stale_apks(files.iter(), &listed, &HashSet::new());
         assert_eq!(
             stale,
             [
@@ -1036,6 +1102,68 @@ mod tests {
                 dir.join("split_old.apk.pbenc")
             ]
         );
+    }
+
+    #[test]
+    fn old_pieces_stay_when_a_piece_of_that_app_failed() {
+        let x = PathBuf::from("apps").join("com.x");
+        let y = PathBuf::from("apps").join("com.y");
+        let listed = HashMap::from([
+            (x.clone(), HashSet::from(["base.apk".to_string()])),
+            (y.clone(), HashSet::from(["base.apk".to_string()])),
+        ]);
+        let files = [x.join("split_old.apk"), y.join("split_old.apk")];
+        let base = x.join("base.apk");
+
+        let stale = stale_apks(files.iter(), &listed, &HashSet::from([&base]));
+
+        assert_eq!(stale, [y.join("split_old.apk")]);
+    }
+
+    #[test]
+    fn piece_list_is_written_only_when_every_piece_arrived() {
+        let x = PathBuf::from("apps").join("com.x");
+        let y = PathBuf::from("apps").join("com.y");
+        let pieces = BTreeMap::from([
+            (
+                x.clone(),
+                vec![("split.apk".to_string(), 7), ("base.apk".to_string(), 12)],
+            ),
+            (y.clone(), vec![("base.apk".to_string(), 3)]),
+        ]);
+        let failed_piece = y.join("base.apk");
+
+        let lists = piece_lists(&pieces, &HashSet::from([&failed_piece]));
+
+        assert_eq!(
+            lists,
+            [(x.join(PIECES), "base.apk\t12\nsplit.apk\t7\n".to_string())]
+        );
+    }
+
+    #[test]
+    fn every_listed_piece_of_an_app_goes_in_its_list_sealed_or_not() {
+        let x = PathBuf::from("apps").join("com.x");
+        let apps = HashMap::from([(x.clone(), HashSet::new())]);
+        let jobs = [
+            Job {
+                remote: "/data/app/com.x/base.apk".into(),
+                size: 12,
+                mtime: 0,
+                local: x.join("base.apk.pbenc"),
+            },
+            Job {
+                remote: "/sdcard/a.jpg".into(),
+                size: 5,
+                mtime: 0,
+                local: PathBuf::from("files").join("a.jpg"),
+            },
+        ];
+
+        let pieces = app_pieces(&jobs, &apps);
+
+        assert_eq!(pieces[&x], [("base.apk".to_string(), 12)]);
+        assert_eq!(pieces.len(), 1);
     }
 
     #[test]

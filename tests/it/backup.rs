@@ -375,3 +375,59 @@ fn a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times()
     assert_eq!(s.copied, 1);
     assert_eq!(text(&root, "files/Documents/notes.txt"), "NOTES");
 }
+
+#[test]
+fn a_file_rewritten_while_it_is_copied_is_not_kept_and_is_copied_next_time() {
+    let phone = phone_with_photos();
+    phone.save_during_pull("/sdcard/Documents/notes.txt", "NOTES", TIME + 60);
+    let dest = folder();
+
+    let first = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+    let next = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(first.errors.len(), 1);
+    assert!(
+        first.errors[0].contains("changed on the phone while copying"),
+        "{:?}",
+        first.errors
+    );
+    assert!(next.errors.is_empty(), "{:?}", next.errors);
+    assert_eq!(text(&next.root, "files/Documents/notes.txt"), "NOTES");
+}
+
+#[test]
+fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_backup() {
+    let phone = FakePhone::new();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.put_at("/data/app/com.x/split.apk", "new split!", TIME + 60);
+    phone.break_pull("/data/app/com.x/base.apk");
+
+    let broken = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet).unwrap();
+    let old = (
+        text(&root, "apps/com.x/base.apk"),
+        text(&root, "apps/com.x/split.apk"),
+    );
+    phone.mend();
+    adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(broken.errors.len(), 2, "{:?}", broken.errors);
+    assert_eq!(old, ("old base".into(), "old split".into()));
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "new split!");
+    assert_eq!(
+        text(&root, "apps/com.x/pieces.txt"),
+        "base.apk\t9\nsplit.apk\t10\n"
+    );
+}
