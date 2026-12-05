@@ -2,6 +2,7 @@
 
 use crate::job::{STOPPED, stopped};
 use crate::phone::devices::{Kept, kept};
+use crate::phone::{AdbDevice, Device};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -235,17 +236,7 @@ pub fn sh_quote(s: &str) -> String {
 /// Runs `<cmd> 'path' 'path' ...` on the phone in batches that fit one command line, to the
 /// end even after Stop (cleanup must finish), and returns everything it printed.
 pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
-    let mut out = String::new();
-    for batch in paths.chunks(100) {
-        let line = std::iter::once(cmd.to_string())
-            .chain(batch.iter().map(|p| sh_quote(p)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let Ok(o) = logged(adb().args(["-s", serial, "shell", &line])) {
-            out += &String::from_utf8_lossy(&o.stdout);
-        }
-    }
-    out
+    AdbDevice::new(serial).shell_each(cmd, paths)
 }
 
 #[cfg(test)]

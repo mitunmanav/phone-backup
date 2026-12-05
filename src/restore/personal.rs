@@ -5,8 +5,8 @@
 
 use crate::job::{LOCKED, Msg, PAUSE, stopped};
 use crate::password::locked;
+use crate::phone::Device;
 use crate::phone::helper::{self, Failure, Helper};
-use crate::phone::{adb, connected, run, shell_each};
 use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, saved_items, unsendable,
 };
@@ -86,10 +86,10 @@ const STOPPED_DATA: &str = "You stopped the restore. What was added so far stays
 const LOST_DATA: &str = "The phone stopped answering. What was added so far stays on the phone; unlock it and restore again to add the rest.";
 
 /// The error for a helper that stopped answering: Stop, an unplugged phone or a silent one.
-fn gone(serial: &str) -> String {
+fn gone(device: &dyn Device) -> String {
     if stopped() {
         STOPPED_DATA.into()
-    } else if !connected(serial) {
+    } else if !device.connected() {
         DISCONNECTED_DATA.into()
     } else {
         LOST_DATA.into()
@@ -140,7 +140,7 @@ fn read_saved(folder: &Path, which: [bool; 4], version: Option<&str>) -> Saved {
 /// the latest), to the phone. With `check`, changes nothing and says what a restore would add.
 /// Also returns how many items failed.
 pub(crate) fn restore_personal(
-    (serial, phone): (&str, &str),
+    (device, phone): (&dyn Device, &str),
     folder: &Path,
     which: [bool; 4],
     version: Option<&str>,
@@ -181,10 +181,11 @@ pub(crate) fn restore_personal(
     report(Msg::Status(
         "Starting the helper on the phone. Allow it if the phone asks…".into(),
     ));
-    let mut helper = match helper::start(serial) {
+    // The helper is started and reached through adb itself, by the phone's serial.
+    let mut helper = match helper::start(device.serial()) {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
-        Err(_) if !connected(serial) => return Err(DISCONNECTED_DATA.into()),
+        Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),
         // Files and apps may still come back; the line says why these did not.
         Err(e) if check => {
             said.push(format!(
@@ -209,7 +210,7 @@ pub(crate) fn restore_personal(
         let on_phone = match helper.items(kind) {
             Ok(list) => as_saved(kind, list),
             Err(why) => {
-                let line = refused(name, &why).ok_or_else(|| gone(serial))?;
+                let line = refused(name, &why).ok_or_else(|| gone(device))?;
                 if why == Failure::Denied && !asked_permissions {
                     helper.ask_permissions();
                     asked_permissions = true;
@@ -271,7 +272,7 @@ pub(crate) fn restore_personal(
         }
         report(Msg::Status(format!("Adding {}…", name.to_lowercase())));
         let mut adding = Adding {
-            serial,
+            device,
             folder,
             version,
             helper: &helper,
@@ -319,7 +320,7 @@ pub(crate) fn restore_personal(
 
 /// Adding the new items of one kind, in batches.
 struct Adding<'a> {
-    serial: &'a str,
+    device: &'a dyn Device,
     folder: &'a Path,
     version: Option<&'a str>,
     helper: &'a Helper,
@@ -356,14 +357,14 @@ impl Adding<'_> {
             let pushed = match &mut files {
                 Some(files) => {
                     (self.report)(Msg::Status("Copying picture message attachments…".into()));
-                    files.push(self.serial, &self.helper.inbox(), &batch)
+                    files.push(self.device, &self.helper.inbox(), &batch)
                 }
                 None => Vec::new(),
             };
             let answer = self.helper.insert(kind, &batch);
             // The helper has read them; they need not wait on the phone.
             let pushed: Vec<&str> = pushed.iter().map(String::as_str).collect();
-            shell_each(self.serial, "rm -f", &pushed);
+            self.device.shell_each("rm -f", &pushed);
             match answer {
                 Ok((a, f)) => {
                     added += a;
@@ -372,11 +373,11 @@ impl Adding<'_> {
                 }
                 Err(why) => {
                     end = Some(refused(self.name, &why).ok_or_else(|| match why {
-                        Failure::Lost if connected(self.serial) && !stopped() => format!(
+                        Failure::Lost if self.device.connected() && !stopped() => format!(
                             "The phone took too long to add {}. What was added so far stays on the phone; restore again to add the rest.",
                             self.name.to_lowercase()
                         ),
-                        _ => gone(self.serial),
+                        _ => gone(self.device),
                     }));
                     break;
                 }
@@ -423,7 +424,7 @@ impl Attachments {
     /// Pushes the attachments of `batch` (picture messages) to `inbox`, where the helper reads
     /// them, opening sealed ones first. Returns the phone paths sent, to remove once added. A
     /// file that does not arrive makes the helper count its message failed.
-    fn push(&mut self, serial: &str, inbox: &str, batch: &[&Value]) -> Vec<String> {
+    fn push(&mut self, device: &dyn Device, inbox: &str, batch: &[&Value]) -> Vec<String> {
         let names: Vec<&str> = batch
             .iter()
             .flat_map(|m| m["parts"].as_array().into_iter().flatten())
@@ -440,13 +441,9 @@ impl Attachments {
                 Scratch::pushable(local, name, 0, into.as_deref()).ok()
             })
             .collect();
-        shell_each(serial, "mkdir -p", &[inbox]);
+        device.shell_each("mkdir -p", &[inbox]);
         for chunk in files.chunks(100) {
-            let mut c = adb();
-            c.args(["-s", serial, "push"])
-                .args(chunk)
-                .arg(format!("{inbox}/"));
-            run(c);
+            let _ = device.push(chunk, &format!("{inbox}/"));
         }
         names.iter().map(|n| format!("{inbox}/{n}")).collect()
     }
@@ -559,6 +556,7 @@ fn give_back_sms_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::AdbDevice;
 
     #[test]
     fn lines_say_what_was_added() {
@@ -608,7 +606,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         let (said, failed) = restore_personal(
-            ("no-phone", "Phone"),
+            (&AdbDevice::new("no-phone"), "Phone"),
             dir.path(),
             [false, false, true, true],
             None,
@@ -671,7 +669,8 @@ mod tests {
             .unwrap();
             let which = [true, true, true, false];
             let quiet = |_| {};
-            let phone = (serial.as_str(), "E2E phone");
+            let device = AdbDevice::new(serial);
+            let phone = (&device as &dyn Device, "E2E phone");
             let (said, _) = restore_personal(phone, dir.path(), which, None, true, &quiet).unwrap();
             assert_eq!(said.matches("will add all 1.").count(), 3, "{said}");
             let (said, failed) =

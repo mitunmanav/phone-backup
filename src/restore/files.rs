@@ -7,7 +7,7 @@ use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
 use crate::password::locked;
-use crate::phone::{DISCONNECTED, adb, connected, run, sh_quote, shell, shell_each};
+use crate::phone::{DISCONNECTED, Device, sh_quote};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::scratch::Scratch;
@@ -372,17 +372,17 @@ fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
 /// files of the backup, and `version` to the backup as of that run. Also returns how many files
 /// could not be copied.
 pub fn restore_files(
-    serial: &str,
+    device: &dyn Device,
     folder: &Path,
     only: Option<&HashSet<PathBuf>>,
     version: Option<&str>,
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
-    if !connected(serial) {
+    if !device.connected() {
         return Err(DISCONNECTED.into());
     }
-    let volumes = shell(serial, "ls /storage");
+    let volumes = device.shell("ls /storage").unwrap_or_default();
     let mut scan = scan_as_of(folder, Some(&volumes), version)?;
     let mut jobs = std::mem::take(&mut scan.jobs);
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
@@ -407,7 +407,9 @@ pub fn restore_files(
     for root in &roots {
         // Android's shared storage ignores letter case, so compare names in lower case.
         on_phone.extend(
-            shell(serial, &format!("find {}/ -type f", sh_quote(root)))
+            device
+                .shell(&format!("find {}/ -type f", sh_quote(root)))
+                .unwrap_or_default()
                 .lines()
                 .map(str::to_lowercase),
         );
@@ -415,7 +417,7 @@ pub fn restore_files(
     if stopped() {
         return Err("You stopped the restore. Nothing was copied.".into());
     }
-    if !connected(serial) {
+    if !device.connected() {
         return Err(DISCONNECTED_RESTORE.into());
     }
     jobs.retain(|j| !on_phone.contains(&j.remote.to_lowercase()));
@@ -433,7 +435,9 @@ pub fn restore_files(
         if here == 0 {
             continue;
         }
-        let free = shell(serial, &format!("stat -f -c '%a %S' {}", sh_quote(root)));
+        let free = device
+            .shell(&format!("stat -f -c '%a %S' {}", sh_quote(root)))
+            .unwrap_or_default();
         if let Some(free) = free
             .split_once(' ')
             .and_then(|(a, b)| Some(a.parse::<u64>().ok()? * b.trim().parse::<u64>().ok()?))
@@ -477,11 +481,7 @@ pub fn restore_files(
             .or_default()
             .push(job);
     }
-    shell_each(
-        serial,
-        "mkdir -p",
-        &by_dir.keys().copied().collect::<Vec<_>>(),
-    );
+    device.shell_each("mkdir -p", &by_dir.keys().copied().collect::<Vec<_>>());
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
@@ -501,7 +501,7 @@ pub fn restore_files(
             }
             // The list read before may have missed a folder the phone would not show; a file
             // there now is never replaced. When the phone cannot say, the batch is not sent.
-            let there = present(serial, batch.iter().map(|j| j.remote.as_str()));
+            let there = present(device, batch.iter().map(|j| j.remote.as_str()));
             if stopped() {
                 break 'dirs;
             }
@@ -533,14 +533,12 @@ pub fn restore_files(
             let Some(first) = sending.first() else {
                 continue;
             };
-            let mut c = adb();
-            c.args(["-s", serial, "push"]).args(&sources);
-            if alone(first) {
-                c.arg(&first.remote);
+            let to = if alone(first) {
+                first.remote.clone()
             } else {
-                c.arg(format!("{dir}/"));
-            }
-            run(c);
+                format!("{dir}/")
+            };
+            let _ = device.push(&sources, &to);
             tried.extend(sending);
         }
     }
@@ -554,7 +552,8 @@ pub fn restore_files(
     // Check every file sent. A wrong size means the copy broke off (Stop or a pulled cable);
     // the phone did not have that file before, so removing the broken copy loses nothing.
     let sent: Vec<&str> = tried.iter().map(|j| j.remote.as_str()).collect();
-    let sizes: HashMap<String, u64> = shell_each(serial, "stat -c '%s %n'", &sent)
+    let sizes: HashMap<String, u64> = device
+        .shell_each("stat -c '%s %n'", &sent)
         .lines()
         .filter_map(|l| {
             l.split_once(' ')
@@ -566,8 +565,7 @@ pub fn restore_files(
         .copied()
         .filter(|j| sizes.get(&j.remote) != Some(&j.size))
         .collect();
-    shell_each(
-        serial,
+    device.shell_each(
         "rm -f",
         &broken
             .iter()
@@ -580,13 +578,13 @@ pub fn restore_files(
     let skipped = skipped + late;
 
     // Android 10+ rescans on request so the Gallery shows the files; older phones do it on restart.
-    let sdk: u32 = shell_each(serial, "getprop", &["ro.build.version.sdk"])
+    let sdk: u32 = device
+        .shell_each("getprop", &["ro.build.version.sdk"])
         .trim()
         .parse()
         .unwrap_or(0);
     if copied > 0 && sdk >= 29 {
-        shell_each(
-            serial,
+        device.shell_each(
             "content call --uri content://media --method scan_volume --arg",
             &["external_primary"],
         );
@@ -599,7 +597,7 @@ pub fn restore_files(
             were(copied)
         ));
     }
-    if !connected(serial) {
+    if !device.connected() {
         return Err(DISCONNECTED_RESTORE.into());
     }
     let mut msg = format!(
@@ -632,16 +630,18 @@ const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so 
 const NO_FILES: &str = "This folder has no saved files.";
 
 /// Which of `remotes` exist on the phone now, or None when the phone did not answer in full.
-fn present<'a>(serial: &str, remotes: impl Iterator<Item = &'a str>) -> Option<HashSet<String>> {
+fn present<'a>(
+    device: &dyn Device,
+    remotes: impl Iterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
     let quoted: Vec<String> = remotes.map(sh_quote).collect();
     // The last line proves the whole check ran; a cut-off answer could miss a file.
-    let out = shell(
-        serial,
-        &format!(
+    let out = device
+        .shell(&format!(
             r#"for f in {}; do [ -e "$f" ] && echo "$f"; done; echo {END}"#,
             quoted.join(" ")
-        ),
-    );
+        ))
+        .unwrap_or_default();
     let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
     (lines.pop() == Some(END)).then(|| lines.into_iter().map(String::from).collect())
 }
@@ -656,7 +656,7 @@ const END: &str = "phone-backup-checked";
 /// Apps always come from the latest: an app's older installer is rarely wanted back.
 #[allow(clippy::too_many_arguments)]
 pub fn restore_version(
-    serial: &str,
+    device: &dyn Device,
     phone: &str,
     folder: &Path,
     pick: Pick,
@@ -666,7 +666,7 @@ pub fn restore_version(
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     restore_in(
-        (serial, phone),
+        (device, phone),
         folder,
         pick,
         only,
@@ -677,12 +677,12 @@ pub fn restore_version(
     )
 }
 
-/// `restore` for phone (serial, name); with `apps_too`, `only` limits the apps as well as the
+/// `restore` for phone (device, name); with `apps_too`, `only` limits the apps as well as the
 /// files. A backup with no files or no apps saved goes on to the next step: a phone move with
 /// apps picked still moves contacts from a phone that had no apps of its own.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_in(
-    (serial, phone): (&str, &str),
+    (device, phone): (&dyn Device, &str),
     folder: &Path,
     pick: Pick,
     only: Option<&HashSet<PathBuf>>,
@@ -698,19 +698,19 @@ pub(crate) fn restore_in(
     };
     let mut result = Ok(());
     if pick.files {
-        result = restore_files(serial, folder, only, version, check, report)
+        result = restore_files(device, folder, only, version, check, report)
             .or_else(|e| none_saved("Files", e))
             .map(&mut keep);
     }
     if pick.apps && result.is_ok() {
         let apps_only = only.filter(|_| apps_too);
-        result = restore_apps(serial, folder, apps_only, check, report)
+        result = restore_apps(device, folder, apps_only, check, report)
             .or_else(|e| none_saved("Apps", e))
             .map(&mut keep);
     }
     if pick.data && result.is_ok() {
         result = restore_personal(
-            (serial, phone),
+            (device, phone),
             folder,
             pick.personal,
             version,

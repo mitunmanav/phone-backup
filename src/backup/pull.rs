@@ -7,36 +7,12 @@ use crate::backup::local::PULLING;
 use crate::disk::Staged;
 use crate::job::{Msg, STOPPED, hold};
 use crate::password::crypt;
-use crate::phone::{adb, interrupted, run};
+use crate::phone::Device;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-
-/// The phone, as a pull needs it. A test stands in for it with files on this computer.
-pub(crate) trait Source {
-    /// Copies the phone files `remotes` with their times: one file to the path `to`, or several
-    /// into the folder `to` under their own names. A file that fails is simply not there.
-    fn pull(&self, remotes: &[&str], to: &Path);
-    /// Why the job must end now: Stop was pressed or the phone is gone.
-    fn interrupted(&self) -> Option<&'static str>;
-}
-
-/// The phone with this adb serial.
-pub(crate) struct AdbPhone<'a>(pub(crate) &'a str);
-
-impl Source for AdbPhone<'_> {
-    fn pull(&self, remotes: &[&str], to: &Path) {
-        let mut c = adb();
-        c.args(["-s", self.0, "pull", "-a"]).args(remotes).arg(to);
-        run(c);
-    }
-
-    fn interrupted(&self) -> Option<&'static str> {
-        interrupted(self.0)
-    }
-}
 
 /// What a pull did.
 #[derive(Default)]
@@ -60,7 +36,7 @@ const BATCH_CHARS: usize = 20_000;
 /// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
 /// `.pbenc` path is sealed with `seal` as it takes its place.
 pub(crate) fn pull(
-    phone: &dyn Source,
+    phone: &dyn Device,
     jobs: Vec<Job>,
     root: &Path,
     seal: Option<&crypt::Key>,
@@ -257,8 +233,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::job::STOPPED;
     use crate::phone::DISCONNECTED;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A phone made of files in memory. After `pulls_before_stop` pulls, the next one copies
     /// only half of each file and the phone counts as stopped (or unplugged).
@@ -266,8 +244,8 @@ pub(crate) mod tests {
         pub(crate) files: HashMap<String, Vec<u8>>,
         pub(crate) pulls_before_stop: usize,
         pub(crate) why: &'static str,
-        pub(crate) pulls: Cell<usize>,
-        pub(crate) asked: RefCell<Vec<Vec<String>>>,
+        pub(crate) pulls: AtomicUsize,
+        pub(crate) asked: Mutex<Vec<Vec<String>>>,
     }
 
     impl FakePhone {
@@ -279,21 +257,38 @@ pub(crate) mod tests {
                     .collect(),
                 pulls_before_stop: usize::MAX,
                 why: STOPPED,
-                pulls: Cell::new(0),
-                asked: RefCell::new(Vec::new()),
+                pulls: AtomicUsize::new(0),
+                asked: Mutex::new(Vec::new()),
             }
         }
 
         fn gone(&self) -> bool {
-            self.pulls.get() > self.pulls_before_stop
+            self.pulls.load(Ordering::Relaxed) > self.pulls_before_stop
         }
     }
 
-    impl Source for FakePhone {
+    impl Device for FakePhone {
+        fn serial(&self) -> &str {
+            "fake"
+        }
+
+        fn id(&self) -> String {
+            "fake".into()
+        }
+
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
         fn pull(&self, remotes: &[&str], to: &Path) {
-            self.pulls.set(self.pulls.get() + 1);
+            self.pulls.fetch_add(1, Ordering::Relaxed);
             self.asked
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(remotes.iter().map(|r| r.to_string()).collect());
             for remote in remotes {
                 let Some(bytes) = self.files.get(*remote) else {
@@ -310,6 +305,18 @@ pub(crate) mod tests {
                 };
                 fs::write(at, bytes).unwrap();
             }
+        }
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("this phone only gives files".into())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("this phone only gives files".into())
+        }
+
+        fn connected(&self) -> bool {
+            !self.gone()
         }
 
         fn interrupted(&self) -> Option<&'static str> {
@@ -392,7 +399,7 @@ pub(crate) mod tests {
         ];
         pull_all(&phone, jobs, root);
         assert_eq!(
-            *phone.asked.borrow(),
+            *phone.asked.lock().unwrap(),
             [vec!["/sdcard/D/a.jpg"], vec!["/sdcard/D/b:c.txt"]]
         );
     }
@@ -446,7 +453,7 @@ pub(crate) mod tests {
             .collect();
         let got = pull_all(&phone, jobs, root);
         assert_eq!(got.stop, Some(DISCONNECTED));
-        assert_eq!(phone.pulls.get(), 2);
+        assert_eq!(phone.pulls.load(Ordering::Relaxed), 2);
     }
 
     #[test]

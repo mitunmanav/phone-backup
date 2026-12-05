@@ -5,6 +5,7 @@
 //! phone checks and deletes each file in one step, so a file edited in between is kept.
 
 use super::OnPhone;
+use crate::phone::Device;
 use crate::words::{files, size};
 use crate::{backup, job, phone, restore, store};
 use std::collections::{HashMap, HashSet};
@@ -13,29 +14,6 @@ use std::path::{Path, PathBuf};
 
 /// Longest shell line sent to the phone: Android 6 and older refuse lines over 4 KB.
 const LINE: usize = 3000;
-
-/// The phone, as the delete step talks to it. adb for a real phone; tests use a stand-in.
-pub(crate) trait Shell {
-    /// Runs one shell line on the phone and returns what it printed; None when it did not run.
-    fn run(&self, line: &str) -> Option<String>;
-    /// True while the phone is still there.
-    fn connected(&self) -> bool;
-}
-
-/// A phone connected through adb.
-struct Adb<'a>(&'a str);
-
-impl Shell for Adb<'_> {
-    fn run(&self, line: &str) -> Option<String> {
-        // Not stopped by Stop: a delete that was started must report what it did.
-        let out = phone::logged(phone::adb().args(["-s", self.0, "shell", line])).ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-
-    fn connected(&self) -> bool {
-        phone::connected(self.0)
-    }
-}
 
 /// Phone paths, backup sizes and backup checksums of the chosen files of a backup. Err when
 /// the backup's checksums cannot be read: without them no file could be checked against the
@@ -178,24 +156,29 @@ fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
     lines
 }
 
+/// Runs one shell line on the phone, to the end even after Stop: a delete that was started
+/// must report what it did. None when it did not run.
+fn run(phone: &dyn Device, line: &str) -> Option<String> {
+    phone.shell_to_end(line).ok()
+}
+
 /// What the phone printed for `<cmd> 'path'...` over all paths. A batch that did not run
 /// adds nothing, so its files simply do not match.
-fn each(shell: &dyn Shell, cmd: &str, paths: &[&str]) -> String {
+fn each(phone: &dyn Device, cmd: &str, paths: &[&str]) -> String {
     command_lines(cmd, paths)
         .iter()
-        .filter_map(|line| shell.run(line))
+        .filter_map(|line| run(phone, line))
         .collect()
 }
 
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
 /// then same SHA-256) and whose backup copy on this computer still matches, and how many
 /// of the wanted files are not.
-pub fn match_on_phone(serial: &str, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>, usize), String> {
-    match_with(&Adb(serial), wanted)
-}
-
-fn match_with(shell: &dyn Shell, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>, usize), String> {
-    if !shell.connected() {
+pub fn match_on_phone(
+    phone: &dyn Device,
+    wanted: &[OnPhone],
+) -> Result<(Vec<OnPhone>, usize), String> {
+    if !phone.connected() {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
     }
     let paths: Vec<&str> = wanted
@@ -203,9 +186,9 @@ fn match_with(shell: &dyn Shell, wanted: &[OnPhone]) -> Result<(Vec<OnPhone>, us
         .map(|(p, ..)| p.as_str())
         .filter(|p| safe_to_delete(p))
         .collect();
-    let sized = same_size(wanted, &each(shell, "stat -c '%s %n'", &paths));
+    let sized = same_size(wanted, &each(phone, "stat -c '%s %n'", &paths));
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let found = local_copies_match(same_sum(&sized, &each(shell, "sha256sum", &paths)));
+    let found = local_copies_match(same_sum(&sized, &each(phone, "sha256sum", &paths)));
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -231,12 +214,8 @@ fn deleted(out: &str, count: usize) -> HashSet<usize> {
 /// Deletes the confirmed files from the phone. Each file's backup copy is checked again
 /// first; then the phone checks each file's contents and deletes it in one step, so a file
 /// that changed since it was chosen stays. Only files the phone says it deleted count.
-pub fn delete_from_phone(serial: &str, confirmed: &[OnPhone]) -> Result<String, String> {
-    delete_with(&Adb(serial), confirmed)
-}
-
-fn delete_with(shell: &dyn Shell, confirmed: &[OnPhone]) -> Result<String, String> {
-    if !shell.connected() {
+pub fn delete_from_phone(phone: &dyn Device, confirmed: &[OnPhone]) -> Result<String, String> {
+    if !phone.connected() {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
     }
     let safe: Vec<OnPhone> = confirmed
@@ -254,7 +233,7 @@ fn delete_with(shell: &dyn Shell, confirmed: &[OnPhone]) -> Result<String, Strin
     let mut line = String::new();
     for step in steps {
         if !line.is_empty() && line.len() + step.len() + 2 > LINE {
-            out += &shell.run(&line).unwrap_or_default();
+            out += &run(phone, &line).unwrap_or_default();
             line.clear();
         }
         if !line.is_empty() {
@@ -263,15 +242,18 @@ fn delete_with(shell: &dyn Shell, confirmed: &[OnPhone]) -> Result<String, Strin
         line += &step;
     }
     if !line.is_empty() {
-        out += &shell.run(&line).unwrap_or_default();
+        out += &run(phone, &line).unwrap_or_default();
     }
     let gone = deleted(&out, checked.len());
     // A phone unplugged midway answers nothing; files may be gone that it did not report.
-    if !shell.connected() {
+    if !phone.connected() {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
     }
     if !gone.is_empty() {
-        shell.run("content call --uri content://media --method scan_volume --arg external_primary");
+        run(
+            phone,
+            "content call --uri content://media --method scan_volume --arg external_primary",
+        );
     }
     let bytes: u64 = gone.iter().map(|&i| checked[i].1).sum();
     let mut msg = format!(
@@ -338,15 +320,47 @@ mod tests {
         );
     }
 
-    /// A phone that answers nothing, as one does when adb fails without unplugging.
-    struct Silent;
+    /// A phone that only runs shell lines: `run` answers each one, and `there` says whether
+    /// the phone is still plugged in.
+    struct ShellOnly<R, T> {
+        run: R,
+        there: T,
+    }
 
-    impl Shell for Silent {
-        fn run(&self, _: &str) -> Option<String> {
-            None
+    impl<R, T> Device for ShellOnly<R, T>
+    where
+        R: Fn(&str) -> Option<String> + Send + Sync,
+        T: Fn() -> bool + Send + Sync,
+    {
+        fn serial(&self) -> &str {
+            "test"
+        }
+        fn id(&self) -> String {
+            "test".into()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            (self.run)(line).ok_or_else(|| "did not run".into())
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
         }
         fn connected(&self) -> bool {
-            true
+            (self.there)()
+        }
+    }
+
+    /// A phone that answers nothing, as one does when adb fails without unplugging.
+    fn silent() -> impl Device {
+        ShellOnly {
+            run: |_: &str| None,
+            there: || true,
         }
     }
 
@@ -465,21 +479,18 @@ mod tests {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
 
-        let msg = delete_with(&Silent, &[file]).unwrap();
+        let msg = delete_from_phone(&silent(), &[file]).unwrap();
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
         assert!(msg.contains("1 file stayed on the phone"), "{msg}");
     }
 
     /// A phone that is there when the delete starts and gone once it has run.
-    struct UnpluggedMidway(std::cell::Cell<bool>);
-
-    impl Shell for UnpluggedMidway {
-        fn run(&self, _: &str) -> Option<String> {
-            None
-        }
-        fn connected(&self) -> bool {
-            self.0.replace(false)
+    fn unplugged_midway() -> impl Device {
+        let plugged = std::sync::atomic::AtomicBool::new(true);
+        ShellOnly {
+            run: |_: &str| None,
+            there: move || plugged.swap(false, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -488,7 +499,7 @@ mod tests {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
 
-        let e = delete_with(&UnpluggedMidway(true.into()), &[file]).unwrap_err();
+        let e = delete_from_phone(&unplugged_midway(), &[file]).unwrap_err();
 
         assert!(
             e.starts_with("The phone was disconnected while deleting."),
@@ -502,7 +513,7 @@ mod tests {
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
         fs::write(&file.3, "PHOTO").unwrap();
 
-        let msg = delete_with(&Silent, &[file]).unwrap();
+        let msg = delete_from_phone(&silent(), &[file]).unwrap();
 
         assert!(
             msg.contains("1 file stayed on the phone because its copy in the backup changed"),
@@ -515,27 +526,25 @@ mod tests {
     mod on_this_computer {
         use super::*;
 
-        struct LocalPhone {
-            sdcard: String,
-        }
-
-        impl Shell for LocalPhone {
-            fn run(&self, line: &str) -> Option<String> {
-                let line = line.replace("'/sdcard/", &format!("'{}/", self.sdcard));
-                let out = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&line)
-                    .output()
-                    .ok()?;
-                Some(String::from_utf8_lossy(&out.stdout).replace(&self.sdcard, "/sdcard"))
-            }
-            fn connected(&self) -> bool {
-                true
+        /// A phone whose `/sdcard` is the folder `sdcard` on this computer.
+        fn local_phone(sdcard: &str) -> impl Device {
+            let sdcard = sdcard.to_string();
+            ShellOnly {
+                run: move |line: &str| {
+                    let line = line.replace("'/sdcard/", &format!("'{sdcard}/"));
+                    let out = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(&line)
+                        .output()
+                        .ok()?;
+                    Some(String::from_utf8_lossy(&out.stdout).replace(&sdcard, "/sdcard"))
+                },
+                there: || true,
             }
         }
 
         /// A phone folder and a backup folder, with `names` on both holding the same text.
-        fn phone_and_backup(names: &[&str]) -> (tempfile::TempDir, LocalPhone, Vec<OnPhone>) {
+        fn phone_and_backup(names: &[&str]) -> (tempfile::TempDir, String, Vec<OnPhone>) {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let (sdcard, backup) = (root.join("sdcard"), root.join("backup"));
@@ -548,18 +557,15 @@ mod tests {
                     saved(&backup, &format!("/sdcard/{name}"), "same\n")
                 })
                 .collect();
-            let phone = LocalPhone {
-                sdcard: sdcard.to_string_lossy().into_owned(),
-            };
-            (dir, phone, files)
+            (dir, sdcard.to_string_lossy().into_owned(), files)
         }
 
         #[test]
         fn matches_files_with_the_same_contents() {
-            let (_dir, phone, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt", "b.jpg"]);
-            fs::write(Path::new(&phone.sdcard).join("b.jpg"), "SAME\n").unwrap();
+            let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt", "b.jpg"]);
+            fs::write(Path::new(&sdcard).join("b.jpg"), "SAME\n").unwrap();
 
-            let (found, left) = match_with(&phone, &wanted).unwrap();
+            let (found, left) = match_on_phone(&local_phone(&sdcard), &wanted).unwrap();
 
             let found: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
             assert_eq!(found, ["/sdcard/a.jpg", "/sdcard/it's $x.txt"]);
@@ -568,27 +574,28 @@ mod tests {
 
         #[test]
         fn deletes_files_that_still_match() {
-            let (_dir, phone, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt"]);
+            let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt"]);
 
-            let msg = delete_with(&phone, &wanted).unwrap();
+            let msg = delete_from_phone(&local_phone(&sdcard), &wanted).unwrap();
 
             assert!(msg.starts_with("Deleted 2 files from the phone"), "{msg}");
-            assert_eq!(fs::read_dir(&phone.sdcard).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&sdcard).unwrap().count(), 0);
         }
 
         #[test]
         fn a_file_edited_after_it_was_checked_stays() {
-            let (_dir, phone, wanted) = phone_and_backup(&["a.jpg", "edited.jpg"]);
-            let (matched, _) = match_with(&phone, &wanted).unwrap();
+            let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "edited.jpg"]);
+            let phone = local_phone(&sdcard);
+            let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
             assert_eq!(matched.len(), 2);
             // Edited in place on the phone between the check and the delete.
-            fs::write(Path::new(&phone.sdcard).join("edited.jpg"), "new!\n").unwrap();
+            fs::write(Path::new(&sdcard).join("edited.jpg"), "new!\n").unwrap();
 
-            let msg = delete_with(&phone, &matched).unwrap();
+            let msg = delete_from_phone(&phone, &matched).unwrap();
 
             assert!(msg.starts_with("Deleted 1 file from the phone"), "{msg}");
             assert!(msg.contains("1 file stayed on the phone because it changed there"));
-            let left = fs::read_to_string(Path::new(&phone.sdcard).join("edited.jpg")).unwrap();
+            let left = fs::read_to_string(Path::new(&sdcard).join("edited.jpg")).unwrap();
             assert_eq!(left, "new!\n");
         }
     }
@@ -634,12 +641,13 @@ mod tests {
             let all: Vec<PathBuf> = chosen.iter().cloned().collect();
             backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
             let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
-            let (matched, left) = match_on_phone(&serial, &wanted).unwrap();
+            let device = phone::AdbDevice::new(&serial);
+            let (matched, left) = match_on_phone(&device, &wanted).unwrap();
             assert_eq!((matched.len(), left), (5, 1), "{matched:?}");
             // Changed on the phone after the check: it must stay.
             phone::shell(&serial, "echo more >> /sdcard/E2E/free/edited.txt");
 
-            let msg = delete_from_phone(&serial, &matched).unwrap();
+            let msg = delete_from_phone(&device, &matched).unwrap();
 
             assert!(msg.starts_with("Deleted 4 files"), "{msg}");
             let on_phone = phone::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);

@@ -4,7 +4,7 @@ use super::scratch::Scratch;
 use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold};
 use crate::password::locked;
-use crate::phone::{adb, connected, run, shell};
+use crate::phone::Device;
 use crate::store::{is_sealed, plain_path, root_of};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
@@ -65,7 +65,7 @@ fn only_in(
 /// With `check`, installs nothing and says what a restore would do. `only` limits it to those
 /// APK files of the backup. Also returns how many apps failed to install.
 pub fn restore_apps(
-    serial: &str,
+    device: &dyn Device,
     folder: &Path,
     only: Option<&HashSet<PathBuf>>,
     check: bool,
@@ -82,14 +82,14 @@ pub fn restore_apps(
         report(Msg::Locked(root));
         return Err(LOCKED.into());
     }
-    if !connected(serial) {
+    if !device.connected() {
         return Err(DISCONNECTED_APPS.into());
     }
-    let installed = shell(serial, "pm list packages");
+    let installed = device.shell("pm list packages").unwrap_or_default();
     // Every phone lists the system itself; without it the list did not come, and each app
     // would look missing.
     if !installed.lines().any(|l| l.trim() == "package:android") {
-        if !connected(serial) {
+        if !device.connected() {
             return Err(DISCONNECTED_APPS.into());
         }
         return Err("The phone did not say which apps it has, so no app was installed. Unlock the phone, then restore again.".into());
@@ -136,16 +136,13 @@ pub fn restore_apps(
             })
             .collect::<Result<_, _>>()
             .unwrap_or_default();
-        // Without -r an app that is already there fails instead of being replaced.
-        let mut c = adb();
-        c.args(["-s", serial, "install-multiple"]).args(&opened);
-        let installed = !opened.is_empty() && String::from_utf8_lossy(&run(c)).contains("Success");
+        let installed = !opened.is_empty() && device.install(&opened).is_ok();
         if let Some(dir) = into {
             let _ = fs::remove_dir_all(dir);
         }
         if installed {
             done += 1;
-        } else if !connected(serial) {
+        } else if !device.connected() {
             return Err(DISCONNECTED_APPS.into());
         } else {
             failed.push(pkg.clone());

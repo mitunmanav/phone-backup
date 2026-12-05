@@ -2,7 +2,7 @@
 
 use crate::backup::{Pick, Summary, adb_backup, adb_backup_run};
 use crate::job::Msg;
-use crate::phone::shell;
+use crate::phone::Device;
 use crate::restore::files::restore_in;
 use crate::restore::personal::PERSONAL;
 use crate::words::{count, files};
@@ -18,12 +18,12 @@ type RunFiles = (PathBuf, HashSet<PathBuf>);
 /// move as if it were today's; `transfer_now` leaves those kinds out as the check said.
 static UNREAD: Mutex<Option<HashMap<PathBuf, [bool; 4]>>> = Mutex::new(None);
 
-/// Phone to phone, first step: backs up `from` (serial, model), then checks what restoring that
+/// Phone to phone, first step: backs up `from` (phone, model), then checks what restoring that
 /// backup to `to` would do. Returns the new backup's folder and the files and apps of this run, once
 /// made, and what was found. Only that run moves: the folder holds earlier backups of the phone too.
 pub fn transfer_check(
-    from: (&str, &str),
-    to: (&str, &str),
+    from: (&dyn Device, &str),
+    to: (&dyn Device, &str),
     dest: &Path,
     pick: Pick,
     report: &dyn Fn(Msg),
@@ -47,7 +47,7 @@ pub fn transfer_check(
     }
     let found = restore_in(to, &s.root, pick, Some(&ran), None, true, true, report);
     // On screen only: the check is not saved, and names of accounts stay off disk.
-    let accounts = accounts(&shell(from.0, "dumpsys account"));
+    let accounts = accounts(&from.0.shell("dumpsys account").unwrap_or_default());
     let sign_in = match accounts.is_empty() {
         true => String::new(),
         false => format!("\nSign in again on {}: {}.", to.1, accounts.join(", ")),
@@ -187,11 +187,11 @@ fn safety_said(s: &Summary) -> (String, usize) {
     (said + "\n", unsaved.len())
 }
 
-/// Phone to phone, second step: with `safety`, first backs up all of `to` (serial, model) into
+/// Phone to phone, second step: with `safety`, first backs up all of `to` (phone, model) into
 /// its own folder; then restores `ran`, the files and apps of the check's backup in `folder`, to it.
 /// The failed count includes what the safety backup could not save.
 pub fn transfer_now(
-    to: (&str, &str),
+    to: (&dyn Device, &str),
     dest: &Path,
     folder: &Path,
     ran: &HashSet<PathBuf>,
@@ -337,6 +337,7 @@ mod tests {
         use super::*;
         use crate::backup::RESTORE_REPORT;
         use crate::library::saved_backups;
+        use crate::phone::AdbDevice;
         use std::fs;
 
         #[test]
@@ -353,8 +354,9 @@ mod tests {
                 ..Pick::default()
             };
             let quiet = |_: Msg| {};
+            let (from, to) = (AdbDevice::new(&serial), AdbDevice::new(tcp));
             let (run, found) =
-                transfer_check((&serial, "From"), (tcp, "To"), dest, pick.clone(), &quiet);
+                transfer_check((&from, "From"), (&to, "To"), dest, pick.clone(), &quiet);
             let (folder, ran) = run.expect("the first phone was backed up");
             let found = found.unwrap();
             assert!(
@@ -369,13 +371,15 @@ mod tests {
             let stale = folder.join("files/E2E/stale-from-earlier-run.txt");
             fs::write(&stale, "old").unwrap();
             let (done, _) =
-                transfer_now((tcp, "To"), dest, &folder, &ran, pick, true, &quiet).unwrap();
+                transfer_now((&to, "To"), dest, &folder, &ran, pick, true, &quiet).unwrap();
             assert!(done.starts_with("Safety backup of To saved in"), "{done}");
             // The safety backup has its own folder beside the source's.
             assert_eq!(saved_backups(dest).len(), 2);
             assert!(folder.join(RESTORE_REPORT).exists());
             assert!(
-                !shell(tcp, "ls /sdcard/E2E").contains("stale-from-earlier-run"),
+                !to.shell("ls /sdcard/E2E")
+                    .unwrap_or_default()
+                    .contains("stale-from-earlier-run"),
                 "a file outside this run must not be restored"
             );
         }

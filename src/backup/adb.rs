@@ -7,17 +7,14 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, OLD_PULLING, PULLING};
 use crate::backup::names::{Names, file_name, natural, unclashed};
-use crate::backup::pull::{AdbPhone, Source, pull};
+use crate::backup::pull::pull;
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk, kind};
 use crate::disk::{free_space, safe_name};
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::phone::{
-    DISCONNECTED, adb, connected, helper, interrupted, is_wifi, logged_for, phone_id, sh_quote,
-    shell,
-};
+use crate::phone::{DISCONNECTED, Device, adb, helper, is_wifi, logged_for, sh_quote};
 use crate::store::plain_path;
 use crate::words::size;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -94,8 +91,12 @@ fn parse_listing(out: &str) -> Option<Listing> {
 }
 
 /// The files under `remote_root`, or None when the phone did not finish the list.
-fn listing(serial: &str, remote_root: &str) -> Option<Listing> {
-    parse_listing(&shell(serial, &listing_command(remote_root)))
+fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
+    parse_listing(
+        &phone
+            .shell(&listing_command(remote_root))
+            .unwrap_or_default(),
+    )
 }
 
 /// Lists every installed app's installer files as `size mtime package path`, then the end line.
@@ -182,22 +183,22 @@ const NO_SERIAL: &str = "The phone did not give its serial number, which names i
 
 /// The name of the phone's backup folder: model and serial number. Over Wi-Fi the adb serial is
 /// an address that changes, so it never stands in for the phone's own serial number.
-fn backup_folder(serial: &str, model: &str) -> Result<String, String> {
-    let id = phone_id(serial);
-    if id == serial && is_wifi(serial) {
+fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
+    let id = phone.id();
+    if id == phone.serial() && is_wifi(phone.serial()) {
         return Err(NO_SERIAL.into());
     }
     Ok(safe_name(&format!("{model}_{id}")))
 }
 
 pub fn adb_backup(
-    serial: &str,
+    phone: &dyn Device,
     model: &str,
     dest: &Path,
     pick: Pick,
     report: &dyn Fn(Msg),
 ) -> Result<Summary, String> {
-    adb_backup_run(serial, model, dest, pick, report).map(|(s, _)| s)
+    adb_backup_run(phone, model, dest, pick, report).map(|(s, _)| s)
 }
 
 /// What a backup plans to copy, from the phone's lists.
@@ -216,17 +217,17 @@ struct Plan {
 /// `adb_backup`, plus the files and app installers this run covered. The backup folder keeps
 /// everything from earlier runs too, so a transfer restores only this list.
 pub fn adb_backup_run(
-    serial: &str,
+    phone: &dyn Device,
     model: &str,
     dest: &Path,
     pick: Pick,
     report: &dyn Fn(Msg),
 ) -> Result<(Summary, HashSet<PathBuf>), String> {
-    if !connected(serial) {
+    if !phone.connected() {
         return Err(DISCONNECTED.into());
     }
     let status = |s: String| report(Msg::Status(s));
-    let root = dest.join(backup_folder(serial, model)?);
+    let root = dest.join(backup_folder(phone, model)?);
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -255,10 +256,10 @@ pub fn adb_backup_run(
     let mut plan = Plan::default();
     if pick.files {
         // Shared storage (photos, videos, downloads, documents, app media) plus any SD cards.
-        for (remote_root, top) in storages(&|cmd| shell(serial, cmd)) {
+        for (remote_root, top) in storages(&|cmd| phone.shell(cmd).unwrap_or_default()) {
             status(format!("Reading the file list on {model}…"));
             plan_storage(
-                serial,
+                phone,
                 &root,
                 &remote_root,
                 &top,
@@ -272,10 +273,10 @@ pub fn adb_backup_run(
         // Installers of apps the user installed (base + split APKs). App private data is not
         // readable without root on Android 12+, so this restores the apps, not their logins.
         status("Reading the list of installed apps…".into());
-        match parse_apps(&shell(serial, APPS)) {
+        match parse_apps(&phone.shell(APPS).unwrap_or_default()) {
             Some(apks) => plan_apps(&root, apks, &mut plan),
             None => {
-                if let Some(why) = interrupted(serial) {
+                if let Some(why) = phone.interrupted() {
                     return Err(why.into());
                 }
                 plan.notes.push(
@@ -287,7 +288,7 @@ pub fn adb_backup_run(
     if stopped() {
         return Err(STOPPED.into());
     }
-    if !connected(serial) {
+    if !phone.connected() {
         return Err(DISCONNECTED.into());
     }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
@@ -323,7 +324,7 @@ pub fn adb_backup_run(
     }
     let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
     let copy = copy_files(
-        &AdbPhone(serial),
+        phone,
         &root,
         jobs,
         &sums_before,
@@ -332,7 +333,7 @@ pub fn adb_backup_run(
         seal.as_ref(),
         report,
     )?;
-    if let Some(why) = interrupted(serial) {
+    if let Some(why) = phone.interrupted() {
         copy.save_sums(&root, &[], report);
         return Err(why.into());
     }
@@ -350,7 +351,7 @@ pub fn adb_backup_run(
         .collect();
 
     let data = if pick.data {
-        save_personal(serial, &root, &rec, report)
+        save_personal(phone, &root, &rec, report)
     } else {
         Personal::default()
     };
@@ -399,7 +400,7 @@ pub fn adb_backup_run(
 /// Lists one storage of the phone and plans its picked files. Every listed file is named, picked
 /// or not, so each keeps its path in the backup whatever is picked.
 fn plan_storage(
-    serial: &str,
+    phone: &dyn Device,
     root: &Path,
     remote_root: &str,
     top: &str,
@@ -407,10 +408,10 @@ fn plan_storage(
     names: &mut Names,
     plan: &mut Plan,
 ) -> Result<(), String> {
-    let list = match listing(serial, remote_root) {
+    let list = match listing(phone, remote_root) {
         Some(list) if !list.rows.is_empty() || list.complete => list,
         _ => {
-            if let Some(why) = interrupted(serial) {
+            if let Some(why) = phone.interrupted() {
                 return Err(why.into());
             }
             if top == "files" {
@@ -536,7 +537,7 @@ impl Copied {
 /// checksum file from before the run and `existed` says which files the backup had.
 #[allow(clippy::too_many_arguments)]
 fn copy_files(
-    phone: &dyn Source,
+    phone: &dyn Device,
     root: &Path,
     jobs: Vec<Job>,
     before: &BTreeMap<String, String>,
@@ -623,12 +624,18 @@ struct Personal {
 }
 
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
-/// helper app where it starts. Many phones refuse these to ADB; the summary says so.
-fn save_personal(serial: &str, root: &Path, rec: &Recorder, report: &dyn Fn(Msg)) -> Personal {
+/// helper app where it starts. Many phones refuse these to ADB; the summary says so. The helper
+/// and the picture message files are reached through adb itself, by the phone's serial.
+fn save_personal(
+    phone: &dyn Device,
+    root: &Path,
+    rec: &Recorder,
+    report: &dyn Fn(Msg),
+) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
     status("Starting the helper on the phone. Allow it if the phone asks…");
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
-    let (helper, why) = match helper::start(serial) {
+    let (helper, why) = match helper::start(phone.serial()) {
         Ok(helper) => (Some(helper), None),
         Err(why) => (None, Some(why)),
     };
@@ -663,10 +670,10 @@ fn save_personal(serial: &str, root: &Path, rec: &Recorder, report: &dyn Fn(Msg)
             "content query --uri content://mms --projection _id:date:msg_box:sub; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type; done",
         ),
     ] {
-        let old = shell(serial, query);
+        let old = phone.shell(query).unwrap_or_default();
         let (text, json) = helper::fuller(old.clone(), helper.as_ref().and_then(|h| h.read(file)));
         // A cut-off answer still starts with "Row:" and would replace the last full copy.
-        if let Some(e) = interrupted(serial) {
+        if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
             break;
         }
@@ -680,7 +687,11 @@ fn save_personal(serial: &str, root: &Path, rec: &Recorder, report: &dyn Fn(Msg)
         let mut saved = ok;
         if ok {
             if file == "mms.txt" {
-                let att = mms_attachments(serial, &dir.join("mms"), rec.seal_for(&dir.join("x")));
+                let att = mms_attachments(
+                    phone.serial(),
+                    &dir.join("mms"),
+                    rec.seal_for(&dir.join("x")),
+                );
                 saved &= att.all_saved;
                 out.written.extend(att.written);
                 out.held.extend(att.held);
@@ -988,7 +999,7 @@ mod tests {
         use crate::job::STOP;
         use crate::library::{file_as_of, runs};
         use crate::password::{Scope, forget, protect, set_password, unlock, unprotect};
-        use crate::phone::{Phone, adb, detect, shell_each};
+        use crate::phone::{AdbDevice, Phone, adb, detect, shell, shell_each};
         use crate::restore::{backup_files, restore_apps, restore_files, restore_version};
         use crate::store::{is_sealed, read_text};
         use crate::words::files;
@@ -1000,6 +1011,10 @@ mod tests {
             std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
         }
 
+        fn phone() -> AdbDevice {
+            AdbDevice::new(serial())
+        }
+
         fn quiet(_: Msg) {}
 
         #[test]
@@ -1009,7 +1024,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dest = tmp.path();
             let all = Pick::default();
-            let first = adb_backup(&serial, "E2E", dest, all.clone(), &quiet).unwrap();
+            let first = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
             println!(
                 "first: files {} copied {} errors {:?} data {:?}",
                 first.files, first.copied, first.errors, first.data
@@ -1111,7 +1126,7 @@ mod tests {
                 ..Pick::default()
             };
             let other = tempfile::tempdir().unwrap();
-            let part = adb_backup(&serial, "E2E", other.path(), some, &quiet).unwrap();
+            let part = adb_backup(&phone(), "E2E", other.path(), some, &quiet).unwrap();
             let held = backup_files(&part.root, None).unwrap();
             assert!(held.iter().all(|(p, ..)| {
                 p.starts_with(part.root.join("files").join("E2E"))
@@ -1120,7 +1135,7 @@ mod tests {
             assert_eq!(held.len(), part.files);
             assert!(part.root.join("files/E2E/Docs/a_b.txt").exists());
 
-            let again = adb_backup(&serial, "E2E", dest, all.clone(), &quiet).unwrap();
+            let again = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
             assert_eq!(
                 (again.copied, again.files, again.errors.len()),
                 (0, first.files, 0)
@@ -1134,7 +1149,7 @@ mod tests {
 
             // A file that changed on the phone replaces the old copy whole.
             shell(&serial, "echo changed > /sdcard/E2E/Docs/-dash.txt");
-            let changed = adb_backup(&serial, "E2E", dest, all.clone(), &quiet).unwrap();
+            let changed = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
             assert_eq!((changed.copied, changed.errors.len()), (1, 0));
             assert_eq!(
                 fs::read_to_string(e2e.join("Docs/-dash.txt")).unwrap(),
@@ -1163,15 +1178,15 @@ mod tests {
             // Choosing files restores only those.
             let one = HashSet::from([first.root.join("files/E2E/many/f7.txt")]);
             let (msg, _) =
-                restore_files(&serial, &first.root, Some(&one), None, true, &quiet).unwrap();
+                restore_files(&phone(), &first.root, Some(&one), None, true, &quiet).unwrap();
             assert!(msg.starts_with("Files: will copy 1 file ("), "{msg}");
-            let (msg, _) = restore_files(&serial, &first.root, None, None, true, &quiet).unwrap();
+            let (msg, _) = restore_files(&phone(), &first.root, None, None, true, &quiet).unwrap();
             assert!(
                 msg.starts_with(&format!("Files: will copy {} (", files(gone.len()))),
                 "{msg}"
             );
             let (msg, failed) =
-                restore_files(&serial, &first.root, None, None, false, &quiet).unwrap();
+                restore_files(&phone(), &first.root, None, None, false, &quiet).unwrap();
             println!("restore: {msg}");
             assert_eq!(failed, 0, "{msg}");
             assert!(
@@ -1186,12 +1201,12 @@ mod tests {
             assert_eq!(sh(&format!("cat {}", sh_quote(&deep_remote))), "deep\n");
             // Windows-safe names stay on the computer, never copied back as extra files.
             assert_eq!(sh("ls /sdcard/E2E/Docs | grep -c -e _CON -e 'dot_'"), "0\n");
-            let (msg, _) = restore_files(&serial, &first.root, None, None, false, &quiet).unwrap();
+            let (msg, _) = restore_files(&phone(), &first.root, None, None, false, &quiet).unwrap();
             assert!(msg.starts_with("Copied 0 files back"), "{msg}");
             // Every saved app is still installed, so nothing is reinstalled.
-            let (msg, _) = restore_apps(&serial, &first.root, None, true, &quiet).unwrap();
+            let (msg, _) = restore_apps(&phone(), &first.root, None, true, &quiet).unwrap();
             assert_eq!(msg, "Apps: every saved app is already on the phone.");
-            let (msg, _) = restore_apps(&serial, &first.root, None, false, &quiet).unwrap();
+            let (msg, _) = restore_apps(&phone(), &first.root, None, false, &quiet).unwrap();
             assert!(msg.starts_with("Installed 0 of"), "{msg}");
         }
 
@@ -1199,7 +1214,6 @@ mod tests {
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn stop_and_unplug_leave_no_half_files_and_a_phone_is_listed_once() {
-            let serial = serial();
             let tcp = "127.0.0.1:5555";
             let adb_count = || {
                 detect()
@@ -1231,7 +1245,7 @@ mod tests {
             }
             let stop = || STOP.store(true, Ordering::Relaxed);
             let r = adb_backup(
-                &serial,
+                &phone(),
                 "E2E",
                 dest,
                 pick.clone(),
@@ -1247,7 +1261,7 @@ mod tests {
             };
             let other = tempfile::tempdir().unwrap();
             let r = adb_backup(
-                tcp,
+                &AdbDevice::new(tcp),
                 "E2E",
                 other.path(),
                 pick.clone(),
@@ -1255,7 +1269,7 @@ mod tests {
             );
             assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
             // Interrupted copies are never mistaken for finished ones.
-            let again = adb_backup(&serial, "E2E", other.path(), pick.clone(), &quiet).unwrap();
+            let again = adb_backup(&phone(), "E2E", other.path(), pick.clone(), &quiet).unwrap();
             assert!(
                 again.errors.is_empty() && again.copied > 0,
                 "{:?}",
@@ -1288,11 +1302,11 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(3));
             };
             put("first");
-            let one = adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            let one = adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             put("second");
-            adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             put("third");
-            adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             let root = one.root;
             let runs = runs(&root);
             assert_eq!(runs.len(), 3, "{runs:?}");
@@ -1319,7 +1333,7 @@ mod tests {
                 ..Pick::default()
             };
             let (said, failed) = restore_version(
-                &serial,
+                &phone(),
                 "E2E",
                 &root,
                 files_only,
@@ -1360,7 +1374,7 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(3));
             };
             put("first");
-            let one = adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            let one = adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             let root = one.root;
             set_password(&root, "e2e password", Scope::All).unwrap();
             protect(&root, &quiet).unwrap();
@@ -1368,7 +1382,7 @@ mod tests {
             assert!(sealed.exists() && !root.join("files/E2E/Docs/secret.txt").exists());
 
             put("second");
-            let two = adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            let two = adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             // Only the changed file was copied again, though every file is sealed.
             assert_eq!(two.copied, 1, "{:?}", two.errors);
             assert_eq!(read_text(&sealed).unwrap(), "second\n");
@@ -1398,7 +1412,7 @@ mod tests {
                 ..Pick::default()
             };
             let (said, failed) = restore_version(
-                &serial,
+                &phone(),
                 "E2E",
                 &root,
                 files_only,
@@ -1433,7 +1447,7 @@ mod tests {
                 data: true,
                 ..Pick::default()
             };
-            let first = adb_backup(&serial, "E2E", dest, pick.clone(), &quiet).unwrap();
+            let first = adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             let sms = first.root.join("data").join("sms.txt");
             let before = fs::read_to_string(&sms).unwrap();
             assert!(!before.is_empty());
@@ -1449,7 +1463,7 @@ mod tests {
                     STOP.store(true, Ordering::Relaxed);
                 }
             };
-            let r = adb_backup(&serial, "E2E", dest, pick, &stop_when_saving);
+            let r = adb_backup(&phone(), "E2E", dest, pick, &stop_when_saving);
             STOP.store(false, Ordering::Relaxed);
             assert_eq!(r.err().as_deref(), Some(STOPPED));
             assert_eq!(fs::read_to_string(&sms).unwrap(), before);

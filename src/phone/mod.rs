@@ -1,6 +1,7 @@
 //! The connected phone: finding adb, spotting devices, Wi-Fi pairing, updates and the helper app.
 
 mod adb;
+mod device;
 mod devices;
 pub(crate) mod helper;
 mod setup;
@@ -11,6 +12,7 @@ pub use adb::{
     sh_quote, shell, shell_each,
 };
 pub(crate) use adb::{QUICK, logged_for};
+pub use device::{AdbDevice, Device};
 pub use devices::detect;
 pub(crate) use devices::{is_phone, is_wifi};
 pub use setup::{check_update, explorer, get_adb, windows_tool};

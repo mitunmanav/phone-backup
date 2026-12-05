@@ -563,8 +563,10 @@ impl App {
                             say("Checking the files on the phone…".into());
                             tools::Done::Matched(
                                 serial.clone(),
-                                tools::chosen_on_phone(&f, &chosen)
-                                    .and_then(|wanted| tools::match_on_phone(&serial, &wanted)),
+                                tools::chosen_on_phone(&f, &chosen).and_then(|wanted| {
+                                    let device = phone::AdbDevice::new(serial.as_str());
+                                    tools::match_on_phone(&device, &wanted)
+                                }),
                             )
                         });
                     }
@@ -889,7 +891,8 @@ impl App {
                 self.free_pick = None;
                 self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
-                    tools::Done::Text(tools::delete_from_phone(&serial, &list))
+                    let device = phone::AdbDevice::new(serial);
+                    tools::Done::Text(tools::delete_from_phone(&device, &list))
                 });
             }
             _ => {}

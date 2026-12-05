@@ -88,7 +88,8 @@ impl App {
             } else {
                 // One phone failing (say, unplugged) must not skip the others.
                 for (serial, model) in &adb {
-                    match backup::adb_backup(serial, model, &dest, pick.clone(), report) {
+                    let device = phone::AdbDevice::new(serial.as_str());
+                    match backup::adb_backup(&device, model, &dest, pick.clone(), report) {
                         Ok(mut s) => {
                             prune(&mut s);
                             done.push(s)
@@ -223,7 +224,7 @@ impl App {
                 ..Pick::default()
             };
             let result = restore::restore_version(
-                &serial,
+                &phone::AdbDevice::new(serial),
                 &phone,
                 &folder,
                 pick,
@@ -334,7 +335,7 @@ impl App {
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
                 self.spawn_job(fail, move |report| {
                     let r = restore::transfer_now(
-                        (&to, &to_model),
+                        (&phone::AdbDevice::new(to), &to_model),
                         &dest,
                         &folder,
                         &ran,
@@ -359,8 +360,8 @@ impl App {
                 let fail = |e| End::Msg(Msg::Transferred(None, Err(e)));
                 self.spawn_job(fail, move |report| {
                     let (folder, r) = restore::transfer_check(
-                        (&from, &from_model),
-                        (&to, &to_model),
+                        (&phone::AdbDevice::new(from.as_str()), &from_model),
+                        (&phone::AdbDevice::new(to), &to_model),
                         &dest,
                         pick,
                         report,
