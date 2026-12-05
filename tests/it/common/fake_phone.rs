@@ -499,6 +499,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             out
         }
         ("stat", "-f") => format!("{} 4096\n", FREE / 4096),
+        ("df", "-k") => format!(
+            "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse {} 0 {} 0% {}\n",
+            FREE / 1024,
+            FREE / 1024,
+            arg(2)
+        ),
         ("stat", "-c") => w[3..]
             .iter()
             .filter_map(|p| {

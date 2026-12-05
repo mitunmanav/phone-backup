@@ -65,6 +65,9 @@ pub struct Pick {
     pub max_size: Option<u64>,
     /// Restore only: which of `PERSONAL` to put back, when `data` is on.
     pub personal: [bool; 4],
+    /// Restore only: copy files even though the phone did not say how much space is free, as
+    /// the user chose after being asked.
+    pub space_unknown_ok: bool,
 }
 
 impl Default for Pick {
@@ -77,6 +80,7 @@ impl Default for Pick {
             kinds: [true; 5],
             max_size: None,
             personal: [true; 4],
+            space_unknown_ok: false,
         }
     }
 }

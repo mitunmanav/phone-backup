@@ -202,8 +202,37 @@ impl App {
 
     /// Restores photos and files first, then apps, then contacts, calls, calendar and messages,
     /// from one backup folder.
-    /// With `check`, changes nothing on the phone and reports what a restore would do.
+    /// With `check`, changes nothing on the phone and reports what a restore would do. A restore
+    /// whose check or last try found the phone's free space unknown asks first.
     pub(crate) fn restore(&mut self, plan: Plan, check: bool) {
+        match self.space_unknown(&plan) {
+            Some(said) if !check => self.ask = Some(Ask::SpaceUnknown(plan, said, false)),
+            _ => self.run_restore(plan, check, false),
+        }
+    }
+
+    /// The restore of `plan`, which the user chose to run although the phone did not say how
+    /// much space is free.
+    pub(crate) fn restore_anyway(&mut self, plan: Plan) {
+        self.run_restore(plan, false, true);
+    }
+
+    /// What the check of `plan`, or its restore that stopped, said about storages whose free
+    /// space the phone did not say, or None.
+    fn space_unknown(&self, plan: &Plan) -> Option<Vec<String>> {
+        let checked = match self.preview_for(Some(plan)) {
+            Some(Ok(said)) => said.as_str(),
+            _ => "",
+        };
+        let stopped = match &self.restore_msg {
+            Some(Err(e)) => e.as_str(),
+            _ => "",
+        };
+        let said = space_unknown_lines(&format!("{checked}\n{stopped}"));
+        (!said.is_empty()).then_some(said)
+    }
+
+    fn run_restore(&mut self, plan: Plan, check: bool, space_unknown_ok: bool) {
         if !self.begin(Job::Restore) {
             return;
         }
@@ -221,6 +250,7 @@ impl App {
                 apps,
                 data: personal.contains(&true),
                 personal,
+                space_unknown_ok,
                 ..Pick::default()
             };
             let result = restore::restore_version(
@@ -295,8 +325,25 @@ impl App {
     }
 
     /// Phone to phone. Without a checked plan: backs up the first phone and checks what
-    /// restoring it to the second would do. With one: the safety backup, then the restore.
+    /// restoring it to the second would do. With one: the safety backup, then the restore. A
+    /// transfer whose check or last try found the phone's free space unknown asks first.
     pub(crate) fn transfer(&mut self, plan: Option<(Plan, bool)>) {
+        match plan {
+            Some((plan, false)) => match self.space_unknown(&plan) {
+                Some(said) => self.ask = Some(Ask::SpaceUnknown(plan, said, true)),
+                None => self.run_transfer(Some((plan, false)), false),
+            },
+            plan => self.run_transfer(plan, false),
+        }
+    }
+
+    /// The transfer of the checked `plan`, which the user chose to run although the phone did
+    /// not say how much space is free.
+    pub(crate) fn transfer_anyway(&mut self, plan: Plan) {
+        self.run_transfer(Some((plan, false)), true);
+    }
+
+    fn run_transfer(&mut self, plan: Option<(Plan, bool)>, space_unknown_ok: bool) {
         let (Some(from), Some(to)) = (self.from.clone(), self.to.clone()) else {
             return;
         };
@@ -306,6 +353,7 @@ impl App {
             apps: self.restore_apps,
             data: self.restore_personal.contains(&true),
             personal: self.restore_personal,
+            space_unknown_ok,
             ..Pick::default()
         };
         if !self.begin(Job::Restore) {
@@ -390,6 +438,20 @@ impl App {
             End::Msg(Msg::Tidied(r))
         });
     }
+}
+
+/// The sentences of `said` that name a storage whose free space the phone did not say, each once.
+pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (at, _) in said.match_indices(restore::SPACE_UNKNOWN) {
+        let rest = &said[at..];
+        let end = rest.find(". ").map_or(rest.len(), |e| e + 1);
+        let line = rest[..end].trim_end().to_string();
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// Older versions go only after a backup that copied everything it was asked to, with nothing
@@ -479,5 +541,47 @@ mod tests {
         let (result, left) = backup_outcome(Vec::new(), failed);
         assert_eq!(result.err().as_deref(), Some("One: locked\nTwo: unplugged"));
         assert!(left.is_empty());
+    }
+
+    fn app() -> App {
+        App::with(
+            egui::Context::default(),
+            prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        )
+    }
+
+    const UNKNOWN: &str = "Files: will copy 3 files (15 B) to the phone. The phone did not say how much space is free on the SD card, where the restore needs 5.2 GB. You will be asked before anything is copied.";
+
+    #[test]
+    fn the_free_space_question_names_each_storage_once() {
+        let said = format!("{UNKNOWN}\n{UNKNOWN} Apps: none.");
+
+        assert_eq!(
+            space_unknown_lines(&said),
+            [
+                "The phone did not say how much space is free on the SD card, where the restore needs 5.2 GB."
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_now_asks_first_when_the_check_could_not_read_the_free_space() {
+        let mut app = app();
+        let plan: Plan = ("serial".into(), "b".into(), true, false, None, [false; 4]);
+        app.preview = Some((plan.clone(), Ok(UNKNOWN.into())));
+
+        app.restore(plan, false);
+
+        assert!(matches!(app.ask, Some(Ask::SpaceUnknown(_, _, false))));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn a_restore_whose_free_space_was_read_starts_without_asking() {
+        let mut app = app();
+        let plan: Plan = ("serial".into(), "b".into(), true, false, None, [false; 4]);
+        app.preview = Some((plan.clone(), Ok("Files: will copy 3 files (15 B).".into())));
+
+        assert_eq!(app.space_unknown(&plan), None);
     }
 }

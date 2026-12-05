@@ -542,13 +542,27 @@ fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
 /// already has, so restoring twice copies nothing twice and nothing on the phone is replaced.
 /// With `check`, copies nothing and says what a restore would do. `only` limits it to those
 /// files of the backup, and `version` to the backup as of that older version, found with
-/// [`as_of`]. Also returns how many files could not be copied.
+/// [`as_of`]. Also returns how many files could not be copied. When the phone does not say how
+/// much space is free, nothing is copied: see [`SPACE_UNKNOWN`].
 pub fn restore_files(
     device: &dyn Device,
     folder: &Path,
     only: Option<&HashSet<PathBuf>>,
     version: Option<&AsOf>,
     check: bool,
+    report: &dyn Fn(Msg),
+) -> Result<(String, usize), String> {
+    restore_files_as(device, folder, only, version, (check, false), report)
+}
+
+/// `restore_files` with `(check, space_unknown_ok)`: with `space_unknown_ok`, files are copied
+/// even though the phone did not say how much space is free, as the user chose.
+fn restore_files_as(
+    device: &dyn Device,
+    folder: &Path,
+    only: Option<&HashSet<PathBuf>>,
+    version: Option<&AsOf>,
+    (check, space_unknown_ok): (bool, bool),
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     if !device.connected() {
@@ -601,7 +615,7 @@ pub fn restore_files(
     let to_copy = jobs.len();
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
     // Each storage (the phone, an SD card) has its own free space.
-    let mut space_said = Vec::new();
+    let mut unknown = Vec::new();
     for root in &roots {
         let here: u64 = jobs
             .iter()
@@ -611,16 +625,20 @@ pub fn restore_files(
         if here == 0 {
             continue;
         }
-        let free = device
-            .shell(&format!("stat -f -c '%a %S' {}", sh_quote(root)))
-            .unwrap_or_default();
         let place = if root == "/sdcard" {
             "the phone"
         } else {
             "the SD card"
         };
-        space_said.extend(room(place, here, &free)?);
+        match free_space(device, root) {
+            Some(free) => room(place, here, free)?,
+            None => unknown.push(format!(
+                "{SPACE_UNKNOWN} {place}, where the restore needs {}.",
+                size(here)
+            )),
+        }
     }
+    let space_said = space_lines(unknown, check, space_unknown_ok)?;
     if check {
         let (same, other) = same_size(device, &already.iter().collect::<Vec<_>>());
         let msg = format!(
@@ -919,20 +937,51 @@ fn other_size_line(other: &[&Job], done: bool) -> Option<String> {
     ))
 }
 
-/// Whether `place` ("the phone" or "the SD card") has room for `needed` bytes, from what
-/// `stat -f -c '%a %S'` printed there: Err when it has not, a line to say when the phone did not
-/// say, as the restore then goes on unchecked.
-fn room(place: &str, needed: u64, stat: &str) -> Result<Option<String>, String> {
-    let free = stat
-        .trim()
-        .split_once(' ')
-        .and_then(|(a, b)| a.parse::<u64>().ok()?.checked_mul(b.trim().parse().ok()?));
-    let Some(free) = free else {
-        return Ok(Some(format!(
-            "The phone did not say how much space is free on {place}; make sure it has room for {}.",
-            size(needed)
-        )));
+/// The start of the line a restore gives for a storage whose free space the phone did not say.
+/// A restore then copies nothing unless the user said to go on.
+pub const SPACE_UNKNOWN: &str = "The phone did not say how much space is free on";
+
+/// The free space of the phone storage `root`, from `stat -f` or, on a phone without it, from
+/// `df -k`. None when neither says.
+fn free_space(device: &dyn Device, root: &str) -> Option<u64> {
+    let stat = device
+        .shell(&format!("stat -f -c '%a %S' {}", sh_quote(root)))
+        .unwrap_or_default();
+    let df = || {
+        device
+            .shell(&format!("df -k {}", sh_quote(root)))
+            .unwrap_or_default()
     };
+    free_from_stat(&stat).or_else(|| free_from_df(&df()))
+}
+
+/// Free bytes from what `stat -f -c '%a %S'` printed: free blocks and the block size.
+fn free_from_stat(stat: &str) -> Option<u64> {
+    let (blocks, block) = stat.trim().split_once(' ')?;
+    blocks
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(block.trim().parse().ok()?)
+}
+
+/// Free bytes from what `df -k` printed: its header, then the storage's line, whose free
+/// kilobytes stand just before the use percentage.
+fn free_from_df(df: &str) -> Option<u64> {
+    let mut lines = df.lines().map(str::trim).filter(|l| !l.is_empty());
+    if !lines.next()?.starts_with("Filesystem") {
+        return None;
+    }
+    let fields: Vec<&str> = lines.next_back()?.split_whitespace().collect();
+    let used = fields.iter().position(|f| {
+        f.strip_suffix('%')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })?;
+    let kb: u64 = fields.get(used.checked_sub(1)?)?.parse().ok()?;
+    kb.checked_mul(1024)
+}
+
+/// Err when `place` ("the phone" or "the SD card"), with `free` bytes, has no room for `needed`.
+fn room(place: &str, needed: u64, free: u64) -> Result<(), String> {
     // 200 MB spare so the phone itself is not left with full storage.
     if needed + 200_000_000 > free {
         return Err(format!(
@@ -941,7 +990,30 @@ fn room(place: &str, needed: u64, stat: &str) -> Result<Option<String>, String> 
             size(free)
         ));
     }
-    Ok(None)
+    Ok(())
+}
+
+/// What a restore says about the storages whose free space the phone did not say (`unknown`,
+/// one [`SPACE_UNKNOWN`] line each). A check says the restore will ask first; a restore the user
+/// did not let go on stops before anything is copied.
+fn space_lines(unknown: Vec<String>, check: bool, go_on: bool) -> Result<Vec<String>, String> {
+    if unknown.is_empty() {
+        return Ok(unknown);
+    }
+    let after = match (check, go_on) {
+        (true, _) => "You will be asked before anything is copied.",
+        (false, true) => "It went ahead as you chose.",
+        (false, false) => {
+            return Err(format!(
+                "{} Nothing was copied. Make sure there is room, then restore again and choose to go on.",
+                unknown.join(" ")
+            ));
+        }
+    };
+    Ok(unknown
+        .into_iter()
+        .map(|line| format!("{line} {after}"))
+        .collect())
 }
 
 /// The error of a restore when the phone did not say which storages it has.
@@ -1106,7 +1178,8 @@ pub(crate) fn restore_in(
     let version = found.ok().flatten();
     let version = version.as_ref();
     if pick.files && result.is_ok() {
-        result = restore_files(device, folder, only, version, check, report)
+        let how = (check, pick.space_unknown_ok);
+        result = restore_files_as(device, folder, only, version, how, report)
             .or_else(|e| none_saved("Files", e))
             .map(&mut keep);
     }
@@ -1578,25 +1651,60 @@ mod tests {
     }
 
     #[test]
-    fn unknown_free_space_is_said_not_skipped() {
-        let said = room("the SD card", 5_000, "").unwrap().unwrap();
+    fn free_space_is_read_from_stat_or_df() {
+        let df = "Filesystem     1K-blocks    Used Available Use% Mounted on\n\
+                  /dev/fuse       56692676 8123456  48569220  15% /storage/emulated\n";
+
+        assert_eq!(free_from_stat("1000 4096\n"), Some(4_096_000));
+        assert_eq!(free_from_stat("stat: unknown option -- f\n"), None);
+        assert_eq!(free_from_df(df), Some(48_569_220 * 1024));
+        assert_eq!(free_from_df("df: unknown option -- k\n"), None);
+        assert_eq!(
+            free_from_df("Filesystem 1K-blocks Used Available Use% Mounted on\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_free_space_is_said() {
+        let unknown = || {
+            vec![format!(
+                "{SPACE_UNKNOWN} the SD card, where the restore needs 5 KB."
+            )]
+        };
+
+        let check = space_lines(unknown(), true, false).unwrap();
+        let stop = space_lines(unknown(), false, false).unwrap_err();
+        let went_on = space_lines(unknown(), false, true).unwrap();
 
         assert_eq!(
-            said,
-            "The phone did not say how much space is free on the SD card; make sure it has room for 5 KB."
+            check,
+            [
+                "The phone did not say how much space is free on the SD card, where the restore needs 5 KB. You will be asked before anything is copied."
+            ]
+        );
+        assert_eq!(
+            stop,
+            "The phone did not say how much space is free on the SD card, where the restore needs 5 KB. Nothing was copied. Make sure there is room, then restore again and choose to go on."
+        );
+        assert_eq!(
+            went_on,
+            [
+                "The phone did not say how much space is free on the SD card, where the restore needs 5 KB. It went ahead as you chose."
+            ]
         );
     }
 
     #[test]
     fn too_little_free_space_stops_the_restore() {
-        let e = room("the phone", 300_000_000, "100000 4096\n").unwrap_err();
+        let e = room("the phone", 300_000_000, 409_600_000 - 200_000_000).unwrap_err();
 
         assert!(e.starts_with("Not enough space on the phone"), "{e}");
     }
 
     #[test]
     fn enough_free_space_says_nothing() {
-        assert_eq!(room("the phone", 5_000, "1000000 4096\n"), Ok(None));
+        assert_eq!(room("the phone", 5_000, 4_096_000_000), Ok(()));
     }
 
     #[test]
@@ -1704,6 +1812,18 @@ mod tests {
 
             shell(&serial, &format!("rm -f {link}"));
             assert!(said.unwrap().there.contains(link));
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn restore_reads_free_space() {
+            let device = AdbDevice::new(serial());
+
+            let df = device.shell("df -k /sdcard").unwrap();
+            let free = free_space(&device, "/sdcard");
+
+            assert!(free_from_df(&df).is_some_and(|n| n > 0), "{df}");
+            assert!(free.is_some_and(|n| n > 0), "{free:?}");
         }
     }
 }

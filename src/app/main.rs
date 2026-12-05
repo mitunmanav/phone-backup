@@ -228,6 +228,9 @@ enum Ask {
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.
     Note(String, String),
+    /// A restore, or a transfer when true, whose phone did not say how much space is free: the
+    /// plan to run if the user goes on, and what the check said of each storage.
+    SpaceUnknown(Plan, Vec<String>, bool),
 }
 
 impl Ask {

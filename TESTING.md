@@ -71,13 +71,15 @@ phone.break_pushes();          // pushes copy half; stick(path): rm cannot remov
 phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, until mend()
 phone.save_during_pull("/sdcard/DCIM/a.jpg", "new", TIME + 60);  // changes while it is pulled
 phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
+phone.cut_answers("stat -f"); phone.cut_answers("df -k");  // free space not said
 phone.read_only("/storage/1234-AB");  // nothing can be made or saved there
 phone.set_android_id("b2");    // another phone with the same model and serial number
 let root = back_up(&phone, dest.path());                  // common.rs: files only
 ```
 
 It answers the shell lines backup, restore and Free up space send (listing, `stat`,
-`sha256sum`, the delete line, `rm`, `pm list packages`, ...), and records what the job did:
+free space by `stat -f` and `df -k`, `sha256sum`, the delete line, `rm`, `pm list packages`,
+...), and records what the job did:
 `pulls()`, `pushed()`, `installed()`, `shell_lines()`, `file(path)`, `paths()`. A line it does
 not know prints nothing. The helper app (contacts, messages) is not faked: scenarios leave
 personal data out (`common::files_only()`).

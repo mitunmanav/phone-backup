@@ -1225,6 +1225,29 @@ impl App {
                     },
                 )
             }
+            Ask::SpaceUnknown(_, said, transfer) => {
+                let (title, go, what) = match transfer {
+                    true => (
+                        "Transfer without knowing the free space?",
+                        "Transfer anyway",
+                        "transfer",
+                    ),
+                    false => (
+                        "Restore without knowing the free space?",
+                        "Restore anyway",
+                        "restore",
+                    ),
+                };
+                confirm(ctx, title, go, "Cancel", true, |ui| {
+                    for line in said.iter() {
+                        ui.add(egui::Label::new(line.as_str()).wrap());
+                    }
+                    ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
+                    ui.label(muted(
+                        "The phone shows its free space in Settings, under Storage.",
+                    ));
+                })
+            }
             Ask::Note(title, text) => {
                 let text = text.clone();
                 dialog(ctx, "note", title, 440.0, "OK", |ui| {
@@ -1249,6 +1272,8 @@ impl App {
                 Some(Ask::Password(path, step)) => self.password_step(path, step),
                 Some(ask @ Ask::Unlock(..)) => self.check_password(ask),
                 Some(Ask::Recovery(..) | Ask::Note(..)) => {}
+                Some(Ask::SpaceUnknown(plan, _, true)) => self.transfer_anyway(plan),
+                Some(Ask::SpaceUnknown(plan, _, false)) => self.restore_anyway(plan),
                 Some(Ask::Archive(path, pw, again, _, must)) => {
                     if pw.is_empty() && again.is_empty() {
                         self.save_zip(path, None);

@@ -8,7 +8,7 @@ use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, set_password};
 use phone_backup::phone::LINE;
 use phone_backup::restore::{
-    backup_files, has_personal, restore_apps, restore_files, restore_version,
+    SPACE_UNKNOWN, backup_files, has_personal, restore_apps, restore_files, restore_version,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -426,6 +426,59 @@ fn a_restore_stops_when_the_phone_does_not_say_which_storages_it_has() {
 
     assert!(e.contains("did not say which storages"), "{e}");
     assert!(new.pushed().is_empty());
+}
+
+#[test]
+fn a_restore_copies_nothing_when_the_phone_does_not_say_its_free_space() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("stat -f");
+    new.cut_answers("df -k");
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    let e = restore_files(&new, &root, None, None, false, &quiet).unwrap_err();
+
+    assert!(check.contains(SPACE_UNKNOWN), "{check}");
+    assert!(
+        e.starts_with(SPACE_UNKNOWN) && e.contains("Nothing was copied"),
+        "{e}"
+    );
+    assert!(new.pushed().is_empty());
+}
+
+#[test]
+fn a_restore_goes_on_without_the_free_space_once_the_user_says_so() {
+    let dest = folder();
+    let (old, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("stat -f");
+    new.cut_answers("df -k");
+    let pick = Pick {
+        space_unknown_ok: true,
+        ..files_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("It went ahead as you chose."), "{said}");
+    assert_eq!(new.paths(), old.paths());
+}
+
+#[test]
+fn a_phone_without_stat_free_space_is_measured_with_df() {
+    let dest = folder();
+    let (old, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("stat -f");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(!said.contains(SPACE_UNKNOWN), "{said}");
+    assert_eq!(new.paths(), old.paths());
 }
 
 #[test]
