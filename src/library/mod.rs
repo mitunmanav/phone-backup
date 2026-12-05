@@ -6,8 +6,8 @@ mod manage;
 
 pub use archive::{Opened, archive_has_password, open_archive, save_archive};
 pub use history::{
-    AsOf, HISTORY, Recorder, Replaced, Run, as_of, file_as_of, gone_from, prune, rename_in_runs,
-    runs, verify_history,
+    AsOf, HISTORY, HistoryCheck, Recorder, Replaced, Run, as_of, file_as_of, gone_from, prune,
+    rename_in_runs, runs, verify_history,
 };
 pub use manage::{delete_backup, merge_backups, rename_backup};
 

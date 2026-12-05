@@ -3,7 +3,7 @@
 use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{no_link_below, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
-use crate::library::verify_history;
+use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -447,13 +447,18 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         unreadable,
         links,
     } = without_sums(root, &sums);
-    let (older, history) = verify_history(root, report);
+    let HistoryCheck {
+        checked: older,
+        no_sum,
+        lines: history,
+    } = verify_history(root, report);
     if stopped() {
         return Err("You stopped the check. The backup was not changed.".into());
     }
     let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
     let whole_list = bad_lines == 0 && twice == 0;
-    if bad.iter().all(Vec::is_empty) && unlisted && whole_list && history.is_empty() {
+    let whole_history = history.is_empty() && no_sum == 0;
+    if bad.iter().all(Vec::is_empty) && unlisted && whole_list && whole_history {
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
@@ -541,6 +546,15 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     if !history.is_empty() {
         msg += "Older versions cannot be copied again: the phone no longer has them.\n";
+    }
+    if no_sum > 0 {
+        msg += &match no_sum {
+            1 => "1 copy kept from an older version could not be checked because it has no checksum.\n".to_string(),
+            n => format!(
+                "{} copies kept from older versions could not be checked because they have no checksum.\n",
+                count(n)
+            ),
+        };
     }
     Err(msg.trim_end().to_string())
 }
@@ -726,6 +740,21 @@ mod tests {
         assert!(
             err.starts_with("1 line of the checksum file could not be read."),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn verify_is_not_all_clear_with_unchecked_history() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        fs::write(dir.path().join(CHECKSUMS), format!("{ABC}  files/a.jpg\n")).unwrap();
+        fs::create_dir_all(dir.path().join("history/r1/files")).unwrap();
+        fs::write(dir.path().join("history/r1/files/a.jpg"), "old").unwrap();
+
+        let said = verify(dir.path(), &quiet);
+
+        assert_eq!(
+            said,
+            Err("1 copy kept from an older version could not be checked because it has no checksum.".into())
         );
     }
 

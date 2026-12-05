@@ -792,20 +792,32 @@ fn prune_at(
     Ok(gone)
 }
 
-/// Re-hashes every replaced copy kept in history. Returns (files checked against a recorded
-/// sum, problems in words, one line per version that has any). A copy with no recorded sum
-/// (from a run that crashed before saving its record) is only checked to be there. A copy
-/// reached through a link or junction is not read: it could be anywhere on this computer.
-pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>) {
+/// What re-hashing the copies kept in history found.
+#[derive(Debug, Default, PartialEq)]
+pub struct HistoryCheck {
+    /// Copies checked against a recorded sum.
+    pub checked: usize,
+    /// Copies that are there but have no recorded sum, so nothing proves they are unchanged.
+    pub no_sum: usize,
+    /// Problems in words, one line per version that has any.
+    pub lines: Vec<String>,
+}
+
+/// Re-hashes every replaced copy kept in history. A copy with no recorded sum (from a run that
+/// crashed before saving its record) is only checked to be there, and counted as not checked:
+/// a fresh hash cannot prove its old content. A copy reached through a link or junction is not
+/// read: it could be anywhere on this computer.
+pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
     let runs = runs(root);
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
-    let (mut done, mut checked, mut lines) = (0, 0, Vec::new());
+    let mut done = 0;
+    let mut found = HistoryCheck::default();
     for run in &runs {
         let dir = root.join(HISTORY).join(&run.name);
         let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for r in &run.replaced {
             if stopped() {
-                return (checked, lines);
+                return found;
             }
             report(Msg::Progress {
                 done,
@@ -822,14 +834,14 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
                 Some(want) => match sha256(&at) {
                     Err(_) => missing.push(r.path.as_str()),
                     Ok(s) => {
-                        checked += 1;
+                        found.checked += 1;
                         if s != *want {
                             changed.push(r.path.as_str());
                         }
                     }
                 },
                 None if !at.is_file() => missing.push(r.path.as_str()),
-                None => {}
+                None => found.no_sum += 1,
             }
         }
         for (list, what) in [
@@ -838,7 +850,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
             (&unread, "could not be read"),
         ] {
             if !list.is_empty() {
-                lines.push(format!(
+                found.lines.push(format!(
                     "Version {}: {} {what}, for example {}.",
                     run.title(),
                     files(list.len()),
@@ -847,7 +859,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
             }
         }
         if run.bad_paths > 0 {
-            lines.push(format!(
+            found.lines.push(format!(
                 "Version {}: its record lists {} that would lead outside the backup, so {} left out.",
                 run.title(),
                 match run.bad_paths {
@@ -858,7 +870,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> (usize, Vec<String>)
             ));
         }
     }
-    (checked, lines)
+    found
 }
 
 /// The local date and time as a folder name: "2026-11-10_143205".
@@ -1389,11 +1401,11 @@ mod tests {
             2,
             &[("files/a.txt", "two"), ("files/b.txt", "bea")],
         );
-        assert_eq!(verify_history(root, &|_| {}), (2, Vec::new()));
+        assert_eq!(verify_history(root, &|_| {}).checked, 2);
         fs::write(root.join("history/r2/files/a.txt"), "ONE").unwrap();
         fs::remove_file(root.join("history/r2/files/b.txt")).unwrap();
-        let (n, lines) = verify_history(root, &|_| {});
-        assert_eq!(n, 1);
+        let HistoryCheck { checked, lines, .. } = verify_history(root, &|_| {});
+        assert_eq!(checked, 1);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("1 file changed") && lines[0].contains("files/a.txt"));
         assert!(lines[1].contains("missing") && lines[1].contains("files/b.txt"));
@@ -1411,7 +1423,7 @@ mod tests {
         fs::remove_dir_all(root.join("history/r2/files")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("history/r2/files")).unwrap();
 
-        let (checked, lines) = verify_history(root, &|_| {});
+        let HistoryCheck { checked, lines, .. } = verify_history(root, &|_| {});
 
         assert_eq!(checked, 0);
         assert!(lines[0].contains("1 file could not be read"), "{lines:?}");
@@ -1439,7 +1451,7 @@ mod tests {
         let record = r#"{"seq": 1, "replaced": [{"path": "../../secret", "sha256": "00"}]}"#;
         fs::write(root.join("history/r1/run.json"), record).unwrap();
 
-        let (_, lines) = verify_history(root, &|_| {});
+        let lines = verify_history(root, &|_| {}).lines;
 
         assert_eq!(
             lines,
@@ -1469,12 +1481,22 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_with_no_sum_is_not_counted_as_checked() {
+    fn history_copies_without_a_sum_are_reported_as_unchecked() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("history/r1/files")).unwrap();
         fs::write(root.join("history/r1/files/a.txt"), "old").unwrap();
-        assert_eq!(verify_history(root, &|_| {}), (0, Vec::new()));
+
+        let found = verify_history(root, &|_| {});
+
+        assert_eq!(
+            found,
+            HistoryCheck {
+                checked: 0,
+                no_sum: 1,
+                lines: Vec::new()
+            }
+        );
     }
 
     #[test]
