@@ -1,7 +1,7 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, read_sums, save_renamed, unhashed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed, load_sum_file, read_sums, save_renamed, unhashed, update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, system_time, times_differ};
@@ -94,6 +94,9 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let damaged = load_sum_file(&root)
+        .map_err(|e| cannot(CHECKSUMS, e))?
+        .damage_note();
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
@@ -108,7 +111,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
-    let mut problems: Vec<String> = stale.into_iter().collect();
+    let mut problems: Vec<String> = damaged.into_iter().chain(stale).collect();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."

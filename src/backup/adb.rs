@@ -1,8 +1,8 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sums, read_sums, rel, save_renamed, unhashed,
-    update_sums_with, write_sums,
+    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sum_file, read_sums, rel, save_renamed,
+    unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, OLD_PULLING, PULLING};
@@ -372,7 +372,9 @@ pub fn adb_backup_run(
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
-    let sums_before = load_sums(&root).map_err(|e| cannot(CHECKSUMS, e))?;
+    let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
+    let damaged = sum_file.damage_note();
+    let sums_before = sum_file.sums;
     // Left by a backup that crashed, or by a test build that named it `.pulling`; only this
     // app writes there.
     for left in [PULLING, OLD_PULLING] {
@@ -447,6 +449,7 @@ pub fn adb_backup_run(
         apps,
         mut problems,
     } = plan;
+    problems.extend(damaged);
     problems.extend(stale);
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.
     for j in &mut jobs {

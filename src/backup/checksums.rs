@@ -72,22 +72,80 @@ pub fn read_sums(root: &Path) -> BTreeMap<String, String> {
 
 /// [`read_sums`], or why the file could not be read. A backup without one has no sums yet.
 pub fn load_sums(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    Ok(load_sum_file(root)?.sums)
+}
+
+/// Where a checksum file with lines that could not be read is kept before it is saved over.
+pub const DAMAGED_SUMS: &str = "checksums.sha256.damaged";
+
+/// A backup's checksum file as read: the sums, and what in it could not be used.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SumFile {
+    pub(crate) sums: BTreeMap<String, String>,
+    /// Lines that are not a sum and a path inside the backup.
+    pub(crate) bad_lines: usize,
+    /// Paths listed twice with different sums. They get no sum: neither can be trusted.
+    pub(crate) twice: usize,
+}
+
+impl SumFile {
+    /// The problem note for a checksum file with lines that could not be used, or None.
+    pub(crate) fn damage_note(&self) -> Option<String> {
+        let n = self.bad_lines + self.twice;
+        (n > 0).then(|| {
+            format!(
+                "{} of the checksum file could not be used, so the files {} named have new checksums from their copies in the backup. The old file is kept as {DAMAGED_SUMS}.",
+                match n {
+                    1 => "1 line".to_string(),
+                    n => format!("{} lines", count(n)),
+                },
+                if n == 1 { "it" } else { "they" }
+            )
+        })
+    }
+}
+
+/// The backup's checksum file, or why it could not be read.
+pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
     Ok(parse_sums(&read_or_empty(&root.join(CHECKSUMS))?))
 }
 
 /// Reads `sha256sum` lines, `<hex>  <path>` or `<hex> *<path>`, with LF or CRLF endings. A line
-/// whose path would lead outside the backup is left out, so Verify never reads such a file.
-fn parse_sums(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter_map(|l| {
-            let (sum, path) = l.trim_end_matches('\r').split_at_checked(64)?;
+/// whose path would lead outside the backup is left out, so Verify never reads such a file,
+/// and counted with the other lines that are not a sum. A path listed twice with different
+/// sums gets none, rather than whichever came last.
+fn parse_sums(text: &str) -> SumFile {
+    let mut out = SumFile::default();
+    let mut conflicting = std::collections::BTreeSet::new();
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.is_empty() {
+            continue;
+        }
+        let read = line.split_at_checked(64).and_then(|(sum, path)| {
             let path = path
                 .strip_prefix("  ")
                 .or_else(|| path.strip_prefix(" *"))?;
             (sum.bytes().all(|b| b.is_ascii_hexdigit()) && inside(path))
                 .then(|| (path.to_string(), sum.to_ascii_lowercase()))
-        })
-        .collect()
+        });
+        let Some((path, sum)) = read else {
+            out.bad_lines += 1;
+            continue;
+        };
+        match out.sums.get(&path) {
+            Some(had) if *had != sum => {
+                conflicting.insert(path);
+            }
+            _ => {
+                out.sums.insert(path, sum);
+            }
+        }
+    }
+    for path in &conflicting {
+        out.sums.remove(path);
+    }
+    out.twice = conflicting.len();
+    out
 }
 
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
@@ -157,7 +215,10 @@ fn update_sums_by(
     hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
-    let old = load_sums(root)?;
+    let file = load_sum_file(root)?;
+    // A file with lines that could not be used is written again, its old self kept aside.
+    let damaged = file.bad_lines + file.twice > 0;
+    let old = file.sums;
     let mut sums = old.clone();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
     // in letter case only loses its old line. A name is asked about alone only when a folder
@@ -207,7 +268,7 @@ fn update_sums_by(
             None => {}
         }
     }
-    if sums != old {
+    if sums != old || damaged {
         write_sums(root, &sums)?;
     }
     Ok(unread)
@@ -226,13 +287,22 @@ pub fn unhashed(n: usize) -> String {
     )
 }
 
-/// Saves the backup's checksums whole: a failed write leaves the old file as it was.
+/// Saves the backup's checksums whole: a failed write leaves the old file as it was. An old
+/// file with lines that could not be used is first kept as [`DAMAGED_SUMS`], so what it held
+/// is not lost; when that fails, nothing is written.
 pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()> {
+    let path = root.join(CHECKSUMS);
+    if let Ok(old) = fs::read(&path) {
+        let read = parse_sums(&String::from_utf8_lossy(&old));
+        if read.bad_lines + read.twice > 0 {
+            write_whole(&root.join(DAMAGED_SUMS), &old)?;
+        }
+    }
     let text: String = sums
         .iter()
         .map(|(path, sum)| format!("{sum}  {path}\n"))
         .collect();
-    write_whole(&root.join(CHECKSUMS), text.as_bytes())
+    write_whole(&path, text.as_bytes())
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
@@ -328,10 +398,14 @@ fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
 /// Re-hashes every file listed in a backup's checksums and says which changed or went missing,
 /// and which files of the backup have no sum to check them by.
 pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
-    let sums = load_sums(root).map_err(|e| {
+    let SumFile {
+        sums,
+        bad_lines,
+        twice,
+    } = load_sum_file(root).map_err(|e| {
         format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
     })?;
-    if sums.is_empty() {
+    if sums.is_empty() && bad_lines + twice == 0 {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
     let list: Vec<(&String, &String)> = sums.iter().collect();
@@ -378,7 +452,8 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         return Err("You stopped the check. The backup was not changed.".into());
     }
     let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
-    if bad.iter().all(Vec::is_empty) && unlisted && history.is_empty() {
+    let whole_list = bad_lines == 0 && twice == 0;
+    if bad.iter().all(Vec::is_empty) && unlisted && whole_list && history.is_empty() {
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
@@ -420,6 +495,25 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
                 "they have"
             },
             for_example(&names)
+        );
+    }
+    if bad_lines > 0 {
+        msg += &format!(
+            "{} of the checksum file could not be read. A backup keeps that file as {DAMAGED_SUMS} and makes new checksums.\n",
+            match bad_lines {
+                1 => "1 line".to_string(),
+                n => format!("{} lines", count(n)),
+            }
+        );
+    }
+    if twice > 0 {
+        msg += &format!(
+            "{} listed twice in the checksum file with different checksums, so {} not checked.\n",
+            match twice {
+                1 => "1 file is".to_string(),
+                n => format!("{} files are", count(n)),
+            },
+            if twice == 1 { "it was" } else { "they were" }
         );
     }
     if unreadable > 0 {
@@ -565,10 +659,73 @@ mod tests {
         let text = format!(
             "{ABC}  files/a.jpg\r\n{ABC} *files/b.jpg\n{ABC}  ../secret\n{ABC}  /etc/x\n{ABC}  files/../../x\n{ABC}  C:/x\nnot a sum  files/c.jpg\n"
         );
-        let sums = parse_sums(&text);
+        let read = parse_sums(&text);
         assert_eq!(
-            sums.keys().collect::<Vec<_>>(),
+            read.sums.keys().collect::<Vec<_>>(),
             ["files/a.jpg", "files/b.jpg"]
+        );
+    }
+
+    #[test]
+    fn damaged_checksum_lines_are_counted() {
+        let text = format!(
+            "{ABC}  files/a.jpg\nnot a sum\n\n{ABC}  ../x\n{}",
+            &ABC[..10]
+        );
+
+        let read = parse_sums(&text);
+
+        assert_eq!(read.sums.len(), 1);
+        assert_eq!(read.bad_lines, 3);
+    }
+
+    #[test]
+    fn a_path_listed_twice_with_different_sums_has_no_sum() {
+        let other = "0".repeat(64);
+        let text = format!(
+            "{ABC}  files/a.jpg\n{other}  files/a.jpg\n{ABC}  files/b.jpg\n{ABC}  files/b.jpg\n"
+        );
+
+        let read = parse_sums(&text);
+
+        assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/b.jpg"]);
+        assert_eq!(read.twice, 1);
+    }
+
+    #[test]
+    fn a_damaged_checksum_file_is_kept_aside_before_rewrite() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let damaged = format!("{ABC}  files/a.jpg\ngarbage\n");
+        fs::write(dir.path().join(CHECKSUMS), &damaged).unwrap();
+        let a = dir.path().join("files/a.jpg");
+
+        update_sums(
+            dir.path(),
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&a),
+            &quiet,
+        )
+        .unwrap();
+
+        let kept = fs::read_to_string(dir.path().join(DAMAGED_SUMS)).unwrap();
+        assert_eq!(kept, damaged);
+        assert_eq!(load_sum_file(dir.path()).unwrap().bad_lines, 0);
+    }
+
+    #[test]
+    fn verify_names_damaged_checksum_lines() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        fs::write(
+            dir.path().join(CHECKSUMS),
+            format!("{ABC}  files/a.jpg\ngarbage\n"),
+        )
+        .unwrap();
+
+        let err = verify(dir.path(), &quiet).unwrap_err();
+
+        assert!(
+            err.starts_with("1 line of the checksum file could not be read."),
+            "{err}"
         );
     }
 

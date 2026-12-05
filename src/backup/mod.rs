@@ -12,9 +12,10 @@ mod report;
 
 pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, read_sizes, too_long};
 pub(crate) use checksums::inside;
+pub(crate) use checksums::load_sum_file;
 pub use checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sums, read_sums, rel, sha256, sha256_bytes, unhashed,
-    update_sums, verify, write_sums,
+    CHECKSUMS, DAMAGED_SUMS, RENAMED, load_renamed, load_sums, read_sums, rel, sha256,
+    sha256_bytes, unhashed, update_sums, verify, write_sums,
 };
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;

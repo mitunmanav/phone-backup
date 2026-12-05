@@ -1,8 +1,8 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed, load_sums, rel, sums_lost,
-    unhashed, update_sums,
+    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
+    load_sum_file, load_sums, rel, sums_lost, unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
@@ -64,11 +64,12 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 7] = [
+const OWN_FILES: [&str; 8] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
     CHECKSUMS,
+    DAMAGED_SUMS,
     LOCK,
     LOCK_COPY,
     PHONE_ID,
@@ -203,6 +204,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     // Lists that cannot be read stop the merge before anything is copied: taken for empty
     // ones, the target's would be written over and lose what they held.
     let read = |e: io::Error| format!("Cannot read {e}");
+    let into_file = load_sum_file(into).map_err(read)?;
+    let damaged = into_file.damage_note();
     let (from_side, into_side) = (
         Side {
             root: from,
@@ -210,7 +213,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         },
         Side {
             root: into,
-            sums: load_sums(into).map_err(read)?,
+            sums: into_file.sums,
         },
     );
     let (from_names, mut map) = (
@@ -356,6 +359,9 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         Ok(0) => {}
         Ok(n) => msg += &format!(" {}", unhashed(n)),
         Err(e) => msg += &format!(" {}", sums_lost(&e)),
+    }
+    if let Some(note) = damaged {
+        msg += &format!(" {note}");
     }
     Ok(msg)
 }
