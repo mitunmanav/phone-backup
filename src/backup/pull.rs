@@ -31,8 +31,8 @@ const BATCH: usize = 200;
 const BATCH_CHARS: usize = 20_000;
 
 /// Why a file that arrived whole is still not kept.
-const CHANGED: &str = "changed on the phone while copying; it will be copied next time";
-const UNCHECKED: &str =
+pub(crate) const CHANGED: &str = "changed on the phone while copying; it will be copied next time";
+pub(crate) const UNCHECKED: &str =
     "the phone did not say whether it changed while copying; it will be copied next time";
 const PIECE_FAILED: &str =
     "another piece of this app did not arrive, so the older pieces were kept together";

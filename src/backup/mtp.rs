@@ -6,7 +6,7 @@ use crate::backup::checksums::{
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
-use crate::backup::pull::seal_into;
+use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
@@ -420,6 +420,17 @@ async fn download(
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }
+    // A file written to while it downloads can arrive whole in length but mixed in content; the
+    // phone's word on it afterwards is the only check File transfer mode offers.
+    let after = match storage.get_object_info(handle).await {
+        Ok(info) => (info.size, local_phone_time_seconds(info.modified.as_ref())),
+        Err(e) if lost(&e) => return Err(Fail::Lost),
+        // Gone, replaced under a new handle, or not answered: the copy is not trusted.
+        Err(_) => return Err(Fail::Other(UNCHECKED.into())),
+    };
+    if !unchanged_during_copy((size, phone_time), after) {
+        return Err(Fail::Other(CHANGED.into()));
+    }
     let ready = ready_copy(staged, local, seal, phone_time)?;
     rec.keep_old(local)?;
     // A plain copy left from before the password moves aside too, so the backup never holds
@@ -429,6 +440,12 @@ async fn download(
     }
     ready.commit()?;
     Ok(())
+}
+
+/// True when a file's size and phone time after its download are those the walk listed. A
+/// phone that gives no time is judged by size alone.
+fn unchanged_during_copy(before: (u64, Option<i64>), after: (u64, Option<i64>)) -> bool {
+    before == after
 }
 
 /// The whole download in `staged`, made ready to take its place at `local`: sealed with `seal`
@@ -754,6 +771,24 @@ mod tests {
         let devices = [(CANON, "camera")];
 
         assert_eq!(only_phone(&devices, |d| d.0).err(), Some(NO_PHONE));
+    }
+
+    #[test]
+    fn a_file_whose_time_changed_during_download_is_not_kept() {
+        let before = (10, Some(PHONE_TIME));
+
+        assert!(!unchanged_during_copy(before, (10, Some(PHONE_TIME + 5))));
+        assert!(!unchanged_during_copy(before, (12, Some(PHONE_TIME))));
+        assert!(!unchanged_during_copy(before, (10, None)));
+    }
+
+    #[test]
+    fn a_file_left_alone_during_download_is_kept() {
+        assert!(unchanged_during_copy(
+            (10, Some(PHONE_TIME)),
+            (10, Some(PHONE_TIME))
+        ));
+        assert!(unchanged_during_copy((10, None), (10, None)));
     }
 
     #[test]
