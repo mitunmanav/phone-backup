@@ -478,11 +478,7 @@ pub fn open_archive(
             if missing == 1 { "it" } else { "them" }
         );
     }
-    let mut recovery = None;
-    if let Some(made) = sealed {
-        said += " It has the archive's password, as the backup it came from had one.";
-        recovery = made.ok();
-    }
+    let recovery = sealed.and_then(|made| password_note(made, &mut said));
     Ok(Opened {
         folder,
         said,
@@ -492,6 +488,21 @@ pub fn open_archive(
 
 /// A new recovery key, or why none could be made.
 type Recovery = Result<String, String>;
+
+/// Adds to `said` that the opened backup has the archive's password, and that no recovery key
+/// was made when making it failed. Returns the key when it was made.
+fn password_note(made: Recovery, said: &mut String) -> Option<String> {
+    *said += " It has the archive's password, as the backup it came from had one.";
+    match made {
+        Ok(key) => Some(key),
+        Err(e) => {
+            *said += &format!(
+                " No recovery key was made ({e}). Choose Make a recovery key on the backup to try again."
+            );
+            None
+        }
+    }
+}
 
 /// Gives the unpacked backup in `staging` the archive's password again and seals what it
 /// protected, when the backup it came from had one (its `mark` says how much). Some with its
@@ -1178,6 +1189,24 @@ mod tests {
         assert!(!opened.said.contains("did not match"), "{}", opened.said);
         let found = verify(&opened.folder, &|_| {}).unwrap_err();
         assert!(found.contains("files/gone.jpg"), "{found}");
+    }
+
+    #[test]
+    fn a_recovery_key_that_could_not_be_made_is_said() {
+        let mut said = String::new();
+        let key = password_note(Err("the drive is full".into()), &mut said);
+        assert_eq!(key, None);
+        assert_eq!(
+            said,
+            " It has the archive's password, as the backup it came from had one. No recovery key was made (the drive is full). Choose Make a recovery key on the backup to try again."
+        );
+
+        let mut said = String::new();
+        assert_eq!(
+            password_note(Ok("key".into()), &mut said).as_deref(),
+            Some("key")
+        );
+        assert!(!said.contains("No recovery key"), "{said}");
     }
 
     #[test]
