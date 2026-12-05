@@ -49,13 +49,31 @@ pub fn has_personal(folder: &Path) -> [bool; 4] {
     ]
 }
 
+/// Which line `line` gives.
+#[derive(Clone, Copy, PartialEq)]
+enum Said {
+    /// What a restore would do.
+    Check,
+    /// What a restore did, as the phone showed afterwards.
+    Done,
+    /// What a restore did, as the helper counted it: the phone could not be asked afterwards.
+    Unconfirmed,
+}
+
 /// One kind's line in the check or the report: of `saved` different items, `new` were not on the
 /// phone; of those, `added` were added and `failed` could not be. The rest of `new` was not
 /// reached, after a Stop or a lost connection.
-fn line(name: &str, saved: usize, new: usize, added: usize, failed: usize, check: bool) -> String {
+fn line(
+    name: &str,
+    saved: usize,
+    new: usize,
+    added: usize,
+    failed: usize,
+    said_how: Said,
+) -> String {
     let already = saved.saturating_sub(new);
     let are = if already == 1 { "is" } else { "are" };
-    if check {
+    if said_how == Said::Check {
         return match new {
             0 => format!("{name}: all {} are already on the phone.", count(saved)),
             n if n == saved => format!("{name}: will add all {}.", count(n)),
@@ -81,6 +99,9 @@ fn line(name: &str, saved: usize, new: usize, added: usize, failed: usize, check
     let left = new.saturating_sub(added + failed);
     if left > 0 {
         said += &format!(" {} {} not added yet.", count(left), were(left));
+    }
+    if said_how == Said::Unconfirmed {
+        said += " The phone could not be asked afterwards, so this count is not confirmed; check on the phone.";
     }
     said
 }
@@ -234,7 +255,7 @@ pub(crate) fn restore_personal(
     }
     if check {
         for (_, name, saved, new, lost) in &todo {
-            let mut l = line(name, *saved, new.len() + lost, 0, 0, true);
+            let mut l = line(name, *saved, new.len() + lost, 0, 0, Said::Check);
             if *lost > 0 {
                 l += &format!(
                     " {} cannot be added: their pictures were not saved.",
@@ -260,7 +281,7 @@ pub(crate) fn restore_personal(
     let adding_all = std::panic::catch_unwind(AssertUnwindSafe(|| {
         for (kind, name, saved, new, lost) in &todo {
             if new.is_empty() {
-                said.push(line(name, *saved, *lost, 0, *lost, false));
+                said.push(line(name, *saved, *lost, 0, *lost, Said::Done));
                 failed_all += lost;
                 continue;
             }
@@ -283,7 +304,7 @@ pub(crate) fn restore_personal(
                 total,
                 done: &mut done,
             };
-            let (added, failed, end) = adding.all(new);
+            let (added, failed, confirmed, end) = adding.all(new);
             failed_all += failed + lost;
             said.push(line(
                 name,
@@ -291,7 +312,11 @@ pub(crate) fn restore_personal(
                 new.len() + lost,
                 added,
                 failed + lost,
-                false,
+                if confirmed {
+                    Said::Done
+                } else {
+                    Said::Unconfirmed
+                },
             ));
             match end {
                 Some(Ok(note)) => said.push(note),
@@ -351,9 +376,11 @@ struct Adding<'a> {
 }
 
 impl Adding<'_> {
-    /// Adds `new` and returns how many the phone now shows, how many failed, and how it ended
-    /// early: Ok with a line when only this kind stopped, Err when the restore must end.
-    fn all(&mut self, new: &[&Value]) -> (usize, usize, Option<Result<String, String>>) {
+    /// Adds `new` and returns how many the phone now shows, how many failed, whether the phone
+    /// confirmed those counts (false when it could not be asked afterwards: they are then the
+    /// helper's own), and how it ended early: Ok with a line when only this kind stopped, Err
+    /// when the restore must end.
+    fn all(&mut self, new: &[&Value]) -> (usize, usize, bool, Option<Result<String, String>>) {
         let kind = self.kind;
         // A restored message is never one a messages app would send again.
         let sendable: Vec<Value> = new.iter().map(|i| unsendable(kind, i)).collect();
@@ -407,6 +434,7 @@ impl Adding<'_> {
         }
         // Android drops some writes without an error, such as messages from an app that is not
         // the messages app: what the phone shows now is what counts.
+        let mut confirmed = sent.is_empty();
         if !sent.is_empty()
             && let Ok(after) = self.helper.items(kind)
         {
@@ -414,8 +442,9 @@ impl Adding<'_> {
             let shown = (sent.len() - still).min(added);
             failed += added - shown;
             added = shown;
+            confirmed = true;
         }
-        (added, failed, end)
+        (added, failed, confirmed, end)
     }
 }
 
@@ -596,19 +625,19 @@ mod tests {
     #[test]
     fn lines_say_what_was_added() {
         assert_eq!(
-            line("Contacts", 812, 0, 0, 0, true),
+            line("Contacts", 812, 0, 0, 0, Said::Check),
             "Contacts: all 812 are already on the phone."
         );
         assert_eq!(
-            line("Messages", 10_240, 1_204, 0, 0, true),
+            line("Messages", 10_240, 1_204, 0, 0, Said::Check),
             "Messages: will add 1,204 of 10,240. The other 9,036 are already on the phone."
         );
         assert_eq!(
-            line("Call history", 10, 7, 6, 1, false),
+            line("Call history", 10, 7, 6, 1, Said::Done),
             "Call history: added 6 of 10. 3 were already on the phone. 1 could not be added."
         );
         assert_eq!(
-            line("Contacts", 5, 0, 0, 0, false),
+            line("Contacts", 5, 0, 0, 0, Said::Done),
             "Contacts: added 0 of 5. 5 were already on the phone."
         );
     }
@@ -626,9 +655,25 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_count_says_it_was_not_checked() {
+        assert_eq!(
+            line("Contacts", 10, 4, 4, 0, Said::Unconfirmed),
+            "Contacts: added 4 of 10. 6 were already on the phone. The phone could not be asked afterwards, so this count is not confirmed; check on the phone."
+        );
+    }
+
+    #[test]
+    fn a_confirmed_count_reads_as_before() {
+        assert_eq!(
+            line("Contacts", 10, 4, 4, 0, Said::Done),
+            "Contacts: added 4 of 10. 6 were already on the phone."
+        );
+    }
+
+    #[test]
     fn a_stopped_restore_says_what_was_not_added_yet() {
         assert_eq!(
-            line("Messages", 1_000, 1_000, 200, 0, false),
+            line("Messages", 1_000, 1_000, 200, 0, Said::Done),
             "Messages: added 200 of 1,000. 800 were not added yet."
         );
     }
