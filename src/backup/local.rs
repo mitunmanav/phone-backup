@@ -6,7 +6,7 @@ use crate::store::{plain_path, plain_size};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
@@ -122,6 +122,15 @@ fn unix_seconds(t: SystemTime) -> i64 {
     }
 }
 
+/// The time `secs` seconds after 1970, or before it when negative.
+pub(crate) fn system_time(secs: i64) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs())
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+    }
+}
+
 /// 1980-01-01, the earliest time FAT and exFAT drives can store; an older phone time is saved
 /// as this.
 const FAT_EARLIEST: i64 = 315_532_800;
@@ -132,17 +141,19 @@ const FAT_EARLIEST: i64 = 315_532_800;
 ///   daylight saving starts or ends;
 /// - any amount before 1980, which those drives cannot store.
 pub(crate) fn differs(job: &Job, &(len, mtime): &Stamp) -> bool {
-    if plain_size(&job.local, len) != Some(job.size) {
-        return true;
-    }
-    let gap = (mtime.max(FAT_EARLIEST) - job.mtime.max(FAT_EARLIEST)).abs();
+    plain_size(&job.local, len) != Some(job.size) || times_differ(job.mtime, mtime)
+}
+
+/// True when a phone file's time and its copy's time differ by more than the drive explains:
+/// see `differs`.
+pub(crate) fn times_differ(phone: i64, copy: i64) -> bool {
+    let gap = (copy.max(FAT_EARLIEST) - phone.max(FAT_EARLIEST)).abs();
     gap > 2 && (gap - 3600).abs() > 2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn job(local: &Path, size: u64, mtime: i64) -> Job {
         Job {

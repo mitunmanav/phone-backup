@@ -4,7 +4,7 @@ use crate::backup::checksums::{
     CHECKSUMS, RENAMED, load_renamed, read_sums, save_renamed, update_sums,
 };
 use crate::backup::data::sums_lost;
-use crate::backup::local::Disk;
+use crate::backup::local::{Disk, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::seal_into;
 use crate::backup::report::{held_files, write_report};
@@ -251,23 +251,22 @@ async fn walk(
                 w.files += 1;
                 w.listed.push(local.clone());
                 let had = disk.stamp(&local);
+                let phone_time = local_phone_time_seconds(obj.modified.as_ref());
                 // A file sealed with the backup's password is compared by its plain size.
                 if let Some((len, mtime)) = had
                     && let Some(size) = plain_size(&local, len)
+                    && !should_copy(obj.size, size, phone_time, Some(mtime))
                 {
-                    let phone_time = (size == obj.size)
-                        .then(|| local_phone_time_seconds(obj.modified.as_ref()))
-                        .flatten();
-                    if !should_copy(obj.size, size, phone_time, Some(mtime)) {
-                        w.kept.push(local);
-                        continue;
-                    }
+                    redate(&local, phone_time, mtime);
+                    w.kept.push(local);
+                    continue;
                 }
                 // Pause waits between files, never inside a download.
                 if hold() {
                     return Err(STOPPED.into());
                 }
-                match download(storage, obj.handle, obj.size, &local, seal, rec).await {
+                let got = download(storage, obj.handle, obj.size, phone_time, &local, seal, rec);
+                match got.await {
                     Ok(()) => {
                         if had.is_none() {
                             rec.added(&local, obj.size);
@@ -308,11 +307,14 @@ impl From<mtp_rs::Error> for Fail {
 }
 
 /// Downloads one file beside its place and, once it is whole, puts it there after the older
-/// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`.
+/// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
+/// keeps `phone_time`, the file's time on the phone, when the phone gave one.
+#[allow(clippy::too_many_arguments)]
 async fn download(
     storage: &Storage,
     handle: ObjectHandle,
     size: u64,
+    phone_time: Option<i64>,
     local: &Path,
     seal: Option<&crypt::Key>,
     rec: &Recorder,
@@ -339,15 +341,7 @@ async fn download(
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }
-    let ready = match seal {
-        Some(key) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            seal_into(staged.path(), local, key, now)?
-        }
-        None => staged,
-    };
+    let ready = ready_copy(staged, local, seal, phone_time)?;
     rec.keep_old(local)?;
     // A plain copy left from before the password moves aside too, so the backup never holds
     // the file both plain and sealed.
@@ -358,9 +352,51 @@ async fn download(
     Ok(())
 }
 
+/// The whole download in `staged`, made ready to take its place at `local`: sealed with `seal`
+/// when given, and dated with the phone's time when the phone gave one, as a copy over USB
+/// debugging is. Without a phone time a plain copy keeps its own and a sealed one is dated now.
+fn ready_copy(
+    mut staged: Staged,
+    local: &Path,
+    seal: Option<&crypt::Key>,
+    phone_time: Option<i64>,
+) -> std::io::Result<Staged> {
+    match seal {
+        Some(key) => {
+            let now = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64)
+            };
+            seal_into(staged.path(), local, key, phone_time.unwrap_or_else(now))
+        }
+        None => {
+            if let Some(t) = phone_time {
+                staged.file()?.set_modified(system_time(t))?;
+            }
+            Ok(staged)
+        }
+    }
+}
+
+/// Gives a copy already in the backup the phone's time, when the phone gave one and the copy's
+/// differs: older versions dated each copy with the day it was downloaded. Only the time
+/// changes; a copy that cannot be changed keeps its date until the next backup tries again.
+fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64) {
+    if let Some(t) = phone_time
+        && times_differ(t, copy_time)
+    {
+        let _ = fs::File::options()
+            .write(true)
+            .open(local)
+            .and_then(|f| f.set_modified(system_time(t)));
+    }
+}
+
 /// True when the phone's file must be copied: its size differs, or the phone's copy is newer by
-/// more than 2 s (FAT and exFAT drives store times in 2-second steps). A time that is not known
-/// does not count.
+/// more than the drive explains (see `times_differ`: copies now keep the phone's time, so a FAT
+/// drive's 2-second steps and daylight-saving hour must not copy them again). A time that is not
+/// known does not count.
 fn should_copy(
     phone_size: u64,
     backup_size: u64,
@@ -368,7 +404,7 @@ fn should_copy(
     backup_time: Option<i64>,
 ) -> bool {
     phone_size != backup_size
-        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup + 2)
+        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup && times_differ(phone, backup))
 }
 
 fn phone_time_seconds(
@@ -436,18 +472,82 @@ fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
 mod tests {
     use super::*;
 
+    const PHONE_TIME: i64 = 1_600_000_000;
+
+    /// A finished download of `bytes` waiting beside `local`.
+    fn downloaded(local: &Path, bytes: &[u8]) -> Staged {
+        let mut staged = Staged::new(local).unwrap();
+        staged.file().unwrap().write_all(bytes).unwrap();
+        staged
+    }
+
+    fn time_of(path: &Path) -> std::time::SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn an_mtp_copy_keeps_the_phone_file_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.jpg");
+        let sealed = dir.path().join("b.jpg.pbenc");
+        let key = crypt::Key::random();
+
+        ready_copy(downloaded(&plain, b"photo"), &plain, None, Some(PHONE_TIME))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
+        ready_copy(staged, &sealed, Some(&key), Some(PHONE_TIME))
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        assert_eq!(time_of(&plain), system_time(PHONE_TIME));
+        assert_eq!(time_of(&sealed), system_time(PHONE_TIME));
+    }
+
+    #[test]
+    fn an_unknown_phone_time_leaves_the_copy_time_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.jpg");
+        let staged = downloaded(&local, b"photo");
+        let written = time_of(staged.path());
+
+        ready_copy(staged, &local, None, None)
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        assert_eq!(time_of(&local), written);
+    }
+
+    #[test]
+    fn a_copy_dated_the_day_it_was_downloaded_gets_the_phone_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("a.jpg");
+        fs::write(&local, "photo").unwrap();
+        let downloaded_at = crate::backup::local::stamp(&fs::metadata(&local).unwrap()).1;
+
+        redate(&local, Some(PHONE_TIME), downloaded_at);
+
+        assert_eq!(time_of(&local), system_time(PHONE_TIME));
+        assert_eq!(fs::read(&local).unwrap(), b"photo");
+    }
+
     #[test]
     fn copies_a_file_that_changed_size_or_is_newer_on_the_phone() {
+        let t = PHONE_TIME;
         // (phone size, backup size, phone time, backup time, copy?)
         let cases = [
-            (10, 10, Some(100), Some(101), false),
-            (10, 10, Some(100), Some(100), false),
-            (10, 10, Some(102), Some(100), false),
-            (10, 10, Some(103), Some(100), true),
-            (11, 10, Some(100), Some(200), true),
+            (10, 10, Some(t), Some(t + 1), false),
+            (10, 10, Some(t), Some(t), false),
+            (10, 10, Some(t + 2), Some(t), false),
+            (10, 10, Some(t + 3), Some(t), true),
+            (10, 10, Some(t + 3600), Some(t), false),
+            (11, 10, Some(t), Some(t + 100), true),
             (11, 10, None, None, true),
-            (10, 10, None, Some(100), false),
-            (10, 10, Some(200), None, false),
+            (10, 10, None, Some(t), false),
+            (10, 10, Some(t + 100), None, false),
         ];
         for (phone, backup, phone_time, backup_time, want) in cases {
             assert_eq!(
@@ -478,5 +578,47 @@ mod tests {
         assert!(lost(&mtp_rs::Error::Timeout));
         assert!(!lost(&mtp_rs::Error::AccessDenied));
         assert!(!lost(&mtp_rs::Error::NotFound));
+    }
+
+    #[cfg(windows)]
+    mod on_phone {
+        use super::super::*;
+        use crate::phone::shell;
+        use std::collections::BTreeSet;
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn mtp_backup_keeps_photo_dates() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let photo = "/sdcard/E2E/Camera/IMG.jpg";
+            shell(
+                &serial,
+                &format!(
+                    "touch -t 202001021230.00 {photo}; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{photo}"
+                ),
+            );
+            let phone_time: i64 = shell(&serial, &format!("stat -c %Y {photo}"))
+                .trim()
+                .parse()
+                .unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                apps: false,
+                data: false,
+                folders: BTreeSet::from(["E2E".to_string()]),
+                ..Pick::default()
+            };
+
+            let s = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
+
+            let copy = ["files", "E2E", "Camera", "IMG.jpg"]
+                .iter()
+                .fold(s.root.clone(), |p, part| p.join(part));
+            let copy_time = crate::backup::local::stamp(&fs::metadata(&copy).unwrap()).1;
+            assert!(
+                (copy_time - phone_time).abs() <= 2,
+                "copy {copy_time}, phone {phone_time}"
+            );
+        }
     }
 }

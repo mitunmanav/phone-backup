@@ -3,7 +3,7 @@
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
-use crate::backup::local::PULLING;
+use crate::backup::local::{PULLING, system_time};
 use crate::disk::Staged;
 use crate::job::{Msg, STOPPED, hold};
 use crate::password::crypt;
@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
 
 /// What a pull did.
 #[derive(Default)]
@@ -219,12 +218,7 @@ pub(crate) fn seal_into(
         crypt::encrypt(key, &mut r, &mut w)?;
         w.into_inner().map_err(|e| e.into_error())?;
     }
-    let at = if mtime >= 0 {
-        UNIX_EPOCH + Duration::from_secs(mtime.unsigned_abs())
-    } else {
-        UNIX_EPOCH - Duration::from_secs(mtime.unsigned_abs())
-    };
-    staged.file()?.set_modified(at)?;
+    staged.file()?.set_modified(system_time(mtime))?;
     Ok(staged)
 }
 
@@ -355,7 +349,7 @@ pub(crate) mod tests {
         staged.commit().unwrap();
         assert_eq!(
             fs::metadata(&sealed).unwrap().modified().unwrap(),
-            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+            system_time(1_700_000_000)
         );
         let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");
