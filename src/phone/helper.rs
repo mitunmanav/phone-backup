@@ -129,7 +129,7 @@ impl Drop for Installed {
             let _ = logged(adb().args(["-s", serial, "forward", "--remove", &forward]));
         }
         // Also when the user made it the messages app after this job stopped waiting for that.
-        if !self.keep && !is_sms_app(serial) {
+        if !self.keep && removable(sms_app(serial)) {
             let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
         }
     }
@@ -152,8 +152,8 @@ fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> 
         keep: false,
     };
     // A copy left by an earlier job because it is still the messages app stays; the install
-    // below replaces it in place.
-    if !is_sms_app(serial) {
+    // below replaces it in place, so one the phone could not answer about stays too.
+    if removable(sms_app(serial)) {
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
     }
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{token}.apk"));
@@ -242,12 +242,36 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     Err("The helper app on the phone did not answer. Unlock the phone, then try again.".into())
 }
 
-/// Whether the helper is the phone's messages app. Removing it then leaves some phones with none.
-/// Not killed by Stop, since it decides whether the helper may be removed.
-fn is_sms_app(serial: &str) -> bool {
+/// Whether the helper is the phone's messages app; None when the phone did not answer.
+/// Removing it while it is leaves some phones with none. Not killed by Stop, since it decides
+/// whether the helper may be removed.
+fn sms_app(serial: &str) -> Option<bool> {
     let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application";
-    logged(adb().args(["-s", serial, "shell", cmd]))
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(PACKAGE))
+    let out = logged(adb().args(["-s", serial, "shell", cmd])).ok();
+    read_sms_app(
+        out.as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout))
+            .as_deref(),
+    )
+}
+
+/// The answer to `sms_app`'s question, from what the phone printed (None: adb did not run).
+/// The settings line always prints something, "null" when no app holds the role, so an empty
+/// answer means the phone did not answer.
+fn read_sms_app(out: Option<&str>) -> Option<bool> {
+    let out = out?;
+    if out.contains(PACKAGE) {
+        Some(true)
+    } else if out.trim().is_empty() {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// True only when the phone said the helper is not its messages app.
+fn removable(holder: Option<bool>) -> bool {
+    holder == Some(false)
 }
 
 /// A new id for each request whose answer can come late.
@@ -644,6 +668,29 @@ mod tests {
     #[test]
     fn a_helper_of_another_protocol_is_not_trusted() {
         assert!(hello_answer(r#"{"id":1,"ok":true,"proto":2,"proof":"p"}"#).is_err());
+    }
+
+    #[test]
+    fn an_unanswered_role_check_keeps_the_helper() {
+        assert!(!removable(read_sms_app(None)));
+        assert!(!removable(read_sms_app(Some(""))));
+        assert!(!removable(read_sms_app(Some("\r\n"))));
+    }
+
+    #[test]
+    fn a_null_messages_app_answer_counts_as_not_the_helper() {
+        let answer = read_sms_app(Some("\nnull\n"));
+
+        assert_eq!(answer, Some(false));
+        assert!(removable(answer));
+    }
+
+    #[test]
+    fn the_helper_named_as_messages_app_is_kept() {
+        let answer = read_sms_app(Some(&format!("{PACKAGE}\n{PACKAGE}\n")));
+
+        assert_eq!(answer, Some(true));
+        assert!(!removable(answer));
     }
 
     #[test]
