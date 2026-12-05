@@ -215,3 +215,35 @@ fn restoring_an_old_version_after_a_crash_gives_the_old_file() {
         Some(&b"notes"[..])
     );
 }
+
+#[test]
+fn restoring_a_pruned_version_stops_with_a_message() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].clone();
+    fs::remove_dir_all(root.join(HISTORY).join(&first.name)).unwrap();
+    let new = FakePhone::new();
+
+    let said = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first.name),
+        false,
+        &|_| {},
+    );
+
+    assert_eq!(
+        said.map(|_| ()),
+        Err(format!(
+            "The version from {} is no longer kept. Pick another version.",
+            first.title()
+        ))
+    );
+}

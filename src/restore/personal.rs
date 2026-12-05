@@ -126,19 +126,19 @@ struct Saved {
     unreadable: Vec<&'static str>,
 }
 
-fn read_saved(folder: &Path, which: [bool; 4], version: Option<&str>) -> Saved {
+fn read_saved(folder: &Path, which: [bool; 4], version: Option<&str>) -> Result<Saved, String> {
     let mut saved = Saved {
         items: Vec::new(),
         unreadable: Vec::new(),
     };
     for (kind, name, _) in KINDS.iter().filter(|(.., k)| which[*k]) {
-        match saved_items(folder, version, kind) {
+        match saved_items(folder, version, kind)? {
             None => saved.unreadable.push(name),
             Some(items) if items.is_empty() => {}
             Some(items) => saved.items.push((kind, name, items)),
         }
     }
-    saved
+    Ok(saved)
 }
 
 /// Adds the chosen `which` of `PERSONAL` from the backup in `folder`, as of run `version` (None:
@@ -155,11 +155,15 @@ pub(crate) fn restore_personal(
     if !which.contains(&true) {
         return Ok((String::new(), 0));
     }
+    // A version a later backup removed must not quietly become the latest.
+    if let Some(name) = version {
+        crate::library::as_of(folder, name)?;
+    }
     // Sealed copies need the backup's password before anything else.
     let sealed = KINDS
         .iter()
         .filter(|(.., k)| which[*k])
-        .filter_map(|(kind, ..)| data_path(folder, version, data_file(kind)))
+        .filter_map(|(kind, ..)| data_path(folder, version, data_file(kind)).ok().flatten())
         .find(|p| is_sealed(p));
     if let Some(root) = sealed.as_deref().and_then(root_of)
         && locked(&root)
@@ -167,7 +171,7 @@ pub(crate) fn restore_personal(
         report(Msg::Locked(root));
         return Err(LOCKED.into());
     }
-    let Saved { items, unreadable } = read_saved(folder, which, version);
+    let Saved { items, unreadable } = read_saved(folder, which, version)?;
     let mut said: Vec<String> = unreadable
         .iter()
         .map(|name| format!("{name}: the backup's copy could not be read, so they were left out."))
@@ -428,7 +432,9 @@ struct Attachments {
 
 impl Attachments {
     fn new(folder: &Path, version: Option<&str>) -> Self {
+        // The version was checked when the restore began.
         let by_name = attachments(folder, version)
+            .unwrap_or_default()
             .into_values()
             .filter_map(|p| {
                 let name = plain_path(&p).file_name()?.to_string_lossy().into_owned();

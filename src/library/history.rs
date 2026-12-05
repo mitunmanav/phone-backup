@@ -295,6 +295,11 @@ pub struct AsOf {
 }
 
 impl AsOf {
+    /// `path` (inside the backup, with `/`) in this version, as [`file_as_of`] finds it.
+    pub fn stored(&self, root: &Path, path: &str) -> Option<PathBuf> {
+        inside_copy(root, &self.file(root, path)?)
+    }
+
     /// Where the copy of `path` (inside the backup, with `/`, sealed name or not) is for this
     /// version, or None when the version did not have it yet. A copy from a later run's
     /// history is found by either name.
@@ -310,12 +315,13 @@ impl AsOf {
     }
 }
 
-/// The backup as it was right after run `name`. An unknown name gives the latest.
-pub fn as_of(root: &Path, name: &str) -> AsOf {
+/// The backup as it was right after run `name`. Err when no run of that name is kept: a later
+/// backup removed it, and the latest files must never stand in for it.
+pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
     let runs = runs(root);
     let mut v = AsOf::default();
     let Some(at) = runs.iter().position(|r| r.name == name) else {
-        return v;
+        return Err(no_longer_kept(name));
     };
     // The first later run to touch a file decides: it replaced the copy this version had, or
     // added a file this version did not have.
@@ -336,18 +342,39 @@ pub fn as_of(root: &Path, name: &str) -> AsOf {
             }
         }
     }
-    v
+    Ok(v)
+}
+
+/// What a restore or the Read page says when the version picked is not kept any more.
+fn no_longer_kept(name: &str) -> String {
+    let run = Run {
+        name: name.to_string(),
+        ..Run::default()
+    };
+    format!(
+        "The version from {} is no longer kept. Pick another version.",
+        run.title()
+    )
 }
 
 /// `path` (inside the backup, with `/`) as of run `version`, or the latest for None: the copy
-/// itself or its sealed copy. None when that version did not have it.
-pub fn file_as_of(root: &Path, version: Option<&str>, path: &str) -> Option<PathBuf> {
-    let at = match version {
-        None => root.join(path),
-        Some(name) => as_of(root, name).file(root, path)?,
-    };
-    // A copy reached through a link or junction could be any file on this computer.
-    stored(&at).filter(|p| no_link_below(root, p))
+/// itself or its sealed copy. None when that version did not have it, or its copy is reached
+/// through a link or junction. Err when that version is no longer kept.
+pub fn file_as_of(
+    root: &Path,
+    version: Option<&str>,
+    path: &str,
+) -> Result<Option<PathBuf>, String> {
+    Ok(match version {
+        None => inside_copy(root, &root.join(path)),
+        Some(name) => as_of(root, name)?.stored(root, path),
+    })
+}
+
+/// The copy at `at` or its sealed copy, unless a link or junction is on its way: then it could
+/// be any file on this computer.
+fn inside_copy(root: &Path, at: &Path) -> Option<PathBuf> {
+    stored(at).filter(|p| no_link_below(root, p))
 }
 
 /// Rewrites every run's file names with `name` (a sealed file's name changes when its
@@ -983,10 +1010,11 @@ mod tests {
         let all = runs(root);
         assert_eq!(all.last().unwrap().replaced[0].path, "data/sms.txt.pbenc");
         // Each version reads back by the file's own name.
-        let read = |v: Option<&str>| read_text(&file_as_of(root, v, "data/sms.txt").unwrap());
+        let read =
+            |v: Option<&str>| read_text(&file_as_of(root, v, "data/sms.txt").unwrap().unwrap());
         assert_eq!(read(Some("r1")).unwrap(), "one");
         assert_eq!(read(None).unwrap(), "two");
-        assert_eq!(file_as_of(root, None, "data/none.txt"), None);
+        assert_eq!(file_as_of(root, None, "data/none.txt"), Ok(None));
         forget(root);
     }
 
@@ -1031,7 +1059,9 @@ mod tests {
         let root = dir.path();
         three_runs(root);
         let text = |v: Option<&str>, p: &str| {
-            file_as_of(root, v, p).map(|f| fs::read_to_string(f).unwrap())
+            file_as_of(root, v, p)
+                .unwrap()
+                .map(|f| fs::read_to_string(f).unwrap())
         };
         assert_eq!(text(Some("r1"), "files/a.txt").as_deref(), Some("one"));
         assert_eq!(text(Some("r2"), "files/a.txt").as_deref(), Some("two"));
@@ -1054,10 +1084,28 @@ mod tests {
             fs::rename(root.join(p), root.join(format!("{p}.pbenc"))).unwrap();
         }
 
-        let old = file_as_of(root, Some("r1"), "files/a.jpg").unwrap();
+        let old = file_as_of(root, Some("r1"), "files/a.jpg")
+            .unwrap()
+            .unwrap();
 
         assert_eq!(old, root.join("history/r2/files/a.jpg.pbenc"));
         assert_eq!(fs::read_to_string(old).unwrap(), "old");
+    }
+
+    #[test]
+    fn an_unknown_version_is_an_error_not_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+
+        let read = file_as_of(root, Some("2026-11-10_143205"), "files/a.txt");
+
+        assert_eq!(
+            read,
+            Err(
+                "The version from 2026-11-10 14:32 is no longer kept. Pick another version.".into()
+            )
+        );
     }
 
     #[test]
@@ -1084,7 +1132,7 @@ mod tests {
         // A crash: the record is never dropped.
         std::mem::forget(rec);
 
-        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), None);
+        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
         assert!(!runs(root)[1].finished);
     }
 
@@ -1114,7 +1162,9 @@ mod tests {
             .find(|r| r.path == "files/a.txt")
             .unwrap();
         assert_eq!(kept.sum.as_deref(), Some(sha256_text("one").as_str()));
-        let old = file_as_of(root, Some("r1"), "files/a.txt").unwrap();
+        let old = file_as_of(root, Some("r1"), "files/a.txt")
+            .unwrap()
+            .unwrap();
         assert_eq!(fs::read_to_string(old).unwrap(), "one");
     }
 
@@ -1133,7 +1183,7 @@ mod tests {
 
         std::mem::forget(rec);
 
-        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), None);
+        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
     }
 
     #[test]
@@ -1217,7 +1267,8 @@ mod tests {
         backup(root, "c-third", 100, &[("files/a.txt", "three")]);
 
         assert_eq!(names(root), ["b-first", "a-second", "c-third"]);
-        let text = |v| fs::read_to_string(file_as_of(root, Some(v), "files/a.txt").unwrap());
+        let text =
+            |v| fs::read_to_string(file_as_of(root, Some(v), "files/a.txt").unwrap().unwrap());
         assert_eq!(text("b-first").unwrap(), "one");
         assert_eq!(text("a-second").unwrap(), "two");
     }
@@ -1414,7 +1465,7 @@ mod tests {
         rename_in_runs(root, &sealed, &HashMap::new()).unwrap();
 
         assert_eq!(runs(root)[1].replaced[0].sum, None);
-        assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), None);
+        assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), Ok(None));
     }
 
     #[test]

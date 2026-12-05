@@ -231,7 +231,7 @@ fn scan_as_of(folder: &Path, volumes: Option<&str>, version: Option<&str>) -> Re
         return Ok(scan);
     };
     let root = backup_root(folder);
-    let v = as_of(root, name);
+    let v = as_of(root, name)?;
     let mut latest = HashSet::new();
     let mut missing_old = Vec::new();
     scan.jobs = std::mem::take(&mut scan.jobs)

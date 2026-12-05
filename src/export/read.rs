@@ -39,7 +39,7 @@ pub struct Book {
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
 pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
     let read = |name: &str| -> Result<String, String> {
-        let Some(path) = library::file_as_of(root, version, &format!("data/{name}")) else {
+        let Some(path) = library::file_as_of(root, version, &format!("data/{name}"))? else {
             return Ok(String::new());
         };
         Ok(read_data(&path)?.unwrap_or_default())

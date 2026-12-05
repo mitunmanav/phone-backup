@@ -140,7 +140,9 @@ fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history()
     assert_eq!(text(&root, "files/Documents/notes.txt"), "notes, edited");
     let runs = runs(&root);
     assert_eq!(runs.len(), 2);
-    let old = file_as_of(&root, Some(&runs[0].name), "files/Documents/notes.txt").unwrap();
+    let old = file_as_of(&root, Some(&runs[0].name), "files/Documents/notes.txt")
+        .unwrap()
+        .unwrap();
     assert_eq!(fs::read_to_string(old).unwrap(), "notes");
 }
 

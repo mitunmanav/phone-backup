@@ -43,6 +43,14 @@ impl App {
     }
 
     fn backup_ended(&mut self, done: Vec<Summary>, failed: Vec<String>) {
+        // The backup may have removed the older version picked for its folder: from now on
+        // the latest is shown, never a version that is gone.
+        if let Some((folder, name)) = self.version.clone()
+            && done.iter().any(|s| s.root == folder)
+            && !library::runs(&folder).iter().any(|r| r.name == name)
+        {
+            self.use_version(folder, None);
+        }
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
         self.finished(clean);
@@ -465,6 +473,31 @@ mod tests {
         app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
         assert!(app.only.is_none() && app.free_pick.is_none());
         assert_eq!(app.version_of(&gone), None);
+    }
+
+    #[test]
+    fn a_pruned_version_is_forgotten_after_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.version = Some((folder.clone(), "2026-01-01_000000".into()));
+        let done = Summary {
+            name: "One".into(),
+            root: folder.clone(),
+            files: 3,
+            copied: 3,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            problems: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+        };
+
+        app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.version_of(&folder), None);
     }
 
     #[test]

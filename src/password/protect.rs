@@ -450,7 +450,7 @@ mod tests {
             &[("data/sms.txt", "two"), ("data/calls.txt", "c")],
         );
         set_time(&root.join("files/DCIM/a.jpg"), 1_700_000_000);
-        let read = |v: Option<&str>, p: &str| read_text(&file_as_of(root, v, p).unwrap());
+        let read = |v: Option<&str>, p: &str| read_text(&file_as_of(root, v, p).unwrap().unwrap());
 
         set_password(root, "pw", Scope::Data).unwrap();
         let said = protect(root, &|_| {}).unwrap();
@@ -461,7 +461,7 @@ mod tests {
         assert!(verify(root, &|_| {}).is_ok(), "{:?}", verify(root, &|_| {}));
         assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
         assert_eq!(read(None, "data/sms.txt").unwrap(), "two");
-        assert_eq!(file_as_of(root, Some("r1"), "data/calls.txt"), None);
+        assert_eq!(file_as_of(root, Some("r1"), "data/calls.txt"), Ok(None));
         assert_eq!(lock_of(root).unwrap().unwrap().pending, None);
 
         set_scope(root, Scope::All).unwrap();
@@ -569,7 +569,9 @@ mod tests {
         assert!(said.contains("older copy"), "{said}");
         assert_eq!(b.text("files/db.crypt14"), "tuesday");
         assert!(!root.join("files/db.crypt14").exists());
-        let older = file_as_of(root, Some("r1"), "files/db.crypt14").unwrap();
+        let older = file_as_of(root, Some("r1"), "files/db.crypt14")
+            .unwrap()
+            .unwrap();
         assert_eq!(read_text(&older).unwrap(), "monday");
     }
 

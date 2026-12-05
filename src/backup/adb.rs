@@ -1762,8 +1762,9 @@ mod tests {
             let runs = runs(&root);
             assert_eq!(runs.len(), 3, "{runs:?}");
             let path = "files/E2E/Docs/history.txt";
-            let text =
-                |v: Option<&str>| fs::read_to_string(file_as_of(&root, v, path).unwrap()).unwrap();
+            let text = |v: Option<&str>| {
+                fs::read_to_string(file_as_of(&root, v, path).unwrap().unwrap()).unwrap()
+            };
             assert_eq!(text(Some(&runs[0].name)), "first\n");
             assert_eq!(text(Some(&runs[1].name)), "second\n");
             assert_eq!(text(None), "third\n");
