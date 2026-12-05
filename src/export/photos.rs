@@ -129,7 +129,8 @@ fn file_month(secs: i64) -> Option<(u16, u16)> {
 
 /// Where a photo goes in `dir`, and whether an earlier export already put it there. Names
 /// are tried in turn: `a.jpg`, `a (2).jpg`... A name another file took in this export, or a
-/// file there that is not this photo (other size or time), moves on to the next name.
+/// file there that is not this photo, moves on to the next name. Same size and time is not
+/// enough: the contents are compared too, so a different photo is never taken as exported.
 fn target(
     dir: &Path,
     path: &Path,
@@ -159,7 +160,12 @@ fn target(
         }
         match fs::metadata(&target) {
             Err(_) => return (target, false),
-            Ok(m) if m.is_file() && m.len() == size && same_time(m.modified().ok(), time) => {
+            Ok(m)
+                if m.is_file()
+                    && m.len() == size
+                    && same_time(m.modified().ok(), time)
+                    && same_photo(path, &target) =>
+            {
                 return (target, true);
             }
             // Someone else's file, or an older version of this photo: left as it is.
@@ -178,6 +184,39 @@ fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
             gap.is_ok_and(|d| d <= Duration::from_secs(2))
         }
         _ => false,
+    }
+}
+
+/// True when `existing` holds exactly the backup file `src`, opened if sealed. Reading stops
+/// at the first difference.
+fn same_photo(src: &Path, existing: &Path) -> bool {
+    if !store::is_sealed(src) {
+        return crate::disk::same_file(src, existing);
+    }
+    let (Ok(from), Ok(there), Ok(key)) = (File::open(src), File::open(existing), key_for(src))
+    else {
+        return false;
+    };
+    let mut same = Same(BufReader::new(there), Vec::new());
+    crypt::decrypt(&key, &mut BufReader::new(from), &mut same).is_ok()
+        && same.0.read(&mut [0]).is_ok_and(|n| n == 0)
+}
+
+/// A writer that checks each byte written against the next byte of a file, and refuses the
+/// first one that differs.
+struct Same<R>(R, Vec<u8>);
+
+impl<R: Read> Write for Same<R> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.1.resize(b.len(), 0);
+        self.0.read_exact(&mut self.1)?;
+        if self.1 != b {
+            return Err(io::Error::other("not the same"));
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -398,6 +437,46 @@ mod tests {
         let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(again.sorted, 1);
+        assert_eq!(names_in(&to.join("2026/01")), ["a.jpg"]);
+    }
+
+    #[test]
+    fn a_different_photo_with_the_same_name_size_and_time_is_still_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let camera = root.path().join("files/DCIM");
+        fs::create_dir_all(&camera).unwrap();
+        fs::write(camera.join("a.jpg"), "one").unwrap();
+        set_time(&camera.join("a.jpg"), 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        // Another photo, same size and time: only its bytes tell it apart.
+        fs::write(camera.join("a.jpg"), "two").unwrap();
+        set_time(&camera.join("a.jpg"), 1_768_478_400);
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        let month = to.join("2026/01");
+        assert_eq!(again.sorted, 1);
+        assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
+        assert_eq!(fs::read_to_string(month.join("a.jpg")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(month.join("a (2).jpg")).unwrap(), "two");
+    }
+
+    #[test]
+    fn a_sealed_photo_exported_before_is_not_exported_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let sealed = store::write_file(root, &root.join("files/DCIM/a.jpg"), b"one").unwrap();
+        set_time(&sealed, 1_768_478_400);
+        let to = root.join("exports/photos");
+        sort_photos(root, &to, &|_| {}, &never).unwrap();
+
+        let again = sort_photos(root, &to, &|_| {}, &never).unwrap();
+        password::forget(root);
+
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
         assert_eq!(names_in(&to.join("2026/01")), ["a.jpg"]);
     }
 
