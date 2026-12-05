@@ -1,5 +1,6 @@
 //! Saving personal data during a backup: messages, MMS attachments and contacts.
 
+use crate::backup::adb::{complete, ended, listed};
 use crate::disk::{Staged, safe_name, write_whole};
 use crate::library::Recorder;
 use crate::password::crypt;
@@ -69,7 +70,7 @@ pub(crate) struct Attachments {
 pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key>) -> Attachments {
     let parts = shell(
         serial,
-        "content query --uri content://mms/part --projection _id:ct:cl",
+        &ended("content query --uri content://mms/part --projection _id:ct:cl"),
     );
     let read = |id: u64| {
         let mut c = adb();
@@ -111,8 +112,9 @@ const READ_FAILED: [&[u8]; 3] = [
     b"Exception in thread",
 ];
 
-/// [`mms_attachments`] for a `content query` listing of parts, with `read` getting a part's
-/// bytes from the phone, or why the job must end.
+/// [`mms_attachments`] for a `content query` listing of parts made by [`ended`], with `read`
+/// getting a part's bytes from the phone, or why the job must end. A listing that did not end
+/// well, or a row in it that does not read as a part, keeps `all_saved` false.
 fn save_attachments(
     parts: &str,
     dir: &Path,
@@ -123,7 +125,19 @@ fn save_attachments(
         all_saved: true,
         ..Attachments::default()
     };
-    for (id, name) in parts.lines().filter_map(mms_part) {
+    let Some(parts) = complete(parts).filter(|p| listed(p)) else {
+        out.all_saved = false;
+        return out;
+    };
+    for row in parts.lines() {
+        let (id, name) = match mms_part(row) {
+            PartRow::File(id, name) => (id, name),
+            PartRow::Skipped => continue,
+            PartRow::Unreadable => {
+                out.all_saved = false;
+                continue;
+            }
+        };
         let plain = dir.join(safe_name(&format!("{id}_{name}")));
         let sealed = crypt::sealed_path(&plain);
         let file = if seal.is_some() { &sealed } else { &plain };
@@ -175,18 +189,34 @@ pub fn sums_lost(e: &std::io::Error) -> String {
     )
 }
 
-/// Reads `Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg` into (3, "pic.jpg"). Message text and
-/// layout parts are skipped: their text is already in mms.txt.
-fn mms_part(row: &str) -> Option<(u64, &str)> {
-    let (id, rest) = row.split_once("_id=")?.1.split_once(", ct=")?;
-    let (ct, cl) = rest.split_once(", cl=")?;
-    if ["NULL", "text/plain", "application/smil"].contains(&ct) {
-        return None;
+/// One line of the listing of picture message parts.
+#[derive(Debug, PartialEq)]
+enum PartRow<'a> {
+    /// A picture, video or other file: its part id and name.
+    File(u64, &'a str),
+    /// Message text or layout, whose text is already in mms.txt, an empty line, or "No result".
+    Skipped,
+    /// A line that does not read as a part.
+    Unreadable,
+}
+
+/// Reads `Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg` as the file (3, "pic.jpg").
+fn mms_part(row: &str) -> PartRow<'_> {
+    if row.trim().is_empty() || row.starts_with("No result") {
+        return PartRow::Skipped;
     }
-    Some((
-        id.parse().ok()?,
-        if cl == "NULL" { "part" } else { cl.trim() },
-    ))
+    let read = || {
+        let rest = row.strip_prefix("Row: ")?.split_once(' ')?.1;
+        let (id, rest) = rest.strip_prefix("_id=")?.split_once(", ct=")?;
+        let (ct, cl) = rest.split_once(", cl=")?;
+        Some((id.parse::<u64>().ok()?, ct, cl))
+    };
+    match read() {
+        None => PartRow::Unreadable,
+        Some((_, "NULL" | "text/plain" | "application/smil", _)) => PartRow::Skipped,
+        Some((id, _, "NULL")) => PartRow::File(id, "part"),
+        Some((id, _, cl)) => PartRow::File(id, cl.trim()),
+    }
 }
 
 /// Turns `content query` rows of contact_id, mimetype, display_name, data1 into a vCard 3.0
@@ -239,23 +269,28 @@ mod tests {
         let cases = [
             (
                 "Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg",
-                Some((3, "pic.jpg")),
+                PartRow::File(3, "pic.jpg"),
             ),
-            ("Row: 3 _id=4, ct=video/mp4, cl=NULL", Some((4, "part"))),
+            (
+                "Row: 3 _id=4, ct=video/mp4, cl=NULL",
+                PartRow::File(4, "part"),
+            ),
             (
                 "Row: 5 _id=6, ct=image/png, cl=a, b.png",
-                Some((6, "a, b.png")),
+                PartRow::File(6, "a, b.png"),
             ),
-            ("Row: 1 _id=2, ct=text/plain, cl=NULL", None),
-            ("Row: 0 _id=1, ct=NULL, cl=NULL", None),
+            ("Row: 1 _id=2, ct=text/plain, cl=NULL", PartRow::Skipped),
+            ("Row: 0 _id=1, ct=NULL, cl=NULL", PartRow::Skipped),
+            ("No result found.", PartRow::Skipped),
+            ("Row: 4 _id=x, ct=image/png, cl=a.png", PartRow::Unreadable),
+            ("second line of a name.png", PartRow::Unreadable),
         ];
         for (row, want) in cases {
             assert_eq!(mms_part(row), want, "{row}");
         }
     }
 
-    const PARTS: &str =
-        "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n";
+    const PARTS: &str = "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n\n__pb_end=0\n";
 
     /// What the phone prints for an attachment `bytes` read to the end with no error.
     fn whole(bytes: &[u8]) -> Vec<u8> {
@@ -321,6 +356,38 @@ mod tests {
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_parts_listing_is_not_all_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\n\n__pb_end=1\n";
+
+        let got = save_attachments(failed, dir.path(), None, &|_| panic!("nothing to read"));
+
+        assert!(!got.all_saved);
+    }
+
+    #[test]
+    fn an_unreadable_part_row_is_not_all_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = "Row: 0 _id=?, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, dir.path(), None, &|_| Ok(whole(b"b")));
+
+        assert!(!got.all_saved);
+        assert_eq!(got.held, [dir.path().join("2_b.png")]);
+    }
+
+    #[test]
+    fn text_and_layout_parts_are_still_skipped_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = "Row: 0 _id=1, ct=application/smil, cl=smil.xml\nRow: 1 _id=2, ct=text/plain, cl=text_0.txt\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, dir.path(), None, &|_| panic!("nothing to read"));
+
+        assert!(got.all_saved);
+        assert!(got.held.is_empty());
     }
 
     #[test]

@@ -933,7 +933,7 @@ pub(crate) fn complete(said: &str) -> Option<&str> {
 }
 
 /// True for a whole answer of `content query`: rows, or none.
-fn listed(text: &str) -> bool {
+pub(crate) fn listed(text: &str) -> bool {
     text.starts_with("Row:") || text.starts_with("No result")
 }
 
