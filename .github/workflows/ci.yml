@@ -1,7 +1,10 @@
 name: CI
 
-# Pull requests only: on main, Release runs the same checks before it publishes.
+# Every push to version-2, pull requests, and by hand. On main, Release runs the same checks
+# before it publishes.
 on:
+  push:
+    branches: [version-2]
   pull_request:
   workflow_dispatch:
 
@@ -59,7 +62,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: PhoneBackup-test-build
+          # Names its commit, so a downloaded test build says which code it is.
+          name: PhoneBackup-test-build-${{ github.sha }}
           path: test-build/
           retention-days: 14
 

@@ -259,7 +259,7 @@ deleting a `tests/it/x.rs` file on purpose makes it fail with a clear message.
 
 1. `.github/workflows/ci.yml`: replace `cargo test --locked` with
    `cargo test --locked --no-fail-fast` (today one failing binary hides the others' results).
-   Keep the rest as is. It runs on pull requests and by hand (`workflow_dispatch`).
+   Keep the rest as is. It runs on every push to `version-2`, on pull requests and by hand (`workflow_dispatch`).
 2. `.github/workflows/release.yml` (edit on `version-2` only; it reaches `main` with the 2.0.0
    merge): add `cargo full` after the existing tests, so slow and big-file tests run before a
    release.
@@ -278,9 +278,9 @@ Done for step 3 when: Windows CI is green on `version-2` and the docs match the 
 
 ## Step 4: report with a test build link
 
-1. Push `version-2`. Start CI by hand: GitHub, Actions, CI, Run workflow, branch `version-2`.
-   Or: `gh workflow run ci.yml --ref version-2`.
-2. When the run is green, its page has the artifact `PhoneBackup-test-build` (kept 14 days):
+1. Push `version-2`. CI starts by itself for every push to it; `gh run list --branch version-2`
+   shows the run for the pushed commit. A newer push cancels an older run still going.
+2. When the run is green, its page has the artifact `PhoneBackup-test-build-<commit>` (kept 14 days):
    `PhoneBackup-test-windows-x64.exe` and `PhoneBackupHelper-test.apk`. The helper is signed
    with the debug key, so the app replaces a released helper when it connects.
 3. The report says, in plain words: what was fixed, the new layout in one line, the five test
