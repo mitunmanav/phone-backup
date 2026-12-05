@@ -498,6 +498,9 @@ pub struct Recorder {
     failed: RefCell<Option<String>>,
     /// The last save is done.
     ended: Cell<bool>,
+    /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
+    /// (true for a kept copy, false for a new file; its path inside the backup).
+    logged: RefCell<HashSet<(bool, String)>>,
 }
 
 impl Recorder {
@@ -539,6 +542,7 @@ impl Recorder {
             log: RefCell::new(None),
             failed: RefCell::new(None),
             ended: Cell::new(false),
+            logged: RefCell::new(HashSet::new()),
         })
     }
 
@@ -623,11 +627,56 @@ impl Recorder {
     }
 
     /// Logs a copy before it is made, so it is linked to this run even if the app ends the
-    /// next moment. A logged copy that was never made is not listed.
+    /// next moment. A logged copy that was never made is not listed. One announced ahead is
+    /// on the drive already.
     fn log_replaced(&self, kept: &Replaced) {
-        self.log(serde_json::json!({
-            "replaced": { "path": kept.path, "size": kept.size, "sha256": kept.sum }
-        }));
+        if !self.logged.borrow().contains(&(true, kept.path.clone())) {
+            self.log_all(&[replaced_line(kept)]);
+        }
+    }
+
+    /// Announces a batch of `files` about to take their place, each with its size and whether
+    /// it is new in the backup, in one write and one sync of the run's log: the copies they
+    /// replace (a plain copy beside a sealed one too) and the files they add. Each change of the
+    /// batch then needs no sync of its own, and its line is still on the drive before it. A
+    /// file announced that never arrives changes nothing: its kept copy is not there, and a
+    /// version before this run never had it.
+    pub(crate) fn expect(&self, files: &[(&Path, u64, bool)]) {
+        let mut lines = Vec::new();
+        let mut keys = Vec::new();
+        for (path, size, new) in files {
+            if *new {
+                let key = rel(&self.root, path);
+                lines.push(added_line(&key, *size));
+                keys.push((false, key));
+            }
+            let plain = plain_path(path);
+            let olds = if plain == *path {
+                vec![*path]
+            } else {
+                vec![*path, plain.as_path()]
+            };
+            for old in olds {
+                let Ok(meta) = fs::metadata(old) else {
+                    continue;
+                };
+                let key = rel(&self.root, old);
+                // Kept earlier in this run: the copy from before the run stays.
+                if self.dir.join(&key).exists() {
+                    continue;
+                }
+                let kept = Replaced {
+                    sum: self.sums.get(&key).cloned(),
+                    path: key.clone(),
+                    size: meta.len(),
+                };
+                lines.push(replaced_line(&kept));
+                keys.push((true, key));
+            }
+        }
+        if !lines.is_empty() && self.log_all(&lines) {
+            self.logged.borrow_mut().extend(keys);
+        }
     }
 
     /// The key to seal the file at `path` with, when the backup's password protects it.
@@ -639,7 +688,9 @@ impl Recorder {
     /// Notes a file that is new in the backup, once it is there.
     pub(crate) fn added(&self, path: &Path, size: u64) {
         let path = rel(&self.root, path);
-        self.log(serde_json::json!({ "added": { "path": path, "size": size } }));
+        if !self.logged.borrow().contains(&(false, path.clone())) {
+            self.log_all(&[added_line(&path, size)]);
+        }
         self.run.borrow_mut().added.push((path, size));
         self.save_soon();
     }
@@ -665,9 +716,10 @@ impl Recorder {
         self.failed.borrow_mut().take()
     }
 
-    /// Appends one line to the run's log, written in one go and synced to the drive before
-    /// the backup goes on, so a power cut right after still finds it.
-    fn log(&self, line: serde_json::Value) {
+    /// Appends `lines` to the run's log, written in one go and synced to the drive once before
+    /// the backup goes on, so a power cut right after still finds them. False when they could
+    /// not be.
+    fn log_all(&self, lines: &[serde_json::Value]) -> bool {
         let mut log = self.log.borrow_mut();
         let written = (|| {
             if log.is_none() {
@@ -682,11 +734,17 @@ impl Recorder {
             let Some(file) = log.as_mut() else {
                 return Ok(());
             };
-            file.write_all(format!("{line}\n").as_bytes())?;
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            file.write_all(text.as_bytes())?;
             file.sync_data()
         })();
-        if let Err(e) = written {
-            self.failed_with(&e);
+        drop(log);
+        match written {
+            Ok(()) => true,
+            Err(e) => {
+                self.failed_with(&e);
+                false
+            }
         }
     }
 
@@ -851,6 +909,18 @@ fn prune_at(
         let _ = fs::remove_dir(&history);
     }
     Ok(gone)
+}
+
+/// The log line of a copy kept in history.
+fn replaced_line(kept: &Replaced) -> serde_json::Value {
+    serde_json::json!({
+        "replaced": { "path": kept.path, "size": kept.size, "sha256": kept.sum }
+    })
+}
+
+/// The log line of a file new in the backup.
+fn added_line(path: &str, size: u64) -> serde_json::Value {
+    serde_json::json!({ "added": { "path": path, "size": size } })
 }
 
 /// What re-hashing the copies kept in history found.
@@ -1273,6 +1343,49 @@ mod tests {
 
         std::mem::forget(rec);
 
+        assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
+    }
+
+    #[test]
+    fn a_batch_is_on_the_drive_before_any_of_its_files_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let (a, new) = (root.join("files/a.txt"), root.join("files/new.txt"));
+        let rec = Recorder::named(root, "r2", 2);
+        let lines = || fs::read_to_string(root.join("history/r2/run.log")).unwrap();
+
+        rec.expect(&[(&a, 3, false), (&new, 3, true)]);
+
+        let before = lines();
+        rec.keep_old(&a).unwrap();
+        replace(&a, "two");
+        fs::write(&new, "new").unwrap();
+        rec.added(&new, 3);
+        assert_eq!(before.lines().count(), 2);
+        assert!(before.contains("\"files/a.txt\"") && before.contains("\"files/new.txt\""));
+        assert_eq!(lines(), before);
+    }
+
+    #[test]
+    fn a_batch_cut_short_by_a_crash_keeps_old_copies_and_skips_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let (a, new) = (root.join("files/a.txt"), root.join("files/new.txt"));
+        let rec = Recorder::named(root, "r2", 2);
+        rec.expect(&[(&a, 3, false), (&new, 3, true)]);
+        rec.keep_old(&a).unwrap();
+        replace(&a, "two");
+        fs::write(&new, "new").unwrap();
+
+        std::mem::forget(rec);
+
+        let old = file_as_of(root, Some("r1"), "files/a.txt").unwrap();
+        assert_eq!(
+            old.map(|p| fs::read_to_string(p).unwrap()).as_deref(),
+            Some("one")
+        );
         assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
     }
 

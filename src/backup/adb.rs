@@ -834,7 +834,15 @@ fn copy_files(
         };
         kept.is_ok()
     };
-    let pulled = pull(phone, jobs, root, seal, &keep, report, &each);
+    // Each batch's record goes to the drive in one sync before any of its files takes its place.
+    let ahead = |batch: &[&Job]| {
+        let files: Vec<(&Path, u64, bool)> = batch
+            .iter()
+            .map(|j| (j.local.as_path(), j.size, new.contains(&j.local)))
+            .collect();
+        rec.expect(&files);
+    };
+    let pulled = pull(phone, jobs, root, seal, &ahead, &keep, report, &each);
     for j in &pulled.arrived {
         if new.contains(&j.local) {
             rec.added(&j.local, j.size);

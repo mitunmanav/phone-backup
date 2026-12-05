@@ -43,15 +43,19 @@ const PIECE_FAILED: &str =
 /// arrived, so an app is never left with old and new pieces mixed. After each pull the phone is
 /// asked again for each file's size and time, and a file that changed while it was copied is
 /// not kept.
-/// `keep(old, replaced)` keeps an older copy in history: with `replaced` a new copy is then
+/// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
+/// so their record can be on the drive before the backup changes. `keep(old, replaced)` keeps
+/// an older copy in history: with `replaced` a new copy is then
 /// renamed over it, so it stays in place until then; otherwise it moves out of the latest
 /// folder. False leaves the old one and the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
 /// `.pbenc` path is sealed with `seal` as it takes its place.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
     phone: &dyn Device,
     jobs: Vec<Job>,
     root: &Path,
     seal: Option<&crypt::Key>,
+    ahead: &dyn Fn(&[&Job]),
     keep: &dyn Fn(&Path, bool) -> bool,
     report: &dyn Fn(Msg),
     each: &dyn Fn(&[Job]),
@@ -94,6 +98,9 @@ pub(crate) fn pull(
         if unit.together && ready.len() < unit.jobs.len() {
             out.errors
                 .extend(ready.drain(..).map(|(job, _)| failure(job, PIECE_FAILED)));
+        }
+        if !ready.is_empty() {
+            ahead(&ready.iter().map(|(job, _)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
         for (job, at) in ready {
@@ -483,7 +490,16 @@ pub(crate) mod tests {
     fn quiet(_: Msg) {}
 
     fn pull_all(phone: &FakePhone, jobs: Vec<Job>, root: &Path) -> Pulled {
-        pull(phone, jobs, root, None, &|_, _| true, &quiet, &|_| {})
+        pull(
+            phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &quiet,
+            &|_| {},
+        )
     }
 
     #[test]
@@ -573,7 +589,7 @@ pub(crate) mod tests {
             kept.borrow_mut().push(p.to_path_buf());
             true
         };
-        let got = pull(&phone, jobs, root, None, &keep, &quiet, &|_| {});
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
         assert_eq!(got.stop, Some(STOPPED));
         assert_eq!(got.arrived.len(), 1);
         assert!(!root.join("files/D/new.jpg").exists());
@@ -604,6 +620,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_batch_is_announced_before_any_of_its_files_take_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phone = FakePhone::new(&[("/sdcard/D/a.jpg", "aaa"), ("/sdcard/D/b.jpg", "bb")]);
+        let jobs = vec![
+            job(root, "/sdcard/D/a.jpg", "files/D/a.jpg", 3),
+            job(root, "/sdcard/D/b.jpg", "files/D/b.jpg", 2),
+        ];
+        let heard = RefCell::new(Vec::new());
+        let ahead = |js: &[&Job]| {
+            heard
+                .borrow_mut()
+                .extend(js.iter().map(|j| (j.remote.clone(), j.local.exists())))
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &ahead,
+            &|_, _| true,
+            &quiet,
+            &|_| {},
+        );
+
+        assert_eq!(got.arrived.len(), 2);
+        assert_eq!(
+            heard.into_inner(),
+            [
+                ("/sdcard/D/a.jpg".to_string(), false),
+                ("/sdcard/D/b.jpg".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
     fn progress_counts_only_files_that_arrived() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -619,7 +672,16 @@ pub(crate) mod tests {
                 .borrow_mut()
                 .extend(js.iter().map(|j| j.remote.clone()))
         };
-        let got = pull(&phone, jobs, root, None, &|_, _| true, &quiet, &each);
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &quiet,
+            &each,
+        );
         assert_eq!(*heard.borrow(), ["/sdcard/D/a.jpg"]);
         assert_eq!(got.errors.len(), 1);
         assert!(
@@ -638,7 +700,16 @@ pub(crate) mod tests {
         fs::write(root.join("files/a.txt"), "old").unwrap();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "new")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt", 3)];
-        let got = pull(&phone, jobs, root, None, &|_, _| false, &quiet, &|_| {});
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| false,
+            &quiet,
+            &|_| {},
+        );
         assert!(got.arrived.is_empty());
         assert_eq!(fs::read_to_string(root.join("files/a.txt")).unwrap(), "old");
     }
@@ -655,6 +726,7 @@ pub(crate) mod tests {
             jobs,
             root,
             Some(&key),
+            &|_| {},
             &|_, _| true,
             &quiet,
             &|_| {},
@@ -685,7 +757,16 @@ pub(crate) mod tests {
             let _ = fs::remove_file(p);
             true
         };
-        let got = pull(&phone, jobs, root, Some(&key), &keep, &quiet, &|_| {});
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            Some(&key),
+            &|_| {},
+            &keep,
+            &quiet,
+            &|_| {},
+        );
         assert_eq!(got.arrived.len(), 1, "{:?}", got.errors);
         assert!(kept.borrow().contains(&root.join("files/a.txt")));
         let names: Vec<_> = fs::read_dir(root.join("files"))
