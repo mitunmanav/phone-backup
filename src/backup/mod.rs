@@ -10,6 +10,7 @@ mod names;
 mod pull;
 mod report;
 
+pub(crate) use adb::PIECES;
 pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, read_sizes, too_long};
 pub(crate) use checksums::inside;
 pub(crate) use checksums::load_sum_file;

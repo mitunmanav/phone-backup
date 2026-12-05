@@ -150,6 +150,40 @@ fn a_restore_installs_only_the_apps_the_phone_lacks() {
     assert_eq!(new.installed(), [["base.apk", "split_en.apk"]]);
 }
 
+/// An old phone with one app of two pieces, backed up with its apps only; and the backup.
+fn apps_backed_up(dest: &std::path::Path) -> std::path::PathBuf {
+    let old = FakePhone::new();
+    old.add_app("com.lost", &[("base.apk", "lost"), ("split_en.apk", "en")]);
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    adb_backup(&old, "Pixel", dest, pick, &quiet).unwrap().root
+}
+
+#[test]
+fn an_app_missing_a_recorded_piece_is_not_offered_for_install() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    fs::remove_file(root.join("apps/com.lost/split_en.apk")).unwrap();
+    let new = FakePhone::new();
+
+    let (check, _) = restore_apps(&new, &root, None, true, &quiet).unwrap();
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert!(
+        check.starts_with("Apps: none will be installed."),
+        "{check}"
+    );
+    assert!(
+        said.contains("Left out 1 app whose backup is missing a piece, so it would not install whole: com.lost."),
+        "{said}"
+    );
+    assert_eq!(failed, 1);
+    assert!(new.installed().is_empty());
+}
+
 #[test]
 fn a_cut_app_list_installs_nothing_and_says_why() {
     let old = FakePhone::new();

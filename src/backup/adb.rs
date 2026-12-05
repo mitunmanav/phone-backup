@@ -684,7 +684,7 @@ fn stale_apks<'a>(
 }
 
 /// The name of the list of an app's pieces, in its folder under `apps`.
-const PIECES: &str = "pieces.txt";
+pub(crate) const PIECES: &str = "pieces.txt";
 
 /// True for the path in a backup (with `/`) of an app's piece list, sealed or not.
 pub(crate) fn is_piece_list(rel: &str) -> bool {

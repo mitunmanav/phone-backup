@@ -1,11 +1,12 @@
 //! Restoring saved apps to a phone.
 
 use super::scratch::Scratch;
+use crate::backup::PIECES;
 use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold};
 use crate::password::locked;
 use crate::phone::Device;
-use crate::store::{is_sealed, plain_path, root_of};
+use crate::store::{is_sealed, plain_path, plain_size, read_text, root_of, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -48,16 +49,66 @@ pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> 
     Ok(packages)
 }
 
-/// The apps of `packages` with only the APK files in `only`; apps left with none are dropped.
+/// The apps of `packages` whose APK files are all in `only`, and the names of those `only`
+/// holds some pieces of but not all: installed with a piece missing, an app fails or breaks, so
+/// it is left out whole. Apps with none in `only` are dropped without a word.
 fn only_in(
     packages: Vec<(String, Vec<PathBuf>)>,
     only: &HashSet<PathBuf>,
-) -> Vec<(String, Vec<PathBuf>)> {
-    packages
-        .into_iter()
-        .map(|(pkg, apks)| (pkg, apks.into_iter().filter(|a| only.contains(a)).collect()))
-        .filter(|(_, apks): &(String, Vec<PathBuf>)| !apks.is_empty())
-        .collect()
+) -> (Vec<(String, Vec<PathBuf>)>, Vec<String>) {
+    let (mut kept, mut split) = (Vec::new(), Vec::new());
+    for (pkg, apks) in packages {
+        match apks.iter().filter(|a| only.contains(*a)).count() {
+            0 => {}
+            n if n == apks.len() => kept.push((pkg, apks)),
+            _ => split.push(pkg),
+        }
+    }
+    (kept, split)
+}
+
+/// The installers to send for the app whose saved APKs are `apks`: the pieces its
+/// `pieces.txt` lists, each there with the size it was saved with. None when one is missing,
+/// has another size, or the list cannot be read. A backup from before piece lists needs at least
+/// the base installer.
+fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let dir = apks.first()?.parent()?;
+    let name = |a: &PathBuf| {
+        plain_path(a)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    let list = dir.join(PIECES);
+    if stored(&list).is_none() {
+        let base = apks
+            .iter()
+            .any(|a| name(a).is_some_and(|n| n.eq_ignore_ascii_case("base.apk")));
+        return base.then(|| apks.to_vec());
+    }
+    let mut set = Vec::new();
+    for line in read_text(&list)?.lines() {
+        let (piece, len) = line.trim_end_matches('\r').split_once('\t')?;
+        let len: u64 = len.parse().ok()?;
+        let saved = apks.iter().find(|a| {
+            name(a).as_deref() == Some(piece)
+                && fs::metadata(a).is_ok_and(|m| plain_size(a, m.len()) == Some(len))
+        })?;
+        set.push(saved.clone());
+    }
+    (!set.is_empty()).then_some(set)
+}
+
+/// The line for apps left out because their backup lacks a piece, or None.
+fn missing_piece_line(names: &[String]) -> Option<String> {
+    let (n, it) = match names.len() {
+        0 => return None,
+        1 => ("1 app".to_string(), "it"),
+        n => (format!("{} apps", count(n)), "they"),
+    };
+    Some(format!(
+        "Left out {n} whose backup is missing a piece, so {it} would not install whole: {}. Back up the phone again.",
+        names.join(", ")
+    ))
 }
 
 /// Lists every app on the phone, then an end line, so a list cut short shows; a list that
@@ -92,8 +143,9 @@ pub fn restore_apps(
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     let mut packages = saved_apps(folder)?;
+    let mut unfit = Vec::new();
     if let Some(o) = only {
-        packages = only_in(packages, o);
+        (packages, unfit) = only_in(packages, o);
     }
     if let Some(sealed) = packages.iter().flat_map(|p| &p.1).find(|a| is_sealed(a))
         && let Some(root) = root_of(sealed)
@@ -111,19 +163,44 @@ pub fn restore_apps(
         }
         return Err("The phone did not say which apps it has, so no app was installed. Unlock the phone, then restore again.".into());
     };
-    let total = packages.len();
+    let total = packages.len() + unfit.len();
     packages.retain(|(pkg, _)| !installed.contains(pkg));
+    unfit.retain(|pkg| !installed.contains(pkg));
+    // Only apps still to install are looked at: one already on the phone needs nothing.
+    packages = packages
+        .into_iter()
+        .filter_map(|(pkg, apks)| match whole_set(&apks) {
+            Some(set) => Some((pkg, set)),
+            None => {
+                unfit.push(pkg);
+                None
+            }
+        })
+        .collect();
+    unfit.sort();
+    let unfit_said = missing_piece_line(&unfit);
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
-        let said = match packages.len() {
-            0 => "Apps: every saved app is already on the phone.".into(),
-            n => format!(
+        let mut said = match (packages.len(), unfit.len()) {
+            (0, 0) => "Apps: every saved app is already on the phone.".to_string(),
+            (0, _) => "Apps: none will be installed.".to_string(),
+            (n, 0) => format!(
                 "Apps: will install {} of {}, for example {}. The rest are already on the phone.",
                 count(n),
                 count(total),
                 names.join(", ")
             ),
+            (n, _) => format!(
+                "Apps: will install {} of {}, for example {}.",
+                count(n),
+                count(total),
+                names.join(", ")
+            ),
         };
+        if let Some(line) = unfit_said {
+            said += " ";
+            said += &line;
+        }
         return Ok((said, 0));
     }
     let (mut done, mut failed) = (0, Vec::new());
@@ -161,7 +238,7 @@ pub fn restore_apps(
             failed.push(pkg.clone());
         }
     }
-    let already = total - packages.len();
+    let already = total - packages.len() - unfit.len();
     let mut msg = format!(
         "Installed {done} of {} {}. {} {} already on the phone.",
         count(total),
@@ -175,7 +252,11 @@ pub fn restore_apps(
             failed.join(", ")
         );
     }
-    Ok((msg, failed.len()))
+    if let Some(line) = unfit_said {
+        msg += " ";
+        msg += &line;
+    }
+    Ok((msg, failed.len() + unfit.len()))
 }
 
 const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue.";
@@ -264,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn scopes_apps_to_one_run() {
+    fn an_app_with_a_piece_left_out_of_the_move_is_dropped_whole() {
         let a = |p: &str| PathBuf::from(p);
         let packages = vec![
             ("old.app".to_string(), vec![a("apps/old.app/base.apk")]),
@@ -272,11 +353,55 @@ mod tests {
                 "new.app".to_string(),
                 vec![a("apps/new.app/base.apk"), a("apps/new.app/split.apk")],
             ),
+            ("whole.app".to_string(), vec![a("apps/whole.app/base.apk")]),
         ];
-        let ran = HashSet::from([a("apps/new.app/base.apk"), a("files/x.jpg")]);
+        let ran = HashSet::from([
+            a("apps/new.app/base.apk"),
+            a("apps/whole.app/base.apk"),
+            a("files/x.jpg"),
+        ]);
+
+        let (kept, split) = only_in(packages, &ran);
+
         assert_eq!(
-            only_in(packages, &ran),
-            vec![("new.app".to_string(), vec![a("apps/new.app/base.apk")])]
+            kept,
+            vec![("whole.app".to_string(), vec![a("apps/whole.app/base.apk")])]
         );
+        assert_eq!(split, ["new.app"]);
+    }
+
+    #[test]
+    fn an_app_without_a_base_piece_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("apps/com.example");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("split_config.en.apk"), "en").unwrap();
+
+        assert_eq!(whole_set(&[app.join("split_config.en.apk")]), None);
+    }
+
+    #[test]
+    fn an_app_whose_listed_piece_has_another_size_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("apps/com.example");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("base.apk"), "base").unwrap();
+        fs::write(app.join(PIECES), "base.apk\t9\n").unwrap();
+
+        assert_eq!(whole_set(&[app.join("base.apk")]), None);
+    }
+
+    #[test]
+    fn only_the_listed_pieces_of_an_app_are_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("apps/com.example");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("base.apk"), "base").unwrap();
+        fs::write(app.join("split_old.apk"), "old").unwrap();
+        fs::write(app.join(PIECES), "base.apk\t4\n").unwrap();
+
+        let set = whole_set(&[app.join("base.apk"), app.join("split_old.apk")]);
+
+        assert_eq!(set, Some(vec![app.join("base.apk")]));
     }
 }
