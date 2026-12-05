@@ -14,7 +14,9 @@ use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_not
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::phone::{DISCONNECTED, Device, adb, helper, is_wifi, logged_for, sh_quote};
+use crate::phone::{
+    DISCONNECTED, Device, STORAGES, adb, helper, is_wifi, logged_for, sh_quote, storage_names,
+};
 use crate::store::plain_path;
 use crate::words::size;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -143,20 +145,28 @@ fn parse_apps(out: &str) -> Option<Vec<Apk>> {
     ended.then_some(apks)
 }
 
-/// The phone's shared storage and any SD cards: (folder on the phone, folder in the backup).
-/// `ask` runs a command on the phone.
-fn storages(ask: &dyn Fn(&str) -> String) -> Vec<(String, String)> {
+/// The phone's shared storage and any SD cards: (folder on the phone, folder in the backup),
+/// and false when the phone did not say which SD cards it has. `ask` runs a command on the
+/// phone.
+fn storages(ask: &dyn Fn(&str) -> String) -> (Vec<(String, String)>, bool) {
     let mut all = vec![("/sdcard".to_string(), "files".to_string())];
-    for vol in ask("ls /storage").split_whitespace() {
-        if !["emulated", "self"].contains(&vol) {
+    let Some(names) = storage_names(&ask(STORAGES)) else {
+        return (all, false);
+    };
+    for vol in names {
+        if !["emulated", "self"].contains(&vol.as_str()) {
             all.push((
                 format!("/storage/{vol}"),
-                format!("sdcard_{}", safe_name(vol)),
+                format!("sdcard_{}", safe_name(&vol)),
             ));
         }
     }
-    all
+    (all, true)
 }
+
+/// The note of a backup whose check for an SD card failed.
+const NO_CARD_CHECK: &str =
+    "Could not check for an SD card, so any SD card was not backed up this time.";
 
 /// The longest one reading for `read_sizes` may take, so a phone that hangs does not keep the
 /// sizes "being read" for ever.
@@ -176,7 +186,11 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
             .unwrap_or_default()
     };
     let mut files = Vec::new();
-    for (remote_root, _) in storages(&ask) {
+    let (found, checked) = storages(&ask);
+    if !checked {
+        return Err(NOT_MEASURED.into());
+    }
+    for (remote_root, _) in found {
         let prefix = format!("{remote_root}/");
         let list = parse_listing(&ask(&listing_command(&remote_root))).ok_or(NOT_MEASURED)?;
         files.extend(
@@ -277,7 +291,11 @@ pub fn adb_backup_run(
     let mut plan = Plan::default();
     if pick.files {
         // Shared storage (photos, videos, downloads, documents, app media) plus any SD cards.
-        for (remote_root, top) in storages(&|cmd| phone.shell(cmd).unwrap_or_default()) {
+        let (found, checked) = storages(&|cmd| phone.shell(cmd).unwrap_or_default());
+        if !checked {
+            plan.problems.push(NO_CARD_CHECK.into());
+        }
+        for (remote_root, top) in found {
             status(format!("Reading the file list on {model}…"));
             plan_storage(
                 phone,
@@ -845,6 +863,25 @@ mod tests {
         for out in cases {
             assert_eq!(parse_listing(out).map(|l| l.complete), Some(false), "{out}");
         }
+    }
+
+    #[test]
+    fn a_failed_storage_check_keeps_the_phone_and_says_so() {
+        let (found, checked) = storages(&|_| String::new());
+
+        assert_eq!(found, [("/sdcard".to_string(), "files".to_string())]);
+        assert!(!checked);
+    }
+
+    #[test]
+    fn every_sd_card_the_phone_lists_is_backed_up() {
+        let (found, checked) = storages(&|_| "emulated\nself\n1234-AB\n__pb_end=0\n".into());
+
+        assert_eq!(
+            found[1],
+            ("/storage/1234-AB".into(), "sdcard_1234-AB".into())
+        );
+        assert!(checked);
     }
 
     #[test]

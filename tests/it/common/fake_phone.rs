@@ -431,7 +431,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .filter_map(|step| delete_if_same(s, step))
             .collect();
     }
-    if let Some(end) = line.strip_prefix("ls /storage") {
+    if line == "ls /storage; echo __pb_end=$?" {
         let cards: BTreeSet<&str> = s
             .files
             .keys()
@@ -442,10 +442,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         for card in cards {
             out += &format!("{card}\n");
         }
-        if end == "; echo __pb_end=$?" {
-            out += "__pb_end=0\n";
-        }
-        return out;
+        return out + "__pb_end=0\n";
     }
     match (arg(0), arg(1)) {
         ("pm", "list") => {

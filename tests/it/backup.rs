@@ -249,6 +249,22 @@ fn an_sd_card_that_cannot_be_read_is_named_and_the_rest_is_saved() {
 }
 
 #[test]
+fn a_failed_storage_check_is_said_not_taken_as_no_sd_card() {
+    let phone = phone_with_photos();
+    phone.put("/storage/1234-ABCD/Music/song.mp3", "song");
+    phone.cut_answers("ls /storage");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 3);
+    assert_eq!(
+        s.problems,
+        ["Could not check for an SD card, so any SD card was not backed up this time."]
+    );
+}
+
+#[test]
 fn unreadable_sd_card_makes_the_backup_finish_with_problems() {
     let phone = phone_with_photos();
     phone.put("/storage/1234-ABCD/Music/song.mp3", "song");
