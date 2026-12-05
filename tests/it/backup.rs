@@ -1,11 +1,15 @@
-//! A backup folder as the other features read it: checksums and Verify, a password that seals
-//! the files, and the lists restore and the tools take from it.
+//! Backing up a phone, and a backup folder as the other features read it: checksums and
+//! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
-use crate::common::{folder, put};
-use phone_backup::backup::{CHECKSUMS, load_sums, update_sums, verify};
-use phone_backup::password::{Scope, forget, set_password};
+use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
+use phone_backup::backup::{CHECKSUMS, Pick, adb_backup, load_sums, update_sums, verify};
+use phone_backup::disk::walk;
+use phone_backup::job::STOPPED;
+use phone_backup::library::{file_as_of, runs};
+use phone_backup::password::{Scope, forget, protect, set_password};
+use phone_backup::phone::DISCONNECTED;
 use phone_backup::restore::saved_apps;
-use phone_backup::store::{needs_password, write_file};
+use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,4 +91,159 @@ fn a_forgotten_password_is_asked_for_again_only_where_it_seals() {
     forget(data.path());
     assert!(!needs_password(data.path(), true));
     assert!(needs_password(data.path(), false));
+}
+
+/// A phone with two photos and a note, each in its own folder or shared with another.
+fn phone_with_photos() -> FakePhone {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    phone.put("/sdcard/DCIM/Camera/b.jpg", "photo b");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    phone
+}
+
+fn text(root: &Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+#[test]
+fn a_first_backup_copies_every_file_and_app_of_the_phone() {
+    let phone = phone_with_photos();
+    phone.add_app("com.example", &[("base.apk", "installer")]);
+    let dest = folder();
+    let pick = Pick {
+        data: false,
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!((s.files, s.copied), (4, 4), "{:?}", s.errors);
+    assert_eq!(text(&s.root, "files/DCIM/Camera/a.jpg"), "photo a");
+    assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
+    assert_eq!(text(&s.root, "apps/com.example/base.apk"), "installer");
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    let pulls = phone.pulls();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!((s.files, s.copied), (3, 1));
+    assert_eq!(phone.pulls(), pulls + 1);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes, edited");
+    let runs = runs(&root);
+    assert_eq!(runs.len(), 2);
+    let old = file_as_of(&root, Some(&runs[0].name), "files/Documents/notes.txt").unwrap();
+    assert_eq!(fs::read_to_string(old).unwrap(), "notes");
+}
+
+#[test]
+fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
+    let phone = FakePhone::new();
+    for dir in ["A", "B", "C"] {
+        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    }
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    for dir in ["A", "B", "C"] {
+        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second, longer", TIME + 60);
+    }
+    // One pull per folder: A arrives whole, B is cut off by the unplug.
+    phone.unplug_after_pulls(1);
+
+    let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+
+    assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
+    assert_eq!(text(&root, "files/A/f.txt"), "second, longer");
+    assert_eq!(text(&root, "files/B/f.txt"), "first");
+    assert_eq!(text(&root, "files/C/f.txt"), "first");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    let names: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+}
+
+#[test]
+fn a_protected_backup_seals_every_file() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    phone.put("/sdcard/Documents/new.txt", "new");
+    phone.put_at("/sdcard/DCIM/Camera/a.jpg", "photo a, edited", TIME + 60);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 2, "{:?}", s.errors);
+    let saved = walk(&root.join("files"), |_| false).files;
+    assert_eq!(saved.len(), 4);
+    assert!(saved.iter().all(|f| is_sealed(&f.path)), "{saved:?}");
+    let a = root.join("files/DCIM/Camera/a.jpg.pbenc");
+    assert_eq!(read_text(&a).as_deref(), Some("photo a, edited"));
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    forget(&root);
+}
+
+#[test]
+fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/A/a.txt", "first folder");
+    phone.put("/sdcard/B/b.txt", "second folder");
+    phone.stop_after_pulls(1);
+    let dest = folder();
+
+    let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+
+    assert_eq!(r.err().as_deref(), Some(STOPPED));
+    let saved: Vec<String> = walk(dest.path(), |_| false)
+        .files
+        .into_iter()
+        .map(|f| f.rel)
+        .filter(|r| r.contains("/files/"))
+        .collect();
+    assert_eq!(saved, ["Pixel_FAKE0001/files/A/a.txt"]);
+}
+
+#[test]
+fn a_file_deleted_on_the_phone_stays_in_the_backup() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.remove("/sdcard/DCIM/Camera/b.jpg");
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!((s.files, s.copied), (2, 0));
+    assert_eq!(text(&root, "files/DCIM/Camera/b.jpg"), "photo b");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn an_sd_card_that_cannot_be_read_is_named_and_the_rest_is_saved() {
+    let phone = phone_with_photos();
+    phone.put("/storage/1234-ABCD/Music/song.mp3", "song");
+    phone.unreadable("/storage/1234-ABCD");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 3);
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.starts_with("The SD card 1234-ABCD could not be read")),
+        "{:?}",
+        s.notes
+    );
+    assert!(!s.root.join("sdcard_1234-ABCD").exists());
 }

@@ -1,0 +1,426 @@
+//! A phone made of files in memory. It answers the shell lines that backup, restore and Free up
+//! space send, the way an Android phone's shell does, so scenario tests drive the real library
+//! code with no phone. It can be unplugged or stopped partway through a backup, and it records
+//! every shell line, push and install.
+
+use phone_backup::job::STOPPED;
+use phone_backup::phone::{DISCONNECTED, Device};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// The time `put` gives a file, in Unix seconds.
+pub const TIME: i64 = 1_700_000_000;
+
+/// Free space the phone reports, in bytes.
+const FREE: u64 = 64 << 30;
+
+/// How a pull that goes wrong ends the job.
+#[derive(Clone, Copy)]
+enum Cut {
+    Unplug,
+    Stop,
+}
+
+#[derive(Default)]
+struct State {
+    /// Every file on the phone: path to (contents, modified time).
+    files: BTreeMap<String, (Vec<u8>, i64)>,
+    /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
+    apps: BTreeSet<String>,
+    /// Folders whose listing fails, as an SD card that cannot be read.
+    unreadable: BTreeSet<String>,
+    pulls: usize,
+    /// After this many whole pulls, the next copies half of each file and the job ends.
+    cut: Option<(usize, Cut)>,
+    gone: bool,
+    stopped: bool,
+    lines: Vec<String>,
+    pushed: Vec<String>,
+    installed: Vec<Vec<String>>,
+}
+
+pub struct FakePhone {
+    serial: String,
+    id: String,
+    state: Mutex<State>,
+}
+
+impl Default for FakePhone {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakePhone {
+    /// An empty phone that is plugged in.
+    pub fn new() -> Self {
+        FakePhone {
+            serial: "fake-serial".into(),
+            id: "FAKE0001".into(),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts a file on the phone at `path` (such as `/sdcard/DCIM/a.jpg`), dated `TIME`.
+    pub fn put(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        self.put_at(path, bytes, TIME);
+    }
+
+    /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
+    pub fn put_at(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
+        self.state()
+            .files
+            .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+    }
+
+    /// Installs an app with its installer files `(name, contents)`.
+    pub fn add_app(&self, package: &str, apks: &[(&str, &str)]) {
+        let mut s = self.state();
+        s.apps.insert(package.into());
+        for (name, bytes) in apks {
+            s.files.insert(
+                format!("/data/app/{package}/{name}"),
+                (bytes.as_bytes().to_vec(), TIME),
+            );
+        }
+    }
+
+    pub fn remove(&self, path: &str) {
+        self.state().files.remove(path);
+    }
+
+    /// The contents of the phone file at `path`.
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        self.state().files.get(path).map(|f| f.0.clone())
+    }
+
+    /// Every file path on the phone, sorted.
+    pub fn paths(&self) -> Vec<String> {
+        self.state().files.keys().cloned().collect()
+    }
+
+    /// Makes listing the folder `root` fail, as for an SD card the phone cannot read.
+    pub fn unreadable(&self, root: &str) {
+        self.state().unreadable.insert(root.into());
+    }
+
+    /// After `n` more whole pulls, the next one copies half of each file and the phone is gone.
+    pub fn unplug_after_pulls(&self, n: usize) {
+        let mut s = self.state();
+        s.cut = Some((s.pulls + n, Cut::Unplug));
+    }
+
+    /// After `n` more whole pulls, the next one copies half of each file and Stop counts as
+    /// pressed.
+    pub fn stop_after_pulls(&self, n: usize) {
+        let mut s = self.state();
+        s.cut = Some((s.pulls + n, Cut::Stop));
+    }
+
+    /// Unplugs the phone now.
+    pub fn unplug(&self) {
+        self.state().gone = true;
+    }
+
+    /// How many `adb pull`s the job made.
+    pub fn pulls(&self) -> usize {
+        self.state().pulls
+    }
+
+    /// Every shell line the job sent, in order.
+    pub fn shell_lines(&self) -> Vec<String> {
+        self.state().lines.clone()
+    }
+
+    /// The phone path of every file pushed, in order.
+    pub fn pushed(&self) -> Vec<String> {
+        self.state().pushed.clone()
+    }
+
+    /// The installer file names of each install, in order.
+    pub fn installed(&self) -> Vec<Vec<String>> {
+        self.state().installed.clone()
+    }
+
+    fn run(&self, line: &str) -> Result<String, String> {
+        let mut s = self.state();
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
+        s.lines.push(line.into());
+        Ok(answer(&mut s, &self.id, line))
+    }
+}
+
+impl Device for FakePhone {
+    fn serial(&self) -> &str {
+        &self.serial
+    }
+
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn shell(&self, line: &str) -> Result<String, String> {
+        self.run(line)
+    }
+
+    fn shell_to_end(&self, line: &str) -> Result<String, String> {
+        self.run(line)
+    }
+
+    fn pull(&self, remotes: &[&str], to: &Path) {
+        let mut s = self.state();
+        if s.gone || s.stopped {
+            return;
+        }
+        s.pulls += 1;
+        let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
+        for remote in remotes {
+            let Some((bytes, mtime)) = s.files.get(*remote) else {
+                continue;
+            };
+            let bytes = match cut {
+                Some(_) => &bytes[..bytes.len() / 2],
+                None => &bytes[..],
+            };
+            let at = match remotes {
+                [_] => to.to_path_buf(),
+                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
+            };
+            fs::write(&at, bytes).expect("write a pulled file");
+            set_time(&at, *mtime);
+        }
+        match cut {
+            Some(Cut::Unplug) => s.gone = true,
+            Some(Cut::Stop) => s.stopped = true,
+            None => {}
+        }
+    }
+
+    fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+        let mut s = self.state();
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
+        for local in locals {
+            let bytes = fs::read(local).map_err(|e| e.to_string())?;
+            let mtime = fs::metadata(local)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            let at = match to.strip_suffix('/') {
+                Some(dir) => format!(
+                    "{dir}/{}",
+                    local.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                None => to.to_string(),
+            };
+            s.pushed.push(at.clone());
+            s.files.insert(at, (bytes, mtime));
+        }
+        Ok(())
+    }
+
+    fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+        let mut s = self.state();
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
+        let names = apks
+            .iter()
+            .map(|a| a.file_name().unwrap_or_default().to_string_lossy().into())
+            .collect();
+        s.installed.push(names);
+        Ok(())
+    }
+
+    fn connected(&self) -> bool {
+        !self.state().gone
+    }
+
+    fn interrupted(&self) -> Option<&'static str> {
+        let s = self.state();
+        if s.stopped {
+            Some(STOPPED)
+        } else if s.gone {
+            Some(DISCONNECTED)
+        } else {
+            None
+        }
+    }
+}
+
+fn set_time(path: &Path, mtime: i64) {
+    let at = UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(at))
+        .expect("set a pulled file's time");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What the phone's shell prints for `line`. Lines it does not know print nothing.
+fn answer(s: &mut State, id: &str, line: &str) -> String {
+    let w = words(line);
+    let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
+    let under = |root: &str| format!("{}/", root.trim_end_matches('/'));
+    if line.starts_with("find ") && line.contains("-exec stat") {
+        let root = under(arg(1));
+        if s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
+            return format!("find: '{root}': Input/output error\n__pb_end=1\n");
+        }
+        let mut out: String = s
+            .files
+            .iter()
+            .filter(|(p, _)| p.starts_with(&root))
+            .map(|(p, (b, t))| format!("{} {t} {p}\n", b.len()))
+            .collect();
+        out += "__pb_end=0\n";
+        return out;
+    }
+    if line.starts_with("find ") {
+        let root = under(arg(1));
+        return s
+            .files
+            .keys()
+            .filter(|p| p.starts_with(&root))
+            .map(|p| format!("{p}\n"))
+            .collect();
+    }
+    if line.starts_with("pkgs=$(pm list packages -3)") {
+        let mut out = String::new();
+        for pkg in &s.apps {
+            let dir = format!("/data/app/{pkg}/");
+            for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
+                out += &format!("{} {t} {pkg} {p}\n", b.len());
+            }
+        }
+        return out + "__pb_end=0\n";
+    }
+    if line.starts_with("for f in ") {
+        let list = line
+            .strip_prefix("for f in ")
+            .and_then(|r| r.split_once("; do"))
+            .map_or("", |(l, _)| l);
+        let mut out: String = words(list)
+            .into_iter()
+            .filter(|p| s.files.contains_key(p))
+            .map(|p| format!("{p}\n"))
+            .collect();
+        if let Some((_, end)) = line.rsplit_once("echo ") {
+            out += &format!("{}\n", end.trim());
+        }
+        return out;
+    }
+    if line.starts_with("[ ") {
+        let mut out = String::new();
+        for step in line.split("; [ ") {
+            if let Some(i) = delete_if_same(s, step) {
+                out += &format!("DEL:{i}\n");
+            }
+        }
+        return out;
+    }
+    match (arg(0), arg(1)) {
+        ("ls", "/storage") => {
+            let cards: BTreeSet<&str> = s
+                .files
+                .keys()
+                .filter_map(|p| p.strip_prefix("/storage/")?.split('/').next())
+                .filter(|card| !["emulated", "self"].contains(card))
+                .collect();
+            let mut out = "emulated\nself\n".to_string();
+            for card in cards {
+                out += &format!("{card}\n");
+            }
+            out
+        }
+        ("pm", "list") => {
+            let mut out = "package:android\n".to_string();
+            for pkg in &s.apps {
+                out += &format!("package:{pkg}\n");
+            }
+            out
+        }
+        ("stat", "-f") => format!("{} 4096\n", FREE / 4096),
+        ("stat", "-c") => w[3..]
+            .iter()
+            .filter_map(|p| Some(format!("{} {p}\n", s.files.get(p)?.0.len())))
+            .collect(),
+        ("sha256sum", _) => w[1..]
+            .iter()
+            .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
+            .collect(),
+        ("rm", _) => {
+            for p in w[1..].iter().filter(|p| !p.starts_with('-')) {
+                let inside = format!("{p}/");
+                s.files.retain(|f, _| f != p && !f.starts_with(&inside));
+            }
+            String::new()
+        }
+        ("getprop", "ro.build.version.sdk") => "34\n".into(),
+        ("getprop", "ro.serialno") => format!("{id}\n"),
+        _ => String::new(),
+    }
+}
+
+/// Runs one step of Free up space's delete line: removes the file only when its SHA-256 is
+/// still the one given, and returns the step's number then.
+fn delete_if_same(s: &mut State, step: &str) -> Option<usize> {
+    let (_, after) = step.split_once("= '")?;
+    let (sum, _) = after.split_once('\'')?;
+    let (_, rm) = step.split_once("&& rm -f ")?;
+    let path = words(rm).into_iter().next()?;
+    let (_, n) = step.rsplit_once("echo DEL:")?;
+    let same = s
+        .files
+        .get(&path)
+        .is_some_and(|(b, _)| sha256_hex(b) == sum);
+    if !same {
+        return None;
+    }
+    s.files.remove(&path);
+    n.trim().parse().ok()
+}
+
+/// The words of a shell line, with single quotes and backslashes taken off as the shell does.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                word.get_or_insert_with(String::new);
+            }
+            '\\' if !quoted => {
+                if let Some(next) = chars.next() {
+                    word.get_or_insert_with(String::new).push(next);
+                }
+            }
+            c if c.is_whitespace() && !quoted => out.extend(word.take()),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    out.extend(word);
+    out
+}
