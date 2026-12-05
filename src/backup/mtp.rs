@@ -21,6 +21,29 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Serial numbers that more than one phone gives. File transfer mode has no other way to tell
+/// phones apart, so a backup of such a phone says so.
+const SHARED_SERIALS: [&str; 7] = [
+    "0123456789ABCDEF",
+    "1234567890ABCDEF",
+    "0000000000000000",
+    "0123456789",
+    "1234567890",
+    "123456789",
+    "unknown",
+];
+
+const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share, and File transfer mode cannot tell such phones apart: another phone of the same model backed up here this way would share this folder. Turn on USB debugging to keep their backups apart.";
+
+/// True when `serial` is one that many phones give, or none.
+fn shared_serial(serial: &str) -> bool {
+    let serial = serial.trim();
+    serial.is_empty()
+        || SHARED_SERIALS
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(serial))
+}
+
 const NO_PHONE: &str = "No phone was found in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
 
 /// End of the name an older version gave unfinished downloads.
@@ -54,6 +77,10 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let info = device.device_info();
     let name = info.model.clone();
     let root = dest.join(safe_name(&format!("{}_{}", info.model, info.serial_number)));
+    let notes: Vec<String> = shared_serial(&info.serial_number)
+        .then(|| SHARED_SERIAL.to_string())
+        .into_iter()
+        .collect();
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -109,7 +136,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         copied: w.copied.len(),
         errors: w.errors,
         data: Vec::new(),
-        notes: Vec::new(),
+        notes,
         problems,
         full: false,
         pick: Pick {
@@ -596,6 +623,13 @@ mod tests {
         let found = first_phone(&devices, |d| d.0);
         assert_eq!(found.map(|d| d.1), Some("phone"));
         assert!(first_phone(&devices[..1], |d| d.0).is_none());
+    }
+
+    #[test]
+    fn a_serial_many_phones_share_is_noted() {
+        assert!(shared_serial("0123456789abcdef"));
+        assert!(shared_serial(" "));
+        assert!(!shared_serial("R58M12ABCDE"));
     }
 
     #[test]

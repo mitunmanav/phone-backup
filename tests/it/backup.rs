@@ -431,3 +431,35 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
         "base.apk\t9\nsplit.apk\t10\n"
     );
 }
+
+#[test]
+fn a_second_phone_with_the_same_serial_number_gets_its_own_folder() {
+    let first = phone_with_photos();
+    let second = FakePhone::new();
+    second.set_android_id("b2");
+    second.put("/sdcard/Documents/notes.txt", "other phone's notes");
+    let dest = folder();
+    let first_root = back_up(&first, dest.path());
+
+    let s = adb_backup(&second, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.root, dest.path().join("Pixel_FAKE0001_2"));
+    assert_eq!(text(&first_root, "files/Documents/notes.txt"), "notes");
+    assert_eq!(
+        text(&s.root, "files/Documents/notes.txt"),
+        "other phone's notes"
+    );
+    assert!(s.notes[0].contains("its own folder"), "{:?}", s.notes);
+}
+
+#[test]
+fn the_same_phone_keeps_backing_up_into_its_folder() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.root, root);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+}

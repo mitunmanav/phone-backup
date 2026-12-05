@@ -1,7 +1,7 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, RENAMED, REPORT, RESTORE_REPORT, load_renamed, load_sums, rel, sums_lost,
+    CHECKSUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed, load_sums, rel, sums_lost,
     update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
@@ -64,7 +64,15 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 6] = [REPORT, RESTORE_REPORT, RENAMED, CHECKSUMS, LOCK, LOCK_COPY];
+const OWN_FILES: [&str; 7] = [
+    REPORT,
+    RESTORE_REPORT,
+    RENAMED,
+    CHECKSUMS,
+    LOCK,
+    LOCK_COPY,
+    PHONE_ID,
+];
 
 /// One of the two backups being merged, with the sums it lists.
 struct Side<'a> {

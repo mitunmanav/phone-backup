@@ -71,6 +71,7 @@ phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, unti
 phone.save_during_pull("/sdcard/DCIM/a.jpg", "new", TIME + 60);  // changes while it is pulled
 phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
 phone.read_only("/storage/1234-AB");  // nothing can be made or saved there
+phone.set_android_id("b2");    // another phone with the same model and serial number
 let root = back_up(&phone, dest.path());                  // common.rs: files only
 ```
 

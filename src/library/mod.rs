@@ -11,7 +11,7 @@ pub use history::{
 };
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
-use crate::backup::{CHECKSUMS, RENAMED, REPORT};
+use crate::backup::{CHECKSUMS, PHONE_ID, RENAMED, REPORT};
 use crate::disk::is_staging;
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
@@ -54,7 +54,7 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
 /// history. A folder of the user's own that merely has a `files` or `apps` folder has none, so
 /// deleting, renaming and merging leave it alone.
 pub(crate) fn is_ours(path: &Path) -> bool {
-    let own = [REPORT, "errors.log", CHECKSUMS, RENAMED, LOCK];
+    let own = [REPORT, "errors.log", CHECKSUMS, RENAMED, LOCK, PHONE_ID];
     own.iter().any(|name| path.join(name).is_file())
         || fs::read_dir(path.join(HISTORY))
             .into_iter()
@@ -92,10 +92,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     let folder = path.file_name()?.to_string_lossy().into_owned();
     Some(Saved {
         path: path.to_path_buf(),
-        name: folder
-            .rsplit_once('_')
-            .map_or(folder.as_str(), |(model, _)| model)
-            .to_string(),
+        name: model_of(&folder, path.join(PHONE_ID).is_file()),
         files,
         apps,
         personal,
@@ -107,9 +104,29 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     })
 }
 
+/// The phone model in a backup folder's name "<model>_<id>", or "<model>_<id>_<n>" for a second
+/// phone with the same model and serial number (only a folder `marked` with its phone's ID).
+fn model_of(folder: &str, marked: bool) -> String {
+    let numbered = folder.rsplit_once('_').filter(|(_, n)| {
+        marked && (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+    });
+    let folder = numbered.map_or(folder, |(rest, _)| rest);
+    folder
+        .rsplit_once('_')
+        .map_or(folder, |(model, _)| model)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_phones_folder_shows_the_model_alone() {
+        assert_eq!(model_of("Note 9_0123456789ABCDEF_2", true), "Note 9");
+        assert_eq!(model_of("Note 9_0123456789ABCDEF", true), "Note 9");
+        assert_eq!(model_of("Pixel_12", false), "Pixel");
+    }
 
     #[test]
     fn a_folder_with_a_checksum_list_is_ours() {

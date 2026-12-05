@@ -64,6 +64,7 @@ struct State {
 pub struct FakePhone {
     serial: String,
     id: String,
+    android_id: Mutex<String>,
     state: Mutex<State>,
 }
 
@@ -79,6 +80,7 @@ impl FakePhone {
         FakePhone {
             serial: "fake-serial".into(),
             id: "FAKE0001".into(),
+            android_id: Mutex::new("a1b2c3d4e5f60001".into()),
             state: Mutex::new(State::default()),
         }
     }
@@ -200,6 +202,11 @@ impl FakePhone {
         s.stuck.clear();
     }
 
+    /// Gives the phone another Android ID, as another phone with the same serial number has.
+    pub fn set_android_id(&self, id: &str) {
+        *self.android_id.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
+    }
+
     /// Unplugs the phone now.
     pub fn unplug(&self) {
         self.state().gone = true;
@@ -232,6 +239,10 @@ impl FakePhone {
         }
         s.lines.push(line.into());
         // The end line a batch of commands prints, so a cut-off answer shows.
+        if line == "settings get secure android_id" {
+            let id = self.android_id.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(format!("{id}\n"));
+        }
         let said = match line.strip_suffix("; echo phone-backup-done") {
             Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
             None => answer(&mut s, &self.id, line),

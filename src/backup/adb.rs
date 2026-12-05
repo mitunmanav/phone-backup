@@ -10,7 +10,7 @@ use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::pull;
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk, kind};
-use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note};
+use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole};
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
@@ -267,6 +267,10 @@ const UNREADABLE: &str = "The phone's files could not be read. Unlock the phone 
 const PARTLY_READ: &str = "Some folders on the phone could not be read, so this backup may be missing files from them. Unlock the phone and back up again to try them again.";
 const NO_SERIAL: &str = "The phone did not give its serial number, which names its backup folder. Check that it is unlocked, then press Try again, or connect it with a USB cable.";
 
+/// The file at the top of a phone's backup folder that names the phone it holds, by its
+/// Android ID.
+pub const PHONE_ID: &str = "phone-id.txt";
+
 /// The name of the phone's backup folder: model and serial number. Over Wi-Fi the adb serial is
 /// an address that changes, so it never stands in for the phone's own serial number.
 fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
@@ -275,6 +279,45 @@ fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
         return Err(NO_SERIAL.into());
     }
     Ok(safe_name(&format!("{model}_{id}")))
+}
+
+/// The backup folder in `dest` for the phone with Android ID `id`: `name` (see
+/// `backup_folder`), or `name_2`, `name_3`... when two phones give the same model and serial
+/// number, as some cheap phones do. The first of these that holds `id`, or no phone's ID yet,
+/// is the phone's; a folder from before IDs were saved goes to the first phone backed up into
+/// it. Without an ID the folder is `name`, as before.
+fn folder_for(dest: &Path, name: &str, id: Option<&str>) -> Result<PathBuf, String> {
+    let Some(id) = id else {
+        return Ok(dest.join(name));
+    };
+    for n in 1.. {
+        let dir = match n {
+            1 => dest.join(name),
+            n => dest.join(format!("{name}_{n}")),
+        };
+        match fs::read_to_string(dir.join(PHONE_ID)) {
+            Ok(held) if held.trim() == id => return Ok(dir),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {PHONE_ID} in {}: {e}. Close any program using it, then press Try again.",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    unreachable!("1.. never ends")
+}
+
+/// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
+fn mark(root: &Path, id: &str) -> std::io::Result<()> {
+    let path = root.join(PHONE_ID);
+    if path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(root)?;
+    write_whole(&path, format!("{id}\n").as_bytes())
 }
 
 pub fn adb_backup(
@@ -314,7 +357,9 @@ pub fn adb_backup_run(
         return Err(DISCONNECTED.into());
     }
     let status = |s: String| report(Msg::Status(s));
-    let root = dest.join(backup_folder(phone, model)?);
+    let name = backup_folder(phone, model)?;
+    let android_id = phone.android_id();
+    let root = folder_for(dest, &name, android_id.as_deref())?;
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -337,6 +382,16 @@ pub fn adb_backup_run(
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
     let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;
+    let mut notes = Vec::new();
+    if let Some(id) = &android_id {
+        if !root.join(PHONE_ID).exists() && root != dest.join(&name) {
+            notes.push(format!(
+                "Another phone with the same model and serial number is backed up in {name}, so this phone has its own folder, {}. A phone reset to its factory settings also counts as another phone.",
+                root.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        mark(&root, id).map_err(|e| cannot(PHONE_ID, e))?;
+    }
     let disk = Disk::read(&root);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
@@ -460,7 +515,7 @@ pub fn adb_backup_run(
     } else {
         Personal::default()
     };
-    let notes = data.notes;
+    notes.extend(data.notes);
     let mut written = lists.clone();
     written.extend(data.written.iter().cloned());
     if let Some(why) = data.stop {
@@ -613,6 +668,16 @@ fn stale_apks<'a>(
 
 /// The name of the list of an app's pieces, in its folder under `apps`.
 const PIECES: &str = "pieces.txt";
+
+/// True for the path in a backup (with `/`) of an app's piece list, sealed or not.
+pub(crate) fn is_piece_list(rel: &str) -> bool {
+    let rel = rel.strip_suffix(&format!(".{}", crypt::EXT)).unwrap_or(rel);
+    let mut parts = rel.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("apps"), Some(_), Some(PIECES), None)
+    )
+}
 
 /// Each app folder of `apps` with the pieces the phone listed for it: (name in the backup, size),
 /// from every planned job, copied this run or not.
@@ -1084,6 +1149,55 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_made_for_another_phone_is_not_reused() {
+        let dest = tempfile::tempdir().unwrap();
+        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
+
+        let root = folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap();
+
+        assert_eq!(root, dest.path().join("Note_0123_2"));
+    }
+
+    #[test]
+    fn a_folder_without_an_id_file_is_taken_over_and_marked() {
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dest.path().join("Note_0123/files")).unwrap();
+
+        let root = folder_for(dest.path(), "Note_0123", Some("aaaa")).unwrap();
+        mark(&root, "aaaa").unwrap();
+
+        assert_eq!(root, dest.path().join("Note_0123"));
+        assert_eq!(fs::read_to_string(root.join(PHONE_ID)).unwrap(), "aaaa\n");
+        assert_eq!(
+            folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap(),
+            dest.path().join("Note_0123_2")
+        );
+    }
+
+    #[test]
+    fn each_phone_finds_its_own_folder_again() {
+        let dest = tempfile::tempdir().unwrap();
+        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
+        mark(&dest.path().join("Note_0123_2"), "bbbb").unwrap();
+
+        let found = ["aaaa", "bbbb", "cccc"]
+            .map(|id| folder_for(dest.path(), "Note_0123", Some(id)).unwrap());
+
+        let names = found.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(names, ["Note_0123", "Note_0123_2", "Note_0123_3"]);
+    }
+
+    #[test]
+    fn a_phone_without_an_id_keeps_the_folder_named_after_it() {
+        let dest = tempfile::tempdir().unwrap();
+        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
+
+        let root = folder_for(dest.path(), "Note_0123", None).unwrap();
+
+        assert_eq!(root, dest.path().join("Note_0123"));
+    }
+
+    #[test]
     fn finds_installers_the_phone_no_longer_lists() {
         let dir = PathBuf::from("apps").join("com.x");
         let listed = HashMap::from([(dir.clone(), HashSet::from(["base.apk".to_string()]))]);
@@ -1139,6 +1253,14 @@ mod tests {
             lists,
             [(x.join(PIECES), "base.apk\t12\nsplit.apk\t7\n".to_string())]
         );
+    }
+
+    #[test]
+    fn only_an_apps_own_piece_list_is_one() {
+        assert!(is_piece_list("apps/com.x/pieces.txt"));
+        assert!(is_piece_list("apps/com.x/pieces.txt.pbenc"));
+        assert!(!is_piece_list("files/Docs/pieces.txt"));
+        assert!(!is_piece_list("apps/com.x/base.apk"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The reports a backup and a restore leave beside the files, and facts for fixing problems.
 
 use crate::backup::Summary;
+use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
 use crate::disk::write_whole;
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
@@ -104,10 +105,11 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
 }
 
 /// How many phone files and app installers the backup holds, from its checksums: every run's
-/// files, not only this run's choice. Personal data is told apart in the report.
+/// files, not only this run's choice. Personal data is told apart in the report, and the list
+/// of each app's pieces is the app's own note, not a file from the phone.
 pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
     sums.keys()
-        .filter(|k| holds_phone_files(k) && !k.starts_with("data/"))
+        .filter(|k| holds_phone_files(k) && !k.starts_with("data/") && !is_piece_list(k))
         .count()
 }
 

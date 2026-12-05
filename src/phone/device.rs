@@ -17,6 +17,16 @@ pub trait Device: Send + Sync {
     /// serial when the phone does not give it. A backup folder is named after it.
     fn id(&self) -> String;
 
+    /// Android's own ID for the phone (`android_id`). It tells apart two phones that give the same
+    /// serial number, and changes only when the phone is reset to its factory settings. None when
+    /// the phone does not give it.
+    fn android_id(&self) -> Option<String> {
+        let said = self.shell("settings get secure android_id").ok()?;
+        let id = said.trim();
+        let real = !id.is_empty() && id != "null" && id.chars().all(|c| c.is_ascii_alphanumeric());
+        real.then(|| id.to_string())
+    }
+
     /// Runs one shell line and returns what it printed. Stop ends it early with what it printed
     /// so far. Err when it could not run or the phone is gone.
     fn shell(&self, line: &str) -> Result<String, String>;
