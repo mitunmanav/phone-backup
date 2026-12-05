@@ -21,22 +21,30 @@ cargo build --locked --release
 | Colors, sizes, fonts | `src/app/ui/theme.rs` |
 | Shared controls | `src/app/ui/widgets.rs` |
 | Starting a job, what it reports | `src/app/jobs.rs` |
+| What the window does with a job's messages | `src/app/events.rs` |
+| Closing during a job, cleaning up after a crash | `src/app/lifecycle.rs` |
+| Settings kept between runs | `src/app/prefs.rs` |
+| Test data for screens (`PB_FIXTURE`) | `src/app/fixture.rs` |
 | End-of-job sounds | `src/app/sound.rs` |
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
 | Free space, safe names, the Recycle Bin, safe writes | `src/disk/` |
 | Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`) |
+| The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
 | Backup over adb | `src/backup/adb.rs`; messages and contacts during a backup in `src/backup/data.rs` |
+| Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
 | Backup over MTP | `src/backup/mtp.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
+| What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
 | Older versions (`history/`, `run.json`), pruning | `src/library/history.rs` |
 | Saving and opening a backup as one zip | `src/library/archive.rs` |
 | Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs` |
 | Turning a password on or off for files already saved | `src/password/protect.rs` |
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
-| Exports, Tools page work | `src/export.rs`, `src/tools.rs` |
+| Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`) |
+| Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds, only the helper is missing |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 

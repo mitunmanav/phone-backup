@@ -6,6 +6,7 @@ mod backup;
 mod common;
 mod disk;
 mod export;
+mod layout;
 mod library;
 mod password;
 mod restore;
