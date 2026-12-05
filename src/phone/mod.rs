@@ -15,6 +15,7 @@ pub(crate) use adb::{QUICK, logged_for};
 pub use device::{AdbDevice, Device, Each};
 pub use devices::detect;
 pub(crate) use devices::{is_phone, is_wifi};
+pub use helper::HOLDS_MESSAGES_ROLE;
 pub use setup::{check_update, explorer, get_adb, windows_tool};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 

@@ -264,3 +264,33 @@ fn unreadable_sd_card_makes_the_backup_finish_with_problems() {
         "{report}"
     );
 }
+
+#[test]
+fn a_backup_after_a_kill_mid_pull_finishes_and_verifies_clean() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    for name in ["a", "b"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    let root = back_up(&phone, dest.path());
+    // What a kill while pulling a new photo leaves: half of it in the pulling folder, and a
+    // half-written copy beside its place.
+    phone.put("/sdcard/DCIM/c.jpg", "photo c");
+    put(
+        &root,
+        &[
+            (".phone-backup-pulling.part/batch/c.jpg", "pho"),
+            ("files/DCIM/.phone-backup-999999-0.part", "pho"),
+        ],
+    );
+
+    back_up(&phone, dest.path());
+
+    assert_eq!(
+        fs::read_to_string(root.join("files/DCIM/c.jpg")).unwrap(),
+        "photo c"
+    );
+    assert!(!root.join(".phone-backup-pulling.part").exists());
+    let said = verify(&root, &quiet).unwrap();
+    assert!(said.starts_with("All 3 files match"), "{said}");
+}

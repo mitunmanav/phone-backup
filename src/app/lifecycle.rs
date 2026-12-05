@@ -10,6 +10,16 @@ pub(crate) fn close_needs_asking(busy: bool, tool_busy: Option<&str>) -> bool {
     busy || tool_busy.is_some()
 }
 
+/// What the "Still stopping" dialog says. `messages_app` is true while a restore may have made
+/// the helper the phone's messages app: closing now leaves it so.
+pub(crate) fn still_stopping_words(messages_app: bool) -> String {
+    let mut words = "The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.".to_string();
+    if messages_app {
+        words += " Phone Backup Helper is still the messages app on the phone: choose your messages app again in Settings, under Default apps.";
+    }
+    words
+}
+
 /// Tools that look at `tools::STOP` and so can stop early; the others always run to the end.
 pub(crate) fn tool_can_stop(tool: &str) -> bool {
     matches!(tool, "dupes" | "heic" | "zip")
@@ -278,9 +288,9 @@ impl App {
             true,
             |ui| {
                 ui.add(
-                    egui::Label::new(
-                        "The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.",
-                    )
+                    egui::Label::new(still_stopping_words(
+                        phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
+                    ))
                     .wrap(),
                 );
             },
@@ -324,6 +334,18 @@ mod tests {
         let again = OneWindow::claim(&name);
 
         assert!(again.is_some_and(|w| w.holds()));
+    }
+
+    #[test]
+    fn closing_anyway_during_a_messages_restore_says_to_switch_back() {
+        let during = still_stopping_words(true);
+        let other = still_stopping_words(false);
+
+        assert!(
+            during.contains("choose your messages app again in Settings, under Default apps"),
+            "{during}"
+        );
+        assert!(!other.contains("messages app"), "{other}");
     }
 
     #[test]

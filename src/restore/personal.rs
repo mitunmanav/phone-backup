@@ -515,6 +515,8 @@ fn take_sms_role(
     report(Msg::Status(format!(
         "On {phone}, choose Phone Backup Helper as the messages app for now. You switch back at the end."
     )));
+    // The phone may switch from here on, whatever this job does next.
+    helper::HOLDS_MESSAGES_ROLE.store(true, Ordering::Relaxed);
     let ask = helper.ask_sms_role();
     let end = Instant::now() + Duration::from_secs(180);
     while Instant::now() < end {
@@ -541,6 +543,18 @@ fn take_sms_role(
 /// If they do not, the helper stays on the phone, since removing the messages app leaves some
 /// phones with none, and the returned note says so.
 fn give_back_sms_role(
+    helper: &mut Helper,
+    phone: &str,
+    previous: &Previous,
+    report: &dyn Fn(Msg),
+) -> Option<String> {
+    let note = hand_back_sms_role(helper, phone, previous, report);
+    helper::HOLDS_MESSAGES_ROLE.store(false, Ordering::Relaxed);
+    note
+}
+
+/// The work of [`give_back_sms_role`].
+fn hand_back_sms_role(
     helper: &mut Helper,
     phone: &str,
     previous: &Previous,

@@ -140,3 +140,33 @@ fn deleting_a_folder_that_only_looks_like_a_backup_is_refused() {
         "plan"
     );
 }
+
+#[test]
+fn verify_after_a_kill_before_checksums_were_saved_names_only_the_new_files() {
+    let dir = folder();
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    // A kill after a new photo was saved and before its checksum was: the photo, and the
+    // half copy of the next one.
+    put(
+        &root,
+        &[
+            ("files/DCIM/new.jpg", "new photo"),
+            ("files/DCIM/.phone-backup-999999-1.part", "half"),
+        ],
+    );
+
+    let said = verify(&root, &|_| {}).unwrap_err();
+
+    assert_eq!(
+        said.lines().next(),
+        Some(
+            "1 file could not be checked because it has no checksum, for example files/DCIM/new.jpg. A backup adds checksums for the files the phone still has."
+        ),
+        "{said}"
+    );
+    assert!(
+        !said.contains(".phone-backup-") && !said.contains("a.jpg"),
+        "{said}"
+    );
+}

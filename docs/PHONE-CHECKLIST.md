@@ -115,16 +115,19 @@ step that does not match.
 37. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-38. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+38. During a restore of messages, once the phone has made Phone Backup Helper its messages
+    app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
+    to choose the messages app again in Settings, under Default apps.
+39. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-39. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-40. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+40. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+41. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-41. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-42. Open a big video from a locked backup on the Read page. Look for: the password is asked
+42. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+43. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-43. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+44. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-44. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-45. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+45. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+46. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

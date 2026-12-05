@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Empty in a build made without the Android tools; see build.rs.
@@ -23,6 +23,11 @@ const PACKAGE: &str = "org.phonebackup.companion";
 
 /// The port the helper listens on, on the phone.
 const PORT: u16 = 47621;
+
+/// True from when a restore asks the phone to make the helper its messages app until it has
+/// handed that back or said it could not. Closing the window meanwhile leaves the helper as the
+/// messages app, so the user is told to choose theirs again.
+pub static HOLDS_MESSAGES_ROLE: AtomicBool = AtomicBool::new(false);
 
 /// The protocol version this app speaks; the helper says its own in its hello answer.
 const PROTO: u64 = 1;
