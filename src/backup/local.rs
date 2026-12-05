@@ -1,7 +1,7 @@
 //! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
 
 use crate::backup::Job;
-use crate::disk::is_staging;
+use crate::disk::{is_fat, is_staging};
 use crate::store::{plain_path, plain_size};
 use std::collections::HashMap;
 use std::fs;
@@ -28,6 +28,8 @@ pub(crate) struct Disk {
     pub(crate) files: HashMap<PathBuf, Stamp>,
     /// False when a folder could not be read: a file missing from `files` may still be there.
     pub(crate) complete: bool,
+    /// True when the backup's drive is FAT or exFAT (see `times_differ`).
+    pub(crate) fat: bool,
 }
 
 impl Disk {
@@ -35,6 +37,7 @@ impl Disk {
         let mut disk = Disk {
             files: HashMap::new(),
             complete: true,
+            fat: is_fat(root),
         };
         let history = root.join(HISTORY);
         let mut todo = vec![root.to_path_buf()];
@@ -99,7 +102,8 @@ impl Disk {
 
     /// `needs_copy`, answered from the walk.
     pub(crate) fn needs_copy(&self, job: &Job) -> bool {
-        self.stamp(&job.local).is_none_or(|s| differs(job, &s))
+        self.stamp(&job.local)
+            .is_none_or(|s| differs(job, &s, self.fat))
     }
 }
 
@@ -107,7 +111,7 @@ impl Disk {
 /// the size of the file inside it.
 #[cfg(test)]
 pub(crate) fn needs_copy(job: &Job) -> bool {
-    fs::metadata(&job.local).map_or(true, |meta| differs(job, &stamp(&meta)))
+    fs::metadata(&job.local).map_or(true, |meta| differs(job, &stamp(&meta), is_fat(&job.local)))
 }
 
 /// Size and time of a file, with times before 1970 kept as negative seconds.
@@ -135,18 +139,21 @@ pub(crate) fn system_time(secs: i64) -> SystemTime {
 /// as this.
 const FAT_EARLIEST: i64 = 315_532_800;
 
-/// True when the local copy differs from the phone's file. Times may be off by:
-/// - up to 2 s, as FAT and exFAT drives store times in 2-second steps;
-/// - exactly one hour with the same size, as FAT drives store local time, which moves when
-///   daylight saving starts or ends;
-/// - any amount before 1980, which those drives cannot store.
-pub(crate) fn differs(job: &Job, &(len, mtime): &Stamp) -> bool {
-    plain_size(&job.local, len) != Some(job.size) || times_differ(job.mtime, mtime)
+/// True when the local copy differs from the phone's file in size, or in time by more than the
+/// drive explains (see `times_differ`). `fat` says the backup's drive is FAT or exFAT.
+pub(crate) fn differs(job: &Job, &(len, mtime): &Stamp, fat: bool) -> bool {
+    plain_size(&job.local, len) != Some(job.size) || times_differ(job.mtime, mtime, fat)
 }
 
-/// True when a phone file's time and its copy's time differ by more than the drive explains:
-/// see `differs`.
-pub(crate) fn times_differ(phone: i64, copy: i64) -> bool {
+/// True when a phone file's time and its copy's time differ by more than the drive explains.
+/// Times may be off by up to 2 s on any drive, as a phone gives whole seconds and FAT and exFAT
+/// drives store times in 2-second steps. On a FAT or exFAT drive (`fat`) they may also be off
+/// by exactly one hour, as such a drive stores local time, which moves when daylight saving
+/// starts or ends, and by any amount before 1980, which such a drive cannot store.
+pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
+    if !fat {
+        return copy.abs_diff(phone) > 2;
+    }
     let gap = (copy.max(FAT_EARLIEST) - phone.max(FAT_EARLIEST)).abs();
     gap > 2 && (gap - 3600).abs() > 2
 }
@@ -165,7 +172,32 @@ mod tests {
     }
 
     #[test]
-    fn times_off_by_drive_rounding_or_daylight_saving_are_the_same() {
+    fn an_edit_one_hour_later_is_copied_on_an_ntfs_drive() {
+        let t = 1_700_000_000;
+
+        let copy = differs(&job(Path::new("files/a.jpg"), 5, t + 3600), &(5, t), false);
+
+        assert!(copy);
+    }
+
+    #[test]
+    fn the_daylight_saving_hour_is_still_ignored_on_a_fat_drive() {
+        let t = 1_700_000_000;
+
+        let copy = differs(&job(Path::new("files/a.jpg"), 5, t + 3600), &(5, t), true);
+
+        assert!(!copy);
+    }
+
+    #[test]
+    fn a_time_before_1980_counts_only_on_a_drive_that_can_keep_it() {
+        assert!(!times_differ(100, FAT_EARLIEST, true));
+        assert!(times_differ(100, FAT_EARLIEST, false));
+        assert!(!times_differ(-5, -5, false));
+    }
+
+    #[test]
+    fn times_off_by_fat_rounding_or_daylight_saving_are_the_same() {
         let at = Path::new("files/a.jpg");
         let t = 1_700_000_000;
         let cases = [
@@ -183,7 +215,7 @@ mod tests {
         ];
         for (local_len, phone_time, local_time, want) in cases {
             assert_eq!(
-                differs(&job(at, 5, phone_time), &(local_len, local_time)),
+                differs(&job(at, 5, phone_time), &(local_len, local_time), true),
                 want,
                 "{local_len} bytes, phone {phone_time}, local {local_time}"
             );

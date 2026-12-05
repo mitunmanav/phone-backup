@@ -259,9 +259,9 @@ async fn walk(
                 // A file sealed with the backup's password is compared by its plain size.
                 if let Some((len, mtime)) = had
                     && let Some(size) = plain_size(&local, len)
-                    && !should_copy(obj.size, size, phone_time, Some(mtime))
+                    && !should_copy(obj.size, size, phone_time, Some(mtime), disk.fat)
                 {
-                    redate(&local, phone_time, mtime);
+                    redate(&local, phone_time, mtime, disk.fat);
                     w.kept.push(local);
                     continue;
                 }
@@ -386,9 +386,9 @@ fn ready_copy(
 /// Gives a copy already in the backup the phone's time, when the phone gave one and the copy's
 /// differs: older versions dated each copy with the day it was downloaded. Only the time
 /// changes; a copy that cannot be changed keeps its date until the next backup tries again.
-fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64) {
+fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64, fat: bool) {
     if let Some(t) = phone_time
-        && times_differ(t, copy_time)
+        && times_differ(t, copy_time, fat)
     {
         let _ = fs::File::options()
             .write(true)
@@ -406,9 +406,10 @@ fn should_copy(
     backup_size: u64,
     phone_time: Option<i64>,
     backup_time: Option<i64>,
+    fat: bool,
 ) -> bool {
     phone_size != backup_size
-        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup && times_differ(phone, backup))
+        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup && times_differ(phone, backup, fat))
 }
 
 fn phone_time_seconds(
@@ -532,7 +533,7 @@ mod tests {
         fs::write(&local, "photo").unwrap();
         let downloaded_at = crate::backup::local::stamp(&fs::metadata(&local).unwrap()).1;
 
-        redate(&local, Some(PHONE_TIME), downloaded_at);
+        redate(&local, Some(PHONE_TIME), downloaded_at, false);
 
         assert_eq!(time_of(&local), system_time(PHONE_TIME));
         assert_eq!(fs::read(&local).unwrap(), b"photo");
@@ -555,7 +556,7 @@ mod tests {
         ];
         for (phone, backup, phone_time, backup_time, want) in cases {
             assert_eq!(
-                should_copy(phone, backup, phone_time, backup_time),
+                should_copy(phone, backup, phone_time, backup_time, true),
                 want,
                 "{phone} {backup} {phone_time:?} {backup_time:?}"
             );

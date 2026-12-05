@@ -362,3 +362,16 @@ fn a_phone_file_named_like_an_unfinished_copy_is_saved_once_and_seen_next_time()
         "notes"
     );
 }
+
+#[test]
+fn a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "NOTES", TIME + 3600);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 1);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "NOTES");
+}

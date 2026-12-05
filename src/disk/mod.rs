@@ -37,6 +37,50 @@ pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
+/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
+/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
+/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
+/// it. A drive that does not say counts as FAT, so its allowances stay.
+#[cfg(windows)]
+pub fn is_fat(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let Some(at) = path.ancestors().find(|p| p.exists()) else {
+        return true;
+    };
+    let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0u16; 1024];
+    let mut kind = [0u16; 64];
+    // SAFETY: `wide` is NUL-terminated, each buffer is as long as the length given with it, and
+    // the null pointers skip the outputs not wanted.
+    let ok = unsafe {
+        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+            && GetVolumeInformationW(
+                volume.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                kind.as_mut_ptr(),
+                kind.len() as u32,
+            ) != 0
+    };
+    if !ok {
+        return true;
+    }
+    let end = kind.iter().position(|&c| c == 0).unwrap_or(kind.len());
+    String::from_utf16_lossy(&kind[..end])
+        .to_ascii_uppercase()
+        .contains("FAT")
+}
+
+/// Other systems are only used for tests and development: their drives keep exact times.
+#[cfg(not(windows))]
+pub fn is_fat(_: &Path) -> bool {
+    false
+}
+
 /// Free room for `path`, which may not exist yet: the nearest folder that does answers for it.
 pub fn free_on(path: &Path) -> Option<u64> {
     path.ancestors().find_map(free_space)
@@ -253,6 +297,14 @@ mod tests {
         fs::write(dir.path().join("a/b/y"), "45").unwrap();
         assert_eq!(folder_size(dir.path()), 5);
         assert_eq!(folder_size(&dir.path().join("missing")), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_drive_is_not_fat() {
+        let windows = std::env::var("SystemRoot").unwrap();
+
+        assert!(!is_fat(Path::new(&windows)));
     }
 
     #[cfg(windows)]
