@@ -64,7 +64,8 @@ fn listing_command(root: &str) -> String {
 }
 
 /// Reads what `listing_command` printed; None when it was cut short. "Permission denied" is
-/// how Android keeps apps' private folders shut and does not make a listing incomplete.
+/// how Android keeps apps' private folders shut and does not make a listing incomplete; any
+/// other folder refused does.
 fn parse_listing(out: &str) -> Option<Listing> {
     let (mut rows, mut code, mut denied, mut failed) = (Vec::new(), None, false, false);
     for line in out.lines().map(|l| l.trim_end_matches('\r')) {
@@ -75,7 +76,7 @@ fn parse_listing(out: &str) -> Option<Listing> {
                 rows.push((size, mtime, path.to_string()));
             }
         } else if line.starts_with("find:") || line.starts_with("stat:") {
-            if line.ends_with("Permission denied") {
+            if app_folder_denied(line) {
                 denied = true;
             } else {
                 failed = true;
@@ -88,6 +89,24 @@ fn parse_listing(out: &str) -> Option<Listing> {
         rows,
         complete: !failed && (code == 0 || denied),
     })
+}
+
+/// True for a "Permission denied" line of `find` or `stat` about an app's private folder
+/// (`Android/data`, `Android/obb` or a folder inside them), which Android keeps shut on purpose.
+fn app_folder_denied(line: &str) -> bool {
+    let Some(said) = line.strip_suffix(": Permission denied") else {
+        return false;
+    };
+    let path = said.split_once(": ").map_or(said, |(_, p)| p);
+    let parts: Vec<String> = path
+        .trim_matches(['\'', '"'])
+        .to_lowercase()
+        .split('/')
+        .map(String::from)
+        .collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == "android" && (w[1] == "data" || w[1] == "obb"))
 }
 
 /// The files under `remote_root`, or None when the phone did not finish the list.
@@ -791,6 +810,27 @@ mod tests {
     fn app_folders_kept_shut_do_not_make_a_listing_incomplete() {
         let out = "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Android/data/com.x': Permission denied\n__pb_end=1\n";
         assert_eq!(parse_listing(out).map(|l| l.complete), Some(true));
+    }
+
+    #[test]
+    fn a_denied_normal_folder_makes_the_listing_incomplete() {
+        let out =
+            "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Private': Permission denied\n__pb_end=1\n";
+
+        assert_eq!(parse_listing(out).map(|l| l.complete), Some(false));
+    }
+
+    #[test]
+    fn a_denied_folder_inside_an_app_folder_is_expected() {
+        for line in [
+            "find: '/sdcard/Android/obb/com.x/patch': Permission denied",
+            "stat: /storage/1234-AB/Android/data/com.x/f: Permission denied",
+        ] {
+            assert!(app_folder_denied(line), "{line}");
+        }
+        assert!(!app_folder_denied(
+            "find: '/sdcard/Android/media': Permission denied"
+        ));
     }
 
     #[test]
