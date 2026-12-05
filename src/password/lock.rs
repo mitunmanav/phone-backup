@@ -186,11 +186,19 @@ fn forget_read(root: &Path) {
 /// but cannot be read: such a backup must be treated as protected, never written as plain.
 /// When `encryption.json` is damaged or missing, its second copy answers for it.
 pub fn lock_of(root: &Path) -> Result<Option<Lock>, String> {
+    read_through(root, true)
+}
+
+/// [`lock_of`], from the cache when `cached` and the file's size and time are unchanged. A
+/// change is always read from the drive: another program can save the file with the same size
+/// and, on a FAT drive, within the same 2 seconds, and saving a stale copy would undo it.
+fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, String> {
     let main = root.join(LOCK);
     let stamp = fs::metadata(&main)
         .ok()
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    if let Some((len, time)) = stamp
+    if cached
+        && let Some((len, time)) = stamp
         && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(root))
         && (*l, *t) == (len, time)
     {
@@ -235,14 +243,14 @@ fn save(root: &Path, lock: &Lock) -> Result<(), String> {
     saved.map_err(|e| format!("Cannot save {LOCK}: {e}"))
 }
 
-/// Reads the backup's password file, lets `change` change it, and saves it, with no other
-/// change in between.
+/// Reads the backup's password file from the drive, lets `change` change it, and saves it,
+/// with no other change in between.
 fn update<T>(
     root: &Path,
     change: impl FnOnce(&mut Lock) -> Result<T, String>,
 ) -> Result<T, String> {
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lock = lock_of(root)?.ok_or("This backup has no password.")?;
+    let mut lock = read_through(root, false)?.ok_or("This backup has no password.")?;
     let out = change(&mut lock)?;
     save(root, &lock)?;
     Ok(out)
@@ -560,6 +568,35 @@ mod tests {
         unlock(root, "new").unwrap();
         assert_eq!(key(root).unwrap().bytes(), data.bytes());
         assert_eq!(lock_of(root).unwrap().unwrap().scope, Scope::All);
+    }
+
+    #[test]
+    fn a_change_saved_by_another_program_is_not_undone() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let main = root.join(LOCK);
+        let when = fs::metadata(&main).unwrap().modified().unwrap();
+        lock_of(root).unwrap();
+        let text = fs::read_to_string(&main).unwrap();
+        let salt = serde_json::from_str::<serde_json::Value>(&text).unwrap()["salt"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let flipped = if salt.starts_with('0') { "1" } else { "0" }.to_string() + &salt[1..];
+        fs::write(&main, text.replace(&salt, &flipped)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+
+        make_recovery(root).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&main).unwrap()).unwrap();
+        assert_eq!(saved["salt"].as_str(), Some(flipped.as_str()));
     }
 
     #[test]
