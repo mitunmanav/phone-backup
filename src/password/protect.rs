@@ -8,7 +8,9 @@ use crate::disk::walk;
 use crate::job::{LOCKED, Msg, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
-use crate::password::lock::{Pending, Scope, drop_password, key, lock_of, locked, set_pending};
+use crate::password::lock::{
+    Pending, Scope, drop_password, hex, key, lock_of, locked, set_pending,
+};
 use crate::store::{copy_hashed, is_scratch_folder, is_sealed, plain_path, plain_sha256, protects};
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap};
@@ -139,7 +141,8 @@ fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Co
             break;
         }
     }
-    rename_lists(root, &out.fresh)?;
+    let damaged = rename_lists(root, &out.fresh)?;
+    out.damaged.extend(damaged);
     if stopped() {
         return Err(format!(
             "You stopped it after {} of {}. Nothing is lost; choose Lock on the backup again to finish.",
@@ -173,7 +176,7 @@ fn convert_one(
     out: &mut Converted,
 ) -> io::Result<()> {
     let other = other_path(f);
-    if other.exists() && !settle_both(root, f, &other, history, out)? {
+    if other.exists() && !settle_both(root, f, &other, listed, history, out)? {
         return Ok(());
     }
     let copied = copy_hashed(f, &plain_path(f), seal)?;
@@ -197,11 +200,13 @@ fn settle_both(
     root: &Path,
     f: &Path,
     other: &Path,
+    listed: &HashMap<String, String>,
     history: &mut Option<Recorder>,
     out: &mut Converted,
 ) -> io::Result<bool> {
     if plain_sha256(f)? == plain_sha256(other)? {
-        out.fresh.insert(other.to_path_buf(), sha256(other)?);
+        let sum = sum_to_list(root, other, Some(f), listed, out)?;
+        out.fresh.insert(other.to_path_buf(), sum);
         remove_source(f)?;
         return Ok(false);
     }
@@ -223,15 +228,41 @@ fn settle_both(
     } else {
         // The older copy goes to history in the form it has; the next round converts it there.
         rec.move_old(f)?;
-        out.fresh.insert(other.to_path_buf(), sha256(other)?);
+        let sum = sum_to_list(root, other, None, listed, out)?;
+        out.fresh.insert(other.to_path_buf(), sum);
         Ok(false)
     }
 }
 
+/// The sum to list for `kept`, the copy that stays. The backup listed it, or `same`, which
+/// holds the same file under its other name: when that copy no longer matches its listed sum,
+/// the old sum is kept, so Verify goes on listing the file as damaged. Otherwise its SHA-256.
+fn sum_to_list(
+    root: &Path,
+    kept: &Path,
+    same: Option<&Path>,
+    listed: &HashMap<String, String>,
+    out: &mut Converted,
+) -> io::Result<String> {
+    let first_listed = same
+        .into_iter()
+        .chain([kept])
+        .find_map(|p| Some((p, listed.get(&rel(root, p))?)));
+    if let Some((p, was)) = first_listed
+        && *was != sha256(p)?
+    {
+        out.damaged.push(rel(root, &plain_path(p)));
+        return Ok(was.clone());
+    }
+    sha256(kept)
+}
+
 /// Points the checksums and every run's lists at each file's current name, plain or sealed.
-/// Files in `fresh` were just written, with the sum to list for each. Err when a list could
-/// not be saved: the change is then not finished, and running it again rewrites them.
-fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
+/// Files in `fresh` were just written, with the sum to list for each. Returns the files an
+/// earlier, stopped change sealed that no longer matched their sum; they keep it. Err when a
+/// list could not be saved: the change is then not finished, and running it again rewrites
+/// them.
+fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<Vec<String>, String> {
     let now_named = |dir: &Path, rel: &str| {
         if dir.join(rel).exists() {
             return rel.to_string();
@@ -246,12 +277,19 @@ fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), Str
     // A list that cannot be read is never taken for an empty one: its names would stay old.
     let old = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
     let mut sums = BTreeMap::new();
+    let mut damaged = Vec::new();
     for (path, sum) in &old {
         let now = now_named(root, path);
         let at = root.join(&now);
         let new_sum = match fresh.get(&at) {
             Some(s) => s.clone(),
             None if now == *path => sum.clone(),
+            // Sealed by an earlier, stopped change: what it holds must still be the file its
+            // plain sum describes. Opening a sealed file checks it, so the other way is safe.
+            None if is_sealed(&at) && plain_sha256(&at).is_ok_and(|p| hex(&p) != *sum) => {
+                damaged.push(path.clone());
+                sum.clone()
+            }
             // Renamed by an earlier, stopped change: its bytes are read again.
             None => sha256(&at).unwrap_or_else(|_| sum.clone()),
         };
@@ -276,13 +314,14 @@ fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), Str
             _ => plain,
         }
     };
-    rename_in_runs(root, &by_rule, fresh)
+    rename_in_runs(root, &by_rule, fresh)?;
+    Ok(damaged)
 }
 
 /// Points a backup's lists at its files as they are now: for a backup unpacked from an
 /// archive, whose files are all plain. `fresh` gives the SHA-256 of each file unpacked.
 pub fn relist(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
-    rename_lists(root, fresh)
+    rename_lists(root, fresh).map(drop)
 }
 
 /// Words for files that no longer matched their checksum before they were converted.
@@ -608,6 +647,51 @@ mod tests {
         run(root, "r1", &[("data/sms.txt", "hello")]);
         fs::write(root.join("data/sms.txt"), "hellp").unwrap();
         set_password(root, "pw", Scope::Data).unwrap();
+
+        let said = protect(root, &|_| {}).unwrap();
+
+        assert!(said.contains("data/sms.txt"), "{said}");
+        let err = verify(root, &|_| {}).unwrap_err();
+        assert!(err.contains("data/sms.txt.pbenc"), "{err}");
+    }
+
+    #[test]
+    fn a_damaged_file_found_twice_after_a_stopped_change_stays_flagged() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "hello")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        // Damaged on disk, then sealed by a change that stopped before the plain copy went.
+        fs::write(root.join("data/sms.txt"), "hellp").unwrap();
+        fs::write(
+            root.join("data/sms.txt.pbenc"),
+            crypt::encrypt_bytes(&key(root).unwrap(), b"hellp"),
+        )
+        .unwrap();
+        set_pending(root, Some(Pending::Protect)).unwrap();
+
+        let said = protect(root, &|_| {}).unwrap();
+
+        assert!(said.contains("data/sms.txt"), "{said}");
+        let err = verify(root, &|_| {}).unwrap_err();
+        assert!(err.contains("data/sms.txt.pbenc"), "{err}");
+    }
+
+    #[test]
+    fn a_file_renamed_by_a_stopped_change_keeps_its_old_sum_when_damaged() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "hello")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        // Damaged on disk, then sealed and its plain copy deleted by a change that stopped
+        // before the checksums were renamed.
+        fs::write(
+            root.join("data/sms.txt.pbenc"),
+            crypt::encrypt_bytes(&key(root).unwrap(), b"hellp"),
+        )
+        .unwrap();
+        fs::remove_file(root.join("data/sms.txt")).unwrap();
+        set_pending(root, Some(Pending::Protect)).unwrap();
 
         let said = protect(root, &|_| {}).unwrap();
 
