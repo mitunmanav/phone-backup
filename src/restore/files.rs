@@ -7,7 +7,7 @@ use crate::disk::{remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
 use crate::password::locked;
-use crate::phone::{DISCONNECTED, Device, STORAGES, sh_quote, storage_names};
+use crate::phone::{DISCONNECTED, Device, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
@@ -734,20 +734,32 @@ const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so 
 const NO_FILES: &str = "This folder has no saved files.";
 
 /// Which of `remotes` exist on the phone now, or None when the phone did not answer in full.
+/// Asked in lines short enough for any phone.
 fn present<'a>(
     device: &dyn Device,
     remotes: impl Iterator<Item = &'a str>,
 ) -> Option<HashSet<String>> {
-    let quoted: Vec<String> = remotes.map(sh_quote).collect();
-    // The last line proves the whole check ran; a cut-off answer could miss a file.
-    let out = device
-        .shell(&format!(
-            r#"for f in {}; do [ -e "$f" ] && echo "$f"; done; echo {END}"#,
-            quoted.join(" ")
-        ))
-        .unwrap_or_default();
-    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
-    (lines.pop() == Some(END)).then(|| lines.into_iter().map(String::from).collect())
+    let remotes: Vec<&str> = remotes.collect();
+    let mut there = HashSet::new();
+    for part in batches(&present_line(&[]), &remotes, LINE) {
+        let out = device.shell(&present_line(part)).unwrap_or_default();
+        let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+        // The last line proves the whole check ran; a cut-off answer could miss a file.
+        if lines.pop() != Some(END) {
+            return None;
+        }
+        there.extend(lines.into_iter().map(String::from));
+    }
+    Some(there)
+}
+
+/// The shell line that prints which of `remotes` exist, then `END`.
+fn present_line(remotes: &[&str]) -> String {
+    let quoted: Vec<String> = remotes.iter().map(|r| sh_quote(r)).collect();
+    format!(
+        r#"for f in {}; do [ -e "$f" ] && echo "$f"; done; echo {END}"#,
+        quoted.join(" ")
+    )
 }
 
 const END: &str = "phone-backup-checked";

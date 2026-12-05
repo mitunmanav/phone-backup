@@ -3,7 +3,8 @@
 
 use crate::job::{STOPPED, stopped};
 use crate::phone::adb::{
-    DISCONNECTED, adb, connected, interrupted, logged, phone_id, run, sh_quote, shell,
+    DISCONNECTED, LINE, adb, batches, connected, interrupted, logged, phone_id, run, sh_quote,
+    shell,
 };
 use std::path::{Path, PathBuf};
 
@@ -29,12 +30,13 @@ pub trait Device: Send + Sync {
     /// answer did not come back whole: those may or may not have been acted on.
     fn shell_each(&self, cmd: &str, paths: &[&str]) -> Each {
         let mut each = Each::default();
-        for batch in paths.chunks(100) {
+        let end = format!("; echo {EACH_END}");
+        for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
             let line = std::iter::once(cmd.to_string())
                 .chain(batch.iter().map(|p| sh_quote(p)))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let said = self.shell_to_end(&format!("{line}; echo {EACH_END}"));
+            let said = self.shell_to_end(&format!("{line}{end}"));
             match said.ok().as_deref().and_then(answered) {
                 Some(o) => each.out += o,
                 None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),

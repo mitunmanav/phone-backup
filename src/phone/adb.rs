@@ -447,6 +447,29 @@ pub fn step_lines(steps: &[String], end: &str) -> Vec<(std::ops::Range<usize>, S
     lines
 }
 
+/// The most paths one batched command names.
+const BATCH_PATHS: usize = 100;
+
+/// `paths` in batches of at most 100 whose quoted paths, each with a space, fit in one shell
+/// line of at most `max` bytes beside `cmd`, the rest of that line. A path too long for any
+/// line goes alone.
+pub fn batches<'p, 'a>(cmd: &str, paths: &'p [&'a str], max: usize) -> Vec<&'p [&'a str]> {
+    let mut out = Vec::new();
+    let (mut first, mut len) = (0, cmd.len());
+    for (i, path) in paths.iter().enumerate() {
+        let add = sh_quote(path).len() + 1;
+        if i > first && (i - first == BATCH_PATHS || len + add > max) {
+            out.push(&paths[first..i]);
+            (first, len) = (i, cmd.len());
+        }
+        len += add;
+    }
+    if first < paths.len() {
+        out.push(&paths[first..]);
+    }
+    out
+}
+
 /// Runs `<cmd> 'path' 'path' ...` on the phone in batches that fit one command line, to the
 /// end even after Stop (cleanup must finish), and returns everything it printed.
 pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
@@ -479,6 +502,42 @@ mod tests {
         let covered: Vec<usize> = lines.iter().flat_map(|(r, _)| r.clone()).collect();
         assert_eq!(covered, (0..300).collect::<Vec<_>>());
         assert_eq!(lines[0].1.matches("; ").count(), lines[0].0.len());
+    }
+
+    #[test]
+    fn long_paths_are_split_to_fit_one_phone_command() {
+        let paths: Vec<String> = (0..100)
+            .map(|i| format!("/sdcard/{}/{i}.jpg", "folder".repeat(10)))
+            .collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let parts = batches("rm -f; echo end", &paths, LINE);
+
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), paths);
+        for part in parts {
+            let line: Vec<String> = part.iter().map(|p| sh_quote(p)).collect();
+            assert!("rm -f; echo end".len() + line.join(" ").len() < LINE);
+        }
+    }
+
+    #[test]
+    fn one_path_longer_than_the_limit_goes_alone() {
+        let long = format!("/sdcard/{}", "x".repeat(LINE));
+        let paths = ["/sdcard/a", long.as_str(), "/sdcard/b"];
+
+        let parts = batches("rm -f", &paths, LINE);
+
+        assert_eq!(parts, [&paths[..1], &paths[1..2], &paths[2..]]);
+    }
+
+    #[test]
+    fn at_most_a_hundred_short_paths_go_in_one_batch() {
+        let paths = ["/a"; 150];
+
+        let parts = batches("rm -f", &paths, LINE);
+
+        assert_eq!(parts.iter().map(|p| p.len()).collect::<Vec<_>>(), [100, 50]);
     }
 
     #[test]

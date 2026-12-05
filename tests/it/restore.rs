@@ -6,6 +6,7 @@ use phone_backup::backup::{Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, set_password};
+use phone_backup::phone::LINE;
 use phone_backup::restore::{
     backup_files, has_personal, restore_apps, restore_files, restore_version,
 };
@@ -310,4 +311,23 @@ fn a_restore_stops_when_the_phone_does_not_say_which_storages_it_has() {
 
     assert!(e.contains("did not say which storages"), "{e}");
     assert!(new.pushed().is_empty());
+}
+
+#[test]
+fn a_restore_of_long_named_files_sends_only_lines_an_old_phone_accepts() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    let long = "a fairly long folder name for an old phone".repeat(2);
+    for i in 0..150 {
+        phone.put(&format!("/sdcard/{long}/photo number {i:03}.jpg"), "photo");
+    }
+    let root = back_up(&phone, dest.path());
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.paths(), phone.paths());
+    let longest = new.shell_lines().iter().map(String::len).max().unwrap();
+    assert!(longest <= LINE, "{longest}");
 }
