@@ -33,6 +33,9 @@ const STORED: [&str; 24] = [
     "webm", "avi", "mp3", "m4a", "aac", "ogg", "opus", "flac", "apk", "zip", "7z", "rar",
 ];
 
+/// How the zip crate fails an entry that gives more than its declared size.
+const ZIP_TOO_BIG: &str = "File is larger than its declared uncompressed size";
+
 /// The words for a stop, in both directions.
 const STOPPED_SAVE: &str = "You stopped it. No archive was saved.";
 const STOPPED_OPEN: &str = "You stopped it. The part unpacked so far was removed.";
@@ -648,11 +651,23 @@ fn unpack<R: Read + io::Seek>(
             fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         }
         let when = entry_time(&f);
+        // No entry may give more than it declares: the free space was checked against those
+        // sizes, so a crafted archive cannot fill the drive.
+        let declared = f.size();
+        let mut too_big = false;
         let written = (|| -> io::Result<String> {
             let mut staged = Staged::new(&to)?;
             let mut out = Hashing::new(BufWriter::new(staged.file()?));
+            let mut capped = (&mut f).take(declared.saturating_add(1));
             // AES archives are checked at the end of each file, so a wrong byte fails here.
-            copy_until_stopped(&mut f, &mut out, stop)?;
+            // The zip crate also stops at the declared size; the cap holds whatever it does.
+            copy_until_stopped(&mut capped, &mut out, stop).inspect_err(|e| {
+                too_big = e.to_string() == ZIP_TOO_BIG;
+            })?;
+            if capped.limit() == 0 {
+                too_big = true;
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
             out.flush()?;
             let sum = out.sum();
             if let Some(t) = when {
@@ -668,6 +683,7 @@ fn unpack<R: Read + io::Seek>(
                 fresh.insert(to, sum);
             }
             Err(_) if stop() => return Err(STOPPED_OPEN.into()),
+            Err(_) if too_big => return Err("This archive is damaged.".into()),
             Err(e) => {
                 return Err(if survey.encrypted {
                     "That password does not open this archive, or it is damaged.".into()
@@ -1162,6 +1178,29 @@ mod tests {
         assert!(!opened.said.contains("did not match"), "{}", opened.said);
         let found = verify(&opened.folder, &|_| {}).unwrap_err();
         assert!(found.contains("files/gone.jpg"), "{found}");
+    }
+
+    #[test]
+    fn an_entry_bigger_than_it_says_is_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        zip_with(&zip, &[("files/a.jpg", None)]);
+        // The entry holds 1 byte; both its headers now say 0.
+        let mut bytes = fs::read(&zip).unwrap();
+        for (sig, at) in [([0x50, 0x4b, 3, 4], 22), ([0x50, 0x4b, 1, 2], 24)] {
+            let start = bytes.windows(4).position(|w| w == sig).unwrap();
+            let field = &mut bytes[start + at..start + at + 4];
+            assert_eq!(field, 1u32.to_le_bytes());
+            field.copy_from_slice(&0u32.to_le_bytes());
+        }
+        fs::write(&zip, bytes).unwrap();
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(err, "This archive is damaged.");
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
     }
 
     #[test]
