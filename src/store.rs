@@ -8,7 +8,7 @@ use crate::password::{LOCK, LOCK_COPY, Scope, crypt, hex, key, key_of, lock_of, 
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// `rel` (a path inside the backup, with `/`) without the `history/<run>/` in front.
 fn latest_rel(rel: &str) -> &str {
@@ -294,35 +294,13 @@ fn open_dir() -> PathBuf {
     std::env::temp_dir().join(format!("{OPEN_PREFIX}{}", std::process::id()))
 }
 
-/// Removes opened copies left by an earlier run of the app that ended without closing (a
-/// crash, a power cut): folders of other runs not touched since `before`.
-fn remove_stale_open_copies(temp: &Path, ours: &Path, before: SystemTime) {
-    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let stale = entry.file_name().to_string_lossy().starts_with(OPEN_PREFIX)
-            && path != ours
-            && entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t < before);
-        if stale {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
 /// A plain copy of a sealed file in a temporary folder, for opening in another program.
 /// Plain files are returned as they are.
 pub fn open_copy(path: &Path) -> io::Result<PathBuf> {
-    static CLEANED: std::sync::Once = std::sync::Once::new();
     let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
     if !is_sealed(&at) {
         return Ok(at);
     }
-    CLEANED.call_once(|| {
-        let day_ago = SystemTime::now() - Duration::from_secs(86_400);
-        remove_stale_open_copies(&std::env::temp_dir(), &open_dir(), day_ago);
-    });
     // A folder per file keeps two attachments of the same name apart.
     let dir = open_dir().join(hex(&crypt::random::<4>()));
     fs::create_dir_all(&dir)?;
@@ -330,9 +308,36 @@ pub fn open_copy(path: &Path) -> io::Result<PathBuf> {
     copy_plain(&at, &dir.join(name.file_name().unwrap_or_default()), None)
 }
 
-/// Deletes the opened copies of sealed files.
-pub fn remove_open_copies() {
-    let _ = fs::remove_dir_all(open_dir());
+/// How many times closing tries to delete the opened copies, and the wait between tries.
+const REMOVE_TRIES: u32 = 8;
+const REMOVE_WAIT: Duration = Duration::from_millis(250);
+
+/// Deletes the opened copies of sealed files. On Windows a program still showing one holds it
+/// for a moment, so a failed delete is tried again for about 2 seconds. True when some are still
+/// there: the next start of the app removes them. Copies left by a crash also wait for it.
+pub fn remove_open_copies() -> bool {
+    remove_retrying(&open_dir(), REMOVE_TRIES, REMOVE_WAIT, |dir| {
+        fs::remove_dir_all(dir)
+    })
+}
+
+/// Runs `remove` on `dir` up to `tries` times, `wait` apart, until it is gone. True when it is
+/// still there.
+fn remove_retrying(
+    dir: &Path,
+    tries: u32,
+    wait: Duration,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> bool {
+    for n in 1..=tries {
+        match remove(dir) {
+            Ok(()) => return false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) if n < tries => std::thread::sleep(wait),
+            Err(_) => {}
+        }
+    }
+    dir.exists()
 }
 
 #[cfg(test)]
@@ -497,25 +502,38 @@ mod tests {
     }
 
     #[test]
-    fn opened_copies_left_by_another_run_are_removed_once_stale() {
+    fn open_copies_are_removed_again_when_the_first_delete_fails() {
         let temp = tempfile::tempdir().unwrap();
-        let (ours, theirs, other) = (
-            temp.path().join(format!("{OPEN_PREFIX}1")),
-            temp.path().join(format!("{OPEN_PREFIX}2")),
-            temp.path().join("someone-else"),
-        );
-        for d in [&ours, &theirs, &other] {
-            fs::create_dir_all(d).unwrap();
-        }
-        let hour = Duration::from_secs(3600);
+        let dir = temp.path().join("open");
+        fs::create_dir_all(dir.join("ab12")).unwrap();
+        fs::write(dir.join("ab12/photo.jpg"), "photo").unwrap();
+        let mut tries = 0;
 
-        remove_stale_open_copies(temp.path(), &ours, SystemTime::now() - hour);
-        let kept_while_fresh = theirs.exists();
-        remove_stale_open_copies(temp.path(), &ours, SystemTime::now() + hour);
+        let left = remove_retrying(&dir, 3, Duration::ZERO, |d| {
+            tries += 1;
+            if tries == 1 {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::remove_dir_all(d)
+            }
+        });
 
-        assert!(kept_while_fresh);
-        assert!(!theirs.exists());
-        assert!(ours.exists() && other.exists());
+        assert!(!left);
+        assert!(!dir.exists());
+        assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn open_copies_that_cannot_be_removed_are_said_to_be_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("open");
+        fs::create_dir_all(&dir).unwrap();
+
+        let left = remove_retrying(&dir, 3, Duration::ZERO, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+
+        assert!(left);
     }
 
     #[test]

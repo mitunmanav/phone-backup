@@ -171,29 +171,34 @@ step that does not match.
 49. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
 50. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
+51. On Windows, choose Lock on a backup with "Everything" protected, open one of its photos
+    from the Read page in another program, then end the app with Task Manager and start it
+    again. Look for: the Lock dialog says an opened protected file is an unprotected copy in
+    Windows' temporary folder until Phone Backup closes; after the restart, no
+    `phone-backup-open-` folder is left in `%TEMP%`.
 
 ## Window
 
-51. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+52. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-52. End the app with Task Manager during a restore, then start it again. Look for: temporary
+53. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-53. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+54. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-54. During a restore of messages, once the phone has made Phone Backup Helper its messages
+55. During a restore of messages, once the phone has made Phone Backup Helper its messages
     app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
     to choose the messages app again in Settings, under Default apps.
-55. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+56. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-56. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-57. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+57. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+58. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-58. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-59. Open a big video from a locked backup on the Read page. Look for: the password is asked
+59. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+60. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-60. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+61. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-61. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-62. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+62. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+63. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

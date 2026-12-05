@@ -1617,6 +1617,7 @@ fn password_dialog(
                 ui.add_space(6.0);
                 ui.checkbox(sure, "I understand that without the password or the recovery key shown next, nobody can open this backup, not even Phone Backup.");
                 ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
+                ui.label(muted("To open a protected file in another program, Phone Backup puts an unprotected copy of it in Windows' temporary folder until Phone Backup closes."));
             })
         }
         PwStep::Change { pw, again, err } => {

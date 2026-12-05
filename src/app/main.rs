@@ -824,6 +824,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // Unlocked backup keys are wiped from memory, and opened copies of sealed files deleted.
+        // A copy a viewer still holds after a few tries goes at the next start.
         password::forget_keys();
         store::remove_open_copies();
     }
