@@ -22,7 +22,8 @@ pub(crate) use data::{PARTS, parts_list};
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;
 pub use report::{
-    REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report, report_lost, save_report,
+    NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
+    report_lost, save_report,
 };
 
 use crate::words::size;

@@ -254,7 +254,7 @@ impl App {
                 );
                 ui.add_space(20.0);
                 ui.add(egui::Label::new(big("Back up your Android phone to this PC")).wrap());
-                ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts, messages and the calendar. Next time, only what changed is copied.").wrap());
+                ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
                 ui.add(
                     egui::Label::new(muted(
                         "No account and no cloud. Your backups stay on this computer.",

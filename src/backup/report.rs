@@ -113,6 +113,9 @@ pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
         .count()
 }
 
+/// Said wherever saved contacts are named: their photos are not read from the phone.
+pub const NO_CONTACT_PHOTOS: &str = "Contact photos are not included in backups.";
+
 /// The backup's report: what it holds (`held` files, None when its checksums could not be
 /// saved or read, so the total is not known), what went wrong besides the copies, every file
 /// copied this time and every file that failed. When it cannot be saved, `s` says so instead:
@@ -130,6 +133,9 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
             "the phone did not allow reading it"
         };
         body += &format!("{what}: {state}\n");
+        if *what == "Contacts" && *ok {
+            body += &format!("{NO_CONTACT_PHOTOS}\n");
+        }
     }
     for note in &s.notes {
         body += &format!("{note}\n");
@@ -277,6 +283,32 @@ mod tests {
             "Copied (1):\n{}",
             Path::new("files").join("a.jpg").display()
         )));
+    }
+
+    #[test]
+    fn contacts_result_says_photos_are_not_included() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Summary {
+            name: "Pixel 8".into(),
+            root: dir.path().to_path_buf(),
+            files: 0,
+            copied: 0,
+            errors: vec![],
+            data: vec![("Contacts", true)],
+            notes: vec![],
+            problems: vec![],
+            full: true,
+            pick: Pick::default(),
+            report_saved: true,
+        };
+
+        write_report(&mut s, &[], Some(0));
+
+        let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
+        assert!(
+            text.contains("Contacts: saved\nContact photos are not included in backups.\n"),
+            "{text}"
+        );
     }
 
     #[test]
