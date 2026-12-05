@@ -1,10 +1,13 @@
 //! Saving personal data during a backup: messages, MMS attachments and contacts.
 
 use crate::backup::adb::{complete, ended, listed};
-use crate::disk::{Staged, safe_name, write_whole};
+use crate::disk::{Staged, safe_name};
+use crate::export::mms_tables;
 use crate::library::Recorder;
 use crate::password::crypt;
 use crate::phone::{adb, interrupted, run, shell};
+use crate::store::{plain_size, read_text};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,26 +17,30 @@ use std::path::{Path, PathBuf};
 /// history. Written whole to a staging file first, so a full disk never leaves half a file in
 /// its place. Returns where the file is.
 pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<PathBuf> {
+    keep_bytes(rec, path, text.as_bytes()).map(|(at, _)| at)
+}
+
+/// [`keep_data`] for any bytes. Also says whether the file was written: false when the copy
+/// there already held these bytes.
+fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(PathBuf, bool)> {
     let key = rec.seal_for(path);
     let target = match key {
         Some(_) => crypt::sealed_path(path),
         None => path.to_path_buf(),
     };
     let old = fs::read(&target).ok();
-    // A sealed copy differs on every write, so the text inside it is compared.
+    // A sealed copy differs on every write, so the bytes inside it are compared.
     let same = match (key, &old) {
         (_, None) => false,
-        (None, Some(old)) => old == text.as_bytes(),
-        (Some(k), Some(old)) => {
-            crypt::decrypt_bytes(k, old).is_ok_and(|o| o.as_slice() == text.as_bytes())
-        }
+        (None, Some(old)) => old == plain,
+        (Some(k), Some(old)) => crypt::decrypt_bytes(k, old).is_ok_and(|o| o.as_slice() == plain),
     };
     if same {
-        return Ok(target);
+        return Ok((target, false));
     }
     let bytes = match key {
-        Some(k) => crypt::encrypt_bytes(k, text.as_bytes()),
-        None => text.as_bytes().to_vec(),
+        Some(k) => crypt::encrypt_bytes(k, plain),
+        None => plain.to_vec(),
     };
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
@@ -50,7 +57,7 @@ pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<Pat
     if old.is_none() {
         rec.added(&target, bytes.len() as u64);
     }
-    Ok(target)
+    Ok((target, true))
 }
 
 /// What saving the picture message attachments did.
@@ -66,11 +73,13 @@ pub(crate) struct Attachments {
     pub(crate) stop: Option<&'static str>,
 }
 
-/// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`.
-pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key>) -> Attachments {
+/// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
+/// in `dir`, with [`PARTS`] saying which message each belongs to. `mms` is the mms.txt just
+/// read, which gives each message's date.
+pub(crate) fn mms_attachments(serial: &str, dir: &Path, rec: &Recorder, mms: &str) -> Attachments {
     let parts = shell(
         serial,
-        &ended("content query --uri content://mms/part --projection _id:ct:cl"),
+        &ended("content query --uri content://mms/part --projection _id:mid:ct:cl"),
     );
     let read = |id: u64| {
         let mut c = adb();
@@ -82,7 +91,50 @@ pub(crate) fn mms_attachments(serial: &str, dir: &Path, seal: Option<&crypt::Key
             None => Ok(bytes),
         }
     };
-    save_attachments(&parts, dir, seal, &read)
+    save_attachments(&parts, mms, dir, rec, &read)
+}
+
+/// The list in `data/mms` of the attachments saved there: one line per part, `<part id>`,
+/// `<message id>`, `<message date>`, `<size>` and `<file name>`, split by tabs. Part ids start
+/// again after a factory reset and can be reused after a delete, so a file is the part's only
+/// while its message and size still match.
+pub(crate) const PARTS: &str = "parts.txt";
+
+/// What [`PARTS`] says of one saved attachment.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedPart {
+    /// The id of its message, and that message's date, as mms.txt gives them.
+    pub(crate) mid: String,
+    pub(crate) date: String,
+    /// Its size in bytes, before any sealing.
+    pub(crate) size: u64,
+    /// Its file's own name (not sealed) in `data/mms`.
+    pub(crate) file: String,
+}
+
+/// The parts [`PARTS`] lists, by part id. A line that does not read is left out: its part is
+/// read from the phone again.
+pub(crate) fn parts_list(text: &str) -> BTreeMap<u64, SavedPart> {
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.split('\t');
+            let id = f.next()?.parse().ok()?;
+            let part = SavedPart {
+                mid: f.next()?.to_string(),
+                date: f.next()?.to_string(),
+                size: f.next()?.parse().ok()?,
+                file: f.next()?.to_string(),
+            };
+            f.next().is_none().then_some((id, part))
+        })
+        .collect()
+}
+
+/// [`PARTS`] as text.
+fn parts_text(list: &BTreeMap<u64, SavedPart>) -> String {
+    list.iter()
+        .map(|(id, p)| format!("{id}\t{}\t{}\t{}\t{}\n", p.mid, p.date, p.size, p.file))
+        .collect()
 }
 
 /// What follows an attachment's bytes when [`read_part`] read it to the end and the phone printed
@@ -117,8 +169,9 @@ const READ_FAILED: [&[u8]; 3] = [
 /// well, or a row in it that does not read as a part, keeps `all_saved` false.
 fn save_attachments(
     parts: &str,
+    mms: &str,
     dir: &Path,
-    seal: Option<&crypt::Key>,
+    rec: &Recorder,
     read: &dyn Fn(u64) -> Result<Vec<u8>, &'static str>,
 ) -> Attachments {
     let mut out = Attachments {
@@ -129,9 +182,26 @@ fn save_attachments(
         out.all_saved = false;
         return out;
     };
+    let dates: HashMap<String, String> = mms_tables(mms)
+        .map(|(messages, ..)| messages.into_iter().map(|m| (m[0].clone(), m[1].clone())))
+        .into_iter()
+        .flatten()
+        .collect();
+    let list_path = dir.join(PARTS);
+    let mut list = read_text(&list_path)
+        .map(|t| parts_list(&t))
+        .unwrap_or_default();
+    let before = list.clone();
+    let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(id) = name.split_once('_').and_then(|(id, _)| id.parse().ok()) {
+            by_id.entry(id).or_default().push(entry.path());
+        }
+    }
     for row in parts.lines() {
-        let (id, name) = match mms_part(row) {
-            PartRow::File(id, name) => (id, name),
+        let (id, mid, name) = match mms_part(row) {
+            PartRow::File(id, mid, name) => (id, mid, name),
             PartRow::Skipped => continue,
             PartRow::Unreadable => {
                 out.all_saved = false;
@@ -140,13 +210,19 @@ fn save_attachments(
         };
         let plain = dir.join(safe_name(&format!("{id}_{name}")));
         let sealed = crypt::sealed_path(&plain);
-        let file = if seal.is_some() { &sealed } else { &plain };
-        // A part never changes once saved, so only new ones are read, sealed or not. An empty
-        // file is read again: it may have been a failed read from an older version.
-        if let Some(there) = [&plain, &sealed]
-            .into_iter()
-            .find(|f| fs::metadata(f).is_ok_and(|m| m.len() > 0))
-        {
+        let file = plain.file_name().unwrap_or_default().to_string_lossy();
+        let date = dates.get(mid).map_or("", String::as_str);
+        // A saved part is read again unless the list says it is this message's, and its file is
+        // still the size it was saved at. Its file is then read for nothing else.
+        let held = list
+            .get(&id)
+            .filter(|p| p.mid == mid && p.date == date && p.file == file)
+            .and_then(|p| {
+                [&plain, &sealed]
+                    .into_iter()
+                    .find(|f| fs::metadata(f).is_ok_and(|m| plain_size(f, m.len()) == Some(p.size)))
+            });
+        if let Some(there) = held {
             out.held.push(there.clone());
             continue;
         }
@@ -154,7 +230,7 @@ fn save_attachments(
             Ok(said) => said,
             Err(why) => {
                 out.stop = Some(why);
-                return out;
+                break;
             }
         };
         let Some(bytes) =
@@ -163,22 +239,40 @@ fn save_attachments(
             out.all_saved = false;
             continue;
         };
-        let bytes = match seal {
-            Some(k) => crypt::encrypt_bytes(k, bytes),
-            None => bytes.to_vec(),
-        };
-        // An empty part is saved too: picture messages can hold an empty file.
-        let same = fs::read(file).is_ok_and(|old| old == bytes);
-        let saved = same || (fs::create_dir_all(dir).is_ok() && write_whole(file, &bytes).is_ok());
-        if !saved {
+        // An empty part is saved too: picture messages can hold an empty file. An older copy
+        // goes into the run's history first.
+        let Ok((at, written)) = keep_bytes(rec, &plain, bytes) else {
             out.all_saved = false;
             continue;
+        };
+        // Files of an earlier message that had this part id leave the latest folder.
+        for other in by_id.get(&id).into_iter().flatten() {
+            if *other != plain && *other != sealed {
+                let _ = rec.move_old(other);
+            }
         }
-        if !same {
-            out.written.push(file.clone());
+        if written {
+            out.written.push(at.clone());
         }
-        out.held.push(file.clone());
+        out.held.push(at);
+        list.insert(
+            id,
+            SavedPart {
+                mid: mid.to_string(),
+                date: date.to_string(),
+                size: bytes.len() as u64,
+                file: file.into_owned(),
+            },
+        );
     }
+    // Also after a Stop: the list must name the files saved so far.
+    if list != before {
+        match keep_data(rec, &list_path, &parts_text(&list)) {
+            Ok(at) => out.written.push(at),
+            Err(_) => out.all_saved = false,
+        }
+    }
+    out.held.extend(crate::store::stored(&list_path));
     out
 }
 
@@ -192,30 +286,31 @@ pub fn sums_lost(e: &std::io::Error) -> String {
 /// One line of the listing of picture message parts.
 #[derive(Debug, PartialEq)]
 enum PartRow<'a> {
-    /// A picture, video or other file: its part id and name.
-    File(u64, &'a str),
+    /// A picture, video or other file: its part id, its message's id and its name.
+    File(u64, &'a str, &'a str),
     /// Message text or layout, whose text is already in mms.txt, an empty line, or "No result".
     Skipped,
     /// A line that does not read as a part.
     Unreadable,
 }
 
-/// Reads `Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg` as the file (3, "pic.jpg").
+/// Reads `Row: 2 _id=3, mid=1, ct=image/jpeg, cl=pic.jpg` as the file (3, "1", "pic.jpg").
 fn mms_part(row: &str) -> PartRow<'_> {
     if row.trim().is_empty() || row.starts_with("No result") {
         return PartRow::Skipped;
     }
     let read = || {
         let rest = row.strip_prefix("Row: ")?.split_once(' ')?.1;
-        let (id, rest) = rest.strip_prefix("_id=")?.split_once(", ct=")?;
+        let (id, rest) = rest.strip_prefix("_id=")?.split_once(", mid=")?;
+        let (mid, rest) = rest.split_once(", ct=")?;
         let (ct, cl) = rest.split_once(", cl=")?;
-        Some((id.parse::<u64>().ok()?, ct, cl))
+        Some((id.parse::<u64>().ok()?, mid, ct, cl))
     };
     match read() {
         None => PartRow::Unreadable,
-        Some((_, "NULL" | "text/plain" | "application/smil", _)) => PartRow::Skipped,
-        Some((id, _, "NULL")) => PartRow::File(id, "part"),
-        Some((id, _, cl)) => PartRow::File(id, cl.trim()),
+        Some((_, _, "NULL" | "text/plain" | "application/smil", _)) => PartRow::Skipped,
+        Some((id, mid, _, "NULL")) => PartRow::File(id, mid, "part"),
+        Some((id, mid, _, cl)) => PartRow::File(id, mid, cl.trim()),
     }
 }
 
@@ -268,21 +363,27 @@ mod tests {
     fn reads_mms_parts() {
         let cases = [
             (
-                "Row: 2 _id=3, ct=image/jpeg, cl=pic.jpg",
-                PartRow::File(3, "pic.jpg"),
+                "Row: 2 _id=3, mid=1, ct=image/jpeg, cl=pic.jpg",
+                PartRow::File(3, "1", "pic.jpg"),
             ),
             (
-                "Row: 3 _id=4, ct=video/mp4, cl=NULL",
-                PartRow::File(4, "part"),
+                "Row: 3 _id=4, mid=1, ct=video/mp4, cl=NULL",
+                PartRow::File(4, "1", "part"),
             ),
             (
-                "Row: 5 _id=6, ct=image/png, cl=a, b.png",
-                PartRow::File(6, "a, b.png"),
+                "Row: 5 _id=6, mid=2, ct=image/png, cl=a, b.png",
+                PartRow::File(6, "2", "a, b.png"),
             ),
-            ("Row: 1 _id=2, ct=text/plain, cl=NULL", PartRow::Skipped),
-            ("Row: 0 _id=1, ct=NULL, cl=NULL", PartRow::Skipped),
+            (
+                "Row: 1 _id=2, mid=1, ct=text/plain, cl=NULL",
+                PartRow::Skipped,
+            ),
+            ("Row: 0 _id=1, mid=1, ct=NULL, cl=NULL", PartRow::Skipped),
             ("No result found.", PartRow::Skipped),
-            ("Row: 4 _id=x, ct=image/png, cl=a.png", PartRow::Unreadable),
+            (
+                "Row: 4 _id=x, mid=1, ct=image/png, cl=a.png",
+                PartRow::Unreadable,
+            ),
             ("second line of a name.png", PartRow::Unreadable),
         ];
         for (row, want) in cases {
@@ -290,101 +391,168 @@ mod tests {
         }
     }
 
-    const PARTS: &str = "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n\n__pb_end=0\n";
+    /// Two picture messages: 4, sent at 100, and 9, sent at 200.
+    const MMS: &str = "Row: 0 _id=4, date=100, msg_box=1, sub=NULL\nRow: 1 _id=9, date=200, msg_box=1, sub=NULL\n\nParts:\n\nAddresses:\n";
+
+    /// Message 4's two attachments, as the phone lists them.
+    const LISTING: &str = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
 
     /// What the phone prints for an attachment `bytes` read to the end with no error.
     fn whole(bytes: &[u8]) -> Vec<u8> {
         [bytes, READ_END].concat()
     }
 
+    /// A backup with a run started, and its `data/mms` folder.
+    fn backup() -> (tempfile::TempDir, PathBuf, Recorder) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data").join("mms");
+        fs::create_dir_all(&dir).unwrap();
+        let rec = Recorder::start(root.path(), "test").unwrap();
+        (root, dir, rec)
+    }
+
+    /// Part 1 saved earlier as `1_a.jpg`, holding `bytes`, as an attachment of `message` sent at `date`.
+    fn saved_before(dir: &Path, bytes: &str, message: &str, date: &str) {
+        fs::write(dir.join("1_a.jpg"), bytes).unwrap();
+        let line = format!("1\t{message}\t{date}\t{}\t1_a.jpg\n", bytes.len());
+        fs::write(dir.join(PARTS), line).unwrap();
+    }
+
     #[test]
-    fn saves_new_attachments_and_lists_the_ones_held() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("1_a.jpg"), "saved before").unwrap();
-        let read = |id: u64| Ok(whole(format!("part {id}").as_bytes()));
-        let got = save_attachments(PARTS, dir.path(), None, &read);
+    fn an_unchanged_part_is_not_read_again() {
+        let (_root, dir, rec) = backup();
+        saved_before(&dir, "saved before", "4", "100");
+        let read = |id: u64| match id {
+            1 => panic!("part 1 is read again"),
+            _ => Ok(whole(format!("part {id}").as_bytes())),
+        };
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+
         assert!(got.all_saved && got.stop.is_none());
-        assert_eq!(got.written, [dir.path().join("2_b.png")]);
+        assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
+        assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
+        assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn a_reused_part_id_from_another_message_is_read_again() {
+        let (_root, dir, rec) = backup();
+        saved_before(&dir, "old photo", "4", "100");
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+
+        assert!(got.all_saved);
         assert_eq!(
-            got.held,
-            [dir.path().join("1_a.jpg"), dir.path().join("2_b.png")]
+            fs::read_to_string(dir.join("1_a.jpg")).unwrap(),
+            "new photo"
         );
+        let list = parts_list(&fs::read_to_string(dir.join(PARTS)).unwrap());
         assert_eq!(
-            fs::read_to_string(dir.path().join("2_b.png")).unwrap(),
-            "part 2"
+            (list[&1].mid.as_str(), list[&1].date.as_str()),
+            ("9", "200")
         );
+    }
+
+    #[test]
+    fn the_replaced_attachment_goes_to_history() {
+        let (root, dir, rec) = backup();
+        saved_before(&dir, "old photo", "4", "100");
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+        rec.finish();
+
+        let runs = crate::library::runs(root.path());
+        let kept: Vec<&str> = runs[0].replaced.iter().map(|r| r.path.as_str()).collect();
+        assert!(kept.contains(&"data/mms/1_a.jpg"), "{kept:?}");
+    }
+
+    #[test]
+    fn an_older_file_with_the_same_part_id_leaves_the_latest_folder() {
+        let (_root, dir, rec) = backup();
+        fs::write(dir.join("1_old.jpg"), "old photo").unwrap();
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"new")));
+
+        assert!(got.all_saved);
+        assert!(!dir.join("1_old.jpg").exists());
+        assert!(dir.join("1_a.jpg").exists());
     }
 
     #[test]
     fn an_empty_attachment_that_read_cleanly_is_saved() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_root, dir, rec) = backup();
 
-        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(whole(b"")));
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"")));
 
         assert!(got.all_saved);
-        assert_eq!(got.held.len(), 2);
-        assert_eq!(fs::metadata(dir.path().join("1_a.jpg")).unwrap().len(), 0);
+        assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
+        assert_eq!(fs::metadata(dir.join("1_a.jpg")).unwrap().len(), 0);
     }
 
     #[test]
     fn a_read_without_its_end_line_is_not_saved() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_root, dir, rec) = backup();
 
-        let got = save_attachments(PARTS, dir.path(), None, &|_| Ok(b"half a pho".to_vec()));
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(b"half a pho".to_vec()));
 
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
     fn a_read_that_reports_an_error_is_not_saved() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_root, dir, rec) = backup();
         let read = |_| Ok(b"half a pho\n__pb_read=1\n".to_vec());
 
-        let got = save_attachments(PARTS, dir.path(), None, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert!(!got.all_saved);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
     fn an_error_printed_by_the_phone_is_not_saved_as_the_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_root, dir, rec) = backup();
         let read = |_| Ok(whole(b"Error while accessing provider:mms"));
-        let got = save_attachments(PARTS, dir.path(), None, &read);
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]
     fn a_failed_parts_listing_is_not_all_saved() {
-        let dir = tempfile::tempdir().unwrap();
-        let failed = "Row: 0 _id=1, ct=image/jpeg, cl=a.jpg\n\n__pb_end=1\n";
+        let (_root, dir, rec) = backup();
+        let failed = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=1\n";
 
-        let got = save_attachments(failed, dir.path(), None, &|_| panic!("nothing to read"));
+        let got = save_attachments(failed, MMS, &dir, &rec, &|_| panic!("nothing to read"));
 
         assert!(!got.all_saved);
     }
 
     #[test]
     fn an_unreadable_part_row_is_not_all_saved() {
-        let dir = tempfile::tempdir().unwrap();
-        let parts = "Row: 0 _id=?, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, ct=image/png, cl=b.png\n\n__pb_end=0\n";
+        let (_root, dir, rec) = backup();
+        let parts = "Row: 0 _id=?, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, dir.path(), None, &|_| Ok(whole(b"b")));
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"b")));
 
         assert!(!got.all_saved);
-        assert_eq!(got.held, [dir.path().join("2_b.png")]);
+        assert_eq!(got.held[0], dir.join("2_b.png"));
     }
 
     #[test]
     fn text_and_layout_parts_are_still_skipped_quietly() {
-        let dir = tempfile::tempdir().unwrap();
-        let parts = "Row: 0 _id=1, ct=application/smil, cl=smil.xml\nRow: 1 _id=2, ct=text/plain, cl=text_0.txt\n\n__pb_end=0\n";
+        let (_root, dir, rec) = backup();
+        let parts = "Row: 0 _id=1, mid=4, ct=application/smil, cl=smil.xml\nRow: 1 _id=2, mid=4, ct=text/plain, cl=text_0.txt\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, dir.path(), None, &|_| panic!("nothing to read"));
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| panic!("nothing to read"));
 
         assert!(got.all_saved);
         assert!(got.held.is_empty());
@@ -392,18 +560,19 @@ mod tests {
 
     #[test]
     fn stop_while_reading_saves_nothing_more() {
-        let dir = tempfile::tempdir().unwrap();
-        let read = |id: u64| {
-            if id == 1 {
-                Ok(whole(b"one"))
-            } else {
-                Err(STOPPED)
-            }
+        let (_root, dir, rec) = backup();
+        let read = |id: u64| match id {
+            1 => Ok(whole(b"one")),
+            _ => Err(STOPPED),
         };
-        let got = save_attachments(PARTS, dir.path(), None, &read);
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+
         assert_eq!(got.stop, Some(STOPPED));
-        assert_eq!(got.written, [dir.path().join("1_a.jpg")]);
-        assert!(!dir.path().join("2_b.png").exists());
+        assert_eq!(got.written, [dir.join("1_a.jpg"), dir.join(PARTS)]);
+        assert!(!dir.join("2_b.png").exists());
+        let list = parts_list(&fs::read_to_string(dir.join(PARTS)).unwrap());
+        assert_eq!(list.keys().collect::<Vec<_>>(), [&1]);
     }
 
     #[test]
@@ -433,9 +602,10 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn attachment_bytes_match_the_phones_file() {
             let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
-            let dir = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let rec = Recorder::start(root.path(), "test").unwrap();
 
-            let got = mms_attachments(&serial, dir.path(), None);
+            let got = mms_attachments(&serial, &root.path().join("data/mms"), &rec, "");
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             let seed = got

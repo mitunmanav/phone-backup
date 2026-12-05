@@ -460,9 +460,12 @@ impl Attachments {
     fn new(folder: &Path, version: Option<&AsOf>) -> Self {
         let by_name = attachments(folder, version)
             .into_values()
-            .filter_map(|p| {
-                let name = plain_path(&p).file_name()?.to_string_lossy().into_owned();
-                Some((name, p))
+            .filter_map(|a| {
+                let name = plain_path(&a.at)
+                    .file_name()?
+                    .to_string_lossy()
+                    .into_owned();
+                Some((name, a.at))
             })
             .collect();
         Self {

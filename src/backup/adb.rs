@@ -977,11 +977,7 @@ fn save_personal(
         let mut saved = ok;
         if ok {
             if file == "mms.txt" {
-                let att = mms_attachments(
-                    phone.serial(),
-                    &dir.join("mms"),
-                    rec.seal_for(&dir.join("x")),
-                );
+                let att = mms_attachments(phone.serial(), &dir.join("mms"), rec, &text);
                 saved &= att.all_saved;
                 out.written.extend(att.written);
                 out.held.extend(att.held);

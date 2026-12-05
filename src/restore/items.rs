@@ -1,6 +1,7 @@
 //! The contacts, calls, events and messages a backup holds, in the shape the helper adds them,
 //! and which of them a phone already has. Nothing here talks to a phone.
 
+use crate::backup::{PARTS, parts_list};
 use crate::export::{EVENT_KEYS, mms_tables, number_key, rows};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
@@ -119,9 +120,28 @@ fn starts_with_rows_sealed(at: &Path) -> bool {
     first.0 == b"Row:"
 }
 
-/// The attachments saved in data/mms as of run `version`, by part id: the copy of each,
-/// sealed or not.
-pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, PathBuf> {
+/// One saved picture message attachment: its copy, sealed or not, and the message (id and date)
+/// it belongs to, when the backup lists that.
+pub(super) struct Attachment {
+    pub(super) at: PathBuf,
+    pub(super) of: Option<(String, String)>,
+}
+
+/// The attachments saved in data/mms as of run `version`, by part id. A backup that lists its
+/// attachments (see `PARTS`) gives only the files listed: a file left by an earlier message
+/// with the same part id never stands in for another's picture. Older backups give every file.
+pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, Attachment> {
+    let list = data_path(root, version, &format!("mms/{PARTS}")).and_then(|at| read_text(&at));
+    if let Some(list) = list {
+        return parts_list(&list)
+            .into_iter()
+            .filter_map(|(id, p)| {
+                let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
+                let of = Some((p.mid, p.date));
+                Some((id.to_string(), Attachment { at, of }))
+            })
+            .collect();
+    }
     let dir = root.join("data").join("mms");
     crate::disk::walk(&dir, |_| true)
         .files
@@ -132,7 +152,7 @@ pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String
                 None => f.path,
                 Some(v) => v.stored(root, &format!("data/mms/{}", f.rel))?,
             };
-            Some((part, at))
+            Some((part, Attachment { at, of: None }))
         })
         .collect()
 }
@@ -233,10 +253,10 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
 
 /// Picture messages from mms.txt: {"date", "msg_box", "sub", "addresses": [{"address",
 /// "type"}], "parts": [{"ct", "cl", "text", "file"}]}. "file" names the attachment in data/mms
-/// by its own (unsealed) name; a part whose file was not saved is left out. A message whose
-/// pictures, videos or other files were all left unsaved gets "lost": it cannot come back.
-/// `saved` are the attachments by part id (see `attachments`).
-pub(super) fn mms_items(saved: &HashMap<String, PathBuf>, text: &str) -> Vec<Value> {
+/// by its own (unsealed) name; a part whose file was not saved, or was saved for another message,
+/// is left out. A message whose pictures, videos or other files were all left unsaved gets
+/// "lost": it cannot come back. `saved` are the attachments by part id (see `attachments`).
+pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<Value> {
     let Some((list, parts, addresses)) = mms_tables(text) else {
         return Vec::new();
     };
@@ -268,7 +288,11 @@ pub(super) fn mms_items(saved: &HashMap<String, PathBuf>, text: &str) -> Vec<Val
                     let mut part = json!({"ct": p[2], "cl": p[3], "text": p[4]});
                     if !["text/plain", "application/smil"].contains(&p[2].as_str()) {
                         media += 1;
-                        let file = plain_path(saved.get(&p[0])?);
+                        let file = saved.get(&p[0]).filter(|a| {
+                            a.of.as_ref()
+                                .is_none_or(|(mid, date)| *mid == p[1] && *date == m[1])
+                        })?;
+                        let file = plain_path(&file.at);
                         part["file"] = file.file_name()?.to_string_lossy().into_owned().into();
                         kept_media += 1;
                     }
@@ -809,9 +833,39 @@ mod tests {
 
     #[test]
     fn a_sealed_attachment_goes_by_its_own_name() {
-        let saved = HashMap::from([("12".to_string(), PathBuf::from("data/mms/12_a.jpg.pbenc"))]);
+        let at = PathBuf::from("data/mms/12_a.jpg.pbenc");
+        let saved = HashMap::from([("12".to_string(), Attachment { at, of: None })]);
+
         let items = mms_items(&saved, MMS);
+
         assert_eq!(items[0]["parts"][2]["file"], "12_a.jpg");
+    }
+
+    #[test]
+    fn restore_uses_the_attachment_of_the_current_message() {
+        let dir = backup(&[
+            ("mms.txt", MMS),
+            ("mms/parts.txt", "12\t4\t100\t3\t12_a.jpg\n"),
+        ]);
+        fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
+        fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
+
+        let items = saved_items(dir.path(), None, "mms").unwrap();
+
+        assert_eq!(items[0]["parts"][2]["file"], "12_a.jpg");
+    }
+
+    #[test]
+    fn an_attachment_listed_for_another_message_is_left_out() {
+        let dir = backup(&[
+            ("mms.txt", MMS),
+            ("mms/parts.txt", "12\t7\t50\t3\t12_old.png\n"),
+        ]);
+        fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
+
+        let items = saved_items(dir.path(), None, "mms").unwrap();
+
+        assert_eq!(items[0]["lost"], true);
     }
 }
 
