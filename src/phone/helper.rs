@@ -906,6 +906,21 @@ mod tests {
             assert!(!forwards.contains(&format!("tcp:{port} ")), "{forwards}");
         }
 
+        /// Turns the phone's calendar off for a moment, then on again.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_disabled_calendar_provider_is_an_error_not_an_empty_calendar() {
+            let serial = serial();
+            let calendar = "com.android.providers.calendar";
+            let helper = start(&serial).unwrap();
+            shell(&serial, &format!("pm disable-user --user 0 {calendar}"));
+
+            let listed = helper.items("calendar");
+
+            shell(&serial, &format!("pm enable {calendar}"));
+            assert_eq!(listed, Err(Failure::Failed("query_failed".into())));
+        }
+
         /// What the helper reads must match what the old method reads, where a phone allows both.
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]

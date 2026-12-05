@@ -224,7 +224,7 @@ class BridgeService : Service() {
 
     private fun list(id: Any?, uri: Uri, columns: Array<String>, writer: BufferedWriter) {
         var count = 0
-        contentResolver.query(uri, columns, null, null, null)?.use { rows ->
+        rowsOf(uri, columns).use { rows ->
             while (rows.moveToNext()) {
                 val item = JSONObject()
                 for (column in 0 until rows.columnCount) {
@@ -248,7 +248,7 @@ class BridgeService : Service() {
      */
     private fun listMms(id: Any?, writer: BufferedWriter) {
         var count = 0
-        contentResolver.query(Telephony.Mms.CONTENT_URI, arrayOf("_id", "date", "msg_box", "sub"), null, null, null)?.use { rows ->
+        rowsOf(Telephony.Mms.CONTENT_URI, arrayOf("_id", "date", "msg_box", "sub")).use { rows ->
             while (rows.moveToNext()) {
                 val mid = rows.getString(0)
                 val item = JSONObject()
@@ -264,9 +264,17 @@ class BridgeService : Service() {
         writer.send(JSONObject().put("id", id).put("end", true).put("count", count))
     }
 
+    /**
+     * The rows at `uri`. A provider that gives no rows at all (one that is missing or disabled)
+     * throws, so the request fails with `query_failed` and is never read as "nothing there".
+     */
+    private fun rowsOf(uri: Uri, columns: Array<String>): Cursor =
+        contentResolver.query(uri, columns, null, null, null)
+            ?: throw IllegalStateException("no answer from $uri")
+
     /** The text `columns` of every row at `uri`, as a list of objects. */
     private fun table(uri: Uri, columns: Array<String>) = JSONArray().apply {
-        contentResolver.query(uri, columns, null, null, null)?.use { rows ->
+        rowsOf(uri, columns).use { rows ->
             while (rows.moveToNext()) {
                 val row = JSONObject()
                 for (column in columns.indices) {
