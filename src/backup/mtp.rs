@@ -13,7 +13,7 @@ use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::phone::{DISCONNECTED, is_phone};
+use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage};
 use std::collections::{BTreeMap, HashSet};
@@ -69,8 +69,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let devices = MtpDevice::list_devices().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
-    // shortcut: the first phone found; choosing between two phones in File transfer mode needs a choice in the app.
-    let found = first_phone(&devices, |d| d.vendor_id).ok_or(NO_PHONE)?;
+    let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)
         .await
         .map_err(phone)?;
@@ -174,9 +173,15 @@ fn lost(e: &mtp_rs::Error) -> bool {
     )
 }
 
-/// The first device whose maker (`vendor`) may make phones.
-fn first_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Option<&T> {
-    devices.iter().find(|d| is_phone(vendor(d)))
+/// The one device whose maker (`vendor`) may make phones. Err when there is none, or more than
+/// one: two phones in File transfer mode cannot be told apart, so neither is guessed.
+fn only_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Result<&T, &'static str> {
+    let mut phones = devices.iter().filter(|d| is_phone(vendor(d)));
+    match (phones.next(), phones.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(NO_PHONE),
+        (Some(_), Some(_)) => Err(TWO_MTP),
+    }
 }
 
 /// Walks every storage of the phone and copies the picked files that changed.
@@ -611,18 +616,32 @@ mod tests {
         assert!(!disk.files.contains_key(&partial));
     }
 
+    const CANON: u16 = 0x04a9;
+    const SAMSUNG: u16 = 0x04e8;
+
     #[test]
-    fn opens_the_first_phone_and_never_a_camera() {
-        let canon = 0x04a9;
-        let samsung = 0x04e8;
-        let devices = [
-            (canon, "camera"),
-            (samsung, "phone"),
-            (samsung, "second phone"),
-        ];
-        let found = first_phone(&devices, |d| d.0);
-        assert_eq!(found.map(|d| d.1), Some("phone"));
-        assert!(first_phone(&devices[..1], |d| d.0).is_none());
+    fn two_phones_in_file_transfer_mode_are_refused_not_guessed() {
+        let devices = [(SAMSUNG, "phone"), (SAMSUNG, "second phone")];
+
+        let found = only_phone(&devices, |d| d.0);
+
+        assert_eq!(found.err(), Some(TWO_MTP));
+    }
+
+    #[test]
+    fn a_camera_beside_one_phone_is_still_ignored() {
+        let devices = [(CANON, "camera"), (SAMSUNG, "phone")];
+
+        let found = only_phone(&devices, |d| d.0);
+
+        assert_eq!(found.map(|d| d.1), Ok("phone"));
+    }
+
+    #[test]
+    fn a_camera_alone_is_no_phone() {
+        let devices = [(CANON, "camera")];
+
+        assert_eq!(only_phone(&devices, |d| d.0).err(), Some(NO_PHONE));
     }
 
     #[test]

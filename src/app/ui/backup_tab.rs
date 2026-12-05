@@ -475,6 +475,10 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
+            (_, Some(_)) if self.two_in_file_transfer() => (
+                "Two phones in File transfer mode".to_string(),
+                "Unplug one, or turn on USB debugging on it".to_string(),
+            ),
             (_, Some(name)) => (name, "File transfer mode".to_string()),
             _ if phase == Phase::Running => ("Your phone".to_string(), String::new()),
             _ if self.phones.is_none() => ("Looking for your phone".to_string(), String::new()),

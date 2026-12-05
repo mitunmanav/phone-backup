@@ -57,6 +57,12 @@ impl App {
         (adb, mtp)
     }
 
+    /// True when more than one phone is in File transfer mode: a backup refuses to guess one.
+    pub(crate) fn two_in_file_transfer(&self) -> bool {
+        let mtp = self.phones.iter().flatten();
+        mtp.filter(|p| matches!(p, Phone::Mtp { .. })).count() > 1
+    }
+
     /// The icon for the ADB device with this serial (a phone unless it is a TV or a watch) and its
     /// size at a phone's `size`: wider glyphs shrink to the phone's width, which layouts assume.
     pub(crate) fn device_icon(&self, serial: Option<&str>, size: f32) -> (&'static str, f32) {
@@ -247,5 +253,30 @@ impl App {
                 }
             });
         steps(ui, t, BRANDS[self.brand].1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(phones: Vec<Phone>) -> App {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.phones = Some(phones);
+        app
+    }
+
+    #[test]
+    fn two_phones_in_file_transfer_mode_are_seen_as_two() {
+        let mtp = |name: &str| Phone::Mtp { name: name.into() };
+
+        let two = app_with(vec![mtp("A"), mtp("B")]);
+        let one = app_with(vec![mtp("A")]);
+
+        assert!(two.two_in_file_transfer());
+        assert!(!one.two_in_file_transfer());
     }
 }

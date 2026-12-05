@@ -14,7 +14,7 @@ pub use adb::{
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use device::{AdbDevice, Device, Each};
-pub use devices::detect;
+pub use devices::{TWO_MTP, detect};
 pub(crate) use devices::{is_phone, is_wifi};
 pub use helper::HOLDS_MESSAGES_ROLE;
 pub use setup::{check_update, explorer, get_adb, windows_tool};

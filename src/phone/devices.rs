@@ -66,6 +66,10 @@ pub fn detect() -> Vec<Phone> {
     }
 }
 
+/// Said when more than one phone is in File transfer mode: the list cannot tell which is which,
+/// so the app never guesses one.
+pub const TWO_MTP: &str = "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it, then press Try again.";
+
 /// Answers that change slowly, kept for a while so the phone list, which looks every 2 seconds,
 /// does not start a program on the phone or computer each time.
 pub(crate) struct Kept<T> {
