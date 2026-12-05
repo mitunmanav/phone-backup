@@ -2,7 +2,7 @@
 
 use crate::backup::{
     CHECKSUMS, DAMAGED_SUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
-    load_sum_file, load_sums, rel, sums_lost, unhashed, update_sums,
+    load_sum_file, load_sums, rel, sha256, sums_lost, unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
@@ -88,27 +88,44 @@ impl Side<'_> {
     }
 }
 
-/// True when `src` in `from` and `there` in `into` hold the same file. Sizes are compared
+/// How a file to merge compares with the one already at its name in the target.
+#[derive(Debug, PartialEq)]
+enum Same {
+    Yes,
+    No,
+    /// Both backups list the same sum, but the target's file no longer matches it.
+    TargetDamaged,
+}
+
+/// Whether `src` in `from` and `there` in `into` hold the same file. Sizes are compared
 /// first, then the sums both backups already list, and the bytes are read only when that
-/// cannot tell: merging the same backups again reads almost nothing.
-fn same_content(from: &Side, src: &Path, into: &Side, there: &Path) -> bool {
+/// cannot tell. When the sums agree, the target's file is read once to check it still matches
+/// its own: a copy that rotted on disk must not stand in for the good one being merged.
+fn same_content(from: &Side, src: &Path, into: &Side, there: &Path) -> Same {
     let size = |p: &Path| fs::metadata(p).ok().and_then(|m| plain_size(p, m.len()));
     match (size(src), size(there)) {
-        (Some(a), Some(b)) if a != b => return false,
+        (Some(a), Some(b)) if a != b => return Same::No,
         _ => {}
     }
     let both_plain = !is_sealed(src) && !is_sealed(there);
     match (from.sum(src), into.sum(there)) {
-        (Some(a), Some(b)) if a == b => return true,
+        (Some(a), Some(b)) if a == b => {
+            // Only the target is read: if it matches its sum it is right, whatever `src` holds.
+            return match sha256(there) {
+                Ok(now) if now == *b => Same::Yes,
+                _ => Same::TargetDamaged,
+            };
+        }
         // Sealed copies of one file differ byte for byte, so only plain sums can tell apart.
-        (Some(_), Some(_)) if both_plain => return false,
+        (Some(_), Some(_)) if both_plain => return Same::No,
         _ => {}
     }
-    if both_plain {
+    let same = if both_plain {
         same_file(src, there)
     } else {
         matches!((plain_sha256(src), plain_sha256(there)), (Ok(a), Ok(b)) if a == b)
-    }
+    };
+    if same { Same::Yes } else { Same::No }
 }
 
 /// `apps/<package>` for a path inside the backup that is in an app's folder.
@@ -149,7 +166,8 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
         let same = same_names
             && theirs.iter().all(|f| {
                 let target = into.root.join(plain_path(Path::new(&f.rel)));
-                stored(&target).is_some_and(|there| same_content(from, &f.path, into, &there))
+                stored(&target)
+                    .is_some_and(|there| same_content(from, &f.path, into, &there) == Same::Yes)
             });
         if !same {
             differ.insert(app.to_string());
@@ -222,6 +240,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     );
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
+    let mut damaged_targets = 0;
     let mut kept_names = Vec::new();
     let mut targets = Vec::new();
     // Copied files get sums whichever way the merge ends.
@@ -253,8 +272,10 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             let Some(there) = stored(&target) else {
                 break true;
             };
-            if same_content(&from_side, &f.path, &into_side, &there) {
-                break false;
+            match same_content(&from_side, &f.path, &into_side, &there) {
+                Same::Yes => break false,
+                Same::TargetDamaged => damaged_targets += 1,
+                Same::No => {}
             }
             k += 1;
             let stem = first.file_stem().unwrap_or_default().to_string_lossy();
@@ -331,6 +352,23 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             } else {
                 "they were"
             }
+        );
+    }
+    if damaged_targets > 0 {
+        msg += &format!(
+            " {} in this backup no longer matched {}; the good {} added beside {}.",
+            files(damaged_targets),
+            if damaged_targets == 1 {
+                "its checksum"
+            } else {
+                "their checksums"
+            },
+            if damaged_targets == 1 {
+                "copy was"
+            } else {
+                "copies were"
+            },
+            if damaged_targets == 1 { "it" } else { "them" }
         );
     }
     if data_renamed > 0 {
@@ -544,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn files_listed_with_the_same_sum_are_not_read_again() {
+    fn matching_sums_with_a_damaged_target_are_not_the_same() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
         put(&a, &[("files/x.jpg", "abc")]);
@@ -553,12 +591,21 @@ mod tests {
             let all = [side.join("files/x.jpg")];
             update_sums(side, &all, &all, &|_| {}).unwrap();
         }
-        // Same size, different bytes, but both lists say they match: the lists are trusted.
-        fs::write(b.join("files/x.jpg"), "abd").unwrap();
+        let side = |root| Side {
+            root,
+            sums: load_sums(root).unwrap(),
+        };
+        let (from, into) = (side(&a), side(&b));
+        let (src, there) = (a.join("files/x.jpg"), b.join("files/x.jpg"));
+        assert_eq!(same_content(&from, &src, &into, &there), Same::Yes);
 
-        let msg = merge_backups(&a, &b, &|_| {}).unwrap();
+        // Same size, other bytes: both lists still agree, but the target no longer matches.
+        fs::write(&there, "abd").unwrap();
 
-        assert!(msg.starts_with("Copied 0 files. 1 file was"), "{msg}");
+        assert_eq!(
+            same_content(&from, &src, &into, &there),
+            Same::TargetDamaged
+        );
     }
 
     #[test]

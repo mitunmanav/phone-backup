@@ -142,6 +142,37 @@ fn a_file_damaged_before_archiving_is_listed_by_verify_after_opening() {
 }
 
 #[test]
+fn a_damaged_file_in_the_target_gets_the_good_copy_beside_it() {
+    let dir = folder();
+    let (a, b) = (dir.path().join("A_1"), dir.path().join("B_2"));
+    backup(&a, &[("files/DCIM/a.jpg", "photo")]);
+    backup(&b, &[("files/DCIM/a.jpg", "photo")]);
+    // B's copy rots on disk: same size, other bytes, its checksum unchanged.
+    fs::write(b.join("files/DCIM/a.jpg"), "phot0").unwrap();
+
+    let said = merge_backups(&a, &b, &|_| {}).unwrap();
+
+    assert!(
+        said.contains(
+            "1 file in this backup no longer matched its checksum; the good copy was added beside it."
+        ),
+        "{said}"
+    );
+    assert_eq!(
+        fs::read_to_string(b.join("files/DCIM/a (2).jpg")).unwrap(),
+        "photo"
+    );
+    // The damaged copy is left as it is, and Verify still lists it.
+    assert_eq!(
+        fs::read_to_string(b.join("files/DCIM/a.jpg")).unwrap(),
+        "phot0"
+    );
+    let found = verify(&b, &|_| {}).unwrap_err();
+    assert!(found.contains("files/DCIM/a.jpg"), "{found}");
+    assert!(!found.contains("a (2).jpg"), "{found}");
+}
+
+#[test]
 fn deleting_a_folder_that_only_looks_like_a_backup_is_refused() {
     let dir = folder();
     let mine = dir.path().join("My projects");
