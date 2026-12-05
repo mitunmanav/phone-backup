@@ -1,7 +1,7 @@
 //! The contacts, calls, events and messages a backup holds, in the shape the helper adds them,
 //! and which of them a phone already has. Nothing here talks to a phone.
 
-use crate::backup::{PARTS, parts_list};
+use crate::backup::{SavedFile, saved_attachments};
 use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, rows};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
@@ -120,41 +120,9 @@ fn starts_with_rows_sealed(at: &Path) -> bool {
     first.0 == b"Row:"
 }
 
-/// One saved picture message attachment: its copy, sealed or not, and the message (id and date)
-/// it belongs to, when the backup lists that.
-pub(super) struct Attachment {
-    pub(super) at: PathBuf,
-    pub(super) of: Option<(String, String)>,
-}
-
-/// The attachments saved in data/mms as of run `version`, by part id. A backup that lists its
-/// attachments (see `PARTS`) gives only the files listed: a file left by an earlier message
-/// with the same part id never stands in for another's picture. Older backups give every file.
-pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, Attachment> {
-    let list = data_path(root, version, &format!("mms/{PARTS}")).and_then(|at| read_text(&at));
-    if let Some(list) = list {
-        return parts_list(&list)
-            .into_iter()
-            .filter_map(|(id, p)| {
-                let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
-                let of = Some((p.mid, p.date));
-                Some((id.to_string(), Attachment { at, of }))
-            })
-            .collect();
-    }
-    let dir = root.join("data").join("mms");
-    crate::disk::walk(&dir, |_| true)
-        .files
-        .into_iter()
-        .filter_map(|f| {
-            let part = f.rel.split_once('_')?.0.to_string();
-            let at = match version {
-                None => f.path,
-                Some(v) => v.stored(root, &format!("data/mms/{}", f.rel))?,
-            };
-            Some((part, Attachment { at, of: None }))
-        })
-        .collect()
+/// The attachments saved in data/mms as of run `version`, by part id (see `saved_attachments`).
+pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, SavedFile> {
+    saved_attachments(root, version).0
 }
 
 /// Leaves out events the phone deleted or cancelled, and the single changed or cancelled
@@ -257,7 +225,7 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
 /// is left out and named in "unsaved" ({"ct", "cl"}), so the message still matches itself on
 /// the phone. A message whose pictures, videos or other files were all left unsaved gets
 /// "lost": it cannot come back. `saved` are the attachments by part id (see `attachments`).
-pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<Value> {
+pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<Value> {
     let Some((list, parts, addresses)) = mms_tables(text) else {
         return Vec::new();
     };
@@ -292,10 +260,7 @@ pub(super) fn mms_items(saved: &HashMap<String, Attachment>, text: &str) -> Vec<
                         media += 1;
                         let name = saved
                             .get(&p[0])
-                            .filter(|a| {
-                                a.of.as_ref()
-                                    .is_none_or(|(mid, date)| *mid == p[1] && *date == m[1])
-                            })
+                            .filter(|a| a.fits(&p[0], &p[1], &m[1], &p[3]))
                             .and_then(|a| Some(plain_path(&a.at).file_name()?.to_owned()));
                         let Some(name) = name else {
                             unsaved.push(json!({"ct": p[2], "cl": p[3]}));
@@ -979,7 +944,7 @@ mod tests {
     #[test]
     fn a_restored_photo_message_matches_its_saved_copy() {
         let at = PathBuf::from("data/mms/12_a.jpg");
-        let files = HashMap::from([("12".to_string(), Attachment { at, of: None })]);
+        let files = HashMap::from([("12".to_string(), SavedFile { at, of: None })]);
         let saved = mms_items(&files, MMS);
         // The phone lists it as the helper put it back: without b.jpg, which was not saved.
         let on_phone = json!([{"date":"100","msg_box":"1","sub":"","addresses":[{"address":"+911","type":"137"}],
@@ -1129,7 +1094,7 @@ mod tests {
     #[test]
     fn a_sealed_attachment_goes_by_its_own_name() {
         let at = PathBuf::from("data/mms/12_a.jpg.pbenc");
-        let saved = HashMap::from([("12".to_string(), Attachment { at, of: None })]);
+        let saved = HashMap::from([("12".to_string(), SavedFile { at, of: None })]);
 
         let items = mms_items(&saved, MMS);
 

@@ -3,7 +3,7 @@
 use super::calendar::{Event, events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
-use super::text::{Message, calls, messages, mms_files, mms_tables, names, number_key, people};
+use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
 use super::time::{utc, when};
 use crate::library;
 use std::collections::{BTreeMap, HashMap};
@@ -52,7 +52,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
         .into_iter()
         .map(|m| (number_key(&m.1), m, Vec::new()))
         .chain(
-            picture_messages(root, &read("mms.txt")?, &names)
+            picture_messages(root, version.as_ref(), &read("mms.txt")?, &names)
                 .into_iter()
                 .map(|(m, files)| (number_key(&m.1), m, files)),
         )
@@ -129,17 +129,21 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
     })
 }
 
-/// Picture messages from mms.txt, which holds three lists. Attachments are saved as
-/// `data/mms/<part id>_<name>`; backups from before part ids were saved give names without files.
+/// Picture messages from mms.txt, which holds three lists, as of run `version` (None: the
+/// latest). Attachments are saved as `data/mms/<part id>_<name>`; backups from before part ids
+/// were saved give names without files. In a backup that lists its attachments, a file saved
+/// for another message is never shown as this one's: the attachment's name then says it was
+/// not saved.
 pub(crate) fn picture_messages(
     root: &Path,
+    version: Option<&library::AsOf>,
     text: &str,
     names: &BTreeMap<String, String>,
 ) -> Vec<(Message, Files)> {
     let Some((list, part_rows, address_rows)) = mms_tables(text) else {
         return Vec::new();
     };
-    let saved = mms_files(root);
+    let (saved, listed) = crate::backup::saved_attachments(root, version);
 
     // Parts and addresses by message, so each message finds its own at once.
     let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
@@ -172,7 +176,14 @@ pub(crate) fn picture_messages(
                 .filter(|p| !["", "text/plain", "application/smil"].contains(&p[2].as_str()))
                 .map(|p| {
                     let name = if p[3].is_empty() { "Attachment" } else { &p[3] };
-                    (name.to_string(), saved.get(&p[0]).cloned())
+                    let file = saved
+                        .get(&p[0])
+                        .filter(|f| f.fits(&p[0], &p[1], &m[1], &p[3]))
+                        .map(|f| f.at.clone());
+                    match file {
+                        None if listed => (format!("{name} (not saved)"), None),
+                        file => (name.to_string(), file),
+                    }
                 })
                 .collect();
             // Address type 137 is the sender, 151 a recipient; "No result found." can follow it.

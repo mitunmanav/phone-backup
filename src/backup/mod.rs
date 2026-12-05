@@ -18,7 +18,7 @@ pub use checksums::{
     CHECKSUMS, DAMAGED_SUMS, RENAMED, load_renamed, load_sums, read_sums, rel, sha256,
     sha256_bytes, unhashed, update_sums, verify, write_sums,
 };
-pub(crate) use data::{PARTS, parts_list};
+pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;
 pub use report::{

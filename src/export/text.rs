@@ -1,8 +1,6 @@
 //! Reading the text the phone's `content query` gives: rows, contacts, calls and messages.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
 
 /// mms.txt as its three lists: messages (_id, date, msg_box, sub), parts (_id, mid, ct, cl,
 /// text; _id is "" in backups from before it was saved) and addresses (msg_id, address, type).
@@ -30,19 +28,6 @@ pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
         part_rows,
         address_rows,
     ))
-}
-
-/// The attachments saved in data/mms, by part id.
-pub(crate) fn mms_files(root: &Path) -> HashMap<String, PathBuf> {
-    fs::read_dir(root.join("data").join("mms"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            Some((name.split_once('_')?.0.to_string(), e.path()))
-        })
-        .collect()
 }
 
 /// `content query` output as one list of values per row, in `keys` order. "Row: 0 a=1, b=x, y"

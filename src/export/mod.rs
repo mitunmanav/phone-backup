@@ -100,7 +100,7 @@ fn export_until(
     let calls = calls(calls_txt.as_deref().unwrap_or_default(), &names);
     let mut messages = messages(sms_txt.as_deref().unwrap_or_default(), &names);
     // Picture and group messages, with each attachment named in brackets; the files are in data/mms.
-    let pictures = picture_messages(root, mms_txt.as_deref().unwrap_or_default(), &names);
+    let pictures = picture_messages(root, None, mms_txt.as_deref().unwrap_or_default(), &names);
     messages.extend(
         pictures
             .into_iter()

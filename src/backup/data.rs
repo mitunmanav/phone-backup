@@ -3,7 +3,7 @@
 use crate::backup::adb::{complete, ended, listed};
 use crate::disk::{Staged, safe_name};
 use crate::export::mms_tables;
-use crate::library::Recorder;
+use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::{adb, interrupted, run, shell};
 use crate::store::{plain_size, read_text};
@@ -128,6 +128,65 @@ pub(crate) fn parts_list(text: &str) -> BTreeMap<u64, SavedPart> {
             f.next().is_none().then_some((id, part))
         })
         .collect()
+}
+
+/// One saved picture message attachment of a backup, as of a run: its copy, sealed or not, and
+/// what [`PARTS`] says it was saved for, in a backup that lists its attachments.
+pub(crate) struct SavedFile {
+    pub(crate) at: PathBuf,
+    pub(crate) of: Option<SavedPart>,
+}
+
+impl SavedFile {
+    /// True when this file was saved for part `id`, named `name`, of message `mid` from `date`.
+    /// Always true in a backup that does not list its attachments: there the part id is all
+    /// there is to go by.
+    pub(crate) fn fits(&self, id: &str, mid: &str, date: &str, name: &str) -> bool {
+        let Some(of) = &self.of else {
+            return true;
+        };
+        // The backup names a part without a name "part"; its text gives such a name as empty.
+        let named = |n: &str| of.file == safe_name(&format!("{id}_{n}"));
+        let name = name.trim();
+        of.mid == mid && of.date == date && (named(name) || name.is_empty() && named("part"))
+    }
+}
+
+/// The picture message attachments saved in `data/mms` as of run `version` (None: the latest),
+/// by part id, and whether the backup lists them (see [`PARTS`]). A listed backup gives only the
+/// files listed whose size still matches, so a file left by an earlier message with the same
+/// part id never stands in for another's picture; older backups give every file.
+pub(crate) fn saved_attachments(
+    root: &Path,
+    version: Option<&AsOf>,
+) -> (HashMap<String, SavedFile>, bool) {
+    let list = file_in(root, version, &format!("data/mms/{PARTS}")).and_then(|at| read_text(&at));
+    if let Some(list) = list {
+        let files = parts_list(&list)
+            .into_iter()
+            .filter_map(|(id, p)| {
+                let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
+                let len = fs::metadata(&at).ok()?.len();
+                (plain_size(&at, len) == Some(p.size)).then_some(())?;
+                Some((id.to_string(), SavedFile { at, of: Some(p) }))
+            })
+            .collect();
+        return (files, true);
+    }
+    let dir = root.join("data").join("mms");
+    let files = crate::disk::walk(&dir, |_| true)
+        .files
+        .into_iter()
+        .filter_map(|f| {
+            let part = f.rel.split_once('_')?.0.to_string();
+            let at = match version {
+                None => f.path,
+                Some(v) => v.stored(root, &format!("data/mms/{}", f.rel))?,
+            };
+            Some((part, SavedFile { at, of: None }))
+        })
+        .collect();
+    (files, false)
 }
 
 /// [`PARTS`] as text.
@@ -453,6 +512,55 @@ mod tests {
             (list[&1].mid.as_str(), list[&1].date.as_str()),
             ("9", "200")
         );
+    }
+
+    #[test]
+    fn a_listed_file_fits_only_its_own_message() {
+        let file = SavedFile {
+            at: PathBuf::from("1_a.jpg"),
+            of: parts_list("1\t4\t100\t3\t1_a.jpg\n").remove(&1),
+        };
+
+        let fits = [
+            ("4", "100", "a.jpg"),
+            ("9", "100", "a.jpg"),
+            ("4", "200", "a.jpg"),
+            ("4", "100", "b.jpg"),
+        ]
+        .map(|(mid, date, name)| file.fits("1", mid, date, name));
+
+        assert_eq!(fits, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_listed_file_whose_size_changed_is_left_out() {
+        let (root, dir, _rec) = backup();
+        saved_before(&dir, "photo", "4", "100");
+        fs::write(dir.join("1_a.jpg"), "cut").unwrap();
+
+        let (files, listed) = saved_attachments(root.path(), None);
+
+        assert_eq!((files.len(), listed), (0, true));
+    }
+
+    #[test]
+    fn an_older_version_gives_the_attachment_listed_then() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data").join("mms");
+        fs::create_dir_all(&dir).unwrap();
+        saved_before(&dir, "old photo", "4", "100");
+        Recorder::named(root.path(), "r1", 1).finish();
+        let rec = Recorder::named(root.path(), "r2", 2);
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+        rec.finish();
+        let first = crate::library::as_of(root.path(), "r1").unwrap();
+
+        let (files, _) = saved_attachments(root.path(), Some(&first));
+
+        let file = &files["1"];
+        assert!(file.fits("1", "4", "100", "a.jpg"));
+        assert_eq!(fs::read(&file.at).unwrap(), b"old photo");
     }
 
     #[test]

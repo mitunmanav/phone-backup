@@ -393,3 +393,50 @@ fn picture_messages_from_before_part_ids_were_saved_still_read() {
         [("pic.jpg".to_string(), None)]
     );
 }
+
+const ONE_PICTURE: &str = "Row: 0 _id=1, date=1000, msg_box=1, sub=NULL\n\
+                           \nParts:\n\
+                           Row: 0 _id=9, mid=1, ct=image/jpeg, cl=pic.jpg, text=NULL\n\
+                           \nAddresses:\n\
+                           Row: 0 msg_id=1, address=+919876543210, type=137\n";
+
+#[test]
+fn an_attachment_listed_for_its_message_is_shown() {
+    let root = folder();
+    put(
+        root.path(),
+        &[
+            ("data/mms/9_pic.jpg", "x"),
+            ("data/mms/parts.txt", "9\t1\t1000\t1\t9_pic.jpg\n"),
+            ("data/mms.txt", ONE_PICTURE),
+        ],
+    );
+
+    let b = book_as_of(root.path(), None).unwrap();
+
+    let file = &b.threads[0].messages[0].files[0];
+    assert!(file.1.as_ref().unwrap().ends_with("9_pic.jpg"), "{file:?}");
+}
+
+#[test]
+fn an_attachment_saved_for_another_message_is_named_as_not_saved() {
+    let root = folder();
+    put(
+        root.path(),
+        &[
+            ("data/mms/9_pic.jpg", "x"),
+            ("data/mms/parts.txt", "9\t5\t500\t1\t9_pic.jpg\n"),
+            ("data/mms.txt", ONE_PICTURE),
+        ],
+    );
+
+    let b = book_as_of(root.path(), None).unwrap();
+    export(root.path(), &|_| {}).unwrap();
+
+    assert_eq!(
+        b.threads[0].messages[0].files,
+        [("pic.jpg (not saved)".to_string(), None)]
+    );
+    let txt = read(&root.path().join(EXPORTS).join("messages.txt"));
+    assert!(txt.contains("[pic.jpg (not saved)]"), "{txt}");
+}
