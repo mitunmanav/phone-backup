@@ -32,9 +32,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # The publish step takes its own token; build scripts never see one on disk.
+          persist-credentials: false
 
       - name: Pick the next version
         id: version
@@ -56,15 +58,16 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "new=true" >> $env:GITHUB_OUTPUT
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         if: steps.version.outputs.new == 'true'
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.version.outputs.new == 'true'
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: steps.version.outputs.new == 'true'
         with:
           distribution: temurin
@@ -107,7 +110,7 @@ jobs:
       - name: Publish GitHub Release
         # Repeats the job's guard, so one mistyped line cannot publish another branch.
         if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ steps.version.outputs.version }}
           target_commitish: ${{ github.sha }}
