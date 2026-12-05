@@ -1,0 +1,73 @@
+name: Phone tests
+
+# The `cargo phone` tests against Android emulators: a new Android (API 34) and the oldest the
+# app supports (API 23, Android 6, where command lines are shorter). By hand and once a week,
+# not on every push: emulators are slow and now and then flaky. USB, MTP and Windows stay on
+# docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  phone:
+    name: Emulator API ${{ matrix.api-level }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 23]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      # The helper tests install it. Signed with the debug key, as in CI.
+      - name: Build companion app
+        run: companion/gradlew -p companion assembleRelease
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Built before the emulator starts, so its time is spent testing. Every phone test is in
+      # the library.
+      - name: Build tests
+        run: cargo test --locked --lib --no-run
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
+      # adds the emulator over TCP too, then runs `cargo phone` for the library. The MTP test is
+      # skipped: an emulator has no USB file transfer.
+      - name: Run phone tests
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          PB_E2E_SERIAL: emulator-5554
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb -s emulator-5554 wait-for-device
+            adb -s emulator-5554 shell < docs/e2e-seed.sh
+            adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
+            sleep 15
+            adb connect 127.0.0.1:5555
+            cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp::

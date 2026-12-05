@@ -72,6 +72,11 @@ Defined in `.cargo/config.toml`:
 | `cargo phone` | only `on_phone::` tests, one at a time | a phone or emulator you can wipe; set `PB_E2E_SERIAL` |
 | `cargo speed` | timing runs | best with `--release` |
 
+`cargo phone` also runs in GitHub Actions: the "Phone tests" workflow (`.github/workflows/phone.yml`),
+by hand and every Monday, on emulators with API 34 and API 23 (Android 6). It seeds them with
+`docs/e2e-seed.sh` and skips the MTP test. USB, MTP, Windows and anything that needs a tap on
+the phone stay on `docs/PHONE-CHECKLIST.md`.
+
 Conventions already used in the code:
 
 - Unit tests: `#[cfg(test)] mod tests` at the end of the file they test.
