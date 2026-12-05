@@ -34,7 +34,8 @@ content insert --uri content://com.android.contacts/data --bind raw_contact_id:i
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/email_v2 --bind data1:s:'ann@x.com'
 content delete --uri content://call_log/calls --where "name like 'E2E%'"
 content insert --uri content://call_log/calls --bind number:s:+15550100 --bind name:s:'E2E, caller' --bind date:l:1767225600000 --bind duration:i:61 --bind type:i:1
-# Junk the backup skips: a hidden cache, WhatsApp stickers and its copies of sent media.
+# Junk the backup skips: a hidden cache and WhatsApp stickers. WhatsApp's copies of sent media
+# are backed up.
 mkdir -p $B/.cache "$B/WhatsApp/Media/WhatsApp Stickers" "$B/WhatsApp/Media/WhatsApp Images/Sent"
 echo c > $B/.cache/c.bin
 echo k > "$B/WhatsApp/Media/WhatsApp Stickers/s.webp"

@@ -210,16 +210,16 @@ pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
     t
 }
 
-// Paths in the listing that are caches, trash or copies, not user data: app caches, picture
-// previews, WhatsApp stickers and the copies WhatsApp keeps of media you sent.
+// Paths in the listing that are caches or unfinished files, not user data: app caches, picture
+// previews, files still being saved and WhatsApp stickers. WhatsApp's copies of media you sent
+// are kept, as some exist nowhere else (taken inside WhatsApp, or the original was deleted), and
+// so is the phone's own trash, which still holds photos the user may want back.
 pub(crate) fn is_junk(path: &str) -> bool {
     path.contains("/.thumbnails/")
-        || path.contains("/.trashed-")
         || path.contains("/.pending-")
         || path.contains("/.cache/")
         || (path.contains("/Android/data/") && path.contains("/cache/"))
-        || (path.contains("/WhatsApp/Media/")
-            && (path.contains("/WhatsApp Stickers/") || path.contains("/Sent/")))
+        || (path.contains("/WhatsApp/Media/") && path.contains("/WhatsApp Stickers/"))
 }
 
 #[cfg(test)]
@@ -245,9 +245,19 @@ mod tests {
         assert!(is_junk("/sdcard/Movies/.cache/x.bin"));
         let wa = "/sdcard/Android/media/com.whatsapp/WhatsApp/Media";
         assert!(is_junk(&format!("{wa}/WhatsApp Stickers/s.webp")));
-        assert!(is_junk(&format!("{wa}/WhatsApp Images/Sent/IMG-1.jpg")));
         assert!(!is_junk(&format!("{wa}/WhatsApp Images/IMG-2.jpg")));
         assert!(!is_junk("/sdcard/Documents/Sent/letter.pdf"));
+        assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
+    }
+
+    #[test]
+    fn whatsapp_sent_media_is_backed_up() {
+        let wa = "/sdcard/Android/media/com.whatsapp/WhatsApp/Media";
+        assert!(!is_junk(&format!("{wa}/WhatsApp Images/Sent/IMG-1.jpg")));
+        assert!(!is_junk(&format!("{wa}/WhatsApp Video/Sent/VID-1.mp4")));
+        assert!(!is_junk(
+            "/sdcard/DCIM/Camera/.trashed-1700000000-IMG_2.jpg"
+        ));
     }
 
     #[test]

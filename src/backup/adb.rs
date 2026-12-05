@@ -1731,7 +1731,7 @@ mod tests {
             assert_eq!(said.files[0].1.as_deref(), Some(pic.path().as_path()));
             let wa = e2e.join("WhatsApp/Media/WhatsApp Images");
             assert!(wa.join("IMG-received.jpg").exists());
-            assert!(!wa.join("Sent").exists() && !e2e.join(".cache").exists());
+            assert!(wa.join("Sent/IMG-sent.jpg").exists() && !e2e.join(".cache").exists());
             assert!(!e2e.join("WhatsApp/Media/WhatsApp Stickers").exists());
 
             let sums = fs::read_to_string(first.root.join(CHECKSUMS)).unwrap();
