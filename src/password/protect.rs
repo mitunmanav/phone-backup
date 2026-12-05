@@ -645,6 +645,9 @@ mod tests {
         fs::remove_file(root.join("history/r2/run.json")).unwrap();
         fs::create_dir(root.join("history/r2/run.json")).unwrap();
         fs::write(root.join("history/r2/run.json/x"), "").unwrap();
+        // Its log names a file it added, whose name the change must update in its record.
+        let added = r#"{"added": {"path": "data/sms.txt", "size": 3}}"#;
+        fs::write(root.join("history/r2/run.log"), format!("{added}\n")).unwrap();
         // The run with no readable run.json still lists its copy, so it is renamed.
         let r2 = runs(root).into_iter().find(|r| r.name == "r2").unwrap();
         assert_eq!(r2.replaced[0].path, "data/sms.txt");

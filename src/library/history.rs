@@ -26,6 +26,10 @@ pub(super) const RUN: &str = "run.json";
 /// `run.json` loses none. Removed once `run.json` holds it all.
 const LOG: &str = "run.log";
 
+/// The `run.json` that could not be read, kept as it was before its run's record is written
+/// again, so what it held is never lost to a guess.
+const DAMAGED_RUN: &str = "run.json.damaged";
+
 /// A file a run replaced: its path inside the backup, and the size and SHA-256 of the copy
 /// that was replaced, which now lives in the run's history folder.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +66,9 @@ pub struct Run {
     /// Entries of `run.json` left out because their path is missing or leads outside the
     /// backup. The app never writes such an entry; one there was changed by hand or damaged.
     pub bad_paths: usize,
+    /// Its `run.json` is there but could not be read: what is shown is rebuilt from the run's
+    /// folder, and the original is kept as `run.json.damaged` before it is ever written again.
+    pub damaged: bool,
 }
 
 impl Run {
@@ -128,6 +135,9 @@ impl Run {
     /// is left out and counted in `bad_paths`, so nothing reads or hashes a file elsewhere.
     fn from_json(name: &str, text: &str) -> Option<Run> {
         let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        if !v.is_object() {
+            return None;
+        }
         let bad = Cell::new(0);
         let safe = |p: Option<&str>| match p {
             Some(p) if inside(p) => Some(p.to_string()),
@@ -164,6 +174,7 @@ impl Run {
                 .filter_map(|e| safe(e.as_str()))
                 .collect(),
             bad_paths: 0,
+            damaged: false,
         };
         run.bad_paths = bad.get();
         Some(run)
@@ -184,22 +195,54 @@ pub fn runs(root: &Path) -> Vec<Run> {
     runs
 }
 
+/// As [`runs`], but Err when the backup's history folder is there and cannot be read: then
+/// every older version would look gone, and a restore or a tidy-up must not act on that.
+pub(crate) fn try_runs(root: &Path) -> Result<Vec<Run>, String> {
+    let history = root.join(HISTORY);
+    let unreadable = |e: std::io::Error| {
+        format!(
+            "The older versions of this backup could not be read ({e}). Check the drive, then try again."
+        )
+    };
+    let entries = match fs::read_dir(&history) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        found => found.map_err(unreadable)?,
+    };
+    let mut runs = Vec::new();
+    for e in entries {
+        let e = e.map_err(unreadable)?;
+        if e.file_type().map_err(unreadable)?.is_dir() {
+            runs.push(read_run(
+                e.file_name().to_string_lossy().into_owned(),
+                &e.path(),
+            ));
+        }
+    }
+    in_order(&mut runs);
+    Ok(runs)
+}
+
 /// One run from its folder: `run.json`, with what its `run.log` adds, and every copy in the
 /// folder that neither lists counted as replaced, its checksum unknown. A run stopped by a
 /// crash or a power cut so still links each copy it kept to its version.
 fn read_run(name: String, dir: &Path) -> Run {
-    let mut run = fs::read_to_string(dir.join(RUN))
-        .ok()
-        .and_then(|t| Run::from_json(&name, &t))
-        .unwrap_or_else(|| Run {
-            when: fs::metadata(dir)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64),
-            name,
-            ..Run::default()
-        });
+    let rebuilt = |damaged| Run {
+        when: fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64),
+        name: name.clone(),
+        damaged,
+        ..Run::default()
+    };
+    // Only a run that never saved its record is rebuilt quietly; one whose record is there but
+    // does not read is marked, so it is never written over unseen.
+    let mut run = match fs::read_to_string(dir.join(RUN)) {
+        Ok(text) => Run::from_json(&name, &text).unwrap_or_else(|| rebuilt(true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => rebuilt(false),
+        Err(_) => rebuilt(true),
+    };
     add_logged(&mut run, dir);
     let listed: HashSet<String> = run
         .replaced
@@ -273,7 +316,7 @@ fn kept_in(dir: &Path) -> Vec<(String, u64)> {
     walk(dir, |_| false)
         .files
         .into_iter()
-        .filter(|f| f.rel != RUN && f.rel != LOG)
+        .filter(|f| ![RUN, LOG, DAMAGED_RUN].contains(&f.rel.as_str()))
         .map(|f| (f.rel, f.len))
         .collect()
 }
@@ -318,7 +361,7 @@ impl AsOf {
 /// The backup as it was right after run `name`. Err when no run of that name is kept: a later
 /// backup removed it, and the latest files must never stand in for it.
 pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
-    let runs = runs(root);
+    let runs = try_runs(root)?;
     let mut v = AsOf::default();
     let Some(at) = runs.iter().position(|r| r.name == name) else {
         return Err(no_longer_kept(name));
@@ -395,15 +438,26 @@ pub fn rename_in_runs(
         for r in &mut run.replaced {
             let new = name(&dir, &r.path);
             let at = dir.join(&new);
-            if let Some(sum) = fresh.get(&at) {
-                r.sum = Some(sum.clone());
-            } else if new != r.path {
-                // Never a file reached through a link: it could be anywhere on this computer.
-                r.sum = no_link_below(root, &at).then(|| sha256(&at).ok()).flatten();
+            // A copy with no sum stays without one: a fresh hash cannot prove its old content.
+            if r.sum.is_some() {
+                if let Some(sum) = fresh.get(&at) {
+                    r.sum = Some(sum.clone());
+                } else if new != r.path {
+                    // Never a file reached through a link: it could be anywhere on this computer.
+                    r.sum = no_link_below(root, &at).then(|| sha256(&at).ok()).flatten();
+                }
             }
             r.path = new;
         }
         if run != before {
+            if run.damaged {
+                fs::copy(dir.join(RUN), dir.join(DAMAGED_RUN)).map_err(|e| {
+                    format!(
+                        "Cannot keep {HISTORY}/{}/{RUN} aside before saving it again: {e}",
+                        run.name
+                    )
+                })?;
+            }
             write_whole(&dir.join(RUN), run.to_json().as_bytes())
                 .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
             // Its lines are in run.json now, under the new names.
@@ -770,7 +824,7 @@ fn prune_at(
     months: Option<u32>,
     now: i64,
 ) -> Result<usize, String> {
-    let runs = runs(root);
+    let runs = try_runs(root)?;
     let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
     let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
     let by_age = months.filter(|_| now >= newest);
@@ -1478,6 +1532,67 @@ mod tests {
 
         assert_eq!(runs(root)[1].replaced[0].sum, None);
         assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), Ok(None));
+    }
+
+    #[test]
+    fn a_damaged_run_json_is_kept_aside_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::write(
+            root.join("history/r2/run.json"),
+            "{\"seq\": 2, \"replaced\": [",
+        )
+        .unwrap();
+        let sealed = |_: &Path, p: &str| format!("{}.pbenc", plain_rel(p));
+
+        rename_in_runs(root, &sealed, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join("history/r2/run.json.damaged")).unwrap(),
+            "{\"seq\": 2, \"replaced\": ["
+        );
+    }
+
+    #[test]
+    fn renaming_never_invents_a_sum_for_an_unchecked_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("history/r1/files")).unwrap();
+        let sealed_copy = root.join("history/r1/files/a.txt.pbenc");
+        fs::write(&sealed_copy, "sealed").unwrap();
+        let sealed = |_: &Path, p: &str| format!("{}.pbenc", plain_rel(p));
+        let fresh = HashMap::from([(sealed_copy, "00".to_string())]);
+
+        rename_in_runs(root, &sealed, &fresh).unwrap();
+
+        assert_eq!(runs(root)[0].replaced[0].sum, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_history_folder_is_an_error_for_versions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        let history = root.join(HISTORY);
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&history).is_ok() {
+            fs::set_permissions(&history, fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("this user reads any folder: nothing checked");
+            return;
+        }
+
+        let found = as_of(root, "r1").map(|_| ());
+
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            found.is_err_and(
+                |e| e.starts_with("The older versions of this backup could not be read")
+            ),
+        );
     }
 
     #[test]
