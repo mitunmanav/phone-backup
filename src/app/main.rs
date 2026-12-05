@@ -54,6 +54,10 @@ fn test_run() -> bool {
 }
 
 fn main() -> eframe::Result {
+    let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
+        lifecycle::say_already_open();
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Phone Backup")

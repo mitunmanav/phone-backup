@@ -108,16 +108,19 @@ step that does not match.
     asks first, and "Close anyway" closes it.
 35. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-36. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+36. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+    the second start says Phone Backup is already open and no second window appears; after
+    Task Manager ends the first, the app starts normally.
+37. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-37. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-38. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+38. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+39. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-39. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-40. Open a big video from a locked backup on the Read page. Look for: the password is asked
+40. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+41. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-41. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+42. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-42. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-43. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+43. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+44. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

@@ -15,6 +15,110 @@ pub(crate) fn tool_can_stop(tool: &str) -> bool {
     matches!(tool, "dupes" | "heic" | "zip")
 }
 
+/// The name that lets only one Phone Backup window run at a time.
+pub(crate) const ONE_WINDOW: &str = "PhoneBackup-one-window";
+
+/// What a second window says before it closes.
+pub(crate) const ALREADY_OPEN: &str = "Phone Backup is already open. Only one window can run at a time, so two never change the same backup at once: use the window that is open.";
+
+/// Held while this window runs. Two windows on one backup would undo each other's work: each
+/// removes the other's half-copied files and rewrites its checksum list. The operating system
+/// lets go of it when the process ends however it ends, so a crash never leaves it held.
+pub(crate) struct OneWindow {
+    #[cfg(windows)]
+    held: Option<windows_sys::Win32::Foundation::HANDLE>,
+    /// Kept open only to hold its lock.
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    held: Option<fs::File>,
+}
+
+impl OneWindow {
+    /// Claims `name` for this process. None when another running window holds it. When the
+    /// system cannot tell, the window runs anyway: refusing to start would help no one.
+    #[cfg(windows)]
+    pub(crate) fn claim(name: &str) -> Option<OneWindow> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
+        };
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        // Per signed-in user: another user's window cannot be reached to switch to.
+        let wide: Vec<u16> = format!("Local\\{name}").encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` ends with a NUL and outlives the call; no attributes are passed.
+        let (handle, error) = unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            (handle, GetLastError())
+        };
+        if handle.is_null() {
+            // Made by a window running with other rights: it is there all the same.
+            return (error != ERROR_ACCESS_DENIED).then_some(OneWindow { held: None });
+        }
+        if error == ERROR_ALREADY_EXISTS {
+            // SAFETY: the handle was just opened here and is closed once.
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(OneWindow { held: Some(handle) })
+    }
+
+    /// Claims `name` for this process. None when another running window holds it. When the
+    /// system cannot tell, the window runs anyway: refusing to start would help no one.
+    #[cfg(not(windows))]
+    pub(crate) fn claim(name: &str) -> Option<OneWindow> {
+        let path = env::temp_dir().join(format!("{name}.lock"));
+        let Ok(file) = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+        else {
+            return Some(OneWindow { held: None });
+        };
+        match file.try_lock() {
+            Ok(()) => Some(OneWindow { held: Some(file) }),
+            Err(fs::TryLockError::WouldBlock) => None,
+            Err(fs::TryLockError::Error(_)) => Some(OneWindow { held: None }),
+        }
+    }
+
+    /// True when this window holds the claim, not only runs because the system could not tell.
+    #[cfg(test)]
+    fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OneWindow {
+    fn drop(&mut self) {
+        if let Some(handle) = self.held.take() {
+            // SAFETY: the handle was opened by `claim` and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        }
+    }
+}
+
+/// Tells the user a window is already open, for a second window that will not start.
+pub(crate) fn say_already_open() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(ALREADY_OPEN), wide("Phone Backup"));
+        // SAFETY: both strings end with a NUL and outlive the call; no owner window.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    eprintln!("{ALREADY_OPEN}");
+}
+
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
 /// crashed or was killed never deleted its own. This run's folder (`pid`) is kept.
 pub(crate) fn remove_old_open_copies(temp: &Path, pid: u32) {
@@ -195,6 +299,32 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name no real window and no other test uses.
+    fn test_name(what: &str) -> String {
+        format!("PhoneBackup-test-{what}-{}", std::process::id())
+    }
+
+    #[test]
+    fn a_second_window_is_refused() {
+        let name = test_name("second");
+        let first = OneWindow::claim(&name).unwrap();
+
+        let second = OneWindow::claim(&name);
+
+        assert!(first.holds());
+        assert!(second.is_none());
+    }
+
+    #[test]
+    fn a_window_can_open_again_once_the_first_has_closed() {
+        let name = test_name("again");
+        drop(OneWindow::claim(&name).unwrap());
+
+        let again = OneWindow::claim(&name);
+
+        assert!(again.is_some_and(|w| w.holds()));
+    }
 
     #[test]
     fn closing_asks_while_a_tool_runs() {
