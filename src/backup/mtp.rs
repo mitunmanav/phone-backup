@@ -11,7 +11,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
-use crate::library::{Recorder, gone_from};
+use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
@@ -59,6 +59,8 @@ struct Walked {
     copied: Vec<PathBuf>,
     /// Picked files already in the backup as they are on the phone.
     kept: Vec<PathBuf>,
+    /// Kept copies whose time could not be set to the phone's.
+    undated: usize,
     errors: Vec<String>,
     /// The backup folders of the phone's storages.
     tops: Vec<String>,
@@ -93,6 +95,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
     let stale = stale_staging_note(&remove_stale_staging(&root));
+    let exact = keeps_phone_times(&root);
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
     let mut disk = Disk::read(&root);
     set_aside_old_partials(&mut disk, &rec);
@@ -101,7 +104,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 
     let mut w = Walked::default();
     let walked = walk(
-        &device, &root, pick, &disk, &rec, &mut names, &mut w, report,
+        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
@@ -122,10 +125,15 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     // Only for the run's record: sums that cannot be read note nothing as gone.
     let sums = read_sums(&root);
-    // Only a run that looked at everything can tell what the phone no longer has.
-    if pick.limits().is_empty() && w.errors.is_empty() {
+    // Only a run that looked at everything can tell what the phone no longer has, or that every
+    // copy now carries the phone's time.
+    let everything = pick.limits().is_empty() && w.errors.is_empty();
+    if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
         rec.gone(gone_from(&root, &sums, &w.tops, &listed));
+    }
+    if exact || (everything && w.undated == 0) {
+        rec.phone_times();
     }
     rec.finish();
     let s = Summary {
@@ -184,13 +192,15 @@ fn only_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Result<&T, &'stat
     }
 }
 
-/// Walks every storage of the phone and copies the picked files that changed.
+/// Walks every storage of the phone and copies the picked files that changed. With `exact`,
+/// every copy in the backup carries the phone's time, so any other time means a change.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
     device: &MtpDevice,
     root: &Path,
     pick: &Pick,
     disk: &Disk,
+    exact: bool,
     rec: &Recorder,
     names: &mut Names,
     w: &mut Walked,
@@ -299,11 +309,18 @@ async fn walk(
                 let had = disk.stamp(&local);
                 let phone_time = local_phone_time_seconds(obj.modified.as_ref());
                 // A file sealed with the backup's password is compared by its plain size.
+                let time = Times {
+                    phone: phone_time,
+                    exact,
+                    fat: disk.fat,
+                };
                 if let Some((len, mtime)) = had
                     && let Some(size) = plain_size(&local, len)
-                    && !should_copy(obj.size, size, phone_time, Some(mtime), disk.fat)
+                    && !should_copy(obj.size, size, mtime, &time)
                 {
-                    redate(&local, phone_time, mtime, disk.fat);
+                    if !redate(&local, phone_time, mtime, disk.fat) {
+                        w.undated += 1;
+                    }
                     w.kept.push(local);
                     continue;
                 }
@@ -443,31 +460,46 @@ fn ready_copy(
 
 /// Gives a copy already in the backup the phone's time, when the phone gave one and the copy's
 /// differs: older versions dated each copy with the day it was downloaded. Only the time
-/// changes; a copy that cannot be changed keeps its date until the next backup tries again.
-fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64, fat: bool) {
-    if let Some(t) = phone_time
-        && times_differ(t, copy_time, fat)
-    {
-        let _ = fs::File::options()
+/// changes. False when the copy's time could not be changed; it keeps its date until the next
+/// backup tries again.
+fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64, fat: bool) -> bool {
+    match phone_time {
+        Some(t) if times_differ(t, copy_time, fat) => fs::File::options()
             .write(true)
             .open(local)
-            .and_then(|f| f.set_modified(system_time(t)));
+            .and_then(|f| f.set_modified(system_time(t)))
+            .is_ok(),
+        _ => true,
     }
 }
 
-/// True when the phone's file must be copied: its size differs, or the phone's copy is newer by
-/// more than the drive explains (see `times_differ`: copies now keep the phone's time, so a FAT
-/// drive's 2-second steps and daylight-saving hour must not copy them again). A time that is not
-/// known does not count.
-fn should_copy(
-    phone_size: u64,
-    backup_size: u64,
-    phone_time: Option<i64>,
-    backup_time: Option<i64>,
+/// What `should_copy` knows of a phone file's time and of the backup.
+struct Times {
+    /// The file's time on the phone, when the phone gave one.
+    phone: Option<i64>,
+    /// Every copy in the backup carries the phone's time (see `keeps_phone_times`).
+    exact: bool,
+    /// The backup's drive is FAT or exFAT (see `times_differ`).
     fat: bool,
-) -> bool {
+}
+
+/// True when the phone's file must be copied: its size differs, the phone gives no time for it
+/// (so nothing shows it is the same), or its time differs from the copy's by more than the drive
+/// explains. Until the backup keeps phone times (`exact`), a copy may carry the day it was
+/// downloaded, so only a phone time newer than that counts; such a copy is given the phone's
+/// time instead.
+fn should_copy(phone_size: u64, backup_size: u64, backup_time: i64, time: &Times) -> bool {
+    let Some(phone) = time.phone else {
+        return true;
+    };
     phone_size != backup_size
-        || matches!((phone_time, backup_time), (Some(phone), Some(backup)) if phone > backup && times_differ(phone, backup, fat))
+        || (time.exact || phone > backup_time) && times_differ(phone, backup_time, time.fat)
+}
+
+/// True when every copy of a phone file in the backup at `root` carries the phone's time: a
+/// finished File transfer backup that looked at every file has given each copy its phone time.
+fn keeps_phone_times(root: &Path) -> bool {
+    runs(root).iter().any(|r| r.finished && r.phone_times)
 }
 
 fn phone_time_seconds(
@@ -591,34 +623,88 @@ mod tests {
         fs::write(&local, "photo").unwrap();
         let downloaded_at = crate::backup::local::stamp(&fs::metadata(&local).unwrap()).1;
 
-        redate(&local, Some(PHONE_TIME), downloaded_at, false);
+        assert!(redate(&local, Some(PHONE_TIME), downloaded_at, false));
 
         assert_eq!(time_of(&local), system_time(PHONE_TIME));
         assert_eq!(fs::read(&local).unwrap(), b"photo");
     }
 
-    #[test]
-    fn copies_a_file_that_changed_size_or_is_newer_on_the_phone() {
-        let t = PHONE_TIME;
-        // (phone size, backup size, phone time, backup time, copy?)
-        let cases = [
-            (10, 10, Some(t), Some(t + 1), false),
-            (10, 10, Some(t), Some(t), false),
-            (10, 10, Some(t + 2), Some(t), false),
-            (10, 10, Some(t + 3), Some(t), true),
-            (10, 10, Some(t + 3600), Some(t), false),
-            (11, 10, Some(t), Some(t + 100), true),
-            (11, 10, None, None, true),
-            (10, 10, None, Some(t), false),
-            (10, 10, Some(t + 100), None, false),
-        ];
-        for (phone, backup, phone_time, backup_time, want) in cases {
-            assert_eq!(
-                should_copy(phone, backup, phone_time, backup_time, true),
-                want,
-                "{phone} {backup} {phone_time:?} {backup_time:?}"
-            );
+    fn exact(phone: Option<i64>) -> Times {
+        Times {
+            phone,
+            exact: true,
+            fat: false,
         }
+    }
+
+    #[test]
+    fn a_same_size_file_with_an_older_phone_time_is_copied() {
+        let older = exact(Some(PHONE_TIME - 600));
+
+        assert!(should_copy(10, 10, PHONE_TIME, &older));
+    }
+
+    #[test]
+    fn a_same_size_file_with_no_phone_time_is_copied() {
+        assert!(should_copy(10, 10, PHONE_TIME, &exact(None)));
+    }
+
+    #[test]
+    fn a_file_with_the_same_size_and_time_is_not_copied() {
+        assert!(!should_copy(10, 10, PHONE_TIME, &exact(Some(PHONE_TIME))));
+        assert!(!should_copy(
+            10,
+            10,
+            PHONE_TIME,
+            &exact(Some(PHONE_TIME + 2))
+        ));
+    }
+
+    #[test]
+    fn a_copy_dated_at_its_download_is_given_the_phone_time_not_copied_again() {
+        let before = Times {
+            phone: Some(PHONE_TIME),
+            exact: false,
+            fat: false,
+        };
+
+        assert!(!should_copy(10, 10, PHONE_TIME + 86_400, &before));
+        assert!(should_copy(10, 10, PHONE_TIME - 600, &before));
+        assert!(should_copy(11, 10, PHONE_TIME + 86_400, &before));
+    }
+
+    #[test]
+    fn the_daylight_saving_hour_is_not_a_change_on_a_fat_drive() {
+        let fat = Times {
+            phone: Some(PHONE_TIME + 3600),
+            exact: true,
+            fat: true,
+        };
+
+        assert!(!should_copy(10, 10, PHONE_TIME, &fat));
+        assert!(should_copy(
+            10,
+            10,
+            PHONE_TIME,
+            &exact(Some(PHONE_TIME + 3600))
+        ));
+    }
+
+    #[test]
+    fn a_backup_keeps_phone_times_once_a_finished_run_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        let unfinished = Recorder::named(root, "r1", 1);
+        unfinished.phone_times();
+        drop(unfinished);
+        assert!(!keeps_phone_times(root));
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.phone_times();
+        rec.finish();
+
+        assert!(keeps_phone_times(root));
     }
 
     #[test]

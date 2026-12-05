@@ -49,6 +49,10 @@ pub struct Run {
     pub gone: Vec<String>,
     /// False when the run was stopped or failed part way.
     pub finished: bool,
+    /// True when, after this run, every copy of a phone file in the backup carries the phone's
+    /// own time, so a File transfer backup can compare times exactly. Copies saved in File
+    /// transfer mode by older versions carry the day they were downloaded instead.
+    pub phone_times: bool,
 }
 
 impl Run {
@@ -103,6 +107,7 @@ impl Run {
             "seq": self.seq,
             "how": self.how,
             "finished": self.finished,
+            "phone_times": self.phone_times,
             "added": added,
             "replaced": replaced,
             "gone": self.gone,
@@ -120,6 +125,7 @@ impl Run {
             seq: v["seq"].as_u64().unwrap_or(0),
             how: v["how"].as_str().unwrap_or_default().to_string(),
             finished: v["finished"].as_bool().unwrap_or(false),
+            phone_times: v["phone_times"].as_bool().unwrap_or(false),
             added: list("added")
                 .iter()
                 .filter_map(|e| Some((path(e)?, e["size"].as_u64().unwrap_or(0))))
@@ -466,6 +472,11 @@ impl Recorder {
         let before: HashSet<String> = runs(&self.root).into_iter().flat_map(|r| r.gone).collect();
         paths.retain(|p| !before.contains(p));
         self.run.borrow_mut().gone = paths;
+    }
+
+    /// Notes that after this run every copy of a phone file carries the phone's own time.
+    pub(crate) fn phone_times(&self) {
+        self.run.borrow_mut().phone_times = true;
     }
 
     /// The run ended as asked.
