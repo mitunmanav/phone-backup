@@ -1,7 +1,8 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sum_file, read_sums, save_renamed, unhashed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, unhashed,
+    update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, system_time, times_differ};
@@ -119,11 +120,17 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
-    match update_sums(&root, &w.copied, &known, report) {
-        Ok(0) => {}
-        Ok(n) => problems.push(unhashed(n)),
-        Err(e) => problems.push(sums_lost(&e)),
-    }
+    let sums_saved = match update_sums(&root, &w.copied, &known, report) {
+        Ok(0) => true,
+        Ok(n) => {
+            problems.push(unhashed(n));
+            true
+        }
+        Err(e) => {
+            problems.push(sums_lost(&e));
+            false
+        }
+    };
     walked?;
     if stopped() {
         return Err(STOPPED.into());
@@ -158,7 +165,12 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             ..pick.clone()
         },
     };
-    write_report(&s, &w.copied, held_files(&sums));
+    // Checksums that were not saved or do not read give no true total.
+    let held = sums_saved
+        .then(|| load_sums(&s.root).ok())
+        .flatten()
+        .map(|sums| held_files(&sums));
+    write_report(&s, &w.copied, held);
     Ok(s)
 }
 

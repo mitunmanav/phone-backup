@@ -1,8 +1,8 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sum_file, read_sums, rel, save_renamed,
-    unhashed, update_sums_with, write_sums,
+    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, rel,
+    save_renamed, unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, OLD_PULLING, PULLING};
@@ -531,11 +531,17 @@ pub fn adb_backup_run(
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
-    match copy.save_sums_known(&root, &written, &known, report) {
-        Ok(0) => {}
-        Ok(n) => problems.push(unhashed(n)),
-        Err(e) => problems.push(sums_lost(&e)),
-    }
+    let sums_saved = match copy.save_sums_known(&root, &written, &known, report) {
+        Ok(0) => true,
+        Ok(n) => {
+            problems.push(unhashed(n));
+            true
+        }
+        Err(e) => {
+            problems.push(sums_lost(&e));
+            false
+        }
+    };
     if stopped() {
         return Err(STOPPED.into());
     }
@@ -563,7 +569,12 @@ pub fn adb_backup_run(
         full: true,
         pick,
     };
-    write_report(&s, &copied, held_files(&sums));
+    // Checksums that were not saved or do not read give no true total.
+    let held = sums_saved
+        .then(|| load_sums(&s.root).ok())
+        .flatten()
+        .map(|sums| held_files(&sums));
+    write_report(&s, &copied, held);
     Ok((s, ran))
 }
 

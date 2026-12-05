@@ -113,14 +113,15 @@ pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
         .count()
 }
 
-/// The backup's report: what it holds (`held` files), what went wrong besides the copies, every
-/// file copied this time and every file that failed.
-pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: usize) {
-    let mut body = format!(
-        "Copied {} this time. The backup holds {}.\n",
-        files(copied.len()),
-        files(held)
-    );
+/// The backup's report: what it holds (`held` files, None when its checksums could not be
+/// saved or read, so the total is not known), what went wrong besides the copies, every file
+/// copied this time and every file that failed.
+pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: Option<usize>) {
+    let mut body = format!("Copied {} this time.", files(copied.len()));
+    if let Some(held) = held {
+        body += &format!(" The backup holds {}.", files(held));
+    }
+    body += "\n";
     for (what, ok) in &s.data {
         let state = if *ok {
             "saved"
@@ -241,7 +242,7 @@ mod tests {
                 ..Pick::default()
             },
         };
-        write_report(&s, &[root.join("files").join("a.jpg")], 1_280);
+        write_report(&s, &[root.join("files").join("a.jpg")], Some(1_280));
         let text = fs::read_to_string(root.join(REPORT)).unwrap();
         assert!(text.contains("Backup of Pixel 8, "));
         assert!(
@@ -275,13 +276,35 @@ mod tests {
             pick: Pick::default(),
         };
 
-        write_report(&s, &[], 1);
+        write_report(&s, &[], Some(1));
 
         let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
         assert!(
             text.contains("Problems (1):\nThe checksum file could not be saved.\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn report_leaves_out_the_total_when_checksums_could_not_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Summary {
+            name: "Pixel 8".into(),
+            root: dir.path().to_path_buf(),
+            files: 1,
+            copied: 0,
+            errors: vec![],
+            data: vec![],
+            notes: vec![],
+            problems: vec![],
+            full: false,
+            pick: Pick::default(),
+        };
+
+        write_report(&s, &[], None);
+
+        let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
+        assert!(text.contains("\nCopied 0 files this time.\n"), "{text}");
     }
 
     #[test]
