@@ -66,3 +66,49 @@ fn free_up_space_on_an_unplugged_phone_deletes_nothing() {
     assert!(e.starts_with("The phone was disconnected"), "{e}");
     assert_eq!(phone.paths().len(), 3);
 }
+
+#[test]
+fn free_up_space_keeps_a_file_changed_on_the_phone() {
+    let dest = folder();
+    let (phone, wanted) = backed_up(dest.path());
+    let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+    phone.save_when_moved("/sdcard/DCIM/b.jpg", "photo b, saved again by another app");
+
+    let said = delete_from_phone(&phone, &matched).unwrap();
+
+    assert!(said.starts_with("Deleted 3 files from the phone"), "{said}");
+    assert_eq!(phone.paths(), ["/sdcard/DCIM/b.jpg"]);
+    assert_eq!(
+        phone.file("/sdcard/DCIM/b.jpg").as_deref(),
+        Some(&b"photo b, saved again by another app"[..])
+    );
+}
+
+#[test]
+fn free_up_space_names_a_changed_file_kept_under_another_name() {
+    let dest = folder();
+    let (phone, wanted) = backed_up(dest.path());
+    let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+    phone.put("/sdcard/DCIM/b.jpg", "photo b, edited on the phone");
+    phone.save_when_moved("/sdcard/DCIM/b.jpg", "photo b, saved again by another app");
+
+    let said = delete_from_phone(&phone, &matched).unwrap();
+
+    assert!(said.starts_with("Deleted 2 files from the phone"), "{said}");
+    assert!(
+        said.contains(
+            "stayed on the phone under another name, for example /sdcard/DCIM/.phone-backup-del-"
+        ),
+        "{said}"
+    );
+    let kept: Vec<String> = phone
+        .paths()
+        .into_iter()
+        .filter(|p| p.contains(".phone-backup-del-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        phone.file(&kept[0]).as_deref(),
+        Some(&b"photo b, edited on the phone"[..])
+    );
+}

@@ -84,36 +84,40 @@ step that does not match.
     accepts, and the chosen files are deleted.
 26. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
-27. Unplug the phone while Free up space deletes. Look for: the result says the phone was
-    disconnected and to choose the files again.
-28. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-29. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+27. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
+    is deleted, and no `.phone-backup-del-` file is left in the folder unless the result names it.
+    `cargo phone` checks one file replaced at that moment
+    (`free_up_space_keeps_a_file_replaced_just_before_its_delete`).
+28. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+    disconnected and to choose the files again, and no `.phone-backup-del-` file is left.
+29. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+30. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-30. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+31. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-31. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-32. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+32. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+33. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
 
 ## Window
 
-33. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+34. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-34. End the app with Task Manager during a restore, then start it again. Look for: temporary
+35. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-35. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+36. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-36. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-37. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+37. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+38. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-38. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-39. Open a big video from a locked backup on the Read page. Look for: the password is asked
+39. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+40. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-40. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+41. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-41. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-42. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+42. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+43. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

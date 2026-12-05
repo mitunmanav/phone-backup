@@ -45,6 +45,8 @@ struct State {
     short_pushes: bool,
     /// Paths that `rm` cannot remove, with everything under them.
     stuck: BTreeSet<String>,
+    /// A file another app saves at a path the moment the file there is moved away.
+    on_move: BTreeMap<String, Vec<u8>>,
     pushed: Vec<String>,
     installed: Vec<Vec<String>>,
 }
@@ -146,6 +148,13 @@ impl FakePhone {
     /// From now on, `rm` cannot remove `path` or anything under it.
     pub fn stick(&self, path: &str) {
         self.state().stuck.insert(path.into());
+    }
+
+    /// Another app saves `bytes` at `path` the moment the file there is moved away.
+    pub fn save_when_moved(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        self.state()
+            .on_move
+            .insert(path.into(), bytes.as_ref().to_vec());
     }
 
     /// Undoes `break_pushes` and `stick`: the phone works as it should again.
@@ -376,14 +385,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     if line.contains("echo HAD:") {
         return publish(s, line);
     }
-    if line.starts_with("[ ") {
-        let mut out = String::new();
-        for step in line.split("; [ ") {
-            if let Some(i) = delete_if_same(s, step) {
-                out += &format!("DEL:{i}\n");
-            }
-        }
-        return out;
+    if line.contains("echo DEL:") {
+        return line
+            .split("; ")
+            .filter(|step| step.starts_with("mv "))
+            .filter_map(|step| delete_if_same(s, step))
+            .collect();
     }
     match (arg(0), arg(1)) {
         ("ls", "/storage") => {
@@ -498,23 +505,29 @@ fn publish(s: &mut State, line: &str) -> String {
     out
 }
 
-/// Runs one step of Free up space's delete line: removes the file only when its SHA-256 is
-/// still the one given, and returns the step's number then.
-fn delete_if_same(s: &mut State, step: &str) -> Option<usize> {
+/// Runs one step of Free up space's delete line: moves the file aside, removes it when its
+/// SHA-256 is still the one given, and otherwise puts it back unless a new file took its name.
+/// Returns what the step prints.
+fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
+    let w = words(step);
+    let (path, aside) = (w.get(1)?.clone(), w.get(2)?.clone());
     let (_, after) = step.split_once("= '")?;
     let (sum, _) = after.split_once('\'')?;
-    let (_, rm) = step.split_once("&& rm -f ")?;
-    let path = words(rm).into_iter().next()?;
-    let (_, n) = step.rsplit_once("echo DEL:")?;
-    let same = s
-        .files
-        .get(&path)
-        .is_some_and(|(b, _)| sha256_hex(b) == sum);
-    if !same {
-        return None;
+    let (_, n) = step.split_once("echo DEL:")?;
+    let i: usize = n.split_whitespace().next()?.parse().ok()?;
+    let file = s.files.remove(&path)?;
+    if let Some(bytes) = s.on_move.remove(&path) {
+        s.files.insert(path.clone(), (bytes, TIME));
     }
-    s.files.remove(&path);
-    n.trim().parse().ok()
+    if sha256_hex(&file.0) == sum {
+        return Some(format!("DEL:{i}\n"));
+    }
+    if s.files.contains_key(&path) {
+        s.files.insert(aside, file);
+        return Some(format!("KEPT:{i}\n"));
+    }
+    s.files.insert(path, file);
+    None
 }
 
 /// The words of a shell line, with single quotes and backslashes taken off as the shell does.
