@@ -345,3 +345,20 @@ fn a_file_named_with_a_line_break_is_named_and_the_rest_is_saved() {
         ]
     );
 }
+
+#[test]
+fn a_phone_file_named_like_an_unfinished_copy_is_saved_once_and_seen_next_time() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Notes/.phone-backup-notes.part", "notes");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let pulls = phone.pulls();
+
+    back_up(&phone, dest.path());
+
+    assert_eq!(phone.pulls(), pulls);
+    assert_eq!(
+        text(&root, "files/Notes/.phone-backup-notes.part_"),
+        "notes"
+    );
+}

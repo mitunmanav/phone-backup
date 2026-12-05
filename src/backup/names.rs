@@ -1,21 +1,29 @@
 //! Where each phone file goes in the backup. A phone file keeps the same path in the backup on
 //! every run, whatever was picked, so its older copies and its entry in `renamed.txt` stay its own.
 
-use crate::disk::safe_name;
+use crate::disk::{is_staging, safe_name};
 use crate::password::crypt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// A phone file's name as it is saved on this computer: legal on Windows, and never ending in
-/// ".pbenc", which marks this app's own sealed copies.
+/// A phone file's name as it is saved on this computer: legal on Windows, never ending in
+/// ".pbenc", which marks this app's own sealed copies, and never named like this app's own
+/// unfinished copies, which every walk of a backup skips.
 pub(crate) fn file_name(name: &str) -> String {
-    let safe = safe_name(name);
+    let safe = folder_name(name);
     let sealed = format!(".{}", crypt::EXT);
     if safe.to_ascii_lowercase().ends_with(&sealed) {
         safe + "_"
     } else {
         safe
     }
+}
+
+/// A phone folder's name as it is saved on this computer: legal on Windows, and never named
+/// like this app's own staging folders, which every walk of a backup skips.
+fn folder_name(name: &str) -> String {
+    let safe = safe_name(name);
+    if is_staging(&safe) { safe + "_" } else { safe }
 }
 
 /// The path in the backup a phone path would get with no clash: `top` (such as "files"), then
@@ -26,7 +34,7 @@ pub(crate) fn natural(top: &str, rel: &str) -> String {
     let mut out = top.to_string();
     for part in parts {
         out.push('/');
-        out += &safe_name(part);
+        out += &folder_name(part);
     }
     out.push('/');
     out += &file_name(last);
@@ -215,6 +223,34 @@ mod tests {
             "sdcard_1/Docs/_CON.txt"
         );
         assert_eq!(file_name("Notes.PBENC"), "Notes.PBENC_");
+    }
+
+    #[test]
+    fn a_phone_file_named_like_a_staging_copy_is_saved_under_a_safe_name() {
+        let saved = natural("files", "Notes/.phone-backup-notes.part");
+
+        assert_eq!(saved, "files/Notes/.phone-backup-notes.part_");
+        assert!(!is_staging(saved.rsplit('/').next().unwrap()));
+    }
+
+    #[test]
+    fn a_phone_folder_named_like_a_staging_folder_is_saved_under_a_safe_name() {
+        let saved = natural("files", ".Phone-Backup-x.PART/a.jpg");
+
+        assert_eq!(saved, "files/.Phone-Backup-x.PART_/a.jpg");
+    }
+
+    #[test]
+    fn a_staging_named_file_keeps_its_real_name_in_the_rename_list() {
+        let mut n = names(&[], &[]);
+
+        let got = run(&mut n, &["/sdcard/.phone-backup-1-0.part"]);
+
+        assert_eq!(got, ["files/.phone-backup-1-0.part_"]);
+        assert_eq!(
+            n.renamed()["files/.phone-backup-1-0.part_"],
+            "/sdcard/.phone-backup-1-0.part"
+        );
     }
 
     #[test]

@@ -1143,6 +1143,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_saved_under_a_safe_staging_name_goes_back_under_its_own_name() {
+        let dir = backup(&["files/Notes/.phone-backup-notes.part_"]);
+        fs::write(
+            dir.path().join("renamed.txt"),
+            "files/Notes/.phone-backup-notes.part_\t/sdcard/Notes/.phone-backup-notes.part\n",
+        )
+        .unwrap();
+
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+
+        assert_eq!(remotes(&jobs), ["/sdcard/Notes/.phone-backup-notes.part"]);
+    }
+
+    #[test]
     fn a_sealed_file_goes_back_under_its_own_name() {
         let dir = tempfile::tempdir().unwrap();
         let sealed = dir.path().join("files/a.jpg.pbenc");
