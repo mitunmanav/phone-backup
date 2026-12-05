@@ -3,12 +3,13 @@
 use crate::job::{STOPPED, stopped};
 use crate::phone::devices::{Kept, kept};
 use crate::phone::{AdbDevice, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// adb.exe next to this app, then on PATH, then in the default Android SDK folder.
@@ -58,22 +59,60 @@ pub(crate) const NO_ADB: &str =
     "This computer does not have adb yet. Get it in Settings, under Phone connection.";
 
 /// Runs a shell command on the phone and returns its stdout. Stderr (e.g. "Permission denied"
-/// for unreadable folders) is ignored on purpose: we keep whatever could be read.
+/// for unreadable folders) is ignored on purpose: we keep whatever could be read. A command
+/// that prints nothing for [`IDLE`] is ended, and the phone counts as stalled (see
+/// `interrupted`).
 pub fn shell(serial: &str, cmd: &str) -> String {
     let mut c = adb();
     c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run(c)).into_owned()
+    String::from_utf8_lossy(&run_logged(c, TEXT)).into_owned()
 }
 
 /// Runs a command and returns its stdout, or what it printed so far if Stop is pressed.
 /// Unlike `output()`, this kills the command on Stop: a long `find` or `adb pull` would
-/// otherwise keep running after the window closes.
-pub fn run(mut c: Command) -> Vec<u8> {
+/// otherwise keep running after the window closes. It is also ended when the phone it names
+/// (`-s`) is gone.
+pub fn run(c: Command) -> Vec<u8> {
+    run_logged(c, COPY)
+}
+
+/// `run_with`, with the command in the debug log.
+fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
-    let ran = run_with(&mut c);
-    log_adb(&c, ran.code, &ran.err, started);
+    let ran = run_with(&mut c, watch);
+    let err = match ran.stalled {
+        true => format!("{} (ended: no answer)", ran.err),
+        false => ran.err,
+    };
+    log_adb(&c, ran.code, &err, started);
     ran.out
 }
+
+/// When `run_with` gives up on a command that is still running.
+#[derive(Clone, Copy)]
+struct Watch {
+    /// The longest it may print nothing; None for a copy, which prints nothing while it works.
+    idle: Option<Duration>,
+    /// How often to ask adb whether the phone the command names is still there.
+    every: Duration,
+}
+
+/// The longest a shell command may print nothing. Even a phone listing a million files prints
+/// every few seconds; five minutes of silence means the phone stopped answering.
+pub(crate) const IDLE: Duration = Duration::from_secs(300);
+
+/// Copies, installs and reads print nothing while they work: only a phone that is gone ends
+/// them.
+const COPY: Watch = Watch {
+    idle: None,
+    every: Duration::from_secs(15),
+};
+
+/// Shell commands print as they go: one silent for [`IDLE`] is ended too.
+const TEXT: Watch = Watch {
+    idle: Some(IDLE),
+    ..COPY
+};
 
 /// What a command run by `run_with` did.
 #[derive(Debug, Default)]
@@ -84,38 +123,60 @@ struct Ran {
     code: Option<i32>,
     /// The end of its error output, at most [`ERR_TAIL`] bytes, for the debug log.
     err: String,
+    /// It was ended because it printed nothing for too long, so what it printed is cut short.
+    stalled: bool,
 }
 
 /// How much of a command's error output is kept: its last words say why it failed.
 const ERR_TAIL: usize = 4096;
 
-/// `run`, keeping the exit code and the end of the error output too.
-fn run_with(c: &mut Command) -> Ran {
+/// Runs `c` to its end, keeping its exit code and the end of its error output. It is ended on
+/// Stop, when the phone it names (`-s`) is gone, and when it prints nothing for longer than
+/// `watch` allows; then the phone counts as stalled.
+fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
         return Ran::default();
     };
+    let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
+    let printed = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
+    let counter = printed.clone();
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
+        let mut buf = [0; 8192];
         if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut out);
+            while let Ok(n @ 1..) = s.read(&mut buf) {
+                out.extend_from_slice(&buf[..n]);
+                counter.store(out.len(), Ordering::Relaxed);
+            }
         }
         out
     });
     let errors = tail(child.stderr.take(), ERR_TAIL);
-    let mut code = None;
+    let (mut code, mut stalled) = (None, false);
+    let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
     // Most adb commands end within milliseconds: check often at first, then less often, so a
     // quick command is not held up and a long pull does not keep a core busy.
     let mut nap = Duration::from_millis(1);
     loop {
         match child.try_wait() {
-            Ok(None) if stopped() => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
             Ok(None) => {
+                let now = printed.load(Ordering::Relaxed);
+                if now != seen {
+                    (seen, heard) = (now, Instant::now());
+                }
+                stalled = watch.idle.is_some_and(|idle| heard.elapsed() > idle);
+                let gone = asked.elapsed() > watch.every
+                    && serial.as_deref().is_some_and(|s| {
+                        asked = Instant::now();
+                        !connected(s)
+                    });
+                if stopped() || stalled || gone {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(Duration::from_millis(50));
             }
@@ -126,11 +187,44 @@ fn run_with(c: &mut Command) -> Ran {
             Err(_) => break,
         }
     }
+    if stalled && let Some(serial) = &serial {
+        stall(serial);
+    }
     Ran {
         out: reader.join().unwrap_or_default(),
         code,
         err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
+        stalled,
     }
+}
+
+/// The phone a command names with `-s`, if any.
+fn serial_of(c: &Command) -> Option<String> {
+    let mut args = c.get_args();
+    args.by_ref().find(|a| *a == "-s")?;
+    args.next().map(|s| s.to_string_lossy().into_owned())
+}
+
+/// Phones that stopped answering during the running job.
+static STALLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn stall(serial: &str) {
+    STALLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(serial.to_string());
+}
+
+fn stalled(serial: &str) -> bool {
+    STALLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(serial)
+}
+
+/// Forgets which phones stopped answering: each job starts by asking them again.
+pub fn forget_stalled() {
+    STALLED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Reads `pipe` to its end in a thread, keeping only its last `keep` bytes.
@@ -248,11 +342,16 @@ pub fn connected(serial: &str) -> bool {
 
 pub const DISCONNECTED: &str = "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue.";
 
-/// Why the running job must end now: Stop was pressed or the phone is gone. Output read from the
-/// phone just before this answered Some is cut short and must not be saved.
+pub const STALLED_PHONE: &str = "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again.";
+
+/// Why the running job must end now: Stop was pressed, the phone stopped answering or it is
+/// gone. Output read from the phone just before this answered Some is cut short and must not
+/// be saved.
 pub fn interrupted(serial: &str) -> Option<&'static str> {
     if stopped() {
         Some(STOPPED)
+    } else if stalled(serial) {
+        Some(STALLED_PHONE)
     } else if !connected(serial) {
         Some(DISCONNECTED)
     } else {
@@ -416,7 +515,7 @@ mod tests {
 
     #[test]
     fn a_failed_command_keeps_its_exit_code_and_error_text() {
-        let ran = run_with(&mut failing());
+        let ran = run_with(&mut failing(), COPY);
 
         assert_eq!(ran.code, Some(3));
         assert_eq!(ran.err.trim(), "oops");
@@ -440,6 +539,67 @@ mod tests {
             storage_names("emulated\r\nself\r\n1234-AB\r\n__pb_end=0\r\n"),
             Some(vec!["emulated".into(), "self".into(), "1234-AB".into()])
         );
+    }
+
+    /// A command that prints a line about every `tick` for about four ticks.
+    fn ticking() -> (Command, Duration) {
+        if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "4", "127.0.0.1"]);
+            (c, Duration::from_secs(1))
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "for i in 1 2 3 4; do echo $i; sleep 0.3; done"]);
+            (c, Duration::from_millis(300))
+        }
+    }
+
+    #[test]
+    fn a_command_silent_for_too_long_is_ended() {
+        let started = Instant::now();
+        let watch = Watch {
+            idle: Some(Duration::from_millis(300)),
+            ..COPY
+        };
+
+        let ran = run_with(&mut slow(), watch);
+
+        assert!(ran.stalled);
+        assert_eq!(ran.code, None);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_command_that_keeps_printing_is_not_ended() {
+        let (mut c, tick) = ticking();
+        let watch = Watch {
+            idle: Some(tick * 2),
+            ..COPY
+        };
+
+        let ran = run_with(&mut c, watch);
+
+        assert!(!ran.stalled);
+        assert_eq!(ran.code, Some(0));
+    }
+
+    #[test]
+    fn a_stalled_phone_is_reported_by_interrupted() {
+        stall("stalled-test-phone");
+
+        let why = interrupted("stalled-test-phone");
+
+        forget_stalled();
+        assert_eq!(why, Some(STALLED_PHONE));
+    }
+
+    #[test]
+    fn the_phone_of_a_command_is_its_serial() {
+        let mut c = Command::new("adb");
+        c.args(["-s", "emulator-5554", "pull", "-a"]);
+
+        assert_eq!(serial_of(&c).as_deref(), Some("emulator-5554"));
+        assert_eq!(serial_of(&Command::new("adb")), None);
     }
 
     #[test]

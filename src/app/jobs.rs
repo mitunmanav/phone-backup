@@ -133,6 +133,7 @@ impl App {
         self.phone_job.store(uses_phone(job), Ordering::Relaxed);
         job::STOP.store(false, Ordering::Relaxed);
         job::PAUSE.store(false, Ordering::Relaxed);
+        phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
         self.status = "Starting…".into();
