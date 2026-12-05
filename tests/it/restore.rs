@@ -150,6 +150,32 @@ fn a_restore_installs_only_the_apps_the_phone_lacks() {
 }
 
 #[test]
+fn a_cut_app_list_installs_nothing_and_says_why() {
+    let old = FakePhone::new();
+    old.add_app("com.kept", &[("base.apk", "kept")]);
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&old, "Pixel", dest.path(), pick, &quiet)
+        .unwrap()
+        .root;
+    let new = FakePhone::new();
+    new.add_app("com.kept", &[("base.apk", "kept")]);
+    new.cut_answers("pm list packages");
+
+    let e = restore_apps(&new, &root, None, false, &quiet).unwrap_err();
+
+    assert!(
+        e.starts_with("The phone did not say which apps it has"),
+        "{e}"
+    );
+    assert!(new.installed().is_empty());
+}
+
+#[test]
 fn a_protected_backup_still_shows_its_personal_data() {
     let root = folder();
     let r = root.path();

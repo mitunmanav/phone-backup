@@ -459,6 +459,9 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             for pkg in &s.apps {
                 out += &format!("package:{pkg}\n");
             }
+            if line.ends_with("; echo __pb_end=0") {
+                out += "__pb_end=0\n";
+            }
             out
         }
         ("stat", "-f") => format!("{} 4096\n", FREE / 4096),

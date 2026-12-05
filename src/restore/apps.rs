@@ -60,6 +60,26 @@ fn only_in(
         .collect()
 }
 
+/// Lists every app on the phone, then an end line, so a list cut short shows; a list that
+/// failed says so.
+const PACKAGES: &str = "pm list packages || echo __pb_failed; echo __pb_end=0";
+
+/// The apps in what [`PACKAGES`] printed, or None when the list failed or did not come whole:
+/// an app missing from a part of the list would look not installed. Every phone lists the
+/// system itself, `android`.
+fn parse_packages(out: &str) -> Option<HashSet<String>> {
+    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    if lines.pop() != Some("__pb_end=0") || lines.contains(&"__pb_failed") {
+        return None;
+    }
+    let apps: HashSet<String> = lines
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix("package:"))
+        .map(String::from)
+        .collect();
+    apps.contains("android").then_some(apps)
+}
+
 /// Reinstalls the apps saved in a backup's `apps` folder (one folder of APKs per app) that are
 /// not on the phone yet. Only the apps come back, not their data or logins.
 /// With `check`, installs nothing and says what a restore would do. `only` limits it to those
@@ -85,21 +105,14 @@ pub fn restore_apps(
     if !device.connected() {
         return Err(DISCONNECTED_APPS.into());
     }
-    let installed = device.shell("pm list packages").unwrap_or_default();
-    // Every phone lists the system itself; without it the list did not come, and each app
-    // would look missing.
-    if !installed.lines().any(|l| l.trim() == "package:android") {
+    let Some(installed) = parse_packages(&device.shell(PACKAGES).unwrap_or_default()) else {
         if !device.connected() {
             return Err(DISCONNECTED_APPS.into());
         }
         return Err("The phone did not say which apps it has, so no app was installed. Unlock the phone, then restore again.".into());
-    }
+    };
     let total = packages.len();
-    packages.retain(|(pkg, _)| {
-        !installed
-            .lines()
-            .any(|l| l.trim() == format!("package:{pkg}"))
-    });
+    packages.retain(|(pkg, _)| !installed.contains(pkg));
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
         let said = match packages.len() {
@@ -228,6 +241,26 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "com.real");
         assert_eq!(found[0].1, [apps.join("com.real").join("base.apk")]);
+    }
+
+    #[test]
+    fn an_app_list_without_its_end_line_is_refused() {
+        assert_eq!(parse_packages("package:android\npackage:com.x\n"), None);
+        assert_eq!(
+            parse_packages("package:android\n__pb_failed\n__pb_end=0\n"),
+            None
+        );
+        assert_eq!(parse_packages("package:com.x\n__pb_end=0\n"), None);
+    }
+
+    #[test]
+    fn a_whole_app_list_is_read_as_before() {
+        let apps = parse_packages("package:android\r\npackage:com.x\r\n__pb_end=0\r\n");
+
+        assert_eq!(
+            apps,
+            Some(HashSet::from(["android".to_string(), "com.x".to_string()]))
+        );
     }
 
     #[test]
