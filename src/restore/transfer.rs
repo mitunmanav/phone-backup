@@ -41,7 +41,7 @@ pub fn transfer_check(
     }
     let (pick, scoped) = transfer_scope(&s, pick, from.1);
     remember_unread(&s.root, &s);
-    for line in scoped.iter().chain(&s.notes) {
+    for line in scoped.iter().chain(&s.problems).chain(&s.notes) {
         said += "\n";
         said += line;
     }
@@ -164,7 +164,7 @@ fn safety_ok(s: &Summary) -> bool {
 }
 
 /// What to say about a safety backup that `safety_ok` let through, and how many things it
-/// could not save.
+/// could not save or went wrong besides its copies.
 fn safety_said(s: &Summary) -> (String, usize) {
     let unsaved: Vec<&str> = s.data.iter().filter(|d| !d.1).map(|d| d.0).collect();
     let mut said = format!("Safety backup of {} saved in {}", s.name, s.root.display());
@@ -180,11 +180,11 @@ fn safety_said(s: &Summary) -> (String, usize) {
             unsaved.join(", ")
         ),
     };
-    for note in &s.notes {
+    for line in s.problems.iter().chain(&s.notes) {
         said += " ";
-        said += note;
+        said += line;
     }
-    (said + "\n", unsaved.len())
+    (said + "\n", unsaved.len() + s.problems.len())
 }
 
 /// Phone to phone, second step: with `safety`, first backs up all of `to` (phone, model) into
@@ -238,6 +238,7 @@ mod tests {
             errors: errors.iter().map(|e| e.to_string()).collect(),
             data: data.to_vec(),
             notes: notes.iter().map(|n| n.to_string()).collect(),
+            problems: Vec::new(),
             full: true,
             pick: Pick::default(),
         }
@@ -258,6 +259,21 @@ mod tests {
     fn a_safety_backup_that_failed_a_file_stops_the_move() {
         let s = summary(&["/sdcard/a.jpg -> a.jpg"], &[], &[]);
         assert!(!safety_ok(&s));
+    }
+
+    #[test]
+    fn a_safety_backup_with_a_problem_says_it_and_counts_it() {
+        let mut s = summary(&[], &[], &[]);
+        s.problems
+            .push("The checksum file could not be saved.".into());
+
+        let (said, missed) = safety_said(&s);
+
+        assert!(
+            said.contains("The checksum file could not be saved."),
+            "{said}"
+        );
+        assert_eq!(missed, 1);
     }
 
     #[test]

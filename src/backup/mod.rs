@@ -33,6 +33,10 @@ pub struct Summary {
     pub data: Vec<(&'static str, bool)>,
     /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
     pub notes: Vec<String>,
+    /// What went wrong besides the copies, one sentence each: a list the backup could not save,
+    /// or a part of the phone it could not read. Each counts as a problem, is shown for every
+    /// kind of backup and keeps older versions from being removed.
+    pub problems: Vec<String>,
     pub full: bool,
     /// What was asked for.
     pub pick: Pick,

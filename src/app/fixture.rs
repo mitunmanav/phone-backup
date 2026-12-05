@@ -101,6 +101,7 @@ impl App {
                         "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into(),
                         "Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.".into(),
                     ],
+                    problems: vec![],
                     full: true,
                     pick: Pick::default(),
                 }]));
@@ -389,6 +390,7 @@ impl App {
                         errors: vec![],
                         data: vec![("Contacts", true), ("Messages", true)],
                         notes: vec![],
+                        problems: vec![],
                         full: true,
                         pick: Pick::default(),
                     }]));

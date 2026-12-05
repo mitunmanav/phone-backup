@@ -364,8 +364,9 @@ pub fn adb_backup_run(
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
+    let mut problems = Vec::new();
     if let Err(e) = copy.save_sums_known(&root, &data.written, &known, report) {
-        notes.push(sums_lost(&e));
+        problems.push(sums_lost(&e));
     }
     if stopped() {
         return Err(STOPPED.into());
@@ -390,6 +391,7 @@ pub fn adb_backup_run(
         errors: copy.errors,
         data: data.saved,
         notes,
+        problems,
         full: true,
         pick,
     };

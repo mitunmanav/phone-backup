@@ -85,16 +85,16 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
-    let mut notes = Vec::new();
+    let mut problems = Vec::new();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
-        notes.push(format!(
+        problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
         ));
     }
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
     if let Err(e) = update_sums(&root, &w.copied, &known, report) {
-        notes.push(sums_lost(&e));
+        problems.push(sums_lost(&e));
     }
     walked?;
     if stopped() {
@@ -115,7 +115,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         copied: w.copied.len(),
         errors: w.errors,
         data: Vec::new(),
-        notes,
+        notes: Vec::new(),
+        problems,
         full: false,
         pick: Pick {
             files: true,

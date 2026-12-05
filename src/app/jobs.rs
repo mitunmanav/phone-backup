@@ -62,9 +62,8 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            // Older versions go only after a backup that copied everything it was asked to.
             let prune = |s: &mut backup::Summary| {
-                if s.errors.is_empty()
+                if may_prune(s)
                     && let Err(e) = library::prune(&s.root, keep, months)
                 {
                     s.notes
@@ -392,6 +391,12 @@ impl App {
     }
 }
 
+/// Older versions go only after a backup that copied everything it was asked to, with nothing
+/// else gone wrong: a backup with a problem may be the only place an older version is whole.
+fn may_prune(s: &Summary) -> bool {
+    s.errors.is_empty() && s.problems.is_empty()
+}
+
 /// Runs `f`, turning a panic into a plain error line for the window.
 pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
@@ -417,9 +422,24 @@ mod tests {
             errors: Vec::new(),
             data: Vec::new(),
             notes: Vec::new(),
+            problems: Vec::new(),
             full: true,
             pick: Pick::default(),
         }
+    }
+
+    #[test]
+    fn older_versions_are_pruned_after_a_clean_backup() {
+        assert!(may_prune(&summary("One")));
+    }
+
+    #[test]
+    fn old_versions_are_not_pruned_after_a_checksum_problem() {
+        let mut s = summary("One");
+        s.problems
+            .push(backup::sums_lost(&std::io::Error::other("disk full")));
+
+        assert!(!may_prune(&s));
     }
 
     #[test]

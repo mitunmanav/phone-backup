@@ -39,10 +39,10 @@ pub(crate) struct Cord<'a> {
     pub(crate) coil: Option<Rect>,
 }
 
-/// Files that could not be copied, and what the phone refused to give.
+/// Files that could not be copied, what the phone refused to give, and what else went wrong.
 pub(crate) fn problems(done: &[Summary]) -> usize {
     done.iter()
-        .map(|s| s.errors.len() + s.data.iter().filter(|d| !d.1).count())
+        .map(|s| s.errors.len() + s.data.iter().filter(|d| !d.1).count() + s.problems.len())
         .sum()
 }
 
@@ -1151,6 +1151,7 @@ impl App {
                     let clean = s.errors.is_empty()
                         && s.data.iter().all(|d| d.1)
                         && s.notes.is_empty()
+                        && s.problems.is_empty()
                         && s.full
                         && s.files > 0;
                     if clean {
@@ -1184,6 +1185,9 @@ impl App {
                                     .color(t.error),
                             );
                         }
+                        for problem in &s.problems {
+                            ui.label(RichText::new(problem).color(t.warning));
+                        }
                         if s.full {
                             let mut saved: Vec<_> = s.pick.apps.then(|| "installed apps".to_string()).into_iter().collect();
                             saved.extend(s.data.iter().filter(|d| d.1).map(|d| d.0.to_lowercase()));
@@ -1197,11 +1201,11 @@ impl App {
                             if !refused.is_empty() {
                                 ui.label(format!("Your phone did not allow reading {}.", or_list(&refused)));
                             }
-                            for note in &s.notes {
-                                ui.label(note);
-                            }
                         } else {
                             ui.label("Apps, contacts and messages were not saved. Turn on USB debugging to include them.");
+                        }
+                        for note in &s.notes {
+                            ui.label(note);
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1234,6 +1238,83 @@ impl App {
 mod tests {
     use super::*;
 
+    /// A backup of 9 files that went well.
+    fn backed_up(full: bool) -> Summary {
+        Summary {
+            name: "Phone".into(),
+            root: PathBuf::new(),
+            files: 9,
+            copied: 9,
+            errors: vec![],
+            data: vec![],
+            notes: vec![],
+            problems: vec![],
+            full,
+            pick: Pick::default(),
+        }
+    }
+
+    /// Every line of text the page draws under the backup for `s`.
+    fn result_text(s: Summary) -> String {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.result = Some(Ok(vec![s]));
+        let mut fonts = egui::FontDefinitions::default();
+        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
+        for name in ["semibold", "icons"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(name.into()), plain.clone());
+        }
+        let ctx = app.ctx.clone();
+        ctx.set_fonts(fonts);
+        let t = tokens(false);
+        let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| app.backup_result(ui, &t));
+        drawn.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in &drawn.shapes {
+            add_text(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn add_text(shape: &egui::Shape, text: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                text.push_str(t.galley.text());
+                text.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_failed_checksum_save_counts_as_a_problem() {
+        let mut s = backed_up(true);
+        s.problems
+            .push(backup::sums_lost(&std::io::Error::other("disk full")));
+
+        assert_eq!(problems(&[s]), 1);
+    }
+
+    #[test]
+    fn mtp_problems_are_shown_on_screen() {
+        let mut s = backed_up(false);
+        s.problems
+            .push(backup::sums_lost(&std::io::Error::other("disk full")));
+
+        let text = result_text(s);
+
+        assert!(text.contains("Backup finished with problems"), "{text}");
+        assert!(
+            text.contains("The checksum file could not be saved (disk full)"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn counts_copy_errors_and_refused_data_as_problems() {
         let summary = |errors: usize, data| Summary {
@@ -1244,6 +1325,7 @@ mod tests {
             errors: vec!["x".into(); errors],
             data,
             notes: vec![],
+            problems: vec![],
             full: true,
             pick: Pick::default(),
         };

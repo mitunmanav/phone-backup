@@ -111,8 +111,8 @@ pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
         .count()
 }
 
-/// The backup's report: what it holds (`held` files), every file copied this time and every file
-/// that failed.
+/// The backup's report: what it holds (`held` files), what went wrong besides the copies, every
+/// file copied this time and every file that failed.
 pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: usize) {
     let mut body = format!(
         "Copied {} this time. The backup holds {}.\n",
@@ -138,6 +138,7 @@ pub(crate) fn write_report(s: &Summary, copied: &[PathBuf], held: usize) {
         0 => String::new(),
         n => format!("\n{head} ({}):\n{}\n", count(n), items.join("\n")),
     };
+    body += &list("Problems", s.problems.clone());
     body += &list("Could not copy", s.errors.clone());
     body += &list(
         "Copied",
@@ -229,6 +230,7 @@ mod tests {
             errors: vec![r"/sdcard/b.jpg -> C:\b.jpg".into()],
             data: vec![("Contacts", true), ("Messages", false)],
             notes: vec!["Some messages may be missing.".into()],
+            problems: vec![],
             full: true,
             pick: Pick {
                 apps: false,
@@ -253,6 +255,31 @@ mod tests {
             "Copied (1):\n{}",
             Path::new("files").join("a.jpg").display()
         )));
+    }
+
+    #[test]
+    fn the_report_lists_problems_under_their_own_heading() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Summary {
+            name: "Pixel 8".into(),
+            root: dir.path().to_path_buf(),
+            files: 1,
+            copied: 0,
+            errors: vec![],
+            data: vec![],
+            notes: vec![],
+            problems: vec!["The checksum file could not be saved.".into()],
+            full: false,
+            pick: Pick::default(),
+        };
+
+        write_report(&s, &[], 1);
+
+        let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
+        assert!(
+            text.contains("Problems (1):\nThe checksum file could not be saved.\n"),
+            "{text}"
+        );
     }
 
     #[test]

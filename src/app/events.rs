@@ -428,6 +428,7 @@ mod tests {
             errors: Vec::new(),
             data: Vec::new(),
             notes: Vec::new(),
+            problems: Vec::new(),
             full: true,
             pick: Pick::default(),
         };
