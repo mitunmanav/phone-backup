@@ -130,7 +130,10 @@ pub(crate) fn say_already_open() {
 }
 
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
-/// crashed or was killed never deleted its own. This run's folder (`pid`) is kept.
+/// crashed or was killed never deleted its own. This run's folder (`pid`) is kept, and so is
+/// that of a run still going: one window runs per user session, but a second session of the
+/// same user shares this temp folder, and a window runs anyway when the system cannot say
+/// whether another is open.
 pub(crate) fn remove_old_open_copies(temp: &Path, pid: u32) {
     let Ok(entries) = fs::read_dir(temp) else {
         return;
@@ -141,7 +144,7 @@ pub(crate) fn remove_old_open_copies(temp: &Path, pid: u32) {
             .to_str()
             .and_then(|n| n.strip_prefix("phone-backup-open-"))
             .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n != pid);
+            .is_some_and(|n| n != pid && !disk::process_alive(n));
         // Never a link: only a real folder of this app's is removed.
         if other_run && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
@@ -355,19 +358,66 @@ mod tests {
         assert!(!close_needs_asking(false, None));
     }
 
+    /// A process that runs until its input is closed.
+    fn waiting_process() -> std::process::Child {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("findstr");
+            c.arg("x");
+            c
+        } else {
+            Command::new("cat")
+        };
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// A folder of opened copies made by run `pid`, holding one copy.
+    fn opened_by(temp: &Path, pid: u32) -> PathBuf {
+        let dir = temp.join(format!("phone-backup-open-{pid}"));
+        fs::create_dir_all(dir.join("ab12")).unwrap();
+        fs::write(dir.join("ab12/photo.jpg"), "photo").unwrap();
+        dir
+    }
+
     #[test]
-    fn old_runs_plain_copies_are_removed_and_this_runs_are_kept() {
+    fn opened_copies_of_an_ended_run_are_removed() {
         let temp = tempfile::tempdir().unwrap();
-        let (old, mine, other) = (
-            temp.path().join("phone-backup-open-999999"),
-            temp.path().join("phone-backup-open-42"),
-            temp.path().join("phone-backup-opener"),
-        );
-        for dir in [&old, &mine, &other] {
-            fs::create_dir_all(dir.join("ab12")).unwrap();
-        }
-        remove_old_open_copies(temp.path(), 42);
+        let mut ended = waiting_process();
+        drop(ended.stdin.take());
+        ended.wait().unwrap();
+        let old = opened_by(temp.path(), ended.id());
+
+        remove_old_open_copies(temp.path(), std::process::id());
+
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn opened_copies_of_a_running_app_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut running = waiting_process();
+        let theirs = opened_by(temp.path(), running.id());
+
+        remove_old_open_copies(temp.path(), std::process::id());
+
+        let kept = theirs.exists();
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        assert!(kept);
+    }
+
+    #[test]
+    fn this_runs_opened_copies_and_other_folders_are_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let mine = opened_by(temp.path(), std::process::id());
+        let other = temp.path().join("phone-backup-opener");
+        fs::create_dir_all(&other).unwrap();
+
+        remove_old_open_copies(temp.path(), std::process::id());
+
         assert!(mine.exists() && other.exists());
     }
 }

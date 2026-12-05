@@ -181,6 +181,37 @@ fn is_link(path: &Path) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// True while process `pid` runs on this computer. A process this user may not look at
+/// counts as running, so its files are left alone.
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked before use and closed once; `code` outlives the call.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let running = GetExitCodeProcess(handle, &mut code) == 0 || code == STILL_ACTIVE as u32;
+        CloseHandle(handle);
+        running
+    }
+}
+
+/// True while process `pid` runs on this computer. A system without `/proc` cannot say, and
+/// then every process counts as running, so nothing of another's is removed.
+#[cfg(not(windows))]
+pub fn process_alive(pid: u32) -> bool {
+    let proc = Path::new("/proc");
+    !proc.join("self").exists() || proc.join(pid.to_string()).exists()
+}
+
 /// Total bytes of the files in a folder and the folders inside it.
 pub fn folder_size(path: &Path) -> u64 {
     fs::read_dir(path)
