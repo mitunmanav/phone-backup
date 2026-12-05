@@ -538,8 +538,11 @@ pub fn restore_files(
         .copied()
         .chain(temps.iter().map(String::as_str))
         .collect();
-    // A folder that was not made fails its push; the copies then count as not copied.
     device.shell_each("mkdir -p", &make);
+    // A folder the phone would not make (a read-only SD card) is named, and its files are not
+    // sent. When the phone does not say, each push is still checked on the phone.
+    let unmade = missing_dirs(device, &make).unwrap_or_default();
+    let mut not_made: BTreeMap<&str, usize> = BTreeMap::new();
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
@@ -558,6 +561,10 @@ pub fn restore_files(
         });
         if hold() {
             break;
+        }
+        if unmade.contains(dir) || unmade.contains(temp) {
+            *not_made.entry(dir).or_default() += batch.len();
+            continue;
         }
         // The list read before may have missed a folder the phone would not show; a file
         // there now is never replaced. When the phone cannot say, the batch is not sent.
@@ -688,6 +695,10 @@ pub fn restore_files(
             example(&unchecked)
         );
     }
+    if !not_made.is_empty() {
+        msg += " ";
+        msg += &not_made_line(&not_made);
+    }
     if !hidden.is_empty() {
         msg += &format!(
             " {} {} not copied because the phone would not show whether {} already there, for example {}.",
@@ -720,7 +731,11 @@ pub fn restore_files(
     }
     Ok((
         msg,
-        broken.len() + unchecked.len() + hidden.len() + left_out.len(),
+        broken.len()
+            + unchecked.len()
+            + hidden.len()
+            + not_made.values().sum::<usize>()
+            + left_out.len(),
     ))
 }
 
@@ -756,6 +771,48 @@ const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so 
 
 /// The error of `scan` for a folder with no saved files.
 const NO_FILES: &str = "This folder has no saved files.";
+
+/// Which of the phone folders `dirs` are not there, or None when the phone did not answer in
+/// full. Asked in lines short enough for any phone.
+fn missing_dirs(device: &dyn Device, dirs: &[&str]) -> Option<HashSet<String>> {
+    let mut missing = HashSet::new();
+    for part in batches(&dirs_line(&[]), dirs, LINE) {
+        missing.extend(parse_missing(
+            &device.shell(&dirs_line(part)).unwrap_or_default(),
+        )?);
+    }
+    Some(missing)
+}
+
+/// The shell line that prints each of `dirs` that is not a folder, then `END`.
+fn dirs_line(dirs: &[&str]) -> String {
+    let quoted: Vec<String> = dirs.iter().map(|d| sh_quote(d)).collect();
+    format!(
+        r#"for d in {}; do [ -d "$d" ] || echo "$d"; done; echo {END}"#,
+        quoted.join(" ")
+    )
+}
+
+/// Reads what `dirs_line` printed; None when it was cut short.
+fn parse_missing(out: &str) -> Option<Vec<String>> {
+    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    (lines.pop() == Some(END)).then(|| lines.into_iter().map(String::from).collect())
+}
+
+/// The line for files not sent because the phone would not make their folders: each folder
+/// with how many files were meant for it.
+fn not_made_line(folders: &BTreeMap<&str, usize>) -> String {
+    let n = folders.values().sum();
+    let first = folders.keys().next().copied().unwrap_or_default();
+    let which = match folders.len() {
+        1 => format!("the folder {first}"),
+        k => format!("{} folders for them, for example {first}", count(k)),
+    };
+    format!(
+        "{} could not be copied because the phone could not make {which}. Check that the phone or its SD card can be written to.",
+        files(n)
+    )
+}
 
 /// What the phone said about some paths: which exist now, and which it could not say, as a
 /// folder on the way is one the shell may not look into.
@@ -1277,6 +1334,30 @@ mod tests {
                 unknown: HashSet::from(["/sdcard/Hidden/b.jpg".to_string()]),
             })
         );
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_made_is_named() {
+        let one = BTreeMap::from([("/storage/1234-AB/Music", 3)]);
+        let two = BTreeMap::from([("/storage/1234-AB/Music", 3), ("/storage/1234-AB/DCIM", 1)]);
+
+        assert_eq!(
+            not_made_line(&one),
+            "3 files could not be copied because the phone could not make the folder /storage/1234-AB/Music. Check that the phone or its SD card can be written to."
+        );
+        assert_eq!(
+            not_made_line(&two),
+            "4 files could not be copied because the phone could not make 2 folders for them, for example /storage/1234-AB/DCIM. Check that the phone or its SD card can be written to."
+        );
+    }
+
+    #[test]
+    fn a_folder_check_names_the_missing_folders_unless_cut_off() {
+        assert_eq!(
+            parse_missing("/storage/1234-AB/Music\r\nphone-backup-checked\r\n"),
+            Some(vec!["/storage/1234-AB/Music".to_string()])
+        );
+        assert_eq!(parse_missing("/storage/1234-AB/Music\n"), None);
     }
 
     #[test]

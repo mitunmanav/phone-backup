@@ -49,6 +49,10 @@ struct State {
     on_move: BTreeMap<String, Vec<u8>>,
     /// Starts of shell lines whose answer loses its last line, as if cut short.
     cut_answers: Vec<String>,
+    /// Folders `mkdir` made, empty or not.
+    dirs: BTreeSet<String>,
+    /// Folders where nothing can be made or saved.
+    read_only: BTreeSet<String>,
     pushed: Vec<String>,
     installed: Vec<Vec<String>>,
 }
@@ -163,6 +167,12 @@ impl FakePhone {
     /// as when the phone's answer is cut short.
     pub fn cut_answers(&self, start: &str) {
         self.state().cut_answers.push(start.into());
+    }
+
+    /// From now on, nothing can be made or saved in `folder` or under it, as on an SD card the
+    /// phone mounts read-only.
+    pub fn read_only(&self, folder: &str) {
+        self.state().read_only.insert(folder.into());
     }
 
     /// Undoes `break_pushes` and `stick`: the phone works as it should again.
@@ -287,6 +297,9 @@ impl Device for FakePhone {
                 false => bytes,
             };
             s.pushed.push(at.clone());
+            if held(&s.read_only, &at) {
+                continue;
+            }
             s.files.insert(at, (bytes, mtime));
         }
         for (path, bytes) in std::mem::take(&mut s.during_push) {
@@ -378,6 +391,18 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out + "__pb_end=0\n";
     }
+    if let Some(rest) = line.strip_prefix("for d in ") {
+        let list = rest.split_once("; do").map_or("", |(l, _)| l);
+        let mut out: String = words(list)
+            .into_iter()
+            .filter(|d| !s.dirs.contains(d) && !exists(s, d))
+            .map(|d| format!("{d}\n"))
+            .collect();
+        if let Some((_, end)) = line.rsplit_once("echo ") {
+            out += &format!("{}\n", end.trim());
+        }
+        return out;
+    }
     if line.starts_with("for f in ") {
         let list = line
             .strip_prefix("for f in ")
@@ -439,6 +464,16 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .iter()
             .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
             .collect(),
+        ("mkdir", "-p") => {
+            for dir in w[2..].iter().filter(|d| !held(&s.read_only, d)) {
+                let mut at = dir.trim_end_matches('/');
+                while !at.is_empty() {
+                    s.dirs.insert(at.to_string());
+                    at = at.rsplit_once('/').map_or("", |(up, _)| up);
+                }
+            }
+            String::new()
+        }
         ("rm", _) => {
             for p in w[1..].iter().filter(|p| !p.starts_with('-')) {
                 remove(s, p);
@@ -460,17 +495,21 @@ fn without_last_line(text: &str) -> String {
     }
 }
 
+/// True when `path` is one of `folders` or inside one.
+fn held(folders: &BTreeSet<String>, path: &str) -> bool {
+    folders
+        .iter()
+        .any(|h| path == h || path.starts_with(&format!("{h}/")))
+}
+
 /// Removes the file or folder `path`, but nothing `stick` holds.
 fn remove(s: &mut State, path: &str) {
     let inside = format!("{path}/");
     let stuck = s.stuck.clone();
-    let held = |f: &str| {
-        stuck
-            .iter()
-            .any(|h| f == h || f.starts_with(&format!("{h}/")))
-    };
     s.files
-        .retain(|f, _| held(f) || (f != path && !f.starts_with(&inside)));
+        .retain(|f, _| held(&stuck, f) || (f != path && !f.starts_with(&inside)));
+    s.dirs
+        .retain(|d| held(&stuck, d) || (d != path && !d.starts_with(&inside)));
 }
 
 /// True when the phone has the file `path`, or a folder there with files in it.

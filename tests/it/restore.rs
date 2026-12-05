@@ -331,3 +331,24 @@ fn a_restore_of_long_named_files_sends_only_lines_an_old_phone_accepts() {
     let longest = new.shell_lines().iter().map(String::len).max().unwrap();
     assert!(longest <= LINE, "{longest}");
 }
+
+#[test]
+fn files_under_an_unmakeable_folder_are_not_pushed() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/a.jpg", "photo");
+    old.put("/storage/1234-AB/Music/s.mp3", "song");
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+    new.put("/storage/1234-AB/other.txt", "already there");
+    new.read_only("/storage/1234-AB");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert_eq!(new.pushed().len(), 1, "{:?}", new.pushed());
+    assert!(
+        said.contains("the phone could not make the folder /storage/1234-AB/Music"),
+        "{said}"
+    );
+}
