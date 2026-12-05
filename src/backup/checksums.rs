@@ -4,7 +4,7 @@ use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{no_link_below, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::verify_history;
-use crate::words::{count, files};
+use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read};
@@ -298,14 +298,31 @@ pub(crate) fn holds_phone_files(rel: &str) -> bool {
             || top.starts_with("storage_"))
 }
 
-/// Files of the backup's phone folders that have no sum, so Verify cannot check them.
-fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Vec<String> {
-    walk(root, |rel| rel == HISTORY)
-        .files
-        .into_iter()
-        .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))
-        .map(|f| f.rel)
-        .collect()
+/// What Verify cannot check outside the checksum file's list.
+struct Unlisted {
+    /// Files of the backup's phone folders that have no sum.
+    unsummed: Vec<String>,
+    /// Folders and files of the backup that could not be read: what they hold is unknown.
+    unreadable: usize,
+    /// Links and junctions in the phone folders, never followed.
+    links: usize,
+}
+
+/// Looks through the backup, history aside, for what Verify cannot check by the sums.
+fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
+    let found = walk(root, |rel| rel == HISTORY);
+    // A phone folder that is itself a link counts too: "files" holds phone files.
+    let in_phone_folder = |p: &PathBuf| holds_phone_files(&format!("{}/", rel(root, p)));
+    Unlisted {
+        unreadable: found.errors.len(),
+        links: found.links.iter().filter(|p| in_phone_folder(p)).count(),
+        unsummed: found
+            .files
+            .into_iter()
+            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))
+            .map(|f| f.rel)
+            .collect(),
+    }
 }
 
 /// Re-hashes every file listed in a backup's checksums and says which changed or went missing,
@@ -351,12 +368,17 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             bad[what].push(path.as_str());
         }
     }
-    let unsummed = without_sums(root, &sums);
+    let Unlisted {
+        unsummed,
+        unreadable,
+        links,
+    } = without_sums(root, &sums);
     let (older, history) = verify_history(root, report);
     if stopped() {
         return Err("You stopped the check. The backup was not changed.".into());
     }
-    if bad.iter().all(Vec::is_empty) && unsummed.is_empty() && history.is_empty() {
+    let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
+    if bad.iter().all(Vec::is_empty) && unlisted && history.is_empty() {
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
@@ -398,6 +420,26 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
                 "they have"
             },
             for_example(&names)
+        );
+    }
+    if unreadable > 0 {
+        msg += &match unreadable {
+            1 => "1 folder in the backup could not be read, so the files in it were not checked.\n"
+                .to_string(),
+            n => format!(
+                "{} folders in the backup could not be read, so the files in them were not checked.\n",
+                count(n)
+            ),
+        };
+    }
+    if links > 0 {
+        msg += &format!(
+            "{} in the backup {} not checked: a link can lead anywhere on this computer.\n",
+            match links {
+                1 => "1 link or shortcut folder".to_string(),
+                n => format!("{} links or shortcut folders", count(n)),
+            },
+            were(links)
         );
     }
     for line in &history {
@@ -630,6 +672,46 @@ mod tests {
         assert!(
             err.contains("1 file could not be read, for example files/a.jpg."),
             "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_does_not_say_all_match_when_a_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = backup(&[("files/a.jpg", "abc"), ("files/Locked/b.jpg", "b")]);
+        let a = dir.path().join("files/a.jpg");
+        update_sums(dir.path(), &[], &[a], &quiet).unwrap();
+        let locked = dir.path().join("files/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            eprintln!("this user reads any folder: nothing checked");
+            return;
+        }
+
+        let said = verify(dir.path(), &quiet);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = said.unwrap_err();
+        assert!(
+            err.contains("1 folder in the backup could not be read"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_mentions_a_link_in_a_phone_folder() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        update_sums(dir.path(), &[], &[dir.path().join("files/a.jpg")], &quiet).unwrap();
+        let outside = backup(&[("b.jpg", "b")]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("files/Linked")).unwrap();
+
+        let err = verify(dir.path(), &quiet).unwrap_err();
+
+        assert_eq!(
+            err,
+            "1 link or shortcut folder in the backup was not checked: a link can lead anywhere on this computer."
         );
     }
 
