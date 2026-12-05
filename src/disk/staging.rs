@@ -24,6 +24,33 @@ pub fn is_staging(name: &str) -> bool {
     lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
 }
 
+/// Creates a new, empty file with a staging name in `dest`'s folder and returns its path: a name
+/// no other file had, owned by the caller from then on. A file renamed onto it is hidden from
+/// every walk and replaces nothing but the empty file.
+pub fn reserve(dest: &Path) -> io::Result<PathBuf> {
+    reserve_beside(dest).map(|(path, _)| path)
+}
+
+fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for _ in 0..128 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let part = parent.join(format!("{PREFIX}{}-{id}{SUFFIX}", std::process::id()));
+        match File::create_new(&part) {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not reserve a unique staging file",
+    ))
+}
+
 /// A reserved staging file beside `dest`. Write to [`Staged::path`] (or to [`Staged::file`]),
 /// then call [`Staged::commit`]. Dropping it without a commit removes the staging file and
 /// leaves `dest` as it was.
@@ -38,29 +65,12 @@ impl Staged {
     /// Reserves a new, empty staging file in `dest`'s folder. The name is unique for this
     /// process and is never one that already exists, so another writer's file is never reused.
     pub fn new(dest: &Path) -> io::Result<Self> {
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        for _ in 0..128 {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let part = parent.join(format!("{PREFIX}{}-{id}{SUFFIX}", std::process::id()));
-            match File::create_new(&part) {
-                Ok(file) => {
-                    return Ok(Self {
-                        part,
-                        dest: dest.to_path_buf(),
-                        file: Some(file),
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "Could not reserve a unique staging file",
-        ))
+        let (part, file) = reserve_beside(dest)?;
+        Ok(Self {
+            part,
+            dest: dest.to_path_buf(),
+            file: Some(file),
+        })
     }
 
     /// Where to write the new copy, for tools such as `adb pull` that write by path.

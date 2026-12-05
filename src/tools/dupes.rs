@@ -71,20 +71,46 @@ fn duplicates_until(
 
 /// Deletes the ticked copies from the backup on this computer, and their checksums, so
 /// Verify does not call them missing. Each comes with a copy that stays; a file whose contents
-/// no longer match that copy (a backup ran since the search) is kept.
+/// no longer match that copy (a backup ran since the search) is kept, and so is one outside
+/// `folder`. While a copy is checked and deleted, the copy that stays is held open so that
+/// nothing can change or delete it (on Windows), and the copy itself is first moved to a
+/// private name, so the file compared is the very file deleted.
 pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result<String, String> {
-    let (mut gone, mut bytes, mut failed, mut differ) = (0, 0, 0, 0);
+    delete_copies_with(folder, paths, &|_, _| {})
+}
+
+/// What deleting one copy did.
+enum Deleted {
+    Gone,
+    /// Not the same as the copy that stays: put back.
+    Differs,
+    /// Not the same, and a new file took its name meanwhile: it stays at this private name.
+    SetAside(PathBuf),
+    /// Outside the backup, or the same file as the copy that stays.
+    Outside,
+    Failed,
+}
+
+/// `delete_copies`, calling `between(copy, keep)` once a copy is moved aside, before it is
+/// compared.
+fn delete_copies_with(
+    folder: &Path,
+    paths: &[(PathBuf, u64, PathBuf)],
+    between: &dyn Fn(&Path, &Path),
+) -> Result<String, String> {
+    let inside = fs::canonicalize(folder).ok();
+    let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
+    let mut aside = Vec::new();
     for (path, n, keep) in paths {
-        if !same_contents(path, keep) {
-            differ += 1;
-            continue;
-        }
-        match fs::remove_file(path) {
-            Ok(()) => {
+        match delete_one(inside.as_deref(), path, keep, between) {
+            Deleted::Gone => {
                 gone += 1;
                 bytes += n;
             }
-            Err(_) => failed += 1,
+            Deleted::Differs => differ += 1,
+            Deleted::SetAside(at) => aside.push(at),
+            Deleted::Outside => outside += 1,
+            Deleted::Failed => failed += 1,
         }
     }
     // Drops the sums of files no longer in the folder; hashes nothing.
@@ -107,6 +133,26 @@ pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result
             if differ == 1 { "it is" } else { "they are" }
         );
     }
+    if let Some(first) = aside.first() {
+        msg += &format!(
+            " {} changed while being deleted and a new file took {} name, so {} kept under another name, for example {}.",
+            copies(aside.len()),
+            if aside.len() == 1 { "its" } else { "their" },
+            if aside.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            first.display()
+        );
+    }
+    if outside > 0 {
+        msg += &format!(
+            " {} left alone: {} not inside this backup.",
+            copies(outside),
+            if outside == 1 { "it is" } else { "they are" }
+        );
+    }
     if let Err(e) = sums {
         msg += &format!(
             " The checksum file could not be updated ({e}), so Verify may call the deleted copies missing."
@@ -115,13 +161,83 @@ pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result
     Ok(msg)
 }
 
-/// True when both backup files hold the same contents. A sealed file is compared by the file
-/// inside it, since sealing the same file twice never gives the same bytes.
-fn same_contents(a: &Path, b: &Path) -> bool {
-    if !store::is_sealed(a) && !store::is_sealed(b) {
+/// Deletes `path` when it still holds what `keep` holds. Both must be inside `folder` (as
+/// `fs::canonicalize` gives it) and be two different files.
+fn delete_one(
+    folder: Option<&Path>,
+    path: &Path,
+    keep: &Path,
+    between: &dyn Fn(&Path, &Path),
+) -> Deleted {
+    let (Some(folder), Ok(real), Ok(twin)) =
+        (folder, fs::canonicalize(path), fs::canonicalize(keep))
+    else {
+        return Deleted::Outside;
+    };
+    if !real.starts_with(folder) || !twin.starts_with(folder) || real == twin {
+        return Deleted::Outside;
+    }
+    let Ok(_held) = hold(keep) else {
+        return Deleted::Failed;
+    };
+    let Ok(at) = disk::reserve(path) else {
+        return Deleted::Failed;
+    };
+    if fs::rename(path, &at).is_err() {
+        let _ = fs::remove_file(&at);
+        return Deleted::Failed;
+    }
+    between(path, keep);
+    if same_contents(&at, store::is_sealed(path), keep) {
+        if fs::remove_file(&at).is_ok() {
+            return Deleted::Gone;
+        }
+        let _ = put_back(&at, path);
+        return Deleted::Failed;
+    }
+    match put_back(&at, path) {
+        Ok(()) => Deleted::Differs,
+        Err(_) => Deleted::SetAside(at),
+    }
+}
+
+/// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
+/// link gives the name only if it is free; a drive without hard links is checked first.
+fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
+    match fs::hard_link(at, path) {
+        Ok(()) => fs::remove_file(at),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => fs::rename(at, path),
+    }
+}
+
+/// Opens `keep` so that, on Windows, no other program can change, move or delete it until the
+/// returned file is closed; it can still be read.
+fn hold(keep: &Path) -> std::io::Result<fs::File> {
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only: others may read, but not write or delete.
+        open.share_mode(1);
+    }
+    open.open(keep)
+}
+
+/// True when the backup file at `a` (sealed when `a_sealed`, whatever its name) holds the same
+/// contents as `b`. A sealed file is compared by the file inside it, since sealing the same
+/// file twice never gives the same bytes.
+fn same_contents(a: &Path, a_sealed: bool, b: &Path) -> bool {
+    if !a_sealed && !store::is_sealed(b) {
         return disk::same_file(a, b);
     }
-    match (store::plain_sha256(a), store::plain_sha256(b)) {
+    let a = match a_sealed {
+        true => store::sealed_sha256(a),
+        false => store::plain_sha256(a),
+    };
+    match (a, store::plain_sha256(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
@@ -233,5 +349,80 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(msg.starts_with("Deleted 1 copy from the backup"), "{msg}");
         assert!(!b.exists() && a.exists());
+    }
+
+    #[test]
+    fn a_file_written_at_the_same_name_during_delete_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(dir.path(), "files/b.jpg", "same");
+        let new_photo = |copy: &Path, _: &Path| fs::write(copy, "a new photo").unwrap();
+
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &new_photo).unwrap();
+
+        assert!(msg.starts_with("Deleted 1 copy from the backup"), "{msg}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "same");
+        assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_kept_copy_removed_during_delete_keeps_its_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(dir.path(), "files/b.jpg", "same");
+        let remove_kept = |_: &Path, keep: &Path| {
+            let _ = fs::remove_file(keep);
+        };
+
+        delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &remove_kept).unwrap();
+
+        let left: Vec<String> = [&a, &b]
+            .iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .collect();
+        assert_eq!(left, ["same"]);
+    }
+
+    #[test]
+    fn a_changed_copy_whose_name_was_taken_is_kept_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(dir.path(), "files/b.jpg", "same");
+        let changed = |copy: &Path, _: &Path| {
+            let aside = fs::read_dir(copy.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| disk::is_staging(&p.file_name().unwrap().to_string_lossy()))
+                .unwrap();
+            fs::write(aside, "edit").unwrap();
+            fs::write(copy, "a new photo").unwrap();
+        };
+
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed).unwrap();
+
+        assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
+        assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_copy_outside_the_backup_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(elsewhere.path(), "b.jpg", "same");
+
+        let msg = delete_copies(
+            dir.path(),
+            &[(b.clone(), 4, a.clone()), (a.clone(), 4, a.clone())],
+        )
+        .unwrap();
+
+        assert!(
+            msg.contains("2 copies left alone: they are not inside this backup"),
+            "{msg}"
+        );
+        assert!(a.exists() && b.exists());
     }
 }

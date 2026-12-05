@@ -124,9 +124,14 @@ pub fn plain_sha256(path: &Path) -> io::Result<[u8; 32]> {
     if !is_sealed(&at) {
         return sha256_bytes(&at);
     }
-    let k = key_near(&at)?;
+    sealed_sha256(&at)
+}
+
+/// SHA-256 of the file sealed at `path`, whatever its name, opened with its backup's key.
+pub fn sealed_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    let k = key_near(path)?;
     let mut h = Hasher(sha2::Digest::new());
-    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(&at)?), &mut h)?;
+    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(path)?), &mut h)?;
     Ok(sha2::Digest::finalize(h.0).into())
 }
 
