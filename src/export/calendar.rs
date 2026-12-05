@@ -86,7 +86,7 @@ fn from_item(item: &Value) -> Event {
 
 /// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
 /// without the "T" the standard asks for, so "M" after either is minutes.
-fn duration_ms(text: &str) -> Option<i64> {
+pub(crate) fn duration_ms(text: &str) -> Option<i64> {
     let rest = text.trim().strip_prefix('+').unwrap_or(text.trim());
     let rest = rest.strip_prefix('P')?;
     let (mut total, mut number, mut any) = (0i64, String::new(), false);

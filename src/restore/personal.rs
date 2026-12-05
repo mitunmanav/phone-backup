@@ -304,7 +304,9 @@ pub(crate) fn restore_personal(
                 total,
                 done: &mut done,
             };
-            let (added, failed, confirmed, end) = adding.all(new);
+            let all_saved = items.iter().find(|(k, ..)| *k == *kind);
+            let all_saved = all_saved.map_or(&[][..], |(.., list)| list.as_slice());
+            let (added, failed, confirmed, end) = adding.all(new, all_saved, new.len() + lost);
             failed_all += failed + lost;
             said.push(line(
                 name,
@@ -379,8 +381,14 @@ impl Adding<'_> {
     /// Adds `new` and returns how many the phone now shows, how many failed, whether the phone
     /// confirmed those counts (false when it could not be asked afterwards: they are then the
     /// helper's own), and how it ended early: Ok with a line when only this kind stopped, Err
-    /// when the restore must end.
-    fn all(&mut self, new: &[&Value]) -> (usize, usize, bool, Option<Result<String, String>>) {
+    /// when the restore must end. `saved` is every saved item of the kind, `lacking` how many of
+    /// them the phone lacked before.
+    fn all(
+        &mut self,
+        new: &[&Value],
+        saved: &[Value],
+        lacking: usize,
+    ) -> (usize, usize, bool, Option<Result<String, String>>) {
         let kind = self.kind;
         // A restored message is never one a messages app would send again.
         let sendable: Vec<Value> = new.iter().map(|i| unsendable(kind, i)).collect();
@@ -438,14 +446,21 @@ impl Adding<'_> {
         if !sent.is_empty()
             && let Ok(after) = self.helper.items(kind)
         {
-            let still = missing(kind, &sent, &as_saved(kind, after)).1.len();
-            let shown = (sent.len() - still).min(added);
+            let still = missing(kind, saved, &as_saved(kind, after)).1.len();
+            let shown = shown_added(lacking, still, added);
             failed += added - shown;
             added = shown;
             confirmed = true;
         }
         (added, failed, confirmed, end)
     }
+}
+
+/// How many of the `added` items the phone shows: as many fewer saved items as it now lacks
+/// than the `before` it lacked. Matched against all saved items, a copy dropped by the phone
+/// is not hidden by one alike that was already there.
+fn shown_added(before: usize, still: usize, added: usize) -> usize {
+    before.saturating_sub(still).min(added)
 }
 
 /// The picture message attachments of a backup, pushed to the phone a batch at a time.
@@ -694,6 +709,15 @@ mod tests {
     fn a_lost_or_stopped_helper_ends_the_restore() {
         assert_eq!(refused("Contacts", &Failure::Lost), None);
         assert_eq!(refused("Contacts", &Failure::Stopped), None);
+    }
+
+    #[test]
+    fn a_dropped_copy_of_an_item_already_on_the_phone_is_not_counted_as_added() {
+        let (lacking_before, lacking_after, added_by_helper) = (1, 1, 1);
+
+        let shown = shown_added(lacking_before, lacking_after, added_by_helper);
+
+        assert_eq!(shown, 0);
     }
 
     #[test]

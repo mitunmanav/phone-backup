@@ -2,7 +2,7 @@
 //! and which of them a phone already has. Nothing here talks to a phone.
 
 use crate::backup::{PARTS, parts_list};
-use crate::export::{EVENT_KEYS, mms_tables, number_key, rows};
+use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, rows};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
 use crate::store::{plain_path, read_text, stored};
@@ -324,6 +324,45 @@ fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
     item[key].as_str().unwrap_or("").trim()
 }
 
+/// `str_of`, with the text backups' "NULL" read as empty, as the helper gives it.
+fn text_of<'a>(item: &'a Value, key: &str) -> &'a str {
+    match str_of(item, key) {
+        "NULL" => "",
+        t => t,
+    }
+}
+
+/// How long an event lasts, as the helper puts it back: from its end, or else its length; in
+/// whole days for an all-day event, in seconds for any other. None when the item gives neither,
+/// as older text backups of repeating events do.
+fn event_length(item: &Value) -> Option<String> {
+    let start: i64 = str_of(item, "dtstart").parse().ok()?;
+    let ms = str_of(item, "dtend")
+        .parse::<i64>()
+        .ok()
+        .filter(|end| *end >= start)
+        .map(|end| end - start)
+        .or_else(|| duration_ms(str_of(item, "duration")))?;
+    Some(if str_of(item, "allDay") == "1" {
+        format!("{}d", (ms / 86_400_000).max(1))
+    } else {
+        format!("{}s", ms / 1000)
+    })
+}
+
+/// An event's key without its length: the title, start, repeat, all-day, place and notes.
+fn event_key(item: &Value) -> String {
+    let fields = [
+        "title",
+        "dtstart",
+        "rrule",
+        "allDay",
+        "eventLocation",
+        "description",
+    ];
+    fields.map(|k| text_of(item, k)).join("|")
+}
+
 /// A message box or type that a messages app could send again (outbox 4, queued 6) as failed
 /// (5): a restored message must never go out a second time.
 pub(super) fn unsendable(kind: &str, item: &Value) -> Value {
@@ -431,7 +470,11 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
             s("date"),
             s("duration")
         ),
-        "calendar" => format!("{}|{}|{}", s("title"), s("dtstart"), s("rrule")),
+        "calendar" => format!(
+            "{}|{}",
+            event_key(item),
+            event_length(item).unwrap_or_default()
+        ),
         "sms" => format!("{}|{}|{}", number_key(s("address")), s("date"), s("body")),
         // Attachments are not compared: one that was not saved is not put back either.
         "mms" => {
@@ -468,36 +511,80 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     }
 }
 
-/// How many different items `saved` holds (the same item saved twice counts once), and those the
-/// phone does not have yet, each once.
+/// The keys a phone item can be matched by: its own, and for an event also the key without its
+/// length, which a saved event that lacks its length goes by.
+fn phone_keys(kind: &str, item: &Value) -> Vec<String> {
+    let mut keys = vec![record_key(kind, item)];
+    if kind == "calendar" {
+        keys.push(event_key(item));
+    }
+    keys
+}
+
+/// The key a saved item is matched by, and whether it is the looser one of an event saved
+/// without its length.
+fn saved_key(kind: &str, item: &Value) -> (String, bool) {
+    if kind == "calendar" && event_length(item).is_none() {
+        return (event_key(item), true);
+    }
+    (record_key(kind, item), false)
+}
+
+/// How many items `saved` holds, and those the phone does not have yet. Contacts go by what
+/// the phone's contacts already hold, each saved contact once. Every other item needs a phone
+/// item of its own: two alike in the backup and one on the phone add one, so items that are
+/// truly alike all come back and a second restore adds nothing.
 pub(super) fn missing<'a>(
     kind: &str,
     saved: &'a [Value],
     on_phone: &[Value],
 ) -> (usize, Vec<&'a Value>) {
-    let present: Box<dyn Fn(&Value) -> bool> = if kind == "contacts" {
+    if kind == "contacts" {
         let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
         for c in on_phone.iter().map(Contact::of) {
             by_name.entry(c.name.clone()).or_default().push(c);
         }
-        Box::new(move |item| {
+        let mut seen = HashSet::new();
+        let mut new = Vec::new();
+        for item in saved {
             let c = Contact::of(item);
-            by_name
+            let present = by_name
                 .get(&c.name)
-                .is_some_and(|list| list.iter().any(|p| p.covers(&c)))
-        })
-    } else {
-        let keys: HashSet<String> = on_phone.iter().map(|i| record_key(kind, i)).collect();
-        Box::new(move |item| keys.contains(&record_key(kind, item)))
-    };
-    let mut seen = HashSet::new();
-    let mut new = Vec::new();
-    for item in saved {
-        if seen.insert(record_key(kind, item)) && !present(item) {
-            new.push(item);
+                .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
+            if seen.insert(record_key(kind, item)) && !present {
+                new.push(item);
+            }
+        }
+        return (seen.len(), new);
+    }
+    let mut free: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, item) in on_phone.iter().enumerate().rev() {
+        for key in phone_keys(kind, item) {
+            free.entry(key).or_default().push(i);
         }
     }
-    (seen.len(), new)
+    let mut taken = vec![false; on_phone.len()];
+    let mut take = |key: &str| {
+        let list = free.get_mut(key)?;
+        while let Some(i) = list.pop() {
+            if !std::mem::replace(&mut taken[i], true) {
+                return Some(i);
+            }
+        }
+        None
+    };
+    let keys: Vec<(String, bool)> = saved.iter().map(|i| saved_key(kind, i)).collect();
+    let mut found = vec![false; saved.len()];
+    // Exact keys first, so a looser one never takes the phone item an exact one needs.
+    for loose in [false, true] {
+        for (i, (key, is_loose)) in keys.iter().enumerate() {
+            if *is_loose == loose {
+                found[i] = take(key).is_some();
+            }
+        }
+    }
+    let new = saved.iter().zip(found).filter(|(_, f)| !f).map(|(i, _)| i);
+    (saved.len(), new.collect())
 }
 
 #[cfg(test)]
@@ -631,16 +718,16 @@ mod tests {
     }
 
     #[test]
-    fn a_message_on_the_phone_or_saved_twice_is_added_once() {
+    fn a_message_already_on_the_phone_is_not_added_again() {
         let sms = json!([
-            {"address":"+91 1234567890","date":"5","body":"hi"},
             {"address":"+91 1234567890","date":"5","body":"hi"},
             {"address":"1234567890","date":"6","body":"hi"},
         ]);
         let on_phone = json!([{"address":"01234567890","date":"5","body":"hi","read":"1"}]);
+
         let (saved, new) = missing("sms", sms.as_array().unwrap(), on_phone.as_array().unwrap());
-        assert_eq!(new, [&sms[2]]);
-        assert_eq!(saved, 2, "the same message saved twice counts once");
+
+        assert_eq!((saved, new), (2, vec![&sms[1]]));
     }
 
     #[test]
@@ -657,14 +744,66 @@ mod tests {
 
     #[test]
     fn a_repeating_event_matches_without_its_end() {
-        let events = json!([{"title":"Gym","dtstart":"100","dtend":"200","rrule":"FREQ=WEEKLY"}]);
+        let events =
+            json!([{"title":"Gym","dtstart":"100000","dtend":"3700000","rrule":"FREQ=WEEKLY"}]);
         let on_phone =
-            json!([{"title":"Gym","dtstart":"100","duration":"P100S","rrule":"FREQ=WEEKLY"}]);
+            json!([{"title":"Gym","dtstart":"100000","duration":"P3600S","rrule":"FREQ=WEEKLY"}]);
         let (_, new) = missing(
             "calendar",
             events.as_array().unwrap(),
             on_phone.as_array().unwrap(),
         );
+        assert!(new.is_empty());
+    }
+
+    #[test]
+    fn events_alike_but_for_place_both_come_back() {
+        let event = |place: &str| json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":place});
+        let events = [event("Cafe"), event("Office")];
+        let on_phone = [event("Cafe")];
+
+        let (_, new) = missing("calendar", &events, &on_phone);
+
+        assert_eq!(new, [&events[1]]);
+    }
+
+    #[test]
+    fn two_identical_saved_events_both_come_back_once() {
+        let event = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000"});
+        let events = [event.clone(), event.clone()];
+        let on_phone = [event];
+
+        let (count, new) = missing("calendar", &events, &on_phone);
+
+        assert_eq!((count, new), (2, vec![&events[1]]));
+    }
+
+    #[test]
+    fn restoring_events_twice_adds_nothing_the_second_time() {
+        let lunch = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","allDay":"0","description":"NULL"});
+        let gym = json!({"title":"Gym","dtstart":"100000","dtend":"1900000","rrule":"FREQ=WEEKLY"});
+        let events = [lunch.clone(), lunch, gym];
+        // As the phone lists them once added: no "NULL", and a repeating one with a length.
+        let added = json!([
+            {"title":"Lunch","dtstart":"100000","dtend":"3700000","allDay":"0","description":""},
+            {"title":"Lunch","dtstart":"100000","dtend":"3700000","allDay":"0","description":""},
+            {"title":"Gym","dtstart":"100000","dtend":"","duration":"P1800S","rrule":"FREQ=WEEKLY"},
+        ]);
+
+        let (_, new) = missing("calendar", &events, added.as_array().unwrap());
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    #[test]
+    fn a_repeating_event_saved_without_its_length_still_matches() {
+        let events =
+            [json!({"title":"Gym","dtstart":"100000","dtend":"NULL","rrule":"FREQ=WEEKLY"})];
+        let on_phone =
+            [json!({"title":"Gym","dtstart":"100000","duration":"P1800S","rrule":"FREQ=WEEKLY"})];
+
+        let (_, new) = missing("calendar", &events, &on_phone);
+
         assert!(new.is_empty());
     }
 
