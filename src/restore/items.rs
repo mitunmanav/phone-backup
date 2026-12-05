@@ -475,7 +475,19 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
             event_key(item),
             event_length(item).unwrap_or_default()
         ),
-        "sms" => format!("{}|{}|{}", number_key(s("address")), s("date"), s("body")),
+        // A restored outbox or queued text is filed as failed; it is still the same text.
+        "sms" => {
+            let type_ = match s("type") {
+                "4" | "6" => "5",
+                t => t,
+            };
+            format!(
+                "{}|{}|{type_}|{}",
+                number_key(s("address")),
+                s("date"),
+                s("body")
+            )
+        }
         // Attachments are not compared: one that was not saved is not put back either.
         "mms" => {
             let list = |k: &str| item[k].as_array().map_or(&[][..], Vec::as_slice);
@@ -728,6 +740,27 @@ mod tests {
         let (saved, new) = missing("sms", sms.as_array().unwrap(), on_phone.as_array().unwrap());
 
         assert_eq!((saved, new), (2, vec![&sms[1]]));
+    }
+
+    #[test]
+    fn a_sent_and_a_received_text_alike_both_come_back() {
+        let text = |t: &str| json!({"address":"555","date":"5","type":t,"body":"hi"});
+        let sms = [text("1"), text("2")];
+        let on_phone = [text("1")];
+
+        let (_, new) = missing("sms", &sms, &on_phone);
+
+        assert_eq!(new, [&sms[1]]);
+    }
+
+    #[test]
+    fn a_restored_outbox_text_matches_its_failed_copy() {
+        let saved = [json!({"address":"555","date":"5","type":"4","body":"hi"})];
+        let on_phone = [unsendable("sms", &saved[0])];
+
+        let (_, new) = missing("sms", &saved, &on_phone);
+
+        assert!(new.is_empty());
     }
 
     #[test]
