@@ -14,7 +14,7 @@ use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{is_sealed, plain_path, plain_size, root_of};
 use crate::words::{count, files, or_list, size, were};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -570,11 +570,10 @@ pub fn restore_files(
     }
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
     let cut = not_whole(backup_root(folder), &jobs)?;
-    let (left_out, mut jobs): (Vec<Job>, Vec<Job>) =
+    let (left_out, jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
     let left_out_said = left_out_lines(&scan, &left_out);
-    let total = jobs.len();
 
     report(Msg::Status("Checking what is already on the phone…".into()));
     let roots: BTreeSet<String> = jobs.iter().map(|j| storage_of(&j.remote)).collect();
@@ -595,8 +594,9 @@ pub fn restore_files(
     if !device.connected() {
         return Err(DISCONNECTED_RESTORE.into());
     }
-    jobs.retain(|j| !on_phone.contains(&j.remote.to_lowercase()));
-    let skipped = total - jobs.len();
+    let (already, jobs): (Vec<Job>, Vec<Job>) = jobs
+        .into_iter()
+        .partition(|j| on_phone.contains(&j.remote.to_lowercase()));
 
     let to_copy = jobs.len();
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
@@ -622,14 +622,16 @@ pub fn restore_files(
         space_said.extend(room(place, here, &free)?);
     }
     if check {
+        let (same, other) = same_size(device, &already.iter().collect::<Vec<_>>());
         let msg = format!(
             "Files: will copy {} ({}) to the phone. {} already on the phone will be skipped; nothing is replaced.",
             files(to_copy),
             size(needed),
-            files(skipped)
+            files(same)
         );
         return Ok((
             std::iter::once(msg)
+                .chain(other_size_line(&other, false))
                 .chain(space_said)
                 .chain(left_out_said)
                 .collect::<Vec<_>>()
@@ -672,7 +674,7 @@ pub fn restore_files(
     let (mut copied, mut broken) = (0, Vec::new());
     // Files found on the phone only just before their push or their move into place, and
     // files moved by a line whose answer was cut short: they may or may not be there.
-    let (mut late, mut unchecked): (usize, Vec<&Job>) = (0, Vec::new());
+    let (mut late, mut unchecked): (Vec<&Job>, Vec<&Job>) = (Vec::new(), Vec::new());
     // Files in a folder the phone would not let the restore look into.
     let mut hidden: Vec<&Job> = Vec::new();
     for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
@@ -706,7 +708,7 @@ pub fn restore_files(
         let (now_there, batch): (Vec<&Job>, Vec<&Job>) = batch
             .into_iter()
             .partition(|j| there.there.contains(&j.remote));
-        late += now_there.len();
+        late.extend(now_there);
         if batch.is_empty() {
             continue;
         }
@@ -749,7 +751,7 @@ pub fn restore_files(
             if done.moved.contains(&i) {
                 copied += 1;
             } else if done.had.contains(&i) {
-                late += 1;
+                late.push(job);
             } else if done.unanswered.contains(&i) {
                 unchecked.push(job);
             } else {
@@ -764,7 +766,6 @@ pub fn restore_files(
         total: to_copy,
         now: String::new(),
     });
-    let skipped = skipped + late;
 
     // Android 10+ rescans on request so the Gallery shows the files; older phones do it on restart.
     let sdk: u32 = device
@@ -790,12 +791,18 @@ pub fn restore_files(
     if !device.connected() {
         return Err(DISCONNECTED_RESTORE.into());
     }
+    let skipped: Vec<&Job> = already.iter().chain(late).collect();
+    let (same, other) = same_size(device, &skipped);
     let mut msg = format!(
         "Copied {} back to the phone. {} {} already there.",
         files(copied),
-        files(skipped),
-        were(skipped)
+        files(same),
+        were(same)
     );
+    if let Some(line) = other_size_line(&other, true) {
+        msg += " ";
+        msg += &line;
+    }
     let example = |list: &[&Job]| {
         list.iter()
             .take(3)
@@ -859,6 +866,56 @@ pub fn restore_files(
             + not_made.values().sum::<usize>()
             + left_out.len()
             + scan.missing_old.len(),
+    ))
+}
+
+/// Of `skipped`, files the phone has under the same name: how many have the backup's size, and
+/// those of another size, which a restore never replaces either. A file whose size the phone did
+/// not give counts as the same.
+fn same_size<'a>(device: &dyn Device, skipped: &[&'a Job]) -> (usize, Vec<&'a Job>) {
+    if skipped.is_empty() {
+        return (0, Vec::new());
+    }
+    let paths: Vec<&str> = skipped.iter().map(|j| j.remote.as_str()).collect();
+    split_by_size(skipped, &device.shell_each("stat -c '%s %n'", &paths).out)
+}
+
+/// `same_size` from what `stat -c '%s %n'` printed for the skipped files.
+fn split_by_size<'a>(skipped: &[&'a Job], stat: &str) -> (usize, Vec<&'a Job>) {
+    let sizes: HashMap<&str, u64> = stat
+        .lines()
+        .filter_map(|l| {
+            let (n, path) = l.trim_end_matches('\r').split_once(' ')?;
+            Some((path, n.parse().ok()?))
+        })
+        .collect();
+    let other: Vec<&Job> = skipped
+        .iter()
+        .filter(|j| sizes.get(j.remote.as_str()).is_some_and(|n| *n != j.size))
+        .copied()
+        .collect();
+    (skipped.len() - other.len(), other)
+}
+
+/// The line for files left alone because the phone has another file of that name, or None.
+/// `done` after the restore, else for a check.
+fn other_size_line(other: &[&Job], done: bool) -> Option<String> {
+    let n = other.len();
+    let (has, copy) = match n {
+        0 => return None,
+        1 => ("has", "copy"),
+        _ => ("have", "copies"),
+    };
+    let put = match (done, n) {
+        (true, 1) => "was not put back",
+        (true, _) => "were not put back",
+        (false, _) => "will not be put back",
+    };
+    let examples: Vec<&str> = other.iter().take(3).map(|j| j.remote.as_str()).collect();
+    Some(format!(
+        "{} on the phone {has} the same name as one in the backup but a different size, so the backup's {copy} {put}, for example {}.",
+        files(n),
+        examples.join(", ")
     ))
 }
 
@@ -1495,6 +1552,29 @@ mod tests {
         let group: Vec<&Job> = videos.iter().collect();
         let plan: Vec<usize> = plan_pushes(&group).iter().map(Vec::len).collect();
         assert_eq!(plan, [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_same_name_different_size_file_is_reported_not_already_there() {
+        let jobs = [
+            job("files/a.jpg", "/sdcard/a.jpg", 5),
+            job("files/b c.jpg", "/sdcard/b c.jpg", 5),
+            job("files/d.jpg", "/sdcard/d.jpg", 5),
+        ];
+        let skipped: Vec<&Job> = jobs.iter().collect();
+
+        let (same, other) = split_by_size(&skipped, "5 /sdcard/a.jpg\r\n0 /sdcard/b c.jpg\n");
+
+        assert_eq!(same, 2);
+        assert_eq!(remotes_of(&other), ["/sdcard/b c.jpg"]);
+        assert_eq!(
+            other_size_line(&other, true).unwrap(),
+            "1 file on the phone has the same name as one in the backup but a different size, so the backup's copy was not put back, for example /sdcard/b c.jpg."
+        );
+    }
+
+    fn remotes_of<'a>(jobs: &[&'a Job]) -> Vec<&'a str> {
+        jobs.iter().map(|j| j.remote.as_str()).collect()
     }
 
     #[test]

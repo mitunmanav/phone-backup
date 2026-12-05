@@ -95,14 +95,43 @@ fn a_restore_never_replaces_a_file_already_on_the_phone() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());
     let new = FakePhone::new();
-    new.put("/sdcard/Documents/notes.txt", "the new phone's own notes");
+    new.put("/sdcard/Documents/notes.txt", "NOTES");
 
     let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
 
     assert!(said.contains("1 file was already there"), "{said}");
     assert_eq!(
         new.file("/sdcard/Documents/notes.txt").as_deref(),
-        Some(&b"the new phone's own notes"[..])
+        Some(&b"NOTES"[..])
+    );
+}
+
+#[test]
+fn restore_never_replaces_but_names_conflicts() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.put("/sdcard/Documents/notes.txt", "");
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert!(
+        check.contains("0 files already on the phone will be skipped"),
+        "{check}"
+    );
+    assert!(
+        check.contains("1 file on the phone has the same name as one in the backup but a different size, so the backup's copy will not be put back, for example /sdcard/Documents/notes.txt."),
+        "{check}"
+    );
+    assert!(said.contains("0 files were already there"), "{said}");
+    assert!(
+        said.contains("1 file on the phone has the same name as one in the backup but a different size, so the backup's copy was not put back"),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/sdcard/Documents/notes.txt").as_deref(),
+        Some(&b""[..])
     );
 }
 
@@ -333,7 +362,12 @@ fn a_file_made_on_the_phone_during_a_restore_is_left_as_it_was() {
 
     assert_eq!(failed, 0, "{said}");
     assert!(said.contains("Copied 2 files back"), "{said}");
-    assert!(said.contains("1 file was already there"), "{said}");
+    assert!(
+        said.contains(
+            "1 file on the phone has the same name as one in the backup but a different size"
+        ),
+        "{said}"
+    );
     assert_eq!(
         new.file("/sdcard/DCIM/Camera/a.jpg").as_deref(),
         Some(&b"taken just now"[..])
