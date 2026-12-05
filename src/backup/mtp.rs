@@ -223,6 +223,8 @@ async fn walk(
             dir.to_string_lossy().into_owned()
         };
         w.tops.push(top.clone());
+        // A faulty phone can list a folder inside itself; each folder is walked once.
+        let mut queued = HashSet::new();
         // The folder's path inside the storage goes along, for the folder and type choices.
         let mut stack: Vec<(Option<ObjectHandle>, String)> = vec![(None, String::new())];
         while let Some((parent, rel)) = stack.pop() {
@@ -260,8 +262,14 @@ async fn walk(
                     format!("{rel}/{}", obj.filename)
                 };
                 if obj.is_folder() {
-                    if obj.filename != ".thumbnails" {
+                    if obj.filename == ".thumbnails" {
+                        continue;
+                    }
+                    if first_visit(&mut queued, obj.handle) {
                         stack.push((Some(obj.handle), path));
+                    } else {
+                        w.errors
+                            .push(format!("{top}/{path}: folder listed twice, skipped"));
                     }
                     continue;
                 }
@@ -319,6 +327,12 @@ async fn walk(
         }
     }
     Ok(())
+}
+
+/// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
+/// lists it again, inside itself or elsewhere.
+fn first_visit(queued: &mut HashSet<ObjectHandle>, handle: ObjectHandle) -> bool {
+    queued.insert(handle)
 }
 
 /// Which of the phone's storages, by their `types`, is its own (the one an ADB backup reads as
@@ -654,6 +668,17 @@ mod tests {
         let devices = [(CANON, "camera")];
 
         assert_eq!(only_phone(&devices, |d| d.0).err(), Some(NO_PHONE));
+    }
+
+    #[test]
+    fn a_folder_listed_twice_is_walked_once() {
+        let mut queued = HashSet::new();
+
+        let first = first_visit(&mut queued, ObjectHandle(7));
+        let again = first_visit(&mut queued, ObjectHandle(7));
+
+        assert!(first && !again);
+        assert!(first_visit(&mut queued, ObjectHandle(8)));
     }
 
     #[test]

@@ -49,8 +49,9 @@ step that does not match.
     real names.
 12. Back up over MTP (File transfer) a phone with photos from earlier days, then again. Look
     for: in Explorer each copy's date is the date the phone shows for the file, not the day of
-    the backup, and the second backup copies nothing. With USB debugging on too, `cargo phone`
-    checks one file (`mtp_backup_keeps_photo_dates`).
+    the backup, the second backup copies nothing, and neither result names a folder as listed
+    twice. With USB debugging on too, `cargo phone` checks one file
+    (`mtp_backup_keeps_photo_dates`).
 13. Start a backup while adb's server is still starting (`adb kill-server` just before). Look
     for: the backup waits for adb and goes on, or says why it could not.
 14. Back up to a FAT32 or exFAT USB drive, then again the next day, and across a
