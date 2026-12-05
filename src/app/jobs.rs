@@ -245,6 +245,7 @@ impl App {
         let phone = self.model_of(&serial);
         let version = self.version_of(&folder);
         let check_before_restore = self.pick.check_before_restore;
+        let check_after_restore = self.pick.check_after_restore;
         self.restore_report = (!check).then(|| folder.join(backup::RESTORE_REPORT));
         let fail = |e| End::Msg(Msg::Restored(Err(e)));
         self.spawn_job(fail, move |report| {
@@ -255,6 +256,7 @@ impl App {
                 personal,
                 space_unknown_ok,
                 check_before_restore,
+                check_after_restore,
                 ..Pick::default()
             };
             let result = restore::restore_version(
@@ -359,6 +361,7 @@ impl App {
             personal: self.restore_personal,
             space_unknown_ok,
             check_before_restore: self.pick.check_before_restore,
+            check_after_restore: self.pick.check_after_restore,
             ..Pick::default()
         };
         if !self.begin(Job::Restore) {

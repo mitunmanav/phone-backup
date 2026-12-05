@@ -20,6 +20,7 @@ pub use checksums::{
 };
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
+pub(crate) use local::phone_sums;
 pub use mtp::mtp_backup;
 pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
@@ -82,6 +83,9 @@ pub struct Pick {
     /// Restore only: each file is checked against the backup's checksum just before it is sent,
     /// and one that changed on this computer since the backup is left out. On by default.
     pub check_before_restore: bool,
+    /// Restore only: each copied file is hashed on the phone and compared with what was sent;
+    /// one that differs is removed and counted as not copied. On by default.
+    pub check_after_restore: bool,
 }
 
 impl Default for Pick {
@@ -97,6 +101,7 @@ impl Default for Pick {
             personal: [true; 4],
             space_unknown_ok: false,
             check_before_restore: true,
+            check_after_restore: true,
         }
     }
 }

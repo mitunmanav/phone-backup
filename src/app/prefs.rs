@@ -69,6 +69,7 @@ impl Prefs {
             check_contents: text("check_contents") == "1",
             // On unless the user turned it off.
             check_before_restore: text("check_before_restore") != "0",
+            check_after_restore: text("check_after_restore") != "0",
             ..Pick::default()
         };
         Prefs {
@@ -123,6 +124,10 @@ impl Prefs {
                 "check_before_restore",
                 bit(p.check_before_restore).to_string(),
             ),
+            (
+                "check_after_restore",
+                bit(p.check_after_restore).to_string(),
+            ),
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
@@ -159,6 +164,7 @@ mod tests {
                 max_size: Some(4_000_000_000),
                 check_contents: true,
                 check_before_restore: false,
+                check_after_restore: false,
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),

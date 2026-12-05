@@ -83,6 +83,35 @@ fn restore_leaves_out_a_rotted_copy_and_says_so() {
 }
 
 #[test]
+fn a_same_size_corrupt_copy_is_removed_and_counted() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.garble_pushes();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 3, "{said}");
+    assert!(said.starts_with("Copied 0 files back"), "{said}");
+    assert!(said.contains("3 files could not be copied"), "{said}");
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+}
+
+#[test]
+fn a_phone_without_sha256sum_is_checked_by_size_and_says_so() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.drop_sha256sum();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 3 files back"), "{said}");
+    assert!(said.contains("checked by size only"), "{said}");
+}
+
+#[test]
 fn a_rotted_copy_goes_back_when_the_check_is_turned_off() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());

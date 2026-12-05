@@ -585,6 +585,16 @@ impl App {
         .on_hover_text(
             "Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive.",
         );
+        ui.add_enabled(
+            !locked,
+            egui::Checkbox::new(
+                &mut self.pick.check_after_restore,
+                "Check restored files on the phone",
+            ),
+        )
+        .on_hover_text(
+            "The phone reads back each copy and removes any that arrived damaged. Also used when moving to a new phone. Slower.",
+        );
         ui.add(
             egui::Label::new(txt(
                 "Anything the phone already has is skipped, never replaced. Apps come back without their logins and data.",

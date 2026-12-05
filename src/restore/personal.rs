@@ -541,7 +541,9 @@ impl Attachments {
             .iter()
             .filter_map(|name| {
                 let local = self.by_name.get(*name)?;
-                Scratch::pushable(local, name, 0, into.as_deref()).ok()
+                Scratch::pushable(local, name, 0, into.as_deref())
+                    .ok()
+                    .map(|(p, _)| p)
             })
             .collect();
         device.shell_each("mkdir -p", &[inbox]);

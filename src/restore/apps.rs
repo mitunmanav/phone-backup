@@ -266,7 +266,7 @@ pub fn restore_apps(
             .map(|a| {
                 let name = plain_path(a);
                 let name = name.file_name().unwrap_or_default().to_string_lossy();
-                Scratch::pushable(a, &name, 0, into.as_deref())
+                Scratch::pushable(a, &name, 0, into.as_deref()).map(|(p, _)| p)
             })
             .collect::<Result<_, _>>()
             .unwrap_or_default();

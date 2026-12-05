@@ -2,7 +2,7 @@
 //! and files whose path is too long for adb.exe. Each is deleted when dropped; folders left by a
 //! crash or a killed app are deleted by a later restore once they are a day old.
 
-use crate::backup::too_long;
+use crate::backup::{sha256, too_long};
 use crate::store::{copy_plain, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,16 +49,17 @@ impl Scratch {
 
     /// The file to push for `local`: `local` itself, or a plain copy named `name` in `into`
     /// when it is sealed or its path is too long for adb.exe. The copy gets `mtime` (Unix
-    /// seconds) as its time, so the phone shows the file's own date, not today's. Fails when
+    /// seconds) as its time, so the phone shows the file's own date, not today's. With a copy
+    /// comes the SHA-256 of its bytes, those the phone gets, when it could be read. Fails when
     /// a copy is needed and there is no folder for it.
     pub(super) fn pushable(
         local: &Path,
         name: &str,
         mtime: i64,
         into: Option<&Path>,
-    ) -> std::io::Result<PathBuf> {
+    ) -> std::io::Result<(PathBuf, Option<String>)> {
         if !is_sealed(local) && !too_long(local) {
-            return Ok(local.to_path_buf());
+            return Ok((local.to_path_buf(), None));
         }
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.join(name);
@@ -74,7 +75,8 @@ impl Scratch {
                 .open(&copy)?
                 .set_modified(when)?;
         }
-        Ok(copy)
+        let sum = sha256(&copy).ok();
+        Ok((copy, sum))
     }
 }
 
@@ -143,7 +145,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("a.jpg");
         fs::write(&file, "x").unwrap();
-        let at = Scratch::pushable(&file, "a.jpg", 0, None).unwrap();
-        assert_eq!(at, file);
+        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None).unwrap();
+        assert_eq!((at, sum), (file, None));
     }
 }

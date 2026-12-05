@@ -47,6 +47,10 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
+    /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
+    garbled_pushes: bool,
+    /// The shell has no `sha256sum`, as on some older phones.
+    no_sha256sum: bool,
     /// Paths that `rm` cannot remove, with everything under them.
     stuck: BTreeSet<String>,
     /// A file another app saves at a path the moment the file there is moved away.
@@ -168,6 +172,16 @@ impl FakePhone {
     /// From now on, each push copies only half of every file.
     pub fn break_pushes(&self) {
         self.state().short_pushes = true;
+    }
+
+    /// From now on, each push changes the first byte of every file and keeps its size.
+    pub fn garble_pushes(&self) {
+        self.state().garbled_pushes = true;
+    }
+
+    /// From now on, the shell has no `sha256sum`.
+    pub fn drop_sha256sum(&self) {
+        self.state().no_sha256sum = true;
     }
 
     /// From now on, `rm` cannot remove `path` or anything under it.
@@ -326,10 +340,15 @@ impl Device for FakePhone {
                 ),
                 None => to.to_string(),
             };
-            let bytes = match s.short_pushes {
+            let mut bytes = match s.short_pushes {
                 true => bytes[..bytes.len() / 2].to_vec(),
                 false => bytes,
             };
+            if s.garbled_pushes
+                && let Some(first) = bytes.first_mut()
+            {
+                *first ^= 0xff;
+            }
             s.pushed.push(at.clone());
             if held(&s.read_only, &at) {
                 continue;
@@ -515,6 +534,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
                 })
             })
             .collect(),
+        ("sha256sum", _) if s.no_sha256sum => String::new(),
+        ("sha256sum", "/dev/null") => format!("{}  /dev/null\n", sha256_hex(b"")),
         ("sha256sum", _) => w[1..]
             .iter()
             .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))

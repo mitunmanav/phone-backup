@@ -1,14 +1,14 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, report_lost, save_report,
-    sha256,
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, phone_sums, rel, report_lost,
+    save_report, sha256,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of};
 use crate::password::locked;
-use crate::phone::{DISCONNECTED, Device, LINE, STORAGES, batches, sh_quote, storage_names};
+use crate::phone::{DISCONNECTED, Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
@@ -483,6 +483,36 @@ fn changed_since_backup<'a>(
     })
 }
 
+/// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
+const EMPTY_SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// True when the phone has `sha256sum`: older phones may not.
+fn hashes(device: &dyn Device) -> bool {
+    device
+        .shell_to_end("sha256sum /dev/null")
+        .is_ok_and(|out| out.trim_start().starts_with(EMPTY_SUM))
+}
+
+/// The numbers of the copies at `at` whose SHA-256 on the phone, from `sha256sum` output, is
+/// not the one in `sums` for them: damaged on the way, or not there whole. A copy the phone
+/// gave no sum for, or whose batch did not answer, counts as damaged too. A copy whose sum
+/// could not be made on this computer is left to the size check.
+fn differ_on_phone(said: &Each, at: &[&str], sums: &[Option<String>]) -> HashSet<usize> {
+    let on_phone = phone_sums(&said.out);
+    at.iter()
+        .zip(sums)
+        .enumerate()
+        .filter(|(_, (path, sum))| {
+            let Some(sum) = sum else { return false };
+            said.unanswered.iter().any(|u| u == *path)
+                || !on_phone
+                    .get(*path)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(sum))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Lines for what the backup holds but cannot put back. `left_out` are files without a
 /// checksum (see `not_whole`).
 fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
@@ -834,6 +864,8 @@ fn restore_files_as(
     let mut hidden: Vec<&Job> = Vec::new();
     // Files whose copy on this computer changed since the backup.
     let mut changed: Vec<&Job> = Vec::new();
+    // Whether the phone can hash files, asked once before the first check.
+    let mut can_hash: Option<bool> = None;
     for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
         report(Msg::Progress {
             done: tried.len(),
@@ -875,12 +907,20 @@ fn restore_files_as(
         }
         // A file that cannot be opened is not sent; it counts as failed.
         let into = scratch.as_mut().and_then(|s| s.batch().ok());
-        let (mut sources, mut sending) = (Vec::new(), Vec::new());
+        let (mut sources, mut sending, mut sent_sums) = (Vec::new(), Vec::new(), Vec::new());
         for job in batch {
             let name = plain_path(&job.local);
             let name = name.file_name().unwrap_or_default().to_string_lossy();
             match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref()) {
-                Ok(src) => {
+                Ok((src, copy_sum)) => {
+                    // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
+                    // just checked against, or else the file's own.
+                    if pick.check_after_restore {
+                        let sum = copy_sum
+                            .or_else(|| want.get(&job.local).cloned())
+                            .or_else(|| sha256(&src).ok());
+                        sent_sums.push(sum);
+                    }
                     sources.push(src);
                     sending.push(job);
                 }
@@ -897,6 +937,23 @@ fn restore_files_as(
             format!("{temp}/")
         };
         let _ = device.push(&sources, &to);
+        // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
+        // temp folder and goes with it. A phone without sha256sum is left to the size check.
+        if pick.check_after_restore && *can_hash.get_or_insert_with(|| hashes(device)) {
+            let at: Vec<String> = sending
+                .iter()
+                .map(|j| format!("{temp}/{}", phone_name(&j.remote)))
+                .collect();
+            let paths: Vec<&str> = at.iter().map(String::as_str).collect();
+            let said = device.shell_each("sha256sum", &paths);
+            let bad = differ_on_phone(&said, &paths, &sent_sums);
+            let (wrong, right): (Vec<_>, Vec<_>) = sending
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| bad.contains(i));
+            broken.extend(wrong.into_iter().map(|(_, j)| j));
+            sending = right.into_iter().map(|(_, j)| j).collect();
+        }
         // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
         // temp folder and goes with it.
         let steps: Vec<String> = sending
@@ -1017,6 +1074,9 @@ fn restore_files_as(
             " {n} that a restore made could not be removed from the phone, for example {}. The next restore to this phone removes {them}.",
             left_on_phone[0]
         );
+    }
+    if copied > 0 && can_hash == Some(false) {
+        msg += " This phone cannot make checksums, so the copies were checked by size only.";
     }
     if copied > 0 && sdk < 29 {
         msg += " Restart the phone so the Gallery shows the restored photos.";
@@ -1714,6 +1774,32 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_hash_that_differs_marks_the_copy_broken() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let at = [
+            "/sdcard/t/1.jpg",
+            "/sdcard/t/2.jpg",
+            "/sdcard/t/3.jpg",
+            "/sdcard/t/4.jpg",
+        ];
+        let sums = [Some(a.clone()), Some(a.clone()), Some(a.clone()), None];
+        let said = Each {
+            out: format!("{}  {}\n{b}  {}\n", a.to_uppercase(), at[0], at[1]),
+            unanswered: Vec::new(),
+        };
+
+        let bad = differ_on_phone(&said, &at, &sums);
+
+        // 2 differs, 3 got no sum from the phone, 4 has no sum here to compare with.
+        assert_eq!(bad, HashSet::from([1, 2]));
+        let cut = Each {
+            unanswered: vec![at[0].into()],
+            ..said
+        };
+        assert!(differ_on_phone(&cut, &at, &sums).contains(&0));
+    }
+
+    #[test]
     fn unreadable_checksums_are_an_error_not_every_file_cut_off() {
         let dir = backup(&["files/a.jpg"]);
         fs::write(dir.path().join(CHECKSUMS), [0xff, b'\n']).unwrap();
@@ -2063,6 +2149,38 @@ mod tests {
 
             assert!(free_from_df(&df).is_some_and(|n| n > 0), "{df}");
             assert!(free.is_some_and(|n| n > 0), "{free:?}");
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn restored_files_match_their_backup_hash() {
+            let device = AdbDevice::new(serial());
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let file = root.join("files/E2E/restore-hash/a.bin");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+            fs::write(&file, &bytes).unwrap();
+            let sum = sha256(&file).unwrap();
+            fs::write(
+                root.join(CHECKSUMS),
+                format!("{sum}  files/E2E/restore-hash/a.bin\n"),
+            )
+            .unwrap();
+            let remote = "/sdcard/E2E/restore-hash/a.bin";
+            device.shell("rm -rf /sdcard/E2E/restore-hash").unwrap();
+            assert!(hashes(&device), "the phone has sha256sum");
+
+            let (said, failed) = restore_files(&device, root, None, None, false, &|_| {}).unwrap();
+            let on_phone = device
+                .shell(&format!("sha256sum {}", sh_quote(remote)))
+                .unwrap();
+
+            device.shell("rm -rf /sdcard/E2E/restore-hash").unwrap();
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.starts_with("Copied 1 file back"), "{said}");
+            assert!(!said.contains("by size only"), "{said}");
+            assert!(on_phone.starts_with(&sum), "{on_phone}");
         }
     }
 }
