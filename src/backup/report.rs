@@ -161,9 +161,18 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
     }
 }
 
+/// How the line of [`report_lost`] starts.
+const LOST: &str = "The report could not be saved (";
+
 /// The line for a report `file` that could not be saved after a `what` ("backup", "restore").
 pub fn report_lost(file: &str, what: &str, e: &std::io::Error) -> String {
-    format!("The report could not be saved ({e}), so {file} does not describe this {what}.")
+    format!("{LOST}{e}), so {file} does not describe this {what}.")
+}
+
+/// True when a restore's message says its report could not be saved: the report there, if
+/// any, is an earlier one.
+pub fn names_lost_report(said: &str) -> bool {
+    said.lines().any(|l| l.starts_with(LOST))
 }
 
 /// The local date and time as "2026-10-31 14:05".

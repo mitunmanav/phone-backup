@@ -19,7 +19,9 @@ pub use checksums::{
 };
 pub use data::{keep_data, sums_lost};
 pub use mtp::mtp_backup;
-pub use report::{REPORT, RESTORE_REPORT, diagnostics, phone_report, report_lost, save_report};
+pub use report::{
+    REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report, report_lost, save_report,
+};
 
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};

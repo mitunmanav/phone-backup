@@ -140,6 +140,12 @@ impl App {
             Msg::Restored(r) => match self.checking.take() {
                 Some(plan) => self.preview = Some((plan, r.map(|(m, _)| m))),
                 None => {
+                    // A report that could not be saved is never offered: it is an earlier one.
+                    if let Ok((said, _)) | Err(said) = &r
+                        && backup::names_lost_report(said)
+                    {
+                        self.restore_report = None;
+                    }
                     // Some files or apps not restored is a problem too.
                     self.finished(matches!(r, Ok((_, 0))));
                     self.restore_msg = Some(r);
@@ -474,6 +480,18 @@ mod tests {
         app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
         assert!(app.only.is_none() && app.free_pick.is_none());
         assert_eq!(app.version_of(&gone), None);
+    }
+
+    #[test]
+    fn a_restore_whose_report_was_not_saved_offers_no_report() {
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.restore_report = Some(PathBuf::from("Pixel_1").join(backup::RESTORE_REPORT));
+        let said = "The report could not be saved (disk full), so restore-report.txt does not describe this restore.";
+
+        app.on_event(Event::End(1, End::Msg(Msg::Restored(Ok((said.into(), 0))))));
+
+        assert_eq!(app.restore_report, None);
     }
 
     #[test]

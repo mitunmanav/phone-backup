@@ -1,4 +1,15 @@
 use super::backup_tab::{Cord, Phase, finished_with};
+
+/// The line under a finished restore's or transfer's title: where its `problems` are said. A
+/// report that could not be saved is never pointed to: the one there is an earlier one.
+pub(crate) fn restore_done_note(problems: usize, report_saved: bool) -> &'static str {
+    match (problems, report_saved) {
+        (0, true) => "No errors. Report saved.",
+        (0, false) => "No errors.",
+        (_, true) => "The report says what failed.",
+        (_, false) => "The message below says what failed.",
+    }
+}
 use crate::*;
 
 /// "Today", "3 days ago": when a backup was made, to start a line.
@@ -812,8 +823,14 @@ impl App {
                 },
                 self.status.clone(),
             ),
-            Phase::Done(0) => ("Restore finished".into(), "No errors. Report saved.".into()),
-            Phase::Done(n) => (finished_with(n), "The report says what failed.".into()),
+            Phase::Done(0) => (
+                "Restore finished".into(),
+                restore_done_note(0, self.restore_report.is_some()).into(),
+            ),
+            Phase::Done(n) => (
+                finished_with(n),
+                restore_done_note(n, self.restore_report.is_some()).into(),
+            ),
             Phase::Stopped => (
                 self.stopped_at.map_or("Restore stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
@@ -1780,6 +1797,13 @@ mod tests {
             bytes: None,
             password: false,
         }
+    }
+
+    #[test]
+    fn a_finished_restore_does_not_claim_its_report_was_saved_when_it_was_not() {
+        let notes = [restore_done_note(0, false), restore_done_note(3, false)];
+
+        assert_eq!(notes, ["No errors.", "The message below says what failed."]);
     }
 
     #[test]
