@@ -341,15 +341,25 @@ pub fn backup_files(
         .collect())
 }
 
+/// The checksums of the backup `root`, or None for a backup from before checksums. Err when the
+/// file is there but cannot be read: every file would then look cut off.
+pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+    if !root.join(CHECKSUMS).exists() {
+        return Ok(None);
+    }
+    load_sums(root)
+        .map(Some)
+        .map_err(|e| format!("Cannot read {e}"))
+}
+
 /// Files of the latest backup in `root` that have no checksum although the backup keeps them:
 /// a copy cut off by a Stop or a crash never gets one, so it may not be whole. Empty for a
 /// backup from before checksums. Copies from history were moved there whole. Err when the
-/// checksums are there but cannot be read: every file would then look cut off.
+/// checksums are there but cannot be read.
 fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
-    if !root.join(CHECKSUMS).exists() {
+    let Some(sums) = backup_sums(root)? else {
         return Ok(HashSet::new());
-    }
-    let sums = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
+    };
     let history = root.join(HISTORY);
     Ok(jobs
         .iter()

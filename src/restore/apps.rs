@@ -1,7 +1,8 @@
 //! Restoring saved apps to a phone.
 
+use super::files::backup_sums;
 use super::scratch::Scratch;
-use crate::backup::PIECES;
+use crate::backup::{PIECES, rel, sha256};
 use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold};
 use crate::password::locked;
@@ -98,6 +99,34 @@ fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
     (!set.is_empty()).then_some(set)
 }
 
+/// The backup folder that holds the apps of `folder`, which may be the backup or its `apps`
+/// folder: where its checksums are.
+fn apps_root(folder: &Path) -> PathBuf {
+    match fs::symlink_metadata(folder.join("apps")) {
+        Ok(m) if m.is_dir() => folder.to_path_buf(),
+        _ => folder.parent().unwrap_or(folder).to_path_buf(),
+    }
+}
+
+/// True when the installer at `apk` has a checksum in `sums` and still matches it.
+fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<String, String>) -> bool {
+    sums.get(&rel(root, apk))
+        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now == *sum))
+}
+
+/// The line for apps left out because an installer does not match its checksum, or None.
+fn damaged_line(names: &[String]) -> Option<String> {
+    let n = match names.len() {
+        0 => return None,
+        1 => "1 app".to_string(),
+        n => format!("{} apps", count(n)),
+    };
+    Some(format!(
+        "Left out {n} whose installer is damaged or was not saved whole: {}. Run Verify, then back up the phone again.",
+        names.join(", ")
+    ))
+}
+
 /// The line for apps left out because their backup lacks a piece, or None.
 fn missing_piece_line(names: &[String]) -> Option<String> {
     let (n, it) = match names.len() {
@@ -166,22 +195,37 @@ pub fn restore_apps(
     let total = packages.len() + unfit.len();
     packages.retain(|(pkg, _)| !installed.contains(pkg));
     unfit.retain(|pkg| !installed.contains(pkg));
-    // Only apps still to install are looked at: one already on the phone needs nothing.
+    // Only apps still to install are looked at: one already on the phone needs nothing. As for
+    // files, an installer is sent only when it matches its checksum.
+    report(Msg::Status("Checking the saved apps…".into()));
+    let root = apps_root(folder);
+    let sums = backup_sums(&root)?;
+    let mut damaged = Vec::new();
     packages = packages
         .into_iter()
-        .filter_map(|(pkg, apks)| match whole_set(&apks) {
-            Some(set) => Some((pkg, set)),
-            None => {
+        .filter_map(|(pkg, apks)| {
+            let Some(set) = whole_set(&apks) else {
                 unfit.push(pkg);
-                None
+                return None;
+            };
+            if let Some(sums) = &sums
+                && !set.iter().all(|a| saved_whole(&root, a, sums))
+            {
+                damaged.push(pkg);
+                return None;
             }
+            Some((pkg, set))
         })
         .collect();
     unfit.sort();
-    let unfit_said = missing_piece_line(&unfit);
+    let unfit_said: Vec<String> = [missing_piece_line(&unfit), damaged_line(&damaged)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let left_out = unfit.len() + damaged.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
-        let mut said = match (packages.len(), unfit.len()) {
+        let mut said = match (packages.len(), left_out) {
             (0, 0) => "Apps: every saved app is already on the phone.".to_string(),
             (0, _) => "Apps: none will be installed.".to_string(),
             (n, 0) => format!(
@@ -197,7 +241,7 @@ pub fn restore_apps(
                 names.join(", ")
             ),
         };
-        if let Some(line) = unfit_said {
+        for line in unfit_said {
             said += " ";
             said += &line;
         }
@@ -238,7 +282,7 @@ pub fn restore_apps(
             failed.push(pkg.clone());
         }
     }
-    let already = total - packages.len() - unfit.len();
+    let already = total - packages.len() - left_out;
     let mut msg = format!(
         "Installed {done} of {} {}. {} {} already on the phone.",
         count(total),
@@ -252,11 +296,11 @@ pub fn restore_apps(
             failed.join(", ")
         );
     }
-    if let Some(line) = unfit_said {
+    for line in unfit_said {
         msg += " ";
         msg += &line;
     }
-    Ok((msg, failed.len() + unfit.len()))
+    Ok((msg, failed.len() + left_out))
 }
 
 const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue.";
@@ -264,6 +308,7 @@ const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::CHECKSUMS;
 
     #[test]
     fn finds_saved_apps() {
@@ -403,5 +448,44 @@ mod tests {
         let set = whole_set(&[app.join("base.apk"), app.join("split_old.apk")]);
 
         assert_eq!(set, Some(vec![app.join("base.apk")]));
+    }
+
+    /// A backup holding one app of one installer, with its checksum.
+    fn summed_app() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let apk = dir.path().join("apps/com.example/base.apk");
+        fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        fs::write(&apk, "base").unwrap();
+        let sum = sha256(&apk).unwrap();
+        fs::write(
+            dir.path().join(CHECKSUMS),
+            format!("{sum}  apps/com.example/base.apk\n"),
+        )
+        .unwrap();
+        (dir, apk)
+    }
+
+    #[test]
+    fn an_installer_whose_checksum_differs_is_not_installed() {
+        let (dir, apk) = summed_app();
+        fs::write(&apk, "bad!").unwrap();
+        let sums = backup_sums(dir.path()).unwrap().unwrap();
+
+        assert!(!saved_whole(dir.path(), &apk, &sums));
+    }
+
+    #[test]
+    fn an_installer_without_a_checksum_is_left_out_and_named() {
+        let (dir, apk) = summed_app();
+        let split = apk.with_file_name("split_en.apk");
+        fs::write(&split, "en").unwrap();
+        let sums = backup_sums(dir.path()).unwrap().unwrap();
+
+        assert!(saved_whole(dir.path(), &apk, &sums));
+        assert!(!saved_whole(dir.path(), &split, &sums));
+        assert_eq!(
+            damaged_line(&["com.example".into()]).unwrap(),
+            "Left out 1 app whose installer is damaged or was not saved whole: com.example. Run Verify, then back up the phone again."
+        );
     }
 }

@@ -185,6 +185,26 @@ fn an_app_missing_a_recorded_piece_is_not_offered_for_install() {
 }
 
 #[test]
+fn a_changed_installer_is_left_out_of_an_app_restore() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    // Same size, other bytes: only its checksum shows the change.
+    fs::write(root.join("apps/com.lost/base.apk"), "LOST").unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert!(
+        said.contains(
+            "Left out 1 app whose installer is damaged or was not saved whole: com.lost."
+        ),
+        "{said}"
+    );
+    assert_eq!(failed, 1);
+    assert!(new.installed().is_empty());
+}
+
+#[test]
 fn a_cut_app_list_installs_nothing_and_says_why() {
     let old = FakePhone::new();
     old.add_app("com.kept", &[("base.apk", "kept")]);
