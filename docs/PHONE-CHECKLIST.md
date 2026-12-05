@@ -126,56 +126,60 @@ step that does not match.
     `df -k` (Android 5 and older may not), check a restore and press Restore now. Look for: the check says the free space was not read; Restore now asks
     "Restore without knowing the free space?" before anything is copied; Cancel copies nothing,
     and "Restore anyway" restores and says it went ahead as you chose.
+37. SD card restore: on Android 10 or later with an SD card (an emulator with one will do), run
+    `restored_sd_photos_appear_in_media_store` with `cargo phone`, then restore a backup with
+    photos saved from the SD card. Look for: the test passes, and the restored photos show in
+    the Gallery without a restart.
 
 ## Tools and exports
 
-37. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
+38. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
     accepts, and the chosen files are deleted.
-38. Free up space, and change one chosen file on the phone between the check and the delete.
+39. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
-39. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
+40. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
     is deleted, and no `.phone-backup-del-` file is left in the folder unless the result names it.
     `cargo phone` checks one file replaced at that moment
     (`free_up_space_keeps_a_file_replaced_just_before_its_delete`).
-40. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+41. Unplug the phone while Free up space deletes. Look for: the result says the phone was
     disconnected and to choose the files again, and no `.phone-backup-del-` file is left.
-41. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
+42. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
     a million small files. Look for: both run to their end even when the phone prints nothing
     for more than five minutes, and neither says the phone stopped answering.
-42. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-43. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+43. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+44. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-44. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+45. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-45. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-46. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+46. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+47. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
 
 ## Window
 
-47. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+48. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-48. End the app with Task Manager during a restore, then start it again. Look for: temporary
+49. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-49. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+50. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-50. During a restore of messages, once the phone has made Phone Backup Helper its messages
+51. During a restore of messages, once the phone has made Phone Backup Helper its messages
     app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
     to choose the messages app again in Settings, under Default apps.
-51. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+52. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-52. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-53. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+53. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+54. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-54. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-55. Open a big video from a locked backup on the Read page. Look for: the password is asked
+55. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+56. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-56. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+57. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-57. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-58. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+58. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+59. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.

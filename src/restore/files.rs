@@ -481,6 +481,30 @@ pub fn flags(list: &[(PathBuf, u64, i64)], now: i64) -> Vec<u8> {
         .collect()
 }
 
+/// The media volumes for Android 10 and later to rescan after files reached `storages`
+/// ("/sdcard" or "/storage/<card>"): the phone's own is `external_primary`, an SD card's is its
+/// name in lower case.
+fn scan_volumes(storages: &BTreeSet<String>) -> Vec<String> {
+    storages
+        .iter()
+        .map(|s| match s.strip_prefix("/storage/") {
+            Some(card) => card.to_lowercase(),
+            None => "external_primary".to_string(),
+        })
+        .collect()
+}
+
+/// Asks Android 10 and later to rescan the media volumes of `storages`, so the Gallery shows the
+/// restored files without a restart.
+fn rescan(device: &dyn Device, storages: &BTreeSet<String>) {
+    for volume in scan_volumes(storages) {
+        device.shell_each(
+            "content call --uri content://media --method scan_volume --arg",
+            &[&volume],
+        );
+    }
+}
+
 /// "/sdcard" or "/storage/<card>": the storage a phone path is on.
 fn storage_of(remote: &str) -> String {
     if remote.starts_with("/sdcard/") {
@@ -690,6 +714,8 @@ fn restore_files_as(
     let mut scratch = Scratch::new().ok();
     let mut tried: Vec<&Job> = Vec::new();
     let (mut copied, mut broken) = (0, Vec::new());
+    // The storages files reached, so each is rescanned for the Gallery.
+    let mut reached = BTreeSet::new();
     // Files found on the phone only just before their push or their move into place, and
     // files moved by a line whose answer was cut short: they may or may not be there.
     let (mut late, mut unchecked): (Vec<&Job>, Vec<&Job>) = (Vec::new(), Vec::new());
@@ -768,6 +794,7 @@ fn restore_files_as(
         for (i, job) in sending.into_iter().enumerate() {
             if done.moved.contains(&i) {
                 copied += 1;
+                reached.insert(storage_of(&job.remote));
             } else if done.had.contains(&i) {
                 late.push(job);
             } else if done.unanswered.contains(&i) {
@@ -792,11 +819,8 @@ fn restore_files_as(
         .trim()
         .parse()
         .unwrap_or(0);
-    if copied > 0 && sdk >= 29 {
-        device.shell_each(
-            "content call --uri content://media --method scan_volume --arg",
-            &["external_primary"],
-        );
+    if sdk >= 29 {
+        rescan(device, &reached);
     }
 
     if stopped() {
@@ -871,6 +895,8 @@ fn restore_files_as(
     }
     if copied > 0 && sdk < 29 {
         msg += " Restart the phone so the Gallery shows the restored photos.";
+    } else if reached.iter().any(|r| r != "/sdcard") {
+        msg += " If the photos on the SD card do not show in the Gallery, restart the phone.";
     }
     for line in space_said.into_iter().chain(left_out_said) {
         msg += " ";
@@ -1751,6 +1777,13 @@ mod tests {
     }
 
     #[test]
+    fn sd_cards_restored_to_are_rescanned() {
+        let reached = BTreeSet::from(["/sdcard".to_string(), "/storage/1A2B-3C4D".to_string()]);
+
+        assert_eq!(scan_volumes(&reached), ["external_primary", "1a2b-3c4d"]);
+    }
+
+    #[test]
     fn storage_is_the_phone_or_its_card() {
         assert_eq!(storage_of("/sdcard/DCIM/a.jpg"), "/sdcard");
         assert_eq!(
@@ -1812,6 +1845,37 @@ mod tests {
 
             shell(&serial, &format!("rm -f {link}"));
             assert!(said.unwrap().there.contains(link));
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn restored_sd_photos_appear_in_media_store() {
+            let device = AdbDevice::new(serial());
+            let names = storage_names(&device.shell(STORAGES).unwrap()).unwrap();
+            let card = names
+                .iter()
+                .find(|n| !["emulated", "self"].contains(&n.as_str()))
+                .expect("an emulator with an SD card");
+            let photo = format!("/storage/{card}/E2E/phone-backup-scan.jpg");
+            device
+                .shell(&format!(
+                    "mkdir -p /storage/{card}/E2E && echo x > {}",
+                    sh_quote(&photo)
+                ))
+                .unwrap();
+
+            rescan(&device, &BTreeSet::from([format!("/storage/{card}")]));
+            let listed = device
+                .shell(&format!(
+                    "content query --uri content://media/{}/file --projection _data",
+                    card.to_lowercase()
+                ))
+                .unwrap();
+
+            device
+                .shell(&format!("rm -f {}", sh_quote(&photo)))
+                .unwrap();
+            assert!(listed.contains(&photo), "{listed}");
         }
 
         #[test]
