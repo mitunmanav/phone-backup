@@ -49,6 +49,8 @@ fn heic_until(
     }
     let targets = targets(folder, &heic);
     let (mut made, mut had, mut unread, mut too_big) = (0, 0, Vec::new(), Vec::new());
+    // JPGs saved without the photo's Exif: its date and location.
+    let mut bare = 0;
     let mut write_error = None;
     for (i, ((src, dst), &bytes)) in heic.iter().zip(&targets).zip(&sizes).enumerate() {
         if stop() {
@@ -79,7 +81,7 @@ fn heic_until(
             Err(e) if e.to_string() == LOCKED => return Err(LOCKED.into()),
             Err(e) => Err(e.to_string()),
         };
-        let jpg = match jpg {
+        let (jpg, kept) = match jpg {
             Ok(jpg) => jpg,
             Err(e) if e == TOO_LARGE => {
                 too_big.push(name(src));
@@ -91,7 +93,10 @@ fn heic_until(
             }
         };
         match save(folder, src, dst, &jpg) {
-            Ok(()) => made += 1,
+            Ok(()) => {
+                made += 1;
+                bare += usize::from(!kept);
+            }
             Err(e) => {
                 write_error = Some((dst.clone(), e));
                 break;
@@ -107,6 +112,16 @@ fn heic_until(
             " {} could not be read, for example {}. This converter reads 8-bit HEIC photos only.",
             files(unread.len()),
             unread[..unread.len().min(3)].join(", ")
+        );
+    }
+    if bare > 0 {
+        msg += &format!(
+            " {} {} saved without the photo's date and location details.",
+            match bare {
+                1 => "1 JPG".to_string(),
+                n => format!("{} JPGs", words::count(n)),
+            },
+            words::were(bare)
         );
     }
     if !too_big.is_empty() {
@@ -222,8 +237,8 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
-/// A HEIC photo's bytes as a JPG, upright, with its Exif.
-fn to_jpg_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+/// A HEIC photo's bytes as a JPG, upright, with its Exif, and whether the Exif was kept.
+fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     use zune_heic::zune_core::bytestream::ZCursor;
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
     // The picture's size is read from its header, before any pixels are made.
@@ -258,14 +273,15 @@ fn too_many_pixels(w: usize, h: usize) -> bool {
     (w as u64).saturating_mul(h as u64) > MAX_PIXELS
 }
 
-/// A picture as a JPG of quality 90 in memory. Exif too big for a JPG is left out.
-fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+/// A picture as a JPG of quality 90 in memory, and whether `exif` is in it: none given, too big
+/// for a JPG, or refused by the encoder leaves it out.
+fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<(Vec<u8>, bool), String> {
     use image::ImageEncoder;
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-    if let Some(exif) = exif.filter(|e| e.len() <= EXIF_MAX) {
-        let _ = enc.set_exif_metadata(exif);
-    }
+    let kept = exif
+        .filter(|e| e.len() <= EXIF_MAX)
+        .is_some_and(|exif| enc.set_exif_metadata(exif).is_ok());
     enc.write_image(
         rgb,
         rgb.width(),
@@ -273,7 +289,7 @@ fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<Vec<u8>, S
         image::ExtendedColorType::Rgb8,
     )
     .map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((out, kept))
 }
 
 /// Sets the Exif orientation (tag 0x0112 in the first IFD) to 1, "as stored", so viewers do not
@@ -346,19 +362,30 @@ mod tests {
 
     #[test]
     fn a_jpg_keeps_exif_that_fits() {
-        let jpg = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(100))).unwrap();
         assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
         assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 4);
     }
 
     #[test]
     fn exif_too_big_for_a_jpg_is_left_out() {
-        let jpg = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
         assert!(!jpg.windows(6).any(|w| w == b"Exif\0\0"));
         let back = image::load_from_memory(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (4, 3));
     }
 
+    #[test]
+    fn a_jpg_saved_without_its_photo_details_is_counted() {
+        // Each JPG made says whether the photo's details went in; heic_until counts the ones
+        // that did not.
+        let (with, kept) = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        assert!(kept && with.windows(6).any(|w| w == b"Exif\0\0"));
+        let (without, kept) = encode_jpg(&picture(), None).unwrap();
+        assert!(!kept && !without.windows(6).any(|w| w == b"Exif\0\0"));
+        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        assert!(!kept);
+    }
     #[test]
     fn heic_and_heif_of_one_name_get_their_own_jpg() {
         let root = Path::new("backup");
