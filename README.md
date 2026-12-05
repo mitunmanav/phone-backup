@@ -68,6 +68,8 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 
 Needs Windows 10 or 11 (64-bit) and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
 
+To check that a download was built by this repository's release workflow, run `gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup` (the same works for the helper APK and `SHA256SUMS.txt`).
+
 ## Privacy
 
 - No account, ads or tracking. Your data is never sent anywhere.
