@@ -13,7 +13,7 @@ use crate::password::{
     set_password,
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
-use crate::words::{changed_since_backup, count, files, size};
+use crate::words::{changed_since_backup, count, files, size, were};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -440,11 +440,11 @@ pub fn open_archive(
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
     let made = unpack(&mut a, &survey, &staging, pw, say, stop)
         .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)))
-        .and_then(|(n, mismatched, mark)| {
+        .and_then(|(n, (mismatched, missing), mark)| {
             let sealed = seal_again(&staging, mark.as_ref(), password, say)?;
-            Ok((n, mismatched, sealed))
+            Ok((n, mismatched, missing, sealed))
         });
-    let (n, mismatched, sealed) = match made {
+    let (n, mismatched, missing, sealed) = match made {
         Ok(done) => done,
         Err(e) => {
             forget(&staging);
@@ -465,6 +465,14 @@ pub fn open_archive(
         said += &format!(
             " {} did not match the archive's checksums; Verify will list them.",
             files(mismatched)
+        );
+    }
+    if missing > 0 {
+        said += &format!(
+            " {} the archive lists {} not in it; Verify will list {} as missing.",
+            files(missing),
+            were(missing),
+            if missing == 1 { "it" } else { "them" }
         );
     }
     let mut recovery = None;
@@ -676,8 +684,12 @@ fn unpack<R: Read + io::Seek>(
 /// Sets the unpacked backup's lists: `checksums.sha256` keeps only the backup's own files
 /// (older archives also listed reports and history, which change), and every run's lists
 /// name the files as they are now, all plain. A file whose bytes differ from the archive's
-/// sum keeps that sum, so Verify lists it. Returns how many differed.
-fn list_unpacked(folder: &Path, mut fresh: HashMap<PathBuf, String>) -> Result<usize, String> {
+/// sum keeps that sum, so Verify lists it. Returns how many differed, and how many the
+/// archive's checksums list that it did not hold.
+fn list_unpacked(
+    folder: &Path,
+    mut fresh: HashMap<PathBuf, String>,
+) -> Result<(usize, usize), String> {
     let listed = load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
     let kept: BTreeMap<String, String> = listed
         .iter()
@@ -687,16 +699,20 @@ fn list_unpacked(folder: &Path, mut fresh: HashMap<PathBuf, String>) -> Result<u
     if kept != listed {
         write_sums(folder, &kept).map_err(|e| format!("Cannot save the checksums: {e}"))?;
     }
-    let mut mismatched = 0;
+    let (mut mismatched, mut missing) = (0, 0);
     for (path, sum) in &kept {
         let at = folder.join(path);
-        if fresh.get(&at).is_some_and(|s| s != sum) {
-            mismatched += 1;
-            fresh.insert(at, sum.clone());
+        match fresh.get(&at) {
+            None => missing += 1,
+            Some(s) if s != sum => {
+                mismatched += 1;
+                fresh.insert(at, sum.clone());
+            }
+            Some(_) => {}
         }
     }
     relist(folder, &fresh)?;
-    Ok(mismatched)
+    Ok((mismatched, missing))
 }
 
 /// "2026-11-10_143205" (UTC) as Unix seconds.
@@ -1120,6 +1136,32 @@ mod tests {
             w.write_all(text.as_bytes()).unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn a_file_listed_but_missing_from_the_archive_is_said() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        let sum = |text: &str| hex(&<sha2::Sha256 as sha2::Digest>::digest(text));
+        let sums = format!(
+            "{}  files/a.jpg\n{}  files/gone.jpg\n",
+            sum("photo"),
+            sum("gone")
+        );
+        zip_texts(&zip, &[("files/a.jpg", "photo"), (CHECKSUMS, &sums)]);
+
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        assert!(
+            opened.said.contains(
+                " 1 file the archive lists was not in it; Verify will list it as missing."
+            ),
+            "{}",
+            opened.said
+        );
+        assert!(!opened.said.contains("did not match"), "{}", opened.said);
+        let found = verify(&opened.folder, &|_| {}).unwrap_err();
+        assert!(found.contains("files/gone.jpg"), "{found}");
     }
 
     #[test]
