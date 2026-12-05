@@ -101,7 +101,9 @@ impl App {
                         "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into(),
                         "Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.".into(),
                     ],
-                    problems: vec![],
+                    problems: vec![
+                        "The SD card 1234-ABCD could not be read, so its files were not backed up this time.".into(),
+                    ],
                     full: true,
                     pick: Pick::default(),
                 }]));

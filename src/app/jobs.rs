@@ -434,6 +434,15 @@ mod tests {
     }
 
     #[test]
+    fn older_versions_are_kept_after_a_backup_with_gaps() {
+        let mut s = summary("One");
+        s.problems
+            .push("The phone did not list its apps, so apps were not backed up this time.".into());
+
+        assert!(!may_prune(&s));
+    }
+
+    #[test]
     fn old_versions_are_not_pruned_after_a_checksum_problem() {
         let mut s = summary("One");
         s.problems

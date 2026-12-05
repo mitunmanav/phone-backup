@@ -1254,13 +1254,19 @@ mod tests {
         }
     }
 
-    /// Every line of text the page draws under the backup for `s`.
-    fn result_text(s: Summary) -> String {
+    /// The window just after the backup `s` ended.
+    fn after(s: Summary) -> App {
         let mut app = App::with(
             egui::Context::default(),
             crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         );
         app.result = Some(Ok(vec![s]));
+        app
+    }
+
+    /// Every line of text the page draws under the backup for `s`.
+    fn result_text(s: Summary) -> String {
+        let mut app = after(s);
         let mut fonts = egui::FontDefinitions::default();
         let plain = fonts.families[&egui::FontFamily::Proportional].clone();
         for name in ["semibold", "icons"] {
@@ -1298,6 +1304,19 @@ mod tests {
             .push(backup::sums_lost(&std::io::Error::other("disk full")));
 
         assert_eq!(problems(&[s]), 1);
+    }
+
+    #[test]
+    fn a_backup_that_skipped_the_sd_card_is_not_called_error_free() {
+        let mut s = backed_up(true);
+        s.problems.push(
+            "The SD card 1234-ABCD could not be read, so its files were not backed up this time."
+                .into(),
+        );
+
+        let app = after(s);
+
+        assert!(app.phase() == Phase::Done(1));
     }
 
     #[test]

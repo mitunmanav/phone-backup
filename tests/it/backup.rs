@@ -2,7 +2,7 @@
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
 use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
-use phone_backup::backup::{CHECKSUMS, Pick, adb_backup, load_sums, update_sums, verify};
+use phone_backup::backup::{CHECKSUMS, Pick, REPORT, adb_backup, load_sums, update_sums, verify};
 use phone_backup::disk::walk;
 use phone_backup::job::STOPPED;
 use phone_backup::library::{file_as_of, runs};
@@ -239,11 +239,28 @@ fn an_sd_card_that_cannot_be_read_is_named_and_the_rest_is_saved() {
 
     assert_eq!(s.copied, 3);
     assert!(
-        s.notes
+        s.problems
             .iter()
             .any(|n| n.starts_with("The SD card 1234-ABCD could not be read")),
         "{:?}",
-        s.notes
+        s.problems
     );
     assert!(!s.root.join("sdcard_1234-ABCD").exists());
+}
+
+#[test]
+fn unreadable_sd_card_makes_the_backup_finish_with_problems() {
+    let phone = phone_with_photos();
+    phone.put("/storage/1234-ABCD/Music/song.mp3", "song");
+    phone.unreadable("/storage/1234-ABCD");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.problems.len(), 1, "{:?}", s.problems);
+    let report = text(&s.root, REPORT);
+    assert!(
+        report.contains("Problems (1):\nThe SD card 1234-ABCD could not be read"),
+        "{report}"
+    );
 }

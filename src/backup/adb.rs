@@ -211,7 +211,8 @@ struct Plan {
     whole: Vec<String>,
     /// Each app folder in the backup, with the installer names the phone listed for it.
     apps: HashMap<PathBuf, HashSet<String>>,
-    notes: Vec<String>,
+    /// Parts of the phone that could not be read, so were not backed up this time.
+    problems: Vec<String>,
 }
 
 /// `adb_backup`, plus the files and app installers this run covered. The backup folder keeps
@@ -279,7 +280,7 @@ pub fn adb_backup_run(
                 if let Some(why) = phone.interrupted() {
                     return Err(why.into());
                 }
-                plan.notes.push(
+                plan.problems.push(
                     "The phone did not list its apps, so apps were not backed up this time.".into(),
                 );
             }
@@ -298,7 +299,7 @@ pub fn adb_backup_run(
         mut jobs,
         whole,
         apps,
-        mut notes,
+        mut problems,
     } = plan;
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.
     for j in &mut jobs {
@@ -355,7 +356,7 @@ pub fn adb_backup_run(
     } else {
         Personal::default()
     };
-    notes.extend(data.notes);
+    let notes = data.notes;
     if let Some(why) = data.stop {
         copy.save_sums(&root, &data.written, report);
         return Err(why.into());
@@ -364,7 +365,6 @@ pub fn adb_backup_run(
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
-    let mut problems = Vec::new();
     if let Err(e) = copy.save_sums_known(&root, &data.written, &known, report) {
         problems.push(sums_lost(&e));
     }
@@ -419,7 +419,7 @@ fn plan_storage(
             if top == "files" {
                 return Err(UNREADABLE.into());
             }
-            plan.notes.push(format!(
+            plan.problems.push(format!(
                 "The SD card {} could not be read, so its files were not backed up this time.",
                 remote_root.trim_start_matches("/storage/")
             ));
@@ -428,8 +428,8 @@ fn plan_storage(
     };
     if list.complete {
         plan.whole.push(top.to_string());
-    } else if !plan.notes.iter().any(|n| n == PARTLY_READ) {
-        plan.notes.push(PARTLY_READ.into());
+    } else if !plan.problems.iter().any(|n| n == PARTLY_READ) {
+        plan.problems.push(PARTLY_READ.into());
     }
     let prefix = format!("{remote_root}/");
     let mut rows = list.rows;
@@ -1032,6 +1032,7 @@ mod tests {
                 first.files, first.copied, first.errors, first.data
             );
             assert!(first.notes.is_empty(), "{:?}", first.notes);
+            assert!(first.problems.is_empty(), "{:?}", first.problems);
             let report = fs::read_to_string(first.root.join(REPORT)).unwrap();
             assert!(
                 report.contains(
