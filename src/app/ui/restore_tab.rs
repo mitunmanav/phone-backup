@@ -575,6 +575,16 @@ impl App {
                 self.ask = Some(Ask::History(b.clone(), listed_runs(&b), version));
             }
         }
+        ui.add_enabled(
+            !locked,
+            egui::Checkbox::new(
+                &mut self.pick.check_before_restore,
+                "Check files before restoring",
+            ),
+        )
+        .on_hover_text(
+            "Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive.",
+        );
         ui.add(
             egui::Label::new(txt(
                 "Anything the phone already has is skipped, never replaced. Apps come back without their logins and data.",

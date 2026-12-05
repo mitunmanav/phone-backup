@@ -335,9 +335,18 @@ fn plain_rel(path: &str) -> &str {
 pub struct AsOf {
     pub swap: HashMap<String, PathBuf>,
     pub skip: HashSet<String>,
+    /// The SHA-256 the run recorded for each copy in `swap` that has one, by the copy's path in
+    /// history without `.pbenc`.
+    pub sums: HashMap<PathBuf, String>,
 }
 
 impl AsOf {
+    /// The SHA-256 recorded for the history copy at `copy` when the run that replaced it kept
+    /// one; None for a copy in the latest folder, or one kept without a sum.
+    pub fn sum_of(&self, copy: &Path) -> Option<&str> {
+        self.sums.get(&plain_path(copy)).map(String::as_str)
+    }
+
     /// `path` (inside the backup, with `/`) in this version, as [`file_as_of`] finds it.
     pub fn stored(&self, root: &Path, path: &str) -> Option<PathBuf> {
         inside_copy(root, &self.file(root, path)?)
@@ -374,8 +383,11 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
             if decided.insert(plain.to_string()) {
-                v.swap
-                    .insert(plain.to_string(), plain_path(&dir.join(&r.path)));
+                let copy = plain_path(&dir.join(&r.path));
+                if let Some(sum) = &r.sum {
+                    v.sums.insert(copy.clone(), sum.clone());
+                }
+                v.swap.insert(plain.to_string(), copy);
             }
         }
         for (path, _) in &later.added {

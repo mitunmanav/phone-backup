@@ -64,6 +64,45 @@ fn files_without_a_checksum_are_left_out_of_a_restore() {
 }
 
 #[test]
+fn restore_leaves_out_a_rotted_copy_and_says_so() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    // Same size, other bytes: the drive damaged the photo after the backup.
+    fs::write(root.join("files/DCIM/Camera/a.jpg"), "photo x").unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(new.file("/sdcard/DCIM/Camera/a.jpg").is_none());
+    assert_eq!(new.pushed().len(), 2);
+    assert!(
+        said.contains("1 file changed on this computer since the backup and was not put back, for example /sdcard/DCIM/Camera/a.jpg. Run Verify"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_rotted_copy_goes_back_when_the_check_is_turned_off() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    fs::write(root.join("files/DCIM/Camera/a.jpg"), "photo x").unwrap();
+    let new = FakePhone::new();
+    let pick = Pick {
+        apps: false,
+        data: false,
+        check_before_restore: false,
+        ..Pick::default()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.file("/sdcard/DCIM/Camera/a.jpg").unwrap(), b"photo x");
+}
+
+#[test]
 fn a_version_restore_pushes_that_versions_copy() {
     let dest = folder();
     let (phone, root) = backed_up(dest.path());
@@ -88,6 +127,40 @@ fn a_version_restore_pushes_that_versions_copy() {
     assert_eq!(
         new.file("/sdcard/Documents/notes.txt").as_deref(),
         Some(&b"notes"[..])
+    );
+}
+
+#[test]
+fn a_version_restore_leaves_out_an_older_copy_damaged_in_history() {
+    let dest = folder();
+    let (phone, root) = backed_up(dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let [first, second] = [0, 1].map(|i| runs(&root)[i].name.clone());
+    let old = root
+        .join("history")
+        .join(second)
+        .join("files/Documents/notes.txt");
+    fs::write(&old, "NOTES").unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(new.file("/sdcard/Documents/notes.txt").is_none());
+    assert!(
+        said.contains("changed on this computer since the backup"),
+        "{said}"
     );
 }
 

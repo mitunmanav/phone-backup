@@ -2,6 +2,7 @@
 
 use crate::backup::{
     CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, report_lost, save_report,
+    sha256,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
@@ -439,6 +440,49 @@ fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
         .collect())
 }
 
+/// The SHA-256 each plain file of `jobs` is checked against just before it is sent: its line
+/// in the backup's checksums, or for an older copy kept in history, the sum the run that
+/// replaced it recorded. Sealed files are left out, as opening one checks it. A file with no
+/// sum is not listed and goes as before. Err when the checksums cannot be read.
+fn expected_sums(
+    root: &Path,
+    jobs: &[Job],
+    version: Option<&AsOf>,
+) -> Result<HashMap<PathBuf, String>, String> {
+    let sums = backup_sums(root)?.unwrap_or_default();
+    let history = root.join(HISTORY);
+    Ok(jobs
+        .iter()
+        .filter(|j| !is_sealed(&j.local))
+        .filter_map(|j| {
+            let sum = if j.local.starts_with(&history) {
+                version?.sum_of(&j.local)?.to_string()
+            } else {
+                sums.get(&rel(root, &j.local))?.clone()
+            };
+            Some((j.local.clone(), sum))
+        })
+        .collect())
+}
+
+/// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read.
+fn matches_sum(path: &Path, sum: &str) -> Option<bool> {
+    sha256(path).ok().map(|h| h.eq_ignore_ascii_case(sum))
+}
+
+/// `batch` split into the files whose copy on this computer no longer has its SHA-256 in
+/// `want` (changed or damaged since the backup), and the rest. A file with no sum in `want` is
+/// not checked; nor is one that cannot be read, which fails when it is sent.
+fn changed_since_backup<'a>(
+    batch: Vec<&'a Job>,
+    want: &HashMap<PathBuf, String>,
+) -> (Vec<&'a Job>, Vec<&'a Job>) {
+    batch.into_iter().partition(|j| {
+        want.get(&j.local)
+            .is_some_and(|sum| matches_sum(&j.local, sum) == Some(false))
+    })
+}
+
 /// Lines for what the backup holds but cannot put back. `left_out` are files without a
 /// checksum (see `not_whole`).
 fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
@@ -628,17 +672,27 @@ pub fn restore_files(
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
-    restore_files_as(device, folder, only, version, (check, false), report)
+    restore_files_as(
+        device,
+        folder,
+        only,
+        version,
+        check,
+        &Pick::default(),
+        report,
+    )
 }
 
-/// `restore_files` with `(check, space_unknown_ok)`: with `space_unknown_ok`, files are copied
-/// even though the phone did not say how much space is free, as the user chose.
+/// `restore_files` with the restore choices in `pick`: with `space_unknown_ok`, files are copied
+/// even though the phone did not say how much space is free, as the user chose, and with
+/// `check_before_restore` each file is checked against its checksum just before it is sent.
 fn restore_files_as(
     device: &dyn Device,
     folder: &Path,
     only: Option<&HashSet<PathBuf>>,
     version: Option<&AsOf>,
-    (check, space_unknown_ok): (bool, bool),
+    check: bool,
+    pick: &Pick,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     if !device.connected() {
@@ -664,6 +718,11 @@ fn restore_files_as(
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
     let left_out_said = left_out_lines(&scan, &left_out);
+    let want = if pick.check_before_restore && !check {
+        expected_sums(backup_root(folder), &jobs, version)?
+    } else {
+        HashMap::new()
+    };
 
     report(Msg::Status("Checking what is already on the phone…".into()));
     let roots: BTreeSet<String> = jobs.iter().map(|j| storage_of(&j.remote)).collect();
@@ -714,7 +773,7 @@ fn restore_files_as(
             )),
         }
     }
-    let space_said = space_lines(unknown, check, space_unknown_ok)?;
+    let space_said = space_lines(unknown, check, pick.space_unknown_ok)?;
     if check {
         let (same, other) = same_size(device, &already.iter().collect::<Vec<_>>());
         let msg = format!(
@@ -773,6 +832,8 @@ fn restore_files_as(
     let (mut late, mut unchecked): (Vec<&Job>, Vec<&Job>) = (Vec::new(), Vec::new());
     // Files in a folder the phone would not let the restore look into.
     let mut hidden: Vec<&Job> = Vec::new();
+    // Files whose copy on this computer changed since the backup.
+    let mut changed: Vec<&Job> = Vec::new();
     for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
         report(Msg::Progress {
             done: tried.len(),
@@ -805,6 +866,10 @@ fn restore_files_as(
             .into_iter()
             .partition(|j| there.there.contains(&j.remote));
         late.extend(now_there);
+        // A file that no longer holds what the backup saved is never sent.
+        let (rotted, batch) = changed_since_backup(batch, &want);
+        tried.extend(&rotted);
+        changed.extend(rotted);
         if batch.is_empty() {
             continue;
         }
@@ -911,6 +976,14 @@ fn restore_files_as(
             example(&broken)
         );
     }
+    if !changed.is_empty() {
+        msg += &format!(
+            " {} changed on this computer since the backup and {} not put back, for example {}. Run Verify on this backup to see which.",
+            files(changed.len()),
+            were(changed.len()),
+            example(&changed)
+        );
+    }
     if !unchecked.is_empty() {
         msg += &format!(
             " {} could not be checked on the phone, for example {}. Restore again to make sure they are there.",
@@ -957,6 +1030,7 @@ fn restore_files_as(
     Ok((
         msg,
         broken.len()
+            + changed.len()
             + unchecked.len()
             + hidden.len()
             + not_made.values().sum::<usize>()
@@ -1256,8 +1330,7 @@ pub(crate) fn restore_in(
     let version = found.ok().flatten();
     let version = version.as_ref();
     if pick.files && result.is_ok() {
-        let how = (check, pick.space_unknown_ok);
-        result = restore_files_as(device, folder, only, version, how, report)
+        result = restore_files_as(device, folder, only, version, check, &pick, report)
             .or_else(|e| none_saved("Files", e))
             .map(&mut keep);
     }
@@ -1611,6 +1684,33 @@ mod tests {
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         let cut = not_whole(dir.path(), &jobs).unwrap();
         assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
+    }
+
+    #[test]
+    fn a_file_changed_after_the_backup_is_not_restored() {
+        let dir = backup(&["files/a.jpg", "files/b.jpg", "files/c.jpg"]);
+        let root = dir.path();
+        let abc = sha256(&root.join("files/a.jpg")).unwrap();
+        // c.jpg has no sum: it goes as before.
+        fs::write(
+            root.join(CHECKSUMS),
+            format!("{abc}  files/a.jpg\n{abc}  files/b.jpg\n"),
+        )
+        .unwrap();
+        fs::write(root.join("files/b.jpg"), "abd").unwrap();
+        let (jobs, _) = saved_files(root, None).unwrap();
+        let want = expected_sums(root, &jobs, None).unwrap();
+
+        let (changed, sent) = changed_since_backup(jobs.iter().collect(), &want);
+
+        assert_eq!(
+            remotes(&changed.into_iter().cloned().collect::<Vec<_>>()),
+            ["/sdcard/b.jpg"]
+        );
+        assert_eq!(
+            remotes(&sent.into_iter().cloned().collect::<Vec<_>>()),
+            ["/sdcard/a.jpg", "/sdcard/c.jpg"]
+        );
     }
 
     #[test]

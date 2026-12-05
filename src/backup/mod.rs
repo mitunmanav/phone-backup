@@ -79,6 +79,9 @@ pub struct Pick {
     /// Restore only: copy files even though the phone did not say how much space is free, as
     /// the user chose after being asked.
     pub space_unknown_ok: bool,
+    /// Restore only: each file is checked against the backup's checksum just before it is sent,
+    /// and one that changed on this computer since the backup is left out. On by default.
+    pub check_before_restore: bool,
 }
 
 impl Default for Pick {
@@ -93,6 +96,7 @@ impl Default for Pick {
             check_contents: false,
             personal: [true; 4],
             space_unknown_ok: false,
+            check_before_restore: true,
         }
     }
 }
