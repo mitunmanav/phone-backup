@@ -10,7 +10,7 @@ use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::pull;
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk, kind};
-use crate::disk::{free_space, safe_name};
+use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
@@ -247,6 +247,7 @@ pub fn adb_backup_run(
     for left in [PULLING, OLD_PULLING] {
         let _ = fs::remove_dir_all(root.join(left));
     }
+    let stale = stale_staging_note(&remove_stale_staging(&root));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
     let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;
@@ -301,6 +302,7 @@ pub fn adb_backup_run(
         apps,
         mut problems,
     } = plan;
+    problems.extend(stale);
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.
     for j in &mut jobs {
         if rec.seal_for(&j.local).is_some() {

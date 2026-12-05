@@ -9,7 +9,7 @@ use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::seal_into;
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::{Staged, safe_name};
+use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
@@ -66,6 +66,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let stale = stale_staging_note(&remove_stale_staging(&root));
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
     let mut disk = Disk::read(&root);
     set_aside_old_partials(&mut disk, &rec);
@@ -78,7 +79,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = stale.into_iter().collect();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."

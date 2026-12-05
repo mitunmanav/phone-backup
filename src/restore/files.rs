@@ -3,7 +3,7 @@
 use crate::backup::{
     CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, rel, save_report,
 };
-use crate::disk::walk;
+use crate::disk::{remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, as_of};
 use crate::password::locked;
@@ -775,6 +775,9 @@ pub(crate) fn restore_in(
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     let (mut said, mut failed) = (Vec::new(), 0);
+    if !check {
+        said.extend(stale_staging_note(&remove_stale_staging(folder)));
+    }
     let mut keep = |(m, n)| {
         said.push(m);
         failed += n;

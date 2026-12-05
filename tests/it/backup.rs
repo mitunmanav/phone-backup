@@ -294,3 +294,20 @@ fn a_backup_after_a_kill_mid_pull_finishes_and_verifies_clean() {
     let said = verify(&root, &quiet).unwrap();
     assert!(said.starts_with("All 3 files match"), "{said}");
 }
+
+#[test]
+fn a_half_copy_a_killed_run_left_is_removed_by_the_next_backup() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let root = back_up(&phone, dest.path());
+    let half = root.join("files/DCIM/.phone-backup-999999-0.part");
+    put(&root, &[("files/DCIM/.phone-backup-999999-0.part", "pho")]);
+    put(&root, &[("files/DCIM/a.jpg.part", "a phone file")]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    assert!(!half.exists());
+    assert!(root.join("files/DCIM/a.jpg.part").exists());
+}

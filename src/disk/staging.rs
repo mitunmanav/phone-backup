@@ -24,6 +24,56 @@ pub fn is_staging(name: &str) -> bool {
     lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
 }
 
+/// True for the name [`Staged`] gives a copy being written by process `pid`:
+/// `.phone-backup-<pid>-<n>.part`, and nothing else.
+fn staged_by(name: &str) -> Option<u32> {
+    let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let (pid, n) = middle.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(n)).then(|| pid.parse().ok())?
+}
+
+/// Removes the copies other runs left half written under `root`: files named as [`Staged`] names
+/// them, by another process. Only one window of the app runs at a time, so such a file was left
+/// by a run that was killed or crashed. Links are never followed, and other staging folders (a
+/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
+pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
+    let me = std::process::id();
+    let mut left = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // DirEntry::file_type does not follow links.
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
+                Ok(t)
+                    if t.is_file()
+                        && staged_by(&name).is_some_and(|pid| pid != me)
+                        && fs::remove_file(entry.path()).is_err() =>
+                {
+                    left.push(entry.path());
+                }
+                _ => {}
+            }
+        }
+    }
+    left
+}
+
+/// The problem to report when [`remove_stale_staging`] could not remove `left`, if any.
+pub fn stale_staging_note(left: &[PathBuf]) -> Option<String> {
+    let first = left.first()?;
+    let (what, them) = match left.len() {
+        1 => ("1 copy".to_string(), "it"),
+        n => (format!("{} copies", crate::words::count(n)), "them"),
+    };
+    Some(format!(
+        "{what} that an earlier run left half written could not be removed, for example {}. Close any program using {them}; the next run removes {them}.",
+        first.display()
+    ))
+}
+
 /// Creates a new, empty file with a staging name in `dest`'s folder and returns its path: a name
 /// no other file had, owned by the caller from then on. A file renamed onto it is hidden from
 /// every walk and replaces nothing but the empty file.
@@ -135,6 +185,61 @@ mod tests {
         assert!(!is_staging("photo.jpg.part"));
         assert!(!is_staging(".phone-backup-notes.txt"));
         assert!(!is_staging("checksums.sha256.part"));
+    }
+
+    #[test]
+    fn only_half_copies_of_other_runs_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("files/DCIM")).unwrap();
+        fs::create_dir_all(at(".phone-backup-pulling.part")).unwrap();
+        let mine = Staged::new(&at("files/DCIM/b.jpg")).unwrap();
+        let kept = [
+            "files/DCIM/a.jpg",
+            "files/DCIM/a.jpg.part",
+            ".phone-backup-restoring.part",
+            ".phone-backup-pulling.part/.phone-backup-999999-2.part",
+            "files/DCIM/.phone-backup-notes-1.part",
+        ];
+        for name in kept
+            .iter()
+            .chain(&["files/DCIM/.phone-backup-999999-0.part"])
+        {
+            fs::write(at(name), "x").unwrap();
+        }
+
+        let left = remove_stale_staging(dir.path());
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!at("files/DCIM/.phone-backup-999999-0.part").exists());
+        assert!(kept.iter().all(|name| at(name).exists()));
+        assert!(mine.path().exists());
+    }
+
+    #[test]
+    fn half_copies_that_stayed_are_named() {
+        let left = [PathBuf::from("files/.phone-backup-9-0.part")];
+
+        let note = stale_staging_note(&left).unwrap();
+
+        assert!(
+            note.starts_with("1 copy that an earlier run left half written could not be removed, for example files/.phone-backup-9-0.part."),
+            "{note}"
+        );
+        assert_eq!(stale_staging_note(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_is_never_followed() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let theirs = outside.path().join(".phone-backup-999999-0.part");
+        fs::write(&theirs, "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
+
+        remove_stale_staging(dir.path());
+
+        assert!(theirs.exists());
     }
 
     #[test]

@@ -5,7 +5,9 @@ mod staging;
 mod walk;
 
 pub use atomic_write::{write_streamed, write_whole};
-pub use staging::{PREFIX as STAGING_PREFIX, Staged, is_staging, reserve};
+pub use staging::{
+    PREFIX as STAGING_PREFIX, Staged, is_staging, remove_stale_staging, reserve, stale_staging_note,
+};
 pub use walk::{Found, Walk, walk};
 
 use std::fs;
