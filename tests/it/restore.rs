@@ -11,6 +11,7 @@ use phone_backup::restore::{
     backup_files, has_personal, restore_apps, restore_files, restore_version,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
+use phone_backup::tools::delete_copies;
 use std::fs;
 
 fn quiet(_: phone_backup::job::Msg) {}
@@ -376,5 +377,39 @@ fn files_under_an_unmakeable_folder_are_not_pushed() {
     assert!(
         said.contains("the phone could not make the folder /storage/1234-AB/Music"),
         "{said}"
+    );
+}
+
+#[test]
+fn a_duplicate_removed_by_tools_can_still_come_back_from_an_old_version() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/DCIM/b.jpg", "draft");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/DCIM/b.jpg", "photo", TIME + 60);
+    back_up(&phone, dest.path());
+    let (a, b) = (root.join("files/DCIM/a.jpg"), root.join("files/DCIM/b.jpg"));
+    delete_copies(&root, &[(b.clone(), 5, a)]).unwrap();
+    assert!(!b.exists());
+    let first = runs(&root)[0].name.clone();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/b.jpg").as_deref(),
+        Some(&b"draft"[..])
     );
 }

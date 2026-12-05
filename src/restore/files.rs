@@ -38,6 +38,13 @@ struct Scan {
     unreadable: usize,
     /// Links and junctions in the backup, left alone: they could lead anywhere on this computer.
     links: usize,
+    /// Files of an earlier version whose copy in history is missing or not a plain file: the
+    /// phone path each would go back to.
+    missing_old: Vec<String>,
+    /// Each folder of the backup that goes back to the phone, as (folder, phone path).
+    roots: Vec<(String, String)>,
+    /// `renamed.txt`: path inside the backup to the phone path.
+    renamed: BTreeMap<String, String>,
 }
 
 /// The backup folder for `folder`: the `files` folder itself works as well as its parent.
@@ -119,13 +126,14 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     out.missing.sort();
     // A list that cannot be read stops here: taken for an empty one, renamed files would go
     // back to the phone under their changed names, beside or instead of the real ones.
-    let renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
+    out.renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
     let mut taken = HashSet::new();
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
         out.links += found.links.len();
         let top = rel(folder, &local_root);
+        out.roots.push((top.clone(), remote_root.clone()));
         for f in found.files {
             // A sealed file goes back under its own name and size.
             let Some(len) = plain_size(&f.path, f.len) else {
@@ -136,10 +144,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 .rel
                 .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
                 .unwrap_or(&f.rel);
-            let remote = renamed
-                .get(&format!("{top}/{plain_rel}"))
-                .cloned()
-                .unwrap_or_else(|| format!("{remote_root}/{plain_rel}"));
+            let remote = remote_for(&out.renamed, &top, &remote_root, plain_rel);
             if validate_restore_destination(&remote_root, &remote).is_err() {
                 out.unsafe_names.push(remote);
                 continue;
@@ -175,6 +180,20 @@ pub fn saved_files(
     ))
 }
 
+/// The phone path of the file at `plain_rel` (without `.pbenc`) inside the backup folder `top`,
+/// which goes back to `remote_root`: its real name from `renamed.txt`, or the same path there.
+fn remote_for(
+    renamed: &BTreeMap<String, String>,
+    top: &str,
+    remote_root: &str,
+    plain_rel: &str,
+) -> String {
+    renamed
+        .get(&format!("{top}/{plain_rel}"))
+        .cloned()
+        .unwrap_or_else(|| format!("{remote_root}/{plain_rel}"))
+}
+
 /// Imported rename mappings must stay inside the selected shared-storage root. The error
 /// names the path and says nothing of what the caller then does, as listings, restores and
 /// the Tools all use it.
@@ -204,31 +223,102 @@ fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> 
 }
 
 /// `scan` as the backup was right after run `version`; None for the latest. A file a later
-/// run replaced is read from that run's history; one added later is left out.
+/// run replaced is read from that run's history, even when the latest folder no longer has
+/// it (the Duplicates tool or a hand deletion took it out); one added later is left out.
 fn scan_as_of(folder: &Path, volumes: Option<&str>, version: Option<&str>) -> Result<Scan, String> {
     let mut scan = scan(folder, volumes)?;
-    if let Some(name) = version {
-        let root = backup_root(folder);
-        let v = as_of(root, name);
-        scan.jobs = std::mem::take(&mut scan.jobs)
-            .into_iter()
-            .filter_map(|mut j| {
-                let local = v.file(root, &rel(root, &j.local))?;
-                if local != j.local {
-                    // A copy reached through a link or junction could be anywhere on this computer.
-                    if !no_link_below(root, &local) {
-                        return None;
-                    }
-                    let meta = fs::symlink_metadata(&local).ok().filter(|m| m.is_file())?;
-                    j.size = plain_size(&local, meta.len())?;
-                    j.mtime = mtime_of(&local);
-                    j.local = local;
-                }
-                Some(j)
-            })
-            .collect();
+    let Some(name) = version else {
+        return Ok(scan);
+    };
+    let root = backup_root(folder);
+    let v = as_of(root, name);
+    let mut latest = HashSet::new();
+    let mut missing_old = Vec::new();
+    scan.jobs = std::mem::take(&mut scan.jobs)
+        .into_iter()
+        .filter_map(|j| {
+            let key = rel(root, &j.local);
+            latest.insert(plain_rel(&key).to_string());
+            let local = v.file(root, &key)?;
+            if local == j.local {
+                return Some(j);
+            }
+            let old = old_copy(root, local, j.remote.clone());
+            if old.is_none() {
+                missing_old.push(j.remote);
+            }
+            old
+        })
+        .collect();
+    let mut taken: HashSet<String> = scan.jobs.iter().map(|j| j.remote.clone()).collect();
+    let mut only_old: Vec<(&String, &PathBuf)> = v
+        .swap
+        .iter()
+        .filter(|(key, _)| !latest.contains(key.as_str()))
+        .collect();
+    only_old.sort();
+    for (key, _) in only_old {
+        let Some((top, inner)) = key.split_once('/') else {
+            continue;
+        };
+        // Apps come from the latest, personal data has its own restore, and a card the phone
+        // lacks is named by `scan`.
+        let Some((_, remote_root)) = scan.roots.iter().find(|(t, _)| t == top) else {
+            continue;
+        };
+        if in_app_folder(inner) {
+            continue;
+        }
+        let remote = remote_for(&scan.renamed, top, remote_root, inner);
+        if validate_restore_destination(remote_root, &remote).is_err() {
+            scan.unsafe_names.push(remote);
+            continue;
+        }
+        if !taken.insert(remote.clone()) {
+            continue;
+        }
+        let Some(local) = v.file(root, key) else {
+            continue;
+        };
+        match old_copy(root, local, remote.clone()) {
+            Some(j) => scan.jobs.push(j),
+            None => missing_old.push(remote),
+        }
     }
+    scan.jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
+    scan.missing_old = missing_old;
     Ok(scan)
+}
+
+/// The restore of an older copy kept in history at `local`, which goes back to `remote`. None
+/// when it is not there as a plain file inside the backup: a copy reached through a link or
+/// junction could be anywhere on this computer.
+fn old_copy(root: &Path, local: PathBuf, remote: String) -> Option<Job> {
+    if !no_link_below(root, &local) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&local).ok().filter(|m| m.is_file())?;
+    Some(Job {
+        size: plain_size(&local, meta.len())?,
+        mtime: mtime_of(&local),
+        local,
+        remote,
+    })
+}
+
+/// `path` inside the backup without `.pbenc`.
+fn plain_rel(path: &str) -> &str {
+    path.strip_suffix(&format!(".{}", crate::password::crypt::EXT)[..])
+        .unwrap_or(path)
+}
+
+/// True for a path in a phone storage that lies in an app folder (Android/data, Android/obb).
+fn in_app_folder(inner: &str) -> bool {
+    let mut parts = inner.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(a), Some(b)) => app_folder(&format!("{a}/{b}")),
+        _ => false,
+    }
 }
 
 /// Every file a backup could restore, with its size and time (Unix seconds), in phone-path
@@ -285,6 +375,17 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
             files(n),
             are(n),
             examples(&mut scan.unsafe_names.iter().map(String::as_str))
+        ));
+    }
+    if !scan.missing_old.is_empty() {
+        let n = scan.missing_old.len();
+        said.push(format!(
+            "{} of that version {} not put back because the older {} kept in the backup's history {} missing, for example {}.",
+            files(n),
+            are(n),
+            if n == 1 { "copy" } else { "copies" },
+            are(n),
+            examples(&mut scan.missing_old.iter().map(String::as_str))
         ));
     }
     if scan.unreadable > 0 {
@@ -739,7 +840,8 @@ pub fn restore_files(
             + unchecked.len()
             + hidden.len()
             + not_made.values().sum::<usize>()
-            + left_out.len(),
+            + left_out.len()
+            + scan.missing_old.len(),
     ))
 }
 
@@ -990,6 +1092,53 @@ mod tests {
 
     fn remotes(jobs: &[Job]) -> Vec<&str> {
         jobs.iter().map(|j| j.remote.as_str()).collect()
+    }
+
+    /// A backup whose run r1 saved a.jpg and b.jpg, and whose run r2 found b.jpg gone from the
+    /// phone and moved it into history.
+    fn b_left_in_r2() -> tempfile::TempDir {
+        let dir = backup(&["files/DCIM/a.jpg", "files/DCIM/b.jpg"]);
+        let root = dir.path();
+        let rec = crate::library::Recorder::named(root, "r1", 1);
+        rec.added(&root.join("files/DCIM/a.jpg"), 3);
+        rec.added(&root.join("files/DCIM/b.jpg"), 3);
+        rec.finish();
+        let rec = crate::library::Recorder::named(root, "r2", 2);
+        rec.move_old(&root.join("files/DCIM/b.jpg")).unwrap();
+        rec.finish();
+        dir
+    }
+
+    #[test]
+    fn an_old_version_of_a_file_deleted_from_latest_is_offered() {
+        let dir = b_left_in_r2();
+
+        let scan = scan_as_of(dir.path(), None, Some("r1")).unwrap();
+
+        assert_eq!(
+            remotes(&scan.jobs),
+            ["/sdcard/DCIM/a.jpg", "/sdcard/DCIM/b.jpg"]
+        );
+        assert_eq!(
+            scan.jobs[1].local,
+            dir.path().join("history/r2/files/DCIM/b.jpg")
+        );
+    }
+
+    #[test]
+    fn a_missing_history_copy_is_said_not_dropped() {
+        let dir = b_left_in_r2();
+        fs::remove_file(dir.path().join("history/r2/files/DCIM/b.jpg")).unwrap();
+
+        let scan = scan_as_of(dir.path(), None, Some("r1")).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/a.jpg"]);
+        assert_eq!(
+            left_out_lines(&scan, &[]),
+            [
+                "1 file of that version is not put back because the older copy kept in the backup's history is missing, for example /sdcard/DCIM/b.jpg."
+            ]
+        );
     }
 
     #[test]
