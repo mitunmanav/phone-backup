@@ -1,0 +1,107 @@
+# Turns the release exe into an unsigned Microsoft Store package (.msix). The Store signs it.
+#   powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1
+# Needs the Windows SDK (for MakeAppx.exe). Values not given come from Cargo.toml and identity.json.
+
+param(
+    [string]$Exe = 'target\release\phone-backup.exe',
+    [string]$Version,
+    [string]$Name,
+    [string]$Publisher,
+    [string]$PublisherDisplay,
+    [string]$Out = 'dist'
+)
+
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$root = (Resolve-Path (Join-Path $here '..\..')).Path
+
+# Relative paths are read from the repository's folder, wherever this is run from.
+function From-Root([string]$path) {
+    if ([IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $root $path }
+}
+
+$Exe = From-Root $Exe
+$Out = From-Root $Out
+if (-not (Test-Path $Exe -PathType Leaf)) {
+    throw "No exe at $Exe. Build it first: cargo build --release"
+}
+
+$identity = Get-Content (Join-Path $here 'identity.json') -Raw | ConvertFrom-Json
+if (-not $Name) { $Name = $identity.name }
+if (-not $Publisher) { $Publisher = $identity.publisher }
+if (-not $PublisherDisplay) { $PublisherDisplay = $identity.publisherDisplay }
+
+if (-not $Version) {
+    $line = Get-Content (Join-Path $root 'Cargo.toml') | Where-Object { $_ -match '^version\s*=' } | Select-Object -First 1
+    if ($line -notmatch '"([^"]+)"') { throw 'Could not read the version from Cargo.toml.' }
+    $Version = $Matches[1]
+}
+if ($Version -match '[-+]') {
+    throw "Version $Version is a pre-release. The Store takes only plain versions like 2.1.0."
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Version $Version is not like 2.1.0 (three numbers with dots)."
+}
+# The Store needs the fourth part to be 0.
+$packageVersion = "$Version.0"
+
+# MakeAppx.exe from the newest Windows SDK that has one.
+$kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+$makeAppx = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+(\.\d+){3}$' } |
+    Sort-Object { [version]$_.Name } -Descending |
+    ForEach-Object { Join-Path $_.FullName 'x64\makeappx.exe' } |
+    Where-Object { Test-Path $_ } |
+    Select-Object -First 1
+if (-not $makeAppx) {
+    throw "MakeAppx.exe was not found in $kits. Install the Windows SDK."
+}
+
+# The folder the package is made from: the exe, the filled manifest, the logos.
+$layout = Join-Path $Out 'msix-layout'
+if (Test-Path $layout) { Remove-Item $layout -Recurse -Force }
+$assets = Join-Path $layout 'Assets'
+New-Item -ItemType Directory $assets -Force | Out-Null
+Copy-Item $Exe (Join-Path $layout 'phone-backup.exe')
+
+$esc = { param($s) [Security.SecurityElement]::Escape($s) }
+$manifest = Get-Content (Join-Path $here 'AppxManifest.xml') -Raw
+$manifest = $manifest.Replace('{{NAME}}', (& $esc $Name))
+$manifest = $manifest.Replace('{{PUBLISHER_DISPLAY}}', (& $esc $PublisherDisplay))
+$manifest = $manifest.Replace('{{PUBLISHER}}', (& $esc $Publisher))
+$manifest = $manifest.Replace('{{VERSION}}', $packageVersion)
+if ($manifest -match '\{\{[A-Z_]+\}\}') { throw 'A {{...}} value in AppxManifest.xml was left unfilled.' }
+[IO.File]::WriteAllText((Join-Path $layout 'AppxManifest.xml'), $manifest, (New-Object Text.UTF8Encoding $false))
+
+# The logos are made from assets\logo.png on each build, so no image files are kept in git.
+Add-Type -AssemblyName System.Drawing
+$logo = [Drawing.Image]::FromFile((Join-Path $root 'assets\logo.png'))
+function Save-Logo([string]$file, [int]$width, [int]$height) {
+    $bmp = New-Object Drawing.Bitmap $width, $height
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.Clear([Drawing.Color]::Transparent)
+    # Square, as large as the height allows, in the middle.
+    $g.DrawImage($logo, [int](($width - $height) / 2), 0, $height, $height)
+    $g.Dispose()
+    $bmp.Save((Join-Path $assets $file), [Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+}
+try {
+    Save-Logo 'Square44x44Logo.png' 44 44
+    Save-Logo 'Square150x150Logo.png' 150 150
+    Save-Logo 'Wide310x150Logo.png' 310 150
+    Save-Logo 'StoreLogo.png' 50 50
+} finally {
+    $logo.Dispose()
+}
+
+$msix = Join-Path $Out "PhoneBackup-$Version-x64.msix"
+& $makeAppx pack /d $layout /p $msix /o | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "MakeAppx failed (exit code $LASTEXITCODE)." }
+
+Write-Host ''
+Write-Host "Made $msix"
+Write-Host 'It is unsigned on purpose: the Store signs it. To try it on this PC, see test-install.ps1.'

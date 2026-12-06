@@ -58,6 +58,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds, only the helper is missing |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
+| The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |
 
 Everything outside `src/app/` is the `phone_backup` library: it needs no window, and each folder's `mod.rs` lists what that part offers the rest. `src/app/` is the window program built on it.
 

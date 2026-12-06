@@ -1,0 +1,8 @@
+# Microsoft Store package
+
+- `AppxManifest.xml`: the package description; `build.ps1` fills in its `{{...}}` values.
+- `identity.json`: the package name and publisher. These are test values until the Store gives the real ones.
+- `build.ps1`: turns `target\release\phone-backup.exe` into `dist\PhoneBackup-<version>-x64.msix`, making the logos from `assets\logo.png`.
+- The one command, after `cargo build --release`: `powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1`
+- The `.msix` is unsigned on purpose: the Store signs it when it is uploaded.
+- `test-install.ps1` is for testing only: in an administrator PowerShell it signs a copy with a throwaway certificate, installs it, starts it, then removes it all.

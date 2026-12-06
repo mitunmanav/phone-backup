@@ -98,3 +98,22 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
 - Outside `on_phone`, no test sets the global Stop or Pause flag: tests run side by side. The
   fake phone's `stop_after_pulls` stands in for Stop.
 - A password test calls `password::forget(root)` at the end.
+
+## Store package
+
+To check the Microsoft Store package on Windows (needs the Windows SDK):
+
+```powershell
+cargo build --release
+powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1
+```
+
+This makes `dist\PhoneBackup-<version>-x64.msix`. Then, in an administrator PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\msix\test-install.ps1
+```
+
+It signs a copy with a throwaway certificate, installs it, checks the app starts from the
+package, and removes the app and the certificate again. Add `-Keep` to try the app from the
+Start menu before it is removed.
