@@ -137,8 +137,13 @@ jobs:
           [xml]$xml = Get-Content $report -Raw
           $overall = $xml.REPORT.OVERALL_RESULT
           Write-Host "Overall result: $overall"
-          $failed = $xml.SelectNodes('//TEST') | Where-Object { $_.RESULT.InnerText -eq 'FAIL' }
-          foreach ($test in $failed) { Write-Host "::error::Failed: $($test.NAME)" }
+          # An optional test can fail while the overall result passes; it is shown as a warning.
+          $failed = $xml.SelectNodes('//TEST') | Where-Object { $_.SelectSingleNode('RESULT').InnerText -eq 'FAIL' }
+          foreach ($test in $failed) {
+            $level = if ($test.OPTIONAL -eq 'TRUE') { 'warning' } else { 'error' }
+            Write-Host "::${level}::Failed: $($test.NAME)"
+            foreach ($m in $test.SelectNodes('MESSAGES/MESSAGE')) { Write-Host "  $($m.TEXT)" }
+          }
           if ($overall -eq 'FAIL') { exit 1 }
 
       # Unsigned, so it does not install by double-click: it is here to look at, not to use.
