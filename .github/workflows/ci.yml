@@ -89,6 +89,68 @@ jobs:
           echo "::error::Do not merge this pull request. Make the same update on your own branch and close this one."
           exit 1
 
+  # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
+  # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
+  store-package:
+    name: Store package
+    needs: checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # No companion app here: build.rs puts in an empty helper, which the package checks do not look at.
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Build Store package
+        shell: powershell
+        run: packaging\msix\build.ps1
+
+      # Runners are administrators, which the script needs.
+      - name: Install and start the package
+        shell: powershell
+        run: packaging\msix\test-install.ps1
+
+      - name: Run Windows App Certification Kit
+        shell: powershell
+        run: |
+          $appcert = 'C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe'
+          if (-not (Test-Path $appcert)) {
+            Write-Host "::error::appcert.exe is not at $appcert. The runner image no longer has the Windows App Certification Kit."
+            exit 1
+          }
+          $msix = (Get-ChildItem dist -Filter 'PhoneBackup-*-x64.msix' | Select-Object -First 1).FullName
+          $report = Join-Path (Resolve-Path dist) 'wack-report.xml'
+          & $appcert test -appxpackagepath $msix -reportoutputpath $report | Out-Host
+          if (-not (Test-Path $report)) {
+            Write-Host "::error::appcert.exe wrote no report (exit code $LASTEXITCODE)."
+            exit 1
+          }
+          [xml]$xml = Get-Content $report -Raw
+          $overall = $xml.REPORT.OVERALL_RESULT
+          Write-Host "Overall result: $overall"
+          $failed = $xml.SelectNodes('//TEST') | Where-Object { $_.RESULT.InnerText -eq 'FAIL' }
+          foreach ($test in $failed) { Write-Host "::error::Failed: $($test.NAME)" }
+          if ($overall -eq 'FAIL') { exit 1 }
+
+      # Unsigned, so it does not install by double-click: it is here to look at, not to use.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: PhoneBackup-store-package-${{ github.sha }}
+          path: |
+            dist/PhoneBackup-*-x64.msix
+            dist/wack-report.xml
+          retention-days: 14
+
   # The delete-safety race tests (a file changed after the check stays, links are never followed)
   # are #[cfg(unix)], so only this job runs them. Library and scenario tests only: the window
   # program is Windows-only, and build.rs builds without the helper APK.
