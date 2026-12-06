@@ -10,3 +10,7 @@ medium = "test --lib --bins --tests"
 full = "test --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed::"
 phone = "test --no-fail-fast -- --ignored --test-threads=1 on_phone::"
 speed = "test -- --ignored --nocapture speed::"
+
+# The C runtime is built into the exe, so no PC needs the Visual C++ runtime installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
