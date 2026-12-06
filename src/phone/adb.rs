@@ -6,14 +6,15 @@ use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// adb.exe next to this app, then on PATH, then in the default Android SDK folder.
-/// Most people never install the SDK, so shipping adb.exe beside the app is the normal case.
+/// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
+/// default Android SDK folder. Most people never install the SDK, so the adb this app downloads
+/// is the normal case.
 pub fn adb_path() -> Option<PathBuf> {
     // Every adb command asks, so the last answer is kept while that file is still there.
     static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -25,15 +26,17 @@ pub fn adb_path() -> Option<PathBuf> {
 }
 
 fn find_adb() -> Option<PathBuf> {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf));
     let on_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
     let sdk = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
-    beside
+    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk)
+}
+
+/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`.
+fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Option<PathBuf>) -> Option<PathBuf> {
+    tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
         .chain(on_path)
@@ -536,6 +539,19 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::phone::device::answered;
+
+    #[test]
+    fn adb_is_found_in_the_tools_folder() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let adb_exe = tools.path().join("platform-tools").join(name);
+        fs::create_dir(adb_exe.parent().unwrap()).unwrap();
+        fs::write(&adb_exe, "").unwrap();
+
+        let dirs = [app.path().into(), tools.path().into()];
+        assert_eq!(find_adb_in(&dirs, vec![], None), Some(adb_exe));
+    }
 
     #[test]
     fn long_lists_go_in_lines_the_phone_accepts() {

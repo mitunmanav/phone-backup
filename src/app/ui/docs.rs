@@ -165,7 +165,7 @@ impl App {
                     (
                         "\u{E90F}",
                         "Other tools",
-                        "adb comes from Google under its own terms, which you accept before it downloads. Screen mirroring uses scrcpy, under the Apache License 2.0.",
+                        "adb comes from Google under its own terms, which you accept before it downloads. The Microsoft Store version keeps adb in its own app data folder, and removing the app removes it. Screen mirroring uses scrcpy, under the Apache License 2.0.",
                     ),
                 ],
             )

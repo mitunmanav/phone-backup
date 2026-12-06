@@ -36,12 +36,30 @@ fn run_tool(c: &mut Command) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
-/// Downloads Google's Platform Tools next to this app, where `adb_path` looks. The caller has
-/// the user's agreement to Google's terms.
+/// Downloads Google's Platform Tools into this app's tools folder, where `adb_path` looks. The
+/// caller has the user's agreement to Google's terms.
 pub fn get_adb() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or("This app's folder cannot be found.")?;
-    get_adb_into(dir)
+    let dir = crate::disk::tools_dir().ok_or("This app's folder cannot be found.")?;
+    make_tools_dir(&dir)?;
+    get_adb_into(&dir)
+}
+
+fn make_tools_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| cannot_save(dir, &e))
+}
+
+/// The tools folder could not be made. For a download that is already its second choice,
+/// after this app's own folder, so moving the app is the way out. The Store version has
+/// nowhere else to go.
+fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
+    if crate::disk::is_packaged() {
+        format!("Cannot save to {}: {e}. Try again.", dir.display())
+    } else {
+        format!(
+            "Cannot save to {}: {e}. Move this app to a folder you can change, such as your Desktop, then try again.",
+            dir.display()
+        )
+    }
 }
 
 fn get_adb_into(dir: &Path) -> Result<(), String> {
@@ -147,6 +165,42 @@ fn install_adb(zip: &Path, part: &Path, dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Zips the `platform-tools` folder inside `src` into `zip`, as Google ships it.
+    #[cfg(windows)]
+    fn zip_platform_tools(src: &Path, zip: &Path) -> PathBuf {
+        let status = windows_tool("tar.exe")
+            .arg("-a")
+            .arg("-cf")
+            .arg(zip)
+            .arg("-C")
+            .arg(src)
+            .arg("platform-tools")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        zip.to_path_buf()
+    }
+
+    /// The download itself needs the internet (see `online`), so this unpacks a made-up one
+    /// into a tools folder that does not exist yet, as `get_adb` does after downloading.
+    #[cfg(windows)]
+    #[test]
+    fn adb_downloads_into_the_tools_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("src");
+        fs::create_dir_all(src.join("platform-tools")).unwrap();
+        fs::write(src.join("platform-tools/adb.exe"), "").unwrap();
+        let zip = zip_platform_tools(&src, &root.join("pt.zip"));
+        let tools = root.join("Local").join("Phone Backup").join("tools");
+
+        make_tools_dir(&tools).unwrap();
+        let part = tools.join("platform-tools.part");
+        fs::create_dir(&part).unwrap();
+        install_adb(&zip, &part, &tools).unwrap();
+        assert!(tools.join("platform-tools/adb.exe").is_file());
+    }
+
     #[cfg(windows)]
     #[test]
     fn installs_adb_only_when_the_download_is_whole() {
@@ -157,20 +211,7 @@ mod tests {
         fs::create_dir_all(&tools).unwrap();
         fs::create_dir_all(&part).unwrap();
         fs::create_dir_all(&dir).unwrap();
-        let zip_of = |name: &str| {
-            let zip = root.join(name);
-            let status = windows_tool("tar.exe")
-                .arg("-a")
-                .arg("-cf")
-                .arg(&zip)
-                .arg("-C")
-                .arg(&src)
-                .arg("platform-tools")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            zip
-        };
+        let zip_of = |name: &str| zip_platform_tools(&src, &root.join(name));
         fs::write(tools.join("readme.txt"), "").unwrap();
         let broken = zip_of("broken.zip");
         fs::write(tools.join("adb.exe"), "").unwrap();

@@ -342,7 +342,7 @@ impl App {
                     self.adb_ok = false;
                     self.adb_working = word == "noadb=working";
                     if word == "noadb=failed" {
-                        self.adb_err = Some(r"Cannot save to C:\Users\Bartholomew Fitzgerald\AppData\Local\Programs\Phone Backup: Access is denied. (os error 5). Move this app to a folder you can change, such as your Desktop, then try again.".into());
+                        self.adb_err = Some(r"Cannot save to C:\Users\Bartholomew Fitzgerald\AppData\Local\Phone Backup\tools: Access is denied. (os error 5). Move this app to a folder you can change, such as your Desktop, then try again.".into());
                     }
                 }
                 "report=working" => self.report_working = true,

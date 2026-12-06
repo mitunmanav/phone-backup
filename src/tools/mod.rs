@@ -12,7 +12,7 @@ pub use free::{chosen_on_phone, delete_from_phone, match_on_phone};
 pub use heic::heic_to_jpg;
 
 use crate::library;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 /// Set by the Tools page's Stop button.
@@ -41,22 +41,19 @@ pub enum Done {
     Opened(Result<library::Opened, String>),
 }
 
-/// scrcpy.exe next to this app (or in a `scrcpy` folder there), then on PATH.
+/// scrcpy.exe in this app's tools folders (or a `scrcpy` folder in one), then on PATH.
 pub fn scrcpy_path() -> Option<PathBuf> {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf));
-    find_scrcpy(beside, std::env::var_os("PATH"))
+    find_scrcpy(&crate::disk::tool_dirs(), std::env::var_os("PATH"))
 }
 
-/// scrcpy in `beside` (or its `scrcpy` folder), then in the folders of `path`. An empty or
-/// relative PATH entry would mean the working folder, where anyone could put a scrcpy, so
+/// scrcpy in each of `tools` (or its `scrcpy` folder), then in the folders of `path`. An empty
+/// or relative PATH entry would mean the working folder, where anyone could put a scrcpy, so
 /// only full paths count.
-fn find_scrcpy(beside: Option<PathBuf>, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+fn find_scrcpy(tools: &[PathBuf], path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let on_path = path
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
-    beside
+    tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("scrcpy")])
         .chain(on_path)
@@ -91,14 +88,28 @@ mod tests {
         let path = std::env::join_paths([bin.path()]).unwrap();
 
         assert_eq!(
-            find_scrcpy(Some(app.path().into()), Some(path.clone())),
+            find_scrcpy(&[app.path().into()], Some(path.clone())),
             Some(bin.path().join(name()))
         );
         std::fs::create_dir(app.path().join("scrcpy")).unwrap();
         std::fs::write(app.path().join("scrcpy").join(name()), "").unwrap();
         assert_eq!(
-            find_scrcpy(Some(app.path().into()), Some(path)),
+            find_scrcpy(&[app.path().into()], Some(path)),
             Some(app.path().join("scrcpy").join(name()))
+        );
+    }
+
+    #[test]
+    fn scrcpy_is_found_in_the_tools_folder() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tools.path().join("scrcpy")).unwrap();
+        std::fs::write(tools.path().join("scrcpy").join(name()), "").unwrap();
+
+        let dirs = [app.path().into(), tools.path().into()];
+        assert_eq!(
+            find_scrcpy(&dirs, None),
+            Some(tools.path().join("scrcpy").join(name()))
         );
     }
 
@@ -111,7 +122,7 @@ mod tests {
         let mut path = relative.clone();
         path.push(if cfg!(windows) { ";;" } else { "::" });
 
-        assert!(Path::new(&relative).join(name()).is_file());
-        assert_eq!(find_scrcpy(None, Some(path)), None);
+        assert!(std::path::Path::new(&relative).join(name()).is_file());
+        assert_eq!(find_scrcpy(&[], Some(path)), None);
     }
 }

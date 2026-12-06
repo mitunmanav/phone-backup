@@ -235,7 +235,17 @@ impl App {
         }
         if let Some(e) = &self.adb_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
-            ui.add(egui::Label::new("Or put adb.exe next to this app yourself:").wrap());
+            if disk::is_packaged() {
+                // The Store version cannot change its own folder: name the one it can.
+                ui.add(
+                    egui::Label::new("Or put Google's platform-tools folder here yourself:").wrap(),
+                );
+                if let Some(dir) = disk::tools_dir() {
+                    ui.add(egui::Label::new(dir.display().to_string()).selectable(true));
+                }
+            } else {
+                ui.add(egui::Label::new("Or put adb.exe next to this app yourself:").wrap());
+            }
             ui.hyperlink_to(
                 "Download Platform Tools",
                 "https://developer.android.com/tools/releases/platform-tools",

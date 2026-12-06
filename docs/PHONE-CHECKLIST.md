@@ -233,3 +233,9 @@ step that does not match.
     phone has no `sha256sum` the result says the copies were checked by size only.
 71. Untick both restore checks, close and reopen the app. Look for: both stay unticked, and a
     phone move (Transfer) also skips both checks.
+
+## Tools folder
+
+72. Copy the GitHub exe into a folder it cannot change, such as `C:\Program Files\PhoneBackupTest`
+    (copy it there as administrator), and start it as yourself. Look for: Get adb works and adb
+    lands in `%LOCALAPPDATA%\Phone Backup\tools`; a USB backup works.
