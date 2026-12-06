@@ -239,3 +239,4 @@ step that does not match.
 72. Copy the GitHub exe into a folder it cannot change, such as `C:\Program Files\PhoneBackupTest`
     (copy it there as administrator), and start it as yourself. Look for: Get adb works and adb
     lands in `%LOCALAPPDATA%\Phone Backup\tools`; a USB backup works.
+73. Store version: start a USB backup, close the app, check Task Manager: no adb.exe left running.

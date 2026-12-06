@@ -58,6 +58,20 @@ pub fn adb() -> Command {
     c
 }
 
+/// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
+/// nothing to do about it while the app closes.
+pub fn stop_server() {
+    stop_server_if(adb_installed());
+}
+
+/// `stop_server` when adb is `installed`; true when adb was asked.
+fn stop_server_if(installed: bool) -> bool {
+    if installed {
+        let _ = logged_for(adb().arg("kill-server"), Duration::from_secs(5));
+    }
+    installed
+}
+
 pub(crate) const NO_ADB: &str =
     "This computer does not have adb yet. Get it in Settings, under Phone connection.";
 
@@ -539,6 +553,11 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::phone::device::answered;
+
+    #[test]
+    fn stopping_the_server_without_adb_does_nothing() {
+        assert!(!stop_server_if(false));
+    }
 
     #[test]
     fn adb_is_found_in_the_tools_folder() {

@@ -830,6 +830,11 @@ impl eframe::App for App {
         // A copy a viewer still holds after a few tries goes at the next start.
         password::forget_keys();
         store::remove_open_copies();
+        // An adb server the Store version started can keep its package "in use", so a Store
+        // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
+        if disk::is_packaged() {
+            phone::stop_server();
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {

@@ -238,7 +238,10 @@ impl App {
                 "Free software. No account, and none of your data is sent online.",
             );
             ui.add_space(6.0);
-            if side_row(ui, t, "\u{E895}", "Check for updates") && !self.update_working {
+            if let Some(note) = store_updates_note(disk::is_packaged()) {
+                muted(ui, note);
+                ui.add_space(6.0);
+            } else if side_row(ui, t, "\u{E895}", "Check for updates") && !self.update_working {
                 self.update_working = true;
                 self.update = None;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
@@ -328,6 +331,12 @@ impl App {
             );
         });
     }
+}
+
+/// The Store version is updated by the Microsoft Store, so it offers no update check or download
+/// link: this note instead. None for the GitHub exe, which checks GitHub itself.
+fn store_updates_note(packaged: bool) -> Option<&'static str> {
+    packaged.then_some("Updates come from the Microsoft Store.")
 }
 
 /// A row in the side panel: picture, words, arrow, the whole width clickable.
@@ -432,4 +441,22 @@ fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bo
     );
     ring(ui, &r, card, RADIUS, t);
     r.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_store_version_says_updates_come_from_the_store() {
+        assert_eq!(
+            store_updates_note(true),
+            Some("Updates come from the Microsoft Store.")
+        );
+    }
+
+    #[test]
+    fn the_download_still_offers_check_for_updates() {
+        assert_eq!(store_updates_note(false), None);
+    }
 }
