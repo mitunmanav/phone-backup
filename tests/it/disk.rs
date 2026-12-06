@@ -20,3 +20,9 @@ fn an_unfinished_copy_is_never_listed_and_the_old_file_survives() {
     assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
     assert_eq!(walk(root.path(), |_| false).files.len(), 1);
 }
+
+#[cfg(windows)]
+#[test]
+fn an_unpackaged_test_run_is_not_the_store_version() {
+    assert!(!phone_backup::disk::is_packaged());
+}

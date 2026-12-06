@@ -39,7 +39,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | End-of-job sounds | `src/app/sound.rs` |
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
-| Free space, safe names, the Recycle Bin, safe writes | `src/disk/` |
+| Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs` |
 | Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`) |
 | The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
 | Backup over adb | `src/backup/adb.rs`; messages and contacts during a backup in `src/backup/data.rs` |
