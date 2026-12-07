@@ -95,14 +95,15 @@ jobs:
             shoot "tools-$theme" "pixel tools $theme"
           done
           ls -l shots
-          # The same pages at twice the size (3840 x 2160, zoom 2), for the 4K trailer.
+          # The same pages at twice the size (3840 x 2160) for the 4K trailer. The 1080 pages run at
+          # auto zoom 1.2, so zoom 2.4 gives the very same layout, twice as sharp.
           mkdir -p shots/4k
           for theme in light dark; do
-            shoot "4k/backup-$theme" "pixel busy $theme zoom=2 size=3840x2160"
-            shoot "4k/restore-$theme" "pixel restore checked $theme zoom=2 size=3840x2160"
-            shoot "4k/read-$theme" "pixel read=$TEST_BACKUP $theme zoom=2 size=3840x2160"
-            shoot "4k/transfer-$theme" "pixel transfer $theme zoom=2 size=3840x2160"
-            shoot "4k/tools-$theme" "pixel tools $theme zoom=2 size=3840x2160"
+            shoot "4k/backup-$theme" "pixel busy $theme zoom=2.4 size=3840x2160"
+            shoot "4k/restore-$theme" "pixel restore checked $theme zoom=2.4 size=3840x2160"
+            shoot "4k/read-$theme" "pixel read=$TEST_BACKUP $theme zoom=2.4 size=3840x2160"
+            shoot "4k/transfer-$theme" "pixel transfer $theme zoom=2.4 size=3840x2160"
+            shoot "4k/tools-$theme" "pixel tools $theme zoom=2.4 size=3840x2160"
           done
           ls -l shots/4k
 
