@@ -204,8 +204,13 @@ impl App {
             Phone::Adb { serial, .. } => Some(serial.clone()),
             _ => None,
         });
+        // The pixel set is for the website and Store pictures: an ordinary, matching result.
+        let pixel = self.fixture == Fixture::Pixel;
         self.preview = first_adb.zip(self.chosen.clone()).map(|(serial, path)| {
             let plan = (serial, path, true, true, None, [true; 4]);
+            if pixel {
+                return (plan, Ok("Files: will copy 6,212 files (2.1 GB) to the phone. 1,284 files already on the phone will be skipped; nothing is replaced.\nApps: will install 38 of 40. The rest are already on the phone.".into()));
+            }
             (plan, Ok("Files: will copy 128,456 files (214.7 GB) to the phone. 1,284 files already on the phone will be skipped; nothing is replaced. This phone has no SD card named 3A1F-0C2B or 9C33-6BD5, so those files cannot be restored.\nApps: will install 212 of 214, for example com.northwindindustries.holdings.expensereports.enterprise, com.whatsapp, org.mozilla.firefox. The rest are already on the phone.".into()))
         });
     }

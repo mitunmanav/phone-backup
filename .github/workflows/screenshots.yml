@@ -45,7 +45,7 @@ jobs:
       - name: Make a test backup to read
         shell: bash
         run: |
-          d="$RUNNER_TEMP/Test phone/data"
+          d="$RUNNER_TEMP/Test-phone/data"
           mkdir -p "$d"
           cat > "$d/contacts.txt" <<'TXT'
           Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100
@@ -72,7 +72,7 @@ jobs:
           Row: 2 number=+15550103, name=NULL, date=1796211600000, duration=0, type=3
           TXT
           echo "No result found." > "$d/calendar.txt"
-          echo "TEST_BACKUP=$RUNNER_TEMP/Test phone" >> "$GITHUB_ENV"
+          echo "TEST_BACKUP=$RUNNER_TEMP/Test-phone" >> "$GITHUB_ENV"
 
       # Each run opens the window on one screen, saves it and closes by itself.
       - name: Take the pictures

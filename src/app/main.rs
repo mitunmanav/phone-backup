@@ -770,6 +770,9 @@ impl eframe::App for App {
             });
         }
         if self.shot.is_some() {
+            // No tooltip where the mouse happens to rest: the picture shows the page alone.
+            ui.ctx()
+                .all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             ui.ctx().request_repaint();
         }
         while let Ok(ev) = self.rx.try_recv() {
