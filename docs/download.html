@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="site.css">
 <script src="theme.js"></script>
 <script src="pixel.js" defer></script>
+<script src="download.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -111,32 +112,6 @@
   </section>
 </main>
 
-<script>
-// Read the newest release from GitHub so the button always fetches the current file.
-// Without it the button still works: it opens the releases page.
-(async () => {
-  const $ = id => document.getElementById(id);
-  try {
-    const r = await fetch("https://api.github.com/repos/mitunmanav/phone-backup/releases/latest");
-    if (!r.ok) throw new Error("GitHub answered " + r.status);
-    const rel = await r.json();
-    const exe = rel.assets.find(a => a.name.endsWith(".exe"));
-    const sums = rel.assets.find(a => a.name === "SHA256SUMS.txt");
-    $("version").textContent = rel.tag_name.replace(/^v/, "");
-    $("date").textContent = new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
-    $("notes").href = rel.html_url;
-    if (sums) $("sums").href = sums.browser_download_url;
-    if (exe) {
-      $("get").href = exe.browser_download_url;
-      $("size").textContent = (exe.size / 1048576).toFixed(1) + " MB";
-      $("file").textContent = exe.name;
-    }
-  } catch (e) {
-    $("status").textContent = "Could not read the newest version from GitHub. The button opens the releases page instead; reload to try again.";
-  }
-  $("release").removeAttribute("aria-busy");
-})();
-</script>
 
 
 <footer>

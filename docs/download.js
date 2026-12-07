@@ -1,0 +1,42 @@
+// Reads the newest release from GitHub so the button fetches the current file. The answer is kept
+// for an hour, so a visitor does not use up GitHub's limit of 60 asks an hour. Without it the
+// button still works: it opens the releases page.
+(async () => {
+  const $ = id => document.getElementById(id);
+  const box = $("release");
+  if (!box) return;
+  const key = "release", hour = 3600e3;
+  let rel = null;
+  try {
+    const kept = JSON.parse(localStorage.getItem(key) || "null");
+    if (kept && Date.now() - kept.at < hour) rel = kept.rel;
+  } catch {}
+  if (!rel) {
+    try {
+      const r = await fetch("https://api.github.com/repos/mitunmanav/phone-backup/releases/latest");
+      if (r.ok) {
+        const all = await r.json();
+        // Keep only what the page shows.
+        rel = { tag_name: all.tag_name, published_at: all.published_at, html_url: all.html_url,
+                assets: all.assets.map(a => ({ name: a.name, size: a.size, browser_download_url: a.browser_download_url })) };
+        try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), rel })); } catch {}
+      }
+    } catch {}
+  }
+  if (rel) {
+    const exe = rel.assets.find(a => a.name.endsWith(".exe"));
+    const sums = rel.assets.find(a => a.name === "SHA256SUMS.txt");
+    $("version").textContent = rel.tag_name.replace(/^v/, "");
+    $("date").textContent = new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+    $("notes").href = rel.html_url;
+    if (sums) $("sums").href = sums.browser_download_url;
+    if (exe) {
+      $("get").href = exe.browser_download_url;
+      $("size").textContent = (exe.size / 1048576).toFixed(1) + " MB";
+      $("file").textContent = exe.name;
+    }
+  } else {
+    $("status").textContent = "Could not read the newest version from GitHub. The button opens the releases page instead. Reload to try again.";
+  }
+  box.removeAttribute("aria-busy");
+})();
