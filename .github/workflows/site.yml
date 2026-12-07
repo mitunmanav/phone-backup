@@ -1,6 +1,7 @@
 name: Site check
 
-# Checks the website in docs/ on every change to it: every link and picture works, nothing loads
+# Checks the website in docs/ on every change to it: Vercel would put the pages live and keep the
+# repo's notes off, every link and picture works, nothing loads
 # from another site, the words stay easy to read, the HTML is valid, and every page scores at least
 # 95 out of 100 in Lighthouse for speed, accessibility, good practice and search. The site is
 # served the way Vercel serves it (.github/site/serve.mjs), with the same security headers.
@@ -36,7 +37,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Links, outside loads and plain English
+      - name: Get the check's one package
+        run: npm ci --prefix .github/site --no-audit --no-fund
+
+      - name: What goes live, links, outside loads and plain English
         env:
           MIN_EASE: "70"
         run: node .github/site/check.mjs

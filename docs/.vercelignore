@@ -1,19 +1,10 @@
-# Only the website goes live. The notes, plans, release notes and test scripts in this folder
-# stay on GitHub, so they are not served as pages or listed by search engines.
-# Everything at the top is left out, then each kind of website file is let back in.
-# A new kind of website file needs its own line here.
-/*
-!/vercel.json
-!/*.html
-!/*.css
-!/*.js
-!/*.svg
-!/*.ico
-!/*.png
-!/*.webp
-!/robots.txt
-!/sitemap.xml
-!/fonts
-!/shots
-!/store
-/store/*.md
+# Only the website goes live. The notes, plans, release notes and scripts in this folder stay on
+# GitHub, so they are not served as pages or listed by search engines.
+# These lines only leave things out, and none starts with "/": Vercel may read them from this
+# folder or from the top of the repo, and both must give the same site. A leading "/*" once left
+# out every page. A new kind of note or script here needs its own line.
+*.md
+*.sh
+*.py
+plans/
+release-notes/

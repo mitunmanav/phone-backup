@@ -1,0 +1,11 @@
+{
+  "name": "phone-backup-site-check",
+  "private": true,
+  "description": "Packages for the website check in .github/site (not part of the website).",
+  "author": "Mitun Manav",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "dependencies": {
+    "ignore": "7.0.17"
+  }
+}

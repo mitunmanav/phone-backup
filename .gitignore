@@ -2,3 +2,4 @@
 *.part-download
 /dist
 *.pfx
+node_modules/

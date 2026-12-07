@@ -1,10 +1,12 @@
 // Checks the website in docs/ without a browser: every link and picture inside the site points at
 // a file that goes live, every #part exists on its page, nothing is loaded from another site, the
 // words are easy to read, and every place the app's name appears is listed (for a rename).
-// Run: node .github/site/check.mjs   (no packages needed). Exit code 1 lists what to fix.
+// It also checks what Vercel will put live, so a change to docs/.vercelignore can never leave the
+// site empty again. Run: npm ci --prefix .github/site, then node .github/site/check.mjs.
+// Exit code 1 lists what to fix.
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, relative, posix } from "node:path";
-import { root, live } from "./live.mjs";
+import { root, live, unsure } from "./live.mjs";
 
 const NAME = "Phone Backup";
 // Flesch reading ease: 100 is very easy, 60 plain English. Pages below this fail.
@@ -32,6 +34,17 @@ function target(from, href) {
   if (!posix.extname(p)) p += ".html";
   return p;
 }
+
+// What goes live: the site's own files, never the repo's notes and scripts, the same either way
+// Vercel reads docs/.vercelignore.
+for (const f of files) {
+  if (unsure(f)) fail(f, "docs/.vercelignore keeps it on or off depending on where Vercel reads it from");
+  if (/\.(md|sh|py)$/.test(f) && live(f)) fail(f, "is a note or script but docs/.vercelignore puts it live");
+}
+for (const f of ["vercel.json", "index.html", "404.html", "site.css", "theme.js", "robots.txt", "sitemap.xml"]) {
+  if (!live(f)) fail(f, "must go live but docs/.vercelignore keeps it off");
+}
+console.log(`Going live: ${files.filter(live).length} of ${files.length} files in docs/.`);
 
 const names = [];
 for (const page of pages) {
