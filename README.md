@@ -41,10 +41,12 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 
 - **Back up** photos, videos, files, SD cards and apps, plus contacts, call history, messages and the calendar. Later backups copy only what changed, and keep the copies they replace, so earlier backups are never lost.
 - **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice. Pick **Version** to restore the backup as it was after any earlier backup.
-- **Phone to phone:** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
-- **Read and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
+- **Phone to phone (beta):** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
+- **Read (beta) and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
 - **Password:** Lock encrypts a backup with your password (AES-256-GCM, Argon2id), and a recovery key opens it if the password is forgotten. Verify still works without the password.
-- **Tools** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and save a backup as one `.zip` and open it again.
+- **Tools (beta)** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and save a backup as one `.zip` and open it again.
+
+Beta parts work in our tests but have run on fewer phones. Back up first, and [tell us what breaks](https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml).
 
 Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your phone's brand.
 

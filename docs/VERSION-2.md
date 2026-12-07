@@ -45,11 +45,30 @@ Spec and acceptance tests: [plans/00-safety-fixes.md](plans/00-safety-fixes.md).
 
 ## Before 2.0.0 is released
 
-1. Finish the P0 and P1 safety tickets (#135-#140).
-2. Windows CI green: `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, release build.
-3. Test on a real phone, with data you do not mind losing: back up, restore, phone to
-   phone, Version, Lock and unlock, Free up space. `docs/e2e-seed.sh` fills a test phone.
-4. Merge `version-2` into `main`. The Release workflow then publishes 2.0.0.
+Phone to phone (Transfer) and the whole Tools page ship as beta: a Beta tag in the page list and
+a line with a Report a problem link under their headings (`BETA_PAGES` in
+`src/app/ui/shell.rs`). Back up, Restore and Settings are not beta.
+
+Done on this branch:
+
+- Phone tests run on Android 14 and Android 6 emulators on every push to `version-2`.
+- The scenario tests run the helper app on the fake phone: contacts, calls, calendar, texts
+  and picture messages restore once, restored files keep their dates (plain and locked), a
+  restore cut by an unplug finishes next time, and 2,000 files back up and restore in full.
+- The bug form asks which part went wrong, with the two beta parts marked.
+- README, website, FAQ ("What does beta mean?") and the Store listing text
+  (`packaging/msix/listing.md`) say which parts are beta.
+- Hand-written release notes in `release-notes/2.0.0.md`; the Release workflow uses them.
+
+Left, in order:
+
+1. Pick the app's name, then make the Store account and reserve the name.
+2. MSIX prompt 6 with the Store's values: package identity, Store link, privacy page.
+3. Every check green on `version-2`, emulator phone tests included.
+4. The 14-step short run in [PHONE-CHECKLIST.md](PHONE-CHECKLIST.md) on a real phone, with the
+   CI test build and the Store package.
+5. Put `version-2` onto `main` as a fast-forward. The Release workflow then publishes 2.0.0.
+6. Submit the Store package from the Release run.
 
 ## Fix batches 8 to 11
 
@@ -80,7 +99,8 @@ Batch 10, CI and releases:
 - Releases carry build proof that anyone can check with `gh attestation verify`.
 - CI checks dependencies for security advisories; a manual workflow fuzzes the phone-answer
   parsers.
-- Phone tests run on Android emulators by hand and every week.
+- Phone tests run on Android emulators by hand and every week (and, since the 2.0.0 release
+  work, on every push to `version-2`).
 
 Batch 11, file checks:
 

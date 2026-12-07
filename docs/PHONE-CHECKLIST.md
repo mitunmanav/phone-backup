@@ -5,6 +5,29 @@ or emulator whose data you can lose, with the app built from the branch (`cargo 
 --release`, or the test build from a CI run). Each step says what to look for; write down any
 step that does not match.
 
+## The short run before 2.0.0
+
+The steps that matter most for the first public release, in this order. The emulator run on
+GitHub covers the rest of the automatic tests; the other steps stay for later releases. Skip a
+step whose hardware you do not have (an SD card, a second phone) and write down that you did.
+
+| Run | Steps | What it shows |
+|---|---|---|
+| 1 | 6 | USB debugging and Wi-Fi backups go into one folder |
+| 2 | 5 | A finished backup leaves no `.part` files |
+| 3 | 9, 12 | File transfer backups work twice, and photos keep their dates |
+| 4 | 11 | Unplugging during a File transfer backup leaves no half files |
+| 5 | 31 | An SD card backed up in File transfer mode goes back to the card |
+| 6 | 65 | Check file contents finds a file changed in place |
+| 7 | 24 | Contacts, calls and calendar restore, once |
+| 8 | 25, 26 | Messages restore, and a picture message arriving meanwhile is not lost |
+| 9 | 32 | Apps restore, and one already installed is left alone |
+| 10 | 35 | A restore cut by an unplug finishes next time, with nothing doubled |
+| 11 | 69, 74 | Restored files match their backup, and Gallery shows them on their old dates |
+| 12 | 48, 52 | A locked backup restores, and Lock turns on and off |
+| 13 | 75 | Transfer and Tools show the Beta tag and the Report a problem link |
+| 14 | 73 | The Store version backs up over USB and leaves no adb.exe running |
+
 ## Setting up
 
 1. Fill the phone with test data: `adb shell < docs/e2e-seed.sh`. It makes `/sdcard/E2E` with
@@ -240,3 +263,13 @@ step that does not match.
     (copy it there as administrator), and start it as yourself. Look for: Get adb works and adb
     lands in `%LOCALAPPDATA%\Phone Backup\tools`; a USB backup works.
 73. Store version: start a USB backup, close the app, check Task Manager: no adb.exe left running.
+
+## Release 2.0.0
+
+74. Back up a phone with photos taken on earlier days, then restore them to a phone that does
+    not have them (or delete them from the phone first). Look for: Gallery shows each restored
+    photo on the day it was taken, not on the day of the restore.
+75. Open Transfer, then Tools, in a wide and in a narrow window, light and dark. Look for: a
+    small Beta tag after both names in the page list, the line "Beta: works in our tests, tried
+    on fewer phones so far." under both page headings, and "Report a problem" opening the bug
+    form, which asks Which part?. Back up, Restore and Settings show no tag.

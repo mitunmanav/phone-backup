@@ -88,6 +88,8 @@ h1 {
 h2 { font: 500 clamp(1.6rem, 3.5vw, 2.1rem)/1.2 var(--pixel); margin: 0 0 12px; }
 /* A section title's icon sits on the title's first line. */
 h2 > [data-px] { width: 32px; height: 32px; vertical-align: -4px; margin-right: 12px; }
+/* Marks a part that is still in beta, as the app's own "Beta" tag does. */
+.beta { display: inline-block; margin-left: 8px; padding: 0 6px; border: 2px solid var(--accent); color: var(--accent); font: 500 .8rem/1.5 var(--pixel); vertical-align: middle; }
 h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .lead { font-size: 1.2rem; color: var(--muted); margin: 0 0 32px; max-width: 30em; }
 .note { margin: 16px 0 0; font-size: .9rem; color: var(--muted); }
