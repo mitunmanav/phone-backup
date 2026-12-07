@@ -59,6 +59,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds, only the helper is missing |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 | The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |
+| The website | `docs/` (plain HTML, CSS and JS, no build step; `docs/.vercelignore` decides which files go live). `node .github/site/check.mjs` checks links and plain English, `node .github/site/serve.mjs` serves it the way Vercel does; the Site check workflow also runs Lighthouse on every page |
 
 Everything outside `src/app/` is the `phone_backup` library: it needs no window, and each folder's `mod.rs` lists what that part offers the rest. `src/app/` is the window program built on it.
 

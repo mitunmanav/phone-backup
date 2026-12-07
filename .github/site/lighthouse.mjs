@@ -1,0 +1,41 @@
+// Runs Lighthouse on every page of the site served by serve.mjs and fails if a page scores under
+// the bar: speed, accessibility, good practice and search all at 95 or more out of 100.
+// Needs Chrome (CHROME_PATH) and the site running: node .github/site/serve.mjs &
+// Run: node .github/site/lighthouse.mjs [base-url]   Reports go to site-report/.
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { root } from "./live.mjs";
+
+const base = process.argv[2] ?? "http://localhost:4173";
+const LIGHTHOUSE = "lighthouse@13.7.0";
+const BAR = { performance: 95, accessibility: 95, "best-practices": 95, seo: 95 };
+const out = "site-report";
+mkdirSync(out, { recursive: true });
+
+// Each page as it is served: "index.html" is "/", "guide.html" is "/guide". 404 is checked as itself.
+const pages = readdirSync(root).filter(f => f.endsWith(".html")).sort()
+  .map(f => f === "index.html" ? "/" : "/" + f.replace(/\.html$/, ""));
+
+const failed = [];
+for (const page of pages) {
+  const name = page === "/" ? "home" : page.slice(1);
+  execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
+    "--quiet", "--output=json", "--output=html", `--output-path=${join(out, name)}`,
+    "--only-categories=" + Object.keys(BAR).join(","),
+    "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });
+  const report = JSON.parse(readFileSync(join(out, `${name}.report.json`), "utf8"));
+  const line = Object.keys(BAR).map(k => {
+    const score = Math.round(report.categories[k].score * 100);
+    // The 404 page is meant to answer 404, which Lighthouse's search check counts against it.
+    if (score < BAR[k] && !(page === "/404" && k === "seo")) failed.push(`${page} ${k} ${score} (needs ${BAR[k]})`);
+    return `${k} ${score}`;
+  }).join(", ");
+  console.log(`${page}: ${line}`);
+}
+
+if (failed.length) {
+  console.log("\nUnder the bar:\n" + failed.join("\n") + `\nOpen the matching report in ${out}/ to see why.`);
+  process.exit(1);
+}
+console.log("\nEvery page is at or over the bar.");

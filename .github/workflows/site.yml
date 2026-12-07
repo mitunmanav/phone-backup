@@ -1,0 +1,60 @@
+name: Site check
+
+# Checks the website in docs/ on every change to it: every link and picture works, nothing loads
+# from another site, the words stay easy to read, the HTML is valid, and every page scores at least
+# 95 out of 100 in Lighthouse for speed, accessibility, good practice and search. The site is
+# served the way Vercel serves it (.github/site/serve.mjs), with the same security headers.
+# Lighthouse's reports, with a picture of each page, are an artifact to look over.
+on:
+  push:
+    branches: [version-2]
+    paths:
+      - "docs/**"
+      - ".github/site/**"
+      - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - ".github/site/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  site:
+    name: Site check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Links, outside loads and plain English
+        env:
+          MIN_EASE: "70"
+        run: node .github/site/check.mjs
+
+      - name: Valid HTML
+        run: npx --yes html-validate@11.27.0 --config .github/site/htmlvalidate.json docs/*.html
+
+      - name: Lighthouse on every page
+        run: |
+          node .github/site/serve.mjs 4173 &
+          for i in $(seq 1 20); do curl -fs -o /dev/null http://localhost:4173/ && break; sleep 1; done
+          CHROME_PATH="$(command -v google-chrome)" node .github/site/lighthouse.mjs http://localhost:4173
+
+      - name: Keep the Lighthouse reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: site-report-${{ github.sha }}
+          path: site-report/
+          if-no-files-found: ignore
+          retention-days: 14
