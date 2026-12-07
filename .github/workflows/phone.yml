@@ -67,6 +67,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
+      # again if the phone's shell was cut off before the seed's last line (it can be, early on),
       # adds the emulator over TCP too, prints what its shell tools can do (they differ by
       # Android version), then runs `cargo phone` for the library, with the phone's warnings when
       # a test fails. Skipped: the MTP test (an emulator has no USB file transfer) and the
@@ -84,8 +85,7 @@ jobs:
           sdcard-path-or-size: 100M
           script: |
             adb -s emulator-5554 wait-for-device
-            adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh
-            adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh
+            for try in 1 2 3; do adb -s emulator-5554 wait-for-device; adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh; adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh | tee seed.txt; grep -q '^Seeded:' seed.txt && break; echo "Seeding was cut short; trying again."; sleep 20; done; grep -q '^Seeded:' seed.txt
             adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
             sleep 15
             adb connect 127.0.0.1:5555
