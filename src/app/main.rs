@@ -753,7 +753,7 @@ impl eframe::App for App {
         if let Some(path) = &self.shot
             && ui.ctx().cumulative_frame_nr() == 60
         {
-            let (path, ctx) = (path.clone(), ui.ctx().clone());
+            let path = path.clone();
             ui.ctx().request_screenshot(move |img| {
                 let [w, h] = img.size;
                 let _ = image::save_buffer(
@@ -763,7 +763,10 @@ impl eframe::App for App {
                     h as u32,
                     image::ExtendedColorType::Rgba8,
                 );
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // Quit at once: a busy test screen would otherwise stop to ask before closing,
+                // and the picture is all this run is for.
+                eprintln!("PB_FIXTURE: saved {}", path.display());
+                std::process::exit(0);
             });
         }
         if self.shot.is_some() {
