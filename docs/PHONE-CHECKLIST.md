@@ -30,7 +30,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 
 ## Setting up
 
-1. Fill the phone with test data: `adb shell < docs/e2e-seed.sh`. It makes `/sdcard/E2E` with
+1. Fill the phone with test data: `adb push docs/e2e-seed.sh /data/local/tmp/`, then
+   `adb shell sh /data/local/tmp/e2e-seed.sh`. It makes `/sdcard/E2E` with
    awkward names, junk folders, 450 small files, a deep folder, a contact, a call, a calendar
    event, a text and a picture message.
 2. For the phone-to-phone and unplug tests, also reach the same emulator over TCP:

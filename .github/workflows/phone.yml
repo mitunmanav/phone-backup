@@ -77,7 +77,8 @@ jobs:
           sdcard-path-or-size: 100M
           script: |
             adb -s emulator-5554 wait-for-device
-            adb -s emulator-5554 shell < docs/e2e-seed.sh
+            adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh
+            adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh
             adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
             sleep 15
             adb connect 127.0.0.1:5555

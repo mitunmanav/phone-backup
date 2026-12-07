@@ -1,11 +1,19 @@
 #!/bin/sh
 # Puts awkward files, junk, a contact, a call, a calendar event, a text message and a picture message on a test phone or emulator for the e2e tests:
-#   adb shell < docs/e2e-seed.sh
+#   adb push docs/e2e-seed.sh /data/local/tmp/ && adb shell sh /data/local/tmp/e2e-seed.sh
+#   (Run as a file: an Android 6 shell reading the script from adb's input never ends.)
 #   adb connect 127.0.0.1:5555   (emulator only; tap Allow on its screen)
 #   adb emu sms send 5550199 "E2E incoming"   (emulator only; wait a few seconds for it to arrive)
 #   companion\gradlew.bat -p companion assembleRelease   (the helper test needs the helper built)
 #   PB_E2E_SERIAL=emulator-5554 cargo test -- --include-ignored --test-threads=1
 # Shared storage refuses : ? * < > | and \ in names, and ignores letter case.
+# Right after boot shared storage can refuse writes for a few seconds, so wait until it takes one.
+n=0
+until touch /sdcard/.e2e-ready 2>/dev/null; do
+  n=$((n + 1)); [ $n -gt 60 ] && echo "shared storage never became writable" && exit 1
+  sleep 1
+done
+rm -f /sdcard/.e2e-ready
 B=/sdcard/E2E
 rm -rf $B
 mkdir -p $B/Camera $B/Docs "$B/sp ace dir" $B/.thumbnails $B/many
@@ -27,7 +35,8 @@ for i in $(seq 1 450); do echo $i > $B/many/f$i.txt; done
 D=$B/deep
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do D="$D/folder_with_a_fairly_long_name_$i"; done
 mkdir -p "$D" && echo deep > "$D/deepfile.txt"
-content insert --uri content://com.android.contacts/raw_contacts --bind account_type:n: --bind account_name:n:
+# No account given, so a local contact; Android 6's content tool has no null binding.
+content insert --uri content://com.android.contacts/raw_contacts --bind starred:i:0
 ID=$(content query --uri content://com.android.contacts/raw_contacts --projection _id | tail -1 | sed 's/.*_id=//')
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/name --bind data1:s:'Ann, Lee; Jr'
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/phone_v2 --bind data1:s:'+1 555 0100'
