@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<title>What's new in Phone Backup</title>
+<meta name="description" content="What changed in each version of Phone Backup, newest first. Version 2.0 restores contacts, calls, calendar and messages too.">
+<link rel="canonical" href="https://phonebackup.oddlybuilt.in/whats-new">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Phone Backup">
+<meta property="og:title" content="What's new in Phone Backup">
+<meta property="og:description" content="What changed in each version of Phone Backup, newest first. Version 2.0 restores contacts, calls, calendar and messages too.">
+<meta property="og:url" content="https://phonebackup.oddlybuilt.in/whats-new">
+<meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A pixel courier carries a box along a cable from a phone to a PC, under the words Phone Backup.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F5F5">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
+<link rel="preload" href="fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+<script src="theme.js"></script>
+<script src="pixel.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header>
+  <div class="wrap">
+    <a class="brand" href="./">
+      <span class="logo" aria-hidden="true"><img src="logo.svg" width="28" height="28" alt=""></span>
+      Phone Backup
+    </a>
+    <nav aria-label="Pages">
+      <a class="nav-link" href="guide">Guide</a>
+      <a class="nav-link" href="faq">FAQ</a>
+      <a class="nav-link" href="download">Download</a>
+      <a class="nav-link" href="https://github.com/mitunmanav/phone-backup">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.1c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.2.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.1 0 4.7-2.8 5.7-5.5 6 .4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
+      GitHub
+      </a>
+    </nav>
+    <button class="theme" type="button" aria-label="Theme">
+      <span class="auto" data-px="auto"></span><span class="sun" data-px="sun"></span><span class="moon" data-px="moon"></span>
+    </button>
+  </div>
+</header>
+
+<main id="main">
+  <div class="page-world">
+  <span class="cloud" data-px="cloud" style="left: 14%; top: 10px"></span><span class="cloud" data-px="cloud" style="left: 58%; top: 18px"></span>
+  <div class="wrap page-head">
+    <div>
+      <h1>What's new</h1>
+      <p class="lead">What changed in each version. The newest is at the top.</p>
+    </div>
+    <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
+  </div>
+  </div>
+
+  <section class="after" id="v2-0-0">
+    <div class="wrap aside">
+      <div class="side">
+        <h2><span data-px="box"></span>Version 2.0</h2>
+        <p class="section-lead">Puts everything back, not just files. Contacts, calls, calendar and messages now restore too.</p>
+      </div>
+      <div class="qa">
+        <div>
+          <h3>New</h3>
+          <ul class="ticks">
+            <li><strong>Restore contacts, calls, calendar and messages</strong> to any Android phone. Nothing the phone already has is added twice. Picture messages come back with their photos.</li>
+            <li><strong>Phone to phone</strong> <span class="beta">Beta</span> now moves contacts, calls, calendar and messages too. It shows what will change first.</li>
+            <li><strong>Go back in time.</strong> When a file or your messages change, the old copy is kept. Press Version on Restore to use a backup as it was on an earlier day.</li>
+            <li><strong>Lock a backup with a password.</strong> A recovery key opens it if you forget the password. Verify still works without the password.</li>
+            <li><strong>Save a backup as one file</strong>, a .zip, with a password if you like. Open it again on any PC.</li>
+            <li><strong>Check file contents</strong>, off by default. It also copies a file that changed but kept its size and date.</li>
+            <li><strong>Restores check each file</strong>, on by default: before sending it, and again on the phone. A damaged copy is removed and named.</li>
+            <li>WhatsApp's copies of sent photos, and the phone's own trash, are now backed up.</li>
+            <li>The app no longer needs the Visual C++ runtime.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Safer</h3>
+          <ul class="ticks">
+            <li>A job cut short by Stop, an unplugged cable or a crash never leaves half files. The next run finishes the job.</li>
+            <li>A restore never replaces or deletes a file already on the phone.</li>
+            <li>Files saved in File transfer mode keep their dates, and SD card files saved that way can be restored.</li>
+            <li>Free up space deletes a file only when the backup holds an exact, checked copy of it.</li>
+            <li>A backup that skipped something says so, instead of "No errors".</li>
+            <li>Backups from Android 6 phones now find every file.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Good to know</h3>
+          <ul class="ticks">
+            <li>Phone to phone and the Tools page are in beta. They work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></li>
+            <li>Contact photos, app logins and app data are not included. Android does not let other apps read them.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+
+<footer>
+  <div class="wrap">
+    <nav class="foot-links" aria-label="More">
+      <a href="support">Support</a>
+      <a href="whats-new">What's new</a>
+      <a href="privacy">Privacy policy</a>
+      <a href="https://github.com/mitunmanav/phone-backup/blob/main/LICENSE">License (GPL-3.0)</a>
+      <a href="https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/mitunmanav/phone-backup">Source code</a>
+    </nav>
+    <p class="legal">© 2026 Mitun Manav. Phone Backup is free software under the GPL-3.0 license.</p>
+    <p class="legal">Android is a trademark of Google LLC. Microsoft Store and Windows are trademarks of the Microsoft group of companies. Not affiliated with Google or Microsoft.</p>
+  </div>
+</footer>
+
+</body>
+</html>
