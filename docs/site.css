@@ -268,6 +268,9 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   .scene .wave .c-wave { animation-delay: 1.2s; }
   .scene .ask { animation: pop 160ms steps(2) 1.3s both; }
 }
+/* 404: the box the courier dropped lies on the ground beside him. */
+.scene .lost { width: 40px; height: 40px; }
+.lost-links { padding-block: 56px 96px; }
 @keyframes enter { from { transform: translateX(-120px); } }
 @keyframes shown { from { visibility: visible; } to { visibility: hidden; } }
 @keyframes pop { from { opacity: 0; transform: translateY(4px); } }
