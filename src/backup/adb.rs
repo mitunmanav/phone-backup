@@ -1671,6 +1671,22 @@ mod tests {
 
         fn quiet(_: Msg) {}
 
+        /// A file on the phone as it is. `adb shell` on Android 6 ends its lines with "\r\n".
+        fn read_on_phone(serial: &str, path: &str) -> String {
+            let mut cat = adb();
+            cat.args(["-s", serial, "exec-out", &format!("cat '{path}'")]);
+            String::from_utf8(crate::phone::run(cat)).unwrap()
+        }
+
+        /// Whether the phone holds the seed's picture message.
+        fn has_seeded_mms(serial: &str) -> bool {
+            shell(
+                serial,
+                "content query --uri content://mms --projection _id --where \"sub='E2E'\"",
+            )
+            .contains("Row:")
+        }
+
         /// The older way of reading contacts, used when the helper does not start, gives the
         /// same rows with its end line as without.
         #[test]
@@ -1750,47 +1766,51 @@ mod tests {
             let data = first.root.join("data");
             let read = |name: &str| fs::read_to_string(data.join(name)).unwrap_or_default();
             assert!(read("calendar.txt").contains("title=E2E dentist"));
-            let mms = read("mms.txt");
-            assert!(
-                mms.contains("text=Hello from MMS") && mms.contains("address=+15550100"),
-                "{mms}"
-            );
-            let pic = fs::read_dir(data.join("mms"))
-                .unwrap()
-                .flatten()
-                .find(|e| e.file_name().to_string_lossy().ends_with("_e2e.jpg"))
-                .expect("the picture of the picture message");
-            // What the phone itself reads for the part. Android 6's content tool cannot write,
-            // so there the seeded picture is empty.
-            let id = pic
-                .file_name()
-                .to_string_lossy()
-                .split('_')
-                .next()
-                .unwrap()
-                .to_string();
-            let mut read = crate::phone::adb();
-            read.args([
-                "-s",
-                &serial,
-                "exec-out",
-                &format!("content read --uri content://mms/part/{id}"),
-            ]);
-            let on_phone = crate::phone::run(read);
-            assert_eq!(fs::read(pic.path()).unwrap(), on_phone);
-            if !on_phone.is_empty() {
-                assert_eq!(on_phone, b"JPEGDATA\n");
+            // Android 6 does not let the shell add messages, so there the seeded picture
+            // message may be missing.
+            if has_seeded_mms(&serial) {
+                let mms = read("mms.txt");
+                assert!(
+                    mms.contains("text=Hello from MMS") && mms.contains("address=+15550100"),
+                    "{mms}"
+                );
+                let pic = fs::read_dir(data.join("mms"))
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.file_name().to_string_lossy().ends_with("_e2e.jpg"))
+                    .expect("the picture of the picture message");
+                // What the phone itself reads for the part. Android 6's content tool cannot write,
+                // so there the seeded picture is empty.
+                let id = pic
+                    .file_name()
+                    .to_string_lossy()
+                    .split('_')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                let mut read = crate::phone::adb();
+                read.args([
+                    "-s",
+                    &serial,
+                    "exec-out",
+                    &format!("content read --uri content://mms/part/{id}"),
+                ]);
+                let on_phone = crate::phone::run(read);
+                assert_eq!(fs::read(pic.path()).unwrap(), on_phone);
+                if !on_phone.is_empty() {
+                    assert_eq!(on_phone, b"JPEGDATA\n");
+                }
+                // The Read page finds the message and its saved attachment.
+                let book = crate::export::book_as_of(&first.root, None).unwrap();
+                let said = book
+                    .threads
+                    .iter()
+                    .flat_map(|t| &t.messages)
+                    .find(|m| m.text == "Hello from MMS")
+                    .expect("the picture message in a conversation");
+                assert_eq!(said.files.len(), 1);
+                assert_eq!(said.files[0].1.as_deref(), Some(pic.path().as_path()));
             }
-            // The Read page finds the message and its saved attachment.
-            let book = crate::export::book_as_of(&first.root, None).unwrap();
-            let said = book
-                .threads
-                .iter()
-                .flat_map(|t| &t.messages)
-                .find(|m| m.text == "Hello from MMS")
-                .expect("the picture message in a conversation");
-            assert_eq!(said.files.len(), 1);
-            assert_eq!(said.files[0].1.as_deref(), Some(pic.path().as_path()));
             let wa = e2e.join("WhatsApp/Media/WhatsApp Images");
             assert!(wa.join("IMG-received.jpg").exists());
             assert!(wa.join("Sent/IMG-sent.jpg").exists() && !e2e.join(".cache").exists());
@@ -1826,15 +1846,32 @@ mod tests {
             assert_eq!(held.len(), part.files);
             assert!(part.root.join("files/E2E/Docs/a_b.txt").exists());
 
+            // The emulator itself may add a file of its own between the two backups; only that
+            // may be copied again.
+            let had: BTreeSet<PathBuf> = backup_files(&first.root, None)
+                .unwrap()
+                .into_iter()
+                .map(|(p, ..)| p)
+                .collect();
             let again = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
+            let new: Vec<PathBuf> = backup_files(&first.root, None)
+                .unwrap()
+                .into_iter()
+                .map(|(p, ..)| p)
+                .filter(|p| !had.contains(p))
+                .collect();
+            println!("new on the phone since the first backup: {new:?}");
+            assert!(!new.iter().any(|p| p.starts_with(&e2e)), "{new:?}");
             assert_eq!(
                 (again.copied, again.files, again.errors.len()),
-                (0, first.files, 0)
+                (new.len(), first.files + new.len(), 0)
             );
-            assert_eq!(
-                fs::read_to_string(first.root.join(CHECKSUMS)).unwrap(),
-                sums
+            let sums_now = fs::read_to_string(first.root.join(CHECKSUMS)).unwrap();
+            assert!(
+                sums.lines().all(|l| sums_now.lines().any(|n| n == l)),
+                "{sums_now}"
             );
+            assert_eq!(sums_now.lines().count(), sums.lines().count() + new.len());
             let msg = verify(&first.root, &quiet).unwrap();
             assert!(msg.starts_with("All "), "{msg}");
 
@@ -2041,7 +2078,7 @@ mod tests {
             .unwrap();
             assert_eq!(failed, 0, "{said}");
             assert_eq!(
-                shell(&serial, "cat /sdcard/E2E/Docs/history.txt"),
+                read_on_phone(&serial, "/sdcard/E2E/Docs/history.txt"),
                 "first\n"
             );
         }
@@ -2119,7 +2156,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(failed, 0, "{said}");
-            assert_eq!(shell(&serial, "cat /sdcard/E2E/Docs/secret.txt"), "first\n");
+            assert_eq!(
+                read_on_phone(&serial, "/sdcard/E2E/Docs/secret.txt"),
+                "first\n"
+            );
 
             unprotect(&root, &quiet).unwrap();
             assert_eq!(

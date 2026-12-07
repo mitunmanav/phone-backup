@@ -1135,8 +1135,10 @@ mod tests {
             assert!(rows.iter().all(|m| old_rows.contains(m)), "{text}\n{old}");
             assert_eq!(items.len(), rows.len());
 
+            // Android 6 does not let the shell add messages, so the seed's own may be missing.
+            let seeded = old.contains("E2E hello, 日本");
             let kept = fuller(old, &keys, Some(items)).text;
-            assert!(kept.contains("E2E hello, 日本"), "{kept}");
+            assert_eq!(kept.contains("E2E hello, 日本"), seeded, "{kept}");
             assert!(kept.contains("E2E incoming"), "{kept}");
         }
 

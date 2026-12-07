@@ -722,11 +722,22 @@ mod tests {
             let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "");
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
-            let seed = got
+            // Android 6 does not let the shell add messages, so the seed may have none.
+            let Some(seed) = got
                 .held
                 .iter()
                 .find(|f| f.to_string_lossy().ends_with("_e2e.jpg"))
-                .expect("the seeded picture");
+            else {
+                let mms = crate::phone::shell(
+                    &serial,
+                    "content query --uri content://mms --projection _id --where \"sub='E2E'\"",
+                );
+                assert!(
+                    !mms.contains("Row:"),
+                    "the seeded picture is missing: {mms}"
+                );
+                return;
+            };
             let name = seed.file_name().unwrap().to_string_lossy();
             let id = name.split('_').next().unwrap();
             let mut c = adb();
