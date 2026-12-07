@@ -82,7 +82,7 @@ jobs:
           mkdir -p shots
           shoot() {
             echo "::group::$1"
-            PB_FIXTURE="$2 size=1920x1080 shot=shots/$1.png" timeout 180 ./target/debug/phone-backup.exe \
+            PB_FIXTURE="size=1920x1080 $2 shot=shots/$1.png" timeout 180 ./target/debug/phone-backup.exe \
               || echo "::warning::The app did not close by itself for $1"
             test -s "shots/$1.png" || { echo "::error::No picture for $1"; exit 1; }
             echo "::endgroup::"
@@ -96,14 +96,15 @@ jobs:
           done
           ls -l shots
           # The same pages at twice the size (3840 x 2160) for the 4K trailer. The 1080 pages run at
-          # auto zoom 1.2, so zoom 2.4 gives the very same layout, twice as sharp.
+          # auto zoom 1.2 in a 1600 x 900 window (sizes count before zoom), so 1600 x 900 at zoom 2.4
+          # is the very same layout, twice as sharp. A size= here wins over the one in shoot().
           mkdir -p shots/4k
           for theme in light dark; do
-            shoot "4k/backup-$theme" "pixel busy $theme zoom=2.4 size=3840x2160"
-            shoot "4k/restore-$theme" "pixel restore checked $theme zoom=2.4 size=3840x2160"
-            shoot "4k/read-$theme" "pixel read=$TEST_BACKUP $theme zoom=2.4 size=3840x2160"
-            shoot "4k/transfer-$theme" "pixel transfer $theme zoom=2.4 size=3840x2160"
-            shoot "4k/tools-$theme" "pixel tools $theme zoom=2.4 size=3840x2160"
+            shoot "4k/backup-$theme" "pixel busy $theme zoom=2.4 size=1600x900"
+            shoot "4k/restore-$theme" "pixel restore checked $theme zoom=2.4 size=1600x900"
+            shoot "4k/read-$theme" "pixel read=$TEST_BACKUP $theme zoom=2.4 size=1600x900"
+            shoot "4k/transfer-$theme" "pixel transfer $theme zoom=2.4 size=1600x900"
+            shoot "4k/tools-$theme" "pixel tools $theme zoom=2.4 size=1600x900"
           done
           ls -l shots/4k
 
