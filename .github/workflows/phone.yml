@@ -1,16 +1,24 @@
 name: Phone tests
 
 # The `cargo phone` tests against Android emulators: a new Android (API 34) and the oldest the
-# app supports (API 23, Android 6, where command lines are shorter). By hand and once a week,
-# not on every push: emulators are slow and now and then flaky. USB, MTP and Windows stay on
-# docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
+# app supports (API 23, Android 6, where command lines are shorter). On every push to
+# version-2, so nothing reaches main without them, plus once a week and by hand. Emulators are
+# slow and now and then flaky: a red run is read before it is believed. USB, MTP and Windows
+# stay on docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
 on:
+  push:
+    branches: [version-2]
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1"
 
 permissions:
   contents: read
+
+# A newer push makes an older run of the same branch pointless.
+concurrency:
+  group: phone-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   phone:
