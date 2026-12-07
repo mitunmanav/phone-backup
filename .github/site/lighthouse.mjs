@@ -1,7 +1,7 @@
 // Runs Lighthouse on every page of the site served by serve.mjs and fails if a page scores under
 // the bar: speed, accessibility, good practice and search all at 95 or more out of 100.
 // Needs Chrome (CHROME_PATH) and the site running: node .github/site/serve.mjs &
-// Run: node .github/site/lighthouse.mjs [base-url]   Reports go to site-report/.
+// Run: node .github/site/lighthouse.mjs [base-url]   Reports go to site-report/, three per page.
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -20,11 +20,16 @@ const pages = readdirSync(root).filter(f => f.endsWith(".html")).sort()
 const failed = [];
 for (const page of pages) {
   const name = page === "/" ? "home" : page.slice(1);
-  execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
-    "--quiet", "--output=json", "--output=html", `--output-path=${join(out, name)}`,
-    "--only-categories=" + Object.keys(BAR).join(","),
-    "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });
-  const report = JSON.parse(readFileSync(join(out, `${name}.report.json`), "utf8"));
+  // Speed scores move a few points from run to run on a shared machine, so each page runs three
+  // times and the middle run by speed counts, as Lighthouse's own CI tool does.
+  const runs = [1, 2, 3].map(n => {
+    execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
+      "--quiet", "--output=json", "--output=html", `--output-path=${join(out, `${name}-${n}`)}`,
+      "--only-categories=" + Object.keys(BAR).join(","),
+      "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });
+    return JSON.parse(readFileSync(join(out, `${name}-${n}.report.json`), "utf8"));
+  });
+  const report = runs.sort((a, b) => a.categories.performance.score - b.categories.performance.score)[1];
   const line = Object.keys(BAR).map(k => {
     const score = Math.round(report.categories[k].score * 100);
     // The 404 page is meant to answer 404, which Lighthouse's search check counts against it.
@@ -37,7 +42,7 @@ for (const page of pages) {
     for (const ref of report.categories[k].auditRefs) {
       const audit = report.audits[ref.id];
       if (!ref.weight || audit.score === null || audit.score >= 1) continue;
-      const where = (audit.details?.items ?? []).slice(0, 3).map(i => i.node?.snippet ?? i.url ?? "").filter(Boolean);
+      const where = (audit.details?.items ?? []).slice(0, 3).map(i => i.node ? `${i.node.selector} ${i.node.explanation ?? ""}`.replace(/\s+/g, " ") : i.url ?? "").filter(Boolean);
       console.log(`  ${k}: ${audit.title}${audit.displayValue ? ` (${audit.displayValue})` : ""}${where.length ? "\n    " + where.join("\n    ") : ""}`);
     }
   }
