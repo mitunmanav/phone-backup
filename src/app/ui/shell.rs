@@ -1,5 +1,18 @@
 use crate::*;
 
+/// Pages still in beta: each shows a "Beta" tag in the page list and a line under its heading.
+/// A page leaves beta by leaving this list.
+pub(crate) const BETA_PAGES: [Tab; 2] = [Tab::Transfer, Tab::Tools];
+
+/// The line under a beta page's heading, followed by the link to the bug form.
+const BETA_LINE: &str = "Beta: works in our tests, tried on fewer phones so far.";
+
+/// The bug form on GitHub, which asks which part of the app went wrong.
+const BUG_FORM: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/issues/new?template=bug_report.yml"
+);
+
 impl App {
     pub(crate) fn logo_id(&mut self, ctx: &egui::Context) -> egui::TextureId {
         self.logo
@@ -146,6 +159,9 @@ impl App {
                                     20.0
                                 };
                                 ui.add(egui::Label::new(txt(head, size, 600.0, t.ink)).truncate());
+                                if BETA_PAGES.contains(&self.tab) {
+                                    beta_line(ui, t);
+                                }
                             }
                             match self.intro {
                                 Some(step) => {
@@ -235,7 +251,13 @@ impl App {
                 egui::Sense::click()
             };
             let r = ui.interact(rect, egui::Id::unique(("nav", i)), sense);
-            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !locked, on, *name));
+            let beta = BETA_PAGES.contains(tab);
+            let said = if beta {
+                format!("{name}, beta")
+            } else {
+                name.to_string()
+            };
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !locked, on, &said));
             focused |= r.has_focus();
             let hover = if locked {
                 0.0
@@ -297,13 +319,17 @@ impl App {
                 } else {
                     mix(t.muted, t.ink, hover)
                 };
-                put(
+                let room = rect.width() - 34.0 - if beta { TAG_W + 6.0 } else { 0.0 };
+                let shown = put(
                     ui,
                     egui::pos2(rect.left() + 10.0, rect.top() + 29.0),
                     Align2::LEFT_TOP,
                     txt(name, 13.0, weight, text),
-                    rect.width() - 34.0,
+                    room,
                 );
+                if beta {
+                    beta_tag(ui, t, egui::pos2(shown.right() + 6.0, shown.center().y));
+                }
                 // Every page has a socket the cable can plug into.
                 ui.painter().circle_stroke(
                     egui::pos2(rect.right() - 10.0, rect.center().y),
@@ -312,13 +338,18 @@ impl App {
                 );
             } else {
                 let text = if on { t.ink } else { t.muted };
-                put(
+                // The name and its tag, centred together.
+                let tag = if beta { TAG_W + 4.0 } else { 0.0 };
+                let shown = put(
                     ui,
-                    egui::pos2(rect.center().x, rect.top() + 27.0),
+                    egui::pos2(rect.center().x - tag / 2.0, rect.top() + 27.0),
                     Align2::CENTER_TOP,
                     txt(name, 12.0, weight, text),
-                    rect.width() - 2.0,
+                    rect.width() - 2.0 - tag,
                 );
+                if beta {
+                    beta_tag(ui, t, egui::pos2(shown.right() + 4.0, shown.center().y));
+                }
             }
             if r.clicked() && self.tab != *tab {
                 self.go(*tab);
@@ -470,6 +501,37 @@ impl App {
     }
 }
 
+/// Width of the "Beta" tag in the page list.
+const TAG_W: f32 = 30.0;
+
+/// The small "Beta" tag, its left edge at `left` and centred on its height.
+fn beta_tag(ui: &egui::Ui, t: &Tokens, left: egui::Pos2) {
+    let rect = Rect::from_min_size(egui::pos2(left.x, left.y - 7.5), vec2(TAG_W, 15.0));
+    ui.painter().rect_stroke(
+        rect,
+        4,
+        Stroke::new(1.0, t.accent),
+        egui::StrokeKind::Inside,
+    );
+    put(
+        ui,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        txt("Beta", 10.0, 600.0, t.accent),
+        TAG_W,
+    );
+}
+
+/// What beta means, with the way to report a problem, under a beta page's heading.
+fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(txt(BETA_LINE, 12.0, 400.0, t.muted));
+        ui.hyperlink_to(txt("Report a problem", 12.0, 400.0, t.accent), BUG_FORM);
+    });
+}
+
 /// Whether page `to` may open from page `from` while a job runs: the job's page stays on
 /// screen, with its Stop, except for Help and the way back from it.
 fn open_while_running(from: Tab, to: Tab, help_from: Tab) -> bool {
@@ -486,6 +548,18 @@ mod tests {
         assert!(open_while_running(Tab::Backup, Tab::Help, Tab::Backup));
         assert!(open_while_running(Tab::Help, Tab::Backup, Tab::Backup));
         assert!(!open_while_running(Tab::Help, Tab::Settings, Tab::Backup));
+    }
+
+    #[test]
+    fn transfer_and_tools_are_the_beta_pages() {
+        let beta = |tab| BETA_PAGES.contains(&tab);
+
+        assert!(beta(Tab::Transfer) && beta(Tab::Tools));
+        assert!(!beta(Tab::Backup) && !beta(Tab::Restore) && !beta(Tab::Settings));
+        let form = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".github/ISSUE_TEMPLATE")
+            .join(BUG_FORM.rsplit('=').next().unwrap());
+        assert!(form.is_file(), "{}", form.display());
     }
 
     #[test]
