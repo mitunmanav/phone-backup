@@ -89,5 +89,5 @@ jobs:
             adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
             sleep 15
             adb connect 127.0.0.1:5555
-            adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
+            adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
             cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }

@@ -23,6 +23,17 @@ until ready; do
   sleep 1
 done
 rm -f /sdcard/.e2e-ready
+# The number after the last "_id=" a content query prints, read by the shell itself, as old
+# phones' tools differ.
+last_id() {
+  content query "$@" | {
+    id=
+    while read -r line; do
+      case $line in *_id=*) id=${line##*_id=}; id=${id%%[!0-9]*} ;; esac
+    done
+    echo "$id"
+  }
+}
 # Shared storage refuses : ? * < > | and \ in names, and ignores letter case.
 B=/sdcard/E2E
 rm -rf $B
@@ -47,7 +58,7 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12; do D="$D/folder_with_a_fairly_long_name_$i"
 mkdir -p "$D" && echo deep > "$D/deepfile.txt"
 # No account given, so a local contact; Android 6's content tool has no null binding.
 content insert --uri content://com.android.contacts/raw_contacts --bind starred:i:0
-ID=$(content query --uri content://com.android.contacts/raw_contacts --projection _id | tail -1 | sed 's/.*_id=//')
+ID=$(last_id --uri content://com.android.contacts/raw_contacts --projection _id)
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/name --bind data1:s:'Ann, Lee; Jr'
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/phone_v2 --bind data1:s:'+1 555 0100'
 content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$ID --bind mimetype:s:vnd.android.cursor.item/email_v2 --bind data1:s:'ann@x.com'
@@ -62,10 +73,10 @@ echo w > "$B/WhatsApp/Media/WhatsApp Images/Sent/IMG-sent.jpg"
 echo r > "$B/WhatsApp/Media/WhatsApp Images/IMG-received.jpg"
 # One calendar event, in a local calendar made for it if the phone has none.
 content delete --uri content://com.android.calendar/events --where "title='E2E dentist'"
-CAL=$(content query --uri content://com.android.calendar/calendars --projection _id | grep _id= | head -1 | sed 's/.*_id=//')
+CAL=$(last_id --uri content://com.android.calendar/calendars --projection _id)
 if [ -z "$CAL" ]; then
   content insert --uri "content://com.android.calendar/calendars?caller_is_syncadapter=true&account_name=e2e&account_type=LOCAL" --bind account_name:s:e2e --bind account_type:s:LOCAL --bind name:s:E2E --bind calendar_displayName:s:E2E --bind calendar_access_level:i:700 --bind ownerAccount:s:e2e
-  CAL=$(content query --uri content://com.android.calendar/calendars --projection _id | grep _id= | head -1 | sed 's/.*_id=//')
+  CAL=$(last_id --uri content://com.android.calendar/calendars --projection _id)
 fi
 content insert --uri content://com.android.calendar/events --bind calendar_id:i:$CAL --bind title:s:'E2E dentist' --bind dtstart:l:1767225600000 --bind dtend:l:1767229200000 --bind eventTimezone:s:UTC
 # One text message, and one picture message with text, a sender and a picture. Only the default
@@ -75,10 +86,10 @@ content delete --uri content://sms --where "body like 'E2E %'"
 content insert --uri content://sms --bind address:s:+15550100 --bind date:l:1767225600000 --bind type:i:1 --bind body:s:'E2E hello, 日本'
 content delete --uri content://mms --where "sub='E2E'"
 content insert --uri content://mms --bind msg_box:i:1 --bind date:l:1767225600 --bind sub:s:E2E --bind m_type:i:132
-M=$(content query --uri content://mms --projection _id --where "sub='E2E'" | tail -1 | sed 's/.*_id=//')
+M=$(last_id --uri content://mms --projection _id --where "sub='E2E'")
 content insert --uri content://mms/$M/part --bind ct:s:text/plain --bind text:s:'Hello from MMS'
 content insert --uri content://mms/$M/part --bind ct:s:image/jpeg --bind cl:s:e2e.jpg
 content insert --uri content://mms/$M/addr --bind address:s:+15550100 --bind type:i:137 --bind charset:i:106
-P=$(content query --uri content://mms/part --projection _id --where "cl='e2e.jpg'" | tail -1 | sed 's/.*_id=//')
+P=$(last_id --uri content://mms/part --projection _id --where "cl='e2e.jpg'")
 # Android 6's content tool cannot write, so there the picture stays empty.
 echo JPEGDATA | content write --uri content://mms/part/$P
