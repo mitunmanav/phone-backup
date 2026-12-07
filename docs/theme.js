@@ -9,9 +9,9 @@
 
   function apply() {
     if (theme === "auto") root.removeAttribute("data-theme"); else root.dataset.theme = theme;
-    // The browser bar color and the app picture follow the device setting by themselves; point them at the chosen theme.
+    // The browser bar color and the app picture follow the device setting by themselves; point them at the chosen theme (dark picture sources carry data-dark).
     document.querySelectorAll('meta[name="theme-color"]').forEach(m => { m.dataset.auto ??= m.content; m.content = bg[theme] || m.dataset.auto; });
-    document.querySelectorAll("picture source").forEach(s => {
+    document.querySelectorAll("picture source[data-dark]").forEach(s => {
       s.dataset.media ??= s.media;
       s.media = theme === "auto" ? s.dataset.media : theme === "dark" ? "all" : "not all";
     });
