@@ -29,6 +29,9 @@
     moon: ["............", "....IIII....", "...III......", "..III.......", "..II........", "..II........", "..III.....I.", "...IIII.III.", "....IIIIII..", "............", "............", "............"],
     wifi: ["............", "...IIIIII...", ".II......II.", "I..IIIIII..I", "..I......I..", "....IIII....", "...I....I...", "............", ".....AA.....", ".....AA.....", "............", "............"],
     pause: ["............", "............", "...II..II...", "...II..II...", "...II..II...", "...II..II...", "...II..II...", "...II..II...", "...II..II...", "...II..II...", "............", "............"],
+    heart: ["............", ".IIII..IIII.", "IAAAAIIAAAAI", "IAAAAAAAAAAI", "IAAAAAAAAAAI", "IAAAAAAAAAAI", ".IAAAAAAAAI.", "..IAAAAAAI..", "...IAAAAI...", "....IAAI....", ".....II.....", "............"],
+    code: ["............", "......AA....", "......AA....", "..II..AAII..", ".II..AA..II.", "II...AA...II", "II...AA...II", "II..AA....II", ".II.AA...II.", "..IIAA..II..", "....AA......", "............"],
+    clock: ["............", "...IIIIII...", "..IBBBBBBI..", ".IBBBAABBBI.", ".IBBBAABBBI.", ".IBBBAABBBI.", ".IBBBAAAABI.", ".IBBBAAAABI.", ".IBBBBBBBBI.", "..IBBBBBBI..", "...IIIIII...", "............"],
     cloud: ["................", "......WWWW......", "....WWWWWWWW....", "..WWWWWWWWWWWWW.", ".WWWWWWWWWWWWWWW", "..WWWWWWWWWWWW.."],
     phone: ["IIIIIIIIIIII", "IBBBBBBBBBBI", "IBAAAAAABBBI", "IBBBBBBBBBBI", "IBAAAABBBBBI", "IBBBBBBBBBBI", "IBAAAAAAABBI", "IBBBBBBBBBBI", "IBAAABBBBBBI", "IBBBBBBBBBBI", "IBBBBBBBBBBI", "IBBBBBBBBBBI", "IBBBBBBBBBBI", "IIIIIIIIIIII", "IIIIIBBIIIII", "IIIIIIIIIIII"],
   };

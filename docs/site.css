@@ -207,6 +207,7 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .stop > h2 { padding-top: 4px; }
 .stop > p { margin: 0; color: var(--muted); max-width: 36em; }
 .stop .actions { margin-top: 24px; }
+.stop > p + p, .stop > p.note { margin-top: 16px; }
 /* The courier rides the cable down the page, facing you with a box, and stays in view while you read. */
 .rider { position: sticky; top: 50vh; height: 0; z-index: 2; pointer-events: none; }
 .rider > span { display: block; width: 40px; height: 80px; margin-left: calc(4px + 24px - 20px); transform: translateY(-80px); }
@@ -215,6 +216,37 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   .sign [data-px] { width: 24px; height: 24px; }
   .rider > span { margin-left: calc(4px + 20px - 20px); }
 }
+
+/* Home: a small line of plain facts under the main buttons. */
+.intro .fine { margin-top: 20px; }
+
+/* Home: four short facts under the courier's world, each with its icon. */
+.trust { list-style: none; margin: 0; padding: 40px 0 0; display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.trust li { display: grid; grid-template-columns: 32px 1fr; gap: 2px 14px; align-items: center; padding: 16px; margin: 4px; background: var(--surface); box-shadow: var(--frame); }
+.trust [data-px] { grid-row: span 2; width: 32px; height: 32px; }
+.trust strong { font: 500 1.1rem var(--pixel); }
+.trust li > span:last-child { color: var(--muted); font-size: .95rem; }
+
+/* Home: how it works, three numbered cards in a row. */
+.trio { list-style: none; margin: 24px 0 0; padding: 0; counter-reset: trio; display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.trio li { counter-increment: trio; background: var(--surface); box-shadow: var(--frame); margin: 4px; padding: 20px; }
+.trio li::before { content: counter(trio); display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: 12px; background: var(--accent); color: var(--on-accent); font: 700 1.2rem var(--pixel); font-feature-settings: "liga" 0; }
+.trio p { margin: 0; color: var(--muted); }
+.stop .ticks, .stop .cols, .stop .qa, .stop .table { margin-top: 24px; }
+.stop .qa { max-width: none; }
+
+/* Home: the comparison table. On a narrow phone it scrolls sideways instead of squeezing the words. */
+.table { overflow-x: auto; margin: 4px; box-shadow: var(--frame); background: var(--surface); max-width: 48em; }
+.table table { border-collapse: collapse; width: 100%; min-width: 30em; }
+.table th, .table td { padding: 12px 16px; text-align: left; vertical-align: top; border-bottom: 4px solid var(--line); }
+.table tbody tr:last-child > * { border-bottom: 0; }
+.table thead th { font: 500 1rem var(--pixel); }
+.table thead th:nth-child(2) { color: var(--accent); }
+.table tbody th { font-weight: 600; }
+.table td { color: var(--muted); }
+.table td:first-of-type { color: var(--ink); }
+/* Read by screen readers, not shown. */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* What it saves, beside the real folder the app writes. */
 .saves { display: grid; gap: 40px; margin-top: 24px; }

@@ -6,7 +6,7 @@
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>Phone Backup: free Android backup for Windows</title>
-<meta name="description" content="A free, open-source Windows app that backs up an Android phone over USB or Wi-Fi. No account, no cloud.">
+<meta name="description" content="A free, open-source Windows app that backs up an Android phone to your PC over USB or Wi-Fi, and puts it back on any phone. No account, no cloud.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
@@ -71,11 +71,12 @@
 <main id="main">
   <div class="wrap intro">
     <h1>Your Android phone, copied to your PC</h1>
-    <p class="lead">A free Windows app. Plug in your phone, press Back up now, and everything lands in an ordinary folder you can open. No account, no cloud.</p>
+    <p class="lead">A free Windows app. Plug in your phone and press Back up now. Your photos, files, contacts and messages land in a normal folder you can open.</p>
     <div class="actions">
       <a class="btn primary" href="download"><span data-px="down"></span>Download for Windows</a>
-      <a class="btn" href="guide">How it works</a>
+      <a class="btn" href="#how">How it works</a>
     </div>
+    <p class="note fine">Free. No account. Works on Windows 10 and 11.</p>
   </div>
 
   <!-- The courier from the app carries boxes from the phone along the cable to the shelves in the PC. -->
@@ -91,19 +92,39 @@
     </div>
   </div>
 
-  <!-- The cable carries on down the page; each thing the app does is a stop on it. Not numbered: these are not steps. -->
+  <!-- Four short facts, each with its pixel icon. -->
+  <div class="wrap">
+    <ul class="trust">
+      <li><span data-px="heart"></span><strong>Free forever</strong><span>No paid version, no ads.</span></li>
+      <li><span data-px="lock"></span><strong>Nothing leaves your PC</strong><span>No account, no cloud, no tracking.</span></li>
+      <li><span data-px="code"></span><strong>Open source</strong><span>Anyone can read the code.</span></li>
+      <li><span data-px="check"></span><strong>Every file checked</strong><span>You can prove nothing changed.</span></li>
+    </ul>
+  </div>
+
+  <!-- The cable carries on down the page; each part of the page is a stop on it. Not numbered: these are not steps. -->
   <div class="wrap route">
     <div class="rider" aria-hidden="true"><span class="front carry" data-px="courier"></span></div>
+
+    <section class="stop" id="how">
+      <span class="sign" aria-hidden="true"><span data-px="flag"></span></span>
+      <h2>How it works</h2>
+      <ol class="trio">
+        <li><h3>Plug in your phone</h3><p>Use a USB cable, or Wi-Fi after a short setup. Unlock the phone.</p></li>
+        <li><h3>Press Back up now</h3><p>Pick what to copy, or keep everything. The app does the rest.</p></li>
+        <li><h3>Open your files</h3><p>They are in a normal folder on your PC, named after your phone.</p></li>
+      </ol>
+    </section>
 
     <section class="stop">
       <span class="sign" aria-hidden="true"><span data-px="box"></span></span>
       <h2>What it saves</h2>
-      <p>Later backups copy only what is new or changed.</p>
+      <p>The first backup copies everything you pick. Later backups copy only what is new or changed.</p>
       <div class="saves">
         <div class="kinds">
           <div>
             <h3>Photos, videos and files</h3>
-            <p>The phone's storage and SD card, in the same folders as on the phone. Or only the folders you pick.</p>
+            <p>From the phone and its SD card, in the same folders as on the phone. Or only the folders you pick.</p>
           </div>
           <div>
             <h3>Apps</h3>
@@ -111,7 +132,7 @@
           </div>
           <div>
             <h3>Contacts, calls, messages and calendar</h3>
-            <p>Some phones do not allow reading these over USB; the app tells you when.</p>
+            <p>Some phones block this over USB. If yours does, the app tells you.</p>
           </div>
         </div>
         <div class="tree mono" role="img" aria-label="Example backup folder: files, apps and data folders inside a folder named after the phone.">
@@ -136,7 +157,7 @@
                       </ul>
                     </li>
                     <li style="--i:11"><span>report.txt</span><span class="hint">what was copied</span></li>
-                    <li style="--i:12"><span>checksums.sha256</span><span class="hint">to verify it later</span></li>
+                    <li style="--i:12"><span>checksums.sha256</span><span class="hint">to check it later</span></li>
                   </ul>
                 </li>
               </ul>
@@ -146,7 +167,7 @@
       </div>
     </section>
 
-    <section class="stop">
+    <section class="stop" id="screens">
       <span class="sign" aria-hidden="true"><span data-px="screen"></span></span>
       <h2>Watch it copy</h2>
       <p>While a backup runs, a courier carries each kind of file to its own shelf in your PC. Click him and he waves.</p>
@@ -160,8 +181,8 @@
 
     <section class="stop">
       <span class="sign" aria-hidden="true"><span data-px="back"></span></span>
-      <h2>Restore to any phone</h2>
-      <p>Put photos, files and apps back on any Android phone: all of them, or picked from a list with previews. Files the phone already has are never replaced. <strong>Verify</strong> checks that nothing has changed since it was saved.</p>
+      <h2>Put it back on any phone</h2>
+      <p>Restore photos, files, apps, contacts, calls, calendar and messages to any Android phone. Take all of it, or pick files from a list with previews. Files the phone already has are never replaced.</p>
     </section>
 
     <section class="stop">
@@ -173,26 +194,122 @@
     <section class="stop">
       <span class="sign" aria-hidden="true"><span data-px="book"></span></span>
       <h2>Read and export</h2>
-      <p>Read a backup's messages, contacts, calls and calendar on your PC (beta). Export them as spreadsheets, printable pages, <code>contacts.vcf</code> and <code>.ics</code>, and sort photos into month folders.</p>
+      <p>Read a backup's messages, contacts, calls and calendar on your PC <span class="beta">Beta</span>. Save them as spreadsheets, pages you can print, <code>contacts.vcf</code> and <code>.ics</code>. Sort photos into month folders.</p>
+    </section>
+
+    <section class="stop">
+      <span class="sign" aria-hidden="true"><span data-px="clock"></span></span>
+      <h2>Go back in time</h2>
+      <p>When a file or your messages change, the old copy is kept. Press Version to see or restore a backup as it was on an earlier day.</p>
+    </section>
+
+    <section class="stop">
+      <span class="sign" aria-hidden="true"><span data-px="lock"></span></span>
+      <h2>Lock it with a password</h2>
+      <p>Give a backup a password if other people use your PC. A recovery key opens it if you forget the password. <a href="faq#privacy">How the lock works</a></p>
     </section>
 
     <section class="stop">
       <span class="sign" aria-hidden="true"><span data-px="wrench"></span></span>
       <h2>Tools <span class="beta">Beta</span></h2>
-      <p>Find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and show the phone's screen with <a href="https://github.com/Genymobile/scrcpy">scrcpy</a>.</p>
+      <p>Find duplicate files. Turn HEIC photos into JPG. Merge duplicate contacts. Free up phone space once files are safely backed up. Show the phone's screen on your PC with <a href="https://github.com/Genymobile/scrcpy">scrcpy</a>.</p>
       <p class="note">Beta parts work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></p>
     </section>
 
     <section class="stop">
-      <span class="sign" aria-hidden="true"><span data-px="lock"></span></span>
-      <h2>Nothing leaves your computer</h2>
-      <p>No account, no ads, no tracking. The app goes online only when you ask it to, and it never sends your data. <a href="faq#privacy">What the app reads and sends</a></p>
+      <span class="sign" aria-hidden="true"><span data-px="box"></span></span>
+      <h2>New in version 2.0</h2>
+      <ul class="ticks">
+        <li>Contacts, calls, calendar and messages now go back on a phone too.</li>
+        <li>Every older copy of a changed file is kept.</li>
+        <li>Lock a backup with a password, or save it as one .zip file.</li>
+        <li>Each restored file is checked on the phone after it arrives.</li>
+      </ul>
+      <p class="note"><a href="whats-new">Everything new in 2.0</a></p>
     </section>
 
     <section class="stop">
+      <span class="sign" aria-hidden="true"><span data-px="cloud"></span></span>
+      <h2>Compared with cloud backup</h2>
+      <p>Cloud backup apps copy your phone to a company's servers. Phone Backup copies it to your own PC.</p>
+      <div class="table">
+        <table>
+          <thead><tr><th scope="col"><span class="sr">Question</span></th><th scope="col">Phone Backup</th><th scope="col">Cloud backup apps</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Where your data goes</th><td>Your own PC</td><td>The company's servers</td></tr>
+            <tr><th scope="row">Account needed</th><td>No</td><td>Yes</td></tr>
+            <tr><th scope="row">Monthly cost</th><td>None, ever</td><td>Often, once the free space is full</td></tr>
+            <tr><th scope="row">Works without internet</th><td>Yes</td><td>No</td></tr>
+            <tr><th scope="row">Open the files yourself</th><td>Yes, in normal folders</td><td>Usually only in their app</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">A copy somewhere else, such as a USB drive, keeps your files safe if the PC breaks.</p>
+    </section>
+
+    <section class="stop" id="needs">
+      <span class="sign" aria-hidden="true"><span data-px="plug"></span></span>
+      <h2>What you need</h2>
+      <ul class="ticks">
+        <li>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11.</li>
+        <li>An Android phone with Android 6 or newer.</li>
+        <li>A USB cable that carries data, or the phone and PC on the same Wi-Fi.</li>
+        <li>Enough free space on the PC for your phone's files.</li>
+      </ul>
+      <p class="note">USB debugging and Wi-Fi backups use Google's free tool, adb. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups need nothing extra. <a href="faq#adb">What is adb?</a></p>
+    </section>
+
+    <section class="stop" id="limits">
+      <span class="sign" aria-hidden="true"><span data-px="ask"></span></span>
+      <h2>What it does not do yet</h2>
+      <ul class="ticks no">
+        <li>No iPhone, and no Mac or Linux. It is for Android phones and Windows PCs.</li>
+        <li>No app logins or app data. Android does not let other apps read them.</li>
+        <li>No WhatsApp chat history. WhatsApp's photos and files are saved with your other files.</li>
+        <li>No contact photos. Names, numbers and the other details are saved.</li>
+      </ul>
+    </section>
+
+    <section class="stop" id="safe">
+      <span class="sign" aria-hidden="true"><span data-px="check"></span></span>
+      <h2>Safe and open</h2>
+      <div class="cols">
+        <div>
+          <h3><span data-px="code"></span>Open source</h3>
+          <p>The <a href="https://github.com/mitunmanav/phone-backup">code is on GitHub</a> under the GPL-3.0 license. Anyone can read and check it.</p>
+        </div>
+        <div>
+          <h3><span data-px="check"></span>Every file checked</h3>
+          <p>Each backup keeps a checksum for every file. Verify uses it to prove nothing changed.</p>
+        </div>
+        <div>
+          <h3><span data-px="down"></span>Check your download</h3>
+          <p>Each release lists the checksum of its file. The <a href="download#verify">download page</a> shows how to compare it.</p>
+        </div>
+        <div>
+          <h3><span data-px="lock"></span>Why Windows may warn you</h3>
+          <p>The GitHub file has no paid code signature yet. Windows may ask once: choose More info, then Run anyway.</p>
+        </div>
+      </div>
+      <p class="note">Found a security problem? <a href="support#security">Tell us privately</a>.</p>
+    </section>
+
+    <section class="stop" id="questions">
+      <span class="sign" aria-hidden="true"><span data-px="ask"></span></span>
+      <h2>Questions</h2>
+      <div class="qa">
+        <div><h3>Is it really free?</h3><p>Yes. No paid version, no trial and no ads.</p></div>
+        <div><h3>Do I need USB debugging?</h3><p>Only for apps, contacts, calls, messages, the calendar and Wi-Fi. Photos and files copy without it.</p></div>
+        <div><h3>Can I open a backup without the app?</h3><p>Yes. It is a normal folder. Photos open as photos, and contacts are in a file any phone can read.</p></div>
+        <div><h3>Does my data go online?</h3><p>No. It goes from your phone to your PC and nowhere else. <a href="privacy">Privacy policy</a></p></div>
+      </div>
+      <p class="note"><a href="faq">All questions</a></p>
+    </section>
+
+    <section class="stop last">
       <span class="sign" aria-hidden="true"><span data-px="down"></span></span>
       <h2>Ready in a few minutes</h2>
-      <p>One file, nothing to install. Free and open source under the GPL-3.0 license.</p>
+      <p>Free and open source. No account to make.</p>
       <div class="actions">
         <a class="btn primary" href="download"><span data-px="down"></span>Download for Windows</a>
         <a class="btn" href="guide">Read the guide</a>
