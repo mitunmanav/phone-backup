@@ -6,6 +6,7 @@ name: Screenshots
 # real data are needed. Runs by hand, and once when this file changes. The pictures are an
 # artifact to download; nothing is committed. In it, site/ holds the small WebP and PNG copies
 # for docs/shots/ and store/ the full-size PNGs for Partner Center (.github/site/shots.py).
+# trailer-4k/ holds the same pages at 3840 x 2160, for the 4K Store trailer.
 on:
   workflow_dispatch:
   push:
@@ -94,12 +95,23 @@ jobs:
             shoot "tools-$theme" "pixel tools $theme"
           done
           ls -l shots
+          # The same pages at twice the size (3840 x 2160, zoom 2), for the 4K trailer.
+          mkdir -p shots/4k
+          for theme in light dark; do
+            shoot "4k/backup-$theme" "pixel busy $theme zoom=2 size=3840x2160"
+            shoot "4k/restore-$theme" "pixel restore checked $theme zoom=2 size=3840x2160"
+            shoot "4k/read-$theme" "pixel read=$TEST_BACKUP $theme zoom=2 size=3840x2160"
+            shoot "4k/transfer-$theme" "pixel transfer $theme zoom=2 size=3840x2160"
+            shoot "4k/tools-$theme" "pixel tools $theme zoom=2 size=3840x2160"
+          done
+          ls -l shots/4k
 
       - name: Make the website and Store files
         shell: bash
         run: |
           python -m pip install --disable-pip-version-check pillow==13.0.0
           python .github/site/shots.py shots pictures
+          cp -r shots/4k pictures/trailer-4k
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
