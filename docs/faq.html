@@ -81,15 +81,19 @@
         </div>
         <div>
           <h3>What do I need?</h3>
-          <p>A 64-bit Windows PC, an Android phone and a USB cable that carries data, not only charge. Wi-Fi works after a one-time setup.</p>
+          <p>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11. An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files.</p>
         </div>
         <div>
           <h3>Windows says it protected my PC. Is the app safe?</h3>
-          <p>Windows shows this for apps that are not code-signed. Signing costs money every year, so this free app is not signed yet. Choose More info, then Run anyway. To be sure your copy is the real one, compare its checksum with the one on the <a href="download#verify">download page</a>.</p>
+          <p>Windows shows this for apps without a code signature. A signature costs money every year, so this free app does not have one yet. Choose More info, then Run anyway. To be sure your copy is the real one, compare its checksum with the one on the <a href="download#verify">download page</a>. A checksum is a long number that changes if even one byte of the file changes.</p>
         </div>
         <div>
           <h3>Do I need USB debugging?</h3>
-          <p>Only for apps, contacts, calls, messages, the calendar and Wi-Fi. Photos, videos and files copy with plain File transfer.</p>
+          <p>Only for apps, contacts, calls, messages, the calendar and Wi-Fi. USB debugging is a setting on the phone that lets your PC talk to it. Photos, videos and files copy without it, in File transfer mode. That is the normal way a phone shares files over USB.</p>
+        </div>
+        <div id="adb">
+          <h3>What is adb?</h3>
+          <p>Google's free tool for talking to Android phones. Backups over USB debugging and Wi-Fi need it. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups do not need it.</p>
         </div>
         <div>
           <h3>My phone does not show up.</h3>
@@ -97,11 +101,11 @@
         </div>
         <div id="beta">
           <h3>What does beta mean?</h3>
-          <p>Phone to phone and the Tools page are in beta. They work, and automatic tests check them on every change, but they have been tried on fewer real phones than Back up and Restore. Your data stays safe: Transfer backs up the second phone first unless you turn that off, and Free up space deletes a file from the phone only when the backup holds an exact, checked copy of it. If something goes wrong, please <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">report a problem</a>.</p>
+          <p>Phone to phone and the Tools page are in beta. They work, and automatic tests check them on every change. But they have been tried on fewer real phones than Back up and Restore. Your data stays safe. Transfer backs up the second phone first, unless you turn that off. Free up space deletes a file from the phone only when the backup holds an exact, checked copy of it. If something goes wrong, please <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">report a problem</a>.</p>
         </div>
         <div>
           <h3>Does it work with an iPhone or a Mac?</h3>
-          <p>Not yet. It backs up Android phones on Windows.</p>
+          <p>Not yet. It backs up Android phones on Windows PCs.</p>
         </div>
       </div>
     </div>
@@ -157,7 +161,7 @@
         </div>
         <div>
           <h3>What is the helper on my phone?</h3>
-          <p>To read or restore contacts, calls, messages and the calendar, the app puts a small helper app on the phone and removes it when the backup or restore ends. It sends data only to your computer, over the USB debugging connection. Its code is public too.</p>
+          <p>Android lets only an app on the phone read contacts, calls, messages and the calendar. So the app puts a small helper app on the phone, and removes it when the backup or restore ends. It sends data only to your computer, over the USB debugging connection. Its code is public too.</p>
         </div>
         <div>
           <h3>Why does the phone ask to change my messages app?</h3>
@@ -169,7 +173,7 @@
         </div>
         <div>
           <h3>Is my backup encrypted?</h3>
-          <p>Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them. On Restore, <strong>Lock</strong> on a backup encrypts either its contacts, calls, messages and calendar, or everything copied from the phone. Each file is encrypted with AES-256-GCM under a key made from your password with Argon2id. Later backups into it are encrypted too.</p>
+          <p>Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them. On Restore, <strong>Lock</strong> on a backup encrypts its contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id.</p>
         </div>
         <div>
           <h3>What does the password not hide?</h3>
