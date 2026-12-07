@@ -25,6 +25,9 @@
     if (!e.target.closest(".theme")) return;
     theme = order[(order.indexOf(theme) + 1) % order.length];
     try { localStorage.setItem("theme", theme); } catch {}
-    apply();
+    // The new colors wipe across where the browser can (site.css, "Motion"); elsewhere they just change.
+    if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) return apply();
+    root.classList.add("wipe");
+    document.startViewTransition(apply).finished.finally(() => root.classList.remove("wipe"));
   });
 })();

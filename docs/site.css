@@ -429,5 +429,53 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 }
 @keyframes fade { from { opacity: 0; } }
 
+/* Motion. Pixel-stepped and short, like the courier in the app: only transform and opacity move,
+   so nothing jumps, and each runs once. All of it needs prefers-reduced-motion: no-preference, and
+   everything is in place and readable where it does not run. */
+@media (prefers-reduced-motion: no-preference) {
+  /* The page's title, its line and its buttons rise into place one after another. */
+  .intro > *, .page-head > div:first-child > * { animation: rise 320ms steps(4) both; }
+  .intro > :nth-child(2), .page-head > div:first-child > :nth-child(2) { animation-delay: 80ms; }
+  .intro > :nth-child(3) { animation-delay: 160ms; }
+  .intro > :nth-child(4) { animation-delay: 240ms; }
+  /* The four facts' icons switch on like a pixel screen, one after another. */
+  .trust [data-px] { animation: power 400ms steps(1) both; }
+  .trust li:nth-child(1) [data-px] { animation-delay: 500ms; }
+  .trust li:nth-child(2) [data-px] { animation-delay: 620ms; }
+  .trust li:nth-child(3) [data-px] { animation-delay: 740ms; }
+  .trust li:nth-child(4) [data-px] { animation-delay: 860ms; }
+  /* Cards lift a step under the pointer, and the download arrow drops its box. */
+  @media (hover: hover) and (pointer: fine) {
+    .cols > div, .qa > div, .trio li, .trust li, .map a { transition: transform 150ms steps(2); }
+    .cols > div:hover, .qa > div:hover, .trio li:hover, .trust li:hover, .map a:hover { transform: translateY(-4px); }
+    .btn:hover [data-px="down"] svg { animation: drop 360ms steps(3) both; }
+  }
+  /* Each part of a page rises in as it scrolls into view. Titles only fade: a moved title would
+     carry the cable's wire with it. */
+  @supports (animation-timeline: view()) {
+    .stop > :not(h2):not(.sign), .trust li, .qa > div, .cols > div, .steps li > *, .ways > *, .split > * {
+      animation: reveal linear both; animation-timeline: view(); animation-range: entry 0% entry 60%;
+    }
+    .stop > h2, section h2 { animation: show linear both; animation-timeline: view(); animation-range: entry 0% entry 60%; }
+  }
+  /* Moving between pages: the header stays, the page underneath steps in. */
+  @view-transition { navigation: auto; }
+  header { view-transition-name: site-header; }
+  ::view-transition-old(root) { animation: 120ms steps(2) both show reverse; }
+  ::view-transition-new(root) { animation: 240ms steps(3) both rise; }
+  /* Changing the theme: the new colors wipe across in eight pixel steps (theme.js). */
+  .wipe::view-transition-old(root) { animation: none; }
+  .wipe::view-transition-new(root) { animation: wipe 400ms steps(8) both; }
+  .wipe::view-transition-group(site-header) { animation: none; }
+  .wipe::view-transition-old(site-header) { animation: none; opacity: 0; }
+  .wipe::view-transition-new(site-header) { animation: wipe 400ms steps(8) both; }
+}
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+@keyframes reveal { from { opacity: 0; transform: translateY(16px); } }
+@keyframes show { from { opacity: 0; } }
+@keyframes power { 0% { opacity: 0; } 25% { opacity: 1; } 50% { opacity: 0; } 75%, 100% { opacity: 1; } }
+@keyframes drop { 50% { transform: translateY(3px); } }
+@keyframes wipe { from { clip-path: inset(0 100% 0 0); } }
+
 /* The pixel font's web copy has no "fi" ligature glyph. Last, because each font shorthand above resets this. */
 h1, h2, .brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }
