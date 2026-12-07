@@ -385,7 +385,7 @@ mod tests {
         use super::*;
         use crate::backup::RESTORE_REPORT;
         use crate::library::saved_backups;
-        use crate::phone::AdbDevice;
+        use crate::phone::{AdbDevice, adb};
         use std::fs;
 
         #[test]
@@ -402,6 +402,8 @@ mod tests {
                 ..Pick::default()
             };
             let quiet = |_: Msg| {};
+            // An earlier test may have unplugged the TCP end.
+            let _ = adb().args(["connect", tcp]).output();
             let (from, to) = (AdbDevice::new(&serial), AdbDevice::new(tcp));
             let (run, found) =
                 transfer_check((&from, "From"), (&to, "To"), dest, pick.clone(), &quiet);

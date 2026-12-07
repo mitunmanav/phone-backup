@@ -13,8 +13,9 @@ defined in `.cargo/config.toml`.
 
 GitHub runs `cargo phone` too, on every push to `version-2`, every Monday and by hand: the
 "Phone tests" workflow (`.github/workflows/phone.yml`) on Android emulators with API 34 and
-API 23 (Android 6). It seeds them with `docs/e2e-seed.sh` and skips the MTP test, since an
-emulator has no USB file transfer.
+API 23 (Android 6), each with a small SD card. It seeds them with `docs/e2e-seed.sh` and skips
+the MTP test, since an emulator has no USB file transfer, and the pending picture message test,
+which needs a tap on the phone.
 
 Also before a commit: `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings`. On
 Linux, the Windows code is checked with

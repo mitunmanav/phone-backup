@@ -62,8 +62,9 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
-      # adds the emulator over TCP too, then runs `cargo phone` for the library. The MTP test is
-      # skipped: an emulator has no USB file transfer.
+      # adds the emulator over TCP too, then runs `cargo phone` for the library. Skipped: the MTP
+      # test (an emulator has no USB file transfer) and the pending picture message test, which
+      # needs a tap to make the helper the messages app (docs/PHONE-CHECKLIST.md, step 27).
       - name: Run phone tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
@@ -72,10 +73,12 @@ jobs:
           api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
+          # For the test that restores photos to an SD card.
+          sdcard-path-or-size: 100M
           script: |
             adb -s emulator-5554 wait-for-device
             adb -s emulator-5554 shell < docs/e2e-seed.sh
             adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
             sleep 15
             adb connect 127.0.0.1:5555
-            cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp::
+            cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore

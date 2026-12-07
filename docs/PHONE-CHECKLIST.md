@@ -20,7 +20,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 | 5 | 31 | An SD card backed up in File transfer mode goes back to the card |
 | 6 | 65 | Check file contents finds a file changed in place |
 | 7 | 24 | Contacts, calls and calendar restore, once |
-| 8 | 25, 26 | Messages restore, and a picture message arriving meanwhile is not lost |
+| 8 | 25, 26, 27 | Messages restore, a picture message arriving meanwhile is not lost, and a half-added one is removed |
 | 9 | 32 | Apps restore, and one already installed is left alone |
 | 10 | 35 | A restore cut by an unplug finishes next time, with nothing doubled |
 | 11 | 69, 74 | Restored files match their backup, and Gallery shows them on their old dates |

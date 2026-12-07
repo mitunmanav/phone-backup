@@ -1651,6 +1651,8 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dest = tmp.path();
             let all = Pick::default();
+            // A phone has apps of its own to save; a fresh emulator may have none.
+            let has_apps = !shell(&serial, "pm list packages -3").trim().is_empty();
             let first = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
             println!(
                 "first: files {} copied {} errors {:?} data {:?}",
@@ -1701,7 +1703,7 @@ mod tests {
                 })
                 .join("deepfile.txt");
             assert_eq!(fs::read_to_string(&deep).unwrap(), "deep\n");
-            assert!(first.root.join("apps").read_dir().unwrap().count() > 0);
+            assert_eq!(first.root.join("apps").is_dir(), has_apps);
             let vcf = fs::read_to_string(first.root.join("data").join("contacts.vcf")).unwrap();
             assert!(vcf.contains("TEL:+1 555 0100"));
             let data = first.root.join("data");
@@ -1896,6 +1898,8 @@ mod tests {
                 &after_first_folder(unplug),
             );
             assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
+            // Plugged back in, for the tests that use the phone over TCP.
+            let _ = adb().args(["connect", tcp]).output();
             // Interrupted copies are never mistaken for finished ones.
             let again = adb_backup(&phone(), "E2E", other.path(), pick.clone(), &quiet).unwrap();
             assert!(
