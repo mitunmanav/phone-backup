@@ -6,13 +6,13 @@
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>Download Phone Backup for Windows</title>
-<meta name="description" content="Download the newest Phone Backup for 64-bit Windows, check its checksum, or build it from source.">
+<meta name="description" content="Download Phone Backup for 64-bit Windows 10 and 11. Free, no account. Check your copy, or build it from source.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/download">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
 <meta property="og:title" content="Download Phone Backup for Windows">
-<meta property="og:description" content="Download the newest Phone Backup for 64-bit Windows, check its checksum, or build it from source.">
+<meta property="og:description" content="Download Phone Backup for 64-bit Windows 10 and 11. Free, no account. Check your copy, or build it from source.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/download">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
@@ -26,6 +26,7 @@
 <link rel="stylesheet" href="site.css">
 <script src="theme.js"></script>
 <script src="pixel.js" defer></script>
+<script src="store.js" defer></script>
 <script src="download.js" defer></script>
 </head>
 <body>
@@ -58,20 +59,27 @@
   <div class="wrap page-head">
     <div>
       <h1>Download</h1>
-      <p class="lead">One file for 64-bit Windows. Nothing to install: download it and double-click.</p>
+      <p class="lead">Free for 64-bit Windows 10 and 11. No account to make.</p>
     </div>
     <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
   </div>
   </div>
 
-  <div class="wrap">
-    <div class="release" id="release" aria-busy="true">
+  <div class="wrap ways">
+    <div class="way" data-store hidden>
+      <h2>Microsoft Store</h2>
+      <p>The easiest way. It installs and updates by itself, with no Windows warning.</p>
+      <div class="actions"><a class="store-badge" data-store-link href="https://apps.microsoft.com/">Get it from Microsoft Store</a></div>
+    </div>
+    <div class="release way" id="release" aria-busy="true">
+      <h2>GitHub file</h2>
+      <p>One file, nothing to install: download it and double-click. Windows may warn you once.</p>
       <div class="actions">
-        <a class="btn primary" id="get" href="https://github.com/mitunmanav/phone-backup/releases/latest">
+        <a class="btn primary" data-github id="get" href="https://github.com/mitunmanav/phone-backup/releases/latest">
           <span data-px="down"></span>
           Download for Windows
         </a>
-        <a class="btn" id="notes" href="https://github.com/mitunmanav/phone-backup/releases/latest">What's new</a>
+        <a class="btn" id="notes" href="https://github.com/mitunmanav/phone-backup/releases/latest">Release page</a>
       </div>
       <dl>
         <dt>Version</dt><dd id="version">Newest on GitHub</dd>
@@ -81,20 +89,40 @@
       </dl>
       <p class="note" id="status" role="status"></p>
     </div>
-    <p class="note">Free and open source under the GPL-3.0 license. Older versions are on <a href="https://github.com/mitunmanav/phone-backup/releases">GitHub Releases</a>.</p>
+  </div>
+  <div class="wrap">
     <p class="note">Back up and Restore are ready for everyday use. Phone to phone <span class="beta">Beta</span> and Tools <span class="beta">Beta</span> work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></p>
+    <p class="note">Older versions are on <a href="https://github.com/mitunmanav/phone-backup/releases">GitHub Releases</a>. See <a href="whats-new">what's new</a>.</p>
   </div>
 
-  <section class="after">
+  <section class="after" id="needs">
+    <div class="wrap split">
+      <div>
+        <h2><span data-px="plug"></span>What you need</h2>
+        <ul class="ticks">
+          <li>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11.</li>
+          <li>An Android phone with Android 6 or newer.</li>
+          <li>A USB cable that carries data, or the phone and PC on the same Wi-Fi.</li>
+          <li>Enough free space on the PC for your phone's files.</li>
+        </ul>
+      </div>
+      <div>
+        <h2><span data-px="down"></span>Google's adb tool</h2>
+        <p>USB debugging and Wi-Fi backups use adb, Google's free tool for talking to Android phones. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups need nothing extra.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="after" id="after">
     <div class="wrap aside">
       <div class="side">
-        <h2><span data-px="plug"></span>After you download</h2>
+        <h2><span data-px="flag"></span>After you download</h2>
         <p class="section-lead">Three stops to your first backup.</p>
       </div>
       <ol class="steps">
         <li>
-          <h3>Open the file</h3>
-          <p>Double-click it. If Windows says it protected your PC, choose More info, then Run anyway. The app is not code-signed yet.</p>
+          <h3>Open the app</h3>
+          <p>Double-click the file. If Windows says it protected your PC, choose More info, then Run anyway. It asks because the file has no paid code signature yet.</p>
         </li>
         <li>
           <h3>Connect your phone</h3>
@@ -112,12 +140,12 @@
     <div class="wrap split">
       <div>
         <h2><span data-px="check"></span>Check your copy</h2>
-        <p>Each release lists a SHA-256 checksum in <a id="sums" href="https://github.com/mitunmanav/phone-backup/releases/latest">SHA256SUMS.txt</a>. In PowerShell, run this in the folder you downloaded to; the long number it prints should match.</p>
+        <p>Each release lists a checksum for its file in <a id="sums" href="https://github.com/mitunmanav/phone-backup/releases/latest">SHA256SUMS.txt</a>. A checksum is a long number that changes if even one byte changes. In PowerShell, run this in the folder you downloaded to. The number it prints should match.</p>
         <pre data-title="PowerShell"><code>Get-FileHash PhoneBackup-*.exe</code></pre>
       </div>
       <div>
         <h2><span data-px="wrench"></span>Build it yourself</h2>
-        <p>Install <a href="https://rustup.rs/">Rust</a>, download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>, then run this in its folder.</p>
+        <p>Install <a href="https://rustup.rs/">Rust</a> and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder.</p>
         <pre data-title="Terminal"><code>cargo build --release</code></pre>
       </div>
     </div>

@@ -375,6 +375,18 @@ pre[data-title]::before {
 @media (max-width: 420px) { .release { padding: 32px 16px 20px; } }
 .release .note[role="status"]:empty { display: none; }
 section.after { margin-top: 72px; }
+.after + .after { margin-top: 0; }
+
+/* Download: the two ways to get the app, side by side once the Store one shows. */
+.ways { display: grid; gap: 24px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: start; }
+.ways .release { max-width: none; }
+.way h2 { margin-bottom: 8px; }
+.way > p { margin: 0 0 20px; color: var(--muted); }
+.ways > .way:not(.release) { background: var(--surface); box-shadow: var(--frame); margin: 4px; padding: 36px 24px 28px; }
+/* Microsoft's badge, shown as Microsoft made it. */
+.store-badge { display: inline-flex; align-items: center; min-height: 48px; }
+.store-badge img { display: block; width: auto; height: 56px; }
+[hidden] { display: none !important; }
 .after .steps li { padding-bottom: 48px; }
 .after .steps li:last-child { padding-bottom: 0; }
 
