@@ -6,14 +6,24 @@
 #   adb emu sms send 5550199 "E2E incoming"   (emulator only; wait a few seconds for it to arrive)
 #   companion\gradlew.bat -p companion assembleRelease   (the helper test needs the helper built)
 #   PB_E2E_SERIAL=emulator-5554 cargo test -- --include-ignored --test-threads=1
-# Shared storage refuses : ? * < > | and \ in names, and ignores letter case.
-# Right after boot shared storage can refuse writes for a few seconds, so wait until it takes one.
+# Right after boot neither shared storage nor the system's contacts are ready: files written
+# then land in a stand-in folder that the real storage later covers. Wait for both.
+ready() {
+  grep -q ' /storage/emulated ' /proc/mounts && touch /sdcard/.e2e-ready 2>/dev/null &&
+    ! content query --uri content://com.android.contacts/raw_contacts --projection _id 2>&1 | grep -q 'Could not find provider'
+}
 n=0
-until touch /sdcard/.e2e-ready 2>/dev/null; do
-  n=$((n + 1)); [ $n -gt 60 ] && echo "shared storage never became writable" && exit 1
+until ready; do
+  n=$((n + 1))
+  if [ $n -gt 120 ]; then
+    echo "The phone was not ready after two minutes. Its storage:"
+    grep /storage /proc/mounts
+    exit 1
+  fi
   sleep 1
 done
 rm -f /sdcard/.e2e-ready
+# Shared storage refuses : ? * < > | and \ in names, and ignores letter case.
 B=/sdcard/E2E
 rm -rf $B
 mkdir -p $B/Camera $B/Docs "$B/sp ace dir" $B/.thumbnails $B/many
@@ -70,4 +80,5 @@ content insert --uri content://mms/$M/part --bind ct:s:text/plain --bind text:s:
 content insert --uri content://mms/$M/part --bind ct:s:image/jpeg --bind cl:s:e2e.jpg
 content insert --uri content://mms/$M/addr --bind address:s:+15550100 --bind type:i:137 --bind charset:i:106
 P=$(content query --uri content://mms/part --projection _id --where "cl='e2e.jpg'" | tail -1 | sed 's/.*_id=//')
+# Android 6's content tool cannot write, so there the picture stays empty.
 echo JPEGDATA | content write --uri content://mms/part/$P

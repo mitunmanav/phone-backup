@@ -1719,7 +1719,27 @@ mod tests {
                 .flatten()
                 .find(|e| e.file_name().to_string_lossy().ends_with("_e2e.jpg"))
                 .expect("the picture of the picture message");
-            assert_eq!(fs::read_to_string(pic.path()).unwrap(), "JPEGDATA\n");
+            // What the phone itself reads for the part. Android 6's content tool cannot write,
+            // so there the seeded picture is empty.
+            let id = pic
+                .file_name()
+                .to_string_lossy()
+                .split('_')
+                .next()
+                .unwrap()
+                .to_string();
+            let mut read = crate::phone::adb();
+            read.args([
+                "-s",
+                &serial,
+                "exec-out",
+                &format!("content read --uri content://mms/part/{id}"),
+            ]);
+            let on_phone = crate::phone::run(read);
+            assert_eq!(fs::read(pic.path()).unwrap(), on_phone);
+            if !on_phone.is_empty() {
+                assert_eq!(on_phone, b"JPEGDATA\n");
+            }
             // The Read page finds the message and its saved attachment.
             let book = crate::export::book_as_of(&first.root, None).unwrap();
             let said = book
