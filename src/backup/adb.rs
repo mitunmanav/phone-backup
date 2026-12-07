@@ -66,11 +66,13 @@ const NAMES_END: &str = "__pb_names_end";
 
 /// Lists every file under `root` with its size and time, then the exit code, then the names
 /// that hold a line break (LF or CR), which split their line of the listing. Errors go into
-/// the listing too, so a folder that could not be read is seen.
+/// the listing too, so a folder that could not be read is seen. Android 6's `find` runs nothing
+/// for `-exec ... +`, so a phone whose `find` does not pass a test file that way runs `stat`
+/// once per file instead.
 fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"find {root}/ -type f -exec stat -c '%s %Y %n' {{}} + 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -name "*$nl*" -o -name "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -name "*$nl*" -o -name "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
 
@@ -1116,6 +1118,45 @@ mod tests {
     /// What `listing_command` prints for `listed`, with `names` (each ending in NUL) after it.
     fn printed(listed: &str, names: &str) -> String {
         format!("{listed}{NAMES}\n{names}{NAMES_END}\n")
+    }
+
+    /// Runs the listing on this computer's shell, with the phone's test file at `probe`: a
+    /// `find` that passes it as `-exec ... +` does lists in batches, one that does not lists
+    /// file by file. Both must list the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_is_the_same_whether_find_runs_stat_in_batches_or_file_by_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("sp ace")).unwrap();
+        fs::write(root.join("a.jpg"), "four").unwrap();
+        fs::write(root.join("sp ace/it's $x.txt"), "").unwrap();
+        let root = root.to_str().unwrap();
+        let shell = |probe: &str| {
+            let line = listing_command(root).replace("/system/bin/sh", probe);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .output()
+                .unwrap();
+            let mut rows = parse_listing(&String::from_utf8_lossy(&out.stdout))
+                .unwrap()
+                .rows;
+            rows.sort();
+            rows.into_iter()
+                .map(|(size, _, path)| (size, path))
+                .collect::<Vec<_>>()
+        };
+
+        let batched = shell(&format!("{root}/a.jpg"));
+        let one_by_one = shell("/no/such/file");
+
+        let want = vec![
+            (0, format!("{root}/sp ace/it's $x.txt")),
+            (4, format!("{root}/a.jpg")),
+        ];
+        assert_eq!(batched, want);
+        assert_eq!(one_by_one, want);
     }
 
     #[test]

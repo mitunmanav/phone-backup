@@ -26,6 +26,7 @@ until ready; do
   sleep 1
 done
 rm -f /sdcard/.e2e-ready
+echo "Phone ready after $n seconds."
 # The number after the last "_id=" a content query prints, read by the shell itself, as old
 # phones' tools differ.
 last_id() {
@@ -59,6 +60,7 @@ for i in $(seq 1 450); do echo $i > $B/many/f$i.txt; done
 D=$B/deep
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do D="$D/folder_with_a_fairly_long_name_$i"; done
 mkdir -p "$D" && echo deep > "$D/deepfile.txt"
+echo "Files: $(find $B -type f | wc -l) in $B."
 # No account given, so a local contact; Android 6's content tool has no null binding.
 content insert --uri content://com.android.contacts/raw_contacts --bind starred:i:0
 ID=$(last_id --uri content://com.android.contacts/raw_contacts --projection _id)
@@ -96,3 +98,4 @@ content insert --uri content://mms/$M/addr --bind address:s:+15550100 --bind typ
 P=$(last_id --uri content://mms/part --projection _id --where "cl='e2e.jpg'")
 # Android 6's content tool cannot write, so there the picture stays empty.
 echo JPEGDATA | content write --uri content://mms/part/$P
+echo "Seeded: contact $ID, calendar $CAL, picture message $M, picture part $P."

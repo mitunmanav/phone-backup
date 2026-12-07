@@ -699,8 +699,10 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     let w = words(line);
     let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
     let under = |root: &str| format!("{}/", root.trim_end_matches('/'));
-    if line.starts_with("find ") && line.contains("-exec stat") {
-        let root = under(arg(1));
+    if let Some(at) = line.find("-exec stat") {
+        // The listing's own find, after the test of how the phone's find runs commands.
+        let from = line[..at].rfind("find ").unwrap_or(0);
+        let root = under(words(&line[from..]).get(1).map_or("", String::as_str));
         // Then the names with a line break, each ending in NUL.
         let names = |out: String| -> String {
             let broken: String = s
