@@ -8,6 +8,19 @@ body:
         Thanks for taking the time to report this. Please **don't attach real backups, contacts, messages, phone serial numbers or unredacted logs**. Describe what you saw instead.
 
         Found a security problem? Report it privately instead: see [SECURITY.md](https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md).
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      description: Phone to phone and Tools are in beta. They work in our tests but have run on fewer phones, so reports about them help most.
+      options:
+        - Back up
+        - Restore
+        - Phone to phone (beta)
+        - Tools (beta)
+        - Install or update
+    validations:
+      required: true
   - type: textarea
     id: what-happened
     attributes:
