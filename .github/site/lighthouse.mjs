@@ -32,6 +32,15 @@ for (const page of pages) {
     return `${k} ${score}`;
   }).join(", ");
   console.log(`${page}: ${line}`);
+  // Where points were lost, so a score under 100 can be fixed without opening the report.
+  for (const k of Object.keys(BAR)) {
+    for (const ref of report.categories[k].auditRefs) {
+      const audit = report.audits[ref.id];
+      if (!ref.weight || audit.score === null || audit.score >= 1) continue;
+      const where = (audit.details?.items ?? []).slice(0, 3).map(i => i.node?.snippet ?? i.url ?? "").filter(Boolean);
+      console.log(`  ${k}: ${audit.title}${audit.displayValue ? ` (${audit.displayValue})` : ""}${where.length ? "\n    " + where.join("\n    ") : ""}`);
+    }
+  }
 }
 
 if (failed.length) {
