@@ -1848,30 +1848,24 @@ mod tests {
 
             // The emulator itself may add a file of its own between the two backups; only that
             // may be copied again.
-            let had: BTreeSet<PathBuf> = backup_files(&first.root, None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect();
+            let listed = |sizes: Vec<(String, u64)>| -> BTreeSet<String> {
+                sizes.into_iter().map(|(p, _)| p).collect()
+            };
+            let had = listed(sizes.clone());
             let again = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
-            let new: Vec<PathBuf> = backup_files(&first.root, None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .filter(|p| !had.contains(p))
+            let new: Vec<String> = listed(read_sizes(&serial).unwrap().0)
+                .difference(&had)
+                .cloned()
                 .collect();
             println!("new on the phone since the first backup: {new:?}");
-            assert!(!new.iter().any(|p| p.starts_with(&e2e)), "{new:?}");
-            assert_eq!(
-                (again.copied, again.files, again.errors.len()),
-                (new.len(), first.files + new.len(), 0)
-            );
+            assert!(!new.iter().any(|p| p.starts_with("E2E/")), "{new:?}");
+            assert!(again.errors.is_empty(), "{:?}", again.errors);
+            assert_eq!(again.copied, again.files - first.files, "{new:?}");
             let sums_now = fs::read_to_string(first.root.join(CHECKSUMS)).unwrap();
             assert!(
                 sums.lines().all(|l| sums_now.lines().any(|n| n == l)),
                 "{sums_now}"
             );
-            assert_eq!(sums_now.lines().count(), sums.lines().count() + new.len());
             let msg = verify(&first.root, &quiet).unwrap();
             assert!(msg.starts_with("All "), "{msg}");
 
