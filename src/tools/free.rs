@@ -132,6 +132,10 @@ fn run(phone: &dyn Device, line: &str) -> Option<String> {
     phone.shell_to_end(line).ok()
 }
 
+/// Why nothing is deleted from a phone that cannot make checksums: a file there could only be
+/// matched by its size, which is not proof enough to delete it.
+pub const NO_CHECKSUMS: &str = "This phone cannot make checksums (older Android versions cannot), so it cannot be checked that its files match the backup. Nothing was deleted.";
+
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
 /// then same SHA-256) and whose backup copy on this computer still matches, and how many
 /// of the wanted files are not.
@@ -141,6 +145,9 @@ pub fn match_on_phone(
 ) -> Result<(Vec<OnPhone>, usize), String> {
     if !phone.connected() {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
+    }
+    if !phone.can_hash() {
+        return Err(NO_CHECKSUMS.into());
     }
     let paths: Vec<&str> = wanted
         .iter()
@@ -698,6 +705,11 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn free_up_space_keeps_a_file_replaced_just_before_its_delete() {
             let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            // On a phone without sha256sum Free up space stops at its check, before any delete
+            // (frees_space_without_deleting_changed_files).
+            if !phone::AdbDevice::new(&serial).can_hash() {
+                return;
+            }
             let (path, moved) = (
                 "/sdcard/E2E/free/a.txt",
                 "/sdcard/E2E/free/.phone-backup-del-t-0.part",
@@ -763,6 +775,15 @@ mod tests {
             backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
             let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
             let device = phone::AdbDevice::new(&serial);
+            if !device.can_hash() {
+                let e = match_on_phone(&device, &wanted).unwrap_err();
+                let on_phone =
+                    phone::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);
+                phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
+                assert_eq!(e, NO_CHECKSUMS);
+                assert_eq!(on_phone.lines().count(), names.len(), "{on_phone}");
+                return;
+            }
             let (matched, left) = match_on_phone(&device, &wanted).unwrap();
             assert_eq!((matched.len(), left), (5, 1), "{matched:?}");
             // Changed on the phone after the check: it must stay.

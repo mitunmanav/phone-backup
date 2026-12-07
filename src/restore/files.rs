@@ -483,16 +483,6 @@ fn changed_since_backup<'a>(
     })
 }
 
-/// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
-const EMPTY_SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-/// True when the phone has `sha256sum`: older phones may not.
-fn hashes(device: &dyn Device) -> bool {
-    device
-        .shell_to_end("sha256sum /dev/null")
-        .is_ok_and(|out| out.trim_start().starts_with(EMPTY_SUM))
-}
-
 /// The numbers of the copies at `at` whose SHA-256 on the phone, from `sha256sum` output, is
 /// not the one in `sums` for them: damaged on the way, or not there whole. A copy the phone
 /// gave no sum for, or whose batch did not answer, counts as damaged too. A copy whose sum
@@ -939,7 +929,7 @@ fn restore_files_as(
         let _ = device.push(&sources, &to);
         // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
         // temp folder and goes with it. A phone without sha256sum is left to the size check.
-        if pick.check_after_restore && *can_hash.get_or_insert_with(|| hashes(device)) {
+        if pick.check_after_restore && *can_hash.get_or_insert_with(|| device.can_hash()) {
             let at: Vec<String> = sending
                 .iter()
                 .map(|j| format!("{temp}/{}", phone_name(&j.remote)))
@@ -2147,7 +2137,11 @@ mod tests {
             let df = device.shell("df -k /sdcard").unwrap();
             let free = free_space(&device, "/sdcard");
 
-            assert!(free_from_df(&df).is_some_and(|n| n > 0), "{df}");
+            // Android 6's df takes no -k and prints sizes like 5.6G, with no use percentage;
+            // stat -f answers there.
+            if df.contains('%') {
+                assert!(free_from_df(&df).is_some_and(|n| n > 0), "{df}");
+            }
             assert!(free.is_some_and(|n| n > 0), "{free:?}");
         }
 
@@ -2169,18 +2163,24 @@ mod tests {
             .unwrap();
             let remote = "/sdcard/E2E/restore-hash/a.bin";
             device.shell("rm -rf /sdcard/E2E/restore-hash").unwrap();
-            assert!(hashes(&device), "the phone has sha256sum");
+            // Older Android versions have no sha256sum: there the size is all the phone can check.
+            let can_hash = device.can_hash();
 
             let (said, failed) = restore_files(&device, root, None, None, false, &|_| {}).unwrap();
-            let on_phone = device
-                .shell(&format!("sha256sum {}", sh_quote(remote)))
-                .unwrap();
+            let on_phone = match can_hash {
+                true => device.shell(&format!("sha256sum {}", sh_quote(remote))),
+                false => device.shell(&format!("stat -c %s {}", sh_quote(remote))),
+            }
+            .unwrap();
 
             device.shell("rm -rf /sdcard/E2E/restore-hash").unwrap();
             assert_eq!(failed, 0, "{said}");
             assert!(said.starts_with("Copied 1 file back"), "{said}");
-            assert!(!said.contains("by size only"), "{said}");
-            assert!(on_phone.starts_with(&sum), "{on_phone}");
+            assert_eq!(said.contains("by size only"), !can_hash, "{said}");
+            match can_hash {
+                true => assert!(on_phone.starts_with(&sum), "{on_phone}"),
+                false => assert_eq!(on_phone.trim(), bytes.len().to_string()),
+            }
         }
     }
 }

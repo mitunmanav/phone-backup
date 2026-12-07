@@ -171,8 +171,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 
 ## Tools and exports
 
-41. Free up space on Android 6 or older. Look for: long file lists are sent in lines the phone
-    accepts, and the chosen files are deleted.
+41. Free up space on Android 6 or older. Look for: a phone that cannot make checksums (no
+    `sha256sum`) gets "This phone cannot make checksums" and nothing is deleted; one that can
+    is sent long file lists in lines it accepts, and the chosen files are deleted.
 42. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
 43. Free up space on a folder while the camera saves new photos into it. Look for: no new photo

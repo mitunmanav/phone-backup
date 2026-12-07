@@ -4,7 +4,8 @@
 use crate::common::{FakePhone, back_up, folder, put};
 use phone_backup::restore::backup_files;
 use phone_backup::tools::{
-    OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg, match_on_phone,
+    NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg,
+    match_on_phone,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,18 @@ fn free_up_space_on_an_unplugged_phone_deletes_nothing() {
     let e = match_on_phone(&phone, &wanted).unwrap_err();
 
     assert!(e.starts_with("The phone was disconnected"), "{e}");
+    assert_eq!(phone.paths().len(), 3);
+}
+
+#[test]
+fn free_up_space_on_a_phone_without_checksums_deletes_nothing() {
+    let dest = folder();
+    let (phone, wanted) = backed_up(dest.path());
+    phone.drop_sha256sum();
+
+    let e = match_on_phone(&phone, &wanted).unwrap_err();
+
+    assert_eq!(e, NO_CHECKSUMS);
     assert_eq!(phone.paths().len(), 3);
 }
 

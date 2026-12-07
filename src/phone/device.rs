@@ -9,6 +9,9 @@ use crate::phone::adb::{
 use crate::phone::helper::{self, Helper};
 use std::path::{Path, PathBuf};
 
+/// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
+const EMPTY_SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// A connected phone, as backup, restore and the Tools page use it.
 pub trait Device: Send + Sync {
     /// The adb serial: a USB serial number, or an address for a phone on Wi-Fi.
@@ -26,6 +29,13 @@ pub trait Device: Send + Sync {
         let id = said.trim();
         let real = !id.is_empty() && id != "null" && id.chars().all(|c| c.is_ascii_alphanumeric());
         real.then(|| id.to_string())
+    }
+
+    /// True when the phone has `sha256sum`. Older Android versions do not, and there a copy can
+    /// only be checked by its size.
+    fn can_hash(&self) -> bool {
+        self.shell_to_end("sha256sum /dev/null")
+            .is_ok_and(|out| out.trim_start().starts_with(EMPTY_SUM))
     }
 
     /// Runs one shell line and returns what it printed. Stop ends it early with what it printed

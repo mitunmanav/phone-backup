@@ -1742,7 +1742,7 @@ mod tests {
 
             // Sizes before a backup see the same files, without the junk.
             let (sizes, apps) = read_sizes(&serial).unwrap();
-            assert!(apps > 0);
+            assert_eq!(apps > 0, has_apps);
             assert!(sizes.contains(&("E2E/Camera/big.bin".into(), 20 << 20)));
             assert!(!sizes.iter().any(|(p, _)| p.starts_with("E2E/.cache/")));
 
