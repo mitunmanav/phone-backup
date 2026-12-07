@@ -79,7 +79,7 @@ To check that a download was built by this repository's release workflow, run `g
 - To read contacts, calls, messages and the calendar, it installs a small open-source helper on the phone and removes it afterwards.
 - Backups are plain files unless you give one a password with **Lock**. The password is never saved; only the recovery key can stand in for it.
 
-More in the [FAQ](https://phonebackup.oddlybuilt.in/faq#privacy).
+The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both the GitHub download and the Microsoft Store version.
 
 ## Roadmap
 
