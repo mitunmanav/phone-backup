@@ -28,7 +28,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [34, 23]
+        include:
+          - api-level: 34
+            arch: x86_64
+          # The 64-bit Android 6 image crashes apps on these runners ("Unexpected CPU variant").
+          - api-level: 23
+            arch: x86
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +79,7 @@ jobs:
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
-          arch: x86_64
+          arch: ${{ matrix.arch }}
           # For the test that restores photos to an SD card.
           sdcard-path-or-size: 100M
           script: |

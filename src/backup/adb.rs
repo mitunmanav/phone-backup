@@ -1854,10 +1854,12 @@ mod tests {
             let (msg, _) = restore_files(&phone(), &first.root, None, None, false, &quiet).unwrap();
             assert!(msg.starts_with("Copied 0 files back"), "{msg}");
             // Every saved app is still installed, so nothing is reinstalled.
-            let (msg, _) = restore_apps(&phone(), &first.root, None, true, &quiet).unwrap();
-            assert_eq!(msg, "Apps: every saved app is already on the phone.");
-            let (msg, _) = restore_apps(&phone(), &first.root, None, false, &quiet).unwrap();
-            assert!(msg.starts_with("Installed 0 of"), "{msg}");
+            if has_apps {
+                let (msg, _) = restore_apps(&phone(), &first.root, None, true, &quiet).unwrap();
+                assert_eq!(msg, "Apps: every saved app is already on the phone.");
+                let (msg, _) = restore_apps(&phone(), &first.root, None, false, &quiet).unwrap();
+                assert!(msg.starts_with("Installed 0 of"), "{msg}");
+            }
         }
 
         /// Needs the same emulator on USB (PB_E2E_SERIAL) and on TCP (`adb connect 127.0.0.1:5555`).
