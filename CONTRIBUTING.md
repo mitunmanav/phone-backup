@@ -68,6 +68,7 @@ To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a
 
 - `PB_LOG=1` adds every adb command, with its exit code and time, to `phone-backup-adb.log` in the temp folder. It holds file names and the phone's serial number, so do not share it unredacted.
 - `PB_FIXTURE="<screen and options>"` opens a debug build on test data with no phone. The options are listed in `src/app/main.rs`.
+- The Screenshots workflow (Actions, Run workflow) uses it to take the app's pictures for the website and the Microsoft Store, in light and dark, and offers them as a download.
 
 ## Pull requests
 

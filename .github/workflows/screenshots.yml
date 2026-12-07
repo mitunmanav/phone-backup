@@ -1,0 +1,100 @@
+name: Screenshots
+
+# Pictures of the app for the website (docs/shots) and the Microsoft Store listing: Back up,
+# Restore, Read, Phone to phone and Tools, each in light and dark, at 1920 x 1080. A debug build
+# opens straight on made-up test data (PB_FIXTURE, see src/app/fixture.rs), so no phone and no
+# real data are needed. Runs by hand, and once when this file changes. The pictures are an
+# artifact to download; nothing is committed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [version-2]
+    paths:
+      - ".github/workflows/screenshots.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shots:
+    name: App screenshots
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # Debug, because PB_FIXTURE works only there. No helper app: build.rs puts in an empty one.
+      - name: Build debug app
+        run: cargo build --locked --bin phone-backup
+
+      # A small made-up backup for the Read page: five contacts and a few chats.
+      - name: Make a test backup to read
+        shell: bash
+        run: |
+          d="$RUNNER_TEMP/Test phone/data"
+          mkdir -p "$d"
+          cat > "$d/contacts.txt" <<'TXT'
+          Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100
+          Row: 1 contact_id=2, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ravi Kumar, data1=+1 555 0101
+          Row: 2 contact_id=3, mimetype=vnd.android.cursor.item/phone_v2, display_name=Sara Okafor, data1=+1 555 0102
+          Row: 3 contact_id=4, mimetype=vnd.android.cursor.item/phone_v2, display_name=Bike shop, data1=+1 555 0103
+          Row: 4 contact_id=5, mimetype=vnd.android.cursor.item/phone_v2, display_name=Mum, data1=+1 555 0104
+          TXT
+          cat > "$d/sms.txt" <<'TXT'
+          Row: 0 address=+15550104, date=1796472000000, type=1, body=Did the photos from the trip copy over?
+          Row: 1 address=+15550104, date=1796472060000, type=2, body=Yes, all 2,140 of them. They are on the PC now.
+          Row: 2 address=+15550104, date=1796472120000, type=1, body=Good. Send me the one by the lake please
+          Row: 3 address=+15550101, date=1796385600000, type=1, body=Are we still on for Saturday?
+          Row: 4 address=+15550101, date=1796385720000, type=2, body=Yes, 10 am at the park.
+          Row: 5 address=+15550100, date=1796299200000, type=2, body=Thanks for the book, I loved it.
+          Row: 6 address=+15550100, date=1796299500000, type=1, body=Glad you liked it! I have the next one too.
+          Row: 7 address=+15550103, date=1796212800000, type=1, body=Your bike is ready. We close at 6 today.
+          Row: 8 address=+15550102, date=1796126400000, type=1, body=Happy birthday! Cake on Friday?
+          Row: 9 address=+15550102, date=1796126600000, type=2, body=Thank you! Friday works.
+          TXT
+          cat > "$d/call_log.txt" <<'TXT'
+          Row: 0 number=+15550104, name=NULL, date=1796471600000, duration=312, type=1
+          Row: 1 number=+15550101, name=NULL, date=1796381600000, duration=95, type=2
+          Row: 2 number=+15550103, name=NULL, date=1796211600000, duration=0, type=3
+          TXT
+          echo "No result found." > "$d/calendar.txt"
+          echo "TEST_BACKUP=$RUNNER_TEMP/Test phone" >> "$GITHUB_ENV"
+
+      # Each run opens the window on one screen, saves it and closes by itself.
+      - name: Take the pictures
+        shell: bash
+        run: |
+          mkdir -p shots
+          shoot() {
+            echo "::group::$1"
+            PB_FIXTURE="$2 size=1920x1080 shot=shots/$1.png" timeout 180 ./target/debug/phone-backup.exe
+            test -s "shots/$1.png" || { echo "::error::No picture for $1"; exit 1; }
+            echo "::endgroup::"
+          }
+          for theme in light dark; do
+            shoot "backup-$theme" "pixel busy $theme"
+            shoot "restore-$theme" "pixel restore checked $theme"
+            shoot "read-$theme" "pixel read=$TEST_BACKUP $theme"
+            shoot "transfer-$theme" "pixel transfer $theme"
+            shoot "tools-$theme" "pixel tools $theme"
+          done
+          ls -l shots
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: app-screenshots-${{ github.sha }}
+          path: shots/*.png
+          retention-days: 14
+          if-no-files-found: error
