@@ -5,7 +5,7 @@ use crate::disk::{Staged, safe_name};
 use crate::export::mms_tables;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
-use crate::phone::{adb, interrupted, run, shell};
+use crate::phone::Device;
 use crate::store::{plain_size, read_text};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -76,17 +76,21 @@ pub(crate) struct Attachments {
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
 /// in `dir`, with [`PARTS`] saying which message each belongs to. `mms` is the mms.txt just
 /// read, which gives each message's date.
-pub(crate) fn mms_attachments(serial: &str, dir: &Path, rec: &Recorder, mms: &str) -> Attachments {
-    let parts = shell(
-        serial,
-        &ended("content query --uri content://mms/part --projection _id:mid:ct:cl"),
-    );
+pub(crate) fn mms_attachments(
+    phone: &dyn Device,
+    dir: &Path,
+    rec: &Recorder,
+    mms: &str,
+) -> Attachments {
+    let parts = phone
+        .shell(&ended(
+            "content query --uri content://mms/part --projection _id:mid:ct:cl",
+        ))
+        .unwrap_or_default();
     let read = |id: u64| {
-        let mut c = adb();
-        c.args(["-s", serial, "exec-out", &read_part(id)]);
-        let bytes = run(c);
+        let bytes = phone.exec_out(&read_part(id));
         // Stop or an unplug cuts the read short; a short file would be kept for good.
-        match interrupted(serial) {
+        match phone.interrupted() {
             Some(why) => Err(why),
             None => Ok(bytes),
         }
@@ -705,6 +709,7 @@ mod tests {
     /// only reads.
     mod on_phone {
         use super::*;
+        use crate::phone::{AdbDevice, adb, run};
 
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
@@ -713,7 +718,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let rec = Recorder::start(root.path(), "test").unwrap();
 
-            let got = mms_attachments(&serial, &root.path().join("data/mms"), &rec, "");
+            let phone = AdbDevice::new(serial.as_str());
+            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "");
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             let seed = got

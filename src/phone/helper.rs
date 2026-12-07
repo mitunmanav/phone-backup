@@ -122,7 +122,9 @@ impl Conn {
 /// An open connection to the helper. Dropping it removes the helper from the phone.
 pub struct Helper {
     conn: RefCell<Conn>,
-    installed: Installed,
+    /// None for a helper this app did not install (see `connect`): nothing to open on the phone
+    /// or to remove.
+    installed: Option<Installed>,
 }
 
 /// Removes the helper when dropped, so every way out of a job cleans up. A phone unplugged by then
@@ -204,13 +206,29 @@ fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> 
         .trim()
         .parse()
         .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
-    let socket = hello(installed.port, token, proof)?;
-    let conn = Conn::new(socket)
-        .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
-    Ok(Helper {
-        conn: RefCell::new(conn),
-        installed,
-    })
+    let mut helper = Helper::connect(installed.port, token, proof)?;
+    helper.installed = Some(installed);
+    Ok(helper)
+}
+
+impl Helper {
+    /// Connects to a helper already listening on this computer's `port` that checks `token` and
+    /// echoes `proof`, such as the stand-in a scenario test runs. Nothing is installed, opened on
+    /// the phone or removed afterwards.
+    pub fn connect(port: u16, token: &str, proof: &str) -> Result<Helper, String> {
+        let socket = hello(port, token, proof)?;
+        let conn = Conn::new(socket)
+            .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
+        Ok(Helper {
+            conn: RefCell::new(conn),
+            installed: None,
+        })
+    }
+
+    /// The adb serial of the phone this app installed the helper on.
+    fn serial(&self) -> Option<&str> {
+        self.installed.as_ref().map(|i| i.serial.as_str())
+    }
 }
 
 /// What to tell the user when the phone refused to install the helper, from adb's words.
@@ -392,21 +410,27 @@ impl Helper {
         let ask = format!("ask-{}", token());
         let start =
             format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}");
-        shell(&self.installed.serial, &start);
+        if let Some(serial) = self.serial() {
+            shell(serial, &start);
+        }
         ask
     }
 
     /// Opens the helper's screen on the phone, which asks for the permissions it needs.
     pub fn ask_permissions(&self) {
         let start = format!("am start -n {PACKAGE}/.MainActivity");
-        shell(&self.installed.serial, &start);
+        if let Some(serial) = self.serial() {
+            shell(serial, &start);
+        }
     }
 
     /// Opens the phone's default apps screen, where the user picks the messages app; the
     /// Settings app on phones too old to have that screen.
     /// Not killed by Stop: after a Stop the user still has to switch back.
     pub fn open_default_apps(&self) {
-        let serial = &self.installed.serial;
+        let Some(serial) = self.serial() else {
+            return;
+        };
         let open = |action: &str| {
             let start = format!("am start -a {action}");
             logged(adb().args(["-s", serial, "shell", &start]))
@@ -424,7 +448,9 @@ impl Helper {
 
     /// Leaves the helper on the phone after this job.
     pub fn keep(&mut self) {
-        self.installed.keep = true;
+        if let Some(installed) = &mut self.installed {
+            installed.keep = true;
+        }
     }
 }
 
@@ -1006,6 +1032,7 @@ mod tests {
             };
             let (token, proof) = (token(), token());
             let Helper { conn, installed } = start_with(&serial, &token, &proof).unwrap();
+            let installed = installed.expect("start_with installs the helper");
             let port = installed.port;
             assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
             // The helper serves one connection at a time.

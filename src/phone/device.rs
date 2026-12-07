@@ -6,6 +6,7 @@ use crate::phone::adb::{
     DISCONNECTED, LINE, adb, batches, connected, interrupted, logged, phone_id, run, sh_quote,
     shell,
 };
+use crate::phone::helper::{self, Helper};
 use std::path::{Path, PathBuf};
 
 /// A connected phone, as backup, restore and the Tools page use it.
@@ -53,6 +54,22 @@ pub trait Device: Send + Sync {
             }
         }
         each
+    }
+
+    /// Runs one shell line and returns its output as bytes, untouched: for files, such as picture
+    /// message attachments, that a text answer would damage. Stop or an unplug cuts it short;
+    /// check `interrupted` before keeping it.
+    fn exec_out(&self, line: &str) -> Vec<u8> {
+        let mut c = adb();
+        c.args(["-s", self.serial(), "exec-out", line]);
+        run(c)
+    }
+
+    /// Installs the helper app, starts it and connects to it, for contacts, calls, calendar and
+    /// messages. Dropping the returned `Helper` removes the app again. Err says why it did not
+    /// start, in words for the user.
+    fn helper(&self) -> Result<Helper, String> {
+        helper::start(self.serial())
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several

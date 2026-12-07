@@ -71,6 +71,7 @@ phone.put("/sdcard/DCIM/a.jpg", "photo");                 // dated TIME
 phone.put_at("/sdcard/DCIM/a.jpg", "edited", TIME + 60);  // changed later
 phone.add_app("com.example", &[("base.apk", "installer")]);
 phone.unplug_after_pulls(1);   // or stop_after_pulls(1), or unplug() now
+phone.unplug_after_pushes(1);  // the next push but one copies half; plug_in() reconnects
 phone.save_during_push("/sdcard/DCIM/a.jpg", "new");  // another app saves while a push runs
 phone.break_pushes();          // pushes copy half; stick(path): rm cannot remove it; mend()
 phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, until mend()
@@ -85,9 +86,17 @@ let root = back_up(&phone, dest.path());                  // common.rs: files on
 It answers the shell lines backup, restore and Free up space send (listing, `stat`,
 free space by `stat -f` and `df -k`, `sha256sum`, the delete line, `rm`, `pm list packages`,
 ...), and records what the job did:
-`pulls()`, `pushed()`, `installed()`, `shell_lines()`, `file(path)`, `paths()`. A line it does
-not know prints nothing. The helper app (contacts, messages) is not faked: scenarios leave
-personal data out (`common::files_only()`).
+`pulls()`, `pushed()`, `installed()`, `shell_lines()`, `file(path)`, `time(path)`, `paths()`.
+A line it does not know prints nothing.
+
+`FakePhone::with_helper()` also runs the helper app: `tests/it/common/fake_helper.rs` answers
+on this computer the way `companion/` answers on a phone (same lines, same fields, same
+rules for what an insert keeps), and picture-message parts are read with `content query` as on
+a phone. Add personal data with `add_contact`, `add_call`, `add_event`, `add_text` and
+`add_picture_message`; read it back with `contacts()`, `calls()`, `events()`, `texts()` and
+`picture_messages()`. A plain `FakePhone::new()` has no helper, so scenarios without personal
+data pick `common::files_only()`. When the helper's answers change in `companion/`, change the
+fake in the same commit.
 
 Unit tests inside `src/` cannot reach `tests/it/`; a file that needs a phone there keeps a tiny
 stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).

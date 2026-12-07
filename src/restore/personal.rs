@@ -209,8 +209,7 @@ pub(crate) fn restore_personal(
     report(Msg::Status(
         "Starting the helper on the phone. Allow it if the phone asks…".into(),
     ));
-    // The helper is started and reached through adb itself, by the phone's serial.
-    let mut helper = match helper::start(device.serial()) {
+    let mut helper = match device.helper() {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
         Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),

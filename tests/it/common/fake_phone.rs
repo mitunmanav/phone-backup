@@ -1,15 +1,18 @@
 //! A phone made of files in memory. It answers the shell lines that backup, restore and Free up
 //! space send, the way an Android phone's shell does, so scenario tests drive the real library
 //! code with no phone. It can be unplugged or stopped partway through a backup, and it records
-//! every shell line, push and install.
+//! every shell line, push and install. `FakePhone::with_helper` also runs a stand-in for the
+//! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
+use super::fake_helper::{Mms, Part, Personal, serve};
 use phone_backup::job::STOPPED;
-use phone_backup::phone::{DISCONNECTED, Device};
+use phone_backup::phone::{DISCONNECTED, Device, Helper};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// The time `put` gives a file, in Unix seconds.
@@ -17,6 +20,12 @@ pub const TIME: i64 = 1_700_000_000;
 
 /// Free space the phone reports, in bytes.
 const FREE: u64 = 64 << 30;
+
+/// Where the helper reads the picture message attachments pushed to it.
+const INBOX: &str = "/sdcard/Android/data/org.phonebackup.companion/files/in";
+
+/// The start of Android's own contact detail types.
+const MIME: &str = "vnd.android.cursor.item/";
 
 /// How a pull that goes wrong ends the job.
 #[derive(Clone, Copy)]
@@ -36,6 +45,9 @@ struct State {
     pulls: usize,
     /// After this many whole pulls, the next copies half of each file and the job ends.
     cut: Option<(usize, Cut)>,
+    pushes: usize,
+    /// After this many whole pushes, the next copies half of each file and the phone is gone.
+    push_cut: Option<usize>,
     gone: bool,
     stopped: bool,
     lines: Vec<String>,
@@ -69,7 +81,11 @@ pub struct FakePhone {
     serial: String,
     id: String,
     android_id: Mutex<String>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    /// Contacts, calls, calendar and messages; only the helper and `content query` reach them.
+    personal: Arc<Mutex<Personal>>,
+    /// Whether the helper app installs and answers.
+    helper: bool,
 }
 
 impl Default for FakePhone {
@@ -85,12 +101,198 @@ impl FakePhone {
             serial: "fake-serial".into(),
             id: "FAKE0001".into(),
             android_id: Mutex::new("a1b2c3d4e5f60001".into()),
-            state: Mutex::new(State::default()),
+            state: Arc::default(),
+            personal: Arc::default(),
+            helper: false,
+        }
+    }
+
+    /// An empty phone that is plugged in and runs the helper app, so contacts, calls, calendar
+    /// and messages can be backed up and restored.
+    pub fn with_helper() -> Self {
+        FakePhone {
+            helper: true,
+            ..FakePhone::new()
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn personal(&self) -> MutexGuard<'_, Personal> {
+        self.personal.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a contact named `name` with `details`, each `(type, value)` such as
+    /// `("phone_v2", "+91 98450 12345")` or `("email_v2", "asha@example.com")`.
+    pub fn add_contact(&self, name: &str, details: &[(&str, &str)]) {
+        let rows: Vec<Value> = std::iter::once(("name", name))
+            .chain(details.iter().copied())
+            .map(|(kind, value)| json!({"mimetype": format!("{MIME}{kind}"), "data1": value}))
+            .collect();
+        self.personal().add_contact(&rows);
+    }
+
+    /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
+    /// Android's call type: 1 incoming, 2 outgoing, 3 missed.
+    pub fn add_call(&self, number: &str, date: i64, secs: u32, kind: u8) {
+        self.personal().calls.push(json!({
+            "number": number,
+            "date": date.to_string(),
+            "duration": secs.to_string(),
+            "type": kind.to_string(),
+        }));
+    }
+
+    /// Adds a calendar event from `start` to `end` (Unix milliseconds); `rrule` repeats it,
+    /// such as "FREQ=WEEKLY", or "" for none. A repeating event keeps a duration, not an end,
+    /// as Android does.
+    pub fn add_event(&self, title: &str, start: i64, end: i64, rrule: &str) {
+        let mut event = json!({
+            "title": title,
+            "dtstart": start.to_string(),
+            "allDay": "0",
+            "calendar_displayName": "Personal",
+        });
+        if rrule.is_empty() {
+            event["dtend"] = end.to_string().into();
+        } else {
+            event["rrule"] = rrule.into();
+            event["duration"] = format!("P{}S", (end - start) / 1000).into();
+        }
+        self.personal().events.push(event);
+    }
+
+    /// Adds a text message with `address` at `date` (Unix milliseconds); `kind` is Android's
+    /// type: 1 received, 2 sent.
+    pub fn add_text(&self, address: &str, date: i64, kind: u8, body: &str) {
+        self.personal().sms.push(json!({
+            "address": address,
+            "date": date.to_string(),
+            "type": kind.to_string(),
+            "body": body,
+            "read": "1",
+            "seen": "1",
+        }));
+    }
+
+    /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
+    /// them) with `text` and one picture, `name` holding `bytes`.
+    pub fn add_picture_message(
+        &self,
+        address: &str,
+        date: i64,
+        text: &str,
+        name: &str,
+        bytes: &[u8],
+    ) {
+        let part = |ct: &str, cl: &str, text: &str, bytes: &[u8]| Part {
+            ct: ct.into(),
+            cl: cl.into(),
+            text: text.into(),
+            bytes: bytes.to_vec(),
+        };
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts: vec![
+                part("image/jpeg", name, "", bytes),
+                part("text/plain", "text_0.txt", text, b""),
+            ],
+        });
+    }
+
+    /// Each contact as "name: detail, detail", the details sorted, the contacts sorted.
+    pub fn contacts(&self) -> Vec<String> {
+        let personal = self.personal();
+        let mut by_id: BTreeMap<&str, (String, Vec<String>)> = BTreeMap::new();
+        for row in &personal.contacts {
+            let text = |k: &str| row[k].as_str().unwrap_or("").to_string();
+            let entry = by_id
+                .entry(row["contact_id"].as_str().unwrap_or(""))
+                .or_insert_with(|| (text("display_name"), Vec::new()));
+            if row["mimetype"] != format!("{MIME}name") {
+                entry.1.push(text("data1"));
+            }
+        }
+        let mut contacts: Vec<String> = by_id
+            .into_values()
+            .map(|(name, mut details)| {
+                details.sort();
+                format!("{name}: {}", details.join(", "))
+            })
+            .collect();
+        contacts.sort();
+        contacts
+    }
+
+    /// Each call as "number date duration type", sorted.
+    pub fn calls(&self) -> Vec<String> {
+        lines(
+            &self.personal().calls,
+            &["number", "date", "duration", "type"],
+        )
+    }
+
+    /// Each event as "title start end-or-duration rrule", sorted.
+    pub fn events(&self) -> Vec<String> {
+        let events = self.personal().events.clone();
+        let mut out: Vec<String> = events
+            .iter()
+            .map(|e| {
+                let text = |k: &str| e[k].as_str().unwrap_or("");
+                let start: i64 = text("dtstart").parse().unwrap_or(0);
+                let length = match text("dtend").parse::<i64>() {
+                    Ok(end) => (end - start) / 1000,
+                    Err(_) => text("duration")
+                        .trim_start_matches('P')
+                        .trim_end_matches('S')
+                        .parse()
+                        .unwrap_or(0),
+                };
+                format!("{} {start} {length}s {}", text("title"), text("rrule"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Each text message as "address date type body", sorted.
+    pub fn texts(&self) -> Vec<String> {
+        lines(&self.personal().sms, &["address", "date", "type", "body"])
+    }
+
+    /// Each picture message as "address date text" with its pictures as (name, bytes), sorted.
+    pub fn picture_messages(&self) -> Vec<(String, Vec<Picture>)> {
+        let mut out: Vec<(String, Vec<Picture>)> = self
+            .personal()
+            .mms
+            .iter()
+            .map(|m| {
+                let people: Vec<&str> = m.addresses.iter().map(|(a, _)| a.as_str()).collect();
+                let text: Vec<&str> = m
+                    .parts
+                    .iter()
+                    .filter(|p| p.ct == "text/plain")
+                    .map(|p| p.text.as_str())
+                    .collect();
+                let files = m
+                    .parts
+                    .iter()
+                    .filter(|p| p.ct != "text/plain" && p.ct != "application/smil")
+                    .map(|p| (p.cl.clone(), p.bytes.clone()))
+                    .collect();
+                (
+                    format!("{} {} {}", people.join(","), m.date, text.join(" ")),
+                    files,
+                )
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// Puts a file on the phone at `path` (such as `/sdcard/DCIM/a.jpg`), dated `TIME`.
@@ -126,6 +328,11 @@ impl FakePhone {
         self.state().files.get(path).map(|f| f.0.clone())
     }
 
+    /// When the phone file at `path` was last changed (Unix seconds), the date Gallery shows.
+    pub fn time(&self, path: &str) -> Option<i64> {
+        self.state().files.get(path).map(|f| f.1)
+    }
+
     /// Every file path on the phone, sorted.
     pub fn paths(&self) -> Vec<String> {
         self.state().files.keys().cloned().collect()
@@ -140,6 +347,20 @@ impl FakePhone {
     pub fn unplug_after_pulls(&self, n: usize) {
         let mut s = self.state();
         s.cut = Some((s.pulls + n, Cut::Unplug));
+    }
+
+    /// After `n` more whole pushes, the next one copies half of each file and the phone is gone.
+    pub fn unplug_after_pushes(&self, n: usize) {
+        let mut s = self.state();
+        s.push_cut = Some(s.pushes + n);
+    }
+
+    /// Plugs the phone back in after it was unplugged.
+    pub fn plug_in(&self) {
+        let mut s = self.state();
+        s.gone = false;
+        s.cut = None;
+        s.push_cut = None;
     }
 
     /// After `n` more whole pulls, the next one copies half of each file and Stop counts as
@@ -252,6 +473,13 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         s.lines.push(line.into());
+        // Picture messages are read with `content query`, each answer ended as `ended` makes it.
+        if line.contains("content://mms --projection _id:date:msg_box:sub") {
+            return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
+        }
+        if line.contains("content://mms/part --projection _id:mid:ct:cl; ") {
+            return Ok(self.personal().parts_text() + "\n__pb_end=0\n");
+        }
         // The end line a batch of commands prints, so a cut-off answer shows.
         if line == "settings get secure android_id" {
             let id = self.android_id.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +513,42 @@ impl Device for FakePhone {
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
         self.run(line)
+    }
+
+    /// Answers only `content read` of a picture message part, ended as the backup asks.
+    fn exec_out(&self, line: &str) -> Vec<u8> {
+        if self.state().gone {
+            return Vec::new();
+        }
+        let id = line
+            .split("content://mms/part/")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|id| id.parse().ok());
+        match id.and_then(|id| self.personal().part_bytes(id)) {
+            Some(mut bytes) => {
+                bytes.extend_from_slice(b"\n__pb_read=0\n");
+                bytes
+            }
+            None => b"\n__pb_read=1\n".to_vec(),
+        }
+    }
+
+    fn helper(&self) -> Result<Helper, String> {
+        if !self.helper || self.state().gone {
+            return Err(
+                "The helper app on the phone did not answer. Unlock the phone, then try again."
+                    .into(),
+            );
+        }
+        let state = Arc::clone(&self.state);
+        let inbox = move |name: &str| {
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.files.get(&format!("{INBOX}/{name}")).map(|f| f.0.clone())
+        };
+        let (token, proof) = ("fake-token", "fake-proof");
+        let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
+        Helper::connect(port, token, proof)
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
@@ -326,6 +590,8 @@ impl Device for FakePhone {
         if s.gone {
             return Err("the phone is gone".into());
         }
+        s.pushes += 1;
+        let cut = s.push_cut.is_some_and(|n| s.pushes > n);
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;
             let mtime = fs::metadata(local)
@@ -340,7 +606,7 @@ impl Device for FakePhone {
                 ),
                 None => to.to_string(),
             };
-            let mut bytes = match s.short_pushes {
+            let mut bytes = match s.short_pushes || cut {
                 true => bytes[..bytes.len() / 2].to_vec(),
                 false => bytes,
             };
@@ -357,6 +623,10 @@ impl Device for FakePhone {
         }
         for (path, bytes) in std::mem::take(&mut s.during_push) {
             s.files.insert(path, (bytes, TIME));
+        }
+        if cut {
+            s.gone = true;
+            return Err("the phone is gone".into());
         }
         Ok(())
     }
@@ -388,6 +658,24 @@ impl Device for FakePhone {
             None
         }
     }
+}
+
+/// A picture in a picture message: its name and bytes.
+pub type Picture = (String, Vec<u8>);
+
+/// The `keys` of each item, joined by spaces, one line per item, sorted.
+fn lines(items: &[Value], keys: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = items
+        .iter()
+        .map(|i| {
+            keys.iter()
+                .map(|k| i[*k].as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 fn set_time(path: &Path, mtime: i64) {

@@ -988,8 +988,7 @@ pub(crate) fn listed(text: &str) -> bool {
 }
 
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
-/// helper app where it starts. Many phones refuse these to ADB; the summary says so. The helper
-/// and the picture message files are reached through adb itself, by the phone's serial.
+/// helper app where it starts. Many phones refuse these to ADB; the summary says so.
 fn save_personal(
     phone: &dyn Device,
     root: &Path,
@@ -999,7 +998,7 @@ fn save_personal(
     let status = |s: &str| report(Msg::Status(s.into()));
     status("Starting the helper on the phone. Allow it if the phone asks…");
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
-    let (helper, why) = match helper::start(phone.serial()) {
+    let (helper, why) = match phone.helper() {
         Ok(helper) => (Some(helper), None),
         Err(why) => (None, Some(why)),
     };
@@ -1036,7 +1035,7 @@ fn save_personal(
         let mut saved = ok;
         if ok {
             if file == "mms.txt" {
-                let att = mms_attachments(phone.serial(), &dir.join("mms"), rec, &text);
+                let att = mms_attachments(phone, &dir.join("mms"), rec, &text);
                 saved &= att.all_saved;
                 out.written.extend(att.written);
                 out.held.extend(att.held);

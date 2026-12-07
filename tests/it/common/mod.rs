@@ -2,6 +2,7 @@
 //! that is deleted when the returned `TempDir` is dropped, even if the test fails. `FakePhone`
 //! stands in for a phone.
 
+mod fake_helper;
 mod fake_phone;
 
 pub use fake_phone::{FakePhone, TIME};
@@ -30,6 +31,23 @@ pub fn files_only() -> Pick {
     Pick {
         apps: false,
         data: false,
+        ..Pick::default()
+    }
+}
+
+/// Files, contacts, calls, calendar and messages: everything but apps.
+pub fn all_but_apps() -> Pick {
+    Pick {
+        apps: false,
+        ..Pick::default()
+    }
+}
+
+/// Only contacts, calls, calendar and messages, for a restore.
+pub fn personal_only() -> Pick {
+    Pick {
+        files: false,
+        apps: false,
         ..Pick::default()
     }
 }
