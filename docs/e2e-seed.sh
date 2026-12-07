@@ -9,14 +9,17 @@
 # Right after boot neither shared storage nor the system's contacts are ready: files written
 # then land in a stand-in folder that the real storage later covers. Wait for both.
 ready() {
-  grep -q ' /storage/emulated ' /proc/mounts && touch /sdcard/.e2e-ready 2>/dev/null &&
-    ! content query --uri content://com.android.contacts/raw_contacts --projection _id 2>&1 | grep -q 'Could not find provider'
+  grep ' /storage/emulated ' /proc/mounts | grep -qv tmpfs || return 1
+  touch /sdcard/.e2e-ready 2>/dev/null || return 1
+  # Early on the content tool itself can abort, or find no contacts provider.
+  { out=$(content query --uri content://com.android.contacts/raw_contacts --projection _id 2>&1); } 2>/dev/null || return 1
+  case $out in *"Could not find provider"*) return 1 ;; esac
 }
 n=0
 until ready; do
   n=$((n + 1))
-  if [ $n -gt 120 ]; then
-    echo "The phone was not ready after two minutes. Its storage:"
+  if [ $n -gt 180 ]; then
+    echo "The phone was not ready after three minutes. Its storage:"
     grep /storage /proc/mounts
     exit 1
   fi

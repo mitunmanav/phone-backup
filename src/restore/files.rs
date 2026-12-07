@@ -2102,6 +2102,12 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn restored_sd_photos_appear_in_media_store() {
             let device = AdbDevice::new(serial());
+            // Before Android 10 a phone cannot be asked to scan a storage; a restore there says
+            // to restart the phone instead.
+            let sdk = device.shell("getprop ro.build.version.sdk").unwrap();
+            if sdk.trim().parse::<u32>().is_ok_and(|sdk| sdk < 29) {
+                return;
+            }
             let names = storage_names(&device.shell(STORAGES).unwrap()).unwrap();
             let card = names
                 .iter()
