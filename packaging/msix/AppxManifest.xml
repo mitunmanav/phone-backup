@@ -9,7 +9,7 @@
   <Identity Name="{{NAME}}" Publisher="{{PUBLISHER}}" Version="{{VERSION}}" ProcessorArchitecture="x64"/>
 
   <Properties>
-    <DisplayName>Phone Backup</DisplayName>
+    <DisplayName>phone-backup</DisplayName>
     <PublisherDisplayName>{{PUBLISHER_DISPLAY}}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -25,7 +25,7 @@
   <Applications>
     <Application Id="App" Executable="phone-backup.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="Phone Backup"
+        DisplayName="phone-backup"
         Description="Back up an Android phone to this PC over USB, Wi-Fi or MTP."
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
