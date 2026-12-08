@@ -16,6 +16,12 @@ Back up, restore and move your Android phone on Windows. Your backup is a plain 
     <img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1318826&theme=light" width="250" height="54" alt="Phone Backup on Product Hunt">
   </picture>
 </a>
+<a href="https://apps.microsoft.com/detail/9P7VJDB8QS36?mode=direct">
+  <picture>
+    <source srcset="https://get.microsoft.com/images/en-us%20light.svg" media="(prefers-color-scheme: dark)">
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" height="54" alt="Get it from Microsoft">
+  </picture>
+</a>
 
 <picture>
   <source srcset="docs/app-dark.png" media="(prefers-color-scheme: dark)">
