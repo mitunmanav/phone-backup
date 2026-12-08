@@ -1704,6 +1704,21 @@ mod tests {
             assert_eq!(list, shell(&serial(), contacts));
         }
 
+        /// The files under files/E2E that the backup's report lists as copied by its latest run,
+        /// with `/` between folders.
+        fn copied_in_e2e(root: &Path) -> Vec<String> {
+            let report = fs::read_to_string(root.join(REPORT)).unwrap();
+            let Some((_, list)) = report.split_once("\nCopied (") else {
+                return Vec::new();
+            };
+            list.lines()
+                .skip(1)
+                .take_while(|l| !l.trim().is_empty())
+                .map(|l| l.replace('\\', "/"))
+                .filter(|l| l.starts_with("files/E2E/"))
+                .collect()
+        }
+
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn backs_up_and_restores_the_seeded_files() {
@@ -1849,21 +1864,12 @@ mod tests {
             assert_eq!(held.len(), part.files);
             assert!(part.root.join("files/E2E/Docs/a_b.txt").exists());
 
-            // The emulator itself may add a file of its own between the two backups; only that
-            // may be copied again.
-            let listed = |sizes: Vec<(String, u64)>| -> BTreeSet<String> {
-                sizes.into_iter().map(|(p, _)| p).collect()
-            };
-            let had = listed(sizes.clone());
+            // The emulator adds and removes files and app updates of its own between backups, so
+            // totals move by themselves: only the seeded E2E files are checked, by name, from the
+            // report's list of what each backup copied. Unchanged, none is copied again.
             let again = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
-            let new: Vec<String> = listed(read_sizes(&serial).unwrap().0)
-                .difference(&had)
-                .cloned()
-                .collect();
-            println!("new on the phone since the first backup: {new:?}");
-            assert!(!new.iter().any(|p| p.starts_with("E2E/")), "{new:?}");
             assert!(again.errors.is_empty(), "{:?}", again.errors);
-            assert_eq!(again.copied, again.files - first.files, "{new:?}");
+            assert_eq!(copied_in_e2e(&again.root), Vec::<String>::new());
             let sums_now = fs::read_to_string(first.root.join(CHECKSUMS)).unwrap();
             assert!(
                 sums.lines().all(|l| sums_now.lines().any(|n| n == l)),
@@ -1875,9 +1881,8 @@ mod tests {
             // A file that changed on the phone replaces the old copy whole.
             shell(&serial, "echo changed > /sdcard/E2E/Docs/-dash.txt");
             let changed = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
-            // As above, a file the emulator added since may be copied too.
-            let added = changed.files - again.files;
-            assert_eq!((changed.copied, changed.errors.len()), (1 + added, 0));
+            assert!(changed.errors.is_empty(), "{:?}", changed.errors);
+            assert_eq!(copied_in_e2e(&changed.root), ["files/E2E/Docs/-dash.txt"]);
             assert_eq!(
                 fs::read_to_string(e2e.join("Docs/-dash.txt")).unwrap(),
                 "changed\n"

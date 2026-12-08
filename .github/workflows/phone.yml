@@ -66,6 +66,27 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      # Downloaded here first, and again when a download arrives broken (one did: "Error reading
+      # Zip content", and the emulator never started), so the step below finds both whole.
+      # sdkmanager writes a package's package.xml only once it is fully installed.
+      - name: Download emulator and Android image
+        env:
+          IMAGE: system-images;android-${{ matrix.api-level }};google_apis;${{ matrix.arch }}
+          IMAGE_DIR: system-images/android-${{ matrix.api-level }}/google_apis/${{ matrix.arch }}
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          for try in 1 2 3 4 5; do
+            yes | "$sdk" --install emulator "$IMAGE" > sdk.txt 2>&1 || true
+            if [ -f "$ANDROID_HOME/$IMAGE_DIR/package.xml" ] && [ -f "$ANDROID_HOME/emulator/package.xml" ]; then
+              exit 0
+            fi
+            cat sdk.txt
+            echo "The download was broken; trying again."
+            rm -rf "${ANDROID_HOME:?}/$IMAGE_DIR"
+            sleep 15
+          done
+          exit 1
+
       # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
       # again if the phone's shell was cut off before the seed's last line (it can be, early on),
       # adds the emulator over TCP too, prints what its shell tools can do (they differ by

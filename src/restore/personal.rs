@@ -568,7 +568,9 @@ fn wait_if_paused(helper: &Helper) -> bool {
 /// The phone's messages app before the helper asked to take over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Previous {
-    /// The helper already was; it stays so.
+    /// The helper already was: an earlier restore was cut short (the app closed, the phone
+    /// was unplugged) before the user switched back. It has no inbox of its own, so the user
+    /// is still asked to switch back at the end, to "your messages app" as its name is lost.
     Helper,
     /// The phone had none.
     None,
@@ -588,6 +590,7 @@ fn take_sms_role(
     let role = helper.sms_role().ok_or(lost)?;
     if role.default {
         *previous = Some(Previous::Helper);
+        helper::HOLDS_MESSAGES_ROLE.store(true, Ordering::Relaxed);
         return Ok(());
     }
     *previous = Some(match role.name.as_str() {
@@ -620,10 +623,10 @@ fn take_sms_role(
     Err("Messages were not restored: the phone did not make Phone Backup Helper its messages app. Restore again and choose it when the phone asks.".into())
 }
 
-/// If the helper is the phone's messages app because this job made it so, opens the phone's
-/// default apps screen and waits for the user to choose another one again, even after a Stop.
-/// If they do not, the helper stays on the phone, since removing the messages app leaves some
-/// phones with none, and the returned note says so.
+/// If the helper is the phone's messages app (this job made it so, or an earlier restore that
+/// was cut short left it so), opens the phone's default apps screen and waits for the user to
+/// choose another one again, even after a Stop. If they do not, the helper stays on the phone,
+/// since removing the messages app leaves some phones with none, and the returned note says so.
 fn give_back_sms_role(
     helper: &mut Helper,
     phone: &str,
@@ -642,14 +645,7 @@ fn hand_back_sms_role(
     previous: &Previous,
     report: &dyn Fn(Msg),
 ) -> Option<String> {
-    let now = helper.sms_role();
-    if *previous == Previous::Helper || matches!(now, Some(ref r) if !r.default) {
-        return None;
-    }
-    let choose = match previous {
-        Previous::App(name) => name.as_str(),
-        _ => "your messages app",
-    };
+    let choose = switch_back_to(previous, helper.sms_role().as_ref())?;
     report(Msg::Status(format!(
         "On {phone}, choose {choose} as the messages app again."
     )));
@@ -667,6 +663,20 @@ fn hand_back_sms_role(
     Some(format!(
         "Phone Backup Helper is still the messages app on {phone}, so it stays there. In Settings, under Default apps, choose {choose} again; then you can uninstall Phone Backup Helper."
     ))
+}
+
+/// The messages app the user must choose again at the end of a restore, or None when the
+/// helper (`now`) is not the messages app any more. Also when it already was before this
+/// restore: a restore cut short left it so, and it must not stay. A phone that did not answer
+/// (`now` None) may still have the helper, so the user is asked all the same.
+fn switch_back_to<'a>(previous: &'a Previous, now: Option<&helper::SmsRole>) -> Option<&'a str> {
+    if now.is_some_and(|r| !r.default) {
+        return None;
+    }
+    Some(match previous {
+        Previous::App(name) => name.as_str(),
+        Previous::Helper | Previous::None => "your messages app",
+    })
 }
 
 #[cfg(test)]
@@ -692,6 +702,29 @@ mod tests {
             line("Contacts", 5, 0, 0, 0, Said::Done),
             "Contacts: added 0 of 5. 5 were already on the phone."
         );
+    }
+
+    #[test]
+    fn the_user_switches_back_even_when_an_earlier_restore_left_the_helper() {
+        let role = |default| helper::SmsRole {
+            default,
+            name: String::new(),
+            answer: String::new(),
+        };
+        let app = Previous::App("Messages".into());
+        // Left by a restore cut short: the helper must not stay the messages app.
+        assert_eq!(
+            switch_back_to(&Previous::Helper, Some(&role(true))),
+            Some("your messages app")
+        );
+        assert_eq!(switch_back_to(&app, Some(&role(true))), Some("Messages"));
+        assert_eq!(
+            switch_back_to(&Previous::None, None),
+            Some("your messages app")
+        );
+        // Already switched back: nothing to ask.
+        assert_eq!(switch_back_to(&Previous::Helper, Some(&role(false))), None);
+        assert_eq!(switch_back_to(&app, Some(&role(false))), None);
     }
 
     #[test]

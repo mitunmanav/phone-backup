@@ -386,7 +386,7 @@ fn attachment(
     };
     let mut clicked = false;
     let sealed = store::is_sealed(path);
-    let hint = if sealed { "Open" } else { "Show in folder" };
+    let hint = "Show in folder";
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
             .corner_radius(4)
@@ -398,7 +398,8 @@ fn attachment(
             .clicked();
     }
     clicked |= ui.link(name).on_hover_text(hint).clicked();
-    // A sealed file means nothing in Explorer, so a plain copy opens instead.
+    // A sealed file means nothing in Explorer, so a plain copy is made and shown instead, never
+    // opened: opening a file named "photo.bat" would run it.
     // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
     if clicked && sealed {
         static OPENING: AtomicBool = AtomicBool::new(false);
@@ -414,20 +415,25 @@ fn attachment(
                 }
                 let _opened = Opened;
                 if let Ok(copy) = store::open_copy(&path) {
-                    let _ = phone::explorer().arg(copy).spawn();
+                    show_in_folder(&copy);
                 }
             });
         }
     } else if clicked {
-        let mut explorer = phone::explorer();
-        // Explorer reads this argument itself and does not accept it quoted as a whole.
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::raw_arg(
-            &mut explorer,
-            format!("/select,\"{}\"", path.display()),
-        );
-        let _ = explorer.spawn();
+        show_in_folder(path);
     }
+}
+
+/// Opens the folder of `path` in Explorer with the file selected, without opening the file.
+fn show_in_folder(path: &Path) {
+    let mut explorer = phone::explorer();
+    // Explorer reads this argument itself and does not accept it quoted as a whole.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(
+        &mut explorer,
+        format!("/select,\"{}\"", path.display()),
+    );
+    let _ = explorer.spawn();
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.
