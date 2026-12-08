@@ -24,19 +24,22 @@ pub fn is_staging(name: &str) -> bool {
     lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
 }
 
-/// True for the name [`Staged`] gives a copy being written by process `pid`:
-/// `.phone-backup-<pid>-<n>.part`, and nothing else.
+/// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
+/// `.phone-backup-<pid>-<n>.part`, or the name `write_whole` gives it,
+/// `.phone-backup-write-<pid>-<n>.part`. None for any other name.
 fn staged_by(name: &str) -> Option<u32> {
     let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let middle = middle.strip_prefix("write-").unwrap_or(middle);
     let (pid, n) = middle.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (digits(pid) && digits(n)).then(|| pid.parse().ok())?
 }
 
-/// Removes the copies other runs left half written under `root`: files named as [`Staged`] names
-/// them, by another process. Only one window of the app runs at a time, so such a file was left
-/// by a run that was killed or crashed. Links are never followed, and other staging folders (a
-/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
+/// Removes the copies other runs left half written under `root`: files named as [`Staged`] or
+/// `write_whole` name them, by another process that is no longer running, so it was killed or
+/// crashed. A copy of a process still running is left alone. Links are never followed, and
+/// other staging folders (a pull or an unpack under way) are left alone. Returns the files that
+/// could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
     let me = std::process::id();
     let mut left = Vec::new();
@@ -49,7 +52,8 @@ pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
                 Ok(t)
                     if t.is_file()
-                        && staged_by(&name).is_some_and(|pid| pid != me)
+                        && staged_by(&name)
+                            .is_some_and(|pid| pid != me && !super::process_alive(pid))
                         && fs::remove_file(entry.path()).is_err() =>
                 {
                     left.push(entry.path());
@@ -214,6 +218,34 @@ mod tests {
         assert!(!at("files/DCIM/.phone-backup-999999-0.part").exists());
         assert!(kept.iter().all(|name| at(name).exists()));
         assert!(mine.path().exists());
+    }
+
+    #[test]
+    fn a_copy_of_a_process_still_running_stays_and_old_whole_writes_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // Another process that runs until its input closes.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = [
+            format!(".phone-backup-{}-0.part", other.id()),
+            format!(".phone-backup-write-{}-0.part", other.id()),
+        ];
+        let dead = ".phone-backup-write-999999-3.part";
+        for name in live.iter().map(String::as_str).chain([dead]) {
+            fs::write(at(name), "x").unwrap();
+        }
+
+        let left = remove_stale_staging(dir.path());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(live.iter().all(|name| at(name).exists()));
+        assert!(!at(dead).exists());
     }
 
     #[test]
