@@ -1,7 +1,7 @@
 // The Microsoft Store switch. Paste the app's Store ID below (Partner Center, Product identity,
 // "Store ID", such as 9NBLGGH4NNS1) and every Store button on the site appears and becomes the
 // main download. While it is empty, the Store buttons stay hidden and GitHub is the only download.
-const STORE_ID = "";
+const STORE_ID = "9P7VJDB8QS36";
 
 (() => {
   if (!STORE_ID) return;
