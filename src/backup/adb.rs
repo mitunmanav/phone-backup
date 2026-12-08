@@ -81,7 +81,8 @@ fn listing_command(root: &str) -> String {
 /// What `listing_command` printed, split into the listing and the names with a line break, the
 /// lines those names made taken out of the listing; None when it was cut short.
 fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
-    let (listed, rest) = out.split_once(NAMES)?;
+    // The marker comes after the listing, whose file names may hold its text too.
+    let (listed, rest) = out.rsplit_once(NAMES)?;
     let (names, _) = rest.rsplit_once(NAMES_END)?;
     let names = names
         .strip_prefix("\r\n")
@@ -1293,6 +1294,25 @@ mod tests {
             not_backed_up(&list.broken_names[0]),
             "/sdcard/odd⏎name.jpg was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
         );
+    }
+
+    #[test]
+    fn a_file_named_like_the_listings_marker_is_listed() {
+        let out = printed(
+            "5 1700000000 /sdcard/__pb_names_start.txt\n7 1700000000 /sdcard/b.jpg\n__pb_end=0\n",
+            "",
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(
+            list.rows,
+            [
+                (5, 1_700_000_000, "/sdcard/__pb_names_start.txt".to_string()),
+                (7, 1_700_000_000, "/sdcard/b.jpg".to_string())
+            ]
+        );
+        assert!(list.complete && list.broken_names.is_empty());
     }
 
     #[test]
