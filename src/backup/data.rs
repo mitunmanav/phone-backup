@@ -215,11 +215,12 @@ fn parts_text(list: &BTreeMap<u64, SavedPart>) -> String {
 const READ_END: &[u8] = b"\n__pb_read=0\n";
 
 /// The shell line that prints the bytes of picture message part `id`, then a line saying
-/// whether the phone printed an error. `content read` says nothing when it fails partway, and
-/// `exec-out` mixes its error text into the bytes, so the phone looks at that text itself.
+/// whether the phone printed an error or `content read` failed. `content read` says nothing
+/// when it fails partway, and `exec-out` mixes its error text into the bytes, so the phone
+/// looks at that text, and at its exit code (not 0 when it was killed), itself.
 fn read_part(id: u64) -> String {
     format!(
-        "{{ e=$(content read --uri content://mms/part/{id} 2>&1 >&3); }} 3>&1; case \"$e\" in *Exception*|*Error*) r=1;; *) r=0;; esac; printf '\\n__pb_read=%s\\n' $r"
+        "{{ e=$(content read --uri content://mms/part/{id} 2>&1 >&3); s=$?; }} 3>&1; case \"$e\" in *Exception*|*Error*) r=1;; *) r=$s;; esac; printf '\\n__pb_read=%s\\n' $r"
     )
 }
 
@@ -414,6 +415,28 @@ fn vcard_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::job::STOPPED;
+
+    /// Runs the read line on this computer's shell, with `content` printing half a file and
+    /// then ending with `code` and no error text, as when the phone kills it.
+    #[cfg(unix)]
+    #[test]
+    fn an_attachment_read_killed_with_no_error_text_is_not_saved() {
+        let run = |code: u8| {
+            let line = format!(
+                "content() {{ printf half; return {code}; }}; {}",
+                read_part(5)
+            );
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .output()
+                .unwrap()
+                .stdout
+        };
+
+        assert_eq!(split_trailer(&run(0)), Some(&b"half"[..]));
+        assert_eq!(split_trailer(&run(137)), None);
+    }
 
     #[test]
     fn writes_vcards() {

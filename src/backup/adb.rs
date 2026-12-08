@@ -980,15 +980,17 @@ const QUERIES: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// The start of the last line [`ended`] prints: `0` follows when the phone printed no error.
+/// The start of the last line [`ended`] prints: `0` follows when the phone printed no error
+/// and the query ended well.
 const DATA_END: &str = "__pb_end=";
 
-/// `query`, ending with a line that says whether the phone printed an error. `content` ends
-/// well even when its provider fails partway, and its error text never reaches this computer,
-/// so the phone looks at that text itself.
+/// `query`, ending with a line that says whether the phone printed an error or the query
+/// failed. `content` ends well even when its provider fails partway, and its error text never
+/// reaches this computer, so the phone looks at that text, and at the query's exit code (not
+/// 0 when it was killed), itself.
 pub(crate) fn ended(query: &str) -> String {
     format!(
-        "{{ e=$( {{ {query}; }} 2>&1 >&3 ); }} 3>&1; echo; case \"$e\" in *Exception*|*Error*) echo {DATA_END}1;; *) echo {DATA_END}0;; esac"
+        "{{ e=$( {{ {query}; }} 2>&1 >&3 ); s=$?; }} 3>&1; echo; case \"$e\" in *Exception*|*Error*) echo {DATA_END}1;; *) echo {DATA_END}$s;; esac"
     )
 }
 
@@ -1672,6 +1674,28 @@ mod tests {
         let said = "Row: 0 address=1, date=5, type=1, body=hi\n\n__pb_end=1\n";
 
         assert_eq!(complete(said), None);
+    }
+
+    /// Runs the query line on this computer's shell, with `content` printing a row and then
+    /// ending with `code` and no error text, as when the phone kills it.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_killed_with_no_error_text_is_not_saved() {
+        let run = |code: u8| {
+            let line = format!(
+                "content() {{ echo 'Row: 0 a=1'; return {code}; }}; {}",
+                ended("content query --uri content://sms")
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        assert_eq!(complete(&run(0)), Some("Row: 0 a=1\n"));
+        assert_eq!(complete(&run(137)), None);
     }
 
     #[test]
