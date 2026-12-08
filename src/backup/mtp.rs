@@ -10,12 +10,13 @@ use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
+use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
+use crate::words::size;
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageType};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -371,6 +372,10 @@ async fn walk(
                 if hold() {
                     return Err(STOPPED.into());
                 }
+                // The walk copies as it lists, so room is checked file by file.
+                if let Some(full) = no_room(&local, obj.size, free_on(root)) {
+                    return Err(full);
+                }
                 let got = download(
                     storage,
                     obj.handle,
@@ -467,7 +472,7 @@ async fn download(
                 return Err(Fail::Stopped);
             }
             let chunk = chunk?;
-            got += chunk.len() as u64;
+            got = counted(got, chunk.len(), size)?;
             out.write_all(&chunk)?;
         }
         out.flush()?;
@@ -510,6 +515,31 @@ async fn download(
         return Err(e.into());
     }
     Ok(true)
+}
+
+/// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
+/// A phone that sends more than it listed is stopped before the extra is written.
+fn counted(got: u64, chunk: usize, size: u64) -> Result<u64, Fail> {
+    let got = got + chunk as u64;
+    if got > size {
+        return Err(Fail::Other(format!(
+            "sent more than the {size} bytes the phone listed"
+        )));
+    }
+    Ok(got)
+}
+
+/// Why `local`, `needed` bytes long, is not downloaded: the computer's drive has `free` bytes,
+/// too few to leave the room the USB-debugging backup keeps. None when it fits or the drive does
+/// not say.
+fn no_room(local: &Path, needed: u64, free: Option<u64>) -> Option<String> {
+    let free = free.filter(|_| !fits(needed, free))?;
+    Some(format!(
+        "Not enough space on this computer: {} needs {}, but only {} is free. Free up space or choose another folder, then back up again. The files copied so far are kept.",
+        local.display(),
+        size(needed),
+        size(free)
+    ))
 }
 
 /// True when a file's size and phone time after its download are those the walk listed. A
@@ -885,6 +915,31 @@ mod tests {
 
         assert_eq!(main_storage(&types), 0);
         assert_eq!(main_storage(&[]), 0);
+    }
+
+    #[test]
+    fn a_file_that_would_fill_the_drive_stops_the_backup() {
+        let file = Path::new(r"D:\Backups\files\DCIM\video.mp4");
+
+        let full = no_room(file, 5_000_000_000, Some(1_000_000_000)).unwrap();
+
+        assert!(
+            full.starts_with("Not enough space on this computer"),
+            "{full}"
+        );
+        assert!(full.contains("video.mp4"), "{full}");
+        // Room left, or a drive that does not say: the download goes ahead.
+        assert_eq!(no_room(file, 5_000, Some(1_000_000_000)), None);
+        assert_eq!(no_room(file, 5_000_000_000, None), None);
+    }
+
+    #[test]
+    fn a_download_longer_than_its_size_stops() {
+        let got = counted(0, 6, 10).ok().unwrap();
+        let whole = counted(got, 4, 10).ok().unwrap();
+
+        assert_eq!(whole, 10);
+        assert!(matches!(counted(whole, 1, 10), Err(Fail::Other(_))));
     }
 
     #[test]

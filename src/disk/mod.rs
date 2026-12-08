@@ -83,6 +83,16 @@ pub fn is_fat(_: &Path) -> bool {
     false
 }
 
+/// Room a backup leaves free on the computer's drive, so Windows itself is not left with a full
+/// disk.
+pub const SPARE: u64 = 200_000_000;
+
+/// True when `needed` more bytes can be written and still leave `SPARE` free. A drive that did
+/// not say how much is `free` is not refused.
+pub fn fits(needed: u64, free: Option<u64>) -> bool {
+    free.is_none_or(|free| needed.saturating_add(SPARE) <= free)
+}
+
 /// Free room for `path`, which may not exist yet: the nearest folder that does answers for it.
 pub fn free_on(path: &Path) -> Option<u64> {
     path.ancestors().find_map(free_space)
@@ -295,6 +305,15 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_fits_only_with_room_to_spare() {
+        assert!(fits(1_000, Some(SPARE + 1_000)));
+        assert!(!fits(1_001, Some(SPARE + 1_000)));
+        assert!(!fits(1, Some(0)));
+        // A drive that does not say how much is free is not refused.
+        assert!(fits(u64::MAX, None));
+    }
 
     #[test]
     fn makes_windows_safe_names() {

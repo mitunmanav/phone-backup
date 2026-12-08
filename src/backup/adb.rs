@@ -10,7 +10,9 @@ use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk, kind};
-use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole};
+use crate::disk::{
+    fits, free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole,
+};
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
@@ -484,15 +486,14 @@ pub fn adb_backup_run(
     };
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
-    if let Some(free) = free_space(dest) {
-        // 200 MB spare so Windows itself is not left with a full disk.
-        if needed + 200_000_000 > free {
-            return Err(format!(
-                "Not enough space on this computer: the backup needs {} more, but only {} is free. Free up space or choose another folder.",
-                size(needed),
-                size(free)
-            ));
-        }
+    if let Some(free) = free_space(dest)
+        && !fits(needed, Some(free))
+    {
+        return Err(format!(
+            "Not enough space on this computer: the backup needs {} more, but only {} is free. Free up space or choose another folder.",
+            size(needed),
+            size(free)
+        ));
     }
     let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
     let copy = copy_files(
