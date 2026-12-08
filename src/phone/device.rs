@@ -3,8 +3,8 @@
 
 use crate::job::{STOPPED, stopped};
 use crate::phone::adb::{
-    DISCONNECTED, LINE, adb, batches, connected, interrupted, logged, phone_id, run, sh_quote,
-    shell,
+    DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
+    run_said, sh_quote, shell,
 };
 use crate::phone::helper::{self, Helper};
 use std::path::{Path, PathBuf};
@@ -77,9 +77,9 @@ pub trait Device: Send + Sync {
 
     /// Installs the helper app, starts it and connects to it, for contacts, calls, calendar and
     /// messages. Dropping the returned `Helper` removes the app again. Err says why it did not
-    /// start, in words for the user.
-    fn helper(&self) -> Result<Helper, String> {
-        helper::start(self.serial())
+    /// start, in words for the user. `say` hears each step, in words for the user.
+    fn helper(&self, say: &dyn Fn(&str)) -> Result<Helper, String> {
+        helper::start(self.serial(), say)
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several
@@ -92,7 +92,8 @@ pub trait Device: Send + Sync {
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String>;
 
     /// Installs one app from its installer files (base and splits). Never replaces an app that
-    /// is already there. Err with what the phone said when it did not install.
+    /// is already there. Err with what the phone said when it did not install (see
+    /// `helper::refused_why` for it in words for the user).
     fn install(&self, apks: &[PathBuf]) -> Result<(), String>;
 
     /// True while the phone is still there.
@@ -184,7 +185,8 @@ impl Device for AdbDevice {
         // Without -r an app that is already there fails instead of being replaced.
         let mut c = adb();
         c.args(["-s", &self.serial, "install-multiple"]).args(apks);
-        let said = String::from_utf8_lossy(&run(c)).into_owned();
+        // With the error output: adb says there why the phone refused the app.
+        let said = run_said(c).ok_or_else(|| NO_ADB.to_string())?;
         if said.contains("Success") {
             Ok(())
         } else {

@@ -998,9 +998,8 @@ fn save_personal(
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
-    status("Starting the helper on the phone. Allow it if the phone asks…");
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
-    let (helper, why) = match phone.helper() {
+    let (helper, why) = match phone.helper(&status) {
         Ok(helper) => (Some(helper), None),
         Err(why) => (None, Some(why)),
     };
@@ -1055,6 +1054,10 @@ fn save_personal(
         }
         out.saved.push((label, saved));
     }
+    if helper.is_some() {
+        status(helper::REMOVING);
+    }
+    drop(helper);
     out
 }
 

@@ -20,6 +20,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
 import java.io.Reader
+import java.net.BindException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -72,18 +73,29 @@ class BridgeService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Phone Backup is connected to your computer")
             .build()
     }
 
+    /** Where the PC reads why the helper is not listening; it asks only when hello gets no answer. */
+    private fun stateFile() = getExternalFilesDir(null)?.let { File(it, "state") }
+
     private fun serve() {
+        // A note from an earlier start must not explain this one.
+        stateFile()?.delete()
         try {
             ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { server ->
                 // Nothing else stops the service if the PC disappears.
                 server.soTimeout = IDLE_MS
                 var open = true
                 while (open) open = server.accept().use { handle(it) }
+            }
+        } catch (_: BindException) {
+            // Another app holds the port. Without this note the PC could only say "unlock the phone".
+            try {
+                stateFile()?.writeText("port_in_use\n")
+            } catch (_: IOException) {
             }
         } catch (_: IOException) {
             // A timeout or a dropped connection: the PC starts the service again if it still needs it.

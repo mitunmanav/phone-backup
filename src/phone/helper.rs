@@ -7,7 +7,7 @@
 
 use crate::job::stopped;
 use crate::password::{crypt, hex};
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, shell};
+use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, shell};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -152,16 +152,27 @@ impl Drop for Installed {
     }
 }
 
-/// Installs the helper, starts it and connects to it.
-pub fn start(serial: &str) -> Result<Helper, String> {
-    start_with(serial, &token(), &token())
+/// What the user sees while the helper installs: the phone may show a screen that waits for
+/// them. A first line, then a second one under it (see `running_words` in the app).
+pub const INSTALLING: &str = "Installing Phone Backup Helper on the phone…\nIf the phone asks, tap Install (on some phones: Install anyway). It is removed again at the end.";
+pub const STARTING: &str = "Starting Phone Backup Helper on the phone…\nKeep the phone unlocked.";
+pub const REMOVING: &str = "Removing Phone Backup Helper from the phone…";
+
+/// Installs the helper, starts it and connects to it. `say` hears each step for the user.
+pub fn start(serial: &str, say: &dyn Fn(&str)) -> Result<Helper, String> {
+    start_with(serial, &token(), &token(), say)
 }
 
 /// `start` with the `token` the helper checks and the `proof` it echoes back; only the helper
 /// gets the proof, so an app that took its port first cannot echo it.
-fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> {
+fn start_with(
+    serial: &str,
+    token: &str,
+    proof: &str,
+    say: &dyn Fn(&str),
+) -> Result<Helper, String> {
     if APK.is_empty() {
-        return Err("This copy of the app was built without its phone helper.".into());
+        return Err(NO_HELPER.into());
     }
     let mut installed = Installed {
         serial: serial.to_string(),
@@ -175,21 +186,24 @@ fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> 
     }
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{token}.apk"));
     fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
-    // Not cut short by Stop: an install takes seconds, and its error words are needed.
-    let out = logged(adb().args(["-s", serial, "install", "-r", "-g"]).arg(&file));
+    say(INSTALLING);
+    // No time limit: the phone may wait for the user to confirm the install, or run a Play
+    // Protect check first. Stop or an unplug still end it.
+    let mut install = adb();
+    install
+        .args(["-s", serial, "install", "-r", "-g"])
+        .arg(&file);
+    let said = run_said(install);
     let _ = fs::remove_file(&file);
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
     }
-    let said = out
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
-        })
-        .map_err(|_| NO_ADB.to_string())?;
+    let said = said.ok_or_else(|| NO_ADB.to_string())?;
     if !said.contains("Success") {
         return Err(install_error(&said));
     }
 
+    say(STARTING);
     let sdk = shell(serial, "getprop ro.build.version.sdk");
     let am = match sdk.trim().parse::<u32>() {
         Ok(26..) => "start-foreground-service",
@@ -197,18 +211,80 @@ fn start_with(serial: &str, token: &str, proof: &str) -> Result<Helper, String> 
     };
     let start =
         format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
-    let _ = logged(adb().args(["-s", serial, "shell", &start]));
+    let started = logged(adb().args(["-s", serial, "shell", &start]));
+    if let Some(e) = interrupted(serial) {
+        return Err(e.into());
+    }
+    // `am` says "Error: ..." on its output when the phone refused to start the service.
+    if let Some(words) = started.as_ref().ok().and_then(|o| {
+        let said =
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        start_refused(&said)
+    }) {
+        return Err(format!(
+            "The phone would not start Phone Backup Helper ({words}). Restart the phone, then try again."
+        ));
+    }
 
     let forward = format!("tcp:{PORT}");
     let out = logged(adb().args(["-s", serial, "forward", "tcp:0", &forward]))
-        .map_err(|_| NO_ADB.to_string())?;
+        .map_err(|_| NO_FORWARD.to_string())?;
     installed.port = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse()
-        .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
-    let mut helper = Helper::connect(installed.port, token, proof)?;
+        .map_err(|_| NO_FORWARD.to_string())?;
+    let mut helper = match Helper::connect(installed.port, token, proof) {
+        Ok(helper) => helper,
+        Err(e) if e == SILENT => return Err(silent_why(serial)),
+        Err(e) => return Err(e),
+    };
     helper.installed = Some(installed);
     Ok(helper)
+}
+
+const NO_HELPER: &str = "This copy of Phone Backup was built without its phone helper, so contacts, calls, messages and calendar cannot be read. Get Phone Backup from the Microsoft Store or GitHub.";
+
+const NO_FORWARD: &str = "adb could not open a connection to the phone. Try again.";
+
+/// What `hello` says when nothing answered. `start_with` then asks the phone why.
+const SILENT: &str =
+    "The helper app on the phone did not answer. Unlock the phone, then try again.";
+
+/// The words of `am`'s "Error: ..." line, when it printed one.
+fn start_refused(said: &str) -> Option<String> {
+    said.lines()
+        .find_map(|l| l.trim().strip_prefix("Error:"))
+        .map(|w| w.trim().trim_end_matches('.').to_string())
+}
+
+/// Where the helper writes why it could not listen (see `BridgeService.serve`).
+fn state_file() -> String {
+    format!("/sdcard/Android/data/{PACKAGE}/files/state")
+}
+
+/// Why the helper did not answer, asked of the phone: the helper's own note that another app
+/// holds its port, or the helper no longer running. The plain "did not answer" otherwise.
+fn silent_why(serial: &str) -> String {
+    let ask = format!(
+        "cat {} 2>/dev/null; echo; pidof {PACKAGE} >/dev/null; echo __pb_end=$?",
+        state_file()
+    );
+    let said = logged(adb().args(["-s", serial, "shell", &ask]))
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    silent_words(&said).into()
+}
+
+/// `silent_why` from what the phone printed.
+fn silent_words(said: &str) -> &'static str {
+    if said.contains("port_in_use") {
+        "Another app on the phone is using the connection Phone Backup Helper needs. Restart the phone, then try again."
+    } else if said.lines().any(|l| l.trim() == "__pb_end=1") {
+        // pidof found no helper running (exit 1); a phone without pidof says 127.
+        "The phone closed Phone Backup Helper before it could answer. Turn off battery saver, keep the phone unlocked, then try again."
+    } else {
+        SILENT
+    }
 }
 
 impl Helper {
@@ -238,7 +314,35 @@ fn install_error(said: &str) -> String {
     } else if said.contains("INSUFFICIENT_STORAGE") {
         "The phone is too full to take the helper app. Free up some space on the phone, then try again.".into()
     } else {
-        "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into()
+        "The phone refused the helper app. Tap Install when the phone asks. On some phones, first turn on \"Install via USB\" in Developer options, then try again.".into()
+    }
+}
+
+/// Why the phone refused to install an app, from adb's words, for the restore's list of apps
+/// that did not install.
+pub(crate) fn refused_why(said: &str) -> &'static str {
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    if has(&["INSUFFICIENT_STORAGE"]) {
+        "the phone is too full"
+    } else if has(&["OLDER_SDK", "requires newer sdk"]) {
+        "it needs a newer Android"
+    } else if has(&["NO_MATCHING_ABIS", "CPU_ABI"]) {
+        "it is made for a different kind of phone"
+    } else if has(&["VERSION_DOWNGRADE"]) {
+        "a newer version is already on the phone"
+    } else if has(&["UPDATE_INCOMPATIBLE"]) {
+        "a different copy of it is already on the phone"
+    } else if has(&["MISSING_SPLIT", "INVALID_APK", "PARSE_FAILED"]) {
+        "its installer files in the backup are incomplete"
+    } else if has(&[
+        "USER_RESTRICTED",
+        "canceled",
+        "ABORTED",
+        "VERIFICATION_FAILURE",
+    ]) {
+        "the phone blocked it: tap Install when the phone asks, or turn on \"Install via USB\" in Developer options"
+    } else {
+        "the phone refused it"
     }
 }
 
@@ -272,7 +376,7 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     if stopped() {
         return Err(crate::job::STOPPED.into());
     }
-    Err("The helper app on the phone did not answer. Unlock the phone, then try again.".into())
+    Err(SILENT.into())
 }
 
 /// Whether the helper is the phone's messages app; None when the phone did not answer.
@@ -824,6 +928,49 @@ mod tests {
     }
 
     #[test]
+    fn app_install_refusals_name_the_reason() {
+        let why = |s| refused_why(s);
+        assert_eq!(
+            why("adb: failed to finalize session\nFailure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"),
+            "the phone is too full"
+        );
+        assert_eq!(
+            why("Failure [INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #34]"),
+            "it needs a newer Android"
+        );
+        assert_eq!(
+            why("Failure [INSTALL_FAILED_NO_MATCHING_ABIS: ...]"),
+            "it is made for a different kind of phone"
+        );
+        assert!(
+            why("Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]")
+                .contains("Install via USB")
+        );
+        assert_eq!(why("something new"), "the phone refused it");
+    }
+
+    #[test]
+    fn a_service_the_phone_would_not_start_is_said() {
+        assert_eq!(
+            start_refused("Starting service: Intent { cmp=x/.BridgeService }\n"),
+            None
+        );
+        assert_eq!(
+            start_refused("Error: Not found; no service started.\n").as_deref(),
+            Some("Not found; no service started")
+        );
+    }
+
+    #[test]
+    fn a_silent_helper_says_why_when_the_phone_knows() {
+        assert!(silent_words("port_in_use\n__pb_end=0\n").starts_with("Another app"));
+        assert!(silent_words("\n__pb_end=1\n").contains("battery saver"));
+        // A phone without pidof, or one that did not answer, keeps the plain words.
+        assert_eq!(silent_words("\n__pb_end=127\n"), SILENT);
+        assert_eq!(silent_words(""), SILENT);
+    }
+
+    #[test]
     fn tokens_are_128_bits_of_hex() {
         let t = token();
         assert_eq!(t.len(), 32);
@@ -1031,7 +1178,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
             let (token, proof) = (token(), token());
-            let Helper { conn, installed } = start_with(&serial, &token, &proof).unwrap();
+            let Helper { conn, installed } = start_with(&serial, &token, &proof, &|_| {}).unwrap();
             let installed = installed.expect("start_with installs the helper");
             let port = installed.port;
             assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
@@ -1083,7 +1230,7 @@ mod tests {
         fn a_disabled_calendar_provider_is_an_error_not_an_empty_calendar() {
             let serial = serial();
             let calendar = "com.android.providers.calendar";
-            let helper = start(&serial).unwrap();
+            let helper = start(&serial, &|_| {}).unwrap();
             shell(&serial, &format!("pm disable-user --user 0 {calendar}"));
 
             let listed = helper.items("calendar");
@@ -1101,7 +1248,10 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
             );
-            let items = start(&serial).unwrap().read("contacts.txt").unwrap();
+            let items = start(&serial, &|_| {})
+                .unwrap()
+                .read("contacts.txt")
+                .unwrap();
             let text = text_rows(&items, kind_of("contacts.txt").unwrap().1);
             assert!(!crate::export::people(&old).is_empty());
             // The two methods may list a contact's fields in a different order.
@@ -1126,7 +1276,7 @@ mod tests {
                 &serial,
                 "content query --uri content://sms --projection address:date:type:body",
             );
-            let items = start(&serial).unwrap().read("sms.txt").unwrap();
+            let items = start(&serial, &|_| {}).unwrap().read("sms.txt").unwrap();
             let text = text_rows(&items, kind_of("sms.txt").unwrap().1);
             let keys = ["address", "date", "type", "body"];
             let old_rows = crate::export::rows(&old, &keys);
@@ -1151,7 +1301,10 @@ mod tests {
                 &serial,
                 "content query --uri content://call_log/calls --projection number:name:date:duration:type",
             );
-            let items = start(&serial).unwrap().read("call_log.txt").unwrap();
+            let items = start(&serial, &|_| {})
+                .unwrap()
+                .read("call_log.txt")
+                .unwrap();
             let text = text_rows(&items, kind_of("call_log.txt").unwrap().1);
             let sorted = |rows: &str| {
                 let mut calls =
@@ -1176,7 +1329,10 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
             );
-            let items = start(&serial).unwrap().read("calendar.txt").unwrap();
+            let items = start(&serial, &|_| {})
+                .unwrap()
+                .read("calendar.txt")
+                .unwrap();
             let text = text_rows(&items, kind_of("calendar.txt").unwrap().1);
             let sorted = |rows: &str| {
                 let keys = [

@@ -39,6 +39,24 @@ pub(crate) struct Cord<'a> {
     pub(crate) coil: Option<Rect>,
 }
 
+/// Under "Ready to back up" while contacts and messages are picked.
+const HELPER_NOTE: &str =
+    "For contacts and messages, a helper app goes on the phone and is removed after";
+
+/// The two lines a running job shows: its step, and under it the step's own second line (one
+/// after a line break, such as what to tap on the phone), else the file being copied, else a
+/// reminder.
+pub(crate) fn running_words(status: &str, now: &str) -> (String, String) {
+    if let Some((title, note)) = status.split_once('\n') {
+        return (title.to_string(), note.to_string());
+    }
+    let note = match now.rsplit(['/', '\\']).next() {
+        Some(file) if !file.is_empty() => file.to_string(),
+        _ => "Keep the phone plugged in and unlocked.".into(),
+    };
+    (status.to_string(), note)
+}
+
 /// Files that could not be copied, what the phone refused to give, and what else went wrong.
 pub(crate) fn problems(done: &[Summary]) -> usize {
     done.iter()
@@ -764,16 +782,16 @@ impl App {
                 _ => format!("About {}", size(bytes)),
             }
         });
+        // Said before the phone shows its install screen, so the user expects it.
+        let needs = match (needs, !mtp_only && self.pick.data) {
+            (needs, false) => needs,
+            (None, true) => Some(HELPER_NOTE.into()),
+            (Some(n), true) => Some(format!("{n}. {HELPER_NOTE}")),
+        };
         let report_saved =
             matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
-            Phase::Running => (
-                self.status.clone(),
-                match self.now.rsplit(['/', '\\']).next() {
-                    Some(file) if !file.is_empty() => file.to_string(),
-                    _ => "Keep the phone plugged in and unlocked.".into(),
-                },
-            ),
+            Phase::Running => running_words(&self.status, &self.now),
             Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
             Phase::Stopped => (
@@ -1424,6 +1442,21 @@ mod tests {
     fn a_finished_reading_is_kept_even_when_the_phone_is_empty() {
         let empty = (Vec::new(), 0);
         assert_eq!(sizes_reading(true, Ok(empty.clone())), Ok(empty));
+    }
+
+    #[test]
+    fn a_step_with_a_second_line_shows_it_under_the_first() {
+        let (title, note) = running_words(phone_backup::phone::HELPER_INSTALLING, "x/a.jpg");
+        assert!(
+            title.starts_with("Installing Phone Backup Helper"),
+            "{title}"
+        );
+        assert!(note.contains("tap Install"), "{note}");
+        let (title, note) = running_words("Copying 3 of 9 files…", "DCIM/a.jpg");
+        assert_eq!(
+            (title.as_str(), note.as_str()),
+            ("Copying 3 of 9 files…", "a.jpg")
+        );
     }
 
     #[test]

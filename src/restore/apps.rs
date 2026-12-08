@@ -7,6 +7,7 @@ use crate::disk::walk;
 use crate::job::{LOCKED, Msg, hold};
 use crate::password::locked;
 use crate::phone::Device;
+use crate::phone::helper::refused_why;
 use crate::store::{is_sealed, plain_path, plain_size, read_text, root_of, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
@@ -270,16 +271,17 @@ pub fn restore_apps(
             })
             .collect::<Result<_, _>>()
             .unwrap_or_default();
-        let installed = !opened.is_empty() && device.install(&opened).is_ok();
+        let installed = match opened.is_empty() {
+            true => Err("its installer files could not be opened on this computer"),
+            false => device.install(&opened).map_err(|said| refused_why(&said)),
+        };
         if let Some(dir) = into {
             let _ = fs::remove_dir_all(dir);
         }
-        if installed {
-            done += 1;
-        } else if !device.connected() {
-            return Err(DISCONNECTED_APPS.into());
-        } else {
-            failed.push(pkg.clone());
+        match installed {
+            Ok(()) => done += 1,
+            Err(_) if !device.connected() => return Err(DISCONNECTED_APPS.into()),
+            Err(why) => failed.push(format!("{pkg} ({why})")),
         }
     }
     let already = total - packages.len() - left_out;
@@ -291,10 +293,7 @@ pub fn restore_apps(
         were(already)
     );
     if !failed.is_empty() {
-        msg += &format!(
-            " Could not install: {}. The phone may block apps from unknown sources or need a newer Android.",
-            failed.join(", ")
-        );
+        msg += &format!(" Could not install: {}.", failed.join(", "));
     }
     for line in unfit_said {
         msg += " ";

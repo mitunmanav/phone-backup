@@ -20,7 +20,19 @@ pub fn wifi(args: &[&str]) -> Result<String, String> {
             "The phone did not answer in time. Check that both are on the same Wi-Fi, then try again."
                 .into(),
         ),
-        Err(_) => Err(NO_ADB.into()),
+        Err(e) => Err(start_error(adb_installed(), &e)),
+    }
+}
+
+/// Why adb could not be run: missing, or there and refused to start (such as blocked by
+/// antivirus), with Windows' words.
+fn start_error(installed: bool, e: &std::io::Error) -> String {
+    if installed {
+        format!(
+            "adb on this computer could not be started ({e}). Restart the computer, or check that antivirus does not block adb, then try again."
+        )
+    } else {
+        NO_ADB.into()
     }
 }
 
@@ -132,6 +144,14 @@ pub fn wifi_result(cmd: &str, out: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adb_that_is_there_but_will_not_start_is_not_called_missing() {
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(start_error(false, &e), NO_ADB);
+        let blocked = start_error(true, &e);
+        assert!(blocked.contains("could not be started"), "{blocked}");
+    }
 
     #[test]
     fn reads_adb_wifi_output() {

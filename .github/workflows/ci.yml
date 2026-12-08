@@ -19,6 +19,9 @@ jobs:
   checks:
     name: Windows checks
     runs-on: windows-latest
+    env:
+      # The helper is built first here: build.rs fails rather than build without it.
+      PB_REQUIRE_HELPER: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +115,7 @@ jobs:
 
       - name: Build Store package
         shell: powershell
-        run: packaging\msix\build.ps1
+        run: packaging\msix\build.ps1 -AllowNoHelper
 
       # Runners are administrators, which the script needs.
       - name: Install and start the package

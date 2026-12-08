@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark in one colour for the status bar, which shows only its shape. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <path
+        android:pathData="M196.1,46.8A106,106 0,1 0,233.9 120"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="28"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M206,124H256L231,84Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M85.9,76H136.1A17.9,17.9 0,0 1,154 93.9V201.1A17.9,17.9 0,0 1,136.1 219H85.9A17.9,17.9 0,0 1,68 201.1V93.9A17.9,17.9 0,0 1,85.9 76Z" />
+</vector>

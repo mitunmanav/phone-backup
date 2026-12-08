@@ -8,7 +8,9 @@ param(
     [string]$Name,
     [string]$Publisher,
     [string]$PublisherDisplay,
-    [string]$Out = 'dist'
+    [string]$Out = 'dist',
+    # Only for CI's package checks, which never reach a phone. A Store upload must carry the helper.
+    [switch]$AllowNoHelper
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +26,16 @@ $Exe = From-Root $Exe
 $Out = From-Root $Out
 if (-not (Test-Path $Exe -PathType Leaf)) {
     throw "No exe at $Exe. Build it first: cargo build --release"
+}
+
+# The phone helper is an APK (a zip) inside the exe; every APK holds classes.dex, and nothing
+# else in the exe names it. An exe built without Android tools has an empty helper instead.
+if (-not $AllowNoHelper) {
+    $bytes = [IO.File]::ReadAllBytes($Exe)
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $text.Contains('classes.dex')) {
+        throw "$Exe was built without its phone helper. Run build-helper.ps1 first, then cargo build --release."
+    }
 }
 
 $identity = Get-Content (Join-Path $here 'identity.json') -Raw | ConvertFrom-Json

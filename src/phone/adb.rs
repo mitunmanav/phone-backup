@@ -93,6 +93,18 @@ pub fn run(c: Command) -> Vec<u8> {
     run_logged(c, COPY)
 }
 
+/// Runs an adb command that may wait on the phone for as long as it takes, such as an install
+/// the phone asks the user to confirm first, and returns all it printed, its error output too:
+/// adb says why an install failed there. Ended on Stop and when the phone is gone, never for
+/// taking long. None when adb could not be started.
+pub(crate) fn run_said(mut c: Command) -> Option<String> {
+    let started = Instant::now();
+    let ran = run_with(&mut c, COPY);
+    log_adb(&c, ran.code, &ran.err, started);
+    ran.started
+        .then(|| String::from_utf8_lossy(&ran.out).into_owned() + &ran.err)
+}
+
 /// `run_with`, with the command in the debug log.
 fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
@@ -169,6 +181,8 @@ struct Ran {
     /// It was ended because it printed nothing for too long while the phone did not answer, or
     /// printed far too much, so what it printed is cut short.
     stalled: bool,
+    /// False when the command could not be started at all, such as adb missing.
+    started: bool,
 }
 
 /// How much of a command's error output is kept: its last words say why it failed.
@@ -255,6 +269,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
         code,
         err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
         stalled,
+        started: true,
     }
 }
 

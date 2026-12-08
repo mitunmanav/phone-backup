@@ -1,4 +1,4 @@
-use super::backup_tab::{Cord, Phase, finished_with};
+use super::backup_tab::{Cord, Phase, finished_with, running_words};
 
 /// The line under a finished restore's or transfer's title: where its `problems` are said. A
 /// report that could not be saved is never pointed to: the one there is an earlier one.
@@ -825,13 +825,7 @@ impl App {
             .fraction
             .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
         let (title, note): (String, String) = match phase {
-            Phase::Running => (
-                self.status.clone(),
-                match self.now.rsplit(['/', '\\']).next() {
-                    Some(file) if !file.is_empty() => file.to_string(),
-                    _ => "Keep the phone plugged in and unlocked.".into(),
-                },
-            ),
+            Phase::Running => running_words(&self.status, &self.now),
             _ if busy => (
                 match self.job {
                     Job::Verify => format!("Checking the backup…{percent}"),

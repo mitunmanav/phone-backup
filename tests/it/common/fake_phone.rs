@@ -534,7 +534,7 @@ impl Device for FakePhone {
         }
     }
 
-    fn helper(&self) -> Result<Helper, String> {
+    fn helper(&self, _say: &dyn Fn(&str)) -> Result<Helper, String> {
         if !self.helper || self.state().gone {
             return Err(
                 "The helper app on the phone did not answer. Unlock the phone, then try again."

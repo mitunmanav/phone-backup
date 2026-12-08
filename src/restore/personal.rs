@@ -206,10 +206,8 @@ pub(crate) fn restore_personal(
     if items.is_empty() {
         return Ok((said.join("\n"), failed_all));
     }
-    report(Msg::Status(
-        "Starting the helper on the phone. Allow it if the phone asks…".into(),
-    ));
-    let mut helper = match device.helper() {
+    let say = |s: &str| report(Msg::Status(s.into()));
+    let mut helper = match device.helper(&say) {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
         Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),

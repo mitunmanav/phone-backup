@@ -94,6 +94,9 @@ jobs:
 
       - name: Check, test and build
         if: steps.version.outputs.new == 'true'
+        env:
+          # build.rs fails rather than ship an exe without its phone helper.
+          PB_REQUIRE_HELPER: 1
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings

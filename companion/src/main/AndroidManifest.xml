@@ -26,6 +26,7 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
         android:label="Phone Backup Helper"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 

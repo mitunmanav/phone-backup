@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The same mark, shrunk to the middle 60% so no shape the phone crops the icon to cuts it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group
+        android:scaleX="0.6"
+        android:scaleY="0.6"
+        android:translateX="51.2"
+        android:translateY="51.2">
+        <path
+            android:pathData="M196.1,46.8A106,106 0,1 0,233.9 120"
+            android:strokeColor="#C97A44"
+            android:strokeWidth="28"
+            android:strokeLineCap="round" />
+        <path
+            android:fillColor="#A5531E"
+            android:pathData="M206,124H256L231,84Z" />
+        <path
+            android:fillColor="#C2652A"
+            android:fillAlpha="0.7"
+            android:pathData="M126,56H166A18,18 0,0 1,184 74V164A18,18 0,0 1,166 182H126A18,18 0,0 1,108 164V74A18,18 0,0 1,126 56Z" />
+        <path
+            android:fillColor="#232327"
+            android:pathData="M85.9,76H136.1A17.9,17.9 0,0 1,154 93.9V201.1A17.9,17.9 0,0 1,136.1 219H85.9A17.9,17.9 0,0 1,68 201.1V93.9A17.9,17.9 0,0 1,85.9 76Z" />
+        <path
+            android:fillColor="#F2C9A8"
+            android:pathData="M86.85,85H135.55A10.75,10.75 0,0 1,146.3 95.75V199.35A10.75,10.75 0,0 1,135.55 210.1H86.85A10.75,10.75 0,0 1,76.1 199.35V95.75A10.75,10.75 0,0 1,86.85 85Z" />
+    </group>
+</vector>
