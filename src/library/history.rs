@@ -490,6 +490,17 @@ pub fn rename_in_runs(
 /// the run's log.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 
+/// The details of the file at `path`, or None when there is no file there. Any other error is
+/// returned: a file whose details cannot be read is never taken for a missing one, or it would
+/// be replaced with no copy kept.
+fn existing(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Records one run while it happens. Each copy kept and each file added goes into the run's
 /// log on the drive as it happens; `run.json` is saved soon after the first change, then at
 /// most every [`SAVE_EVERY`], and once more when the run ends, so a stopped, failed, crashed or
@@ -596,9 +607,9 @@ impl Recorder {
     pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
         let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
-            return match fs::metadata(path) {
-                Ok(_) => fs::remove_file(path),
-                Err(_) => Ok(()),
+            return match existing(path)? {
+                Some(_) => fs::remove_file(path),
+                None => Ok(()),
             };
         };
         self.log_replaced(&kept);
@@ -614,7 +625,7 @@ impl Recorder {
         &self,
         path: &Path,
     ) -> std::io::Result<Option<(Replaced, PathBuf, fs::Metadata)>> {
-        let Ok(meta) = fs::metadata(path) else {
+        let Some(meta) = existing(path)? else {
             return Ok(None);
         };
         let key = rel(&self.root, path);
@@ -622,7 +633,7 @@ impl Recorder {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        if to.exists() {
+        if to.try_exists()? {
             return Ok(None);
         }
         let kept = Replaced {
@@ -1875,6 +1886,27 @@ mod tests {
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"
         );
+    }
+
+    /// A file whose details cannot be read is not taken for a missing one: keeping or moving it
+    /// fails, so nothing replaces it with no copy kept. (A name Windows refuses gives an error
+    /// other than "not found".)
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let unreadable = root.join("files/a*.txt");
+        assert_ne!(
+            fs::metadata(&unreadable).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let rec = Recorder::named(root, "r2", 2);
+        assert!(rec.keep_old(&unreadable).is_err());
+        assert!(rec.move_old(&unreadable).is_err());
+        rec.finish();
     }
 
     mod big {
