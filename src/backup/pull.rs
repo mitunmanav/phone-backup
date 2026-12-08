@@ -414,7 +414,9 @@ pub(crate) fn seal_into(
         crypt::encrypt(key, &mut r, &mut w)?;
         w.into_inner().map_err(|e| e.into_error())?;
     }
-    staged.file()?.set_modified(system_time(mtime))?;
+    if let Some(t) = system_time(mtime) {
+        staged.file()?.set_modified(t)?;
+    }
     Ok(staged)
 }
 
@@ -572,7 +574,7 @@ pub(crate) mod tests {
         staged.commit().unwrap();
         assert_eq!(
             fs::metadata(&sealed).unwrap().modified().unwrap(),
-            system_time(1_700_000_000)
+            system_time(1_700_000_000).unwrap()
         );
         let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");

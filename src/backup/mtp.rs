@@ -567,8 +567,8 @@ fn ready_copy(
             seal_into(staged.path(), local, key, phone_time.unwrap_or_else(now))
         }
         None => {
-            if let Some(t) = phone_time {
-                staged.file()?.set_modified(system_time(t))?;
+            if let Some(t) = phone_time.and_then(system_time) {
+                staged.file()?.set_modified(t)?;
             }
             Ok(staged)
         }
@@ -581,11 +581,13 @@ fn ready_copy(
 /// backup tries again.
 fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64, fat: bool) -> bool {
     match phone_time {
-        Some(t) if times_differ(t, copy_time, fat) => fs::File::options()
-            .write(true)
-            .open(local)
-            .and_then(|f| f.set_modified(system_time(t)))
-            .is_ok(),
+        Some(t) if times_differ(t, copy_time, fat) => system_time(t).is_some_and(|t| {
+            fs::File::options()
+                .write(true)
+                .open(local)
+                .and_then(|f| f.set_modified(t))
+                .is_ok()
+        }),
         _ => true,
     }
 }
@@ -714,8 +716,8 @@ mod tests {
             .commit()
             .unwrap();
 
-        assert_eq!(time_of(&plain), system_time(PHONE_TIME));
-        assert_eq!(time_of(&sealed), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&plain)), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&sealed)), system_time(PHONE_TIME));
     }
 
     #[test]
@@ -742,7 +744,7 @@ mod tests {
 
         assert!(redate(&local, Some(PHONE_TIME), downloaded_at, false));
 
-        assert_eq!(time_of(&local), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&local)), system_time(PHONE_TIME));
         assert_eq!(fs::read(&local).unwrap(), b"photo");
     }
 

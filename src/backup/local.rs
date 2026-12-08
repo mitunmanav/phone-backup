@@ -126,12 +126,14 @@ fn unix_seconds(t: SystemTime) -> i64 {
     }
 }
 
-/// The time `secs` seconds after 1970, or before it when negative.
-pub(crate) fn system_time(secs: i64) -> SystemTime {
+/// The time `secs` seconds after 1970, or before it when negative. None when this computer
+/// cannot hold it, as for a broken date a phone gives: the copy then keeps its own.
+pub(crate) fn system_time(secs: i64) -> Option<SystemTime> {
+    let span = Duration::from_secs(secs.unsigned_abs());
     if secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs())
+        UNIX_EPOCH.checked_add(span)
     } else {
-        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+        UNIX_EPOCH.checked_sub(span)
     }
 }
 
@@ -194,6 +196,21 @@ pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_time_the_computer_cannot_hold_does_not_stop_the_backup() {
+        for secs in [i64::MAX, i64::MIN] {
+            let _ = system_time(secs);
+        }
+        // Windows keeps times in 100-nanosecond steps from 1601, which ends long before this.
+        #[cfg(windows)]
+        assert_eq!(system_time(i64::MAX), None);
+        assert_eq!(
+            system_time(-5),
+            UNIX_EPOCH.checked_sub(Duration::from_secs(5))
+        );
+        assert_eq!(system_time(5), Some(UNIX_EPOCH + Duration::from_secs(5)));
+    }
 
     fn job(local: &Path, size: u64, mtime: i64) -> Job {
         Job {
