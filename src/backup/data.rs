@@ -53,7 +53,17 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     if key.is_some() && path.exists() {
         rec.move_old(path)?;
     }
-    staged.commit()?;
+    if let Err(e) = staged.commit() {
+        // With no sealed copy in its place, the plain one comes back from history.
+        if key.is_some()
+            && let Err(back) = rec.put_back(path)
+        {
+            return Err(std::io::Error::other(format!(
+                "{e}; the older copy is in this run's history ({back})"
+            )));
+        }
+        return Err(e);
+    }
     if old.is_none() {
         rec.added(&target, bytes.len() as u64);
     }
@@ -703,6 +713,37 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         // Only the file itself is in the data folder: no staging file is left.
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_leaves_the_plain_one_latest() {
+        use crate::password::{Scope, set_password};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sms = root.join("data/sms.txt");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(&sms, "old plain").unwrap();
+        set_password(root, "pw", Scope::All).unwrap();
+        // A plain copy left from before the password, and a read-only sealed copy the new one
+        // cannot be renamed over.
+        fs::write(&sms, "old plain").unwrap();
+        let sealed = crypt::sealed_path(&sms);
+        fs::write(&sealed, "old sealed").unwrap();
+        let read_only = |on: bool| {
+            let mut p = fs::metadata(&sealed).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&sealed, p).unwrap();
+        };
+        read_only(true);
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let got = keep_data(&rec, &sms, "new");
+        rec.finish();
+        read_only(false);
+
+        assert!(got.is_err());
+        assert_eq!(fs::read_to_string(&sms).unwrap(), "old plain");
+        crate::password::forget(root);
     }
 
     /// Against a real phone or emulator with the seeded picture message (docs/e2e-seed.sh). It

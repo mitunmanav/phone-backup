@@ -37,6 +37,18 @@ pub(crate) const UNCHECKED: &str =
 const PIECE_FAILED: &str =
     "another piece of this app did not arrive, so the older pieces were kept together";
 
+/// What [`pull`]'s `keep` does with an older copy in the backup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Keep {
+    /// Keeps it in history; a new copy is then renamed over it, so it stays in place until then.
+    Replaced,
+    /// Moves it out of the latest folder into history.
+    Removed,
+    /// Puts back the copy this run kept in history, when what was to take its place could not.
+    /// Nothing to do when the run kept none.
+    PutBack,
+}
+
 /// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
 /// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
 /// of one app (a folder under `apps`) go together: they take their place only when every one
@@ -44,10 +56,9 @@ const PIECE_FAILED: &str =
 /// asked again for each file's size and time, and a file that changed while it was copied is
 /// not kept.
 /// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
-/// so their record can be on the drive before the backup changes. `keep(old, replaced)` keeps
-/// an older copy in history: with `replaced` a new copy is then
-/// renamed over it, so it stays in place until then; otherwise it moves out of the latest
-/// folder. False leaves the old one and the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
+/// so their record can be on the drive before the backup changes. `keep(old, how)` keeps
+/// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
+/// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
 /// `.pbenc` path is sealed with `seal` as it takes its place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
@@ -56,7 +67,7 @@ pub(crate) fn pull(
     root: &Path,
     seal: Option<&crypt::Key>,
     ahead: &dyn Fn(&[&Job]),
-    keep: &dyn Fn(&Path, bool) -> bool,
+    keep: &dyn Fn(&Path, Keep) -> bool,
     report: &dyn Fn(Msg),
     each: &dyn Fn(&[Job]),
 ) -> Pulled {
@@ -313,7 +324,7 @@ fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
-    keep: &dyn Fn(&Path, bool) -> bool,
+    keep: &dyn Fn(&Path, Keep) -> bool,
 ) -> Result<(), String> {
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -325,10 +336,17 @@ fn take_place(
         let staged = staged?;
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
-        if !keep(&job.local, true) || !keep(&crate::store::plain_path(&job.local), false) {
+        let plain = crate::store::plain_path(&job.local);
+        if !keep(&job.local, Keep::Replaced) || !keep(&plain, Keep::Removed) {
             return Err("the older copy could not be moved into history".into());
         }
-        return staged.commit().map_err(|e| e.to_string());
+        // With no sealed copy in its place, the plain one comes back from history.
+        return staged
+            .commit()
+            .map_err(|e| match keep(&plain, Keep::PutBack) {
+                true => e.to_string(),
+                false => format!("{e}; the older copy is in this run's history"),
+            });
     }
     // adb named the file, so it is staged in `PULLING` rather than beside its place; it is
     // flushed to the drive before the rename, as `Staged::commit` does.
@@ -337,7 +355,7 @@ fn take_place(
         .open(pulled)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
-    if !keep(&job.local, true) {
+    if !keep(&job.local, Keep::Replaced) {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
@@ -585,7 +603,7 @@ pub(crate) mod tests {
             job(root, "/sdcard/D/old.jpg", "files/D/old.jpg", 7),
         ];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path, _: bool| {
+        let keep = |p: &Path, _: Keep| {
             kept.borrow_mut().push(p.to_path_buf());
             true
         };
@@ -752,7 +770,7 @@ pub(crate) mod tests {
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path, _: bool| {
+        let keep = |p: &Path, _: Keep| {
             kept.borrow_mut().push(p.to_path_buf());
             let _ = fs::remove_file(p);
             true
@@ -774,6 +792,43 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["a.txt.pbenc"]);
+    }
+
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_puts_the_plain_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files/a.txt"), "old plain").unwrap();
+        // A folder where the sealed copy goes, so it cannot be renamed into place.
+        fs::create_dir_all(root.join("files/a.txt.pbenc")).unwrap();
+        let aside = root.join("aside");
+        let key = crypt::Key::random();
+        let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
+        let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
+        let keep = |p: &Path, how: Keep| match how {
+            Keep::Replaced => true,
+            Keep::Removed => fs::rename(p, &aside).is_ok(),
+            Keep::PutBack => !aside.exists() || fs::rename(&aside, p).is_ok(),
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            Some(&key),
+            &|_| {},
+            &keep,
+            &quiet,
+            &|_| {},
+        );
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 1, "{:?}", got.errors);
+        assert_eq!(
+            fs::read_to_string(root.join("files/a.txt")).unwrap(),
+            "old plain"
+        );
     }
 
     #[test]

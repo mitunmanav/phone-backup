@@ -618,6 +618,24 @@ impl Recorder {
         Ok(())
     }
 
+    /// Puts the copy this run kept of `path` back in its place, over whatever is there now,
+    /// when what was to take its place could not: the latest folder holds it again, and the
+    /// run no longer lists it. Nothing to do when this run kept no copy of `path`.
+    pub(crate) fn put_back(&self, path: &Path) -> std::io::Result<()> {
+        let key = rel(&self.root, path);
+        if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
+            return Ok(());
+        }
+        fs::rename(self.dir.join(&key), path)?;
+        let mut run = self.run.borrow_mut();
+        run.replaced.retain(|r| r.path != key);
+        // Saved now, so a record saved earlier never names a copy that is no longer there.
+        if let Err(e) = self.save(&run) {
+            self.failed_with(&e);
+        }
+        Ok(())
+    }
+
     /// The copy at `path` as this run keeps it, its place in this run's history and its
     /// metadata. None when there is no such file, or this run already kept a copy of it: a
     /// file replaced twice in one run keeps the copy from before the run.
@@ -1886,6 +1904,33 @@ mod tests {
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"
         );
+    }
+
+    #[test]
+    fn a_copy_put_back_is_latest_again_and_no_longer_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(
+            root,
+            "r1",
+            1,
+            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+        );
+        let (a, b) = (root.join("files/a.txt"), root.join("files/b.txt"));
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.move_old(&a).unwrap();
+        rec.keep_old(&b).unwrap();
+        replace(&b, "new");
+        rec.put_back(&a).unwrap();
+        rec.put_back(&b).unwrap();
+        // A file this run kept no copy of is left as it is.
+        rec.put_back(&root.join("files/c.txt")).unwrap();
+        rec.finish();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
+        assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
     }
 
     /// A file whose details cannot be read is not taken for a missing one: keeping or moving it

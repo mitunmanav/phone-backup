@@ -498,7 +498,17 @@ async fn download(
     if seal.is_some() {
         rec.move_old(&plain)?;
     }
-    ready.commit()?;
+    if let Err(e) = ready.commit() {
+        // With no sealed copy in its place, the plain one comes back from history.
+        if seal.is_some()
+            && let Err(back) = rec.put_back(&plain)
+        {
+            return Err(Fail::Other(format!(
+                "{e}; the older copy is in this run's history ({back})"
+            )));
+        }
+        return Err(e.into());
+    }
     Ok(true)
 }
 

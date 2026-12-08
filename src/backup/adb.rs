@@ -7,7 +7,7 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, OLD_PULLING, PULLING, backup_sum, contents_differ, phone_sums};
 use crate::backup::names::{Names, file_name, natural, unclashed};
-use crate::backup::pull::pull;
+use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::{Pick, Summary, is_junk, kind};
 use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole};
@@ -878,13 +878,13 @@ fn copy_files(
         report(Msg::Tiles(done, total));
     };
     let new: HashSet<PathBuf> = tried.iter().filter(|p| !existed(p)).cloned().collect();
-    let keep = |old: &Path, replaced: bool| {
-        let kept = if replaced {
-            rec.keep_old(old)
-        } else {
-            rec.move_old(old)
-        };
-        kept.is_ok()
+    let keep = |old: &Path, how: Keep| {
+        match how {
+            Keep::Replaced => rec.keep_old(old),
+            Keep::Removed => rec.move_old(old),
+            Keep::PutBack => rec.put_back(old),
+        }
+        .is_ok()
     };
     // Each batch's record goes to the drive in one sync before any of its files takes its place.
     let ahead = |batch: &[&Job]| {
