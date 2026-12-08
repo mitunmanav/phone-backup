@@ -915,8 +915,9 @@ fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
 
 /// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
 /// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
-/// Age never removes the newest run, and nothing goes by age while the clock reads earlier
-/// than the newest run's start: the clock is then wrong, and ages read from it would be too.
+/// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
+/// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
+/// ages read from it would be too.
 pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -935,10 +936,16 @@ fn prune_at(
     let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
     let by_age = months.filter(|_| now >= newest);
     let mut gone = 0;
+    // Runs go by age oldest first, only up to the first one that is not old: a middle run that
+    // only looks old (the clock was wrong when it ran) stays, or an older version would show a
+    // later copy.
+    let mut all_old = true;
     for (i, run) in runs.iter().enumerate() {
         let is_newest = i + 1 == runs.len();
-        let old = !is_newest && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
-        if i < too_many || old {
+        all_old = all_old
+            && !is_newest
+            && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
+        if i < too_many || all_old {
             let dir = root.join(HISTORY).join(&run.name);
             remove_run_folder(&dir)
                 .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
@@ -1581,6 +1588,27 @@ mod tests {
         assert_eq!(prune_at(root, None, Some(1), 300 * day), Ok(0));
         assert_eq!(prune_at(root, None, Some(1), 501 * day), Ok(2));
         assert_eq!(names(root), ["r3"]);
+    }
+
+    /// A middle run that looks old (the clock was wrong when it ran) stays while an older run
+    /// does not look old: deleting it would make the older version show the wrong copy.
+    #[test]
+    fn pruning_by_age_never_removes_a_middle_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = 86_400;
+        backup(root, "r1", 290 * day, &[("files/a.txt", "one")]);
+        backup(root, "r2", 0, &[("files/a.txt", "two")]);
+        backup(root, "r3", 300 * day, &[("files/a.txt", "three")]);
+
+        assert_eq!(prune_at(root, None, Some(1), 301 * day), Ok(0));
+        assert_eq!(names(root), ["r1", "r2", "r3"]);
+        let text = fs::read_to_string(
+            file_as_of(root, Some("r1"), "files/a.txt")
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(text.unwrap(), "one");
     }
 
     #[test]
