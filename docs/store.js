@@ -13,7 +13,7 @@ const STORE_ID = "9P7VJDB8QS36";
     // Microsoft's own badge, unchanged (docs/store/badge-light.svg and badge-dark.svg). Until those
     // files are added, or if one cannot load, a plain button says the same thing.
     a.innerHTML = '<picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)">' +
-      '<img src="store/badge-light.svg" width="200" height="72" alt="Get it from Microsoft Store"></picture>';
+      '<img src="store/badge-light.svg" width="161" height="44" alt="Get it from Microsoft Store"></picture>';
     a.querySelector("img").addEventListener("error", () => {
       a.className = "btn primary";
       a.textContent = "Get it from Microsoft Store";
