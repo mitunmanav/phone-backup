@@ -514,9 +514,10 @@ pub fn adb_backup_run(
     // An app update can drop a split installer; an old one left beside the new ones would make
     // the restore install a mix of versions. An app whose new pieces did not all arrive keeps
     // its older set whole instead.
-    for old in stale_apks(disk.files.keys(), &apps, &failed) {
-        let _ = rec.move_old(&old);
-    }
+    problems.extend(move_stale(
+        &rec,
+        &stale_apks(disk.files.keys(), &apps, &failed),
+    ));
     let mut lists = Vec::new();
     for (path, text) in piece_lists(&pieces, &failed) {
         match keep_data(&rec, &path, &text) {
@@ -732,6 +733,21 @@ fn stale_apks<'a>(
                     .is_some_and(|names| !names.contains(&name))
         })
         .cloned()
+        .collect()
+}
+
+/// Moves the `stale` installers into history; a problem line for each one that could not be.
+fn move_stale(rec: &Recorder, stale: &[PathBuf]) -> Vec<String> {
+    stale
+        .iter()
+        .filter_map(|old| {
+            rec.move_old(old).err().map(|e| {
+                format!(
+                    "An old piece of an app, {}, could not be moved into history ({e}), so a restore may install it with the newer pieces.",
+                    old.display()
+                )
+            })
+        })
         .collect()
 }
 
@@ -1383,6 +1399,36 @@ mod tests {
                 dir.join("split_old.apk.pbenc")
             ]
         );
+    }
+
+    /// An old piece that cannot be moved (another program holds it open) is named in a problem.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_piece_that_cannot_be_moved_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (held, free) = (
+            root.join("apps/com.x/split_a.apk"),
+            root.join("apps/com.x/split_b.apk"),
+        );
+        fs::create_dir_all(held.parent().unwrap()).unwrap();
+        fs::write(&held, "a").unwrap();
+        fs::write(&free, "b").unwrap();
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held)
+            .unwrap();
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let problems = move_stale(&rec, &[held.clone(), free.clone()]);
+        rec.finish();
+        drop(open);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("split_a.apk"), "{problems:?}");
+        assert!(!free.exists());
     }
 
     #[test]

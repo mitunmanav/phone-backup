@@ -36,6 +36,10 @@ pub(crate) const UNCHECKED: &str =
     "the phone did not say whether it changed while copying; it will be copied next time";
 const PIECE_FAILED: &str =
     "another piece of this app did not arrive, so the older pieces were kept together";
+const PIECE_PUT_BACK: &str =
+    "another piece of this app could not take its place, so the older pieces were put back";
+const PIECE_NOT_PUT_BACK: &str = "another piece of this app could not take its place, and this \
+     piece's older copy could not be put back: it is in this run's history";
 
 /// What [`pull`]'s `keep` does with an older copy in the backup.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,10 +118,29 @@ pub(crate) fn pull(
             ahead(&ready.iter().map(|(job, _)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
+        // Each piece placed, and whether the backup had an older copy of it.
+        let mut placed = Vec::new();
         for (job, at) in ready {
+            let existed = fs::symlink_metadata(&job.local).is_ok();
             match take_place(at, job, seal, keep) {
-                Ok(()) => arrived.push(job.clone()),
+                Ok(()) => {
+                    arrived.push(job.clone());
+                    placed.push((job, existed));
+                }
                 Err(e) => out.errors.push(failure(job, &e)),
+            }
+        }
+        // A piece of an app that could not take its place: the pieces placed go back to their
+        // older copies, so the app is never left with old and new pieces mixed.
+        if unit.together && arrived.len() < unit.jobs.len() {
+            arrived.clear();
+            for (job, existed) in placed {
+                let why = if undo_place(job, existed, keep) {
+                    PIECE_PUT_BACK
+                } else {
+                    PIECE_NOT_PUT_BACK
+                };
+                out.errors.push(failure(job, why));
             }
         }
         each(&arrived);
@@ -316,6 +339,19 @@ fn arrived_whole(pulled: &Path, job: &Job) -> Result<(), String> {
         return Err(format!("arrived with {len} of {} bytes", job.size));
     }
     Ok(())
+}
+
+/// Takes back a file [`take_place`] put in its job's place: its older copy comes back from
+/// history, or the file goes when the backup had none (`existed` false). False when that failed.
+fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> bool {
+    let local = if existed {
+        keep(&job.local, Keep::PutBack)
+    } else {
+        fs::remove_file(&job.local).is_ok()
+    };
+    // A sealed piece may have moved a plain copy aside too.
+    let plain = crate::store::plain_path(&job.local);
+    local && (plain == job.local || keep(&plain, Keep::PutBack))
 }
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
@@ -965,6 +1001,47 @@ pub(crate) mod tests {
         let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
         assert_eq!(read("apps/com.x/base.apk"), "old base");
         assert_eq!(read("apps/com.x/split.apk"), "old split");
+    }
+
+    #[test]
+    fn an_app_whose_piece_cannot_take_its_place_gets_its_old_pieces_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let aside = root.join("aside");
+        fs::create_dir_all(root.join("apps/com.x")).unwrap();
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(root.join("apps/com.x/base.apk"), "old base").unwrap();
+        fs::write(root.join("apps/com.x/split.apk"), "old split").unwrap();
+        let phone = FakePhone::new(&[
+            ("/data/app/com.x/base.apk", "new base"),
+            ("/data/app/com.x/extra.apk", "new extra"),
+            ("/data/app/com.x/split.apk", "new split"),
+        ]);
+        let jobs = vec![
+            job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 8),
+            job(root, "/data/app/com.x/extra.apk", "apps/com.x/extra.apk", 9),
+            job(root, "/data/app/com.x/split.apk", "apps/com.x/split.apk", 9),
+        ];
+        // History here is the folder `aside`; split.apk's older copy cannot be kept.
+        let keep = |p: &Path, how: Keep| {
+            let kept = aside.join(p.file_name().unwrap());
+            match how {
+                Keep::Replaced => {
+                    !p.ends_with("split.apk") && (!p.exists() || fs::copy(p, &kept).is_ok())
+                }
+                Keep::Removed => true,
+                Keep::PutBack => !kept.exists() || fs::rename(&kept, p).is_ok(),
+            }
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 3, "{:?}", got.errors);
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("apps/com.x/base.apk"), "old base");
+        assert_eq!(read("apps/com.x/split.apk"), "old split");
+        assert!(!root.join("apps/com.x/extra.apk").exists());
     }
 
     #[test]
