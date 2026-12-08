@@ -32,8 +32,9 @@ pub enum Done {
     /// A line saying how far it is.
     Status(String),
     Dupes(Result<Dupes, String>),
-    /// The phone checked, its files whose backup copy matches, and how many chosen files did not.
-    Matched(String, Result<(Vec<OnPhone>, usize), String>),
+    /// The phone checked, the backup it was checked against, its files whose backup copy
+    /// matches, and how many chosen files did not.
+    Matched(String, PathBuf, Result<(Vec<OnPhone>, usize), String>),
     Text(Result<String, String>),
     /// A backup read for the Read page.
     Book(Result<crate::export::Book, String>),

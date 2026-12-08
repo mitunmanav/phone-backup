@@ -612,7 +612,7 @@ fn scan_volumes(storages: &BTreeSet<String>) -> Vec<String> {
 
 /// Asks Android 10 and later to rescan the media volumes of `storages`, so the Gallery shows the
 /// restored files without a restart.
-fn rescan(device: &dyn Device, storages: &BTreeSet<String>) {
+pub(crate) fn rescan(device: &dyn Device, storages: &BTreeSet<String>) {
     for volume in scan_volumes(storages) {
         device.shell_each(
             "content call --uri content://media --method scan_volume --arg",
@@ -622,7 +622,7 @@ fn rescan(device: &dyn Device, storages: &BTreeSet<String>) {
 }
 
 /// "/sdcard" or "/storage/<card>": the storage a phone path is on.
-fn storage_of(remote: &str) -> String {
+pub(crate) fn storage_of(remote: &str) -> String {
     if remote.starts_with("/sdcard/") {
         "/sdcard".into()
     } else {

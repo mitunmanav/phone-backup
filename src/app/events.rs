@@ -259,7 +259,7 @@ impl App {
             tools::Done::Status(s) => self.tool_status = s,
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
-            | tools::Done::Matched(_, Err(e))
+            | tools::Done::Matched(_, _, Err(e))
             | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
             tools::Done::Book(Ok(book)) => {
                 let name = self
@@ -270,7 +270,7 @@ impl App {
                 self.go(Tab::Read);
                 self.reading = Some(Reading::new(name, book));
             }
-            tools::Done::Matched(_, Ok((list, left))) if list.is_empty() => {
+            tools::Done::Matched(_, _, Ok((list, left))) if list.is_empty() => {
                 self.tool_msg = Some((
                     which,
                     Err(format!(
@@ -279,8 +279,8 @@ impl App {
                     )),
                 ))
             }
-            tools::Done::Matched(serial, Ok((list, left))) => {
-                self.confirm = Some(Confirm::Phone(serial, list, left));
+            tools::Done::Matched(serial, folder, Ok((list, left))) => {
+                self.confirm = Some(Confirm::Phone(serial, folder, list, left));
             }
             tools::Done::Text(r) => self.tool_msg = Some((which, r)),
             tools::Done::Opened(r) => {
@@ -322,7 +322,7 @@ fn locked_out(done: &tools::Done) -> bool {
         tools::Done::Text(Err(e))
         | tools::Done::Book(Err(e))
         | tools::Done::Dupes(Err(e))
-        | tools::Done::Matched(_, Err(e)) => e == job::LOCKED,
+        | tools::Done::Matched(_, _, Err(e)) => e == job::LOCKED,
         _ => false,
     }
 }

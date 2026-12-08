@@ -10,7 +10,7 @@ use super::OnPhone;
 use crate::phone::{Device, step_lines};
 use crate::words::{files, size};
 use crate::{backup, disk, job, phone, restore, store};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -86,17 +86,16 @@ fn same_sum(wanted: &[OnPhone], out: &str) -> Vec<OnPhone> {
         .collect()
 }
 
-/// True when the backup's copy on this computer is a real file (no link or junction on the
-/// way) that still holds the recorded size and SHA-256.
-fn local_copy_matches(file: &OnPhone) -> bool {
+/// True when the backup's copy on this computer is a real file inside the backup at `root` (no
+/// link or junction on the way below it) that still holds the recorded size and SHA-256.
+fn local_copy_matches(root: &Path, file: &OnPhone) -> bool {
     let (_, size, sum, path) = file;
     if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    // Reject links and Windows reparse points anywhere along the local path: the phone file is
-    // deleted on the strength of this copy.
-    let top = path.ancestors().last().unwrap_or(path);
-    if !disk::no_link_below(top, path) {
+    // The phone file is deleted on the strength of this copy, so a link inside the backup is
+    // refused. The folders above the backup are the user's choice, as for every other job.
+    if !disk::no_link_below(root, path) {
         return false;
     }
     // A copy sealed with the backup's password is checked by the file inside it.
@@ -117,8 +116,8 @@ fn safe_to_delete(path: &str) -> bool {
 }
 
 /// The wanted files whose backup copy on this computer still matches, checked a few at a time.
-fn local_copies_match(wanted: Vec<OnPhone>) -> Vec<OnPhone> {
-    let good = job::par_map(&wanted, local_copy_matches, &mut |_| {});
+fn local_copies_match(root: &Path, wanted: Vec<OnPhone>) -> Vec<OnPhone> {
+    let good = job::par_map(&wanted, |f| local_copy_matches(root, f), &mut |_| {});
     wanted
         .into_iter()
         .zip(good)
@@ -141,6 +140,7 @@ pub const NO_CHECKSUMS: &str = "This phone cannot make checksums (older Android 
 /// of the wanted files are not.
 pub fn match_on_phone(
     phone: &dyn Device,
+    root: &Path,
     wanted: &[OnPhone],
 ) -> Result<(Vec<OnPhone>, usize), String> {
     if !phone.connected() {
@@ -158,7 +158,7 @@ pub fn match_on_phone(
     let each = |cmd, paths: &[&str]| phone::each(cmd, paths, |line| run(phone, line));
     let sized = same_size(wanted, &each("stat -c '%s %n'", &paths));
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let found = local_copies_match(same_sum(&sized, &each("sha256sum", &paths)));
+    let found = local_copies_match(root, same_sum(&sized, &each("sha256sum", &paths)));
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -200,7 +200,11 @@ const DELETED: &str = "phone-backup-deleted";
 /// Deletes the confirmed files from the phone. Each file's backup copy is checked again
 /// first; then the phone checks each file's contents and deletes it in one step, so a file
 /// that changed since it was chosen stays. Only files the phone says it deleted count.
-pub fn delete_from_phone(phone: &dyn Device, confirmed: &[OnPhone]) -> Result<String, String> {
+pub fn delete_from_phone(
+    phone: &dyn Device,
+    root: &Path,
+    confirmed: &[OnPhone],
+) -> Result<String, String> {
     if !phone.connected() {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
     }
@@ -209,7 +213,7 @@ pub fn delete_from_phone(phone: &dyn Device, confirmed: &[OnPhone]) -> Result<St
         .filter(|(p, ..)| safe_to_delete(p))
         .cloned()
         .collect();
-    let checked = local_copies_match(safe);
+    let checked = local_copies_match(root, safe);
     let id = format!(
         "{}-{}",
         std::process::id(),
@@ -238,12 +242,13 @@ pub fn delete_from_phone(phone: &dyn Device, confirmed: &[OnPhone]) -> Result<St
     if !phone.connected() {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
     }
-    if !gone.is_empty() {
-        run(
-            phone,
-            "content call --uri content://media --method scan_volume --arg external_primary",
-        );
-    }
+    // The gallery forgets deleted files only once their storage, the phone's own or an SD card,
+    // is scanned again.
+    let storages: BTreeSet<String> = gone
+        .iter()
+        .map(|&i| restore::storage_of(&checked[i].0))
+        .collect();
+    restore::rescan(phone, &storages);
     let bytes: u64 = gone.iter().map(|&i| checked[i].1).sum();
     let mut msg = format!(
         "Deleted {} from the phone, freeing {}.",
@@ -371,13 +376,13 @@ mod tests {
     fn refuses_missing_or_corrupted_local_copy() {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a", "abc");
-        assert!(local_copy_matches(&file));
+        assert!(local_copy_matches(&dir, &file));
         fs::write(&file.3, b"xyz").unwrap();
-        assert!(!local_copy_matches(&file));
+        assert!(!local_copy_matches(&dir, &file));
         fs::write(&file.3, b"abcd").unwrap();
-        assert!(!local_copy_matches(&file));
+        assert!(!local_copy_matches(&dir, &file));
         fs::remove_file(&file.3).unwrap();
-        assert!(!local_copy_matches(&file));
+        assert!(!local_copy_matches(&dir, &file));
     }
 
     #[cfg(unix)]
@@ -387,7 +392,7 @@ mod tests {
         let file = saved(&dir, "/sdcard/a", "abc");
         let link = dir.join("link");
         std::os::unix::fs::symlink(&file.3, &link).unwrap();
-        assert!(!local_copy_matches(&(file.0, file.1, file.2, link)));
+        assert!(!local_copy_matches(&dir, &(file.0, file.1, file.2, link)));
     }
 
     #[cfg(unix)]
@@ -399,7 +404,7 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &linked).unwrap();
         let through = linked.join(file.3.file_name().unwrap());
 
-        let matches = local_copy_matches(&(file.0, file.1, file.2, through));
+        let matches = local_copy_matches(&dir, &(file.0, file.1, file.2, through));
 
         assert!(!matches);
     }
@@ -411,7 +416,10 @@ mod tests {
         crate::password::set_password(&root, "pw", crate::password::Scope::All).unwrap();
         let at = store::write_file(&root, &root.join("files/a.jpg"), b"photo").unwrap();
         let sum = hex(&store::plain_sha256(&at).unwrap());
-        assert!(local_copy_matches(&("/sdcard/a.jpg".into(), 5, sum, at)));
+        assert!(local_copy_matches(
+            &root,
+            &("/sdcard/a.jpg".into(), 5, sum, at)
+        ));
         crate::password::forget(&root);
     }
 
@@ -486,7 +494,7 @@ mod tests {
             there: || true,
         };
 
-        let msg = delete_from_phone(&phone, &[file]).unwrap();
+        let msg = delete_from_phone(&phone, &dir, &[file]).unwrap();
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
         assert!(
@@ -496,12 +504,63 @@ mod tests {
         assert!(!msg.contains("because it changed there"), "{msg}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root() {
+        let (_dir, dir) = real_dir();
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let root = dir.join("linked");
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&root)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let file = saved(&root, "/sdcard/a", "abc");
+
+        assert!(local_copy_matches(&root, &file));
+    }
+
+    #[test]
+    fn deleting_from_an_sd_card_rescans_that_card() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/storage/1A2B-3C4D/DCIM/a.jpg", "photo");
+        let said = std::sync::Mutex::new(Vec::new());
+        let phone = ShellOnly {
+            run: |line: &str| {
+                said.lock().unwrap().push(line.to_string());
+                let out = if line.contains("mv ") {
+                    "DEL:0\nphone-backup-deleted\n"
+                } else {
+                    ""
+                };
+                Some(out.to_string())
+            },
+            there: || true,
+        };
+
+        let msg = delete_from_phone(&phone, &dir, &[file]).unwrap();
+
+        assert!(msg.starts_with("Deleted 1 file"), "{msg}");
+        let said = said.lock().unwrap();
+        assert!(
+            said.iter()
+                .any(|l| l.contains("scan_volume --arg '1a2b-3c4d'")),
+            "{said:?}"
+        );
+        assert!(!said.iter().any(|l| l.contains("external_primary")));
+    }
+
     #[test]
     fn a_phone_that_does_not_answer_deletes_nothing() {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
 
-        let msg = delete_from_phone(&silent(), &[file]).unwrap();
+        let msg = delete_from_phone(&silent(), &dir, &[file]).unwrap();
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
         assert!(msg.contains("1 file stayed on the phone"), "{msg}");
@@ -521,7 +580,7 @@ mod tests {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
 
-        let e = delete_from_phone(&unplugged_midway(), &[file]).unwrap_err();
+        let e = delete_from_phone(&unplugged_midway(), &dir, &[file]).unwrap_err();
 
         assert!(
             e.starts_with("The phone was disconnected while deleting."),
@@ -535,7 +594,7 @@ mod tests {
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
         fs::write(&file.3, "PHOTO").unwrap();
 
-        let msg = delete_from_phone(&silent(), &[file]).unwrap();
+        let msg = delete_from_phone(&silent(), &dir, &[file]).unwrap();
 
         assert!(
             msg.contains("1 file stayed on the phone because its copy in the backup changed"),
@@ -565,6 +624,11 @@ mod tests {
             }
         }
 
+        /// The backup folder beside the phone folder `sdcard` of `phone_and_backup`.
+        fn backup_of(sdcard: &str) -> PathBuf {
+            Path::new(sdcard).with_file_name("backup")
+        }
+
         /// A phone folder and a backup folder, with `names` on both holding the same text.
         fn phone_and_backup(names: &[&str]) -> (tempfile::TempDir, String, Vec<OnPhone>) {
             let dir = tempfile::tempdir().unwrap();
@@ -587,7 +651,8 @@ mod tests {
             let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt", "b.jpg"]);
             fs::write(Path::new(&sdcard).join("b.jpg"), "SAME\n").unwrap();
 
-            let (found, left) = match_on_phone(&local_phone(&sdcard), &wanted).unwrap();
+            let (found, left) =
+                match_on_phone(&local_phone(&sdcard), &backup_of(&sdcard), &wanted).unwrap();
 
             let found: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
             assert_eq!(found, ["/sdcard/a.jpg", "/sdcard/it's $x.txt"]);
@@ -598,7 +663,8 @@ mod tests {
         fn deletes_files_that_still_match() {
             let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "it's $x.txt"]);
 
-            let msg = delete_from_phone(&local_phone(&sdcard), &wanted).unwrap();
+            let msg =
+                delete_from_phone(&local_phone(&sdcard), &backup_of(&sdcard), &wanted).unwrap();
 
             assert!(msg.starts_with("Deleted 2 files from the phone"), "{msg}");
             assert_eq!(fs::read_dir(&sdcard).unwrap().count(), 0);
@@ -665,7 +731,8 @@ mod tests {
             let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg"]);
             fs::write(Path::new(&sdcard).join("a.jpg"), "edited\n").unwrap();
 
-            let msg = delete_from_phone(&local_phone(&sdcard), &wanted).unwrap();
+            let msg =
+                delete_from_phone(&local_phone(&sdcard), &backup_of(&sdcard), &wanted).unwrap();
 
             assert!(
                 msg.contains("1 file stayed on the phone because it changed there"),
@@ -682,12 +749,12 @@ mod tests {
         fn a_file_edited_after_it_was_checked_stays() {
             let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "edited.jpg"]);
             let phone = local_phone(&sdcard);
-            let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+            let (matched, _) = match_on_phone(&phone, &backup_of(&sdcard), &wanted).unwrap();
             assert_eq!(matched.len(), 2);
             // Edited in place on the phone between the check and the delete.
             fs::write(Path::new(&sdcard).join("edited.jpg"), "new!\n").unwrap();
 
-            let msg = delete_from_phone(&phone, &matched).unwrap();
+            let msg = delete_from_phone(&phone, &backup_of(&sdcard), &matched).unwrap();
 
             assert!(msg.starts_with("Deleted 1 file from the phone"), "{msg}");
             assert!(msg.contains("1 file stayed on the phone because it changed there"));
@@ -776,7 +843,7 @@ mod tests {
             let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
             let device = phone::AdbDevice::new(&serial);
             if !device.can_hash() {
-                let e = match_on_phone(&device, &wanted).unwrap_err();
+                let e = match_on_phone(&device, dir.path(), &wanted).unwrap_err();
                 let on_phone =
                     phone::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);
                 phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
@@ -784,12 +851,12 @@ mod tests {
                 assert_eq!(on_phone.lines().count(), names.len(), "{on_phone}");
                 return;
             }
-            let (matched, left) = match_on_phone(&device, &wanted).unwrap();
+            let (matched, left) = match_on_phone(&device, dir.path(), &wanted).unwrap();
             assert_eq!((matched.len(), left), (5, 1), "{matched:?}");
             // Changed on the phone after the check: it must stay.
             phone::shell(&serial, "echo more >> /sdcard/E2E/free/edited.txt");
 
-            let msg = delete_from_phone(&device, &matched).unwrap();
+            let msg = delete_from_phone(&device, dir.path(), &matched).unwrap();
 
             assert!(msg.starts_with("Deleted 4 files"), "{msg}");
             let on_phone = phone::shell_each(&serial, "find", &["/sdcard/E2E/free", "-type", "f"]);

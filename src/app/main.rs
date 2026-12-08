@@ -450,8 +450,9 @@ enum Confirm {
     /// Copies in the backup on this computer.
     /// Copies to delete: each with its size and a copy of the same file that stays.
     Copies(Vec<(PathBuf, u64, PathBuf)>),
-    /// Files on the phone (serial) whose backup copy matches, and how many chosen ones do not.
-    Phone(String, Vec<tools::OnPhone>, usize),
+    /// Files on the phone (serial) whose copy in the backup (folder) matches, and how many
+    /// chosen ones do not.
+    Phone(String, PathBuf, Vec<tools::OnPhone>, usize),
 }
 
 impl App {
