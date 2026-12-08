@@ -308,6 +308,9 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose files to back up" dialog is open.
     choosing: bool,
+    /// A backup was unlocked while another phone's was still copying: a new backup starts when
+    /// the running job ends.
+    again: bool,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -655,6 +658,7 @@ impl App {
             sizes: None,
             tally: None,
             choosing: false,
+            again: false,
             status: String::new(),
             now: String::new(),
             fraction: None,

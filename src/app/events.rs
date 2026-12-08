@@ -38,6 +38,10 @@ impl App {
                     End::Msg(msg) => self.on_msg(msg),
                     End::Backup(done, failed) => self.backup_ended(done, failed),
                 }
+                // A phone that already finished only copies what changed, so this is quick.
+                if std::mem::take(&mut self.again) {
+                    self.start();
+                }
             }
         }
     }
@@ -367,6 +371,28 @@ mod tests {
         assert!(app.running(), "the new job is still running");
         assert!(app.preview.is_none() && app.restore_msg.is_none());
         assert!(app.checking.is_some());
+    }
+
+    #[test]
+    fn a_backup_unlocked_while_another_phone_copies_runs_when_the_job_ends() {
+        let mut app = app();
+        // A folder that cannot be made: the backup started at the end fails at once, with no
+        // phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.dest = file.path().join("backups");
+        running(&mut app, Job::Backup, 1);
+
+        app.unlocked(Some(Job::Backup));
+
+        assert!(app.again);
+        assert_eq!(app.job_id, 1, "nothing starts while the job runs");
+        app.on_event(Event::End(
+            1,
+            End::Backup(Vec::new(), vec!["One: locked".into()]),
+        ));
+        assert!(!app.again);
+        assert!(app.running() && app.job == Job::Backup);
+        assert_eq!(app.job_id, 2);
     }
 
     #[test]

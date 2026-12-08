@@ -1512,9 +1512,15 @@ impl App {
         }
     }
 
-    /// Runs the job that stopped to ask for a password again.
-    fn unlocked(&mut self, job: Option<Job>) {
-        if job == Some(Job::Backup) {
+    /// Runs the job that stopped to ask for a password again. A backup still copying another
+    /// phone cannot start a second one, so the new backup waits for it to end.
+    pub(crate) fn unlocked(&mut self, job: Option<Job>) {
+        if job != Some(Job::Backup) {
+            return;
+        }
+        if self.busy.load(Ordering::Relaxed) {
+            self.again = true;
+        } else {
             self.start();
         }
     }

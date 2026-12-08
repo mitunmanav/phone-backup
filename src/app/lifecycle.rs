@@ -209,6 +209,8 @@ impl App {
         }) {
             if yes {
                 job::STOP.store(true, Ordering::Relaxed);
+                // Stop also drops a backup that was waiting for this one to end.
+                self.again = false;
                 if tool.is_some() {
                     tools::STOP.store(true, Ordering::Relaxed);
                 }

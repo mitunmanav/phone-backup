@@ -791,6 +791,10 @@ impl App {
         let report_saved =
             matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
+            Phase::Running if self.again => (
+                running_words(&self.status, &self.now).0,
+                "The unlocked backup runs when this one ends.".into(),
+            ),
             Phase::Running => running_words(&self.status, &self.now),
             Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
