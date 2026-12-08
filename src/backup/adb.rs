@@ -1872,7 +1872,9 @@ mod tests {
             // A file that changed on the phone replaces the old copy whole.
             shell(&serial, "echo changed > /sdcard/E2E/Docs/-dash.txt");
             let changed = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
-            assert_eq!((changed.copied, changed.errors.len()), (1, 0));
+            // As above, a file the emulator added since may be copied too.
+            let added = changed.files - again.files;
+            assert_eq!((changed.copied, changed.errors.len()), (1 + added, 0));
             assert_eq!(
                 fs::read_to_string(e2e.join("Docs/-dash.txt")).unwrap(),
                 "changed\n"
