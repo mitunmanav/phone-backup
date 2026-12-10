@@ -192,14 +192,16 @@ fn target(
     }
 }
 
-/// True when two file times are the same to within 2 seconds, the step FAT drives keep.
+/// True when two file times are the same to within 2 seconds, the step FAT drives keep. A
+/// backup file with no time (`b`) matches any: size and contents decide alone.
 fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
     match (a, b) {
+        (_, None) => true,
         (Some(a), Some(b)) => {
             let gap = a.duration_since(b).or_else(|_| b.duration_since(a));
             gap.is_ok_and(|d| d <= Duration::from_secs(2))
         }
-        _ => false,
+        (None, Some(_)) => false,
     }
 }
 
@@ -595,6 +597,22 @@ mod tests {
         sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         assert_eq!(names_in(&to), ["Unknown date"]);
+    }
+
+    #[test]
+    fn a_photo_without_a_file_time_is_exported_once() {
+        let root = tempfile::tempdir().unwrap();
+        let camera = root.path().join("files/DCIM");
+        fs::create_dir_all(&camera).unwrap();
+        fs::write(camera.join("a.png"), "one").unwrap();
+        set_time(&camera.join("a.png"), 0);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert_eq!(again.sorted, 1);
+        assert_eq!(names_in(&to.join("Unknown date")), ["a.png"]);
     }
 
     #[test]
