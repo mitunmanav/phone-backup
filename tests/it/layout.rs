@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 const SHARED: [&str; 3] = ["job", "words", "store"];
 
 /// Features with no scenario file of their own, and why.
-const NO_SCENARIO: [(&str, &str); 1] = [(
-    "phone",
-    "it talks to adb and a real device: its own tests are the on_phone ones, and FakePhone stands in for it in every other feature's scenarios",
-)];
+const NO_SCENARIO: [(&str, &str); 0] = [];
 
 /// Files in `tests/it/` that are not a feature's scenarios.
 const NOT_FEATURES: [&str; 3] = ["main", "common", "layout"];

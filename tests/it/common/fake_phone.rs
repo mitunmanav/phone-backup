@@ -84,6 +84,8 @@ struct State {
     airplane: Option<bool>,
     /// For each push, whether airplane mode was on then.
     airplane_at_push: Vec<bool>,
+    /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
+    stay_on: Option<u8>,
 }
 
 pub struct FakePhone {
@@ -147,6 +149,16 @@ impl FakePhone {
     /// For each push, whether airplane mode was on then.
     pub fn airplane_during_pushes(&self) -> Vec<bool> {
         self.state().airplane_at_push.clone()
+    }
+
+    /// Sets "stay awake while charging" as the phone keeps it; None leaves it not set.
+    pub fn set_stay_on(&self, value: Option<u8>) {
+        self.state().stay_on = value;
+    }
+
+    /// "Stay awake while charging" now; None while it is not set.
+    pub fn stay_on(&self) -> Option<u8> {
+        self.state().stay_on
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -526,6 +538,22 @@ impl FakePhone {
                     String::new()
                 }
                 _ => "Unknown command\n".into(),
+            });
+        }
+        if let Some(rest) = line.strip_prefix("settings ")
+            && let Some((verb, rest)) = rest.split_once(" global stay_on_while_plugged_in")
+        {
+            return Ok(match (verb, rest.trim().parse()) {
+                ("get", _) => s.stay_on.map_or("null".into(), |v| v.to_string()) + "\n",
+                ("put", Ok(v)) => {
+                    s.stay_on = Some(v);
+                    String::new()
+                }
+                ("delete", _) => {
+                    s.stay_on = None;
+                    "Deleted 1 rows\n".into()
+                }
+                _ => "Bad argument\n".into(),
             });
         }
         // Picture messages are read with `content query`, each answer ended as `ended` makes it.

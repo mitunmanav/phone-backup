@@ -89,6 +89,7 @@ impl App {
                 // One phone failing (say, unplugged) must not skip the others.
                 for (serial, model) in &adb {
                     let device = phone::AdbDevice::new(serial.as_str());
+                    let _awake = phone::stay_awake(&device, &phone::awake_marks());
                     match backup::adb_backup(&device, model, &dest, pick.clone(), report) {
                         Ok(mut s) => {
                             prune(&mut s);
@@ -273,6 +274,7 @@ impl App {
                 ..Pick::default()
             };
             let device = phone::AdbDevice::new(serial);
+            let _awake = phone::stay_awake(&device, &phone::awake_marks());
             let run = || {
                 restore::restore_version(
                     &device,
@@ -428,6 +430,7 @@ impl App {
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
                 self.spawn_job(fail, move |report| {
                     let device = phone::AdbDevice::new(to);
+                    let _awake = phone::stay_awake(&device, &phone::awake_marks());
                     let r =
                         restore::take_over(&device, &restore::marks_dir(), true, report, || {
                             restore::transfer_now(
@@ -456,9 +459,18 @@ impl App {
                 self.restore_report = None;
                 let fail = |e| End::Msg(Msg::Transferred(None, Err(e)));
                 self.spawn_job(fail, move |report| {
+                    let (from_phone, to_phone) = (
+                        phone::AdbDevice::new(from.as_str()),
+                        phone::AdbDevice::new(to),
+                    );
+                    let marks = phone::awake_marks();
+                    let _awake = (
+                        phone::stay_awake(&from_phone, &marks),
+                        phone::stay_awake(&to_phone, &marks),
+                    );
                     let (folder, r) = restore::transfer_check(
-                        (&phone::AdbDevice::new(from.as_str()), &from_model),
-                        (&phone::AdbDevice::new(to), &to_model),
+                        (&from_phone, &from_model),
+                        (&to_phone, &to_model),
                         &dest,
                         pick,
                         report,
@@ -503,6 +515,37 @@ impl App {
                         ));
                     }
                 },
+            );
+        }
+    }
+
+    /// Puts back "stay awake while charging" on a connected phone that a job left changed (see
+    /// `phone::stay_awake`), without a word: it changes nothing the user relies on. Each phone
+    /// is tried once a run, as in `airplane_left_on`.
+    pub(crate) fn awake_left_on(&mut self) {
+        if self.running() {
+            return;
+        }
+        let marks = phone::awake_marks();
+        let left: Vec<String> = self
+            .phones
+            .iter()
+            .flatten()
+            .filter_map(|p| match p {
+                Phone::Adb { serial, .. } if phone::awake_marked(&marks, serial) => {
+                    Some(serial.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for serial in left {
+            if !self.awake_tried.insert(serial.clone()) {
+                continue;
+            }
+            let marks = marks.clone();
+            self.later(
+                move || phone::awake_left_on(&phone::AdbDevice::new(serial), &marks),
+                |_, _| {},
             );
         }
     }

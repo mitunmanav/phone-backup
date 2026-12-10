@@ -283,3 +283,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     small Beta tag after both names in the page list, the line "Beta: works in our tests, tried
     on fewer phones so far." under both page headings, and "Report a problem" opening the bug
     form, which asks Which part?. Back up, Restore and Settings show no tag.
+
+## Release 2.1.0
+
+76. Keeping the phone awake: in Developer options, note "Stay awake" (off), and set the screen
+    to sleep after 15 seconds. Back up over USB for a few minutes without touching the phone.
+    Look for: the screen stays on during the backup, "Stay awake" is on while it runs and off
+    again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
+    in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
+    transfer (both phones stay on).

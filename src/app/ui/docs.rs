@@ -97,6 +97,18 @@ impl App {
                 ),
             ],
         );
+        ui.add_space(10.0);
+        ui.label(txt("While a job runs", 15.0, 600.0, t.ink));
+        ui.add_space(8.0);
+        info_cards(
+            ui,
+            t,
+            &[(
+                "\u{E706}",
+                "The phone stays awake",
+                "With USB debugging, the phone's screen stays on while it charges, and its own setting is put back after. In File transfer mode the app cannot do this: keep the phone unlocked.",
+            )],
+        );
     }
 
     /// Privacy or License, opened from Settings: a trail back, a heading, then short cards.

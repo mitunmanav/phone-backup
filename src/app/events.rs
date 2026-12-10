@@ -74,6 +74,7 @@ impl App {
                 self.phones = Some(p);
                 self.adb_ok = phone::adb_installed();
                 self.airplane_left_on();
+                self.awake_left_on();
             }
             Msg::Status(s) => {
                 self.status = s;

@@ -267,6 +267,9 @@ struct App {
     asks_waiting: Vec<Ask>,
     /// Phones (adb serials) a restore left in airplane mode that were tried this run.
     airplane_tried: HashSet<String>,
+    /// Phones (adb serials) a job left with "stay awake while charging" changed that were tried
+    /// this run.
+    awake_tried: HashSet<String>,
     /// The open dialog's answer is being worked out (a password checked): its buttons wait.
     ask_busy: bool,
     /// When Stop and close was chosen, while the job is still stopping.
@@ -643,6 +646,7 @@ impl App {
             phones_failed: Vec::new(),
             asks_waiting: Vec::new(),
             airplane_tried: HashSet::new(),
+            awake_tried: HashSet::new(),
             ask_busy: false,
             closing_since: None,
             force_close: false,
