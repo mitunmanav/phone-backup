@@ -342,6 +342,8 @@ struct App {
     bar_h: f32,
     /// Asking whether to stop a running backup before closing.
     confirm_close: bool,
+    /// Asking whether to close while a recovery key is on screen or a password is being set.
+    confirm_key_close: bool,
     /// The question came from the Stop button: stopping leaves the window open.
     stop_only: bool,
     /// Close as soon as the stopped backup has finished cleaning up.
@@ -680,6 +682,7 @@ impl App {
             help_from: Tab::Backup,
             bar_h: 64.0,
             confirm_close: false,
+            confirm_key_close: false,
             stop_only: false,
             closing: false,
             tab: Tab::Backup,
@@ -799,6 +802,8 @@ impl eframe::App for App {
         self.ask_dialog(ui.ctx(), &t);
         self.confirm_dialog(ui.ctx());
         self.stop_tool_dialog(ui.ctx());
+        // After the recovery key dialog, so this question shows on top of it.
+        self.key_close_question(ui.ctx());
 
         // Esc leaves Privacy and License for Settings, where they open from.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
