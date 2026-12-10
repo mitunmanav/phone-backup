@@ -302,7 +302,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     minimized. Look for: the sound plays as the job ends, not seconds later.
 79. Restore picker: on Restore, choose a backup with a few thousand photos and open "Choose
     files". Look for: folders on the left with counts, pictures on the right, scrolling stays
-    smooth. Click a photo: it opens large; Esc goes back to the grid, a second Esc closes the
+    smooth. Click a photo's ⤢ button: it opens large; Esc goes back to the grid, a second Esc closes the
     picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
     are left out.
 80. Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
@@ -321,3 +321,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     top, and more rows of pictures than before. Make the window as narrow as it goes. Look for:
     Select all and Select none move under the title, and the folders become a drop-down above
     the pictures.
+84. Click to tick: in the picker, click the middle of a photo. Look for: it unticks, and a
+    second click ticks it again; the count changes each time. Each photo has a round ⤢ button
+    in its bottom-right corner that turns copper when pointed at. Click it: the photo opens
+    large, and its tick did not change.

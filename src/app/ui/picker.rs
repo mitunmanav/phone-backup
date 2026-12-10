@@ -84,9 +84,46 @@ fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: u
     }
 }
 
+/// What a file holds, by its name, for the button on its tile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Media {
+    Photo,
+    Video,
+    Music,
+}
+
+const PHOTOS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "dng", "tif", "tiff",
+];
+const VIDEOS: &[&str] = &[
+    "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "avi", "wmv",
+];
+const MUSIC: &[&str] = &[
+    "mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "wma", "mid", "midi",
+];
+
+/// A photo, video or music file by its own name's type (a protected file's name without its
+/// added ending); None for anything else, which is never opened: "photo.bat" would run.
+fn media(path: &Path) -> Option<Media> {
+    let ext = store::plain_path(path)
+        .extension()?
+        .to_string_lossy()
+        .to_lowercase();
+    let is = |list: &[&str]| list.contains(&ext.as_str());
+    if is(PHOTOS) {
+        Some(Media::Photo)
+    } else if is(VIDEOS) {
+        Some(Media::Video)
+    } else if is(MUSIC) {
+        Some(Media::Music)
+    } else {
+        None
+    }
+}
+
 /// One file of the grid: its picture or its type, a tick in the corner, its name under it.
-/// A click on a picture returns it, to be shown large; a click on the tick or on any other
-/// file ticks it.
+/// A click ticks it. A photo has a button in the other corner that returns it, to be shown
+/// large.
 fn tile(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -97,35 +134,30 @@ fn tile(
 ) -> Option<PathBuf> {
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE + TILE_NAME), egui::Sense::click());
     let img = Rect::from_min_size(rect.min, vec2(TILE, TILE));
-    let pic = match p.thumbs.get(path) {
-        Some(Some(tex)) => {
-            egui::Image::new(tex).corner_radius(6).paint_at(ui, img);
-            true
+    if let Some(Some(tex)) = p.thumbs.get(path) {
+        egui::Image::new(tex).corner_radius(6).paint_at(ui, img);
+    } else {
+        if !p.thumbs.contains_key(path) && !p.phone {
+            wanted.push(path.clone());
         }
-        known => {
-            if known.is_none() && !p.phone {
-                wanted.push(path.clone());
-            }
-            // Not a picture, or not ready yet: its type instead.
-            ui.painter()
-                .rect(img, 6, t.bg, Stroke::new(1.0, t.line), StrokeKind::Inside);
-            let ext: String = store::plain_path(path)
-                .extension()
-                .map(|e| e.to_string_lossy().to_uppercase())
-                .unwrap_or_default()
-                .chars()
-                .take(4)
-                .collect();
-            ui.painter().text(
-                img.center(),
-                Align2::CENTER_CENTER,
-                ext,
-                FontId::proportional(16.0),
-                t.muted,
-            );
-            false
-        }
-    };
+        // Not a picture, or not ready yet: its type instead.
+        ui.painter()
+            .rect(img, 6, t.bg, Stroke::new(1.0, t.line), StrokeKind::Inside);
+        let ext: String = store::plain_path(path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+            .chars()
+            .take(4)
+            .collect();
+        ui.painter().text(
+            img.center(),
+            Align2::CENTER_CENTER,
+            ext,
+            FontId::proportional(16.0),
+            t.muted,
+        );
+    }
     let on = p.chosen.contains(path);
     let tick = img.min + vec2(16.0, 16.0);
     if on {
@@ -138,6 +170,19 @@ fn tile(
         ui.painter()
             .circle_stroke(tick, 10.0, Stroke::new(1.5, t.muted));
     }
+    // Added after the tile, so it is on top: a click on it opens and does not tick.
+    let open = (!p.phone && media(path) == Some(Media::Photo))
+        .then(|| {
+            open_button(
+                ui,
+                t,
+                resp.id,
+                img.max - vec2(18.0, 18.0),
+                EXPAND,
+                "Look closer",
+            )
+        })
+        .is_some_and(|r| r.clicked());
     let name = store::plain_path(path)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -164,22 +209,46 @@ fn tile(
         let why = why.join(", ");
         about += &format!("\n{}{}.", why[..1].to_uppercase(), &why[1..]);
     }
-    let resp = resp.on_hover_text(about);
-    if !resp.clicked() {
-        return None;
-    }
-    let on_tick = resp
-        .interact_pointer_pos()
-        .is_some_and(|at| at.distance(tick) <= 14.0);
-    if pic && !on_tick {
+    if open {
         return Some(path.clone());
     }
-    if on {
-        p.chosen.remove(path);
-    } else {
-        p.chosen.insert(path.clone());
+    if resp.on_hover_text(about).clicked() {
+        if on {
+            p.chosen.remove(path);
+        } else {
+            p.chosen.insert(path.clone());
+        }
     }
     None
+}
+
+/// Segoe Fluent's "full screen" icon.
+const EXPAND: &str = "\u{E740}";
+
+/// A round button on a tile, centred on `c`, drawn over whatever is there.
+fn open_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    tile: egui::Id,
+    c: egui::Pos2,
+    glyph: &str,
+    hint: &str,
+) -> egui::Response {
+    let r = ui.interact(
+        Rect::from_center_size(c, vec2(32.0, 32.0)),
+        tile.with("open"),
+        egui::Sense::click(),
+    );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    let fill = if r.hovered() {
+        t.accent
+    } else {
+        t.bg.gamma_multiply(0.85)
+    };
+    let ink = if r.hovered() { t.on_accent } else { t.ink };
+    ui.painter().circle_filled(c, 14.0, fill);
+    icon(ui, c, glyph, 13.0, ink);
+    r.on_hover_text(hint)
 }
 
 /// The picture chosen in the grid, as large as the room allows, with its tick and the way back.
@@ -910,6 +979,28 @@ mod tests {
         forget_thumbs(&mut thumbs, &[path(3), path(4)], 4);
         assert_eq!(thumbs.len(), 2);
         assert!(thumbs.contains_key(&path(3)) && thumbs.contains_key(&path(4)));
+    }
+
+    #[test]
+    fn only_photos_videos_and_music_can_be_opened() {
+        assert_eq!(media(Path::new(r"C:\b\IMG_1.JPG")), Some(Media::Photo));
+        assert_eq!(media(Path::new(r"C:\b\a.heic")), Some(Media::Photo));
+        assert_eq!(media(Path::new(r"C:\b\clip.mp4")), Some(Media::Video));
+        assert_eq!(media(Path::new(r"C:\b\song.mp3")), Some(Media::Music));
+        // A protected file goes by its own name, not the ending the app adds.
+        let sealed = r"C:\b\clip.mp4.pbenc";
+        assert_eq!(media(Path::new(sealed)), Some(Media::Video));
+        // Never a program, a script or an installer, whatever the folder.
+        for name in [
+            "setup.exe",
+            "photo.bat",
+            "app.apk",
+            "x.lnk",
+            "a.jpg.exe",
+            "noext",
+        ] {
+            assert_eq!(media(&Path::new(r"C:\b\DCIM").join(name)), None, "{name}");
+        }
     }
 
     #[test]
