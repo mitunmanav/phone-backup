@@ -357,6 +357,8 @@ struct App {
     brand: usize,
     /// The page the help page goes back to.
     help_from: Tab,
+    /// The page of the running job, which Help and Settings lead back to.
+    job_page: Tab,
     /// Height of the command bar last frame; its text wraps on narrow windows.
     bar_h: f32,
     /// Asking whether to stop a running backup before closing.
@@ -703,6 +705,7 @@ impl App {
             qr: None,
             brand: 0,
             help_from: Tab::Backup,
+            job_page: Tab::Backup,
             bar_h: 64.0,
             confirm_close: false,
             confirm_key_close: false,

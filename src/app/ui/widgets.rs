@@ -925,6 +925,18 @@ pub(crate) fn short_path(ui: &egui::Ui, path: &str) -> String {
     short_path_fitting(path, fits)
 }
 
+/// `short_path` in a given text size and width.
+pub(crate) fn short_path_in(ui: &egui::Ui, path: &str, size: f32, wght: f32, max_w: f32) -> String {
+    let fits = |s: &str| {
+        let text = txt(s, size, wght, Color32::PLACEHOLDER);
+        galley(ui, text, egui::TextWrapMode::Extend, f32::INFINITY)
+            .size()
+            .x
+            <= max_w
+    };
+    short_path_fitting(path, fits)
+}
+
 /// `short_path` with the test of what fits given: the longest cut of `path` that `fits`.
 fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
     let parts: Vec<&str> = path.split('\\').collect();

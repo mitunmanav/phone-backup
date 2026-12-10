@@ -1,5 +1,9 @@
 use crate::*;
 
+/// Above Settings opened while a job runs.
+pub(crate) const SETTINGS_WAIT: &str =
+    "A job is running. Settings can be looked at now and changed when it ends.";
+
 impl App {
     fn change_folder(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
@@ -35,7 +39,18 @@ impl App {
     }
 
     /// Things you set on the left; facts and links, which are not settings, on the right.
+    /// Read-only while a job runs: a change of folder or tools mid-job could pull the job's
+    /// ground away, so everything waits for it to end.
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        let busy = self.running();
+        if busy {
+            ui.add(egui::Label::new(txt(SETTINGS_WAIT, 13.0, 600.0, t.ink)).wrap());
+            ui.add_space(10.0);
+        }
+        ui.add_enabled_ui(!busy, |ui| self.settings_body(ui, t));
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let w = ui.available_width();
         if w >= 640.0 {
             let side = (w * 0.3).clamp(240.0, 380.0);

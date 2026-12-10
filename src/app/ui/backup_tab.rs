@@ -593,12 +593,15 @@ impl App {
             };
             put(ui, pos2(lx, by), left_top, title(&name), left_max);
             put(ui, pos2(lx, sub_y), left_top, sub(&how), left_max);
-            // Dropped 4 points so its baseline meets the larger name.
+            // The whole path, so where backups go is plain without opening Settings; cut in the
+            // middle when long. Dropped 4 points so its baseline meets the larger name.
+            let path = self.dest.display().to_string();
+            let path = short_path_in(ui, &path, 13.0, 600.0, right_max);
             let shown = put(
                 ui,
                 pos2(rx, by + 4.0),
                 Align2::RIGHT_TOP,
-                txt(&dest_name, 13.0, 600.0, t.ink),
+                txt(&path, 13.0, 600.0, t.ink),
                 right_max,
             );
             ui.interact(shown, ui.scope_id().with("dest"), egui::Sense::hover())
@@ -1504,6 +1507,27 @@ mod tests {
         assert!(text.contains("DCIM") && text.contains("Download"), "{text}");
         assert!(text.contains("Files not in a folder"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
+    }
+
+    #[test]
+    fn the_backup_page_shows_where_backups_go_in_full() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        app.dest = PathBuf::from(r"E:\Family\Phone backups");
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.content(ui, t);
+        });
+        assert!(text.contains(r"E:\Family\Phone backups"), "{text}");
+    }
+
+    #[test]
+    fn settings_opened_during_a_job_say_they_wait_for_it() {
+        use super::super::settings::SETTINGS_WAIT;
+        assert!(page_text("pixel busy settings").contains(SETTINGS_WAIT));
+        assert!(!page_text("pixel settings").contains(SETTINGS_WAIT));
     }
 
     #[test]
