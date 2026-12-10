@@ -297,3 +297,6 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
     DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
     the list too.
+78. Sounds on time: in Settings, click each sound in turn, quickly. Look for: each starts the
+    moment it is clicked and cuts off the one before. Run a short backup with the window
+    minimized. Look for: the sound plays as the job ends, not seconds later.

@@ -45,10 +45,13 @@ pub const SOUNDS: [(&str, Tune); 6] = [
     ),
 ];
 
+/// Samples a second.
+#[cfg(any(windows, test))]
+const RATE: usize = 22050;
+
 /// A 16-bit mono WAV in memory, ready for Windows to play.
 #[cfg(any(windows, test))]
 fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
-    const RATE: usize = 22050;
     let end = notes.iter().map(|n| n.1 + n.2).fold(0.0, f32::max);
     let mut mixed = vec![0.0f32; (end * RATE as f32) as usize + 1];
     for (pitch, start, len) in notes {
@@ -81,28 +84,170 @@ fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
     out
 }
 
-/// Plays on its own thread so the window never waits; a new sound cuts off the last one.
+/// Builds every tune ahead of time, so the first sound is not late. Call once at start.
+pub fn warm() {
+    #[cfg(windows)]
+    let _ = player();
+}
+
+/// Plays without the window waiting; a new sound cuts off the last one.
 pub fn play_sound(tune: Tune) {
     #[cfg(windows)]
-    std::thread::spawn(move || {
-        use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT};
-        let bytes = wav(tune);
-        // SAFETY: without SND_ASYNC the call returns only when the sound ends, so `bytes` outlives it.
-        unsafe {
-            PlaySoundW(
-                bytes.as_ptr().cast(),
-                std::ptr::null_mut(),
-                SND_MEMORY | SND_NODEFAULT,
-            )
-        };
-    });
+    let _ = player().send(tune);
     #[cfg(not(windows))]
     let _ = tune;
+}
+
+/// The player's thread, started on first use, which holds every tune built and the sound
+/// device. The device opens on the first sound and stays open while sounds keep coming, and
+/// closes after a quiet spell so an idle app holds no sound stream.
+#[cfg(windows)]
+fn player() -> &'static std::sync::mpsc::Sender<Tune> {
+    use std::sync::{OnceLock, mpsc};
+    static PLAYER: OnceLock<mpsc::Sender<Tune>> = OnceLock::new();
+    PLAYER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Tune>();
+        std::thread::spawn(move || {
+            // Built once and kept for the life of the app, so the device may play from them.
+            let built: Vec<(Tune, &'static [u8])> = SOUNDS
+                .iter()
+                .map(|s| s.1)
+                .chain([PROBLEM])
+                .map(|t| (t, &*wav(t).leak()))
+                .collect();
+            let mut out = Device::default();
+            loop {
+                let tune = if out.is_open() {
+                    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                        Ok(t) => t,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            out.close();
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(t) => t,
+                        Err(_) => break,
+                    }
+                };
+                if let Some((_, bytes)) = built.iter().find(|(t, _)| *t == tune) {
+                    // The samples, after the 44-byte WAV header.
+                    out.play(&bytes[44..]);
+                }
+            }
+            out.close();
+        });
+        tx
+    })
+}
+
+/// A Windows wave-out device and the one buffer it may be playing.
+#[cfg(windows)]
+struct Device {
+    handle: windows_sys::Win32::Media::Audio::HWAVEOUT,
+    buffer: windows_sys::Win32::Media::Audio::WAVEHDR,
+    prepared: bool,
+}
+
+#[cfg(windows)]
+impl Default for Device {
+    fn default() -> Self {
+        Self {
+            handle: std::ptr::null_mut(),
+            buffer: Default::default(),
+            prepared: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Device {
+    const HDR: u32 = std::mem::size_of::<windows_sys::Win32::Media::Audio::WAVEHDR>() as u32;
+
+    fn is_open(&self) -> bool {
+        !self.handle.is_null()
+    }
+
+    /// Stops what is playing and plays `samples`, which must outlive the next stop or close.
+    fn play(&mut self, samples: &'static [u8]) {
+        use windows_sys::Win32::Media::Audio::*;
+        // SAFETY: the buffer lives in `self`, which stays put on the player's thread, and is
+        // unprepared (after a reset returns it) before it is pointed at other samples.
+        unsafe {
+            if self.is_open() {
+                self.stop();
+            } else {
+                let format = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM as u16,
+                    nChannels: 1,
+                    nSamplesPerSec: RATE as u32,
+                    nAvgBytesPerSec: RATE as u32 * 2,
+                    nBlockAlign: 2,
+                    wBitsPerSample: 16,
+                    cbSize: 0,
+                };
+                if waveOutOpen(&mut self.handle, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != 0 {
+                    // No sound device: nothing to play on, and the next sound tries again.
+                    self.handle = std::ptr::null_mut();
+                    return;
+                }
+            }
+            self.buffer = WAVEHDR {
+                lpData: samples.as_ptr().cast_mut(),
+                dwBufferLength: samples.len() as u32,
+                ..Default::default()
+            };
+            if waveOutPrepareHeader(self.handle, &mut self.buffer, Self::HDR) == 0 {
+                self.prepared = true;
+                waveOutWrite(self.handle, &mut self.buffer, Self::HDR);
+            }
+        }
+    }
+
+    /// Cuts off what is playing and hands its buffer back.
+    unsafe fn stop(&mut self) {
+        use windows_sys::Win32::Media::Audio::*;
+        unsafe {
+            waveOutReset(self.handle);
+            if self.prepared {
+                waveOutUnprepareHeader(self.handle, &mut self.buffer, Self::HDR);
+                self.prepared = false;
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if self.is_open() {
+            // SAFETY: the handle came from waveOutOpen and is closed once.
+            unsafe {
+                self.stop();
+                windows_sys::Win32::Media::Audio::waveOutClose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plays the chime, cut off by the problem sound, on this PC's speakers.
+    #[test]
+    #[ignore = "needs a sound device and someone listening"]
+    #[cfg(windows)]
+    fn a_new_sound_cuts_off_the_last() {
+        let mut out = Device::default();
+        out.play(wav(SOUNDS[0].1).leak());
+        assert!(out.is_open(), "no sound device");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        out.play(wav(PROBLEM).leak());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        out.close();
+        assert!(!out.is_open());
+    }
 
     #[test]
     fn sounds_are_valid_wav() {

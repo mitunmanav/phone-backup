@@ -593,6 +593,7 @@ impl App {
         if app.auto_zoom.is_some() {
             app.auto_zoom = Some(ctx.zoom_factor());
         }
+        sound::warm();
         {
             // Looks for phones every 2 seconds, except while a job is using a phone.
             let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
