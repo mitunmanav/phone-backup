@@ -21,7 +21,7 @@ use crate::phone::{
 };
 use crate::store::plain_path;
 use crate::words::size;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -179,28 +179,51 @@ fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
 }
 
 /// Lists every installed app's installer files as `size mtime package path`, then the end line.
-/// A failed package list says so, as an empty one would also mean "no apps".
-const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do for a in $(pm path $p | cut -d: -f2); do stat -c "%s %Y $p %n" $a; done; done; echo __pb_end=0"#;
+/// A failed package list says so, as an empty one would also mean "no apps". An app whose
+/// installers could not all be listed is named after `APP_FAILED`.
+const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do paths=$(pm path $p) || { echo __pb_app_failed $p; continue; }; for a in $(echo "$paths" | cut -d: -f2); do stat -c "%s %Y $p %n" $a || echo __pb_app_failed $p; done; done; echo __pb_end=0"#;
+
+/// The start of the line `APPS` prints for an app whose `pm path` or `stat` failed.
+const APP_FAILED: &str = "__pb_app_failed ";
 
 /// One app installer file: (size, mtime, package, path on the phone).
 type Apk = (u64, i64, String, String);
 
-/// Reads what `APPS` printed; None when the package list failed or was cut short.
-fn parse_apps(out: &str) -> Option<Vec<Apk>> {
+/// Reads what `APPS` printed: the installers, and the apps whose installers could not all be
+/// listed, which have none in the list. None when the package list failed or was cut short.
+fn parse_apps(out: &str) -> Option<(Vec<Apk>, BTreeSet<String>)> {
     let mut apks = Vec::new();
+    let mut failed = BTreeSet::new();
     let mut ended = false;
     for line in out.lines().map(|l| l.trim_end_matches('\r')) {
         if line == "__pb_failed" {
             return None;
         }
         ended |= line.starts_with(END);
-        if let Some((size, mtime, rest)) = parse_stat(line)
+        if let Some(pkg) = line.strip_prefix(APP_FAILED) {
+            failed.insert(pkg.trim().to_string());
+        } else if let Some((size, mtime, rest)) = parse_stat(line)
             && let Some((pkg, path)) = rest.trim().split_once(' ')
         {
             apks.push((size, mtime, pkg.to_string(), path.to_string()));
         }
     }
-    ended.then_some(apks)
+    // A part of an app's set alone would make the backup hold old and new pieces mixed.
+    apks.retain(|a| !failed.contains(&a.2));
+    ended.then_some((apks, failed))
+}
+
+/// The problem line for apps whose installers the phone could not all list.
+fn apps_unlisted(failed: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = failed.iter().map(String::as_str).collect();
+    let (what, it) = match names.len() {
+        1 => ("this app", "it keeps its copy"),
+        _ => ("these apps", "they keep their copies"),
+    };
+    format!(
+        "The phone did not list every installer file of {what}, so {it} from the last backup: {}.",
+        names.join(", ")
+    )
 }
 
 /// For the fuzz targets in fuzz/: reads any text as a phone's file listing.
@@ -270,7 +293,7 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
         );
     }
     let apps = parse_apps(&ask(APPS)).ok_or(NOT_MEASURED)?;
-    Ok((files, apps.iter().map(|a| a.0).sum()))
+    Ok((files, apps.0.iter().map(|a| a.0).sum()))
 }
 
 const NOT_PULLED: &str =
@@ -757,8 +780,9 @@ fn plan_storage(
     Ok(())
 }
 
-/// Plans the app installers: each app's files go to `apps/<package>/`.
-fn plan_apps(root: &Path, mut apks: Vec<Apk>, plan: &mut Plan) {
+/// Plans the app installers: each app's files go to `apps/<package>/`. The apps that `failed`
+/// to list are left as they are, so the app list counts as whole only without them.
+fn plan_apps(root: &Path, (mut apks, failed): (Vec<Apk>, BTreeSet<String>), plan: &mut Plan) {
     apks.sort_by(|a, b| a.3.cmp(&b.3));
     let mut seen = HashSet::new();
     for (size, mtime, pkg, path) in apks {
@@ -778,7 +802,11 @@ fn plan_apps(root: &Path, mut apks: Vec<Apk>, plan: &mut Plan) {
             local,
         });
     }
-    plan.whole.push("apps".into());
+    if failed.is_empty() {
+        plan.whole.push("apps".into());
+    } else {
+        plan.problems.push(apps_unlisted(&failed));
+    }
 }
 
 /// Installers in the app folders of `listed` (folder to the names the phone listed, lower case)
@@ -1468,7 +1496,7 @@ mod tests {
     #[test]
     fn reads_the_app_list() {
         let out = "100 1700000000 com.x /data/app/x/base.apk\n20 1700000000 com.x /data/app/x/split_a.apk\n__pb_end=0\n";
-        let apps = parse_apps(out).unwrap();
+        let (apps, failed) = parse_apps(out).unwrap();
         assert_eq!(apps.len(), 2);
         assert_eq!(
             apps[1],
@@ -1479,7 +1507,26 @@ mod tests {
                 "/data/app/x/split_a.apk".into()
             )
         );
-        assert_eq!(parse_apps("__pb_end=0\n"), Some(Vec::new()));
+        assert!(failed.is_empty());
+        assert_eq!(
+            parse_apps("__pb_end=0\n"),
+            Some((Vec::new(), BTreeSet::new()))
+        );
+    }
+
+    #[test]
+    fn an_app_with_a_piece_not_listed_is_left_out_whole() {
+        let out = "100 1700000000 com.x /data/app/x/base.apk\n__pb_app_failed com.x\r\n5 1700000000 com.y /data/app/y/base.apk\n__pb_end=0\n";
+
+        let (apps, failed) = parse_apps(out).unwrap();
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].2, "com.y");
+        assert_eq!(failed, BTreeSet::from(["com.x".to_string()]));
+        assert!(
+            apps_unlisted(&failed)
+                .ends_with("this app, so it keeps its copy from the last backup: com.x.")
+        );
     }
 
     #[test]

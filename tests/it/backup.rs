@@ -472,6 +472,38 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
 }
 
 #[test]
+fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
+    let phone = FakePhone::new();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    let pieces = text(&root, "apps/com.x/pieces.txt");
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.break_stat("/data/app/com.x/split.apk");
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
+    assert_eq!(text(&root, "apps/com.x/pieces.txt"), pieces);
+    assert!(
+        s.problems.iter().any(|p| p.contains("com.x")),
+        "{:?}",
+        s.problems
+    );
+}
+
+#[test]
 fn a_second_phone_with_the_same_serial_number_gets_its_own_folder() {
     let first = phone_with_photos();
     let second = FakePhone::new();

@@ -57,6 +57,8 @@ struct State {
     during_pull: BTreeMap<String, (Vec<u8>, i64)>,
     /// Files whose pulls copy only half of them.
     half_pulls: BTreeSet<String>,
+    /// App installer files whose `stat` fails in the app list.
+    unstat: BTreeSet<String>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
@@ -435,6 +437,11 @@ impl FakePhone {
         self.state().half_pulls.insert(path.into());
     }
 
+    /// From now on, `stat` of the app installer at `path` fails in the app list.
+    pub fn break_stat(&self, path: &str) {
+        self.state().unstat.insert(path.into());
+    }
+
     /// From now on, each push copies only half of every file.
     pub fn break_pushes(&self) {
         self.state().short_pushes = true;
@@ -474,11 +481,13 @@ impl FakePhone {
         self.state().read_only.insert(folder.into());
     }
 
-    /// Undoes `break_pushes`, `break_pull` and `stick`: the phone works as it should again.
+    /// Undoes `break_pushes`, `break_pull`, `break_stat` and `stick`: the phone works as it
+    /// should again.
     pub fn mend(&self) {
         let mut s = self.state();
         s.short_pushes = false;
         s.half_pulls.clear();
+        s.unstat.clear();
         s.stuck.clear();
     }
 
@@ -840,7 +849,10 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         for pkg in &s.apps {
             let dir = format!("/data/app/{pkg}/");
             for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
-                out += &format!("{} {t} {pkg} {p}\n", b.len());
+                out += &match s.unstat.contains(p) {
+                    true => format!("__pb_app_failed {pkg}\n"),
+                    false => format!("{} {t} {pkg} {p}\n", b.len()),
+                };
             }
         }
         return out + "__pb_end=0\n";

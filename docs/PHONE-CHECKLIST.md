@@ -356,3 +356,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     Type. Pick each: the files reorder at once, Newest first puts the latest photo first, and
     Largest first puts videos before photos. Pick a folder: it keeps the order chosen. In
     "Pick single files…", Newest first is not offered: the phone's files have no dates there.
+90. App list after an app update: with USB debugging on, update an app that has split
+    installers (most Play Store apps), then back up with Apps ticked. Look for: the report has
+    no line "The phone did not list every installer file of …", and the app's folder under
+    apps holds the new pieces only, with a pieces.txt that names each of them.
