@@ -954,7 +954,7 @@ fn restore_files_as(
                 .map(|j| format!("{temp}/{}", phone_name(&j.remote)))
                 .collect();
             let paths: Vec<&str> = at.iter().map(String::as_str).collect();
-            let said = device.shell_each("sha256sum", &paths);
+            let said = device.hash_each(&paths);
             let bad = differ_on_phone(&said, &paths, &sent_sums);
             let (wrong, right): (Vec<_>, Vec<_>) = sending
                 .into_iter()

@@ -50,20 +50,14 @@ pub trait Device: Send + Sync {
     /// even after Stop, and returns everything it printed, with the paths of every batch whose
     /// answer did not come back whole: those may or may not have been acted on.
     fn shell_each(&self, cmd: &str, paths: &[&str]) -> Each {
-        let mut each = Each::default();
-        let end = format!("; echo {EACH_END}");
-        for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
-            let line = std::iter::once(cmd.to_string())
-                .chain(batch.iter().map(|p| sh_quote(p)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let said = self.shell_to_end(&format!("{line}{end}"));
-            match said.ok().as_deref().and_then(answered) {
-                Some(o) => each.out += o,
-                None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),
-            }
-        }
-        each
+        each_by(cmd, paths, |line| self.shell_to_end(line))
+    }
+
+    /// `sha256sum` of `paths`, as [`Device::shell_each`] runs it, but each batch runs as long as
+    /// the phone still answers, as [`Device::shell`] does: hashing a batch of big videos can take
+    /// the phone far longer than a minute. Stop ends it; the batches cut short are unanswered.
+    fn hash_each(&self, paths: &[&str]) -> Each {
+        each_by("sha256sum", paths, |line| self.shell(line))
     }
 
     /// Runs one shell line and returns its output as bytes, untouched: for files, such as picture
@@ -131,6 +125,25 @@ pub struct Each {
 
 /// The last line of each `shell_each` batch: without it the answer was cut short.
 const EACH_END: &str = "phone-backup-done";
+
+/// Runs `<cmd> 'path' 'path' ...` with `run`, in batches that fit one command line; see
+/// [`Device::shell_each`].
+fn each_by(cmd: &str, paths: &[&str], run: impl Fn(&str) -> Result<String, String>) -> Each {
+    let mut each = Each::default();
+    let end = format!("; echo {EACH_END}");
+    for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
+        let line = std::iter::once(cmd.to_string())
+            .chain(batch.iter().map(|p| sh_quote(p)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let said = run(&format!("{line}{end}"));
+        match said.ok().as_deref().and_then(answered) {
+            Some(o) => each.out += o,
+            None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),
+        }
+    }
+    each
+}
 
 /// What a batch printed before its end line, or None when the end line is missing.
 pub(crate) fn answered(out: &str) -> Option<&str> {
@@ -267,5 +280,50 @@ mod tests {
         assert_eq!(each.unanswered, paths[100..]);
         assert!(each.out.starts_with("rm -f '/sdcard/0'"));
         assert!(!each.out.contains("half"));
+    }
+
+    /// A phone that takes over a minute to hash: a command run to the end gives up on it, one
+    /// run as long as the phone answers does not.
+    struct SlowHash;
+
+    impl Device for SlowHash {
+        fn serial(&self) -> &str {
+            "slow"
+        }
+
+        fn id(&self) -> String {
+            "slow".into()
+        }
+
+        fn shell(&self, line: &str) -> Result<String, String> {
+            let (cmd, end) = line.rsplit_once("; echo ").unwrap();
+            Ok(format!("{cmd}\n{end}\n"))
+        }
+
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Err("no answer in time".into())
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn hashing_waits_for_a_slow_phone() {
+        let each = SlowHash.hash_each(&["/sdcard/big.mp4"]);
+
+        assert!(each.unanswered.is_empty());
+        assert!(each.out.starts_with("sha256sum '/sdcard/big.mp4'"));
     }
 }
