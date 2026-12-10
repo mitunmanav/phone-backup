@@ -153,7 +153,7 @@ fn not_backed_up(name: &str) -> String {
 
 /// True for a "Permission denied" line of `find` or `stat` about an app's private folder
 /// (`Android/data`, `Android/obb` or a folder inside them), which Android keeps shut on purpose.
-fn app_folder_denied(line: &str) -> bool {
+pub(crate) fn app_folder_denied(line: &str) -> bool {
     let Some(said) = line.strip_suffix(": Permission denied") else {
         return false;
     };

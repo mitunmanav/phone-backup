@@ -261,6 +261,34 @@ fn a_restore_check_changes_nothing_on_the_phone() {
 }
 
 #[test]
+fn a_restore_check_stops_when_the_phone_could_not_list_its_files() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.unreadable("/sdcard");
+
+    let said = restore_files(&new, &root, None, None, true, &quiet);
+
+    assert_eq!(
+        said,
+        Err("The phone could not list its files, so nothing was copied. Unlock the phone, then try again.".into())
+    );
+}
+
+#[test]
+fn a_restore_stops_when_the_phone_listing_is_cut_short() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("find ");
+
+    let said = restore_files(&new, &root, None, None, false, &quiet);
+
+    assert!(said.is_err(), "{said:?}");
+    assert!(new.pushed().is_empty());
+}
+
+#[test]
 fn a_restore_installs_only_the_apps_the_phone_lacks() {
     let old = FakePhone::new();
     old.add_app("com.kept", &[("base.apk", "kept")]);

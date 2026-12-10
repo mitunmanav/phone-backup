@@ -1,8 +1,8 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, load_renamed, load_sums, phone_sums, rel, report_lost,
-    save_report, sha256,
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, app_folder_denied, load_renamed, load_sums, phone_sums,
+    rel, report_lost, save_report, sha256,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
@@ -746,22 +746,33 @@ fn restore_files_as(
 
     report(Msg::Status("Checking what is already on the phone…".into()));
     let roots: BTreeSet<String> = jobs.iter().map(|j| storage_of(&j.remote)).collect();
-    let mut on_phone = HashSet::new();
+    let (mut on_phone, mut listed) = (HashSet::new(), true);
     for root in &roots {
-        // Android's shared storage ignores letter case, so compare names in lower case.
-        on_phone.extend(
-            device
-                .shell(&format!("find {}/ -type f", sh_quote(root)))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_lowercase),
-        );
+        let said = device
+            .shell(&format!(
+                "find {}/ -type f 2>&1; echo {LISTED}$?",
+                sh_quote(root)
+            ))
+            .unwrap_or_default();
+        match phone_files(&said) {
+            // Android's shared storage ignores letter case, so compare names in lower case.
+            Some(files) => on_phone.extend(files.map(str::to_lowercase)),
+            None => {
+                listed = false;
+                break;
+            }
+        }
     }
     if stopped() {
         return Err("You stopped the restore. Nothing was copied.".into());
     }
     if !device.connected() {
         return Err(DISCONNECTED_RESTORE.into());
+    }
+    // Without the whole list every file would count as missing: the numbers would be wrong,
+    // and a nearly full phone could be told there is not enough space.
+    if !listed {
+        return Err(NOT_LISTED.into());
     }
     let (already, jobs): (Vec<Job>, Vec<Job>) = jobs
         .into_iter()
@@ -1231,6 +1242,32 @@ const NO_STORAGES: &str = "The phone did not say which storages it has, so nothi
 
 const DISCONNECTED_RESTORE: &str = "The phone was disconnected. Files copied so far stay on the phone; plug it back in and restore again to continue.";
 
+/// The error of a restore when the phone did not finish the list of the files it has.
+const NOT_LISTED: &str =
+    "The phone could not list its files, so nothing was copied. Unlock the phone, then try again.";
+
+/// Starts the last line of the phone's file list, with `find`'s exit code after it.
+const LISTED: &str = "__pb_end=";
+
+/// The files in what `find <root>/ -type f 2>&1; echo __pb_end=$?` printed, or None when the
+/// list was cut short or a folder could not be read. Android keeping an app's private folder
+/// shut does not count: nothing is restored there.
+fn phone_files(said: &str) -> Option<impl Iterator<Item = &str>> {
+    // The end line comes last; a file's name may hold its text too.
+    let (list, code) = said.trim_end().rsplit_once(LISTED)?;
+    if !(list.is_empty() || list.ends_with('\n')) {
+        return None;
+    }
+    let code: i32 = code.trim().parse().ok()?;
+    let lines = list.lines().map(|l| l.trim_end_matches('\r'));
+    let errors: Vec<&str> = lines.clone().filter(|l| l.starts_with("find:")).collect();
+    let fine = match code {
+        0 => errors.is_empty(),
+        _ => !errors.is_empty() && errors.iter().all(|l| app_folder_denied(l)),
+    };
+    fine.then(|| lines.filter(|l| !l.is_empty() && !l.starts_with("find:")))
+}
+
 /// The error of `scan` for a folder with no saved files.
 const NO_FILES: &str = "This folder has no saved files.";
 
@@ -1447,6 +1484,49 @@ fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(said: &str) -> Option<Vec<&str>> {
+        phone_files(said).map(Iterator::collect)
+    }
+
+    #[test]
+    fn a_whole_phone_listing_gives_its_files() {
+        let said = "/sdcard/a.jpg\r\n/sdcard/DCIM/b.jpg\n__pb_end=0\n";
+        assert_eq!(
+            listed(said),
+            Some(vec!["/sdcard/a.jpg", "/sdcard/DCIM/b.jpg"])
+        );
+        assert_eq!(listed("__pb_end=0\n"), Some(vec![]));
+    }
+
+    #[test]
+    fn app_folders_android_keeps_shut_do_not_fail_the_listing() {
+        let said = "/sdcard/a.jpg\nfind: '/sdcard/Android/data': Permission denied\nfind: '/sdcard/Android/obb': Permission denied\n__pb_end=1\n";
+        assert_eq!(listed(said), Some(vec!["/sdcard/a.jpg"]));
+    }
+
+    #[test]
+    fn a_failed_or_cut_phone_listing_gives_nothing() {
+        // Another folder refused.
+        let refused = "/sdcard/a.jpg\nfind: '/sdcard/Music': Permission denied\n__pb_end=1\n";
+        assert_eq!(listed(refused), None);
+        // A failure that printed nothing.
+        assert_eq!(listed("/sdcard/a.jpg\n__pb_end=1\n"), None);
+        // Cut short: no end line, or one cut in half.
+        assert_eq!(listed("/sdcard/a.jpg\n/sdcard/b"), None);
+        assert_eq!(listed("/sdcard/a.jpg\n__pb_en"), None);
+        assert_eq!(listed("/sdcard/a.jpg\n__pb_end="), None);
+        // An error with a code of 0 is not trusted either.
+        assert_eq!(listed("find: '/sdcard/x': I/O error\n__pb_end=0\n"), None);
+    }
+
+    #[test]
+    fn a_file_named_like_the_end_line_is_not_taken_for_it() {
+        let said = "/sdcard/x__pb_end=0\n";
+        assert_eq!(listed(said), None);
+        let said = "/sdcard/x__pb_end=0\n__pb_end=0\n";
+        assert_eq!(listed(said), Some(vec!["/sdcard/x__pb_end=0"]));
+    }
 
     fn backup(files: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

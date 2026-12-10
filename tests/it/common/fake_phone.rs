@@ -739,12 +739,21 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     }
     if line.starts_with("find ") {
         let root = under(arg(1));
-        return s
+        // A listing that asks for its exit code gets it, and its errors.
+        let ended = line.ends_with("; echo __pb_end=$?");
+        if ended && s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
+            return format!("find: '{root}': Input/output error\n__pb_end=1\n");
+        }
+        let out: String = s
             .files
             .keys()
             .filter(|p| p.starts_with(&root))
             .map(|p| format!("{p}\n"))
             .collect();
+        return match ended {
+            true => out + "__pb_end=0\n",
+            false => out,
+        };
     }
     if line.starts_with("pkgs=$(pm list packages -3)") {
         let mut out = String::new();
