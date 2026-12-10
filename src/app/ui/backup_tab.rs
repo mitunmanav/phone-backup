@@ -39,6 +39,12 @@ pub(crate) struct Cord<'a> {
     pub(crate) coil: Option<Rect>,
 }
 
+/// The card in the middle of the page while the helper installs: the phone may wait for a tap.
+const INSTALL_CARD: (&str, &str) = (
+    "Tap Install on your phone",
+    "Only if the phone asks. On some phones the button says Install anyway. Phone Backup Helper is removed again at the end.",
+);
+
 /// Under "Ready to back up" while contacts and messages are picked.
 const HELPER_NOTE: &str =
     "For contacts and messages, a helper app goes on the phone and is removed after";
@@ -621,6 +627,40 @@ impl App {
         }
     }
 
+    /// Over the middle of the page while the helper installs, so a phone waiting for a tap is
+    /// not missed.
+    fn install_card(&self, ui: &mut egui::Ui, t: &Tokens) {
+        // Centred by the height it had last frame, so it fits its words at any width.
+        let id = ui.scope_id().with("install card");
+        let height = ui.data(|d| d.get_temp(id)).unwrap_or(180.0);
+        let page = ui.clip_rect();
+        let width = (page.width() - 32.0).min(440.0);
+        let card = Rect::from_center_size(page.center(), vec2(width, height));
+        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0).as_deref(), 44.0);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+        let drawn = egui::Frame::new()
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(12)
+            .inner_margin(24)
+            .show(&mut ui, |ui| {
+                ui.set_width(width - 48.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(glyph)
+                            .font(FontId::new(size, FontFamily::Name("icons".into())))
+                            .color(t.accent),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(txt(INSTALL_CARD.0, 22.0, 600.0, t.ink));
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(txt(INSTALL_CARD.1, 13.0, 400.0, t.muted)).wrap());
+                });
+            });
+        let height = drawn.response.rect.height();
+        ui.data_mut(|d| d.insert_temp(id, height));
+    }
+
     pub(crate) fn backup_tab(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Cmd {
         let busy = self.busy.load(Ordering::Relaxed);
         let muted = |s: &str| RichText::new(s).color(t.muted);
@@ -696,7 +736,8 @@ impl App {
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase == Phase::Idle && quiet(ui, t, "Choose folders…", true).clicked() {
+                    if phase == Phase::Idle && quiet(ui, t, "Choose foldersâ€¦", true).clicked()
+                    {
                         self.choosing = true;
                     }
                 });
@@ -760,6 +801,9 @@ impl App {
             }
             ui.add_space(10.0);
             self.connect_help(ui, t, true);
+        }
+        if phase == Phase::Running && self.status == phone::HELPER_INSTALLING {
+            self.install_card(ui, t);
         }
 
         let files_on = self.pick.files && self.pick.kinds.contains(&true);
@@ -1115,7 +1159,7 @@ impl App {
                     None if reading => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the phone…");
+                            ui.label("Reading the phoneâ€¦");
                         });
                     }
                     None => {
@@ -1242,7 +1286,7 @@ impl App {
                                 ui.label(RichText::new(e).color(t.error));
                             }
                             if s.errors.len() > SHOWN_ERRORS {
-                                ui.label(muted(&format!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
+                                ui.label(muted(&format!("â€¦and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
                             }
                         }
                         for problem in &s.problems {
@@ -1327,7 +1371,22 @@ mod tests {
 
     /// Every line of text the page draws under the backup for `s`.
     fn result_text(s: Summary) -> String {
-        let mut app = after(s);
+        drawn_text(&mut after(s), |app, ui, t| app.backup_result(ui, t))
+    }
+
+    /// Every line of text the whole backup page draws for the test data `fixture`.
+    fn page_text(fixture: &str) -> String {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, fixture).is_empty());
+        drawn_text(&mut app, |app, ui, t| {
+            app.backup_tab(ui, t);
+        })
+    }
+
+    /// Every line of text `draw` puts on the screen.
+    fn drawn_text(app: &mut App, mut draw: impl FnMut(&mut App, &mut egui::Ui, &Tokens)) -> String {
         let mut fonts = egui::FontDefinitions::default();
         let plain = fonts.families[&egui::FontFamily::Proportional].clone();
         for name in ["semibold", "icons"] {
@@ -1338,7 +1397,7 @@ mod tests {
         let ctx = app.ctx.clone();
         ctx.set_fonts(fonts);
         let t = tokens(false);
-        let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| app.backup_result(ui, &t));
+        let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
         drawn.textures_delta.clear();
         let mut text = String::new();
         for clipped in &drawn.shapes {
@@ -1356,6 +1415,21 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn while_the_helper_installs_a_card_says_what_to_tap_on_the_phone() {
+        let text = page_text("pixel busy install");
+
+        assert!(text.contains(INSTALL_CARD.0), "{text}");
+        assert!(text.contains(INSTALL_CARD.1), "{text}");
+    }
+
+    #[test]
+    fn the_install_card_goes_when_that_step_ends() {
+        let text = page_text("pixel busy");
+
+        assert!(!text.contains(INSTALL_CARD.0), "{text}");
     }
 
     #[test]
@@ -1456,10 +1530,10 @@ mod tests {
             "{title}"
         );
         assert!(note.contains("tap Install"), "{note}");
-        let (title, note) = running_words("Copying 3 of 9 files…", "DCIM/a.jpg");
+        let (title, note) = running_words("Copying 3 of 9 filesâ€¦", "DCIM/a.jpg");
         assert_eq!(
             (title.as_str(), note.as_str()),
-            ("Copying 3 of 9 files…", "a.jpg")
+            ("Copying 3 of 9 filesâ€¦", "a.jpg")
         );
     }
 
