@@ -295,6 +295,167 @@ fn small<R: std::io::BufRead + std::io::Seek>(
     ))
 }
 
+/// Room between the window's edge and the picker's contents.
+const EDGE: f32 = 16.0;
+/// Narrower than this, the choosing tools go on a row under the title instead of beside it.
+const ONE_BAR: f32 = 820.0;
+/// Narrower than this, the folders are a drop-down above the grid instead of a list beside it.
+const NARROW: f32 = 560.0;
+/// The shortest the grid gets, on the smallest window.
+const MIN_GRID: f32 = 120.0;
+/// Room between tiles.
+const GAP: f32 = 8.0;
+
+/// What a frame of the grid saw: the files in view, the previews still wanted for them, and a
+/// file clicked to be shown large.
+#[derive(Default)]
+struct Seen {
+    shown: Vec<PathBuf>,
+    wanted: Vec<PathBuf>,
+    want_big: Option<PathBuf>,
+}
+
+/// The folder list's width, or None when it is a drop-down instead, and the grid's width, for a
+/// picker `full` points wide.
+fn sides(full: f32) -> (Option<f32>, f32) {
+    if full < NARROW {
+        (None, full)
+    } else {
+        let side = (full * 0.22).clamp(150.0, 240.0);
+        // The line between them and the room on each side of it.
+        (Some(side), full - side - 20.0)
+    }
+}
+
+/// How many tiles fit side by side in a grid `width` points wide: at least one.
+fn columns(width: f32) -> usize {
+    ((width + GAP) / (TILE + GAP)).floor().max(1.0) as usize
+}
+
+/// Select all, Select none and how many are chosen. Both buttons act on the files shown: all of
+/// them, or one folder's. `rtl`: laid out from the right, as beside the title.
+fn select_tools(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    p: &mut Picker,
+    list: &[(PathBuf, u64, i64)],
+    rtl: bool,
+) {
+    let said = egui::Label::new(
+        RichText::new(format!(
+            "{} of {} chosen",
+            count(p.chosen.len()),
+            files(list.len())
+        ))
+        .color(t.muted),
+    )
+    // Kept whole: on a narrow window it moves under the buttons instead.
+    .wrap_mode(egui::TextWrapMode::Extend);
+    let (all, none) = if rtl {
+        ui.add(said);
+        ui.add_space(8.0);
+        let none = ui.button("Select none").clicked();
+        (ui.button("Select all").clicked(), none)
+    } else {
+        let all = ui.button("Select all").clicked();
+        let none = ui.button("Select none").clicked();
+        ui.add(said);
+        (all, none)
+    };
+    if all {
+        p.chosen.extend(p.rows.iter().map(|&i| list[i].0.clone()));
+    }
+    if none {
+        for &i in &p.rows {
+            p.chosen.remove(&list[i].0);
+        }
+    }
+}
+
+/// The folders, each with how many files it holds: one shows only its own files.
+fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    let mut to = None;
+    let all = format!("All files ({})", count(list.len()));
+    if ui.selectable_label(p.dir.is_none(), all).clicked() {
+        to = Some(None);
+    }
+    for (dir, n) in &p.dirs {
+        let name = dir_name(dir, &p.folder);
+        let on = p.dir.as_ref() == Some(dir);
+        if ui
+            .selectable_label(on, format!("{name} ({})", count(*n)))
+            .on_hover_text(name)
+            .clicked()
+        {
+            to = Some(Some(dir.clone()));
+        }
+    }
+    if let Some(dir) = to {
+        p.rows = files_in(list, dir.as_deref());
+        p.dir = dir;
+        p.big = None;
+    }
+}
+
+/// The folder list as a drop-down `width` points wide, for a narrow window.
+fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], width: f32) {
+    let shown = match &p.dir {
+        Some(dir) => dir_name(dir, &p.folder),
+        None => format!("All files ({})", count(list.len())),
+    };
+    egui::ComboBox::from_id_salt("picker folder")
+        .selected_text(shown)
+        .width(width)
+        .truncate()
+        .show_ui(ui, |ui| folder_list(ui, p, list));
+}
+
+/// The files shown, as tiles in rows, in a box `size` large; or the one chosen to be shown large.
+fn grid(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    p: &mut Picker,
+    list: &[(PathBuf, u64, i64)],
+    size: egui::Vec2,
+    seen: &mut Seen,
+) {
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        ui.set_max_width(size.x);
+        if p.big.is_some() {
+            big_view(ui, t, p, size.y);
+            return;
+        }
+        let cols = columns(size.x);
+        let lines = p.rows.len().div_ceil(cols);
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        // Only the lines in view are built, so 100,000 files stay quick.
+        egui::ScrollArea::vertical()
+            .id_salt(("picker grid", &p.dir))
+            .max_height(size.y)
+            .auto_shrink([false, false])
+            .show_rows(ui, TILE + TILE_NAME, lines, |ui, range| {
+                for line in range {
+                    ui.horizontal(|ui| {
+                        let these: Vec<usize> = p
+                            .rows
+                            .iter()
+                            .skip(line * cols)
+                            .take(cols)
+                            .copied()
+                            .collect();
+                        for i in these {
+                            seen.shown.push(list[i].0.clone());
+                            if let Some(open) = tile(ui, t, p, &list[i], i, &mut seen.wanted) {
+                                seen.want_big = Some(open);
+                            }
+                        }
+                    });
+                }
+            });
+    });
+}
+
 impl App {
     /// Opens the file picker; a worker lists the backup, then makes previews of the rows in view.
     pub(crate) fn open_picker(&mut self, ctx: &egui::Context, folder: PathBuf, delete: bool) {
@@ -434,9 +595,7 @@ impl App {
                 }
             }
         }
-        let mut wanted = Vec::new();
-        let mut shown = Vec::new();
-        let mut want_big = None;
+        let mut seen = Seen::default();
         // Esc leaves the large picture first, not the whole dialog.
         if p.big.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -445,21 +604,44 @@ impl App {
         }
         // Held apart while drawn, so the rest of the picker can change beside it.
         let listed = p.files.take();
-        let close = dialog(
-            ctx,
-            "picker",
-            if p.delete {
-                "Choose files to delete from the phone"
-            } else if p.phone {
-                "Choose single files to back up"
-            } else if self.tab == Tab::Transfer {
-                "Choose files to copy"
-            } else {
-                "Choose files to restore"
-            },
-            1100.0,
-            "Done",
-            |ui| {
+        let title = if p.delete {
+            "Choose files to delete from the phone"
+        } else if p.phone {
+            "Choose single files to back up"
+        } else if self.tab == Tab::Transfer {
+            "Choose files to copy"
+        } else {
+            "Choose files to restore"
+        };
+        let room = ctx.content_rect();
+        // The whole window: the more of the files show at once, the easier they are to choose.
+        let modal = egui::Modal::new(egui::Id::unique("picker"))
+            .frame(egui::Frame::new().fill(t.surface).inner_margin(EDGE))
+            .show(ctx, |ui| {
+                let size = room.size() - vec2(2.0 * EDGE, 2.0 * EDGE);
+                ui.set_min_size(size);
+                ui.set_max_size(size);
+                let list = listed.as_ref().and_then(|l| l.as_ref().ok());
+                // One bar on a wide window; on a narrow one the choosing tools go under it.
+                let one_bar = size.x >= ONE_BAR;
+                let mut done = false;
+                let bar = vec2(size.x, HIT);
+                ui.allocate_ui_with_layout(bar, Layout::right_to_left(Align::Center), |ui| {
+                    done = primary(ui, t, "Done", true);
+                    if one_bar && let Some(list) = list {
+                        ui.add_space(8.0);
+                        select_tools(ui, t, p, list, true);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(title).font(semibold(20.0))).truncate(),
+                        );
+                    });
+                });
+                if !one_bar && let Some(list) = list {
+                    ui.horizontal_wrapped(|ui| select_tools(ui, t, p, list, false));
+                }
+                ui.add_space(8.0);
                 match &listed {
                     None => {
                         ui.horizontal(|ui| {
@@ -471,29 +653,6 @@ impl App {
                         ui.label(RichText::new(e).color(t.error));
                     }
                     Some(Ok(list)) => {
-                        ui.horizontal_wrapped(|ui| {
-                            // Of the files shown: all of them, or one folder's.
-                            if ui.button("Select all").clicked() {
-                                p.chosen.extend(p.rows.iter().map(|&i| list[i].0.clone()));
-                            }
-                            if ui.button("Select none").clicked() {
-                                for &i in &p.rows {
-                                    p.chosen.remove(&list[i].0);
-                                }
-                            }
-                            // Kept whole: on a narrow window it moves under the buttons instead.
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "{} of {} chosen",
-                                        count(p.chosen.len()),
-                                        files(list.len())
-                                    ))
-                                    .color(t.muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
                         if let Some(note) = &p.note {
                             ui.add(egui::Label::new(RichText::new(note).color(t.error)).wrap());
                         }
@@ -537,105 +696,44 @@ impl App {
                             });
                         }
                         ui.add_space(4.0);
-                        // Tall enough for rows of pictures, inside the window: only the
-                        // folders and the grid scroll, not the dialog's body too.
-                        let height = (ctx.content_rect().height() - 330.0).clamp(220.0, 760.0);
-                        // The dialog's width, worked out here: a row's own room is not
-                        // bounded while egui first measures the dialog.
-                        let full = ui
-                            .available_width()
-                            .min(1100.0)
-                            .min(ctx.content_rect().width() - 112.0);
-                        let side = (full * 0.26).clamp(150.0, 260.0);
-                        let grid_w = full - side - 20.0;
-                        ui.horizontal_top(|ui| {
-                            // The folders: one shows only its own files.
-                            ui.allocate_ui_with_layout(
-                                vec2(side, height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("picker folders")
-                                        .max_height(height)
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            ui.style_mut().wrap_mode =
-                                                Some(egui::TextWrapMode::Truncate);
-                                            let mut to = None;
-                                            let all = format!("All files ({})", count(list.len()));
-                                            if ui.selectable_label(p.dir.is_none(), all).clicked() {
-                                                to = Some(None);
-                                            }
-                                            for (dir, n) in &p.dirs {
-                                                let name = dir_name(dir, &p.folder);
-                                                let on = p.dir.as_ref() == Some(dir);
-                                                if ui
-                                                    .selectable_label(
-                                                        on,
-                                                        format!("{name} ({})", count(*n)),
-                                                    )
-                                                    .on_hover_text(name)
-                                                    .clicked()
-                                                {
-                                                    to = Some(Some(dir.clone()));
-                                                }
-                                            }
-                                            if let Some(dir) = to {
-                                                p.rows = files_in(list, dir.as_deref());
-                                                p.dir = dir;
-                                                p.big = None;
-                                            }
-                                        });
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                vec2(grid_w, height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_max_width(grid_w);
-                                    if p.big.is_some() {
-                                        big_view(ui, t, p, height);
-                                        return;
-                                    }
-                                    let gap = 8.0;
-                                    let cols =
-                                        ((grid_w + gap) / (TILE + gap)).floor().max(1.0) as usize;
-                                    let lines = p.rows.len().div_ceil(cols);
-                                    ui.spacing_mut().item_spacing = vec2(gap, gap);
-                                    // Only the lines in view are built, so 100,000 files stay quick.
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("picker grid", &p.dir))
-                                        .max_height(height)
-                                        .auto_shrink([false, false])
-                                        .show_rows(ui, TILE + TILE_NAME, lines, |ui, range| {
-                                            for line in range {
-                                                ui.horizontal(|ui| {
-                                                    let these: Vec<usize> = p
-                                                        .rows
-                                                        .iter()
-                                                        .skip(line * cols)
-                                                        .take(cols)
-                                                        .copied()
-                                                        .collect();
-                                                    for i in these {
-                                                        shown.push(list[i].0.clone());
-                                                        if let Some(open) =
-                                                            tile(ui, t, p, &list[i], i, &mut wanted)
-                                                        {
-                                                            want_big = Some(open);
-                                                        }
-                                                    }
-                                                });
-                                            }
-                                        });
-                                },
-                            );
-                        });
+                        // Only the folders and the grid scroll, in the room left under the bar.
+                        let full = ui.available_width();
+                        match sides(full) {
+                            (Some(side), grid_w) => {
+                                let height = ui.available_height().max(MIN_GRID);
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(side, height),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("picker folders")
+                                                .max_height(height)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| folder_list(ui, p, list));
+                                        },
+                                    );
+                                    ui.separator();
+                                    grid(ui, t, p, list, vec2(grid_w, height), &mut seen);
+                                });
+                            }
+                            (None, grid_w) => {
+                                folder_menu(ui, p, list, grid_w);
+                                ui.add_space(4.0);
+                                let height = ui.available_height().max(MIN_GRID);
+                                grid(ui, t, p, list, vec2(grid_w, height), &mut seen);
+                            }
+                        }
                     }
                 }
-            },
-        );
+                done
+            });
+        let close = modal.inner || modal.should_close();
+        let Seen {
+            shown,
+            wanted,
+            want_big,
+        } = seen;
         p.files = listed;
         forget_thumbs(&mut p.thumbs, &shown, THUMBS_KEPT);
         if wanted != p.asked {
@@ -812,6 +910,19 @@ mod tests {
         forget_thumbs(&mut thumbs, &[path(3), path(4)], 4);
         assert_eq!(thumbs.len(), 2);
         assert!(thumbs.contains_key(&path(3)) && thumbs.contains_key(&path(4)));
+    }
+
+    #[test]
+    fn the_folders_go_in_a_drop_down_on_a_narrow_window() {
+        // The default 960 px window: a list beside a five-wide grid.
+        let (side, grid) = sides(928.0);
+        assert_eq!(side, Some(928.0 * 0.22));
+        assert_eq!(columns(grid), 5);
+        // The smallest 360 px window: a drop-down above a grid as wide as the picker.
+        assert_eq!(sides(328.0), (None, 328.0));
+        assert_eq!(columns(328.0), 2);
+        // Never no columns, however narrow.
+        assert_eq!(columns(40.0), 1);
     }
 
     #[test]

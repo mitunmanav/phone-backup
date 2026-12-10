@@ -316,3 +316,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     each with "Aa", in that theme's colours; Follow Windows shows the sun and the moon split by
     a slanted line. The chosen one has a copper edge and a tick. Click each: the app changes
     theme and the tick moves. Under Dark, move Darkness: the Dark picture's background follows.
+83. Picker fills the window: on Restore, open "Choose files". Look for: the picker covers the
+    whole window, with the title, Select all, Select none, the count and Done in one bar at the
+    top, and more rows of pictures than before. Make the window as narrow as it goes. Look for:
+    Select all and Select none move under the title, and the folders become a drop-down above
+    the pictures.
