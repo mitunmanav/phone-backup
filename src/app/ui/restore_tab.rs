@@ -572,7 +572,7 @@ impl App {
                 .on_disabled_hover_text("Wait for the job to finish.")
                 .clicked()
             {
-                self.ask = Some(Ask::History(b.clone(), listed_runs(&b), version));
+                self.show_ask(Ask::History(b.clone(), listed_runs(&b), version));
             }
         }
         ui.add_enabled(
@@ -794,21 +794,21 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.ask = Some(Ask::Rename(path, name, None));
+                self.show_ask(Ask::Rename(path, name, None));
             }
             Some((2, path)) => self.verify(path),
             Some((3, path)) => self.export(path),
-            Some((4, path)) => self.ask = Some(Ask::Copy(path, None)),
+            Some((4, path)) => self.show_ask(Ask::Copy(path, None)),
             Some((5, path)) => {
                 if !password::has_password(&path) {
-                    self.ask = Some(Ask::Password(path, PwStep::new()));
+                    self.show_ask(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
-                    self.ask = Some(Ask::Password(path.clone(), PwStep::menu(&path)));
+                    self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
                 }
             }
             Some((_, path)) => {
                 let older = listed_runs(&path).len().saturating_sub(1);
-                self.ask = Some(Ask::Delete(path, older));
+                self.show_ask(Ask::Delete(path, older));
             }
             None => {}
         }
@@ -1297,7 +1297,7 @@ impl App {
                         } else {
                             "Use at least 8 characters."
                         };
-                        self.ask = Some(Ask::Archive(path, pw, again, Some(why.into()), must));
+                        self.show_ask(Ask::Archive(path, pw, again, Some(why.into()), must));
                     } else {
                         self.save_zip(path, Some(pw.to_string()));
                     }
@@ -1315,7 +1315,7 @@ impl App {
                         };
                         self.scan(&dir);
                     }
-                    Err(e) => self.ask = Some(Ask::Rename(path, name, Some(e))),
+                    Err(e) => self.show_ask(Ask::Rename(path, name, Some(e))),
                 },
                 None => {}
             },
@@ -1334,7 +1334,7 @@ impl App {
             return;
         };
         let (root, key) = (path.clone(), typed.clone());
-        self.ask = Some(Ask::Unlock(path, typed, None, job, recovery, can));
+        self.show_ask(Ask::Unlock(path, typed, None, job, recovery, can));
         self.ask_busy = true;
         self.later(
             move || {
@@ -1402,7 +1402,7 @@ impl App {
                     sure,
                     err,
                 };
-                self.ask = Some(Ask::Password(path.clone(), step));
+                self.show_ask(Ask::Password(path.clone(), step));
                 if failed {
                     return;
                 }
@@ -1426,7 +1426,7 @@ impl App {
                         match r.and_then(|r| r) {
                             Ok(key) => {
                                 app.protect(path.clone(), false);
-                                app.ask = Some(match key {
+                                app.show_ask(match key {
                                     Ok(key) => Ask::Recovery(path, key.into(), false),
                                     Err(e) => no_recovery_key(&e),
                                 });
@@ -1435,7 +1435,7 @@ impl App {
                                 if let PwStep::New { err, .. } = &mut step {
                                     *err = Some(e);
                                 }
-                                app.ask = Some(Ask::Password(path, step));
+                                app.show_ask(Ask::Password(path, step));
                             }
                         }
                     },
@@ -1446,7 +1446,7 @@ impl App {
                 let typed = pw.clone();
                 let failed = err.is_some();
                 let step = PwStep::Change { pw, again, err };
-                self.ask = Some(Ask::Password(path.clone(), step));
+                self.show_ask(Ask::Password(path.clone(), step));
                 if failed {
                     return;
                 }
@@ -1481,7 +1481,7 @@ impl App {
                     again: Default::default(),
                     err: None,
                 };
-                self.ask = Some(Ask::Password(path, step));
+                self.show_ask(Ask::Password(path, step));
             }
             PwStep::Finish => {
                 let remove = password::lock_of(&path)
@@ -1531,7 +1531,7 @@ impl App {
     pub(crate) fn ask_password(&mut self, folder: &Path, files: bool) -> bool {
         let ask = store::needs_password(folder, files);
         if ask {
-            self.ask = Some(Ask::unlock(folder.to_path_buf(), None));
+            self.show_ask(Ask::unlock(folder.to_path_buf(), None));
         }
         ask
     }

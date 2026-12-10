@@ -208,7 +208,7 @@ impl App {
     /// whose check or last try found the phone's free space unknown asks first.
     pub(crate) fn restore(&mut self, plan: Plan, check: bool) {
         match self.space_unknown(&plan) {
-            Some(said) if !check => self.ask = Some(Ask::SpaceUnknown(plan, said, false)),
+            Some(said) if !check => self.show_ask(Ask::SpaceUnknown(plan, said, false)),
             _ => self.run_restore(plan, check, false),
         }
     }
@@ -336,7 +336,7 @@ impl App {
     pub(crate) fn transfer(&mut self, plan: Option<(Plan, bool)>) {
         match plan {
             Some((plan, false)) => match self.space_unknown(&plan) {
-                Some(said) => self.ask = Some(Ask::SpaceUnknown(plan, said, true)),
+                Some(said) => self.show_ask(Ask::SpaceUnknown(plan, said, true)),
                 None => self.run_transfer(Some((plan, false)), false),
             },
             plan => self.run_transfer(plan, false),

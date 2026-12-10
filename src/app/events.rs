@@ -239,6 +239,17 @@ impl App {
         }
     }
 
+    /// Shows a dialog the user asked for, in place of the open one. A recovery key on screen
+    /// is never replaced, even by a click in the frame it arrived: the new dialog waits until
+    /// the key dialog closes.
+    pub(crate) fn show_ask(&mut self, ask: Ask) {
+        if matches!(self.ask, Some(Ask::Recovery(..))) {
+            self.asks_waiting.push(ask);
+        } else {
+            self.ask = Some(ask);
+        }
+    }
+
     /// A Tools job's news.
     pub(crate) fn on_tool(&mut self, done: tools::Done) {
         let which = if matches!(done, tools::Done::Status(_)) {
@@ -448,6 +459,29 @@ mod tests {
         app.on_msg(Msg::Locked("b".into()));
         assert!(matches!(app.ask, Some(Ask::Recovery(..))));
         assert!(matches!(app.asks_waiting[..], [Ask::Unlock(..)]));
+    }
+
+    #[test]
+    fn a_click_does_not_replace_a_recovery_key_on_screen() {
+        let mut app = app();
+        let key = "KEY".to_string().into();
+        app.ask = Some(Ask::Recovery("a".into(), key, false));
+
+        app.show_ask(Ask::Copy("b".into(), None));
+
+        assert!(matches!(app.ask, Some(Ask::Recovery(..))));
+        assert!(matches!(app.asks_waiting[..], [Ask::Copy(..)]));
+    }
+
+    #[test]
+    fn a_click_replaces_any_other_dialog() {
+        let mut app = app();
+        app.ask = Some(Ask::Note("a".into(), "b".into()));
+
+        app.show_ask(Ask::Copy("b".into(), None));
+
+        assert!(matches!(app.ask, Some(Ask::Copy(..))));
+        assert!(app.asks_waiting.is_empty());
     }
 
     #[test]

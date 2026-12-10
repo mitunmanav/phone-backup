@@ -491,7 +491,7 @@ impl App {
                     {
                         let (pw, again) = (Default::default(), Default::default());
                         let must = password::has_password(&f);
-                        self.ask = Some(Ask::Archive(f, pw, again, None, must));
+                        self.show_ask(Ask::Archive(f, pw, again, None, must));
                     }
                     if quiet(ui, t, "Open a .zip…", !running).clicked()
                         && let Some(zip) = rfd::FileDialog::new()
@@ -500,7 +500,7 @@ impl App {
                     {
                         match library::archive_has_password(&zip) {
                             Ok(true) => {
-                                self.ask = Some(Ask::OpenArchive(zip, Default::default(), None))
+                                self.show_ask(Ask::OpenArchive(zip, Default::default(), None))
                             }
                             Ok(false) => self.open_zip(zip, None),
                             Err(e) => self.tool_msg = Some(("zip", Err(e))),

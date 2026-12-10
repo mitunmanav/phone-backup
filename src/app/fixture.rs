@@ -267,7 +267,7 @@ impl App {
                         run("2026-11-10_143205", "USB or Wi-Fi", 57, 3),
                     ];
                     let pick = Some(runs[1].name.clone());
-                    self.ask = Some(Ask::History(b.unwrap_or_default(), runs, pick));
+                    self.show_ask(Ask::History(b.unwrap_or_default(), runs, pick));
                 }
                 "delete" | "rename" | "copy" | "password" | "password-menu" | "unlock"
                 | "recovery" => {
@@ -278,7 +278,7 @@ impl App {
                         .map(|b| b.path.clone())
                         .unwrap_or_default();
                     let into = self.backups.get(1).map(|b| b.path.clone());
-                    self.ask = Some(match word {
+                    self.show_ask(match word {
                         "delete" => Ask::Delete(b, 3),
                         "rename" => Ask::Rename(
                             b,
