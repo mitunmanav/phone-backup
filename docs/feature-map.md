@@ -403,7 +403,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Feature | What it means | Who has it | PB |
 |---|---|---|---|
 | Add, edit, delete contacts from the PC | Full editor | DF, CM, MK, AD, SY, MPE | — |
-| Merge duplicate contacts | Combine same name, number or email | MK, DF, SY, AD, PB | ✓ (into a new file) |
+| Merge duplicate contacts | Combine cards with the same name that share a number or email | MK, DF, SY, AD, PB | ✓ (into a new file) |
 | Import contacts from vCard, CSV, Outlook | | CM, MK, SY, MPE | ~ (phone imports our vCard) |
 | Sync contacts with Outlook or Google | Ongoing two-way sync | MPE, CM | — |
 | Send SMS from the PC | Type on keyboard | MK, AD, AIR, PL, KC, MPE, DF | — |

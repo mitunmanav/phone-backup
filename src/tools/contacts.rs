@@ -6,8 +6,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// Writes `data/contacts-merged.vcf` with contacts of the same name, phone number or email
-/// merged into one. `contacts.vcf` is left as it is, so deleting the merged file undoes it.
+/// Writes `data/contacts-merged.vcf` with contacts of the same name that share a phone number
+/// or email merged into one. `contacts.vcf` is left as it is, so deleting the merged file undoes it.
 pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     let src = folder.join("data").join("contacts.vcf");
     let text = match store::read_file(&src) {
@@ -90,11 +90,10 @@ fn key(line: &str) -> Option<String> {
     }
 }
 
-/// Merges vCards that share a name, a phone number (last 10 digits) or an email. A number or
-/// email that more than two cards share (an office or home line) joins them only when that
-/// leaves one name, so it never chains unrelated people into one card. A merged card keeps
-/// the first card's name and the others' as nicknames. Returns the merged file and the number
-/// of cards before and after.
+/// Merges vCards of one person: cards that share a phone number (last 10 digits) or an email
+/// and whose names agree, in any case. A card with no name joins by number or email alone. Two
+/// people with one name, or two people who share a home number or an email, stay apart.
+/// Returns the merged file and the number of cards before and after.
 fn merge_vcards(text: &str) -> (String, usize, usize) {
     let cards = cards(text);
     let mut parent: Vec<usize> = (0..cards.len()).collect();
@@ -115,12 +114,13 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
                 .collect()
         })
         .collect();
-    let mut join = |parent: &mut Vec<usize>, i: usize, j: usize, names_must_agree: bool| {
+    let mut join = |parent: &mut Vec<usize>, i: usize, j: usize| {
         let (a, b) = (root(parent, i), root(parent, j));
         if a == b {
             return;
         }
-        if names_must_agree && names[a].union(&names[b]).count() > 1 {
+        // A card with no name has none to disagree.
+        if names[a].union(&names[b]).count() > 1 {
             return;
         }
         let (keep, gone) = (a.min(b), a.max(b));
@@ -138,17 +138,17 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
             }
         }
     }
-    // Same name first, then a number or email only two cards have, then the widely shared.
-    for pass in 0..3 {
+    // A name alone joins no one. A number or email only two cards have first, then the widely
+    // shared.
+    for pass in 0..2 {
         for (k, h) in &holders {
             let wanted = match pass {
-                0 => k.starts_with("FN:"),
-                1 => !k.starts_with("FN:") && h.len() == 2,
+                0 => !k.starts_with("FN:") && h.len() == 2,
                 _ => !k.starts_with("FN:") && h.len() > 2,
             };
             if wanted {
                 for &j in &h[1..] {
-                    join(&mut parent, h[0], j, pass == 2);
+                    join(&mut parent, h[0], j);
                 }
             }
         }
@@ -330,28 +330,27 @@ mod tests {
     }
 
     #[test]
-    fn merges_contacts_by_name_number_or_email() {
+    fn merges_cards_of_one_name_that_share_a_number_or_email() {
         let vcf = [
             card("FN:Ann Lee|N:;Ann Lee;;;|TEL:+1 555 010 0100"),
             card("FN:ann lee|TEL:5550100100|EMAIL:ann@x.com"),
             card("FN:Annie|EMAIL:ANN@x.com|TEL:911"),
             card("FN:Bob|TEL:911"),
             card("FN:Cat|EMAIL:"),
-            card("FN:Dan|EMAIL: "),
+            card("FN:Cat|EMAIL: "),
         ]
         .concat();
         let (out, before, after) = merge_vcards(&vcf);
-        // An empty email and a short code join nobody.
-        assert_eq!((before, after), (6, 4));
-        assert_eq!(out.matches("BEGIN:VCARD").count(), 4);
-        // One name, the others as nicknames, and one copy of each number and email.
+        // Another name with the same email, an empty email and a short code join nobody.
+        assert_eq!((before, after), (6, 5));
+        assert_eq!(out.matches("BEGIN:VCARD").count(), 5);
+        // One name and one copy of each number and email.
         let ann = out.split("END:VCARD").next().unwrap();
         assert_eq!(ann.matches("FN:").count(), 1);
         assert!(ann.contains("FN:Ann Lee"));
-        assert!(ann.contains("NICKNAME:Annie\r\n"), "{ann}");
-        assert!(!ann.contains("NICKNAME:ann lee"), "{ann}");
+        assert!(!ann.contains("NICKNAME"), "{ann}");
         assert_eq!(ann.matches("N:;").count(), 1);
-        assert_eq!(ann.matches("TEL:").count(), 2, "{ann}"); // the long number once, 911 once
+        assert_eq!(ann.matches("TEL:").count(), 1, "{ann}");
         assert_eq!(ann.matches("EMAIL:").count(), 1);
     }
 
@@ -371,6 +370,46 @@ mod tests {
             assert!(out.contains(name), "{out}");
         }
         assert!(!out.contains("NICKNAME"));
+    }
+
+    #[test]
+    fn two_people_with_one_name_and_different_numbers_stay_apart() {
+        let vcf = [
+            card("FN:Alex|TEL:+1 555 010 0100"),
+            card("FN:alex|TEL:+1 555 010 0200"),
+        ]
+        .concat();
+
+        let (_, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 2));
+    }
+
+    #[test]
+    fn two_people_sharing_one_number_stay_apart() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000"),
+        ]
+        .concat();
+
+        let (_, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 2));
+    }
+
+    #[test]
+    fn two_cards_with_one_name_and_a_shared_number_merge() {
+        let vcf = [
+            card("FN:Alex|TEL:+1 555 010 0100"),
+            card("FN:alex|TEL:5550100100|EMAIL:alex@x.com"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 1));
+        assert!(out.contains("EMAIL:alex@x.com"), "{out}");
     }
 
     #[test]

@@ -53,7 +53,7 @@ const TOOLS: [Tool; 7] = [
         id: "contacts",
         short: "Fix contacts",
         name: "Duplicate contacts",
-        note: "Merges contacts with the same name, number or email into a new file.",
+        note: "Merges contacts with the same name that share a number or email into a new file.",
         glyph: "\u{E77B}",
         safe: "contacts.vcf stays as it is.",
         input: ("\u{E77B}", "contacts.vcf"),
