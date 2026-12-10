@@ -99,7 +99,14 @@ pub(crate) fn sort_photos(
             None => to.join("Unknown date"),
         };
         let time = (*mtime > 0).then(|| UNIX_EPOCH + Duration::from_secs(mtime.unsigned_abs()));
-        let (target, there) = target(&dir, path, *size, time, &mut taken);
+        let (target, there) =
+            match target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)) {
+                Ok(found) => found,
+                Err(e) => {
+                    done.failed.push((path.clone(), e.to_string()));
+                    continue;
+                }
+            };
         if !there {
             let copied = fs::create_dir_all(&dir).and_then(|()| copy_out(path, &target, time));
             if let Err(e) = copied {
@@ -131,13 +138,16 @@ fn file_month(secs: i64) -> Option<(u16, u16)> {
 /// are tried in turn: `a.jpg`, `a (2).jpg`... A name another file took in this export, or a
 /// file there that is not this photo, moves on to the next name. Same size and time is not
 /// enough: the contents are compared too, so a different photo is never taken as exported.
+/// Only "not found" makes a name free: a name `look` cannot check is an error, so a file
+/// there is never written over.
 fn target(
     dir: &Path,
     path: &Path,
     size: u64,
     time: Option<SystemTime>,
     taken: &mut HashSet<String>,
-) -> (PathBuf, bool) {
+    look: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<(PathBuf, bool)> {
     // A sealed photo is exported opened, under its own name.
     let plain = store::plain_path(path);
     let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
@@ -158,15 +168,21 @@ fn target(
         if !taken.insert(target.to_string_lossy().to_lowercase()) {
             continue;
         }
-        match fs::metadata(&target) {
-            Err(_) => return (target, false),
+        match look(&target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((target, false)),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot check {}: {e}", target.display()),
+                ));
+            }
             Ok(m)
                 if m.is_file()
                     && m.len() == size
                     && same_time(m.modified().ok(), time)
                     && same_photo(path, &target) =>
             {
-                return (target, true);
+                return Ok((target, true));
             }
             // Someone else's file, or an older version of this photo: left as it is.
             Ok(_) => {
@@ -422,6 +438,27 @@ mod tests {
         assert_eq!(first.sorted, 2);
         assert_eq!(names_in(&to.join("2026/01")), ["A (2).JPG", "a.jpg"]);
         assert_eq!(fs::read_to_string(camera.join("a.jpg")).unwrap(), "one");
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_checked_is_not_taken_as_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let denied = |_: &Path| -> io::Result<fs::Metadata> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        };
+
+        let found = target(
+            dir.path(),
+            Path::new("a.jpg"),
+            3,
+            None,
+            &mut HashSet::new(),
+            &denied,
+        );
+
+        let e = found.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("a.jpg"), "{e}");
     }
 
     #[test]
