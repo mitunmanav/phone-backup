@@ -202,6 +202,14 @@ impl App {
             .unwrap_or_else(|| serial.to_string())
     }
 
+    /// Whether the ADB phone with this serial is connected.
+    fn has_adb_phone(&self, serial: &str) -> bool {
+        self.phones
+            .iter()
+            .flatten()
+            .any(|p| matches!(p, Phone::Adb { serial: s, .. } if s == serial))
+    }
+
     /// Restores photos and files first, then apps, then contacts, calls, calendar and messages,
     /// from one backup folder.
     /// With `check`, changes nothing on the phone and reports what a restore would do. A restore
@@ -350,15 +358,36 @@ impl App {
     }
 
     fn run_transfer(&mut self, plan: Option<(Plan, bool)>, space_unknown_ok: bool) {
-        let (Some(from), Some(to)) = (self.from.clone(), self.to.clone()) else {
-            return;
+        // A checked plan goes to the phone, with the choices, that the check looked at: while a
+        // question was open, the user may have picked others.
+        let (to, files, apps, personal) = match &plan {
+            Some(((to, _, files, apps, Some(_), personal), false)) => {
+                if !self.has_adb_phone(to) {
+                    self.preview = None;
+                    self.restore_msg = Some(Err(format!(
+                        "The phone this transfer was checked for ({to}) is no longer connected. Nothing was copied. Connect it, then check the transfer again."
+                    )));
+                    return;
+                }
+                (to.clone(), *files, *apps, *personal)
+            }
+            _ => match (&self.from, &self.to) {
+                (Some(_), Some(to)) => (
+                    to.clone(),
+                    self.restore_files,
+                    self.restore_apps,
+                    self.restore_personal,
+                ),
+                _ => return,
+            },
         };
+        let from = self.from.clone().unwrap_or_default();
         let (from_model, to_model) = (self.model_of(&from), self.model_of(&to));
         let pick = Pick {
-            files: self.restore_files,
-            apps: self.restore_apps,
-            data: self.restore_personal.contains(&true),
-            personal: self.restore_personal,
+            files,
+            apps,
+            data: personal.contains(&true),
+            personal,
             space_unknown_ok,
             check_before_restore: self.pick.check_before_restore,
             check_after_restore: self.pick.check_after_restore,
@@ -591,5 +620,28 @@ mod tests {
         app.preview = Some((plan.clone(), Ok("Files: will copy 3 files (15 B).".into())));
 
         assert_eq!(app.space_unknown(&plan), None);
+    }
+
+    #[test]
+    fn transfer_anyway_never_goes_to_another_phone_than_the_one_checked() {
+        let mut app = app();
+        app.phones = Some(vec![Phone::Adb {
+            serial: "other".into(),
+            model: "Other".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            form: phone::Form::Phone,
+        }]);
+        app.from = Some("old".into());
+        app.to = Some("other".into());
+        let ran = Some(Arc::new(HashSet::new()));
+        let plan: Plan = ("checked".into(), "b".into(), true, false, ran, [false; 4]);
+
+        app.transfer_anyway(plan);
+
+        assert!(!app.running());
+        let said = app.restore_msg.clone().unwrap().unwrap_err();
+        assert!(said.contains("(checked) is no longer connected"), "{said}");
     }
 }
