@@ -309,3 +309,6 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
     the result's limits line says 2 picked files. Open the picker again and Select all, Done:
     the backup is by type and folder again.
+81. Transfer cable: run a transfer. Look for: the cable is coiled before it starts, straightens
+    from the top as the percent rises, and coils again when the next one starts. With Windows
+    "Animation effects" off, it stays coiled.

@@ -240,6 +240,16 @@ impl App {
         )
         .flatten(Some(0.15));
         let mut len = measure(&pts);
+        // How far the copy has really gone.
+        let (target, known) = match phase {
+            Phase::Running => (self.fraction.unwrap_or(0.0), self.fraction.is_some()),
+            Phase::Stopped => (self.stopped_at.unwrap_or(0.0), false),
+            Phase::Done(_) => (1.0, false),
+            Phase::Idle => (0.0, false),
+        };
+        let fill = ctx.animate_value_with_time(key("fill"), target, secs(0.35));
+        // Along a coil, where its straightened part ends: the lit part ends there too.
+        let mut unrolled = None;
         // A coiled phone cord you can pull: drag it anywhere, let go and it springs back.
         if let Some(bounds) = coil {
             let rope_id = key("coil");
@@ -292,16 +302,24 @@ impl App {
             let turns = rest * 0.3;
             let thin = (rest / reach.max(1.0)).clamp(0.35, 1.0);
             let dots = ((reach / 1.2) as usize).max(2);
+            // The copy unrolls the cord as it goes: the copied part hangs straight, the rest stays
+            // coiled. Still, as Windows asks, it stays coiled throughout.
+            let open = if self.motion { reach * fill } else { 0.0 };
             pts = (0..=dots)
                 .map(|i| {
                     let d = reach * i as f32 / dots as f32;
                     let turn = d / reach.max(1.0) * turns;
                     let fade = (d.min(reach - d) / 20.0).min(1.0);
+                    let coiled = ((d - open) / 24.0).clamp(0.0, 1.0);
                     walk(&line, &line_len, d)
-                        + vec2(turn.sin() * 7.0, turn.cos() * 3.5) * fade * thin
+                        + vec2(turn.sin() * 7.0, turn.cos() * 3.5) * fade * thin * coiled
                 })
                 .collect();
             len = measure(&pts);
+            if self.motion {
+                let i = (open / reach.max(1.0) * dots as f32).round() as usize;
+                unrolled = Some(len[i.min(dots)]);
+            }
         }
         let total = len[len.len() - 1];
         let at = |d: f32| walk(&pts, &len, d);
@@ -309,14 +327,7 @@ impl App {
         p.add(egui::Shape::line(pts.clone(), Stroke::new(wire, t.border)));
 
         // The copied part, lit as far as the copy has really gone.
-        let (target, known) = match phase {
-            Phase::Running => (self.fraction.unwrap_or(0.0), self.fraction.is_some()),
-            Phase::Stopped => (self.stopped_at.unwrap_or(0.0), false),
-            Phase::Done(_) => (1.0, false),
-            Phase::Idle => (0.0, false),
-        };
-        let fill = ctx.animate_value_with_time(key("fill"), target, secs(0.35));
-        let reach = total * fill;
+        let reach = unrolled.unwrap_or(total * fill);
         let done = matches!(phase, Phase::Done(_));
         let sweep = ctx.animate_bool_with_time(key("sweep"), done, secs(0.9));
         let along = move |q: Pos2| if vertical { q.y } else { q.x };
