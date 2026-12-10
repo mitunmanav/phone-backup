@@ -146,6 +146,10 @@ enum PwStep {
     },
     /// Asks before the password is removed.
     Remove,
+    /// Asks before photos and files are saved without the password.
+    Narrow,
+    /// Asks before a new recovery key replaces the old one.
+    Rekey,
     /// Chosen in the menu: finish a change that was stopped, protect this much, lock now.
     Finish,
     Scope(password::Scope),

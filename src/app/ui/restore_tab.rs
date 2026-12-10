@@ -1495,16 +1495,23 @@ impl App {
                     self.tidy_msg = Some(Err(e));
                 }
             },
+            PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
             PwStep::Lock => password::forget(&path),
-            PwStep::NewRecovery => {
+            PwStep::Rekey | PwStep::NewRecovery => {
                 let root = path.clone();
+                // Until the key is made, the password dialog's buttons wait: a second click
+                // would make a second key and the first shown would stop working.
+                self.ask_busy = true;
                 self.later(
                     move || password::make_recovery(&root),
-                    |app, r| match r.and_then(|r| r) {
-                        Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
-                        Err(e) => {
-                            app.job = Job::Protect;
-                            app.tidy_msg = Some(Err(e));
+                    |app, r| {
+                        app.ask_busy = false;
+                        match r.and_then(|r| r) {
+                            Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
+                            Err(e) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err(e));
+                            }
                         }
                     },
                 );
@@ -1581,6 +1588,20 @@ fn no_recovery_key(why: &str) -> Ask {
             "The password is set, but its recovery key could not be made: {why} Choose Lock on the backup, then Make a recovery key, to try again."
         ),
     )
+}
+
+/// The menu's protect button: widening runs at once, narrowing asks first (`asks_first`).
+fn scope_choice(all: bool) -> (PwStep, &'static str) {
+    if all {
+        (PwStep::Narrow, "Protect only personal data")
+    } else {
+        (PwStep::Scope(password::Scope::All), "Protect everything")
+    }
+}
+
+/// Menu choices that drop protection or cannot be undone ask first, on a page of their own.
+fn asks_first(step: &PwStep) -> bool {
+    matches!(step, PwStep::Remove | PwStep::Narrow | PwStep::Rekey)
 }
 
 /// The password dialog: give the backup a password, or change, widen, narrow, lock or remove
@@ -1712,13 +1733,9 @@ fn password_dialog(
                         }
                     }
                     ui.add_space(8.0);
-                    let (widen, words) = if all {
-                        (password::Scope::Data, "Protect only personal data")
-                    } else {
-                        (password::Scope::All, "Protect everything")
-                    };
+                    let (go, words) = scope_choice(all);
                     if quiet(ui, t, words, pending.is_none()).clicked() {
-                        next = Some(PwStep::Scope(widen));
+                        next = Some(go);
                     }
                     let (words, hint) = if recovery {
                         (
@@ -1732,7 +1749,11 @@ fn password_dialog(
                         )
                     };
                     if quiet(ui, t, words, true).on_hover_text(hint).clicked() {
-                        next = Some(PwStep::NewRecovery);
+                        next = Some(if recovery {
+                            PwStep::Rekey
+                        } else {
+                            PwStep::NewRecovery
+                        });
                     }
                     if quiet(ui, t, "Lock now", true)
                         .on_hover_text("Asks for the password again before the backup is read.")
@@ -1746,9 +1767,9 @@ fn password_dialog(
                 },
             );
             match next {
-                // Removing asks first, on the next page.
-                Some(PwStep::Remove) => {
-                    *step = PwStep::Remove;
+                // Removing, narrowing and a new recovery key ask first, on the next page.
+                Some(go) if asks_first(&go) => {
+                    *step = go;
                     None
                 }
                 Some(go) => {
@@ -1758,6 +1779,32 @@ fn password_dialog(
                 None => answer,
             }
         }
+        PwStep::Narrow => confirm(
+            ctx,
+            &format!("Protect only personal data in {name}?"),
+            "Protect only personal data",
+            "Cancel",
+            true,
+            |ui| {
+                ui.label(
+                    "Photos, videos and other files are opened and saved without the password.",
+                );
+                ui.label(muted(
+                    "Anyone who can open the backup folder can then see them. Contacts, calls, messages and calendar stay protected.",
+                ));
+            },
+        ),
+        PwStep::Rekey => confirm(
+            ctx,
+            &format!("New recovery key for {name}?"),
+            "Make a new key",
+            "Cancel",
+            true,
+            |ui| {
+                ui.label("The old recovery key stops working.");
+                ui.label(muted("The new one is shown once. Keep it somewhere safe."));
+            },
+        ),
         // Steps chosen in the menu run at once and show no page of their own.
         PwStep::Finish | PwStep::Scope(_) | PwStep::Lock | PwStep::NewRecovery => Some(true),
     }
@@ -1899,6 +1946,28 @@ mod tests {
         // A run stopped part way that replaced nothing is not a version.
         assert_eq!(listed(vec![run(true, 0), run(false, 0)]).len(), 1);
         assert_eq!(listed(vec![run(true, 0), run(false, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn narrowing_or_a_new_recovery_key_asks_first() {
+        let (narrow, _) = scope_choice(true);
+        assert!(matches!(narrow, PwStep::Narrow) && asks_first(&narrow));
+        assert!(asks_first(&PwStep::Rekey));
+        assert!(asks_first(&PwStep::Remove));
+        // Widening and a first recovery key lose nothing, so they run at once.
+        let (widen, _) = scope_choice(false);
+        assert!(!asks_first(&widen));
+        assert!(!asks_first(&PwStep::NewRecovery));
+    }
+
+    #[test]
+    fn making_a_recovery_key_holds_the_password_buttons() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+
+        app.password_step(dir.path().to_path_buf(), PwStep::Rekey);
+
+        assert!(app.ask_busy);
     }
 
     #[test]
