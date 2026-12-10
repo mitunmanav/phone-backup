@@ -312,3 +312,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 81. Transfer cable: run a transfer. Look for: the cable is coiled before it starts, straightens
     from the top as the percent rises, and coils again when the next one starts. With Windows
     "Animation effects" off, it stays coiled.
+82. Theme pictures: open Settings, Look. Look for: Light shows a copper sun, Dark a copper moon,
+    each with "Aa", in that theme's colours; Follow Windows shows the sun and the moon split by
+    a slanted line. The chosen one has a copper edge and a tick. Click each: the app changes
+    theme and the tick moves. Under Dark, move Darkness: the Dark picture's background follows.
