@@ -1044,13 +1044,7 @@ impl App {
     pub(crate) fn ask_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let busy = self.ask_busy;
         let Some(ask) = &mut self.ask else { return };
-        let label_of = |path: &Path| {
-            self.backups
-                .iter()
-                .find(|b| b.path == path)
-                .map(|b| (Self::label(&self.backups, b), b.bytes))
-                .unwrap_or_else(|| (path.display().to_string(), None))
-        };
+        let label_of = |path: &Path| backup_label(&self.backups, path);
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let answer = match ask {
             Ask::Delete(path, older) => {
@@ -1590,6 +1584,22 @@ fn no_recovery_key(why: &str) -> Ask {
     )
 }
 
+/// A backup's name for a dialog, and its size when known. A folder not in the list goes by its
+/// own name, not its full path, which would also become the printable key page's file name.
+fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>) {
+    backups
+        .iter()
+        .find(|b| b.path == path)
+        .map(|b| (App::label(backups, b), b.bytes))
+        .unwrap_or_else(|| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            (name, None)
+        })
+}
+
 /// The menu's protect button: widening runs at once, narrowing asks first (`asks_first`).
 fn scope_choice(all: bool) -> (PwStep, &'static str) {
     if all {
@@ -1820,7 +1830,9 @@ fn recovery_dialog(
     kept: &mut bool,
 ) -> bool {
     let muted = |s: &str| RichText::new(s).color(t.muted);
-    must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
+    // Why the printable page could not be saved, kept while this dialog is open.
+    let failed = egui::Id::unique("recovery page not saved");
+    let done = must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
         ui.label("If the password is ever forgotten, this key opens the backup instead. It is shown only now.");
         ui.add_space(8.0);
         ui.label(RichText::new(key).monospace().size(18.0).color(t.ink));
@@ -1834,15 +1846,33 @@ fn recovery_dialog(
                     .set_file_name(format!("Phone Backup recovery key - {name}.html"))
                     .add_filter("Web page", &["html"])
                     .save_file()
-                && fs::write(&file, recovery_page(name, key)).is_ok()
             {
-                let _ = phone::explorer().arg(&file).spawn();
+                match fs::write(&file, recovery_page(name, key)) {
+                    Ok(()) => {
+                        ui.data_mut(|d| d.remove::<String>(failed));
+                        let _ = phone::explorer().arg(&file).spawn();
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "Could not save {}: {e}. Choose another folder, or use Copy instead.",
+                            file.display()
+                        );
+                        ui.data_mut(|d| d.insert_temp(failed, why));
+                    }
+                }
             }
         });
+        if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
+            ui.label(RichText::new(e).color(t.error));
+        }
         ui.label(muted("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup."));
         ui.add_space(6.0);
         ui.checkbox(kept, "I have kept the recovery key somewhere safe.");
-    })
+    });
+    if done {
+        ctx.data_mut(|d| d.remove::<String>(failed));
+    }
+    done
 }
 
 /// A page to print with the backup's name and its recovery key.
@@ -1946,6 +1976,14 @@ mod tests {
         // A run stopped part way that replaced nothing is not a version.
         assert_eq!(listed(vec![run(true, 0), run(false, 0)]).len(), 1);
         assert_eq!(listed(vec![run(true, 0), run(false, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn a_backup_not_in_the_list_goes_by_its_folder_name() {
+        let (name, bytes) = backup_label(&[], Path::new("D:/Backups/Pixel_8_ab12"));
+
+        assert_eq!(name, "Pixel_8_ab12");
+        assert_eq!(bytes, None);
     }
 
     #[test]
