@@ -74,6 +74,10 @@ struct State {
     /// Folders where nothing can be made or saved.
     read_only: BTreeSet<String>,
     pushed: Vec<String>,
+    /// The computer's path of every file pushed, in order.
+    pushed_from: Vec<PathBuf>,
+    /// For each push, how many files pushed before it were still on the computer then.
+    left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
 }
 
@@ -462,6 +466,12 @@ impl FakePhone {
         self.state().pushed.clone()
     }
 
+    /// For each push, how many files pushed before it were still on the computer then: the
+    /// plain copies of a protected backup are deleted batch by batch.
+    pub fn earlier_pushes_left(&self) -> Vec<usize> {
+        self.state().left_at_push.clone()
+    }
+
     /// The installer file names of each install, in order.
     pub fn installed(&self) -> Vec<Vec<String>> {
         self.state().installed.clone()
@@ -591,6 +601,9 @@ impl Device for FakePhone {
             return Err("the phone is gone".into());
         }
         s.pushes += 1;
+        let left = s.pushed_from.iter().filter(|p| p.exists()).count();
+        s.left_at_push.push(left);
+        s.pushed_from.extend_from_slice(locals);
         let cut = s.push_cut.is_some_and(|n| s.pushes > n);
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;

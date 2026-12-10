@@ -903,6 +903,64 @@ fn a_protected_backup_restores_each_file_as_it_was() {
 }
 
 #[test]
+fn a_protected_restore_deletes_each_batchs_opened_copies_before_the_next() {
+    let dest = folder();
+    let old = FakePhone::new();
+    for dir in ["DCIM/Camera", "Documents", "Music"] {
+        for name in ["a", "b"] {
+            old.put(
+                &format!("/sdcard/{dir}/{name}.bin"),
+                format!("{dir} {name}"),
+            );
+        }
+    }
+    let root = back_up(&old, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.paths(), old.paths());
+    assert_eq!(new.earlier_pushes_left(), [0, 0, 0]);
+}
+
+#[test]
+fn a_protected_message_restore_deletes_each_batchs_opened_pictures_before_the_next() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    // One more than a batch of picture messages holds.
+    for i in 0..21 {
+        old.add_picture_message(
+            "+919900054321",
+            TIME + i,
+            "The view",
+            &format!("IMG_{i:04}.jpg"),
+            format!("jpeg {i}").as_bytes(),
+        );
+    }
+    let s = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    set_password(&s.root, "pw", Scope::All).unwrap();
+    protect(&s.root, &quiet).unwrap();
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &s.root, pick, None, None, false, &quiet).unwrap();
+
+    forget(&s.root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.picture_messages(), old.picture_messages());
+    assert_eq!(new.earlier_pushes_left(), [0, 0]);
+}
+
+#[test]
 fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
     let dest = folder();
     let old = FakePhone::new();

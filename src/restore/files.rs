@@ -919,6 +919,9 @@ fn restore_files_as(
             tried.push(job);
         }
         let Some(first) = sending.first() else {
+            if let Some(dir) = into {
+                let _ = fs::remove_dir_all(dir);
+            }
             continue;
         };
         let to = if alone(first) {
@@ -927,6 +930,11 @@ fn restore_files_as(
             format!("{temp}/")
         };
         let _ = device.push(&sources, &to);
+        // The plain copies are on the phone now. Each batch's go before the next is made, so a
+        // big restore never fills the computer's drive.
+        if let Some(dir) = into {
+            let _ = fs::remove_dir_all(dir);
+        }
         // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
         // temp folder and goes with it. A phone without sha256sum is left to the size check.
         if pick.check_after_restore && *can_hash.get_or_insert_with(|| device.can_hash()) {
