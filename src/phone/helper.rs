@@ -673,8 +673,9 @@ pub struct Fuller {
 /// The helper's `items`, unless the old method sees more rows: a phone can hide rows from an
 /// ordinary app without saying so, and a backup must not shrink because of it. Then each row
 /// the helper did not give is added to its items with the fields of `old`'s text (`keys`), so
-/// no row is lost and the others keep every detail. When the helper gave a row `old` lacks, the
-/// two disagree beyond hiding and `old` alone is kept.
+/// no row is lost and the others keep every detail. A row the helper gave that `old` lacks is
+/// one that arrived after `old` was read when it is dated after every row of `old` (by a `date`
+/// key); any other such row means the two disagree beyond hiding, and `old` alone is kept.
 pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
     let as_old = |old: String| Fuller {
         plain: old.lines().filter(|l| l.starts_with("Row: ")).count(),
@@ -690,8 +691,14 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
     };
     let old_rows = crate::export::rows(&old, keys);
     let helper_rows = crate::export::rows(&text_rows(&items, keys), keys);
+    // A message or call that came in while the backup ran is newer than all `old` gave.
+    let date_at = keys.iter().position(|k| *k == "date");
+    let date = |row: &Vec<String>| date_at.and_then(|i| row.get(i)?.parse::<i64>().ok());
+    let newest = old_rows.iter().filter_map(date).max();
+    let arrived = |row: &Vec<String>| newest.is_some_and(|n| date(row).is_some_and(|d| d > n));
+    let late = helper_rows.iter().filter(|r| arrived(r)).count();
     let mut plain = 0;
-    if old_rows.len() > helper_rows.len() {
+    if old_rows.len() > helper_rows.len() - late {
         let mut left: HashMap<&Vec<String>, usize> = HashMap::new();
         for row in &old_rows {
             *left.entry(row).or_default() += 1;
@@ -699,6 +706,7 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
         for row in &helper_rows {
             match left.get_mut(row) {
                 Some(n) if *n > 0 => *n -= 1,
+                _ if arrived(row) => {}
                 _ => return as_old(old),
             }
         }
@@ -1114,6 +1122,46 @@ mod tests {
         let json: Vec<Value> = serde_json::from_str(&saved.json.unwrap()).unwrap();
         let text_of_json = crate::export::rows(&text_rows(&json, &keys), &keys);
         assert_eq!(crate::export::rows(&saved.text, &keys), text_of_json);
+    }
+
+    /// A message arrives after `content query` read the list and before the helper did, while
+    /// the phone hides another one from the helper.
+    #[test]
+    fn a_message_that_arrives_during_the_backup_keeps_the_others_details() {
+        let keys = ["date", "a"];
+        let old = "Row: 0 date=1, a=x\nRow: 1 date=2, a=y\nRow: 2 date=3, a=z\n";
+        let helper = items(json!([
+            {"date":"1","a":"x","b":"rich"},
+            {"date":"3","a":"z","b":"rich"},
+            {"date":"4","a":"w","b":"rich"}
+        ]));
+
+        let saved = fuller(old.to_string(), &keys, helper);
+
+        let json: Value = serde_json::from_str(&saved.json.unwrap()).unwrap();
+        assert_eq!(
+            (json, saved.plain),
+            (
+                json!([
+                    {"date":"1","a":"x","b":"rich"},
+                    {"date":"3","a":"z","b":"rich"},
+                    {"date":"4","a":"w","b":"rich"},
+                    {"date":"2","a":"y"}
+                ]),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn a_helper_row_older_than_the_old_list_still_keeps_the_old_list() {
+        let keys = ["date", "a"];
+        let old = "Row: 0 date=5, a=x\nRow: 1 date=6, a=y\n";
+        let helper = items(json!([{"date":"4","a":"q"}]));
+
+        let saved = fuller(old.to_string(), &keys, helper);
+
+        assert_eq!((saved.text.as_str(), saved.json), (old, None));
     }
 
     #[test]

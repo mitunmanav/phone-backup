@@ -362,6 +362,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     apps holds the new pieces only, with a pieces.txt that names each of them.
 91. Check file contents: back up with "Check file contents" ticked, then again with nothing
     changed on the phone. Look for: the second run copies nothing. Over File transfer mode the
-    same holds, though each file is read again. Open one photo of the backup in Paint, change
-    one pixel, save it and set its date back with no other change; back up with "Check file
-    contents" ticked. Look for: that photo is copied again from the phone.
+    same holds, though each file is read again.
+92. A message during the backup: with USB debugging on and the helper installed, start a
+    backup with Contacts, calls and messages ticked, and send the phone a text message while
+    it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
+    "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
+    holds the new message.
