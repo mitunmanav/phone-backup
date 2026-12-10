@@ -43,6 +43,11 @@ pub(crate) struct Picker {
     pub(crate) fetched: HashMap<PathBuf, PathBuf>,
     /// Folders of copies made for opening, deleted when the picker closes.
     pub(crate) copies: Vec<PathBuf>,
+    /// The place in `rows` of the file last ticked or unticked by a click: Shift+click ticks from
+    /// there.
+    pub(crate) anchor: Option<usize>,
+    /// While a drag across tiles goes on: whether it ticks or unticks them.
+    pub(crate) paint: Option<bool>,
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -139,8 +144,10 @@ fn tile(
     (path, bytes, _): &(PathBuf, u64, i64),
     i: usize,
     wanted: &mut Vec<PathBuf>,
-) -> Option<(PathBuf, Media)> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE + TILE_NAME), egui::Sense::click());
+    at: usize,
+) -> Option<Act> {
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(TILE, TILE + TILE_NAME), egui::Sense::click_and_drag());
     let img = Rect::from_min_size(rect.min, vec2(TILE, TILE));
     if let Some(Some(tex)) = p.thumbs.get(path) {
         egui::Image::new(tex).corner_radius(6).paint_at(ui, img);
@@ -218,16 +225,66 @@ fn tile(
         about += &format!("\n{}{}.", why[..1].to_uppercase(), &why[1..]);
     }
     if open && let Some(kind) = kind {
-        return Some((path.clone(), kind));
+        return Some(Act::Open(path.clone(), kind));
     }
-    if resp.on_hover_text(about).clicked() {
+    let resp = resp.on_hover_text(about);
+    let tick = |p: &mut Picker, on: bool| {
         if on {
-            p.chosen.remove(path);
-        } else {
             p.chosen.insert(path.clone());
+        } else {
+            p.chosen.remove(path);
         }
+    };
+    // A drag ticks, or unticks, each tile it passes, as it did the one it began on.
+    if resp.drag_started() {
+        p.paint = Some(!on);
+        tick(p, !on);
+    }
+    let over = ui
+        .ctx()
+        .pointer_interact_pos()
+        .is_some_and(|at| rect.contains(at));
+    if let Some(paint) = p.paint
+        && over
+    {
+        tick(p, paint);
+    }
+    if resp.clicked() {
+        if ui.input(|i| i.modifiers.shift) && p.anchor.is_some() {
+            return Some(Act::Range(at));
+        }
+        tick(p, !on);
+        p.anchor = Some(at);
     }
     None
+}
+
+/// What a click on a tile asks for beyond ticking it.
+enum Act {
+    /// Open this file, which is this.
+    Open(PathBuf, Media),
+    /// Shift+click: tick or untick every file from the last one clicked to this place in the
+    /// rows.
+    Range(usize),
+}
+
+/// Ticks (or with `on` false, unticks) the files from place `from` to place `to` of `rows`,
+/// either way round.
+fn tick_range(
+    chosen: &mut HashSet<PathBuf>,
+    rows: &[usize],
+    list: &[(PathBuf, u64, i64)],
+    (from, to): (usize, usize),
+    on: bool,
+) {
+    let (a, b) = (from.min(to), from.max(to).min(rows.len().saturating_sub(1)));
+    for &i in rows.get(a..=b).unwrap_or_default() {
+        if on {
+            chosen.insert(list[i].0.clone());
+        } else {
+            chosen.remove(&list[i].0);
+        }
+    }
 }
 
 /// Segoe Fluent's "full screen" and "play" icons.
@@ -786,6 +843,7 @@ fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) 
         p.rows = files_in(list, dir.as_deref());
         p.dir = dir;
         p.big = None;
+        p.anchor = None;
     }
 }
 
@@ -824,18 +882,22 @@ fn grid(
             .show_rows(ui, TILE + TILE_NAME, lines, |ui, range| {
                 for line in range {
                     ui.horizontal(|ui| {
-                        let these: Vec<usize> = p
-                            .rows
-                            .iter()
-                            .skip(line * cols)
-                            .take(cols)
-                            .copied()
-                            .collect();
-                        for i in these {
+                        let first = line * cols;
+                        let these: Vec<usize> =
+                            p.rows.iter().skip(first).take(cols).copied().collect();
+                        for (n, i) in these.into_iter().enumerate() {
                             seen.shown.push(list[i].0.clone());
-                            match tile(ui, t, p, &list[i], i, &mut seen.wanted) {
-                                Some((open, Media::Photo)) => seen.want_big = Some(open),
-                                Some((open, _)) => seen.outside = Some(open),
+                            match tile(ui, t, p, &list[i], i, &mut seen.wanted, first + n) {
+                                Some(Act::Open(open, Media::Photo)) => seen.want_big = Some(open),
+                                Some(Act::Open(open, _)) => seen.outside = Some(open),
+                                Some(Act::Range(to)) => {
+                                    if let Some(from) = p.anchor
+                                        && let Some(&f) = p.rows.get(from)
+                                    {
+                                        let on = p.chosen.contains(&list[f].0);
+                                        tick_range(&mut p.chosen, &p.rows, list, (from, to), on);
+                                    }
+                                }
                                 None => {}
                             }
                         }
@@ -903,6 +965,8 @@ impl App {
             fetch: None,
             fetched: HashMap::new(),
             copies: Vec::new(),
+            anchor: None,
+            paint: None,
         });
     }
 
@@ -950,6 +1014,8 @@ impl App {
             fetch: None,
             fetched: HashMap::new(),
             copies: Vec::new(),
+            anchor: None,
+            paint: None,
             files: Some(Ok(list)),
         });
     }
@@ -993,6 +1059,17 @@ impl App {
             }
         }
         let mut seen = Seen::default();
+        // A drag across tiles ends when the button is let go.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            p.paint = None;
+        }
+        // Ctrl+A ticks every file shown, as Select all does.
+        if p.big.is_none()
+            && let Some(Ok(list)) = &p.files
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+        {
+            p.chosen.extend(p.rows.iter().map(|&i| list[i].0.clone()));
+        }
         // Esc leaves the large picture first, not the whole dialog.
         if p.big.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1505,6 +1582,32 @@ mod tests {
         assert_eq!(left[3], 255);
         // Never the type's icon: a text file has no preview.
         assert!(windows_preview(&text, 64).is_none());
+    }
+
+    #[test]
+    fn shift_click_ticks_the_files_between_either_way_round() {
+        let list: Vec<_> = (0..6)
+            .map(|n| (PathBuf::from(format!("{n}.jpg")), 1, 0))
+            .collect();
+        // One folder's files shown: places 0 to 3 of the rows are files 1, 2, 4 and 5.
+        let rows = [1, 2, 4, 5];
+        let names = |chosen: &HashSet<PathBuf>| {
+            let mut v: Vec<_> = chosen.iter().map(|p| p.display().to_string()).collect();
+            v.sort();
+            v
+        };
+        let mut chosen = HashSet::new();
+
+        tick_range(&mut chosen, &rows, &list, (1, 3), true);
+        assert_eq!(names(&chosen), ["2.jpg", "4.jpg", "5.jpg"]);
+
+        // Backwards, unticking.
+        tick_range(&mut chosen, &rows, &list, (3, 2), false);
+        assert_eq!(names(&chosen), ["2.jpg"]);
+
+        // A place past the end stops at the last file.
+        tick_range(&mut chosen, &rows, &list, (0, 9), true);
+        assert_eq!(names(&chosen), ["1.jpg", "2.jpg", "4.jpg", "5.jpg"]);
     }
 
     #[test]

@@ -345,3 +345,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     video's tile shows a picture from the video, the same as File Explorer shows for it, a
     moment after its photos. Videos in a password-protected backup, and videos in "Pick single
     files…", still show "MP4".
+88. Many at once: in the picker, Select none. Click the third photo, then Shift+click the
+    tenth. Look for: the third to the tenth are ticked, and the count says 8. Click the twelfth
+    to untick it, then Shift+click the fifteenth: the twelfth to the fifteenth are unticked,
+    as the twelfth is. Press Ctrl+A: every file shown is ticked. Select none, then press
+    on a photo and drag across a row and down: each tile passed is ticked. Press on a ticked
+    photo and drag: each tile passed is unticked. Pick a folder on the left: Ctrl+A ticks only
+    that folder's files.
