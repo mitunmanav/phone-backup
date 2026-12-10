@@ -325,3 +325,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     second click ticks it again; the count changes each time. Each photo has a round ⤢ button
     in its bottom-right corner that turns copper when pointed at. Click it: the photo opens
     large, and its tick did not change.
+85. Large photo: open a photo's ⤢. Look for: it fills the window under a bar with "Back to the
+    files" and its tick. Round arrows on each side, and the Left and Right keys, step to the
+    photo before and after, skipping files that are not photos; there is no arrow past the
+    first or last. Untick it there: the grid shows it unticked. Esc goes back to the grid. Open
+    a HEIC photo from an iPhone or a Samsung: it says it cannot be shown here, with "Open in
+    Photos", which opens it in Windows' Photos app. On a password-protected backup, Open in
+    Photos still works.

@@ -35,6 +35,8 @@ pub(crate) struct Picker {
     /// Choosing single files on the phone to back up: the list is the phone's, as its sizes were
     /// read, with paths inside its storage and no previews.
     pub(crate) phone: bool,
+    /// Why the last file asked to open did not: shown under the top bar.
+    pub(crate) said: Option<String>,
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -225,7 +227,34 @@ fn tile(
 /// Segoe Fluent's "full screen" icon.
 const EXPAND: &str = "\u{E740}";
 
-/// A round button on a tile, centred on `c`, drawn over whatever is there.
+/// A round button centred on `c`, `r` points across its middle, drawn over whatever is there.
+fn round_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    id: egui::Id,
+    (c, r): (egui::Pos2, f32),
+    glyph: &str,
+    hint: &str,
+) -> egui::Response {
+    // The hit area is a little larger than the circle drawn.
+    let resp = ui.interact(
+        Rect::from_center_size(c, vec2(2.0 * r + 4.0, 2.0 * r + 4.0)),
+        id,
+        egui::Sense::click(),
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    let fill = if resp.hovered() {
+        t.accent
+    } else {
+        t.bg.gamma_multiply(0.85)
+    };
+    let ink = if resp.hovered() { t.on_accent } else { t.ink };
+    ui.painter().circle_filled(c, r, fill);
+    icon(ui, c, glyph, r, ink);
+    resp.on_hover_text(hint)
+}
+
+/// The button on a tile that opens its file.
 fn open_button(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -234,68 +263,127 @@ fn open_button(
     glyph: &str,
     hint: &str,
 ) -> egui::Response {
-    let r = ui.interact(
-        Rect::from_center_size(c, vec2(32.0, 32.0)),
-        tile.with("open"),
-        egui::Sense::click(),
-    );
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
-    let fill = if r.hovered() {
-        t.accent
-    } else {
-        t.bg.gamma_multiply(0.85)
-    };
-    let ink = if r.hovered() { t.on_accent } else { t.ink };
-    ui.painter().circle_filled(c, 14.0, fill);
-    icon(ui, c, glyph, 13.0, ink);
-    r.on_hover_text(hint)
+    round_button(ui, t, tile.with("open"), (c, 14.0), glyph, hint)
 }
 
-/// The picture chosen in the grid, as large as the room allows, with its tick and the way back.
-fn big_view(ui: &mut egui::Ui, t: &Tokens, p: &mut Picker, height: f32) {
+/// Segoe Fluent's arrows.
+const BEFORE: &str = "\u{E76B}";
+const AFTER: &str = "\u{E76C}";
+
+/// The photo before (or with `forward`, after) `at` among the files shown, skipping the files
+/// that are not photos.
+fn neighbour(
+    rows: &[usize],
+    list: &[(PathBuf, u64, i64)],
+    at: &Path,
+    forward: bool,
+) -> Option<PathBuf> {
+    let here = rows.iter().position(|&i| list[i].0 == at)?;
+    let photo = |i: &&usize| media(&list[**i].0) == Some(Media::Photo);
+    let found = if forward {
+        rows[here + 1..].iter().find(photo)
+    } else {
+        rows[..here].iter().rev().find(photo)
+    };
+    found.map(|&i| list[i].0.clone())
+}
+
+/// The photo chosen in the grid as large as the window allows, with its tick, the way back, and
+/// arrows to the photos before and after it. A photo this app cannot draw can open in Photos.
+fn big_view(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    p: &mut Picker,
+    list: &[(PathBuf, u64, i64)],
+    seen: &mut Seen,
+) {
     let Some((path, read)) = &p.big else { return };
     let path = path.clone();
     let mut back = false;
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            back = ui.button("Back to the files").clicked();
-            let mut on = p.chosen.contains(&path);
-            let name = store::plain_path(&path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if ui.checkbox(&mut on, name).changed() {
-                if on {
-                    p.chosen.insert(path.clone());
-                } else {
-                    p.chosen.remove(&path);
-                }
-            }
-        });
-        ui.add_space(6.0);
-        let room = vec2(ui.available_width(), height - 44.0);
-        match read {
-            None => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Opening the picture…");
-                });
-            }
-            Some(None) => {
-                ui.label(RichText::new("This picture cannot be shown.").color(t.muted));
-            }
-            Some(Some(tex)) => {
-                // A click on the picture also leads back.
-                let shown = ui.add(
-                    egui::Image::new(tex)
-                        .max_size(room)
-                        .corner_radius(6)
-                        .sense(egui::Sense::click()),
-                );
-                back |= shown.clicked();
+    let unshown = matches!(read, Some(None));
+    let bar = vec2(ui.available_width(), HIT);
+    ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center), |ui| {
+        back = ui.button("Back to the files").clicked();
+        ui.add_space(8.0);
+        let mut on = p.chosen.contains(&path);
+        let name = store::plain_path(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if ui.checkbox(&mut on, name).changed() {
+            if on {
+                p.chosen.insert(path.clone());
+            } else {
+                p.chosen.remove(&path);
             }
         }
+        if unshown && ui.button("Open in Photos").clicked() {
+            seen.outside = Some(path.clone());
+        }
     });
+    ui.add_space(8.0);
+    let room = ui.available_rect_before_wrap();
+    ui.allocate_rect(room, egui::Sense::hover());
+    // Room on each side for the arrows.
+    let frame = room.shrink2(vec2(64.0, 0.0));
+    match read {
+        None => {
+            ui.put(
+                Rect::from_center_size(frame.center(), vec2(220.0, 24.0)),
+                |ui: &mut egui::Ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Opening the picture…");
+                    })
+                    .response
+                },
+            );
+        }
+        Some(None) => {
+            ui.painter().text(
+                frame.center(),
+                Align2::CENTER_CENTER,
+                "This picture cannot be shown here.",
+                FontId::proportional(14.0),
+                t.muted,
+            );
+        }
+        Some(Some(tex)) => {
+            let fit = tex.size_vec2()
+                * (frame.width() / tex.size_vec2().x)
+                    .min(frame.height() / tex.size_vec2().y)
+                    .min(1.0);
+            let at = Rect::from_center_size(frame.center(), fit);
+            egui::Image::new(tex).corner_radius(6).paint_at(ui, at);
+        }
+    }
+    let id = ui.scope_id().with("picker steps");
+    let mut go = |forward: bool, key: egui::Key, c: egui::Pos2, glyph: &str, hint: &str| {
+        let to = neighbour(&p.rows, list, &path, forward)?;
+        let pressed = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let clicked = round_button(ui, t, id.with(forward), (c, 22.0), glyph, hint).clicked();
+        (pressed || clicked).then_some(to)
+    };
+    let mid = room.center().y;
+    let before = go(
+        false,
+        egui::Key::ArrowLeft,
+        egui::pos2(room.left() + 26.0, mid),
+        BEFORE,
+        "The photo before",
+    );
+    let after = go(
+        true,
+        egui::Key::ArrowRight,
+        egui::pos2(room.right() - 26.0, mid),
+        AFTER,
+        "The photo after",
+    );
+    if let Some(to) = before.or(after) {
+        seen.want_big = Some(to);
+    }
     if back {
         p.big = None;
     }
@@ -382,6 +470,8 @@ struct Seen {
     shown: Vec<PathBuf>,
     wanted: Vec<PathBuf>,
     want_big: Option<PathBuf>,
+    /// A file to open in the program Windows has for it.
+    outside: Option<PathBuf>,
 }
 
 /// The folder list's width, or None when it is a drop-down instead, and the grid's width, for a
@@ -410,7 +500,7 @@ fn select_tools(
     list: &[(PathBuf, u64, i64)],
     rtl: bool,
 ) {
-    let said = egui::Label::new(
+    let chosen = egui::Label::new(
         RichText::new(format!(
             "{} of {} chosen",
             count(p.chosen.len()),
@@ -421,14 +511,14 @@ fn select_tools(
     // Kept whole: on a narrow window it moves under the buttons instead.
     .wrap_mode(egui::TextWrapMode::Extend);
     let (all, none) = if rtl {
-        ui.add(said);
+        ui.add(chosen);
         ui.add_space(8.0);
         let none = ui.button("Select none").clicked();
         (ui.button("Select all").clicked(), none)
     } else {
         let all = ui.button("Select all").clicked();
         let none = ui.button("Select none").clicked();
-        ui.add(said);
+        ui.add(chosen);
         (all, none)
     };
     if all {
@@ -439,6 +529,40 @@ fn select_tools(
             p.chosen.remove(&list[i].0);
         }
     }
+}
+
+/// Why the last file asked to open did not, under the top bar.
+fn said(ui: &mut egui::Ui, t: &Tokens, p: &Picker) {
+    if let Some(why) = &p.said {
+        ui.add(egui::Label::new(RichText::new(why).color(t.error)).wrap());
+    }
+}
+
+/// Free room kept on the drive beyond a copy made for opening.
+const ROOM: u64 = 64 << 20;
+
+/// Opens a photo, video or music file in the program Windows has for it; never any other file.
+/// A protected file is opened from a plain copy, when its drive has room for one. Err in words
+/// for the user.
+fn open_plain(path: &Path) -> Result<(), String> {
+    if media(path).is_none() {
+        return Err("Only photos, videos and music open from here.".into());
+    }
+    if store::is_sealed(path) {
+        let need = fs::metadata(path).map_or(0, |m| m.len());
+        if disk::free_on(&std::env::temp_dir()).is_some_and(|free| free < need + ROOM) {
+            return Err(format!(
+                "There is not enough free space to open it: it needs {} free.",
+                size(need + ROOM)
+            ));
+        }
+    }
+    let plain = store::open_copy(path).map_err(|e| format!("It could not be opened: {e}"))?;
+    phone::explorer()
+        .arg(&plain)
+        .spawn()
+        .map_err(|e| format!("It could not be opened: {e}"))?;
+    Ok(())
 }
 
 /// The folders, each with how many files it holds: one shows only its own files.
@@ -491,10 +615,6 @@ fn grid(
 ) {
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
         ui.set_max_width(size.x);
-        if p.big.is_some() {
-            big_view(ui, t, p, size.y);
-            return;
-        }
         let cols = columns(size.x);
         let lines = p.rows.len().div_ceil(cols);
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -579,6 +699,7 @@ impl App {
             rows: Vec::new(),
             big: None,
             phone: false,
+            said: None,
         });
     }
 
@@ -622,6 +743,7 @@ impl App {
             rows: files_in(&list, None),
             big: None,
             phone: true,
+            said: None,
             files: Some(Ok(list)),
         });
     }
@@ -691,6 +813,13 @@ impl App {
                 ui.set_min_size(size);
                 ui.set_max_size(size);
                 let list = listed.as_ref().and_then(|l| l.as_ref().ok());
+                if let Some(list) = list
+                    && p.big.is_some()
+                {
+                    big_view(ui, t, p, list, &mut seen);
+                    said(ui, t, p);
+                    return false;
+                }
                 // One bar on a wide window; on a narrow one the choosing tools go under it.
                 let one_bar = size.x >= ONE_BAR;
                 let mut done = false;
@@ -710,6 +839,7 @@ impl App {
                 if !one_bar && let Some(list) = list {
                     ui.horizontal_wrapped(|ui| select_tools(ui, t, p, list, false));
                 }
+                said(ui, t, p);
                 ui.add_space(8.0);
                 match &listed {
                     None => {
@@ -802,7 +932,11 @@ impl App {
             shown,
             wanted,
             want_big,
+            outside,
         } = seen;
+        if outside.is_some() {
+            p.said = None;
+        }
         p.files = listed;
         forget_thumbs(&mut p.thumbs, &shown, THUMBS_KEPT);
         if wanted != p.asked {
@@ -810,19 +944,14 @@ impl App {
             p.asked = wanted;
         }
         if let Some(path) = want_big {
-            p.big = Some((path.clone(), None));
-            let at = path.clone();
+            self.show_big(path);
+        }
+        if let Some(path) = outside {
             self.later(
-                move || large(&at),
-                move |app, img| {
-                    if let Some(p) = &mut app.picker
-                        && let Some((shown, read @ None)) = &mut p.big
-                        && *shown == path
-                    {
-                        *read = Some(img.ok().flatten().map(|img| {
-                            app.ctx
-                                .load_texture("picker large", img, egui::TextureOptions::LINEAR)
-                        }));
+                move || open_plain(&path),
+                |app, r| {
+                    if let Some(p) = &mut app.picker {
+                        p.said = r.and_then(|r| r).err();
                     }
                 },
             );
@@ -851,6 +980,27 @@ impl App {
             self.only =
                 (p.chosen.len() < list.len()).then(|| (p.folder, Arc::new(p.chosen), list.len()));
         }
+    }
+
+    /// Shows `path` large in the open picker, read off the window's thread.
+    pub(crate) fn show_big(&mut self, path: PathBuf) {
+        let Some(p) = &mut self.picker else { return };
+        p.big = Some((path.clone(), None));
+        let at = path.clone();
+        self.later(
+            move || large(&at),
+            move |app, img| {
+                if let Some(p) = &mut app.picker
+                    && let Some((shown, read @ None)) = &mut p.big
+                    && *shown == path
+                {
+                    *read = Some(img.ok().flatten().map(|img| {
+                        app.ctx
+                            .load_texture("picker large", img, egui::TextureOptions::LINEAR)
+                    }));
+                }
+            },
+        );
     }
 
     /// Chooses a backup. Results about the one chosen before must not show for, or act on, this one.
@@ -1001,6 +1151,45 @@ mod tests {
         ] {
             assert_eq!(media(&Path::new(r"C:\b\DCIM").join(name)), None, "{name}");
         }
+    }
+
+    #[test]
+    fn the_arrows_step_over_files_that_are_not_photos() {
+        let file = |p: &str| (PathBuf::from(p), 1, 0);
+        let list = [
+            file("a.jpg"),
+            file("b.pdf"),
+            file("c.png"),
+            file("d.mp4"),
+            file("e.heic"),
+        ];
+        let rows = [0, 1, 2, 3, 4];
+        let step = |at: &str, forward| neighbour(&rows, &list, Path::new(at), forward);
+
+        assert_eq!(step("a.jpg", true), Some("c.png".into()));
+        assert_eq!(step("c.png", true), Some("e.heic".into()));
+        assert_eq!(step("c.png", false), Some("a.jpg".into()));
+        assert_eq!(step("e.heic", true), None);
+        assert_eq!(step("a.jpg", false), None);
+        // Only among the files shown: one folder's, say.
+        assert_eq!(
+            neighbour(&[0, 4], &list, Path::new("a.jpg"), true),
+            Some("e.heic".into())
+        );
+    }
+
+    #[test]
+    fn only_media_is_opened_outside_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("photo.bat");
+        fs::write(&program, "echo hi").unwrap();
+
+        let refused = open_plain(&program).unwrap_err();
+
+        assert!(
+            refused.contains("Only photos, videos and music"),
+            "{refused}"
+        );
     }
 
     #[test]
