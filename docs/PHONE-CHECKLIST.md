@@ -332,3 +332,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     a HEIC photo from an iPhone or a Samsung: it says it cannot be shown here, with "Open in
     Photos", which opens it in Windows' Photos app. On a password-protected backup, Open in
     Photos still works.
+86. Play: in the Restore picker, click a video's ⤢ and a song's ▶. Look for: each opens in
+    Windows' own player (Media Player or Films & TV); PDFs and other files have no button. On a
+    password-protected backup they play too. Close the picker: the copies made to play them
+    are gone from the temporary folder (%TEMP%\phone-backup-open-…), or go when the app closes
+    if the player still has one open. With USB debugging on, open "Pick single files…" and
+    click a video's ⤢. Look for: "Copying … from the phone…" with a bar that fills, then the
+    video plays. Click a photo's ⤢: it copies, then shows large. Start a long video, click
+    Cancel: the bar goes and nothing opens. Start one and pull the cable: it says the phone did
+    not send the file.

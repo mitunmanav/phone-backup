@@ -444,7 +444,7 @@ impl App {
                     ctx.set_zoom_factor(word[5..].parse().unwrap_or(1.0))
                 }
                 _ if word.starts_with("pick=") => self.open_picker(ctx, word[5..].into(), false),
-                _ if word.starts_with("big=") => self.show_big(word[4..].into()),
+                _ if word.starts_with("big=") => self.show_big(word[4..].into(), word[4..].into()),
                 _ if word.starts_with("read=") => {
                     if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
                         self.reading = Some(Reading::new("Test backup".into(), book));

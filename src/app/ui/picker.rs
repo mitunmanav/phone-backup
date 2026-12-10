@@ -37,6 +37,12 @@ pub(crate) struct Picker {
     pub(crate) phone: bool,
     /// Why the last file asked to open did not: shown under the top bar.
     pub(crate) said: Option<String>,
+    /// The phone file being copied to this computer to be opened.
+    pub(crate) fetch: Option<Fetch>,
+    /// Phone files already copied here, by their place on the phone.
+    pub(crate) fetched: HashMap<PathBuf, PathBuf>,
+    /// Folders of copies made for opening, deleted when the picker closes.
+    pub(crate) copies: Vec<PathBuf>,
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -124,8 +130,8 @@ fn media(path: &Path) -> Option<Media> {
 }
 
 /// One file of the grid: its picture or its type, a tick in the corner, its name under it.
-/// A click ticks it. A photo has a button in the other corner that returns it, to be shown
-/// large.
+/// A click ticks it. A photo, video or music file has a button in the other corner that returns
+/// it with what it is, to be opened.
 fn tile(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -133,7 +139,7 @@ fn tile(
     (path, bytes, _): &(PathBuf, u64, i64),
     i: usize,
     wanted: &mut Vec<PathBuf>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Media)> {
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE + TILE_NAME), egui::Sense::click());
     let img = Rect::from_min_size(rect.min, vec2(TILE, TILE));
     if let Some(Some(tex)) = p.thumbs.get(path) {
@@ -173,16 +179,16 @@ fn tile(
             .circle_stroke(tick, 10.0, Stroke::new(1.5, t.muted));
     }
     // Added after the tile, so it is on top: a click on it opens and does not tick.
-    let open = (!p.phone && media(path) == Some(Media::Photo))
-        .then(|| {
-            open_button(
-                ui,
-                t,
-                resp.id,
-                img.max - vec2(18.0, 18.0),
-                EXPAND,
-                "Look closer",
-            )
+    let kind = media(path);
+    let open = kind
+        .map(|kind| {
+            let (glyph, hint) = match kind {
+                Media::Photo => (EXPAND, "Look closer"),
+                Media::Video => (EXPAND, "Play it"),
+                Media::Music => (PLAY, "Play it"),
+            };
+            let c = img.max - vec2(18.0, 18.0);
+            open_button(ui, t, resp.id, c, glyph, hint)
         })
         .is_some_and(|r| r.clicked());
     let name = store::plain_path(path)
@@ -211,8 +217,8 @@ fn tile(
         let why = why.join(", ");
         about += &format!("\n{}{}.", why[..1].to_uppercase(), &why[1..]);
     }
-    if open {
-        return Some(path.clone());
+    if open && let Some(kind) = kind {
+        return Some((path.clone(), kind));
     }
     if resp.on_hover_text(about).clicked() {
         if on {
@@ -224,8 +230,9 @@ fn tile(
     None
 }
 
-/// Segoe Fluent's "full screen" icon.
+/// Segoe Fluent's "full screen" and "play" icons.
 const EXPAND: &str = "\u{E740}";
+const PLAY: &str = "\u{E768}";
 
 /// A round button centred on `c`, `r` points across its middle, drawn over whatever is there.
 fn round_button(
@@ -472,6 +479,8 @@ struct Seen {
     want_big: Option<PathBuf>,
     /// A file to open in the program Windows has for it.
     outside: Option<PathBuf>,
+    /// Cancel was clicked on the copy from the phone.
+    cancel: bool,
 }
 
 /// The folder list's width, or None when it is a drop-down instead, and the grid's width, for a
@@ -532,37 +541,91 @@ fn select_tools(
 }
 
 /// Why the last file asked to open did not, under the top bar.
-fn said(ui: &mut egui::Ui, t: &Tokens, p: &Picker) {
+fn said(ui: &mut egui::Ui, t: &Tokens, p: &Picker, seen: &mut Seen) {
     if let Some(why) = &p.said {
         ui.add(egui::Label::new(RichText::new(why).color(t.error)).wrap());
     }
+    if let Some(f) = &p.fetch {
+        seen.cancel |= fetching(ui, t, f);
+    }
+}
+
+/// A phone file being copied to this computer, to be opened once it is here.
+pub(crate) struct Fetch {
+    /// Its place on the phone, as the picker lists it.
+    key: PathBuf,
+    /// Where it is copied to.
+    to: PathBuf,
+    total: u64,
+    /// A photo to show large, not a file to open in another program.
+    large: bool,
+    /// Set to end the copy.
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// How far the copy of a phone file has come, with Cancel; true when Cancel was clicked.
+fn fetching(ui: &mut egui::Ui, t: &Tokens, f: &Fetch) -> bool {
+    let came = fs::metadata(&f.to).map_or(0, |m| m.len());
+    let name = f
+        .key
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Read again often: the copy runs on its own, and its file grows as it comes.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
+    ui.horizontal(|ui| {
+        let cancel = ui.button("Cancel").clicked();
+        ui.add(
+            egui::ProgressBar::new(came as f32 / f.total.max(1) as f32)
+                .desired_width(160.0)
+                .fill(t.accent),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Copying {name} from the phone…")).color(t.muted),
+            )
+            .truncate(),
+        );
+        cancel
+    })
+    .inner
 }
 
 /// Free room kept on the drive beyond a copy made for opening.
 const ROOM: u64 = 64 << 20;
 
+/// Why a copy of `need` bytes cannot be made in the temporary folder, or None when it can.
+fn no_room(need: u64) -> Option<String> {
+    disk::free_on(&std::env::temp_dir())
+        .is_some_and(|free| free < need + ROOM)
+        .then(|| {
+            format!(
+                "There is not enough free space to open it: it needs {} free.",
+                size(need + ROOM)
+            )
+        })
+}
+
 /// Opens a photo, video or music file in the program Windows has for it; never any other file.
-/// A protected file is opened from a plain copy, when its drive has room for one. Err in words
-/// for the user.
-fn open_plain(path: &Path) -> Result<(), String> {
+/// A protected file is opened from a plain copy, when its drive has room for one: the folder of
+/// that copy is returned, to be deleted later. Err in words for the user.
+fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }
-    if store::is_sealed(path) {
-        let need = fs::metadata(path).map_or(0, |m| m.len());
-        if disk::free_on(&std::env::temp_dir()).is_some_and(|free| free < need + ROOM) {
-            return Err(format!(
-                "There is not enough free space to open it: it needs {} free.",
-                size(need + ROOM)
-            ));
-        }
+    let sealed = store::is_sealed(path);
+    if sealed && let Some(why) = no_room(fs::metadata(path).map_or(0, |m| m.len())) {
+        return Err(why);
     }
     let plain = store::open_copy(path).map_err(|e| format!("It could not be opened: {e}"))?;
     phone::explorer()
         .arg(&plain)
         .spawn()
         .map_err(|e| format!("It could not be opened: {e}"))?;
-    Ok(())
+    Ok(sealed
+        .then(|| plain.parent().map(Path::to_path_buf))
+        .flatten())
 }
 
 /// The folders, each with how many files it holds: one shows only its own files.
@@ -635,8 +698,10 @@ fn grid(
                             .collect();
                         for i in these {
                             seen.shown.push(list[i].0.clone());
-                            if let Some(open) = tile(ui, t, p, &list[i], i, &mut seen.wanted) {
-                                seen.want_big = Some(open);
+                            match tile(ui, t, p, &list[i], i, &mut seen.wanted) {
+                                Some((open, Media::Photo)) => seen.want_big = Some(open),
+                                Some((open, _)) => seen.outside = Some(open),
+                                None => {}
                             }
                         }
                     });
@@ -700,6 +765,9 @@ impl App {
             big: None,
             phone: false,
             said: None,
+            fetch: None,
+            fetched: HashMap::new(),
+            copies: Vec::new(),
         });
     }
 
@@ -744,6 +812,9 @@ impl App {
             big: None,
             phone: true,
             said: None,
+            fetch: None,
+            fetched: HashMap::new(),
+            copies: Vec::new(),
             files: Some(Ok(list)),
         });
     }
@@ -817,7 +888,7 @@ impl App {
                     && p.big.is_some()
                 {
                     big_view(ui, t, p, list, &mut seen);
-                    said(ui, t, p);
+                    said(ui, t, p, &mut seen);
                     return false;
                 }
                 // One bar on a wide window; on a narrow one the choosing tools go under it.
@@ -839,7 +910,7 @@ impl App {
                 if !one_bar && let Some(list) = list {
                     ui.horizontal_wrapped(|ui| select_tools(ui, t, p, list, false));
                 }
-                said(ui, t, p);
+                said(ui, t, p, &mut seen);
                 ui.add_space(8.0);
                 match &listed {
                     None => {
@@ -933,6 +1004,7 @@ impl App {
             wanted,
             want_big,
             outside,
+            cancel,
         } = seen;
         if outside.is_some() {
             p.said = None;
@@ -943,18 +1015,24 @@ impl App {
             let _ = p.ask.send(wanted.clone());
             p.asked = wanted;
         }
-        if let Some(path) = want_big {
-            self.show_big(path);
+        if cancel && let Some(f) = p.fetch.take() {
+            f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            p.big.take_if(|(key, _)| *key == f.key);
         }
-        if let Some(path) = outside {
-            self.later(
-                move || open_plain(&path),
-                |app, r| {
-                    if let Some(p) = &mut app.picker {
-                        p.said = r.and_then(|r| r).err();
-                    }
-                },
-            );
+        if let Some(key) = want_big {
+            self.open_file(key, true);
+        }
+        if let Some(key) = outside {
+            self.open_file(key, false);
+        }
+        // The copies made to open files go: any still held open go when the app closes.
+        if close && let Some(p) = &mut self.picker {
+            if let Some(f) = p.fetch.take() {
+                f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            for dir in p.copies.drain(..) {
+                let _ = fs::remove_dir_all(dir);
+            }
         }
         // Esc or a click outside keeps the choice too: nothing has changed on the phone yet.
         if close
@@ -982,13 +1060,122 @@ impl App {
         }
     }
 
-    /// Shows `path` large in the open picker, read off the window's thread.
-    pub(crate) fn show_big(&mut self, path: PathBuf) {
-        let Some(p) = &mut self.picker else { return };
-        p.big = Some((path.clone(), None));
-        let at = path.clone();
+    /// Opens a file of the picker by its place in the list: a photo large when `large`, anything
+    /// else in the program Windows has for it. A file still on the phone is copied here first.
+    fn open_file(&mut self, key: PathBuf, large: bool) {
+        let Some(p) = &self.picker else { return };
+        let here = if p.phone {
+            match p.fetched.get(&key) {
+                Some(here) => here.clone(),
+                None => return self.fetch(key, large),
+            }
+        } else {
+            key.clone()
+        };
+        if large {
+            self.show_big(key, here);
+        } else {
+            self.play(here);
+        }
+    }
+
+    /// Opens `file` in the program Windows has for it, off the window's thread.
+    fn play(&mut self, file: PathBuf) {
+        if let Some(p) = &mut self.picker {
+            p.said = None;
+        }
         self.later(
-            move || large(&at),
+            move || open_plain(&file),
+            |app, r| {
+                if let Some(p) = &mut app.picker {
+                    match r.and_then(|r| r) {
+                        Ok(copy) => p.copies.extend(copy),
+                        Err(why) => p.said = Some(why),
+                    }
+                }
+            },
+        );
+    }
+
+    /// Copies a phone file to this computer, off the window's thread, then opens it. One copy
+    /// runs at a time: a new one ends the last.
+    fn fetch(&mut self, key: PathBuf, large: bool) {
+        let Some((serial, _)) = &self.sizes else {
+            return;
+        };
+        let serial = serial.clone();
+        let Some(p) = &mut self.picker else { return };
+        let total = p
+            .files
+            .as_ref()
+            .and_then(|l| l.as_ref().ok())
+            .and_then(|l| l.iter().find(|f| f.0 == key))
+            .map_or(0, |f| f.1);
+        p.said = no_room(total);
+        if p.said.is_some() {
+            return;
+        }
+        if let Some(old) = p.fetch.take() {
+            old.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let dir = match store::open_slot() {
+            Ok(dir) => dir,
+            Err(e) => {
+                p.said = Some(format!("It could not be copied here: {e}"));
+                return;
+            }
+        };
+        p.copies.push(dir.clone());
+        let to = dir.join(key.file_name().unwrap_or_default());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        p.fetch = Some(Fetch {
+            key: key.clone(),
+            to: to.clone(),
+            total,
+            large,
+            stop: stop.clone(),
+        });
+        if large {
+            p.big = Some((key.clone(), None));
+        }
+        let rel = key.to_string_lossy().into_owned();
+        self.later(
+            move || backup::pull_one(&serial, &rel, &to, &stop),
+            move |app, r| app.fetched(&key, r.and_then(|r| r)),
+        );
+    }
+
+    /// A copy from the phone ended: its file is opened, or why not is said. A copy cancelled,
+    /// or ended for a newer one, says nothing.
+    fn fetched(&mut self, key: &Path, r: Result<(), String>) {
+        let Some(p) = &mut self.picker else { return };
+        let Some(f) = p.fetch.take_if(|f| f.key == key) else {
+            return;
+        };
+        match r {
+            Ok(()) => {
+                p.fetched.insert(f.key.clone(), f.to.clone());
+                if !f.large {
+                    self.play(f.to);
+                } else if p.big.as_ref().is_some_and(|(k, _)| *k == f.key) {
+                    self.show_big(f.key, f.to);
+                }
+            }
+            Err(why) => {
+                p.said = Some(why);
+                p.big.take_if(|(k, _)| *k == f.key);
+            }
+        }
+    }
+
+    /// Shows the photo `key` of the picker large, from the file `file`, read off the window's
+    /// thread.
+    pub(crate) fn show_big(&mut self, key: PathBuf, file: PathBuf) {
+        let Some(p) = &mut self.picker else { return };
+        p.big = Some((key.clone(), None));
+        let path = key;
+        self.later(
+            move || large(&file),
             move |app, img| {
                 if let Some(p) = &mut app.picker
                     && let Some((shown, read @ None)) = &mut p.big

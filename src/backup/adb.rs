@@ -273,6 +273,74 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
     Ok((files, apps.iter().map(|a| a.0).sum()))
 }
 
+const NOT_PULLED: &str =
+    "The phone did not send the file. Keep the phone plugged in and unlocked, then try again.";
+
+/// Copies one file of the phone's, as `read_sizes` named it (a path inside its storage), to the
+/// file `to`: from the phone's own storage, or else from the SD card that has it. Turning `stop`
+/// true ends the copy and removes what came. Err in words for the user, or `STOPPED`.
+pub fn pull_one(
+    serial: &str,
+    rel: &str,
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let ask = |cmd: &str| {
+        logged_for(
+            adb().args(["-s", serial, "shell", cmd]),
+            Duration::from_secs(60),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+    };
+    let (roots, _) = storages(&ask);
+    let remotes: Vec<String> = roots
+        .into_iter()
+        .map(|(root, _)| format!("{root}/{rel}"))
+        .collect();
+    pull_from_first(&remotes, to, stop, |remote| {
+        adb()
+            .args(["-s", serial, "pull", "-a", remote])
+            .arg(to)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    })
+}
+
+/// Runs the copy `start` makes of each of `remotes` in turn until one brings the file `to`,
+/// watching `stop` meanwhile.
+fn pull_from_first(
+    remotes: &[String],
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    start: impl Fn(&str) -> std::io::Result<std::process::Child>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    for remote in remotes {
+        let mut copy = start(remote).map_err(|e| format!("adb could not start: {e}"))?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                let _ = copy.kill();
+                let _ = copy.wait();
+                let _ = fs::remove_file(to);
+                return Err(STOPPED.into());
+            }
+            match copy.try_wait() {
+                Ok(Some(ended)) if ended.success() && to.is_file() => return Ok(()),
+                // Not on this storage: a part copied is not kept, and the next one is tried.
+                Ok(Some(_)) => {
+                    let _ = fs::remove_file(to);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Err(NOT_PULLED.into())
+}
+
 /// `path` (with `/`) inside `root`, built part by part so it is spelled the way a folder
 /// listing spells it on every system.
 fn at(root: &Path, path: &str) -> PathBuf {
@@ -1259,6 +1327,75 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    /// A Windows command standing in for one `adb pull`.
+    #[cfg(windows)]
+    fn cmd(line: &str) -> std::io::Result<std::process::Child> {
+        use std::os::windows::process::CommandExt;
+        // cmd reads its line itself: Rust's quoting of an argument would reach it as is.
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/c {line}"))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_phone_file_comes_from_the_sd_card_when_the_phone_lacks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let remotes = [
+            "/sdcard/DCIM/clip.mp4".to_string(),
+            "/storage/AB/DCIM/clip.mp4".into(),
+        ];
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        let r = pull_from_first(&remotes, &to, &stop, |remote| {
+            if remote.starts_with("/sdcard") {
+                cmd("exit 1")
+            } else {
+                cmd(&format!("echo video> \"{}\"", to.display()))
+            }
+        });
+
+        assert_eq!(r, Ok(()));
+        assert!(to.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_phone_file_on_no_storage_is_said_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        // Half a file came, then the copy failed.
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+            cmd(&format!("echo half> \"{}\" & exit 1", to.display()))
+        });
+
+        assert_eq!(r, Err(NOT_PULLED.to_string()));
+        assert!(!to.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_ends_a_phone_copy_and_removes_what_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let started = std::time::Instant::now();
+
+        // A copy that would take half a minute.
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+            fs::write(&to, "part").unwrap();
+            cmd("ping -n 30 127.0.0.1")
+        });
+
+        assert_eq!(r, Err(STOPPED.to_string()));
+        assert!(!to.exists());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

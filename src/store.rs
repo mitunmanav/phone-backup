@@ -301,11 +301,17 @@ pub fn open_copy(path: &Path) -> io::Result<PathBuf> {
     if !is_sealed(&at) {
         return Ok(at);
     }
-    // A folder per file keeps two attachments of the same name apart.
-    let dir = open_dir().join(hex(&crypt::random::<4>()));
-    fs::create_dir_all(&dir)?;
+    let dir = open_slot()?;
     let name = plain_path(&at);
     copy_plain(&at, &dir.join(name.file_name().unwrap_or_default()), None)
+}
+
+/// A new empty folder for one file copied out to be opened in another program, emptied when the
+/// app closes. A folder per file keeps two files of the same name apart.
+pub fn open_slot() -> io::Result<PathBuf> {
+    let dir = open_dir().join(hex(&crypt::random::<4>()));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// How many times closing tries to delete the opened copies, and the wait between tries.
