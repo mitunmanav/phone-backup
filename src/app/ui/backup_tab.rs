@@ -739,8 +739,7 @@ impl App {
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase == Phase::Idle && quiet(ui, t, "Choose foldersâ€¦", true).clicked()
-                    {
+                    if phase == Phase::Idle && quiet(ui, t, "Choose folders…", true).clicked() {
                         self.choosing = true;
                     }
                 });
@@ -1159,7 +1158,7 @@ impl App {
                     None if reading => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the phoneâ€¦");
+                            ui.label("Reading the phone…");
                         });
                     }
                     None => {
@@ -1286,7 +1285,7 @@ impl App {
                                 ui.label(RichText::new(e).color(t.error));
                             }
                             if s.errors.len() > SHOWN_ERRORS {
-                                ui.label(muted(&format!("â€¦and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
+                                ui.label(muted(&format!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
                             }
                         }
                         for problem in &s.problems {
@@ -1539,10 +1538,10 @@ mod tests {
             "{title}"
         );
         assert!(note.contains("tap Install"), "{note}");
-        let (title, note) = running_words("Copying 3 of 9 filesâ€¦", "DCIM/a.jpg");
+        let (title, note) = running_words("Copying 3 of 9 files…", "DCIM/a.jpg");
         assert_eq!(
             (title.as_str(), note.as_str()),
-            ("Copying 3 of 9 filesâ€¦", "a.jpg")
+            ("Copying 3 of 9 files…", "a.jpg")
         );
     }
 
