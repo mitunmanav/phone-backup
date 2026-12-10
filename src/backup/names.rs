@@ -75,6 +75,9 @@ pub(crate) struct Names {
     on_disk: HashMap<String, String>,
     /// Paths handed out this run, in lower case.
     taken: HashSet<String>,
+    /// Folders in the backup, in lower case: those of the files in it and of the paths handed
+    /// out or held with [`Names::hold_folders`]. A file never gets a folder's path.
+    folders: HashSet<String>,
     /// This run's choices: phone path to (path in the backup, the phone's own name as a path).
     chosen: BTreeMap<String, (String, String)>,
 }
@@ -85,6 +88,14 @@ impl Names {
         before: BTreeMap<String, String>,
         on_disk: impl IntoIterator<Item = &'a str>,
     ) -> Self {
+        let on_disk: HashMap<String, String> = on_disk
+            .into_iter()
+            .map(|p| (p.to_lowercase(), p.to_string()))
+            .collect();
+        let mut folders = HashSet::new();
+        for path in on_disk.keys() {
+            add_folders(&mut folders, path);
+        }
         Names {
             given: before
                 .iter()
@@ -94,20 +105,26 @@ impl Names {
                 .iter()
                 .map(|(local, remote)| (local.to_lowercase(), remote.clone()))
                 .collect(),
-            on_disk: on_disk
-                .into_iter()
-                .map(|p| (p.to_lowercase(), p.to_string()))
-                .collect(),
+            on_disk,
             before,
             taken: HashSet::new(),
+            folders,
             chosen: BTreeMap::new(),
         }
+    }
+
+    /// Holds the folders of `natural` (a path [`claim`](Names::claim) will be given), so a file
+    /// claimed before it never takes one of their paths. Folder names are never numbered, so a
+    /// listing holds every folder before it claims any file.
+    pub(crate) fn hold_folders(&mut self, natural: &str) {
+        add_folders(&mut self.folders, &natural.to_lowercase());
     }
 
     /// The path in the backup for the phone file `remote`. `own` is the phone's name as a path
     /// in the backup (such as "files/x:y/p.jpg"), `natural` the same made legal on Windows.
     pub(crate) fn claim(&mut self, remote: &str, own: &str, natural: &str) -> String {
         if let Some(local) = self.given.get(remote).cloned()
+            && !self.folders.contains(&local.to_lowercase())
             && self.taken.insert(local.to_lowercase())
         {
             return self.record(remote, local, own);
@@ -126,6 +143,7 @@ impl Names {
             // Only the phone file with exactly this name may take a file renamed.txt does not list.
             let its_own = n == 1 && natural == own;
             if self.taken.contains(&key)
+                || self.folders.contains(&key)
                 || reserved_for_other
                 || (unlisted_file.is_some() && !its_own)
             {
@@ -140,6 +158,7 @@ impl Names {
     }
 
     fn record(&mut self, remote: &str, local: String, own: &str) -> String {
+        add_folders(&mut self.folders, &local.to_lowercase());
         self.chosen
             .insert(remote.to_string(), (local.clone(), own.to_string()));
         local
@@ -169,6 +188,17 @@ impl Names {
             }
         }
         map
+    }
+}
+
+/// Adds each folder of `path` (a path with `/`) to `folders`: "a/b/c.jpg" adds "a" and "a/b".
+fn add_folders(folders: &mut HashSet<String>, path: &str) {
+    let mut at = path;
+    while let Some((dir, _)) = at.rsplit_once('/') {
+        if !folders.insert(dir.to_string()) {
+            break;
+        }
+        at = dir;
     }
 }
 
@@ -223,6 +253,26 @@ mod tests {
             "sdcard_1/Docs/_CON.txt"
         );
         assert_eq!(file_name("Notes.PBENC"), "Notes.PBENC_");
+    }
+
+    #[test]
+    fn a_file_and_a_folder_with_the_same_windows_name_are_kept_apart() {
+        // The folder's file is claimed first.
+        let mut n = names(&[], &[]);
+        let got = run(&mut n, &["/sdcard/a:b/x.jpg", "/sdcard/a_b"]);
+        assert_eq!(got, ["files/a_b/x.jpg", "files/a_b (2)"]);
+
+        // The file is claimed first: the listing holds the folders before it claims.
+        let mut n = names(&[], &[]);
+        for rel in ["a?b", "a_b/x.jpg"] {
+            n.hold_folders(&natural("files", rel));
+        }
+        let got = run(&mut n, &["/sdcard/a?b", "/sdcard/a_b/x.jpg"]);
+        assert_eq!(got, ["files/a_b (2)", "files/a_b/x.jpg"]);
+
+        // A folder already in the backup.
+        let mut n = names(&[], &["files/A_B/old.jpg"]);
+        assert_eq!(run(&mut n, &["/sdcard/a_b"]), ["files/a_b (2)"]);
     }
 
     #[test]

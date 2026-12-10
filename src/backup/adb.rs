@@ -767,6 +767,12 @@ fn plan_storage(
     let mut rows = list.rows;
     // The same order on every run, so new clashes are numbered the same way.
     rows.sort_by(|a, b| a.2.cmp(&b.2));
+    // A file sorted before a folder that gets its name on Windows must not take that name.
+    for (_, _, path) in &rows {
+        if let Some(rel) = path.strip_prefix(&prefix) {
+            names.hold_folders(&natural(top, rel));
+        }
+    }
     for (size, mtime, path) in rows {
         let Some(rel) = path.strip_prefix(&prefix) else {
             continue;
