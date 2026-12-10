@@ -235,6 +235,9 @@ enum Ask {
     /// A restore, or a transfer when true, whose phone did not say how much space is free: the
     /// plan to run if the user goes on, and what the check said of each storage.
     SpaceUnknown(Plan, Vec<String>, bool),
+    /// A restore, or a transfer when true, about to take over the phone: the plan, and whether
+    /// the user already chose to go on without knowing the free space.
+    TakeOver(Plan, bool, bool),
 }
 
 impl Ask {
@@ -262,6 +265,8 @@ struct App {
     phones_failed: Vec<String>,
     /// Dialogs from workers that wait for the open one to close.
     asks_waiting: Vec<Ask>,
+    /// Phones (adb serials) a restore left in airplane mode that were tried this run.
+    airplane_tried: HashSet<String>,
     /// The open dialog's answer is being worked out (a password checked): its buttons wait.
     ask_busy: bool,
     /// When Stop and close was chosen, while the job is still stopping.
@@ -637,6 +642,7 @@ impl App {
             tidying: None,
             phones_failed: Vec::new(),
             asks_waiting: Vec::new(),
+            airplane_tried: HashSet::new(),
             ask_busy: false,
             closing_since: None,
             force_close: false,

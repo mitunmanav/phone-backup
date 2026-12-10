@@ -6,7 +6,7 @@
 
 use super::fake_helper::{Mms, Part, Personal, serve};
 use phone_backup::job::STOPPED;
-use phone_backup::phone::{DISCONNECTED, Device, Helper};
+use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +79,11 @@ struct State {
     /// For each push, how many files pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
+    /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
+    /// whose shell cannot.
+    airplane: Option<bool>,
+    /// For each push, whether airplane mode was on then.
+    airplane_at_push: Vec<bool>,
 }
 
 pub struct FakePhone {
@@ -118,6 +123,30 @@ impl FakePhone {
             helper: true,
             ..FakePhone::new()
         }
+    }
+
+    /// An empty phone connected over Wi-Fi: its adb serial is an address and port.
+    pub fn on_wifi() -> Self {
+        FakePhone {
+            serial: "192.168.1.20:5555".into(),
+            ..FakePhone::new()
+        }
+    }
+
+    /// Gives the phone a shell that reads and switches airplane mode, as Android 11 and later
+    /// have, with airplane mode `on` or off now.
+    pub fn airplane_mode(&self, on: bool) {
+        self.state().airplane = Some(on);
+    }
+
+    /// Whether airplane mode is on; None on a phone whose shell cannot say.
+    pub fn airplane_on(&self) -> Option<bool> {
+        self.state().airplane
+    }
+
+    /// For each push, whether airplane mode was on then.
+    pub fn airplane_during_pushes(&self) -> Vec<bool> {
+        self.state().airplane_at_push.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -483,6 +512,22 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         s.lines.push(line.into());
+        if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
+            return Ok(match (s.airplane, rest.trim()) {
+                // What an older phone prints for a command its shell does not have.
+                (None, _) => "Unknown command: airplane-mode\n".into(),
+                (Some(on), "") => format!("{}\n", if on { "enabled" } else { "disabled" }),
+                (Some(_), "enable") => {
+                    s.airplane = Some(true);
+                    String::new()
+                }
+                (Some(_), "disable") => {
+                    s.airplane = Some(false);
+                    String::new()
+                }
+                _ => "Unknown command\n".into(),
+            });
+        }
         // Picture messages are read with `content query`, each answer ended as `ended` makes it.
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
             return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
@@ -561,6 +606,11 @@ impl Device for FakePhone {
         Helper::connect(port, token, proof)
     }
 
+    /// The real notice needs the helper installed on a phone; a restore goes on without it.
+    fn notice(&self, _transfer: bool, _say: &dyn Fn(&str)) -> Result<Notice, String> {
+        Err("No notice on a made-up phone.".into())
+    }
+
     fn pull(&self, remotes: &[&str], to: &Path) {
         let mut s = self.state();
         if s.gone || s.stopped {
@@ -601,6 +651,8 @@ impl Device for FakePhone {
             return Err("the phone is gone".into());
         }
         s.pushes += 1;
+        let airplane = s.airplane == Some(true);
+        s.airplane_at_push.push(airplane);
         let left = s.pushed_from.iter().filter(|p| p.exists()).count();
         s.left_at_push.push(left);
         s.pushed_from.extend_from_slice(locals);

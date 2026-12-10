@@ -1256,6 +1256,29 @@ impl App {
                     ));
                 })
             }
+            Ask::TakeOver(plan, transfer, _) => {
+                let wifi = phone::is_wifi(&plan.0);
+                let (title, go, what) = match transfer {
+                    true => (
+                        "Leave the phone alone during the transfer",
+                        "Transfer",
+                        "transfer",
+                    ),
+                    false => (
+                        "Leave the phone alone during the restore",
+                        "Restore",
+                        "restore",
+                    ),
+                };
+                confirm(ctx, title, go, "Cancel", true, |ui| {
+                    ui.add(egui::Label::new(take_over_words(what, wifi)).wrap());
+                    ui.label(muted(&if wifi {
+                        format!("The phone shows a notice until the {what} ends.")
+                    } else {
+                        format!("The phone shows a notice until the {what} ends, then airplane mode goes off again.")
+                    }));
+                })
+            }
             Ask::Note(title, text) => {
                 let text = text.clone();
                 dialog(ctx, "note", title, 440.0, "OK", |ui| {
@@ -1280,8 +1303,10 @@ impl App {
                 Some(Ask::Password(path, step)) => self.password_step(path, step),
                 Some(ask @ Ask::Unlock(..)) => self.check_password(ask),
                 Some(Ask::Recovery(..) | Ask::Note(..)) => {}
-                Some(Ask::SpaceUnknown(plan, _, true)) => self.transfer_anyway(plan),
-                Some(Ask::SpaceUnknown(plan, _, false)) => self.restore_anyway(plan),
+                Some(Ask::SpaceUnknown(plan, _, transfer)) => {
+                    self.show_ask(Ask::TakeOver(plan, transfer, true))
+                }
+                Some(Ask::TakeOver(plan, transfer, ok)) => self.run_agreed(plan, transfer, ok),
                 Some(Ask::Archive(path, pw, again, _, must)) => {
                     if pw.is_empty() && again.is_empty() {
                         self.save_zip(path, None);
@@ -1600,6 +1625,19 @@ fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>
         })
 }
 
+/// What the dialog before a restore or transfer (`what`) says. Airplane mode is left out for a
+/// phone on Wi-Fi, which never gets it (see `restore::take_over`).
+fn take_over_words(what: &str, wifi: bool) -> String {
+    let lost = "Don't use the phone: files saved on it at the same time could be lost.";
+    if wifi {
+        format!("During the {what}, Phone Backup takes over your phone. {lost}")
+    } else {
+        format!(
+            "During the {what}, Phone Backup takes over your phone and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes. {lost}"
+        )
+    }
+}
+
 /// The menu's protect button: widening runs at once, narrowing asks first (`asks_first`).
 fn scope_choice(all: bool) -> (PwStep, &'static str) {
     if all {
@@ -1910,6 +1948,19 @@ mod tests {
             level: None,
             form: phone::Form::Phone,
         }
+    }
+
+    #[test]
+    fn the_take_over_words_name_airplane_mode_only_over_usb() {
+        let usb = take_over_words("restore", false);
+        assert!(usb.contains("turns on airplane mode"), "{usb}");
+        assert!(
+            usb.contains("files saved on it at the same time could be lost"),
+            "{usb}"
+        );
+        let wifi = take_over_words("transfer", true);
+        assert!(!wifi.contains("airplane"), "{wifi}");
+        assert!(wifi.starts_with("During the transfer,"), "{wifi}");
     }
 
     fn saved(path: &str, name: &str) -> library::Saved {

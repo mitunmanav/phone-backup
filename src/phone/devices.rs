@@ -166,7 +166,7 @@ pub(crate) fn is_phone(vendor: u16) -> bool {
 
 /// True for an adb serial of a phone on Wi-Fi: an address and port, or a name found on the
 /// network. It can change from one connection to the next.
-pub(crate) fn is_wifi(serial: &str) -> bool {
+pub fn is_wifi(serial: &str) -> bool {
     serial.contains(':') || serial.contains("._adb-tls-connect")
 }
 

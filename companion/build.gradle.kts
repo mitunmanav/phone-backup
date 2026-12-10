@@ -14,7 +14,7 @@ android {
         minSdk = 23
         targetSdk = 36
         // Raise with each change, so a newer helper always installs over an older one.
-        versionCode = 3
+        versionCode = 4
         versionName = "0.1"
     }
 

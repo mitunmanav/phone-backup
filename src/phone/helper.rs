@@ -1,9 +1,9 @@
 //! Runs the Android helper app for one job: installed fresh, then removed again.
 //! See docs/android-design.md section 3.2.
 //!
-//! Three layers: installing and removing the helper (`start_with`, `Installed`), the wire
-//! protocol (`Conn`, `hello`, `list_all`, `insert`), and merging its answers into a backup
-//! (`fuller`, `note`, `text_rows`).
+//! Three layers: installing and removing the helper (`start_with`, `Installed`, and
+//! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
+//! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
 use crate::job::stopped;
 use crate::password::{crypt, hex};
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -174,33 +175,15 @@ fn start_with(
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
+    // The copy a notice on screen put there serves this job too; the notice removes it.
+    let borrowed = showing(serial);
     let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
-        keep: false,
+        keep: borrowed,
     };
-    // A copy left by an earlier job because it is still the messages app stays; the install
-    // below replaces it in place, so one the phone could not answer about stays too.
-    if removable(sms_app(serial)) {
-        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
-    }
-    let file = std::env::temp_dir().join(format!("phone-backup-helper-{token}.apk"));
-    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
-    say(INSTALLING);
-    // No time limit: the phone may wait for the user to confirm the install, or run a Play
-    // Protect check first. Stop or an unplug still end it.
-    let mut install = adb();
-    install
-        .args(["-s", serial, "install", "-r", "-g"])
-        .arg(&file);
-    let said = run_said(install);
-    let _ = fs::remove_file(&file);
-    if let Some(e) = interrupted(serial) {
-        return Err(e.into());
-    }
-    let said = said.ok_or_else(|| NO_ADB.to_string())?;
-    if !said.contains("Success") {
-        return Err(install_error(&said));
+    if !borrowed {
+        put_on(serial, token, say)?;
     }
 
     say(STARTING);
@@ -240,6 +223,89 @@ fn start_with(
     };
     helper.installed = Some(installed);
     Ok(helper)
+}
+
+/// Installs the helper, replacing an older copy. `name` makes the installer's file on this
+/// computer its own.
+fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
+    // A copy left by an earlier job because it is still the messages app stays; the install
+    // below replaces it in place, so one the phone could not answer about stays too.
+    if removable(sms_app(serial)) {
+        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+    }
+    let file = std::env::temp_dir().join(format!("phone-backup-helper-{name}.apk"));
+    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
+    say(INSTALLING);
+    // No time limit: the phone may wait for the user to confirm the install, or run a Play
+    // Protect check first. Stop or an unplug still end it.
+    let mut install = adb();
+    install
+        .args(["-s", serial, "install", "-r", "-g"])
+        .arg(&file);
+    let said = run_said(install);
+    let _ = fs::remove_file(&file);
+    if let Some(e) = interrupted(serial) {
+        return Err(e.into());
+    }
+    let said = said.ok_or_else(|| NO_ADB.to_string())?;
+    if !said.contains("Success") {
+        return Err(install_error(&said));
+    }
+    Ok(())
+}
+
+/// The helper's full-screen notice on a phone (see `Device::notice`). Dropping it closes the
+/// notice and removes the helper, unless the helper is the phone's messages app.
+pub struct Notice {
+    installed: Installed,
+}
+
+/// The adb serials of phones showing a notice. A helper started on one of them meanwhile uses
+/// the copy already there: installing it again would close the notice, and some phones ask the
+/// user to tap Install each time.
+static SHOWING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn showing(serial: &str) -> bool {
+    let list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|s| s == serial)
+}
+
+/// Installs the helper and opens its notice that a restore (or, with `transfer`, a transfer) is
+/// changing the phone.
+pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
+    if APK.is_empty() {
+        return Err(NO_HELPER.into());
+    }
+    let installed = Installed {
+        serial: serial.to_string(),
+        port: 0,
+        keep: false,
+    };
+    put_on(serial, &token(), say)?;
+    let open = format!("am start -n {PACKAGE}/.NoticeActivity --ez transfer {transfer}");
+    let _ = logged(adb().args(["-s", serial, "shell", &open]));
+    SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(serial.to_string());
+    Ok(Notice { installed })
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        let serial = self.installed.serial.clone();
+        SHOWING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| *s != serial);
+        // Removing the helper closes the notice. One that stays as the messages app is told
+        // to close it.
+        if !removable(sms_app(&serial)) {
+            self.installed.keep = true;
+            let close = format!("am start -n {PACKAGE}/.NoticeActivity --ez done true");
+            let _ = logged(adb().args(["-s", &serial, "shell", &close]));
+        }
+    }
 }
 
 const NO_HELPER: &str = "This copy of Phone Backup was built without its phone helper, so contacts, calls, messages and calendar cannot be read. Get Phone Backup from the Microsoft Store or GitHub.";

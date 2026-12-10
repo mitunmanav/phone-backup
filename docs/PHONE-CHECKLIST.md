@@ -168,6 +168,14 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     `restored_sd_photos_appear_in_media_store` with `cargo phone`, then restore a backup with
     photos saved from the SD card. Look for: the test passes, and the restored photos show in
     the Gallery without a restart.
+41. Taking over the phone: on Android 12 or later over USB, with airplane mode off, restore
+    files. Look for: the PC asks first and names airplane mode; the phone shows "Restore in
+    progress" and stays awake; airplane mode is on while files go back and off at the end; the
+    notice closes by itself. Repeat with airplane mode already on: it stays on. Repeat a
+    restore of messages: the helper installs once, not twice.
+42. Pull the cable during a taken-over restore, then plug it back in. Look for: airplane mode is
+    turned off within a few seconds and a note says so. Restore on Android 6 to 10, and over
+    Wi-Fi: no airplane mode, the PC's question leaves it out over Wi-Fi, and the restore works.
 
 ## Tools and exports
 

@@ -8,10 +8,10 @@ use phone_backup::backup::{Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, protect, set_password};
-use phone_backup::phone::LINE;
+use phone_backup::phone::{Device, LINE};
 use phone_backup::restore::{
-    SPACE_UNKNOWN, backup_files, backup_listing, has_personal, restore_apps, restore_files,
-    restore_version, transfer_check, transfer_now,
+    SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
+    restore_apps, restore_files, restore_version, take_over, transfer_check, transfer_now,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -1077,4 +1077,130 @@ mod speed {
         assert!(backed_up.as_secs() < 60, "{backed_up:?}");
         assert!(restored.as_secs() < 60, "{restored:?}");
     }
+}
+
+/// Restores the files of the backup in `root` to `phone` the way the app does: with the phone
+/// taken over, airplane mode marked in `marks`.
+fn taken_over(
+    phone: &FakePhone,
+    root: &std::path::Path,
+    marks: &std::path::Path,
+) -> Result<(String, usize), String> {
+    take_over(phone, marks, false, &quiet, || {
+        restore_version(
+            phone,
+            "Pixel",
+            root,
+            files_only(),
+            None,
+            None,
+            false,
+            &quiet,
+        )
+    })
+}
+
+fn airplane_lines(phone: &FakePhone) -> Vec<String> {
+    phone
+        .shell_lines()
+        .into_iter()
+        .filter(|l| l.contains("airplane-mode"))
+        .collect()
+}
+
+#[test]
+fn airplane_mode_is_on_while_files_go_back_and_off_after() {
+    let (dest, marks) = (folder(), folder());
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.airplane_mode(false);
+
+    let (said, failed) = taken_over(&new, &root, marks.path()).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    let pushes = new.airplane_during_pushes();
+    assert!(
+        !pushes.is_empty() && pushes.iter().all(|on| *on),
+        "{pushes:?}"
+    );
+    assert_eq!(new.airplane_on(), Some(false));
+    assert!(!marked(marks.path(), new.serial()));
+}
+
+#[test]
+fn airplane_mode_the_user_had_on_is_left_on() {
+    let (dest, marks) = (folder(), folder());
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.airplane_mode(true);
+
+    taken_over(&new, &root, marks.path()).unwrap();
+
+    assert_eq!(new.airplane_on(), Some(true));
+    assert_eq!(airplane_lines(&new), ["cmd connectivity airplane-mode"]);
+}
+
+#[test]
+fn a_phone_that_cannot_switch_airplane_mode_is_restored_without_it() {
+    let (dest, marks) = (folder(), folder());
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+
+    let (said, failed) = taken_over(&new, &root, marks.path()).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.pushed().len(), 3);
+    assert_eq!(airplane_lines(&new), ["cmd connectivity airplane-mode"]);
+    assert!(!marked(marks.path(), new.serial()));
+}
+
+#[test]
+fn a_phone_on_wifi_never_gets_airplane_mode() {
+    let (dest, marks) = (folder(), folder());
+    let (_, root) = backed_up(dest.path());
+    // Airplane mode would cut the Wi-Fi the restore runs over.
+    let new = FakePhone::on_wifi();
+    new.airplane_mode(false);
+
+    taken_over(&new, &root, marks.path()).unwrap();
+
+    assert_eq!(new.pushed().len(), 3);
+    assert!(airplane_lines(&new).is_empty());
+}
+
+#[test]
+fn a_restore_cut_short_leaves_airplane_mode_for_the_next_connect_to_turn_off() {
+    let (dest, marks) = (folder(), folder());
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.airplane_mode(false);
+    new.unplug_after_pushes(0);
+
+    let said = taken_over(&new, &root, marks.path()).unwrap_err();
+
+    assert!(said.contains("Airplane mode is still on"), "{said}");
+    assert_eq!(new.airplane_on(), Some(true));
+    assert!(marked(marks.path(), new.serial()));
+
+    new.plug_in();
+    assert_eq!(airplane_left_on(&new, marks.path()), Some(true));
+    assert_eq!(new.airplane_on(), Some(false));
+    assert!(!marked(marks.path(), new.serial()));
+    // Turned off once: the next connect has nothing to do.
+    assert_eq!(airplane_left_on(&new, marks.path()), None);
+}
+
+#[test]
+fn a_phone_that_does_not_answer_gets_no_airplane_mode_and_no_mark() {
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.airplane_mode(false);
+
+    phone.unplug();
+    let said = take_over(&phone, marks.path(), false, &quiet, || {
+        Ok(("done".into(), 0))
+    });
+
+    assert_eq!(said, Ok(("done".into(), 0)));
+    assert!(!marked(marks.path(), phone.serial()));
 }

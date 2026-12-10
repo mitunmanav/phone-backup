@@ -6,7 +6,7 @@ use crate::phone::adb::{
     DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
     run_said, sh_quote, shell,
 };
-use crate::phone::helper::{self, Helper};
+use crate::phone::helper::{self, Helper, Notice};
 use std::path::{Path, PathBuf};
 
 /// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
@@ -80,6 +80,14 @@ pub trait Device: Send + Sync {
     /// start, in words for the user. `say` hears each step, in words for the user.
     fn helper(&self, say: &dyn Fn(&str)) -> Result<Helper, String> {
         helper::start(self.serial(), say)
+    }
+
+    /// Installs the helper app and opens its full-screen notice asking the user to leave the phone
+    /// alone while a restore (or, with `transfer`, a transfer) changes it. Dropping the returned
+    /// `Notice` closes it and removes the app again. Err, in words for the user, when the phone
+    /// would not take the helper: the restore goes on without the notice.
+    fn notice(&self, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
+        helper::notice(self.serial(), transfer, say)
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several

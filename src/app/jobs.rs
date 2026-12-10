@@ -214,17 +214,22 @@ impl App {
     /// from one backup folder.
     /// With `check`, changes nothing on the phone and reports what a restore would do. A restore
     /// whose check or last try found the phone's free space unknown asks first.
+    /// A restore that changes the phone first says it takes the phone over.
     pub(crate) fn restore(&mut self, plan: Plan, check: bool) {
         match self.space_unknown(&plan) {
-            Some(said) if !check => self.show_ask(Ask::SpaceUnknown(plan, said, false)),
-            _ => self.run_restore(plan, check, false),
+            _ if check => self.run_restore(plan, true, false),
+            Some(said) => self.show_ask(Ask::SpaceUnknown(plan, said, false)),
+            None => self.show_ask(Ask::TakeOver(plan, false, false)),
         }
     }
 
-    /// The restore of `plan`, which the user chose to run although the phone did not say how
-    /// much space is free.
-    pub(crate) fn restore_anyway(&mut self, plan: Plan) {
-        self.run_restore(plan, false, true);
+    /// The restore (or, with `transfer`, the transfer) of `plan`, which the user agreed may take
+    /// over the phone, and may run without knowing its free space when `space_unknown_ok`.
+    pub(crate) fn run_agreed(&mut self, plan: Plan, transfer: bool, space_unknown_ok: bool) {
+        match transfer {
+            true => self.run_transfer(Some((plan, false)), space_unknown_ok),
+            false => self.run_restore(plan, false, space_unknown_ok),
+        }
     }
 
     /// What the check of `plan`, or its restore that stopped, said about storages whose free
@@ -267,16 +272,23 @@ impl App {
                 check_after_restore,
                 ..Pick::default()
             };
-            let result = restore::restore_version(
-                &phone::AdbDevice::new(serial),
-                &phone,
-                &folder,
-                pick,
-                only.as_deref(),
-                version.as_deref(),
-                check,
-                report,
-            );
+            let device = phone::AdbDevice::new(serial);
+            let run = || {
+                restore::restore_version(
+                    &device,
+                    &phone,
+                    &folder,
+                    pick,
+                    only.as_deref(),
+                    version.as_deref(),
+                    check,
+                    report,
+                )
+            };
+            let result = match check {
+                true => run(),
+                false => restore::take_over(&device, &restore::marks_dir(), false, report, run),
+            };
             End::Msg(Msg::Restored(result))
         });
     }
@@ -345,16 +357,12 @@ impl App {
         match plan {
             Some((plan, false)) => match self.space_unknown(&plan) {
                 Some(said) => self.show_ask(Ask::SpaceUnknown(plan, said, true)),
+                // Only a checked plan changes the second phone.
+                None if plan.4.is_some() => self.show_ask(Ask::TakeOver(plan, true, false)),
                 None => self.run_transfer(Some((plan, false)), false),
             },
             plan => self.run_transfer(plan, false),
         }
-    }
-
-    /// The transfer of the checked `plan`, which the user chose to run although the phone did
-    /// not say how much space is free.
-    pub(crate) fn transfer_anyway(&mut self, plan: Plan) {
-        self.run_transfer(Some((plan, false)), true);
     }
 
     fn run_transfer(&mut self, plan: Option<(Plan, bool)>, space_unknown_ok: bool) {
@@ -419,15 +427,19 @@ impl App {
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
                 self.spawn_job(fail, move |report| {
-                    let r = restore::transfer_now(
-                        (&phone::AdbDevice::new(to), &to_model),
-                        &dest,
-                        &folder,
-                        &ran,
-                        pick,
-                        safety,
-                        report,
-                    );
+                    let device = phone::AdbDevice::new(to);
+                    let r =
+                        restore::take_over(&device, &restore::marks_dir(), true, report, || {
+                            restore::transfer_now(
+                                (&device, &to_model),
+                                &dest,
+                                &folder,
+                                &ran,
+                                pick,
+                                safety,
+                                report,
+                            )
+                        });
                     End::Msg(Msg::Restored(r))
                 });
             }
@@ -454,6 +466,44 @@ impl App {
                     End::Msg(Msg::Transferred(folder.map(|(f, ran)| (from, f, ran)), r))
                 });
             }
+        }
+    }
+
+    /// Turns off airplane mode on a connected phone that a restore left it on (see
+    /// `restore::take_over`), and tells the user. Each phone is tried once a run, so one that
+    /// cannot switch it is not asked again at every check for phones.
+    pub(crate) fn airplane_left_on(&mut self) {
+        if self.running() {
+            return;
+        }
+        let marks = restore::marks_dir();
+        let left: Vec<(String, String)> = self
+            .phones
+            .iter()
+            .flatten()
+            .filter_map(|p| match p {
+                Phone::Adb { serial, model, .. } if restore::marked(&marks, serial) => {
+                    Some((serial.clone(), model.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (serial, model) in left {
+            if !self.airplane_tried.insert(serial.clone()) {
+                continue;
+            }
+            let marks = marks.clone();
+            self.later(
+                move || restore::airplane_left_on(&phone::AdbDevice::new(serial), &marks),
+                move |app, r| {
+                    if let Ok(Some(true)) = r {
+                        app.show_ask(Ask::Note(
+                            "Airplane mode is off again".into(),
+                            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
+                        ));
+                    }
+                },
+            );
         }
     }
 
@@ -623,6 +673,29 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_says_it_takes_over_the_phone_before_it_starts() {
+        let mut app = app();
+        let plan: Plan = ("serial".into(), "b".into(), true, false, None, [false; 4]);
+
+        app.restore(plan, false);
+
+        assert!(matches!(app.ask, Some(Ask::TakeOver(_, false, false))));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn a_checked_transfer_says_it_takes_over_the_phone_before_it_starts() {
+        let mut app = app();
+        let ran = Some(Arc::new(HashSet::new()));
+        let plan: Plan = ("serial".into(), "b".into(), true, false, ran, [false; 4]);
+
+        app.transfer(Some((plan, false)));
+
+        assert!(matches!(app.ask, Some(Ask::TakeOver(_, true, false))));
+        assert!(!app.running());
+    }
+
+    #[test]
     fn transfer_anyway_never_goes_to_another_phone_than_the_one_checked() {
         let mut app = app();
         app.phones = Some(vec![Phone::Adb {
@@ -638,7 +711,7 @@ mod tests {
         let ran = Some(Arc::new(HashSet::new()));
         let plan: Plan = ("checked".into(), "b".into(), true, false, ran, [false; 4]);
 
-        app.transfer_anyway(plan);
+        app.run_agreed(plan, true, true);
 
         assert!(!app.running());
         let said = app.restore_msg.clone().unwrap().unwrap_err();
