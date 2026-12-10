@@ -114,6 +114,7 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
                 .collect()
         })
         .collect();
+    let named: Vec<bool> = names.iter().map(|n| !n.is_empty()).collect();
     let mut join = |parent: &mut Vec<usize>, i: usize, j: usize| {
         let (a, b) = (root(parent, i), root(parent, j));
         if a == b {
@@ -162,6 +163,11 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
             groups.len() - 1
         });
         groups[g].push(i);
+    }
+    // The first card gives the merged card its name: a card with no name (saved as "FN:" and
+    // "N:;;;;") goes after the named ones, so it never blanks the name.
+    for group in &mut groups {
+        group.sort_by_key(|&i| !named[i]);
     }
     let mut out = String::new();
     for group in &groups {
@@ -410,6 +416,23 @@ mod tests {
 
         assert_eq!((before, after), (2, 1));
         assert!(out.contains("EMAIL:alex@x.com"), "{out}");
+    }
+
+    #[test]
+    fn a_card_with_no_name_first_does_not_take_the_merged_name() {
+        // As the backup saves a contact with no name.
+        let vcf = [
+            card("FN:|N:;;;;|TEL:+1 555 010 0100"),
+            card("FN:Ann|N:;Ann;;;|TEL:5550100100"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 1));
+        assert!(out.contains("\r\nFN:Ann\r\nN:;Ann;;;\r\n"), "{out}");
+        assert!(!out.contains("FN:\r\n"), "{out}");
+        assert!(!out.contains("NICKNAME"), "{out}");
     }
 
     #[test]
