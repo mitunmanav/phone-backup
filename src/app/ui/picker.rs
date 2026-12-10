@@ -24,12 +24,54 @@ pub(crate) struct Picker {
     pub(crate) rx: mpsc::Receiver<Found>,
     /// Choosing files to delete from the phone, not to restore.
     pub(crate) delete: bool,
+    /// Each folder of the list with how many files it holds, worked out once.
+    pub(crate) dirs: Vec<(PathBuf, usize)>,
+    /// The folder whose files are shown; None shows them all.
+    pub(crate) dir: Option<PathBuf>,
+    /// The files shown, as places in the list.
+    pub(crate) rows: Vec<usize>,
+    /// The picture shown large: None while it is read, Some(None) when it cannot be shown.
+    pub(crate) big: Option<(PathBuf, Option<Option<egui::TextureHandle>>)>,
 }
 
-/// An 80 px square preview of a picture, turned the way the camera held it.
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
 /// must not keep them all in memory.
 const THUMBS_KEPT: usize = 400;
+
+/// A tile of the picker's grid, and the room for its name under it.
+const TILE: f32 = 112.0;
+const TILE_NAME: f32 = 20.0;
+
+/// Each folder holding files in `list`, in order, with how many files it holds itself.
+fn folders_of(list: &[(PathBuf, u64, i64)]) -> Vec<(PathBuf, usize)> {
+    let mut held = std::collections::BTreeMap::<PathBuf, usize>::new();
+    for (path, ..) in list {
+        *held
+            .entry(path.parent().map(Path::to_path_buf).unwrap_or_default())
+            .or_default() += 1;
+    }
+    held.into_iter().collect()
+}
+
+/// The places in `list` of the files right in `dir`, or of every file.
+fn files_in(list: &[(PathBuf, u64, i64)], dir: Option<&Path>) -> Vec<usize> {
+    (0..list.len())
+        .filter(|&i| dir.is_none_or(|d| list[i].0.parent() == Some(d)))
+        .collect()
+}
+
+/// A folder of the list as the user knows it: inside the backup's files, or as it is.
+fn dir_name(dir: &Path, folder: &Path) -> String {
+    let inside = dir
+        .strip_prefix(folder.join("files"))
+        .or_else(|_| dir.strip_prefix(folder))
+        .unwrap_or(dir);
+    if inside.as_os_str().is_empty() {
+        "Not in a folder".into()
+    } else {
+        inside.display().to_string()
+    }
+}
 
 /// Frees the thumbnails not on screen once more than `keep` are loaded. They are made again
 /// when scrolled back to.
@@ -39,9 +81,186 @@ fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: u
     }
 }
 
+/// One file of the grid: its picture or its type, a tick in the corner, its name under it.
+/// A click on a picture returns it, to be shown large; a click on the tick or on any other
+/// file ticks it.
+fn tile(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    p: &mut Picker,
+    (path, bytes, _): &(PathBuf, u64, i64),
+    i: usize,
+    wanted: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE + TILE_NAME), egui::Sense::click());
+    let img = Rect::from_min_size(rect.min, vec2(TILE, TILE));
+    let pic = match p.thumbs.get(path) {
+        Some(Some(tex)) => {
+            egui::Image::new(tex).corner_radius(6).paint_at(ui, img);
+            true
+        }
+        known => {
+            if known.is_none() {
+                wanted.push(path.clone());
+            }
+            // Not a picture, or not ready yet: its type instead.
+            ui.painter()
+                .rect(img, 6, t.bg, Stroke::new(1.0, t.line), StrokeKind::Inside);
+            let ext: String = store::plain_path(path)
+                .extension()
+                .map(|e| e.to_string_lossy().to_uppercase())
+                .unwrap_or_default()
+                .chars()
+                .take(4)
+                .collect();
+            ui.painter().text(
+                img.center(),
+                Align2::CENTER_CENTER,
+                ext,
+                FontId::proportional(16.0),
+                t.muted,
+            );
+            false
+        }
+    };
+    let on = p.chosen.contains(path);
+    let tick = img.min + vec2(16.0, 16.0);
+    if on {
+        ui.painter()
+            .rect_stroke(img, 6, Stroke::new(2.5, t.accent), StrokeKind::Inside);
+        badge(ui, t, tick, 1.0);
+    } else {
+        ui.painter()
+            .circle_filled(tick, 10.0, t.bg.gamma_multiply(0.85));
+        ui.painter()
+            .circle_stroke(tick, 10.0, Stroke::new(1.5, t.muted));
+    }
+    let name = store::plain_path(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    put(
+        ui,
+        egui::pos2(img.left() + 2.0, img.bottom() + 3.0),
+        Align2::LEFT_TOP,
+        txt(&name, 12.0, 400.0, t.ink),
+        TILE - 4.0,
+    );
+    // Why it may not be worth restoring, its size and where it is, on pointing.
+    let why: Vec<_> = FLAGS
+        .iter()
+        .filter(|(bit, _)| p.flags.get(i).is_some_and(|f| f & bit != 0))
+        .map(|(_, word)| *word)
+        .collect();
+    let mut about = format!(
+        "{name}\n{} in {}",
+        size(*bytes),
+        dir_name(path.parent().unwrap_or(path), &p.folder)
+    );
+    if !why.is_empty() {
+        let why = why.join(", ");
+        about += &format!("\n{}{}.", why[..1].to_uppercase(), &why[1..]);
+    }
+    let resp = resp.on_hover_text(about);
+    if !resp.clicked() {
+        return None;
+    }
+    let on_tick = resp
+        .interact_pointer_pos()
+        .is_some_and(|at| at.distance(tick) <= 14.0);
+    if pic && !on_tick {
+        return Some(path.clone());
+    }
+    if on {
+        p.chosen.remove(path);
+    } else {
+        p.chosen.insert(path.clone());
+    }
+    None
+}
+
+/// The picture chosen in the grid, as large as the room allows, with its tick and the way back.
+fn big_view(ui: &mut egui::Ui, t: &Tokens, p: &mut Picker, height: f32) {
+    let Some((path, read)) = &p.big else { return };
+    let path = path.clone();
+    let mut back = false;
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            back = ui.button("Back to the files").clicked();
+            let mut on = p.chosen.contains(&path);
+            let name = store::plain_path(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if ui.checkbox(&mut on, name).changed() {
+                if on {
+                    p.chosen.insert(path.clone());
+                } else {
+                    p.chosen.remove(&path);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let room = vec2(ui.available_width(), height - 44.0);
+        match read {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Opening the picture…");
+                });
+            }
+            Some(None) => {
+                ui.label(RichText::new("This picture cannot be shown.").color(t.muted));
+            }
+            Some(Some(tex)) => {
+                // A click on the picture also leads back.
+                let shown = ui.add(
+                    egui::Image::new(tex)
+                        .max_size(room)
+                        .corner_radius(6)
+                        .sense(egui::Sense::click()),
+                );
+                back |= shown.clicked();
+            }
+        }
+    });
+    if back {
+        p.big = None;
+    }
+}
+
+/// An 80 px square preview of a picture, turned the way the camera held it.
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
+    picture(path, |img| img.resize_to_fill(80, 80, FilterType::Triangle))
+}
+
+/// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile.
+fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
+    picture(path, |img| {
+        img.resize_to_fill(128, 128, FilterType::Triangle)
+    })
+}
+
+/// A picture to look at, at most 1600 px on its long side.
+fn large(path: &Path) -> Option<egui::ColorImage> {
+    picture(path, |img| {
+        if img.width() > 1600 || img.height() > 1600 {
+            img.resize(1600, 1600, FilterType::Triangle)
+        } else {
+            img
+        }
+    })
+}
+
+use image::imageops::FilterType;
+
+/// The picture at `path`, sealed or not, made smaller by `shape` and turned upright.
+fn picture(
+    path: &Path,
+    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
+) -> Option<egui::ColorImage> {
     if !store::is_sealed(path) {
-        return small(image::ImageReader::open(path).ok()?);
+        return small(image::ImageReader::open(path).ok()?, shape);
     }
     // Only pictures are opened: a sealed video would be read whole for nothing.
     let picture = store::plain_path(path).extension().is_some_and(|e| {
@@ -53,19 +272,18 @@ pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
         return None;
     }
     let bytes = store::read_file(path).ok()?;
-    small(image::ImageReader::new(std::io::Cursor::new(bytes)))
+    small(image::ImageReader::new(std::io::Cursor::new(bytes)), shape)
 }
 
-/// An 80 by 80 preview of the picture `reader` holds, turned upright.
+/// The picture `reader` holds, made smaller by `shape` and turned upright.
 fn small<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
+    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
 ) -> Option<egui::ColorImage> {
     use image::ImageDecoder;
     let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
     let turn = decoder.orientation().ok()?;
-    let mut img = image::DynamicImage::from_decoder(decoder)
-        .ok()?
-        .resize_to_fill(80, 80, image::imageops::FilterType::Triangle);
+    let mut img = shape(image::DynamicImage::from_decoder(decoder).ok()?);
     img.apply_orientation(turn);
     let rgba = img.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -106,7 +324,7 @@ impl App {
                     continue;
                 }
                 let path = todo.remove(0);
-                let img = thumbnail(&path);
+                let img = tile_picture(&path);
                 if !send(Found::Thumb(path, img)) {
                     return;
                 }
@@ -123,6 +341,10 @@ impl App {
             ask,
             rx,
             delete,
+            dirs: Vec::new(),
+            dir: None,
+            rows: Vec::new(),
+            big: None,
         });
     }
 
@@ -151,6 +373,8 @@ impl App {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs() as i64);
                         p.flags = restore::flags(list, now);
+                        p.dirs = folders_of(list);
+                        p.rows = files_in(list, None);
                     }
                     p.files = Some(list);
                 }
@@ -164,6 +388,15 @@ impl App {
         }
         let mut wanted = Vec::new();
         let mut shown = Vec::new();
+        let mut want_big = None;
+        // Esc leaves the large picture first, not the whole dialog.
+        if p.big.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            p.big = None;
+        }
+        // Held apart while drawn, so the rest of the picker can change beside it.
+        let listed = p.files.take();
         let close = dialog(
             ctx,
             "picker",
@@ -174,10 +407,10 @@ impl App {
             } else {
                 "Choose files to restore"
             },
-            520.0,
+            1100.0,
             "Done",
             |ui| {
-                match &p.files {
+                match &listed {
                     None => {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -189,11 +422,14 @@ impl App {
                     }
                     Some(Ok(list)) => {
                         ui.horizontal_wrapped(|ui| {
+                            // Of the files shown: all of them, or one folder's.
                             if ui.button("Select all").clicked() {
-                                p.chosen = list.iter().map(|(f, ..)| f.clone()).collect();
+                                p.chosen.extend(p.rows.iter().map(|&i| list[i].0.clone()));
                             }
                             if ui.button("Select none").clicked() {
-                                p.chosen.clear();
+                                for &i in &p.rows {
+                                    p.chosen.remove(&list[i].0);
+                                }
                             }
                             // Kept whole: on a narrow window it moves under the buttons instead.
                             ui.add(
@@ -251,124 +487,128 @@ impl App {
                             });
                         }
                         ui.add_space(4.0);
-                        let files_root = p.folder.join("files");
-                        // The room left in the dialog's body, so only the list scrolls, not the body too.
-                        let height = ui.available_height().clamp(160.0, 480.0);
-                        // Only the rows in view are built, so a backup of 100,000 files stays quick.
-                        // Nested in the dialog's scroll area: without the minimum it would shrink.
-                        egui::ScrollArea::vertical()
-                            .max_height(height)
-                            .min_scrolled_height(height.min(40.0 * list.len() as f32))
-                            .auto_shrink([false, true])
-                            .show_rows(ui, 40.0, list.len(), |ui, rows| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                for ((path, bytes, _), flag) in
-                                    list[rows.clone()].iter().zip(&p.flags[rows])
-                                {
-                                    ui.horizontal(|ui| {
-                                        let (tile, _) = ui.allocate_exact_size(
-                                            vec2(40.0, 40.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        shown.push(path.clone());
-                                        match p.thumbs.get(path) {
-                                            Some(Some(tex)) => {
-                                                egui::Image::new(tex)
-                                                    .corner_radius(4)
-                                                    .paint_at(ui, tile);
+                        // Tall enough for rows of pictures, inside the window: only the
+                        // folders and the grid scroll, not the dialog's body too.
+                        let height = (ctx.content_rect().height() - 330.0).clamp(220.0, 760.0);
+                        // The dialog's width, worked out here: a row's own room is not
+                        // bounded while egui first measures the dialog.
+                        let full = ui
+                            .available_width()
+                            .min(1100.0)
+                            .min(ctx.content_rect().width() - 112.0);
+                        let side = (full * 0.26).clamp(150.0, 260.0);
+                        let grid_w = full - side - 20.0;
+                        ui.horizontal_top(|ui| {
+                            // The folders: one shows only its own files.
+                            ui.allocate_ui_with_layout(
+                                vec2(side, height),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("picker folders")
+                                        .max_height(height)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.style_mut().wrap_mode =
+                                                Some(egui::TextWrapMode::Truncate);
+                                            let mut to = None;
+                                            let all = format!("All files ({})", count(list.len()));
+                                            if ui.selectable_label(p.dir.is_none(), all).clicked() {
+                                                to = Some(None);
                                             }
-                                            known => {
-                                                if known.is_none() {
-                                                    wanted.push(path.clone());
-                                                }
-                                                // Not a picture, or not ready yet: its type instead.
-                                                ui.painter().rect(
-                                                    tile,
-                                                    4,
-                                                    t.bg,
-                                                    Stroke::new(1.0, t.line),
-                                                    StrokeKind::Inside,
-                                                );
-                                                let ext: String = path
-                                                    .extension()
-                                                    .map(|e| e.to_string_lossy().to_uppercase())
-                                                    .unwrap_or_default()
-                                                    .chars()
-                                                    .take(4)
-                                                    .collect();
-                                                ui.painter().text(
-                                                    tile.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    ext,
-                                                    FontId::proportional(12.0),
-                                                    t.muted,
-                                                );
-                                            }
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().interact_size.y = 20.0;
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-                                            let name = store::plain_path(path)
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().into_owned())
-                                                .unwrap_or_default();
-                                            let mut on = p.chosen.contains(path);
-                                            if ui.checkbox(&mut on, name).changed() {
-                                                if on {
-                                                    p.chosen.insert(path.clone());
-                                                } else {
-                                                    p.chosen.remove(path);
+                                            for (dir, n) in &p.dirs {
+                                                let name = dir_name(dir, &p.folder);
+                                                let on = p.dir.as_ref() == Some(dir);
+                                                if ui
+                                                    .selectable_label(
+                                                        on,
+                                                        format!("{name} ({})", count(*n)),
+                                                    )
+                                                    .on_hover_text(name)
+                                                    .clicked()
+                                                {
+                                                    to = Some(Some(dir.clone()));
                                                 }
                                             }
-                                            let dir = path.parent().unwrap_or(path);
-                                            let dir = dir
-                                                .strip_prefix(&files_root)
-                                                .or_else(|_| dir.strip_prefix(&p.folder))
-                                                .unwrap_or(dir);
-                                            ui.horizontal(|ui| {
-                                                ui.add_space(
-                                                    ui.spacing().icon_width
-                                                        + ui.spacing().icon_spacing,
-                                                );
-                                                // Why it may not be worth restoring, before the folder so it is never cut.
-                                                let why: Vec<_> = FLAGS
-                                                    .iter()
-                                                    .filter(|(bit, _)| flag & bit != 0)
-                                                    .map(|(_, word)| *word)
-                                                    .collect();
-                                                if !why.is_empty() {
-                                                    let why = why.join(", ");
-                                                    let mut why =
-                                                        why[..1].to_uppercase() + &why[1..];
-                                                    why.push('.');
-                                                    ui.label(RichText::new(why).size(12.0));
-                                                }
-                                                ui.label(
-                                                    RichText::new(if dir.as_os_str().is_empty() {
-                                                        size(*bytes)
-                                                    } else {
-                                                        format!(
-                                                            "{} in {}",
-                                                            size(*bytes),
-                                                            dir.display()
-                                                        )
-                                                    })
-                                                    .color(t.muted)
-                                                    .size(12.0),
-                                                );
-                                            });
+                                            if let Some(dir) = to {
+                                                p.rows = files_in(list, dir.as_deref());
+                                                p.dir = dir;
+                                                p.big = None;
+                                            }
                                         });
-                                    });
-                                }
-                            });
+                                },
+                            );
+                            ui.separator();
+                            ui.allocate_ui_with_layout(
+                                vec2(grid_w, height),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_max_width(grid_w);
+                                    if p.big.is_some() {
+                                        big_view(ui, t, p, height);
+                                        return;
+                                    }
+                                    let gap = 8.0;
+                                    let cols =
+                                        ((grid_w + gap) / (TILE + gap)).floor().max(1.0) as usize;
+                                    let lines = p.rows.len().div_ceil(cols);
+                                    ui.spacing_mut().item_spacing = vec2(gap, gap);
+                                    // Only the lines in view are built, so 100,000 files stay quick.
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("picker grid", &p.dir))
+                                        .max_height(height)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, TILE + TILE_NAME, lines, |ui, range| {
+                                            for line in range {
+                                                ui.horizontal(|ui| {
+                                                    let these: Vec<usize> = p
+                                                        .rows
+                                                        .iter()
+                                                        .skip(line * cols)
+                                                        .take(cols)
+                                                        .copied()
+                                                        .collect();
+                                                    for i in these {
+                                                        shown.push(list[i].0.clone());
+                                                        if let Some(open) =
+                                                            tile(ui, t, p, &list[i], i, &mut wanted)
+                                                        {
+                                                            want_big = Some(open);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                                },
+                            );
+                        });
                     }
                 }
             },
         );
+        p.files = listed;
         forget_thumbs(&mut p.thumbs, &shown, THUMBS_KEPT);
         if wanted != p.asked {
             let _ = p.ask.send(wanted.clone());
             p.asked = wanted;
+        }
+        if let Some(path) = want_big {
+            p.big = Some((path.clone(), None));
+            let at = path.clone();
+            self.later(
+                move || large(&at),
+                move |app, img| {
+                    if let Some(p) = &mut app.picker
+                        && let Some((shown, read @ None)) = &mut p.big
+                        && *shown == path
+                    {
+                        *read = Some(img.ok().flatten().map(|img| {
+                            app.ctx
+                                .load_texture("picker large", img, egui::TextureOptions::LINEAR)
+                        }));
+                    }
+                },
+            );
         }
         // Esc or a click outside keeps the choice too: nothing has changed on the phone yet.
         if close
@@ -510,5 +750,36 @@ mod tests {
         forget_thumbs(&mut thumbs, &[path(3), path(4)], 4);
         assert_eq!(thumbs.len(), 2);
         assert!(thumbs.contains_key(&path(3)) && thumbs.contains_key(&path(4)));
+    }
+
+    #[test]
+    fn the_folder_list_counts_each_folders_own_files_and_one_shows_only_those() {
+        let backup = PathBuf::from(r"E:\b");
+        let file = |p: &str| (backup.join("files").join(p), 1, 0);
+        let list = [
+            file(r"DCIM\Camera\a.jpg"),
+            file(r"Download\x.pdf"),
+            file(r"DCIM\Camera\b.jpg"),
+            file(r"DCIM\c.jpg"),
+            file("loose.txt"),
+        ];
+
+        let dirs = folders_of(&list);
+        let names: Vec<_> = dirs
+            .iter()
+            .map(|(d, n)| (dir_name(d, &backup), *n))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Not in a folder".to_string(), 1),
+                (r"DCIM".into(), 1),
+                (r"DCIM\Camera".into(), 2),
+                (r"Download".into(), 1),
+            ]
+        );
+        let camera = backup.join(r"files\DCIM\Camera");
+        assert_eq!(files_in(&list, Some(&camera)), [0, 2]);
+        assert_eq!(files_in(&list, None), [0, 1, 2, 3, 4]);
     }
 }
