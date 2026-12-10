@@ -352,3 +352,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     on a photo and drag across a row and down: each tile passed is ticked. Press on a ticked
     photo and drag: each tile passed is unticked. Pick a folder on the left: Ctrl+A ticks only
     that folder's files.
+89. Sort: in the picker, open "Sort: Name". Look for: Name, Newest first, Largest first and
+    Type. Pick each: the files reorder at once, Newest first puts the latest photo first, and
+    Largest first puts videos before photos. Pick a folder: it keeps the order chosen. In
+    "Pick single files…", Newest first is not offered: the phone's files have no dates there.

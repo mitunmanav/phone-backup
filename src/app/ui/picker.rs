@@ -48,6 +48,8 @@ pub(crate) struct Picker {
     pub(crate) anchor: Option<usize>,
     /// While a drag across tiles goes on: whether it ticks or unticks them.
     pub(crate) paint: Option<bool>,
+    /// The order the files are shown in.
+    pub(crate) sort: Sort,
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -654,7 +656,7 @@ fn small<R: std::io::BufRead + std::io::Seek>(
 /// Room between the window's edge and the picker's contents.
 const EDGE: f32 = 16.0;
 /// Narrower than this, the choosing tools go on a row under the title instead of beside it.
-const ONE_BAR: f32 = 820.0;
+const ONE_BAR: f32 = 900.0;
 /// Narrower than this, the folders are a drop-down above the grid instead of a list beside it.
 const NARROW: f32 = 560.0;
 /// The shortest the grid gets, on the smallest window.
@@ -820,6 +822,73 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
         .flatten())
 }
 
+/// The order the picker shows its files in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Sort {
+    /// By file name, A to Z.
+    #[default]
+    Name,
+    /// Newest first.
+    Date,
+    /// Largest first.
+    Size,
+    /// By type, then name.
+    Type,
+}
+
+impl Sort {
+    fn words(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::Date => "Newest first",
+            Sort::Size => "Largest first",
+            Sort::Type => "Type",
+        }
+    }
+}
+
+/// Puts `rows`, places in `list`, in the order `by`. Files that tie keep the list's order.
+fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], by: Sort) {
+    use std::cmp::Reverse;
+    let name = |i: usize| {
+        store::plain_path(&list[i].0)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let kind = |i: usize| {
+        store::plain_path(&list[i].0)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    match by {
+        Sort::Name => rows.sort_by_cached_key(|&i| (name(i), i)),
+        Sort::Date => rows.sort_by_key(|&i| (Reverse(list[i].2), i)),
+        Sort::Size => rows.sort_by_key(|&i| (Reverse(list[i].1), i)),
+        Sort::Type => rows.sort_by_cached_key(|&i| (kind(i), name(i), i)),
+    }
+}
+
+/// The drop-down that puts the files in another order. A phone's files have no dates here, so
+/// they cannot go by date.
+fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
+    let before = p.sort;
+    egui::ComboBox::from_id_salt("picker sort")
+        .selected_text(format!("Sort: {}", p.sort.words()))
+        .show_ui(ui, |ui| {
+            for by in [Sort::Name, Sort::Date, Sort::Size, Sort::Type] {
+                if !(p.phone && by == Sort::Date) {
+                    ui.selectable_value(&mut p.sort, by, by.words());
+                }
+            }
+        });
+    if p.sort != before {
+        sort_rows(&mut p.rows, list, p.sort);
+        p.anchor = None;
+    }
+}
+
 /// The folders, each with how many files it holds: one shows only its own files.
 fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -841,6 +910,7 @@ fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) 
     }
     if let Some(dir) = to {
         p.rows = files_in(list, dir.as_deref());
+        sort_rows(&mut p.rows, list, p.sort);
         p.dir = dir;
         p.big = None;
         p.anchor = None;
@@ -967,6 +1037,7 @@ impl App {
             copies: Vec::new(),
             anchor: None,
             paint: None,
+            sort: Sort::Name,
         });
     }
 
@@ -1007,7 +1078,11 @@ impl App {
             delete: false,
             dirs: folders_of(&list),
             dir: None,
-            rows: files_in(&list, None),
+            rows: {
+                let mut rows = files_in(&list, None);
+                sort_rows(&mut rows, &list, Sort::Name);
+                rows
+            },
             big: None,
             phone: true,
             said: None,
@@ -1016,6 +1091,7 @@ impl App {
             copies: Vec::new(),
             anchor: None,
             paint: None,
+            sort: Sort::Name,
             files: Some(Ok(list)),
         });
     }
@@ -1047,6 +1123,7 @@ impl App {
                         p.flags = restore::flags(list, now);
                         p.dirs = folders_of(list);
                         p.rows = files_in(list, None);
+                        sort_rows(&mut p.rows, list, p.sort);
                     }
                     p.files = Some(list);
                 }
@@ -1111,6 +1188,8 @@ impl App {
                     done = primary(ui, t, "Done", true);
                     if one_bar && let Some(list) = list {
                         ui.add_space(8.0);
+                        sort_menu(ui, p, list);
+                        ui.add_space(8.0);
                         select_tools(ui, t, p, list, true);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1120,7 +1199,10 @@ impl App {
                     });
                 });
                 if !one_bar && let Some(list) = list {
-                    ui.horizontal_wrapped(|ui| select_tools(ui, t, p, list, false));
+                    ui.horizontal_wrapped(|ui| {
+                        select_tools(ui, t, p, list, false);
+                        sort_menu(ui, p, list);
+                    });
                 }
                 said(ui, t, p, &mut seen);
                 ui.add_space(8.0);
@@ -1582,6 +1664,29 @@ mod tests {
         assert_eq!(left[3], 255);
         // Never the type's icon: a text file has no preview.
         assert!(windows_preview(&text, 64).is_none());
+    }
+
+    #[test]
+    fn files_sort_by_name_date_size_and_type() {
+        let list = [
+            (PathBuf::from(r"b\Zed.jpg"), 300, 10),
+            (PathBuf::from(r"a\apple.mp4"), 900, 30),
+            (PathBuf::from(r"a\Mango.jpg.pbenc"), 100, 20),
+            (PathBuf::from(r"c\kiwi.pdf"), 300, 30),
+        ];
+        let order = |by| {
+            let mut rows = vec![0, 1, 2, 3];
+            sort_rows(&mut rows, &list, by);
+            rows
+        };
+
+        // By the file's own name, whatever its case or folder.
+        assert_eq!(order(Sort::Name), [1, 3, 2, 0]);
+        // Newest first; a tie keeps the list's order.
+        assert_eq!(order(Sort::Date), [1, 3, 2, 0]);
+        assert_eq!(order(Sort::Size), [1, 0, 3, 2]);
+        // A protected file goes by its own type, not the ending the app adds.
+        assert_eq!(order(Sort::Type), [2, 0, 1, 3]);
     }
 
     #[test]
