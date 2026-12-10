@@ -145,7 +145,7 @@ impl Staged {
     pub fn commit(mut self) -> io::Result<()> {
         let result = self
             .sync()
-            .and_then(|()| fs::rename(&self.part, &self.dest));
+            .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
             let _ = fs::remove_file(&self.part);
@@ -166,6 +166,27 @@ impl Staged {
                 .sync_all(),
         }
     }
+}
+
+/// Renames `from` over `to`, trying again for about a second while another program holds
+/// either file open, as antivirus does for a moment when it scans a new or replaced file.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if held(&e) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// True for the errors Windows gives when another program has a file open: access denied, a
+/// sharing violation or a lock violation.
+fn held(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 impl Drop for Staged {
@@ -284,6 +305,33 @@ mod tests {
         staged.commit().unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// As when antivirus scans the old file the moment the new one is to replace it.
+    #[cfg(windows)]
+    #[test]
+    fn commit_waits_for_a_file_held_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.txt");
+        fs::write(&dest, "old").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+        let staged = Staged::new(&dest).unwrap();
+        fs::write(staged.path(), "new").unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+
+        let done = staged.commit();
+        scan.join().unwrap();
+
+        done.unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
     }
 
     #[test]
