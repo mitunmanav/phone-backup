@@ -572,7 +572,7 @@ pub fn adb_backup_run(
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let changed = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
-        changed_inside(phone, &root, &jobs, &disk, &sums_before)?
+        changed_inside(phone, &jobs, &disk)?
     } else {
         HashSet::new()
     };
@@ -695,14 +695,13 @@ pub fn adb_backup_run(
 
 /// The phone paths of the `jobs` the quick check would skip (same size and time) whose
 /// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
-/// compared with the backup's. A file the phone gave no sum for, or the backup has none for,
-/// counts as changed. Err when Stop was pressed or the phone went away meanwhile.
+/// compared with that of the copy on this computer. A file the phone gave no sum for, or whose
+/// copy cannot be read, counts as changed. Err when Stop was pressed or the phone went away
+/// meanwhile.
 fn changed_inside(
     phone: &dyn Device,
-    root: &Path,
     jobs: &[Job],
     disk: &Disk,
-    sums: &BTreeMap<String, String>,
 ) -> Result<HashSet<String>, String> {
     let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
     let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
@@ -715,14 +714,19 @@ fn changed_inside(
         return Err(why.into());
     }
     let on_phone = phone_sums(&out);
-    Ok(same
-        .into_iter()
-        .filter(|j| {
-            let backup = backup_sum(root, sums, &j.local);
-            contents_differ(on_phone.get(j.remote.as_str()).copied(), backup.as_deref())
-        })
-        .map(|j| j.remote.clone())
-        .collect())
+    let mut changed = HashSet::new();
+    for j in same {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        let theirs = on_phone.get(j.remote.as_str()).copied();
+        // With no phone sum it is copied anyway, so its copy is not read.
+        let ours = theirs.and_then(|_| backup_sum(&j.local));
+        if contents_differ(theirs, ours.as_deref()) {
+            changed.insert(j.remote.clone());
+        }
+    }
+    Ok(changed)
 }
 
 /// Lists one storage of the phone and plans its picked files. Every listed file is named, picked

@@ -416,6 +416,31 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
 }
 
 #[test]
+fn checking_contents_copies_again_a_computer_copy_changed_on_the_drive() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let copy = root.join("files/Documents/notes.txt");
+    let when = fs::metadata(&copy).unwrap().modified().unwrap();
+    fs::write(&copy, "NOTES").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes");
+}
+
+#[test]
 fn a_file_rewritten_while_it_is_copied_is_not_kept_and_is_copied_next_time() {
     let phone = phone_with_photos();
     phone.save_during_pull("/sdcard/Documents/notes.txt", "NOTES", TIME + 60);

@@ -98,8 +98,6 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
-    // Only "Check file contents" compares a file the quick check skips with the backup's sum.
-    let sums_before = pick.check_contents.then_some(sum_file.sums);
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
     let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
@@ -110,16 +108,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 
     let mut w = Walked::default();
     let walked = walk(
-        &device,
-        &root,
-        pick,
-        &disk,
-        exact,
-        sums_before.as_ref(),
-        &rec,
-        &mut names,
-        &mut w,
-        report,
+        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
@@ -259,9 +248,9 @@ fn only_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Result<&T, &'stat
 
 /// Walks every storage of the phone and copies the picked files that changed. With `exact`,
 /// every copy in the backup carries the phone's time, so any other time means a change. With
-/// `sums` (the backup's checksums, given when "Check file contents" is on), a file whose size
-/// and time are unchanged is downloaded again, as the phone cannot hash it in this mode, and
-/// replaces the backup's copy only when its contents differ.
+/// "Check file contents" on, a file whose size and time are unchanged is downloaded again, as
+/// the phone cannot hash it in this mode, and replaces the backup's copy only when its contents
+/// differ from the copy's on this computer.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
     device: &MtpDevice,
@@ -269,7 +258,6 @@ async fn walk(
     pick: &Pick,
     disk: &Disk,
     exact: bool,
-    sums: Option<&BTreeMap<String, String>>,
     rec: &Recorder,
     names: &mut Names,
     w: &mut Walked,
@@ -395,15 +383,13 @@ async fn walk(
                     }
                     w.kept.push(local);
                 };
-                if same.is_some() && sums.is_none() {
+                if same.is_some() && !pick.check_contents {
                     keep(local, w);
                     continue;
                 }
-                // The backup's sum of a copy the quick check calls the same; with none, the
-                // download replaces the copy.
-                let same_as = same
-                    .and(sums)
-                    .and_then(|sums| backup_sum(root, sums, &local));
+                // The sum of a copy the quick check calls the same; with none, the download
+                // replaces the copy.
+                let same_as = same.and_then(|_| backup_sum(&local));
                 // Pause waits between files, never inside a download.
                 if hold() {
                     return Err(STOPPED.into());

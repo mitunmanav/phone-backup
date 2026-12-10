@@ -2,8 +2,8 @@
 
 use crate::backup::Job;
 use crate::disk::{is_fat, is_staging};
-use crate::store::{is_sealed, plain_path, plain_sha256, plain_size};
-use std::collections::{BTreeMap, HashMap};
+use crate::store::{plain_path, plain_sha256, plain_size};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -157,18 +157,12 @@ pub(crate) fn phone_sums(out: &str) -> HashMap<&str, &str> {
         .collect()
 }
 
-/// The SHA-256 the backup holds for the phone file kept at `local`: its line in `sums`, or for a
-/// copy sealed with the backup's password, that of the file inside it. None when there is none.
-pub(crate) fn backup_sum(
-    root: &Path,
-    sums: &BTreeMap<String, String>,
-    local: &Path,
-) -> Option<String> {
-    if is_sealed(local) {
-        let digest = plain_sha256(local).ok()?;
-        return Some(digest.iter().map(|b| format!("{b:02x}")).collect());
-    }
-    sums.get(&crate::backup::rel(root, local)).cloned()
+/// The SHA-256 of the phone file kept at `local`, read from the copy on this computer (for a
+/// copy sealed with the backup's password, of the file inside it), so a copy changed on the
+/// drive since its checksum was saved is seen. None when it cannot be read.
+pub(crate) fn backup_sum(local: &Path) -> Option<String> {
+    let digest = plain_sha256(local).ok()?;
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// With "Check file contents" on: true when a file the quick check would skip must be copied
@@ -345,8 +339,8 @@ mod tests {
             "the quick check skips it"
         );
         let ours = crate::backup::sha256(&local).unwrap();
-        let sums = BTreeMap::from([("files/a.txt".to_string(), ours.clone())]);
-        let backup = backup_sum(root, &sums, &local);
+        let backup = backup_sum(&local);
+        assert_eq!(backup.as_deref(), Some(ours.as_str()));
         let other = "f".repeat(64);
         let out = format!("{other}  /sdcard/a.txt\n");
         let same = format!("{}  /sdcard/a.txt\n", ours.to_uppercase());

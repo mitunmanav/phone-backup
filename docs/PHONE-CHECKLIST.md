@@ -360,3 +360,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     installers (most Play Store apps), then back up with Apps ticked. Look for: the report has
     no line "The phone did not list every installer file of …", and the app's folder under
     apps holds the new pieces only, with a pieces.txt that names each of them.
+91. Check file contents: back up with "Check file contents" ticked, then again with nothing
+    changed on the phone. Look for: the second run copies nothing. Over File transfer mode the
+    same holds, though each file is read again. Open one photo of the backup in Paint, change
+    one pixel, save it and set its date back with no other change; back up with "Check file
+    contents" ticked. Look for: that photo is copied again from the phone.
