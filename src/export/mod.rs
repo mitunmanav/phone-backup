@@ -90,7 +90,11 @@ fn export_until(
     let mms_txt = unread("mms.txt")?;
     // Backups from before the calendar was saved have no calendar.txt.
     let calendar_txt = unread("calendar.txt")?;
-    let calendar_json = unread("calendar.json")?.filter(|j| !j.is_empty());
+    let calendar_json = unread("calendar.json")?;
+    // Without calendar.json, deleted and cancelled events cannot be told apart: a calendar.json
+    // that is there but cannot be read keeps the last calendar export.
+    let calendar_read = calendar_txt.is_some() && calendar_json.is_some();
+    let calendar_json = calendar_json.filter(|j| !j.is_empty());
 
     report(Msg::Status(
         "Exporting contacts, calls and messages…".into(),
@@ -138,8 +142,9 @@ fn export_until(
             made_of(message_files(&messages)),
         ),
         (
-            readable(&calendar_txt),
-            (!events.iter().all(|e| e.hidden)).then(|| vec![calendar::ics(&events)]),
+            calendar_read,
+            (calendar_read && !events.iter().all(|e| e.hidden))
+                .then(|| vec![calendar::ics(&events)]),
         ),
     ];
     let mut made = Vec::new();

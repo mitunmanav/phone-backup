@@ -174,6 +174,33 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
 }
 
 #[test]
+fn an_unreadable_calendar_json_keeps_the_last_calendar_export() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[
+            ("data/calendar.txt", row),
+            ("exports/calendar.ics", "BEGIN:VCALENDAR old"),
+        ],
+    );
+    // A folder where calendar.json goes: it is there but cannot be read, so the deleted and
+    // cancelled marks it holds are unknown.
+    fs::create_dir_all(root.join("data/calendar.json")).unwrap();
+
+    let said = export(root, &|_| {}).unwrap_err();
+
+    assert!(said.contains("Cannot read"), "{said}");
+    assert!(said.contains("calendar.json"), "{said}");
+    assert_eq!(
+        read(&root.join(EXPORTS).join("calendar.ics")),
+        "BEGIN:VCALENDAR old"
+    );
+}
+
+#[test]
 fn reads_and_exports_a_protected_backup() {
     let root = folder();
     let root = root.path();
