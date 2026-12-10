@@ -341,3 +341,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     video plays. Click a photo's ⤢: it copies, then shows large. Start a long video, click
     Cancel: the bar goes and nothing opens. Start one and pull the cable: it says the phone did
     not send the file.
+87. Video previews: on Restore, open "Choose files" on a backup with videos. Look for: each
+    video's tile shows a picture from the video, the same as File Explorer shows for it, a
+    moment after its photos. Videos in a password-protected backup, and videos in "Pick single
+    files…", still show "MP4".
