@@ -628,8 +628,11 @@ impl App {
     }
 
     /// Over the middle of the page while the helper installs, so a phone waiting for a tap is
-    /// not missed.
-    fn install_card(&self, ui: &mut egui::Ui, t: &Tokens) {
+    /// not missed. Draws nothing at any other time.
+    pub(crate) fn install_card(&self, ui: &mut egui::Ui, t: &Tokens) {
+        if !self.running() || self.status != phone::HELPER_INSTALLING {
+            return;
+        }
         // Centred by the height it had last frame, so it fits its words at any width.
         let id = ui.scope_id().with("install card");
         let height = ui.data(|d| d.get_temp(id)).unwrap_or(180.0);
@@ -801,9 +804,6 @@ impl App {
             }
             ui.add_space(10.0);
             self.connect_help(ui, t, true);
-        }
-        if phase == Phase::Running && self.status == phone::HELPER_INSTALLING {
-            self.install_card(ui, t);
         }
 
         let files_on = self.pick.files && self.pick.kinds.contains(&true);
@@ -1374,14 +1374,14 @@ mod tests {
         drawn_text(&mut after(s), |app, ui, t| app.backup_result(ui, t))
     }
 
-    /// Every line of text the whole backup page draws for the test data `fixture`.
+    /// Every line of text the whole page draws for the test data `fixture`.
     fn page_text(fixture: &str) -> String {
         let mut app = after(backed_up(true));
         app.result = None;
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, fixture).is_empty());
         drawn_text(&mut app, |app, ui, t| {
-            app.backup_tab(ui, t);
+            app.content(ui, t);
         })
     }
 
@@ -1430,6 +1430,15 @@ mod tests {
         let text = page_text("pixel busy");
 
         assert!(!text.contains(INSTALL_CARD.0), "{text}");
+    }
+
+    #[test]
+    fn restore_and_transfer_show_the_install_card_too() {
+        for page in ["restore", "transfer"] {
+            let text = page_text(&format!("pixel {page} busy install"));
+
+            assert!(text.contains(INSTALL_CARD.0), "{page}: {text}");
+        }
     }
 
     #[test]

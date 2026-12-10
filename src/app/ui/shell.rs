@@ -45,15 +45,18 @@ impl App {
             self.help_page(ui, t);
             return None;
         }
-        if self.tab == Tab::Backup {
-            let cmd = self.backup_tab(ui, t);
-            self.backup_result(ui, t);
-            return Some(cmd);
-        }
-        if self.tab == Tab::Restore {
-            return Some(self.restore_tab(ui, t));
-        }
-        Some(self.transfer_tab(ui, t))
+        let cmd = match self.tab {
+            Tab::Backup => {
+                let cmd = self.backup_tab(ui, t);
+                self.backup_result(ui, t);
+                cmd
+            }
+            Tab::Restore => self.restore_tab(ui, t),
+            _ => self.transfer_tab(ui, t),
+        };
+        // Restore and transfer install the helper too, for their notice on the phone.
+        self.install_card(ui, t);
+        Some(cmd)
     }
 
     /// 0 to 1 over `secs` since the page changed, eased out; 1 at once with animations off.
