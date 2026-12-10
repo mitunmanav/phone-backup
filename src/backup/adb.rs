@@ -491,7 +491,8 @@ pub fn adb_backup_run(
     let stale = stale_staging_note(&remove_stale_staging(&root));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;
+    let rec = Recorder::start(&root, "USB or Wi-Fi")
+        .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
     if let Some(id) = &android_id {
         if !root.join(PHONE_ID).exists() && root != dest.join(&name) {

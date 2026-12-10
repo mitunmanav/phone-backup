@@ -198,20 +198,23 @@ pub fn runs(root: &Path) -> Vec<Run> {
 /// As [`runs`], but Err when the backup's history folder is there and cannot be read: then
 /// every older version would look gone, and a restore or a tidy-up must not act on that.
 pub(crate) fn try_runs(root: &Path) -> Result<Vec<Run>, String> {
-    let history = root.join(HISTORY);
-    let unreadable = |e: std::io::Error| {
+    read_runs(root).map_err(|e| {
         format!(
             "The older versions of this backup could not be read ({e}). Check the drive, then try again."
         )
-    };
-    let entries = match fs::read_dir(&history) {
+    })
+}
+
+/// [`try_runs`], with the error as the drive gave it.
+fn read_runs(root: &Path) -> std::io::Result<Vec<Run>> {
+    let entries = match fs::read_dir(root.join(HISTORY)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        found => found.map_err(unreadable)?,
+        found => found?,
     };
     let mut runs = Vec::new();
     for e in entries {
-        let e = e.map_err(unreadable)?;
-        if e.file_type().map_err(unreadable)?.is_dir() {
+        let e = e?;
+        if e.file_type()?.is_dir() {
             runs.push(read_run(
                 e.file_name().to_string_lossy().into_owned(),
                 &e.path(),
@@ -528,7 +531,9 @@ pub struct Recorder {
 
 impl Recorder {
     /// Starts recording a run. Err when the backup's checksums cannot be read: the copies the
-    /// run moves aside would be kept without their sums, and could never be checked.
+    /// run moves aside would be kept without their sums, and could never be checked. Err too
+    /// when its older versions cannot be listed: the run would be numbered 1 again and sort
+    /// before the runs it follows.
     pub(crate) fn start(root: &Path, how: &str) -> std::io::Result<Recorder> {
         let when = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -545,7 +550,7 @@ impl Recorder {
     }
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
-        let seq = runs(root).iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        let seq = read_runs(root)?.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
         Ok(Recorder {
             root: root.to_path_buf(),
             dir: root.join(HISTORY).join(&name),
@@ -1342,6 +1347,18 @@ mod tests {
 
         assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
         assert!(!runs(root)[1].finished);
+    }
+
+    /// A run numbered 1 again would sort before the runs it follows, and a restore would take
+    /// their copies for the latest.
+    #[test]
+    fn a_run_does_not_start_when_the_older_versions_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A file where the folder of older versions should be: listing it fails.
+        fs::write(root.join(HISTORY), "").unwrap();
+
+        assert!(Recorder::start(root, "test").is_err());
     }
 
     #[test]

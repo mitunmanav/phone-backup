@@ -100,7 +100,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let damaged = sum_file.damage_note();
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
-    let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
+    let rec =
+        Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut disk = Disk::read(&root);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
