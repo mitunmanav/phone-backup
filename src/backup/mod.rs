@@ -72,6 +72,9 @@ pub struct Pick {
     pub kinds: [bool; 5],
     /// Files bigger than this many bytes are skipped.
     pub max_size: Option<u64>,
+    /// Backup only: single files picked by hand, as paths inside the phone's storage. When any
+    /// are picked, only they are copied, whatever the folders, types and size say.
+    pub only: BTreeSet<String>,
     /// Backup only: a file whose size and time are unchanged is still compared by contents, and
     /// copied when they differ. Off by default, as it reads every file again.
     pub check_contents: bool,
@@ -97,6 +100,7 @@ impl Default for Pick {
             folders: BTreeSet::new(),
             kinds: [true; 5],
             max_size: None,
+            only: BTreeSet::new(),
             check_contents: false,
             personal: [true; 4],
             space_unknown_ok: false,
@@ -109,11 +113,19 @@ impl Default for Pick {
 impl Pick {
     /// True when the file at `rel` (its path inside the phone's storage) is to be copied.
     pub fn wants(&self, rel: &str, size: u64) -> bool {
+        if !self.only.is_empty() {
+            return self.only.contains(rel);
+        }
         self.kinds[kind(rel)] && self.max_size.is_none_or(|m| size <= m) && self.in_folders(rel)
     }
 
     /// The folder, type and size choices in words, or "" when they copy everything.
     pub fn limits(&self) -> String {
+        match self.only.len() {
+            0 => {}
+            1 => return "Only 1 picked file.".into(),
+            n => return format!("Only {n} picked files."),
+        }
         let and = |items: Vec<String>| match items.split_last() {
             Some((last, [])) => last.clone(),
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
@@ -243,6 +255,19 @@ mod tests {
         assert_eq!(pick.limits(), "Only photos and documents.");
         pick.kinds = [false; 5];
         assert_eq!(pick.limits(), "No files.");
+    }
+
+    #[test]
+    fn picked_files_alone_are_wanted_whatever_the_other_choices() {
+        let mut pick = Pick {
+            kinds: [false; 5],
+            folders: ["Music".to_string()].into(),
+            ..Pick::default()
+        };
+        pick.only = ["DCIM/a.jpg".to_string(), "b.txt".to_string()].into();
+        assert!(pick.wants("DCIM/a.jpg", 1) && pick.wants("b.txt", 1));
+        assert!(!pick.wants("DCIM/c.jpg", 1) && !pick.wants("Music/a.jpg", 1));
+        assert_eq!(pick.limits(), "Only 2 picked files.");
     }
 
     #[test]

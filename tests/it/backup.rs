@@ -126,6 +126,23 @@ fn a_first_backup_copies_every_file_and_app_of_the_phone() {
 }
 
 #[test]
+fn a_pick_of_two_single_files_backs_up_only_those_two() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let pick = Pick {
+        only: ["DCIM/Camera/a.jpg".into(), "Documents/notes.txt".into()].into(),
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 2, "{:?}", s.errors);
+    assert_eq!(text(&s.root, "files/DCIM/Camera/a.jpg"), "photo a");
+    assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
+    assert!(!s.root.join("files/DCIM/Camera/b.jpg").exists());
+}
+
+#[test]
 fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history() {
     let phone = phone_with_photos();
     let dest = folder();

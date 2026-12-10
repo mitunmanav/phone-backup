@@ -823,7 +823,8 @@ impl eframe::App for App {
             self.wifi_dialog(ui.ctx(), &t);
         }
         self.picker_dialog(ui.ctx(), &t);
-        if self.choosing {
+        // Hidden while its single-file picker is open, and back when that closes.
+        if self.choosing && self.picker.is_none() {
             self.choose_dialog(ui.ctx(), &t);
         }
         self.ask_dialog(ui.ctx(), &t);

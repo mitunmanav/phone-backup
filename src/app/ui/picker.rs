@@ -32,6 +32,9 @@ pub(crate) struct Picker {
     pub(crate) rows: Vec<usize>,
     /// The picture shown large: None while it is read, Some(None) when it cannot be shown.
     pub(crate) big: Option<(PathBuf, Option<Option<egui::TextureHandle>>)>,
+    /// Choosing single files on the phone to back up: the list is the phone's, as its sizes were
+    /// read, with paths inside its storage and no previews.
+    pub(crate) phone: bool,
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -100,7 +103,7 @@ fn tile(
             true
         }
         known => {
-            if known.is_none() {
+            if known.is_none() && !p.phone {
                 wanted.push(path.clone());
             }
             // Not a picture, or not ready yet: its type instead.
@@ -345,6 +348,51 @@ impl App {
             dir: None,
             rows: Vec::new(),
             big: None,
+            phone: false,
+        });
+    }
+
+    /// Opens the picker on the USB-debugging phone's files, as its sizes were read, to choose
+    /// single files to back up. The files picked before are ticked, or every file when none were.
+    pub(crate) fn open_phone_picker(&mut self) {
+        let Some((_, Some((files, _)))) = &self.sizes else {
+            return;
+        };
+        let mut list: Vec<(PathBuf, u64, i64)> = files
+            .iter()
+            .map(|(rel, n)| (PathBuf::from(rel), *n, 0))
+            .collect();
+        // A path on the phone and on its SD card is one choice, as `Pick::wants` sees it.
+        list.sort();
+        list.dedup_by(|a, b| a.0 == b.0);
+        let chosen = list
+            .iter()
+            .map(|(f, ..)| f)
+            .filter(|f| {
+                self.pick.only.is_empty()
+                    || f.to_str().is_some_and(|rel| self.pick.only.contains(rel))
+            })
+            .cloned()
+            .collect();
+        // No worker: there is no listing to read and no previews to make.
+        let (ask, _) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        self.picker = Some(Picker {
+            folder: PathBuf::new(),
+            note: None,
+            flags: Vec::new(),
+            chosen,
+            thumbs: HashMap::new(),
+            asked: Vec::new(),
+            ask,
+            rx,
+            delete: false,
+            dirs: folders_of(&list),
+            dir: None,
+            rows: files_in(&list, None),
+            big: None,
+            phone: true,
+            files: Some(Ok(list)),
         });
     }
 
@@ -402,6 +450,8 @@ impl App {
             "picker",
             if p.delete {
                 "Choose files to delete from the phone"
+            } else if p.phone {
+                "Choose single files to back up"
             } else if self.tab == Tab::Transfer {
                 "Choose files to copy"
             } else {
@@ -617,6 +667,18 @@ impl App {
         {
             if p.delete {
                 self.free_pick = Some((p.folder, p.chosen));
+                return;
+            }
+            // All or none ticked: the backup goes by type, folder and size again.
+            if p.phone {
+                self.pick.only = if p.chosen.len() < list.len() {
+                    p.chosen
+                        .iter()
+                        .filter_map(|f| f.to_str().map(str::to_string))
+                        .collect()
+                } else {
+                    BTreeSet::new()
+                };
                 return;
             }
             self.only =

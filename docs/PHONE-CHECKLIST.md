@@ -300,3 +300,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 78. Sounds on time: in Settings, click each sound in turn, quickly. Look for: each starts the
     moment it is clicked and cuts off the one before. Run a short backup with the window
     minimized. Look for: the sound plays as the job ends, not seconds later.
+79. Restore picker: on Restore, choose a backup with a few thousand photos and open "Choose
+    files". Look for: folders on the left with counts, pictures on the right, scrolling stays
+    smooth. Click a photo: it opens large; Esc goes back to the grid, a second Esc closes the
+    picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
+    are left out.
+80. Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
+    files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
+    the result's limits line says 2 picked files. Open the picker again and Select all, Done:
+    the backup is by type and folder again.
