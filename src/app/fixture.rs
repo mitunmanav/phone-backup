@@ -158,6 +158,11 @@ impl App {
             Fixture::One => {
                 self.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
                 self.backups = vec![saved("Jo", true, false, Some(1))];
+                let tops = ["", "DCIM", "Download", "Music", "WhatsApp"];
+                self.mtp_folders = Some((
+                    "Jo".into(),
+                    Some(Ok(tops.iter().map(|s| s.to_string()).collect())),
+                ));
             }
             // One ordinary phone with USB debugging and a few backups: the everyday case.
             Fixture::Pixel => {

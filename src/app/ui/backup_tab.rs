@@ -875,7 +875,8 @@ impl App {
                 Phase::Stopped => "Try again",
                 _ => "Back up now",
             },
-            enabled: open.is_some() || ready && picked,
+            // The phone takes one File transfer session: the folder list's ends in a moment.
+            enabled: open.is_some() || ready && picked && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -1074,10 +1075,38 @@ impl App {
     /// Folders, types and the size limit for photos, videos and files, with the size of each.
     pub(crate) fn choose_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let serial = self.adb_phone().map(|p| p.0);
-        let reading = matches!(&self.sizes, Some((s, None)) if Some(s) == serial.as_ref());
+        let mtp = match self.connected() {
+            (adb, Some(name)) if adb.is_empty() => Some(name),
+            _ => None,
+        };
+        if let Some(name) = &mtp {
+            self.read_mtp_folders(name);
+        }
         let tally = self
             .measured()
             .map(|(_, t)| (t.folders.clone(), t.kinds, t.total, t.count));
+        let mtp_list = self
+            .mtp_folders
+            .as_ref()
+            .filter(|(n, _)| Some(n) == mtp.as_ref())
+            .map(|(_, list)| list);
+        let reading = matches!(&self.sizes, Some((s, None)) if Some(s) == serial.as_ref())
+            || matches!(mtp_list, Some(None));
+        // Each folder the choice can name, with its size when it is known.
+        let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
+            match (&tally, mtp_list) {
+                (Some((sizes, ..)), _) => {
+                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(*b))).collect())
+                }
+                (None, Some(Some(Ok(names)))) => {
+                    Some(names.iter().map(|n| (n.clone(), None)).collect())
+                }
+                _ => None,
+            };
+        let mtp_err = match mtp_list {
+            Some(Some(Err(e))) => Some(format!("Could not read the phone's folders: {e}")),
+            _ => None,
+        };
         let pick = &mut self.pick;
         // A tick box on the left and the size of that choice on the right; long names are cut.
         let row =
@@ -1115,8 +1144,8 @@ impl App {
                     row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
                 }
                 heading(ui, "Folders");
-                match &tally {
-                    Some((sizes, ..)) => {
+                match &known {
+                    Some(sizes) => {
                         let mut all = pick.folders.is_empty();
                         if ui.checkbox(&mut all, "All folders").changed() {
                             // Unticking starts with every folder ticked, so one can be left out.
@@ -1141,7 +1170,7 @@ impl App {
                             let mut on = all || pick.folders.contains(&name);
                             // The last ticked folder stays: none ticked would mean all again.
                             let enabled = !all && !(last && on);
-                            let bytes = sizes.get(&name).copied();
+                            let bytes = sizes.get(&name).copied().flatten();
                             let label = match name.as_str() {
                                 "" => "Files not in a folder".into(),
                                 n => n.into(),
@@ -1162,10 +1191,10 @@ impl App {
                         });
                     }
                     None => {
-                        ui.label(
-                            RichText::new("Turn on USB debugging to choose folders and see sizes.")
-                                .color(t.muted),
-                        );
+                        let why = mtp_err
+                            .as_deref()
+                            .unwrap_or("Turn on USB debugging to choose folders and see sizes.");
+                        ui.add(egui::Label::new(RichText::new(why).color(t.muted)).wrap());
                     }
                 }
                 heading(ui, "Size");
@@ -1205,6 +1234,30 @@ impl App {
             },
         );
         self.choosing = !close;
+        if close {
+            // Read again at the next open: the phone's folders may have changed.
+            self.mtp_folders = None;
+        }
+    }
+
+    /// Reads the top folders of the phone `name` in File transfer mode, unless they are read or
+    /// being read. Not on test data, and not while a job runs: the phone takes one session.
+    fn read_mtp_folders(&mut self, name: &str) {
+        let have = self.mtp_folders.as_ref().is_some_and(|(n, _)| n == name);
+        if have || self.mtp_reading || self.running() || self.fixture != Fixture::Real {
+            return;
+        }
+        self.mtp_folders = Some((name.to_string(), None));
+        self.mtp_reading = true;
+        let name = name.to_string();
+        self.later(backup::mtp_folders, move |app, r| {
+            app.mtp_reading = false;
+            if let Some((n, list @ None)) = &mut app.mtp_folders
+                && *n == name
+            {
+                *list = Some(r.and_then(|r| r));
+            }
+        });
     }
 
     /// What the last backup did.
@@ -1396,6 +1449,9 @@ mod tests {
         let ctx = app.ctx.clone();
         ctx.set_fonts(fonts);
         let t = tokens(false);
+        // A dialog is only measured in its first frame, and drawn from the second.
+        let mut first = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
+        first.textures_delta.clear();
         let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
         drawn.textures_delta.clear();
         let mut text = String::new();
@@ -1429,6 +1485,25 @@ mod tests {
         let text = page_text("pixel busy");
 
         assert!(!text.contains(INSTALL_CARD.0), "{text}");
+    }
+
+    /// Every line of text the "Choose files to back up" dialog draws for the test data `fixture`.
+    fn choose_text(fixture: &str) -> String {
+        let mut app = after(backed_up(true));
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, fixture).is_empty());
+        drawn_text(&mut app, |app, ui, t| {
+            app.choose_dialog(&ui.ctx().clone(), t)
+        })
+    }
+
+    #[test]
+    fn in_file_transfer_mode_the_choose_dialog_lists_the_phones_folders() {
+        let text = choose_text("one choose");
+
+        assert!(text.contains("DCIM") && text.contains("Download"), "{text}");
+        assert!(text.contains("Files not in a folder"), "{text}");
+        assert!(!text.contains("Turn on USB debugging"), "{text}");
     }
 
     #[test]

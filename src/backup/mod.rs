@@ -21,7 +21,7 @@ pub use checksums::{
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
-pub use mtp::mtp_backup;
+pub use mtp::{mtp_backup, mtp_folders};
 pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,

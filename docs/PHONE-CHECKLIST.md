@@ -292,3 +292,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
     in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
     transfer (both phones stay on).
+77. Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
+    the phone's top folders are listed (no sizes) within a second or two, with "Files not in a
+    folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
+    DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
+    the list too.

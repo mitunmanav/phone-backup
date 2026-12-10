@@ -18,7 +18,7 @@ use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
 use crate::words::size;
 use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -184,6 +184,42 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         .map(|sums| held_files(&sums));
     write_report(&mut s, &w.copied, held);
     Ok(s)
+}
+
+/// The top folders of the phone in File transfer mode, on all its storages, for the folder
+/// choice; "" stands for files not in any folder, as in `Pick::folders`. Only the top of each
+/// storage is read: a size would need every file listed, which takes minutes this way.
+#[tokio::main(flavor = "current_thread")]
+pub async fn mtp_folders() -> Result<Vec<String>, String> {
+    let devices = MtpDevice::list_devices().map_err(phone)?;
+    let found = only_phone(&devices, |d| d.vendor_id)?;
+    let device = MtpDevice::open_by_location(found.location_id)
+        .await
+        .map_err(phone)?;
+    let mut tops = BTreeSet::new();
+    for storage in device.storages().await.map_err(phone)? {
+        let listed = storage.collect_objects(None).await.map_err(phone)?;
+        add_tops(
+            &mut tops,
+            listed
+                .objects
+                .iter()
+                .map(|o| (o.filename.as_str(), o.is_folder())),
+        );
+    }
+    Ok(tops.into_iter().collect())
+}
+
+/// Adds to `tops` what one storage's top holds, as (name, is a folder): each folder the backup
+/// walks, and "" when a file there is backed up.
+fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
+    for (name, folder) in top {
+        if folder && name != ".thumbnails" {
+            tops.insert(name.to_string());
+        } else if !folder && !is_junk(&format!("/sdcard/{name}")) {
+            tops.insert(String::new());
+        }
+    }
 }
 
 /// Moves files whose name ends in `.part-download` into this run's history. An older version
@@ -891,6 +927,36 @@ mod tests {
             (10, Some(PHONE_TIME))
         ));
         assert!(unchanged_during_copy((10, None), (10, None)));
+    }
+
+    #[test]
+    fn the_folder_choice_lists_top_folders_and_loose_files_as_the_backup_matches_them() {
+        let mut tops = BTreeSet::new();
+        // The phone's storage, then an SD card with a folder of the same name.
+        add_tops(
+            &mut tops,
+            [
+                ("DCIM", true),
+                ("Download", true),
+                (".thumbnails", true),
+                ("notes.txt", false),
+            ],
+        );
+        add_tops(&mut tops, [("DCIM", true), ("Music", true)]);
+
+        let names: Vec<&str> = tops.iter().map(String::as_str).collect();
+        assert_eq!(names, ["", "DCIM", "Download", "Music"]);
+    }
+
+    #[test]
+    fn junk_alone_at_the_top_is_not_a_loose_file() {
+        let mut tops = BTreeSet::new();
+        add_tops(
+            &mut tops,
+            [("DCIM", true), (".pending-1700000000-a.jpg", false)],
+        );
+
+        assert!(!tops.contains(""), "{tops:?}");
     }
 
     #[test]

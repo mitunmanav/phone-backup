@@ -85,6 +85,8 @@ fn main() -> eframe::Result {
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 /// What `backup::read_sizes` found: every file and its size, and the size of the apps.
 type Measured = (Vec<(String, u64)>, u64);
+/// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
+type TopFolders = Result<Vec<String>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -320,6 +322,11 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose files to back up" dialog is open.
     choosing: bool,
+    /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
+    /// name, read each time the dialog opens; None inside while they are read.
+    mtp_folders: Option<(String, Option<TopFolders>)>,
+    /// `backup::mtp_folders` has the phone open: a backup in File transfer mode waits for it.
+    mtp_reading: bool,
     /// A backup was unlocked while another phone's was still copying: a new backup starts when
     /// the running job ends.
     again: bool,
@@ -675,6 +682,8 @@ impl App {
             sizes: None,
             tally: None,
             choosing: false,
+            mtp_folders: None,
+            mtp_reading: false,
             again: false,
             status: String::new(),
             now: String::new(),
