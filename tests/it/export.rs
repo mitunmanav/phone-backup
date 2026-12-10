@@ -201,6 +201,28 @@ fn an_unreadable_calendar_json_keeps_the_last_calendar_export() {
 }
 
 #[test]
+fn an_unreadable_mms_txt_keeps_the_last_messages_export() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    put(
+        root,
+        &[("exports/messages.txt", "old, with picture messages")],
+    );
+    // A folder where mms.txt goes: it is there but cannot be read.
+    fs::create_dir_all(root.join("data/mms.txt")).unwrap();
+
+    let said = export(root, &|_| {}).unwrap_err();
+
+    assert!(said.contains("Cannot read"), "{said}");
+    assert!(said.contains("mms.txt"), "{said}");
+    assert_eq!(
+        read(&root.join(EXPORTS).join("messages.txt")),
+        "old, with picture messages"
+    );
+}
+
+#[test]
 fn reads_and_exports_a_protected_backup() {
     let root = folder();
     let root = root.path();

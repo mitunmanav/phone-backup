@@ -128,6 +128,8 @@ fn export_until(
     // keeps its last export.
     let readable = |text: &Option<String>| text.is_some();
     let made_of = |files: Vec<String>| (!files.is_empty()).then_some(files);
+    // Texts alone, or picture messages alone, would replace an export that had both.
+    let messages_read = readable(&sms_txt) && readable(&mms_txt);
     let wanted: [(bool, Option<Vec<String>>); 4] = [
         (
             readable(&contacts_txt),
@@ -138,8 +140,8 @@ fn export_until(
             (!calls.is_empty()).then(|| vec![calls_csv(&calls), calls_html(&calls)]),
         ),
         (
-            readable(&sms_txt) && readable(&mms_txt),
-            made_of(message_files(&messages)),
+            messages_read,
+            made_of(message_files(&messages)).filter(|_| messages_read),
         ),
         (
             calendar_read,
