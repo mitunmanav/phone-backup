@@ -118,20 +118,27 @@ pub fn safe_name(name: &str) -> String {
     if s.ends_with(['.', ' ']) {
         s = s.trim_end_matches(['.', ' ']).to_string() + "_";
     }
-    let stem = s.split('.').next().unwrap_or("").to_uppercase();
+    if is_device_name(&s) || s.is_empty() {
+        s.insert(0, '_');
+    }
+    s
+}
+
+/// True for a name Windows takes for a device, such as CON, NUL, COM1 or CONIN$, with any
+/// extension: "nul.txt" and "CON .txt" are devices too, as Windows drops the spaces before the
+/// dot.
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = stem.to_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {
             let mut c = n.chars();
             matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
         })
     };
-    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
         || numbered("COM")
-        || numbered("LPT");
-    if reserved || s.is_empty() {
-        s.insert(0, '_');
-    }
-    s
+        || numbered("LPT")
 }
 
 /// `name` cut to `NAME_MOST` UTF-16 units, as Windows counts them, keeping a short extension.
@@ -322,6 +329,8 @@ mod tests {
             ("LPT³.txt", "_LPT³.txt"),
             ("CONIN$", "_CONIN$"),
             ("conout$.txt", "_conout$.txt"),
+            ("CON .txt", "_CON .txt"),
+            ("aux  .log", "_aux  .log"),
             ("COMMA", "COMMA"),
             ("COM10", "COM10"),
             ("CONSOLE.txt", "CONSOLE.txt"),
