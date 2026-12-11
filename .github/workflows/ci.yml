@@ -45,9 +45,9 @@ jobs:
           # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
           cache: gradle
 
-      # Before cargo: build.rs embeds the APK in the app.
+      # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
       - name: Build companion app
-        run: companion\gradlew.bat -p companion assembleRelease
+        run: companion\gradlew.bat -p companion test assembleRelease
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:

@@ -448,8 +448,8 @@ class BridgeService : Service() {
         if (people.isEmpty()) return false
         val inbox = getExternalFilesDir("in") ?: return false
         val files = (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.optString("file") }.filter { it.isNotEmpty() }
-        // A message must not come back without one of its pictures.
-        if (files.any { !File(inbox, it).isFile }) return false
+        // A message must not come back without one of its pictures, nor with a file from outside the inbox.
+        if (files.any { inboxFile(inbox, it)?.isFile != true }) return false
         // Outbox messages come back as failed, so no messages app sends them again.
         val box = mmsBox(item.optString("msg_box").toIntOrNull() ?: 1)
         val message = ContentValues().apply {
@@ -499,7 +499,7 @@ class BridgeService : Service() {
                 val saved = contentResolver.insert(Uri.parse("content://mms/$mid/part"), row) ?: error("no part")
                 if (file.isNotEmpty()) {
                     contentResolver.openOutputStream(saved)?.use { out ->
-                        File(inbox, file).inputStream().use { it.copyTo(out) }
+                        (inboxFile(inbox, file) ?: error("not in the inbox")).inputStream().use { it.copyTo(out) }
                     } ?: error("no part file")
                 }
             }
@@ -529,6 +529,17 @@ class BridgeService : Service() {
         newLine()
         if (flush) flush()
     }
+}
+
+/**
+ * The attachment called `name` in `inbox`, or null when the name is not a plain file name there:
+ * a name with a folder in it, or one that leads out of the inbox, must not let a doctored backup
+ * copy one of this app's own files into a message.
+ */
+internal fun inboxFile(inbox: File, name: String): File? {
+    if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\u0000')) return null
+    val file = File(inbox, name)
+    return file.takeIf { it.canonicalFile.parentFile == inbox.canonicalFile }
 }
 
 /** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */

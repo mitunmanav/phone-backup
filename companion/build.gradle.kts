@@ -14,7 +14,7 @@ android {
         minSdk = 23
         targetSdk = 36
         // Raise with each change, so a newer helper always installs over an older one.
-        versionCode = 4
+        versionCode = 5
         versionName = "0.1"
     }
 
@@ -34,4 +34,8 @@ android {
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
         }
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }
