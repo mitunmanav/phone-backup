@@ -48,7 +48,8 @@ pub fn write_streamed(
     let (part, mut file) = stage(path)?;
     let result = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
-    let result = result.and_then(|()| fs::rename(&part, path));
+    // Antivirus can hold a new or replaced file for a moment.
+    let result = result.and_then(|()| super::rename_patiently(&part, path));
     if result.is_err() {
         let _ = fs::remove_file(&part);
     }

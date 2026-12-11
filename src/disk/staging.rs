@@ -170,13 +170,24 @@ impl Staged {
 
 /// Renames `from` over `to`, trying again for about a second while another program holds
 /// either file open, as antivirus does for a moment when it scans a new or replaced file.
-fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    patiently(std::time::Duration::from_millis(100), || {
+        fs::rename(from, to)
+    })
+}
+
+/// Runs `step` again, `wait` apart and up to ten more times, while another program holds a
+/// file it needs.
+fn patiently<T>(
+    wait: std::time::Duration,
+    mut step: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
+        match step() {
             Err(e) if held(&e) && tries < 10 => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(wait);
             }
             done => return done,
         }
@@ -202,6 +213,44 @@ impl Drop for Staged {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// On Windows, a sharing violation (error 32) is what a scanner holding the file gives.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_tried_again() {
+        let mut held_for = 3;
+        let done = patiently(std::time::Duration::ZERO, || match held_for {
+            0 => Ok("moved"),
+            _ => {
+                held_for -= 1;
+                Err(io::Error::from_raw_os_error(32))
+            }
+        });
+        assert_eq!(done.unwrap(), "moved");
+    }
+
+    #[test]
+    fn a_file_still_held_or_missing_is_an_error() {
+        let mut tries = 0;
+        let held = patiently(std::time::Duration::ZERO, || -> io::Result<()> {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(if cfg!(windows) {
+                32
+            } else {
+                13
+            }))
+        });
+        assert!(held.is_err());
+        assert_eq!(tries, if cfg!(windows) { 11 } else { 1 });
+
+        let mut tries = 0;
+        let missing = patiently(std::time::Duration::ZERO, || -> io::Result<()> {
+            tries += 1;
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert!(missing.is_err());
+        assert_eq!(tries, 1);
+    }
 
     #[test]
     fn tells_staging_names_from_phone_files() {

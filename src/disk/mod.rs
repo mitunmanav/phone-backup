@@ -8,7 +8,8 @@ mod walk;
 pub use atomic_write::{write_streamed, write_whole};
 pub use package::{is_packaged, tool_dirs, tools_dir};
 pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, is_staging, remove_stale_staging, reserve, stale_staging_note,
+    PREFIX as STAGING_PREFIX, Staged, is_staging, remove_stale_staging, rename_patiently, reserve,
+    stale_staging_note,
 };
 pub use walk::{Found, Walk, walk};
 
