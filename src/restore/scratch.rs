@@ -67,6 +67,14 @@ impl Scratch {
             copy_plain(local, &copy, None)?;
         } else {
             fs::copy(local, &copy)?;
+            // The copy keeps a read-only mark, and could not then take its time below.
+            let mut perms = fs::metadata(&copy)?.permissions();
+            if cfg!(windows) && perms.readonly() {
+                // Windows only: this clears the read-only mark, it opens nothing to others.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(&copy, perms)?;
+            }
         }
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
@@ -147,5 +155,32 @@ mod tests {
         fs::write(&file, "x").unwrap();
         let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None).unwrap();
         assert_eq!((at, sum), (file, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_with_a_long_path_still_gets_a_dated_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("d".repeat(240));
+        fs::create_dir(&deep).unwrap();
+        let file = deep.join("a.jpg");
+        fs::write(&file, "x").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let into = scratch.batch().unwrap();
+
+        let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into));
+
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&file, perms).unwrap();
+        let (copy, sum) = got.unwrap();
+        assert_eq!(copy, into.join("a.jpg"));
+        assert!(sum.is_some());
+        let when = fs::metadata(&copy).unwrap().modified().unwrap();
+        assert_eq!(when, UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     }
 }
