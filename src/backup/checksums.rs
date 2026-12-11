@@ -1,7 +1,7 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{no_link_below, walk, write_whole};
+use crate::disk::{is_device_name, no_link_below, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
@@ -35,14 +35,15 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
     }
 }
 
-/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`.
+/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`, and no
+/// part Windows takes for a device, such as `CON`.
 pub(crate) fn inside(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', ':'])
         && path
             .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+            .all(|part| !part.is_empty() && part != "." && part != ".." && !is_device_name(part))
 }
 
 /// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
@@ -767,6 +768,16 @@ mod tests {
             said,
             Err("1 copy kept from an older version could not be checked because it has no checksum.".into())
         );
+    }
+
+    #[test]
+    fn a_checksum_line_for_a_windows_device_name_is_not_used() {
+        let read = parse_sums(&format!(
+            "{ABC}  files/CON\n{ABC}  files/DCIM/nul.txt\n{ABC}  files/a.jpg\n"
+        ));
+
+        assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
+        assert_eq!(read.bad_lines, 2);
     }
 
     #[test]
