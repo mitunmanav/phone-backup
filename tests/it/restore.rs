@@ -340,6 +340,21 @@ fn a_restore_installs_only_the_apps_the_phone_lacks() {
     assert_eq!(new.installed(), [["base.apk", "split_en.apk"]]);
 }
 
+#[test]
+fn stop_during_the_last_app_install_says_stopped_not_refused() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let new = FakePhone::new();
+    new.stop_during_install();
+
+    let said = restore_apps(&new, &root, None, false, &quiet).unwrap_err();
+
+    assert_eq!(
+        said,
+        "You stopped the restore. Apps installed so far stay on the phone."
+    );
+}
+
 /// An old phone with one app of two pieces, backed up with its apps only; and the backup.
 #[test]
 fn an_app_only_in_the_work_profile_is_still_installed() {

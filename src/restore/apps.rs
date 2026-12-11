@@ -4,7 +4,7 @@ use super::files::backup_sums;
 use super::scratch::Scratch;
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::walk;
-use crate::job::{LOCKED, Msg, hold};
+use crate::job::{LOCKED, Msg, STOPPED, hold};
 use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
@@ -99,6 +99,9 @@ fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
     }
     (!set.is_empty()).then_some(set)
 }
+
+/// What a restore of apps says when Stop ends it.
+const STOPPED_APPS: &str = "You stopped the restore. Apps installed so far stay on the phone.";
 
 /// The backup folder that holds the apps of `folder`, which may be the backup or its `apps`
 /// folder: where its checksums are.
@@ -255,7 +258,7 @@ pub fn restore_apps(
     let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
         if hold() {
-            return Err("You stopped the restore. Apps installed so far stay on the phone.".into());
+            return Err(STOPPED_APPS.into());
         }
         report(Msg::Status(format!(
             "Installing app {} of {}: {pkg}",
@@ -282,6 +285,8 @@ pub fn restore_apps(
         }
         match installed {
             Ok(()) => done += 1,
+            // An install cut short by Stop is not the phone refusing the app.
+            Err(_) if device.interrupted() == Some(STOPPED) => return Err(STOPPED_APPS.into()),
             Err(_) if !device.connected() => return Err(DISCONNECTED_APPS.into()),
             Err(why) => failed.push(format!("{pkg} ({why})")),
         }

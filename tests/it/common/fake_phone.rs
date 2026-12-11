@@ -88,6 +88,8 @@ struct State {
     /// For each push, how many files pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
+    /// The next install fails because Stop is pressed while it runs.
+    stop_in_install: bool,
     /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
     /// whose shell cannot.
     airplane: Option<bool>,
@@ -371,6 +373,11 @@ impl FakePhone {
                 (bytes.as_bytes().to_vec(), TIME),
             );
         }
+    }
+
+    /// Stop is pressed while the next app installs, so that install fails.
+    pub fn stop_during_install(&self) {
+        self.state().stop_in_install = true;
     }
 
     /// The helper adds the next batch, then hangs up without answering.
@@ -774,6 +781,10 @@ impl Device for FakePhone {
         let mut s = self.state();
         if s.gone {
             return Err("the phone is gone".into());
+        }
+        if std::mem::take(&mut s.stop_in_install) {
+            s.stopped = true;
+            return Err(String::new());
         }
         let names = apks
             .iter()
