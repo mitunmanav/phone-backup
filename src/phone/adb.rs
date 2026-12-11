@@ -459,11 +459,46 @@ fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     {
         let ms = started.elapsed().as_millis();
         let err = err.trim();
+        let c = for_log(c);
         let _ = match err.is_empty() {
-            true => writeln!(log, "{code:?} {ms} ms {c:?}"),
-            false => writeln!(log, "{code:?} {ms} ms {c:?} said: {err:?}"),
+            true => writeln!(log, "{code:?} {ms} ms {c}"),
+            false => writeln!(log, "{code:?} {ms} ms {c} said: {err:?}"),
         };
     }
+}
+
+/// Stands in the log for a secret.
+const HIDDEN: &str = "***";
+
+/// `c` as the log shows it: the helper's token and proof and a Wi-Fi pairing code are hidden,
+/// since the log is a plain file anyone on this computer may read.
+fn for_log(c: &Command) -> String {
+    let args: Vec<String> = c
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let pair = args.iter().position(|a| a == "pair");
+    let shown: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match pair {
+            // adb pair <address> <code>
+            Some(p) if i == p + 2 => HIDDEN.to_string(),
+            _ => hide_extras(a),
+        })
+        .collect();
+    format!("{:?} {shown:?}", c.get_program())
+}
+
+/// `arg` with the value after each `--es token` and `--es proof` hidden.
+fn hide_extras(arg: &str) -> String {
+    let words: Vec<&str> = arg.split(' ').collect();
+    let mut out = Vec::with_capacity(words.len());
+    for (i, w) in words.iter().enumerate() {
+        let secret = i >= 2 && words[i - 2] == "--es" && matches!(words[i - 1], "token" | "proof");
+        out.push(if secret { HIDDEN } else { w });
+    }
+    out.join(" ")
 }
 
 /// True while adb still sees the phone. Listing commands just return nothing when it is gone.
@@ -988,5 +1023,35 @@ mod tests {
         assert!(Command::new(program(None)).output().is_err());
         let found = PathBuf::from("tools").join("adb");
         assert_eq!(program(Some(found.clone())), found);
+    }
+
+    #[test]
+    fn the_log_hides_the_helper_secrets_and_the_pairing_code() {
+        let mut start = Command::new("adb");
+        start.args([
+            "-s",
+            "R5CT",
+            "shell",
+            "am start-foreground-service -n x/.S --es token abc123 --es proof def456",
+        ]);
+        let line = for_log(&start);
+        assert!(
+            !line.contains("abc123") && !line.contains("def456"),
+            "{line}"
+        );
+        assert!(line.contains("--es token *** --es proof ***"), "{line}");
+        assert!(line.contains("R5CT"), "{line}");
+
+        let mut pair = Command::new("adb");
+        pair.args(["pair", "192.168.1.5:37111", "482913"]);
+        let line = for_log(&pair);
+        assert!(
+            !line.contains("482913") && line.contains("192.168.1.5:37111"),
+            "{line}"
+        );
+
+        let mut plain = Command::new("adb");
+        plain.args(["-s", "R5CT", "shell", "getprop ro.build.version.sdk"]);
+        assert!(for_log(&plain).contains("getprop ro.build.version.sdk"));
     }
 }
