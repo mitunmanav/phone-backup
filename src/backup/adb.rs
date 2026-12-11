@@ -330,13 +330,17 @@ pub fn pull_one(
         .map(|(root, _)| format!("{root}/{rel}"))
         .collect();
     pull_from_first(&remotes, to, stop, |remote| {
-        adb()
-            .args(["-s", serial, "pull", "-a", remote])
-            .arg(to)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        unattended(adb().args(["-s", serial, "pull", "-a", remote]).arg(to)).spawn()
     })
+}
+
+/// `c` with nothing to read and nowhere to write, as every adb run the app starts: it can never
+/// wait on input or fill a pipe nobody reads.
+fn unattended(c: &mut std::process::Command) -> &mut std::process::Command {
+    use std::process::Stdio;
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
 }
 
 /// Runs the copy `start` makes of each of `remotes` in turn until one brings the file `to`,
@@ -1499,6 +1503,21 @@ mod tests {
         assert_eq!(r, Err(STOPPED.to_string()));
         assert!(!to.exists());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A program that waits for input it is never given would hold the copy until Stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_phone_copy_is_given_no_input_to_wait_for() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read =
+                unattended(std::process::Command::new("sh").args(["-c", "read line"])).status();
+            let _ = tx.send(read);
+        });
+        let ended = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        // `read` at the end of its input gives up at once.
+        assert!(!ended.success());
     }
 
     #[test]
