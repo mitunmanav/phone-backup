@@ -1,13 +1,16 @@
 name: Fuzz
 
-# By hand only: feeds random input to the parsers that read what a phone answers (file listing,
+# Weekly and by hand: feeds random input to the parsers that read what a phone answers (file listing,
 # app list, the helper's items) or what a backup holds (checksum file, data rows, sealed files),
 # and fails if any of them crashes or hangs. The targets are in fuzz/.
 on:
+  schedule:
+    # Mondays at 03:00 UTC.
+    - cron: "0 3 * * 1"
   workflow_dispatch:
     inputs:
       seconds:
-        description: Seconds to fuzz each parser
+        description: Seconds to fuzz each parser (an hour at most)
         default: "300"
 
 permissions:
@@ -17,6 +20,8 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    # Room for an hour of fuzzing plus the build; a hang in the tools must not run for hours.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +41,8 @@ jobs:
 
       - name: Fuzz
         env:
-          SECONDS_EACH: ${{ inputs.seconds }}
+          # A weekly run has no inputs.
+          SECONDS_EACH: ${{ inputs.seconds || '300' }}
         run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS_EACH"
 
       # The input that crashed it, to replay with `cargo fuzz run <target> <file>`.
