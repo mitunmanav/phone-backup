@@ -8,7 +8,7 @@ use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Output;
 
 /// Rewritten by every backup; also tells the Restore tab when the last backup ran.
 pub const REPORT: &str = "report.txt";
@@ -206,24 +206,31 @@ fn now_text() -> String {
 
 /// Facts that help someone fix a problem: app, Windows and adb versions and the phones adb sees.
 pub fn diagnostics(dest: &Path) -> String {
-    let out = |c: &mut Command| {
-        c.output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_else(|e| e.to_string())
-    };
     let windows = if cfg!(windows) {
-        out(windows_tool("cmd.exe").args(["/c", "ver"]))
+        said(windows_tool("cmd.exe").args(["/c", "ver"]).output())
     } else {
         String::new()
     };
     let adb_at = adb_path().map_or("not found".into(), |p| p.display().to_string());
+    // A hung adb must not freeze the Save: these are what people save when something is wrong.
     format!(
         "Phone Backup {}\n{windows}\nBackup folder: {}\n\nadb: {adb_at}\n{}\n\n{}\n",
         env!("CARGO_PKG_VERSION"),
         dest.display(),
-        out(adb().arg("version")),
-        out(adb().args(["devices", "-l"])),
+        said(logged_for(adb().arg("version"), QUICK)),
+        said(logged_for(adb().args(["devices", "-l"]), QUICK)),
     )
+}
+
+/// What a command printed, or why it printed nothing.
+fn said(out: std::io::Result<Output>) -> String {
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            format!("No answer within {} seconds.", QUICK.as_secs())
+        }
+        Err(e) => e.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +239,12 @@ mod tests {
     use crate::backup::Pick;
     use std::collections::BTreeSet;
     use std::fs;
+
+    #[test]
+    fn diagnostics_say_when_adb_did_not_answer_in_time() {
+        let hung = Err(std::io::ErrorKind::TimedOut.into());
+        assert_eq!(said(hung), "No answer within 15 seconds.");
+    }
 
     #[test]
     fn phone_report_shows_only_what_the_phone_gives() {
