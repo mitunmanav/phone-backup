@@ -119,12 +119,16 @@ impl Disk {
     }
 
     /// The size and time of the file at `path`, or None when the backup does not have it. A file
-    /// the walk does not list is asked about directly, in case its folder could not be read.
+    /// the walk does not list is asked about directly, in case its folder could not be read; a
+    /// link there is not followed, as the walk follows none.
     pub(crate) fn stamp(&self, path: &Path) -> Option<Stamp> {
         match self.files.get(path) {
             Some(s) => Some(*s),
             None if self.complete => None,
-            None => fs::metadata(path).ok().map(|m| stamp(&m)),
+            None => fs::symlink_metadata(path)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map(|m| stamp(&m)),
         }
     }
 
@@ -218,6 +222,25 @@ pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A walk that could not read every folder asks about a file directly: a folder or a link
+    /// in its place is no copy of it.
+    #[test]
+    fn a_folder_or_link_in_a_files_place_is_not_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::default();
+        let folder = dir.path().join("a.jpg");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(disk.stamp(&folder), None);
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.jpg");
+            fs::write(&outside, "four").unwrap();
+            let link = dir.path().join("b.jpg");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(disk.stamp(&link), None);
+        }
+    }
 
     /// As when two people signed in to Windows back up into one shared folder.
     #[test]
