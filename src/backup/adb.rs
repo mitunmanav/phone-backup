@@ -96,7 +96,11 @@ fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
         .map(String::from)
         .collect();
     let mut listed = listed.to_string();
-    for name in &names {
+    // Longest first: a name can begin another one ("a\nb" and "a\nb\nc"), and the shorter must
+    // not be found inside the longer's line.
+    let mut longest_first: Vec<&String> = names.iter().collect();
+    longest_first.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    for name in longest_first {
         // Its line is `<size> <time> <name>`, with the name's line breaks in it.
         let mut from = 0;
         while let Some(at) = listed[from..].find(&format!(" {name}")).map(|i| i + from) {
@@ -1622,6 +1626,19 @@ mod tests {
 
         assert_eq!(list.rows, [(5, 1_700_000_000, "/sdcard/a".to_string())]);
         assert!(list.complete);
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_that_begins_another_is_taken_out_whole() {
+        let out = printed(
+            "1 1700000000 /sdcard/a\nb\nc\n2 1700000000 /sdcard/a\nb\n3 1700000000 /sdcard/z.jpg\n__pb_end=0\n",
+            "/sdcard/a\nb\0/sdcard/a\nb\nc\0",
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(list.rows, [(3, 1_700_000_000, "/sdcard/z.jpg".to_string())]);
+        assert_eq!(list.broken_names.len(), 2);
     }
 
     #[test]
