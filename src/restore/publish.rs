@@ -116,10 +116,14 @@ fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
     left
 }
 
-/// The lines of the pending list in `root`, as (phone id, phone folder).
-fn pending_lines(root: &Path) -> Vec<(String, String)> {
-    fs::read_to_string(root.join(PENDING))
-        .unwrap_or_default()
+/// The lines of the pending list in `root`, as (phone id, phone folder); none when there is no
+/// list. Err when the list is there but cannot be read.
+fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
+    let text = match fs::read_to_string(root.join(PENDING)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read?,
+    };
+    Ok(text
         .lines()
         .filter_map(|l| {
             let (id, dir) = l.split_once('\t')?;
@@ -128,12 +132,13 @@ fn pending_lines(root: &Path) -> Vec<(String, String)> {
             (name.starts_with(TEMP) && name.ends_with(".part") && !dir.contains(".."))
                 .then(|| (id.to_string(), dir.to_string()))
         })
-        .collect()
+        .collect())
 }
 
 /// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines.
+/// A list that cannot be read is left as it is, so no other phone's line is lost.
 fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
-    let mut text: String = pending_lines(root)
+    let mut text: String = pending_lines(root)?
         .into_iter()
         .filter(|(other, _)| other != id)
         .map(|(other, dir)| format!("{other}\t{dir}\n"))
@@ -165,6 +170,7 @@ impl Temps {
     pub(super) fn start(device: &dyn Device, root: &Path, folders: Vec<String>) -> Temps {
         let id = device.id();
         let earlier: Vec<String> = pending_lines(root)
+            .unwrap_or_default()
             .into_iter()
             .filter(|(other, _)| *other == id)
             .map(|(_, dir)| dir)
@@ -182,11 +188,11 @@ impl Temps {
     }
 
     /// Removes the folders. Returns those still on the phone, which stay listed for the next
-    /// restore.
-    pub(super) fn finish(self, device: &dyn Device) -> Vec<String> {
+    /// restore, and whether that list was saved.
+    pub(super) fn finish(self, device: &dyn Device) -> (Vec<String>, bool) {
         let left = remove_folders(device, &self.folders);
-        let _ = save_pending(&self.root, &self.id, &left);
-        left
+        let listed = save_pending(&self.root, &self.id, &left).is_ok();
+        (left, listed)
     }
 }
 
@@ -317,9 +323,21 @@ mod tests {
         save_pending(dir.path(), "MINE", &[]).unwrap();
 
         assert_eq!(
-            pending_lines(dir.path()),
+            pending_lines(dir.path()).unwrap(),
             [("OTHER".to_string(), theirs[0].clone())]
         );
+    }
+
+    #[test]
+    fn a_pending_list_that_cannot_be_read_is_kept_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let unreadable = b"P\t/sdcard/DCIM/.phone-backup-restore-1.part\n\xff\n";
+        fs::write(dir.path().join(PENDING), unreadable).unwrap();
+
+        let saved = save_pending(dir.path(), "MINE", &temp_folders(&["/sdcard/Music"]));
+
+        assert!(saved.is_err());
+        assert_eq!(fs::read(dir.path().join(PENDING)).unwrap(), unreadable);
     }
 
     #[test]
@@ -331,6 +349,6 @@ mod tests {
         )
         .unwrap();
 
-        assert!(pending_lines(dir.path()).is_empty());
+        assert!(pending_lines(dir.path()).unwrap().is_empty());
     }
 }

@@ -604,6 +604,29 @@ fn a_broken_copy_that_could_not_be_removed_is_named_not_skipped_next_time() {
 }
 
 #[test]
+fn a_folder_left_on_the_phone_and_not_listed_is_named_for_the_user_to_remove() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    // The list of folders to remove next time cannot be saved.
+    fs::create_dir(root.join(".phone-backup-restoring.part")).unwrap();
+    let new = FakePhone::new();
+    new.break_pushes();
+    new.stick("/sdcard/DCIM");
+
+    let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert!(
+        said.contains("could not be removed from the phone"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("The next restore to this phone removes"),
+        "{said}"
+    );
+    assert!(said.contains("Files app"), "{said}");
+}
+
+#[test]
 fn a_restore_stops_when_the_phone_does_not_say_which_storages_it_has() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());

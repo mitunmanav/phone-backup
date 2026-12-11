@@ -994,7 +994,7 @@ fn restore_files_as(
         }
     }
     drop(scratch);
-    let left_on_phone = pending.finish(device);
+    let (left_on_phone, listed) = pending.finish(device);
     report(Msg::Progress {
         done: tried.len(),
         total: to_copy,
@@ -1086,9 +1086,16 @@ fn restore_files_as(
             n => (format!("{} temporary folders", count(n)), "them"),
         };
         msg += &format!(
-            " {n} that a restore made could not be removed from the phone, for example {}. The next restore to this phone removes {them}.",
+            " {n} that a restore made could not be removed from the phone, for example {}.",
             left_on_phone[0]
         );
+        msg += &match listed {
+            true => format!(" The next restore to this phone removes {them}."),
+            // Without the list in the backup folder, no later restore knows of them.
+            false => format!(
+                " This computer could not note {them} in the backup folder, so delete {them} with the phone's Files app."
+            ),
+        };
     }
     if copied > 0 && can_hash == Some(false) {
         msg += " This phone cannot make checksums, so the copies were checked by size only.";
