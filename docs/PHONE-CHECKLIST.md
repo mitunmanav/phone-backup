@@ -376,3 +376,13 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 94. Stop keeps checksums: back up a phone with many photos over USB debugging and press Stop
     after a few have copied. Then run Verify on the Tools page. Look for: Verify does not say
     that any file has no checksum.
+95. Phone ID over USB debugging: back up a phone over USB debugging into an empty folder. Look
+    for: the backup says it saved a small ID file on the phone; the phone's storage has a hidden
+    file `.phone-backup-id`; the backup folder has `phone-tag.txt`; a second backup goes into the
+    same folder and says nothing about the ID.
+96. One folder both ways: on an Android 10 or later phone, back up over USB debugging, then turn
+    USB debugging off and back up over File transfer to the same place. Look for: both backups
+    go into the same folder, and the File transfer backup does not copy `.phone-backup-id`.
+97. ID back after a reset: delete `.phone-backup-id` from the phone (as a factory reset would),
+    restore its backup from the Restore tab, then back up again. Look for: the restore says it
+    put the ID file back; the backup goes into the old folder.

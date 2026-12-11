@@ -132,8 +132,6 @@ after `f26e939` say what each fix does for the user.
 - **Backup walks the folder twice** (`src/backup/local.rs`): `disk::walk`'s `Found` has no
   modified time, so `backup::local::Disk` keeps its own walk. Add `modified` to `Found`, then use
   `walk` there.
-- **Personal data result is saved or not saved** (`backup::Summary.data`): "partly saved" needs
-  the app to show a third state.
 - **SD card renames over MTP** are not recorded: MTP gives no phone path for them. Names still
   stay stable.
 - **MTP checksums** are not dropped before a file is replaced; a crash mid-download can leave the
