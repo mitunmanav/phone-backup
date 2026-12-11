@@ -22,6 +22,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 /// Says what the archive was made from, so opening it can protect the backup again.
 const MARK: &str = "phone-backup-archive.json";
+/// The longest archive marker read; the one this app writes is a few hundred bytes.
+const MAX_MARK: u64 = 64 << 10;
 
 /// The zip "extended timestamp" field: the file time in whole UTC seconds. The basic zip time
 /// has 2-second steps, which would make the next backup copy many files again.
@@ -643,9 +645,16 @@ fn unpack<R: Read + io::Seek>(
             continue;
         }
         if name_s == MARK {
+            // A few hundred bytes when this app wrote it: a damaged archive must not make it
+            // fill this computer's memory.
             let mut text = String::new();
-            f.read_to_string(&mut text)
+            (&mut f)
+                .take(MAX_MARK + 1)
+                .read_to_string(&mut text)
                 .map_err(|_| "That password does not open this archive, or it is damaged.")?;
+            if text.len() as u64 > MAX_MARK {
+                return Err("This archive is damaged.".into());
+            }
             mark = Some(
                 serde_json::from_str::<serde_json::Value>(&text)
                     .map_err(|_| "This archive is damaged.".to_string())?,
@@ -1250,6 +1259,27 @@ mod tests {
             .unwrap();
 
         assert!(err.contains("is gone"), "{err}");
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_archive_marker_far_too_long_is_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("long.zip");
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("files/a.jpg", opts).unwrap();
+        w.write_all(b"x").unwrap();
+        w.start_file(MARK, opts).unwrap();
+        w.write_all(format!("{{\"note\":\"{}\"}}", "x".repeat(100_000)).as_bytes())
+            .unwrap();
+        w.finish().unwrap();
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(err, "This archive is damaged.");
         assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
     }
 
