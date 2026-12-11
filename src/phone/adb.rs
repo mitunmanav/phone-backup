@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -343,7 +343,7 @@ pub fn logged(c: &mut Command) -> std::io::Result<Output> {
 /// `logged`, given up after `limit`: the command is ended and the error is `TimedOut`.
 pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
     let started = Instant::now();
-    let out = output_within(c, limit);
+    let out = output_within(c, limit, MAX_QUICK_OUTPUT);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
     let err = out
         .as_ref()
@@ -356,8 +356,13 @@ pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Ou
     out
 }
 
-/// Runs `c` and collects what it printed, ending it when it takes longer than `limit`.
-fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+/// The most a quick adb command may print to each of its outputs. Quick commands answer in a few
+/// lines; a phone that floods one must not fill this computer's memory.
+const MAX_QUICK_OUTPUT: usize = 16 << 20;
+
+/// Runs `c` and collects what it printed, ending it when it takes longer than `limit` or prints
+/// more than `most` bytes to one output (then the error is `InvalidData`).
+fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Result<Output> {
     let started = Instant::now();
     let mut child = c
         .stdin(Stdio::null())
@@ -365,22 +370,46 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
         .stderr(Stdio::piped())
         .spawn()?;
     // Read in threads so a long answer cannot fill a pipe and stall the command.
-    fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    let too_long = Arc::new(AtomicBool::new(false));
+    let read_all = |pipe: Option<Box<dyn Read + Send>>| {
+        let too_long = too_long.clone();
         std::thread::spawn(move || {
             let mut out = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut out);
+            if let Some(pipe) = pipe {
+                // One past the most marks the answer as too long.
+                let _ = pipe.take(most as u64 + 1).read_to_end(&mut out);
+                if out.len() > most {
+                    too_long.store(true, Ordering::Relaxed);
+                }
             }
             out
         })
-    }
-    let stdout = read_all(child.stdout.take());
-    let stderr = read_all(child.stderr.take());
+    };
+    let stdout = read_all(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = read_all(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let mut nap = Duration::from_millis(1);
     let status = loop {
         let waited = child.try_wait();
         match waited {
             Ok(Some(status)) => break status,
+            Ok(None) if too_long.load(Ordering::Relaxed) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the answer was too long",
+                ));
+            }
             Ok(None) if started.elapsed() < limit => {
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(Duration::from_millis(50));
@@ -395,10 +424,20 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
             }
         }
     };
+    let (stdout, stderr) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    if too_long.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the answer was too long",
+        ));
+    }
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -579,6 +618,33 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_prints_too_much_is_ended() {
+        let started = Instant::now();
+
+        let out = output_within(&mut endless(), Duration::from_secs(30), 64 << 10);
+
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_short_answer_is_kept_whole() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hello"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hello"]);
+            c
+        };
+
+        let out = output_within(&mut c, Duration::from_secs(30), 64 << 10).unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
     use crate::phone::device::answered;
 
     #[test]
