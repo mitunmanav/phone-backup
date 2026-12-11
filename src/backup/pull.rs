@@ -440,6 +440,8 @@ pub(crate) mod tests {
         pub(crate) why: &'static str,
         pub(crate) pulls: AtomicUsize,
         pub(crate) asked: Mutex<Vec<Vec<String>>>,
+        /// How many times `shell` was asked.
+        pub(crate) shells: AtomicUsize,
     }
 
     impl FakePhone {
@@ -454,6 +456,7 @@ pub(crate) mod tests {
                 why: STOPPED,
                 pulls: AtomicUsize::new(0),
                 asked: Mutex::new(Vec::new()),
+                shells: AtomicUsize::new(0),
             }
         }
 
@@ -472,6 +475,7 @@ pub(crate) mod tests {
         }
 
         fn shell(&self, _: &str) -> Result<String, String> {
+            self.shells.fetch_add(1, Ordering::Relaxed);
             Ok(String::new())
         }
 

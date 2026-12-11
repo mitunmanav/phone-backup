@@ -1127,6 +1127,13 @@ fn save_personal(
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
+    // Installing the helper and asking for each list take a while: Stop is seen first.
+    if let Some(e) = phone.interrupted() {
+        return Personal {
+            stop: Some(e),
+            ..Personal::default()
+        };
+    }
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
     let (helper, why) = match phone.helper(&status) {
         Ok(helper) => (Some(helper), None),
@@ -1136,6 +1143,10 @@ fn save_personal(
     let dir = root.join("data");
     let mut out = Personal::default();
     for (label, file, query) in QUERIES {
+        if let Some(e) = phone.interrupted() {
+            out.stop = Some(e);
+            break;
+        }
         let said = phone.shell(&ended(query)).unwrap_or_default();
         // A list the phone broke off partway, or one cut short, must not replace the last full
         // copy: it is read as no answer.
@@ -1227,6 +1238,22 @@ mod tests {
     use super::*;
     use crate::backup::checksums::sha256;
     use crate::backup::pull::tests::{FakePhone, job};
+
+    #[test]
+    fn a_stop_before_personal_data_asks_the_phone_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Recorder::start(dir.path(), "test").unwrap();
+        let mut phone = FakePhone::new(&[]);
+        // Stopped already: one pull past the last one allowed.
+        phone.pulls_before_stop = 0;
+        phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let out = save_personal(&phone, dir.path(), &rec, &|_| {});
+
+        assert_eq!(out.stop, Some(STOPPED));
+        assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(out.written.is_empty());
+    }
 
     #[test]
     fn parses_stat_lines() {

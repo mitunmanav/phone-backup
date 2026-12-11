@@ -29,6 +29,8 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
         Some(_) => crypt::sealed_path(path),
         None => path.to_path_buf(),
     };
+    // A copy there that cannot be read is still replaced, not added.
+    let existed = target.exists();
     let old = fs::read(&target).ok();
     // A sealed copy differs on every write, so the bytes inside it are compared.
     let same = match (key, &old) {
@@ -65,7 +67,7 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
         }
         return Err(e);
     }
-    if old.is_none() {
+    if !existed {
         rec.added(&target, bytes.len() as u64);
     }
     Ok((target, true))
@@ -756,6 +758,30 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         // Only the file itself is in the data folder: no staging file is left.
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_could_not_be_read_is_replaced_not_added() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sms = root.join("data/sms.txt");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(&sms, "old").unwrap();
+        fs::set_permissions(&sms, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&sms).is_ok() {
+            eprintln!("this user reads any file: nothing checked");
+            return;
+        }
+        let rec = Recorder::start(root, "test").unwrap();
+
+        keep_data(&rec, &sms, "new").unwrap();
+        rec.finish();
+
+        let runs = crate::library::runs(root);
+        assert!(runs[0].added.is_empty(), "{:?}", runs[0].added);
+        assert_eq!(runs[0].replaced.len(), 1);
     }
 
     #[test]
