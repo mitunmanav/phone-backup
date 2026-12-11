@@ -272,6 +272,9 @@ impl App {
             self.offer_ask(Ask::unlock(folder, None));
             return;
         }
+        if let Some(ok) = tool_ended(&done) {
+            self.finished(ok);
+        }
         match done {
             tools::Done::Status(s) => self.tool_status = s,
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
@@ -315,7 +318,7 @@ impl App {
     }
 
     /// A job ended: the chosen sound, or the problem sound if it did not end well, and a taskbar
-    /// flash if the window is in the background.
+    /// flash if the window is in the background. Tools end the same way.
     pub(crate) fn finished(&self, ok: bool) {
         if self.sound {
             sound::play_sound(if ok {
@@ -341,6 +344,20 @@ fn locked_out(done: &tools::Done) -> bool {
         | tools::Done::Dupes(Err(e))
         | tools::Done::Matched(_, _, Err(e)) => e == job::LOCKED,
         _ => false,
+    }
+}
+
+/// Whether a tool's run ended, and well, for its end sound: None while it goes on, or when
+/// what comes next is a question or a page of its own rather than a result.
+fn tool_ended(done: &tools::Done) -> Option<bool> {
+    match done {
+        tools::Done::Status(_) | tools::Done::Book(Ok(_)) => None,
+        tools::Done::Matched(_, _, Ok((list, _))) if !list.is_empty() => None,
+        tools::Done::Matched(_, _, Ok(_)) => Some(false),
+        tools::Done::Dupes(r) => Some(r.is_ok()),
+        tools::Done::Matched(_, _, Err(_)) | tools::Done::Book(Err(_)) => Some(false),
+        tools::Done::Text(r) => Some(r.is_ok()),
+        tools::Done::Opened(r) => Some(r.is_ok()),
     }
 }
 
@@ -570,6 +587,18 @@ mod tests {
             Some(Ok(1))
         );
         assert_eq!(app.phones_failed, failed);
+    }
+
+    #[test]
+    fn a_tool_that_ends_gives_its_end_sound() {
+        use tools::Done;
+        assert_eq!(tool_ended(&Done::Text(Ok("Saved".into()))), Some(true));
+        assert_eq!(tool_ended(&Done::Text(Err("No".into()))), Some(false));
+        assert_eq!(tool_ended(&Done::Book(Err("No".into()))), Some(false));
+        let nothing_matched = Done::Matched("s".into(), PathBuf::new(), Ok((Vec::new(), 2)));
+        assert_eq!(tool_ended(&nothing_matched), Some(false));
+        // Still going.
+        assert_eq!(tool_ended(&Done::Status("1 of 3".into())), None);
     }
 
     #[test]
