@@ -16,7 +16,7 @@ fn contents(root: &Path) -> Vec<(String, Vec<u8>)> {
         .into_iter()
         .map(|f| {
             let plain = plain_path(&f.path).to_string_lossy().into_owned();
-            (plain, read_file(&f.path).unwrap())
+            (plain, read_file(&f.path).unwrap().to_vec())
         })
         .collect();
     all.sort();

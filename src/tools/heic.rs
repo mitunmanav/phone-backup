@@ -428,7 +428,7 @@ mod tests {
 
         assert!(!dst.exists());
         assert!(store::stored(&dst).is_some_and(|p| store::is_sealed(&p)));
-        assert_eq!(read.unwrap(), b"\xff\xd8jpg\xff\xd9");
+        assert_eq!(*read.unwrap(), b"\xff\xd8jpg\xff\xd9");
         let names: Vec<_> = fs::read_dir(dst.parent().unwrap()).unwrap().collect();
         assert_eq!(names.len(), 1);
     }

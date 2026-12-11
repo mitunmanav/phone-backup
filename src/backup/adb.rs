@@ -2429,7 +2429,7 @@ mod tests {
             let two = adb_backup(&phone(), "E2E", dest, pick.clone(), &quiet).unwrap();
             // Only the changed file was copied again, though every file is sealed.
             assert_eq!(two.copied, 1, "{:?}", two.errors);
-            assert_eq!(read_text(&sealed).unwrap(), "second\n");
+            assert_eq!(*read_text(&sealed).unwrap(), "second\n");
             if root.join("data").is_dir() {
                 let data = crate::disk::walk(&root.join("data"), |_| false);
                 assert!(

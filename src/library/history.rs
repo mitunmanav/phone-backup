@@ -1207,8 +1207,8 @@ mod tests {
         // Each version reads back by the file's own name.
         let read =
             |v: Option<&str>| read_text(&file_as_of(root, v, "data/sms.txt").unwrap().unwrap());
-        assert_eq!(read(Some("r1")).unwrap(), "one");
-        assert_eq!(read(None).unwrap(), "two");
+        assert_eq!(*read(Some("r1")).unwrap(), "one");
+        assert_eq!(*read(None).unwrap(), "two");
         assert_eq!(file_as_of(root, None, "data/none.txt"), Ok(None));
         forget(root);
     }
@@ -1909,7 +1909,7 @@ mod tests {
 
         backup(root, "r2", 2, &[("files/a.txt", "two")]);
 
-        assert_eq!(read_text(&root.join("files/a.txt")).unwrap(), "two");
+        assert_eq!(*read_text(&root.join("files/a.txt")).unwrap(), "two");
         assert_eq!(
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"
@@ -2026,7 +2026,7 @@ mod tests {
 
             backup(root, "r2", 2, &[("files/a.txt", "two")]);
 
-            assert_eq!(read_text(&root.join("files/a.txt")).unwrap(), "two");
+            assert_eq!(*read_text(&root.join("files/a.txt")).unwrap(), "two");
             assert_eq!(
                 fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
                 "one"

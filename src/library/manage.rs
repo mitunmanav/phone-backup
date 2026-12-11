@@ -685,8 +685,8 @@ mod tests {
         let msg = merge_backups(&a, &b, &|_| {}).unwrap();
         assert!(msg.starts_with("Copied 2 files. 1 file was"), "{msg}");
         // Sealed again with B's key, and kept apart from B's own sms.txt.
-        assert_eq!(read_file(&b.join("data/sms (2).txt")).unwrap(), b"from a");
-        assert_eq!(read_file(&b.join("data/sms.txt")).unwrap(), b"from b");
+        assert_eq!(*read_file(&b.join("data/sms (2).txt")).unwrap(), b"from a");
+        assert_eq!(*read_file(&b.join("data/sms.txt")).unwrap(), b"from b");
         assert!(b.join("data/sms (2).txt.pbenc").exists());
         assert_eq!(fs::read(b.join("files/x.jpg")).unwrap(), b"photo");
         // B's password file is its own.
@@ -699,7 +699,7 @@ mod tests {
         assert!(b.join("data/calls.txt.pbenc").exists());
         assert!(!b.join("data/calls.txt").exists());
         assert_eq!(
-            read_file(&b.join("data/calls.txt")).unwrap(),
+            *read_file(&b.join("data/calls.txt")).unwrap(),
             b"plain calls"
         );
 

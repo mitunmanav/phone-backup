@@ -42,7 +42,7 @@ pub(super) fn saved_items(
     version: Option<&AsOf>,
     kind: &str,
 ) -> Option<(Vec<Value>, bool)> {
-    let read = |name: &str| -> Option<Option<String>> {
+    let read = |name: &str| -> Option<Option<zeroize::Zeroizing<String>>> {
         match data_path(root, version, name) {
             None => Some(None),
             Some(at) => read_text(&at).map(Some),

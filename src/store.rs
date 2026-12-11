@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// `rel` (a path inside the backup, with `/`) without the `history/<run>/` in front.
 fn latest_rel(rel: &str) -> &str {
@@ -83,21 +84,30 @@ fn key_near(sealed: &Path) -> io::Result<crypt::Key> {
 }
 
 /// Reads a file of a backup. `path` may name the file or its sealed copy; a sealed copy is
-/// opened with its backup's key.
-pub fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+/// opened with its backup's key. The bytes are wiped from memory when dropped: they may be a
+/// sealed file's messages or contacts.
+pub fn read_file(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
     if !is_sealed(&at) {
-        return fs::read(at);
+        return fs::read(at).map(Zeroizing::new);
     }
     let k = key_near(&at)?;
-    let mut out = Vec::new();
-    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(&at)?), &mut out)?;
+    let mut out = Zeroizing::new(Vec::new());
+    crypt::decrypt(&k, &mut BufReader::new(fs::File::open(&at)?), &mut *out)?;
     Ok(out)
 }
 
-/// `read_file` as text, or None when it cannot be read.
-pub fn read_text(path: &Path) -> Option<String> {
-    String::from_utf8(read_file(path).ok()?).ok()
+/// `read_file` as text, or None when it cannot be read. Wiped from memory when dropped.
+pub fn read_text(path: &Path) -> Option<Zeroizing<String>> {
+    let mut bytes = read_file(path).ok()?;
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Some(Zeroizing::new(text)),
+        Err(e) => {
+            // Not text: the bytes are wiped all the same.
+            drop(Zeroizing::new(e.into_bytes()));
+            None
+        }
+    }
 }
 
 /// SHA-256 as 64 lower-case hex digits, as `checksums.sha256` holds it.
@@ -390,9 +400,26 @@ mod tests {
         assert_eq!(stored(&sms), Some(at.clone()));
         assert_eq!(plain_path(&at), sms);
         assert_eq!(root_of(&at).as_deref(), Some(root.path()));
-        assert_eq!(read_file(&sms).unwrap(), b"hello");
-        assert_eq!(read_file(&at).unwrap(), b"hello");
+        assert_eq!(*read_file(&sms).unwrap(), b"hello");
+        assert_eq!(*read_file(&at).unwrap(), b"hello");
         assert_eq!(plain_sha256(&at).unwrap(), sum_of(b"hello"));
+    }
+
+    #[test]
+    fn opened_text_is_wiped_when_dropped() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        write_file(root.path(), &sms, b"a secret").unwrap();
+        let bytes = root.path().join("data/raw.bin");
+        fs::write(&bytes, [0xff, 0xfe, 0x00]).unwrap();
+
+        // The type is the promise: both come back wrapped, so dropping them wipes them.
+        let text: Option<Zeroizing<String>> = read_text(&sms);
+        let raw: io::Result<Zeroizing<Vec<u8>>> = read_file(&bytes);
+        assert_eq!(text.as_deref().map(String::as_str), Some("a secret"));
+        assert_eq!(*raw.unwrap(), [0xff, 0xfe, 0x00]);
+        assert!(read_text(&bytes).is_none());
     }
 
     #[test]
@@ -400,7 +427,7 @@ mod tests {
         let root = Protected::new(Scope::Data);
         let note = root.path().join("note.txt");
         assert_eq!(write_file(root.path(), &note, b"x").unwrap(), note);
-        assert_eq!(read_file(&note).unwrap(), b"x");
+        assert_eq!(*read_file(&note).unwrap(), b"x");
     }
 
     #[test]

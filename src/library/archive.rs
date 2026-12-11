@@ -995,7 +995,7 @@ mod tests {
         assert!(opened.recovery.is_some());
         assert!(opened.folder.join("data/sms.txt.pbenc").exists());
         assert_eq!(
-            read_text(&opened.folder.join("data/sms.txt")).unwrap(),
+            *read_text(&opened.folder.join("data/sms.txt")).unwrap(),
             "Row: 0 body=hello\n"
         );
         assert!(verify(&opened.folder, &|_| {}).is_ok());

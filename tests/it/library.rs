@@ -79,7 +79,9 @@ fn a_damaged_password_file_does_not_lose_the_backup() {
     unlock(&root, "pw").unwrap();
 
     assert_eq!(
-        read_text(&root.join("data/sms.txt")).as_deref(),
+        read_text(&root.join("data/sms.txt"))
+            .as_deref()
+            .map(String::as_str),
         Some("Row: 0 body=hello\n")
     );
 }
@@ -100,10 +102,17 @@ fn merging_two_protected_backups_keeps_both_verifiable() {
 
     assert!(said.starts_with("Copied 2 files."), "{said}");
     assert_eq!(
-        read_text(&b.join("files/DCIM/a.jpg")).as_deref(),
+        read_text(&b.join("files/DCIM/a.jpg"))
+            .as_deref()
+            .map(String::as_str),
         Some("from a")
     );
-    assert_eq!(read_text(&b.join("data/sms (2).txt")).as_deref(), Some("a"));
+    assert_eq!(
+        read_text(&b.join("data/sms (2).txt"))
+            .as_deref()
+            .map(String::as_str),
+        Some("a")
+    );
     assert!(b.join("files/DCIM/a.jpg.pbenc").exists());
     assert!(verify(&a, &|_| {}).is_ok());
     assert!(verify(&b, &|_| {}).is_ok());

@@ -444,7 +444,7 @@ mod tests {
             self.0.path()
         }
         fn text(&self, rel: &str) -> String {
-            read_text(&self.path().join(rel)).unwrap()
+            read_text(&self.path().join(rel)).unwrap().to_string()
         }
     }
 
@@ -564,8 +564,8 @@ mod tests {
         assert!(root.join("files/DCIM/a.jpg").exists());
         assert!(root.join("history/r2/data/sms.txt.pbenc").exists());
         assert!(verify(root, &|_| {}).is_ok(), "{:?}", verify(root, &|_| {}));
-        assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
-        assert_eq!(read(None, "data/sms.txt").unwrap(), "two");
+        assert_eq!(*read(Some("r1"), "data/sms.txt").unwrap(), "one");
+        assert_eq!(*read(None, "data/sms.txt").unwrap(), "two");
         assert_eq!(file_as_of(root, Some("r1"), "data/calls.txt"), Ok(None));
         assert_eq!(lock_of(root).unwrap().unwrap().pending, None);
 
@@ -590,7 +590,7 @@ mod tests {
             "two"
         );
         assert!(verify(root, &|_| {}).is_ok());
-        assert_eq!(read(Some("r1"), "data/sms.txt").unwrap(), "one");
+        assert_eq!(*read(Some("r1"), "data/sms.txt").unwrap(), "one");
     }
 
     #[test]
@@ -677,7 +677,7 @@ mod tests {
         let older = file_as_of(root, Some("r1"), "files/db.crypt14")
             .unwrap()
             .unwrap();
-        assert_eq!(read_text(&older).unwrap(), "monday");
+        assert_eq!(*read_text(&older).unwrap(), "monday");
     }
 
     #[test]

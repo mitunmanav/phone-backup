@@ -235,7 +235,10 @@ fn a_protected_backup_seals_every_file() {
     assert_eq!(saved.len(), 4);
     assert!(saved.iter().all(|f| is_sealed(&f.path)), "{saved:?}");
     let a = root.join("files/DCIM/Camera/a.jpg.pbenc");
-    assert_eq!(read_text(&a).as_deref(), Some("photo a, edited"));
+    assert_eq!(
+        read_text(&a).as_deref().map(String::as_str),
+        Some("photo a, edited")
+    );
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
     forget(&root);
 }
