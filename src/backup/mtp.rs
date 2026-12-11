@@ -771,11 +771,16 @@ fn phone_time_seconds(
 }
 
 fn local_phone_time_seconds(modified: Option<&mtp_rs::mtp::DateTime>) -> Option<i64> {
-    use mtp_rs::mtp::UtcOffset;
+    let local = phone_time_seconds(modified, mtp_rs::mtp::UtcOffset::UTC)?;
+    utc_of_local(local, pc_utc_offset_minutes_at)
+}
 
-    let utc_seconds = phone_time_seconds(modified, UtcOffset::UTC)?;
-    let offset = pc_utc_offset_minutes_at(utc_seconds)?;
-    phone_time_seconds(modified, UtcOffset::from_minutes(offset)?)
+/// The moment of the clock time `local` (written as if it were UTC), with `offset_at` giving
+/// this computer's offset from UTC in minutes at a moment. The offset is the one at the moment
+/// itself: the one at `local` read as UTC can be the other side of a clock change, an hour off.
+fn utc_of_local(local: i64, offset_at: impl Fn(i64) -> Option<i16>) -> Option<i64> {
+    let near = local.checked_sub(i64::from(offset_at(local)?) * 60)?;
+    local.checked_sub(i64::from(offset_at(near)?) * 60)
 }
 
 #[cfg(windows)]
@@ -827,6 +832,45 @@ fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
+    /// on 25 October.
+    const SPRING: i64 = 1_774_746_000;
+    const AUTUMN: i64 = 1_792_890_000;
+
+    /// Central Europe's offset from UTC in minutes, in 2026.
+    fn europe(utc: i64) -> Option<i16> {
+        Some(if (SPRING..AUTUMN).contains(&utc) {
+            120
+        } else {
+            60
+        })
+    }
+
+    #[test]
+    fn a_phone_time_near_a_clock_change_reads_as_its_own_moment() {
+        let hour = 3600;
+        // 01:30 on the clock in spring, half an hour before it moves on: 00:30 UTC.
+        assert_eq!(
+            utc_of_local(SPRING + hour / 2, europe),
+            Some(SPRING - hour / 2)
+        );
+        // 03:30, after it moved on: 01:30 UTC.
+        assert_eq!(
+            utc_of_local(SPRING + 5 * hour / 2, europe),
+            Some(SPRING + hour / 2)
+        );
+        // 01:30 on the clock in autumn, an hour and a half before it moves back: 23:30 UTC.
+        assert_eq!(
+            utc_of_local(AUTUMN + hour / 2, europe),
+            Some(AUTUMN - 3 * hour / 2)
+        );
+        // Far from any change.
+        assert_eq!(
+            utc_of_local(SPRING + 100 * hour, europe),
+            Some(SPRING + 98 * hour)
+        );
+    }
 
     const PHONE_TIME: i64 = 1_600_000_000;
 
