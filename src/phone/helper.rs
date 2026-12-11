@@ -67,6 +67,8 @@ struct Conn {
     reader: BufReader<TcpStream>,
     /// The longest answer line taken, in bytes.
     most: u64,
+    /// How long a request may wait for its own answer, however many other lines come.
+    wait: Duration,
 }
 
 /// The longest answer line taken from the helper. One item is a few KB; a line that never ends
@@ -75,17 +77,19 @@ const MAX_LINE: u64 = 16 << 20;
 
 impl Conn {
     fn new(socket: TcpStream) -> std::io::Result<Self> {
+        // A helper that stops reading must not hold a request, such as a big insert, forever.
+        socket.set_write_timeout(Some(Duration::from_secs(60)))?;
         Ok(Self {
             reader: BufReader::new(socket.try_clone()?),
             writer: socket,
             most: MAX_LINE,
+            wait: Duration::from_secs(60),
         })
     }
 
-    fn timeout(&self, secs: u64) {
-        let _ = self
-            .writer
-            .set_read_timeout(Some(Duration::from_secs(secs)));
+    fn timeout(&mut self, secs: u64) {
+        self.wait = Duration::from_secs(secs);
+        let _ = self.writer.set_read_timeout(Some(self.wait));
     }
 
     fn send(&mut self, line: &str) -> Result<(), Failure> {
@@ -104,10 +108,18 @@ impl Conn {
     }
 
     /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
-    /// that came too late are skipped. An error answer becomes its `Failure`.
+    /// that came too late are skipped, for no longer than `wait` in all. An error answer becomes
+    /// its `Failure`.
     fn reply(&mut self, request: &str, id: &str) -> Result<Value, Failure> {
         self.send(request)?;
+        let asked = Instant::now();
         loop {
+            if stopped() {
+                return Err(Failure::Stopped);
+            }
+            if asked.elapsed() > self.wait {
+                return Err(Failure::Lost);
+            }
             let answer = self.next()?;
             if answer["id"] != id {
                 continue;
@@ -922,6 +934,24 @@ mod tests {
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
         assert_eq!(conn.reply(&request, &id).unwrap()["default"], false);
+    }
+
+    #[test]
+    fn a_helper_that_talks_but_never_answers_is_given_up_on() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            // Lines for some other request, without end, until the connection closes.
+            while phone.write_all(b"{\"id\":\"other\",\"ok\":true}\n").is_ok() {}
+        });
+        let mut conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
+        conn.wait = Duration::from_millis(200);
+
+        assert_eq!(
+            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1"),
+            Err(Failure::Lost)
+        );
     }
 
     #[test]
