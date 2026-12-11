@@ -485,6 +485,53 @@ enum Confirm {
     Phone(String, PathBuf, Vec<tools::OnPhone>, usize),
 }
 
+/// The app's fonts, each file read by `read`: Windows 11's Segoe UI Variable, or Windows 10's
+/// older Segoe UI files, or egui's built-in font when both are missing. Every family the app
+/// names ("semibold", "icons") exists whatever is missing, because egui panics on one that does
+/// not.
+fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let weight = |bytes: Vec<u8>, wght: f32| {
+        egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+            coords: egui::epaint::text::VariationCoords::new([(b"wght", wght), (b"opsz", 14.0)]),
+            ..Default::default()
+        })
+    };
+    let (regular, semibold_face) = match read("SegUIVar.ttf") {
+        Some(var) => (Some(weight(var.clone(), 400.0)), Some(weight(var, 600.0))),
+        None => (
+            read("segoeui.ttf").map(egui::FontData::from_owned),
+            read("seguisb.ttf").map(egui::FontData::from_owned),
+        ),
+    };
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    if let Some(face) = regular {
+        proportional.insert(0, "segoe".into());
+        fonts.font_data.insert("segoe".into(), Arc::new(face));
+    }
+    let plain = fonts.families[&FontFamily::Proportional].clone();
+    let mut bold = plain.clone();
+    if let Some(face) = semibold_face {
+        fonts.font_data.insert("segoe-sb".into(), Arc::new(face));
+        bold.insert(0, "segoe-sb".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), bold);
+    // Windows 11's icon font, or Windows 10's. Without either the icons fall back to text.
+    let mut icons = plain;
+    if let Some(face) = read("SegoeIcons.ttf").or_else(|| read("SegMDL2.ttf")) {
+        fonts
+            .font_data
+            .insert("icons".into(), Arc::new(egui::FontData::from_owned(face)));
+        icons.insert(0, "icons".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), icons);
+    fonts
+}
+
 impl App {
     /// Bigger windows get bigger everything, not just more empty space, up to 120%. Ctrl+plus
     /// or minus turns this off for good: the user's own zoom always wins.
@@ -511,57 +558,9 @@ impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = &cc.egui_ctx;
 
-        // Windows 11's Segoe UI Variable, read from the system. Windows 10 only has the older
-        // Segoe UI files; egui's built-in font if those are missing too.
-        let mut fonts = egui::FontDefinitions::default();
         let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
             .join("Fonts");
-        let read = |file: &str| fs::read(font_dir.join(file)).ok();
-        let weight = |bytes: Vec<u8>, wght: f32| {
-            egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
-                coords: egui::epaint::text::VariationCoords::new([
-                    (b"wght", wght),
-                    (b"opsz", 14.0),
-                ]),
-                ..Default::default()
-            })
-        };
-        let (regular, semibold_face) = match read("SegUIVar.ttf") {
-            Some(var) => (Some(weight(var.clone(), 400.0)), Some(weight(var, 600.0))),
-            None => (
-                read("segoeui.ttf").map(egui::FontData::from_owned),
-                read("seguisb.ttf").map(egui::FontData::from_owned),
-            ),
-        };
-        if let Some(face) = regular {
-            fonts.font_data.insert("segoe".into(), Arc::new(face));
-            fonts
-                .families
-                .get_mut(&FontFamily::Proportional)
-                .unwrap()
-                .insert(0, "segoe".into());
-        }
-        let mut bold = fonts.families[&FontFamily::Proportional].clone();
-        if let Some(face) = semibold_face {
-            fonts.font_data.insert("segoe-sb".into(), Arc::new(face));
-            bold.insert(0, "segoe-sb".into());
-        }
-        fonts
-            .families
-            .insert(FontFamily::Name("semibold".into()), bold);
-        // Windows 11's icon font, or Windows 10's. A family must exist or egui panics, so without
-        // either the icons fall back to text.
-        let mut icons = fonts.families[&FontFamily::Proportional].clone();
-        if let Some(face) = read("SegoeIcons.ttf").or_else(|| read("SegMDL2.ttf")) {
-            fonts
-                .font_data
-                .insert("icons".into(), Arc::new(egui::FontData::from_owned(face)));
-            icons.insert(0, "icons".into());
-        }
-        fonts
-            .families
-            .insert(FontFamily::Name("icons".into()), icons);
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
 
         ctx.all_styles_mut(|s| {
             s.text_styles = [
@@ -921,5 +920,40 @@ impl eframe::App for App {
         for (key, value) in self.prefs().to_kv() {
             storage.set_string(key, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_any_windows_font_every_family_the_app_names_still_exists() {
+        let fonts = app_fonts(|_| None);
+        for family in ["semibold", "icons"] {
+            assert!(
+                fonts
+                    .families
+                    .contains_key(&FontFamily::Name(family.into())),
+                "{family}"
+            );
+        }
+        assert_eq!(
+            fonts.families[&FontFamily::Name("icons".into())],
+            fonts.families[&FontFamily::Proportional]
+        );
+    }
+
+    #[test]
+    fn segoe_comes_first_when_windows_has_it() {
+        // Only stored here, never drawn, so any bytes do.
+        let bytes = b"a font file".to_vec();
+        let fonts = app_fonts(|file| (file == "segoeui.ttf").then(|| bytes.clone()));
+        assert_eq!(fonts.families[&FontFamily::Proportional][0], "segoe");
+        // No semibold file: bold falls back to the regular face.
+        assert_eq!(
+            fonts.families[&FontFamily::Name("semibold".into())][0],
+            "segoe"
+        );
     }
 }
