@@ -1609,9 +1609,12 @@ impl App {
 
 /// Where the copy of phone file `key` goes in `dir`: under its name made legal on Windows, since a
 /// phone name may hold : ? * or be a device name, which Windows refuses or reads as something else.
+/// The name is the text after the key's last slash: Windows path rules would read a name like
+/// a:b.mp4 as b.mp4 on drive a.
 fn copy_path(dir: &Path, key: &Path) -> PathBuf {
+    let key = key.to_string_lossy();
     dir.join(disk::safe_name(
-        &key.file_name().unwrap_or_default().to_string_lossy(),
+        key.rsplit(['/', '\\']).next().unwrap_or_default(),
     ))
 }
 
