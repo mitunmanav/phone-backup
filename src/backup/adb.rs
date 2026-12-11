@@ -490,12 +490,21 @@ pub fn adb_backup_run(
     if let Some(id) = &android_id {
         mark(&root, id).map_err(|e| cannot(PHONE_ID, e))?;
     }
-    tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
+    // The folder takes the ID only once the phone holds it: an ID only the folder holds would
+    // keep the phone out of it.
+    let held = !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
     if chosen.to_phone {
-        notes.push(match phone.put_tag(&chosen.tag) {
-            Ok(()) => tag::SAVED_ON_PHONE.into(),
-            Err(_) => tag::NOT_ON_PHONE.into(),
-        });
+        notes.push(
+            if held {
+                tag::SAVED_ON_PHONE
+            } else {
+                tag::NOT_ON_PHONE
+            }
+            .into(),
+        );
+    }
+    if held {
+        tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
     let disk = Disk::read(&root);
     let saved = disk.plain_rels(&root);

@@ -706,4 +706,6 @@ fn a_phone_that_refuses_the_id_file_is_still_backed_up_and_the_user_told() {
 
     assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
     assert!(s.notes.contains(&NOT_ON_PHONE.to_string()), "{:?}", s.notes);
+    // The folder holds no ID the phone does not hold, so a File transfer backup still finds it.
+    assert!(!s.root.join(PHONE_TAG).exists());
 }
