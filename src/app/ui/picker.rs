@@ -636,13 +636,30 @@ fn picture(
     small(image::ImageReader::new(std::io::Cursor::new(bytes)), shape)
 }
 
+/// Most pixels a preview decodes: a 100-megapixel photo is about 400 MB in memory, sealed or
+/// not, so a larger one is shown without a preview.
+const MAX_PREVIEW_PIXELS: u64 = 100_000_000;
+
 /// The picture `reader` holds, made smaller by `shape` and turned upright.
 fn small<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
     shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
 ) -> Option<egui::ColorImage> {
+    small_within(reader, shape, MAX_PREVIEW_PIXELS)
+}
+
+/// `small`, for a picture of at most `most` pixels, which its header gives before any are made.
+fn small_within<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
+    most: u64,
+) -> Option<egui::ColorImage> {
     use image::ImageDecoder;
     let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > most {
+        return None;
+    }
     let turn = decoder.orientation().ok()?;
     let mut img = shape(image::DynamicImage::from_decoder(decoder).ok()?);
     img.apply_orientation(turn);
@@ -1597,6 +1614,17 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_over_the_pixel_limit_gets_no_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let pic = dir.path().join("wide.png");
+        image::RgbImage::new(120, 60).save(&pic).unwrap();
+        let open = || image::ImageReader::open(&pic).unwrap();
+
+        assert!(small_within(open(), |i| i, 120 * 60).is_some());
+        assert!(small_within(open(), |i| i, 120 * 60 - 1).is_none());
+    }
 
     #[test]
     fn a_preview_copy_gets_a_name_windows_takes() {
