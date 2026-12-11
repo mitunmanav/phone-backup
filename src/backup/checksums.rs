@@ -274,17 +274,22 @@ fn update_sums_by(
         sums.remove(&rel(root, p));
     }
     let mut todo: Vec<&PathBuf> = Vec::new();
+    // A file can be known twice, such as a list both copied and kept; it is read once.
+    let mut queued = std::collections::HashSet::new();
     for p in known {
         let key = rel(root, p);
         // A file that failed to copy may be gone; it gets its sum when it is there again.
-        if sums.contains_key(&key) || !present(&key) {
+        if sums.contains_key(&key) || !present(&key) || queued.contains(&key) {
             continue;
         }
         match ready.remove(p) {
             Some(sum) => {
                 sums.insert(key, sum);
             }
-            None => todo.push(p),
+            None => {
+                queued.insert(key);
+                todo.push(p);
+            }
         }
     }
     let mut said = usize::MAX;
@@ -1052,6 +1057,40 @@ mod tests {
             read_sums(dir.path()).keys().collect::<Vec<_>>(),
             ["files/a.jpg"]
         );
+    }
+
+    #[test]
+    fn a_file_known_twice_is_read_once_and_counted_once() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("apps/x/pieces.txt", "base.apk")]);
+        let (a, list) = (
+            dir.path().join("files/a.jpg"),
+            dir.path().join("apps/x/pieces.txt"),
+        );
+        let reads = std::sync::Mutex::new(Vec::new());
+        let locked_list = |p: &Path| {
+            reads.lock().unwrap().push(p.to_path_buf());
+            match p.ends_with("pieces.txt") {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => sha256(p),
+            }
+        };
+
+        let known = [a.clone(), list.clone(), a.clone(), list.clone()];
+        let unread = update_sums_by(
+            dir.path(),
+            &[],
+            &known,
+            HashMap::new(),
+            &locked_list,
+            &|| false,
+            &quiet,
+        )
+        .unwrap();
+
+        assert_eq!(unread, 1);
+        let mut reads = reads.into_inner().unwrap();
+        reads.sort();
+        assert_eq!(reads, [list, a]);
     }
 
     #[test]
