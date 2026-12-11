@@ -81,6 +81,9 @@ pub struct Personal {
     pub sms: Vec<Value>,
     pub mms: Vec<Mms>,
     next_contact: u64,
+    /// The helper adds the next batch, then hangs up without answering, as when the wait for
+    /// its answer runs out.
+    pub hang_up_after_insert: bool,
 }
 
 impl Personal {
@@ -368,6 +371,9 @@ pub fn serve(personal: Arc<Mutex<Personal>>, inbox: Inbox, token: &str, proof: &
                 .iter()
                 .map(|answer| format!("{answer}\n"))
                 .collect();
+            if request["op"] == "insert" && lock(&personal).hang_up_after_insert {
+                return;
+            }
             if out.write_all(said.as_bytes()).is_err() {
                 return;
             }

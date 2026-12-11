@@ -412,7 +412,7 @@ struct Adding<'a> {
 impl Adding<'_> {
     /// Adds `new` and returns how many the phone now shows, how many failed, whether the phone
     /// confirmed those counts (false when it could not be asked afterwards: they are then the
-    /// helper's own), and how it ended early: Ok with a line when only this kind stopped, Err
+    /// helper's own; and when a batch got no answer), and how it ended early: Ok with a line when only this kind stopped, Err
     /// when the restore must end. `saved` is every saved item of the kind, `lacking` how many of
     /// them the phone lacked before.
     fn all(
@@ -429,6 +429,8 @@ impl Adding<'_> {
         let (mut added, mut failed) = (0, too_big);
         let mut sent: Vec<Value> = Vec::new();
         let mut end = None;
+        // A batch with no answer may have been added in part: no count can then say.
+        let mut lost = false;
         let mut files = (kind == "mms").then(|| Attachments::new(self.folder, self.version));
         for batch in batches {
             (self.report)(Msg::Progress {
@@ -460,6 +462,7 @@ impl Adding<'_> {
                     sent.extend(batch.iter().map(|v| (*v).clone()));
                 }
                 Err(why) => {
+                    lost = matches!(why, Failure::Lost);
                     end = Some(refused(self.name, &why).ok_or_else(|| match why {
                         Failure::Lost if self.device.connected() && !stopped() => format!(
                             "The phone took too long to add {}. What was added so far stays on the phone; restore again to add the rest.",
@@ -484,7 +487,7 @@ impl Adding<'_> {
             added = shown;
             confirmed = true;
         }
-        (added, failed, confirmed, end)
+        (added, failed, confirmed && !lost, end)
     }
 }
 

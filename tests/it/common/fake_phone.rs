@@ -373,6 +373,11 @@ impl FakePhone {
         }
     }
 
+    /// The helper adds the next batch, then hangs up without answering.
+    pub fn hang_up_after_insert(&self) {
+        self.personal().hang_up_after_insert = true;
+    }
+
     /// Installs an app in the phone's work profile only.
     pub fn add_work_app(&self, package: &str) {
         self.state().work_apps.insert(package.into());

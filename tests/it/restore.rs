@@ -909,6 +909,23 @@ fn a_restore_from_the_files_folder_brings_contacts_back_too() {
 }
 
 #[test]
+fn a_first_batch_without_an_answer_leaves_the_count_unconfirmed() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.hang_up_after_insert();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let said = restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap_err();
+
+    assert!(said.contains("Contacts: added 0 of 2."), "{said}");
+    assert!(said.contains("this count is not confirmed"), "{said}");
+}
+
+#[test]
 fn a_second_personal_restore_adds_nothing() {
     let dest = folder();
     let (_, root) = personal_backed_up(dest.path());
