@@ -784,6 +784,9 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
     }
 
+    /// Windows only: Linux lets a file be renamed over a read-only one, so the copy would take its
+    /// place there.
+    #[cfg(windows)]
     #[test]
     fn a_sealed_copy_that_cannot_take_its_place_leaves_the_plain_one_latest() {
         use crate::password::{Scope, set_password};
