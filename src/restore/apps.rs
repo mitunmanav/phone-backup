@@ -112,7 +112,7 @@ fn apps_root(folder: &Path) -> PathBuf {
 /// True when the installer at `apk` has a checksum in `sums` and still matches it.
 fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<String, String>) -> bool {
     sums.get(&rel(root, apk))
-        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now == *sum))
+        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now.eq_ignore_ascii_case(sum)))
 }
 
 /// The line for apps left out because an installer does not match its checksum, or None.
@@ -473,6 +473,15 @@ mod tests {
         let sums = backup_sums(dir.path()).unwrap().unwrap();
 
         assert!(!saved_whole(dir.path(), &apk, &sums));
+    }
+
+    #[test]
+    fn a_checksum_held_in_capitals_still_matches() {
+        let (dir, apk) = summed_app();
+        let sum = sha256(&apk).unwrap().to_uppercase();
+        let sums = BTreeMap::from([("apps/com.example/base.apk".to_string(), sum)]);
+
+        assert!(saved_whole(dir.path(), &apk, &sums));
     }
 
     #[test]
