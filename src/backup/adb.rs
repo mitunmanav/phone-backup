@@ -66,15 +66,15 @@ struct Listing {
 const NAMES: &str = "__pb_names_start";
 const NAMES_END: &str = "__pb_names_end";
 
-/// Lists every file under `root` with its size and time, then the exit code, then the names
-/// that hold a line break (LF or CR), which split their line of the listing. Errors go into
-/// the listing too, so a folder that could not be read is seen. Android 6's `find` runs nothing
-/// for `-exec ... +`, so a phone whose `find` does not pass a test file that way runs `stat`
-/// once per file instead.
+/// Lists every file under `root` with its size and time, then the exit code, then the files
+/// whose path holds a line break (LF or CR), in their own name or a folder's, which split their
+/// line of the listing. Errors go into the listing too, so a folder that could not be read is
+/// seen. Android 6's `find` runs nothing for `-exec ... +`, so a phone whose `find` does not
+/// pass a test file that way runs `stat` once per file instead.
 fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -name "*$nl*" -o -name "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
 
@@ -1284,6 +1284,32 @@ mod tests {
         ];
         assert_eq!(batched, want);
         assert_eq!(one_by_one, want);
+    }
+
+    /// Runs the listing on this computer's shell for a folder whose name has a line break: the
+    /// files inside it are named as not backed up, and no part of their name becomes a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_folder_with_a_line_break_is_named_as_not_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("odd\nfolder")).unwrap();
+        fs::write(root.join("odd\nfolder/x.jpg"), "four").unwrap();
+        fs::write(root.join("a.jpg"), "four").unwrap();
+        let root = root.to_str().unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(listing_command(root))
+            .output()
+            .unwrap();
+
+        let list = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
+
+        assert_eq!(list.broken_names, [format!("{root}/odd\nfolder/x.jpg")]);
+        assert_eq!(
+            list.rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
+            [format!("{root}/a.jpg")]
+        );
     }
 
     #[test]
