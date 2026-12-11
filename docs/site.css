@@ -478,5 +478,33 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 @keyframes drop { 50% { transform: translateY(3px); } }
 @keyframes wipe { from { clip-path: inset(0 100% 0 0); } }
 
+/* Where each page's clouds start, kept here so the pages need no inline styles. */
+.cloud.at-8-12 { left: 8%; top: 12px; }
+.cloud.at-10-14 { left: 10%; top: 14px; }
+.cloud.at-10-16 { left: 10%; top: 16px; }
+.cloud.at-12-16 { left: 12%; top: 16px; }
+.cloud.at-14-10 { left: 14%; top: 10px; }
+.cloud.at-24-28 { left: 24%; top: 28px; }
+.cloud.at-58-18 { left: 58%; top: 18px; }
+.cloud.at-58-20 { left: 58%; top: 20px; }
+.cloud.at-60-22 { left: 60%; top: 22px; }
+.cloud.at-60-64 { left: 60%; top: 64px; }
+.cloud.at-62-10 { left: 62%; top: 10px; }
+.cloud.at-64-12 { left: 64%; top: 12px; }
+/* The row number of each line of the folder tree, for its arrival delay. */
+.tree .row-0 { --i: 0; }
+.tree .row-1 { --i: 1; }
+.tree .row-2 { --i: 2; }
+.tree .row-3 { --i: 3; }
+.tree .row-4 { --i: 4; }
+.tree .row-5 { --i: 5; }
+.tree .row-6 { --i: 6; }
+.tree .row-7 { --i: 7; }
+.tree .row-8 { --i: 8; }
+.tree .row-9 { --i: 9; }
+.tree .row-10 { --i: 10; }
+.tree .row-11 { --i: 11; }
+.tree .row-12 { --i: 12; }
+
 /* The pixel font's web copy has no "fi" ligature glyph. Last, because each font shorthand above resets this. */
 h1, h2, .brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }
