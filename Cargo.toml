@@ -66,6 +66,7 @@ todo = "deny"
 lto = "fat"
 codegen-units = 1
 strip = true
+overflow-checks = true
 
 # Hashing and image decoding are slow unoptimized; tests and debug runs use optimized
 # dependencies while the app's own code still builds quickly.
