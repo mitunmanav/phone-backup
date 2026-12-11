@@ -23,10 +23,20 @@ for (const page of pages) {
   // Speed scores move a few points from run to run on a shared machine, so each page runs three
   // times and the middle run by speed counts, as Lighthouse's own CI tool does.
   const runs = [1, 2, 3].map(n => {
-    execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
-      "--quiet", "--output=json", "--output=html", `--output-path=${join(out, `${name}-${n}`)}`,
-      "--only-categories=" + Object.keys(BAR).join(","),
-      "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });
+    // Chrome now and then fails to record a page load (NO_NAVSTART) on a shared machine: that
+    // run is tried again, up to three times, since it says nothing about the page.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
+          "--quiet", "--output=json", "--output=html", `--output-path=${join(out, `${name}-${n}`)}`,
+          "--only-categories=" + Object.keys(BAR).join(","),
+          "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });
+        break;
+      } catch (e) {
+        if (attempt === 3) throw e;
+        console.log(`${page}: run ${n} did not finish, trying again`);
+      }
+    }
     return JSON.parse(readFileSync(join(out, `${name}-${n}.report.json`), "utf8"));
   });
   const report = runs.sort((a, b) => a.categories.performance.score - b.categories.performance.score)[1];
