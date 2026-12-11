@@ -760,7 +760,11 @@ impl App {
     }
 
     /// Saves backup `folder` as a zip the user names, encrypted when `password` is given.
-    pub(crate) fn save_zip(&mut self, folder: PathBuf, password: Option<String>) {
+    pub(crate) fn save_zip(
+        &mut self,
+        folder: PathBuf,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) {
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -779,7 +783,6 @@ impl App {
             ));
             return;
         }
-        let password = password.map(zeroize::Zeroizing::new);
         self.run_tool("zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
             tools::Done::Text(library::save_archive(
@@ -793,9 +796,8 @@ impl App {
     }
 
     /// Unpacks a zip into the backup folder as a new backup.
-    pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<String>) {
+    pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<zeroize::Zeroizing<String>>) {
         let dest = self.dest.clone();
-        let password = password.map(zeroize::Zeroizing::new);
         self.run_tool("zip", move |say| {
             let stop = || tools::STOP.load(Ordering::Relaxed);
             let _ = fs::create_dir_all(&dest);

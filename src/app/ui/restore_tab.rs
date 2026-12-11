@@ -1043,7 +1043,13 @@ impl App {
     /// The dialog about the chosen backup: delete, rename or copy into another.
     pub(crate) fn ask_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let busy = self.ask_busy;
-        let Some(ask) = &mut self.ask else { return };
+        let Some(ask) = &mut self.ask else {
+            if std::mem::take(&mut self.typed_secret) {
+                forget_typing(ctx);
+            }
+            return;
+        };
+        self.typed_secret |= holds_secret(ask);
         let label_of = |path: &Path| backup_label(&self.backups, path);
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let answer = match ask {
@@ -1318,10 +1324,10 @@ impl App {
                         };
                         self.show_ask(Ask::Archive(path, pw, again, Some(why.into()), must));
                     } else {
-                        self.save_zip(path, Some(pw.to_string()));
+                        self.save_zip(path, Some(pw));
                     }
                 }
-                Some(Ask::OpenArchive(zip, pw, _)) => self.open_zip(zip, Some(pw.to_string())),
+                Some(Ask::OpenArchive(zip, pw, _)) => self.open_zip(zip, Some(pw)),
                 Some(Ask::Rename(path, name, _)) => match library::rename_backup(&path, &name) {
                     Ok(new) => {
                         self.forget_backup(&path);
@@ -1654,6 +1660,20 @@ fn asks_first(step: &PwStep) -> bool {
 
 /// The password dialog: give the backup a password, or change, widen, narrow, lock or remove
 /// it. Some(true) runs the step it ends on (`password_step`).
+/// True for a dialog with a field for a password or a recovery key.
+fn holds_secret(ask: &Ask) -> bool {
+    matches!(
+        ask,
+        Ask::Unlock(..) | Ask::Password(..) | Ask::Archive(..) | Ask::OpenArchive(..)
+    )
+}
+
+/// Drops what egui keeps of every text field's typing: its undo steps hold the text itself,
+/// so a password would otherwise stay in memory after its dialog closed.
+pub(crate) fn forget_typing(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
+}
+
 fn password_dialog(
     ctx: &egui::Context,
     t: &Tokens,
@@ -1877,7 +1897,7 @@ fn recovery_dialog(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if quiet(ui, t, "Copy", true).clicked() {
-                ui.ctx().copy_text(key.to_string());
+                crate::clip::copy_secret(ui.ctx(), key);
             }
             if quiet(ui, t, "Save printable page…", true).clicked()
                 && let Some(file) = rfd::FileDialog::new()
@@ -1931,6 +1951,22 @@ fn recovery_page(name: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_kept_by_a_password_field_is_dropped() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("pw");
+        let mut pw = String::from("hunter22");
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut pw).password(true).id(id));
+        });
+        out.textures_delta.clear();
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_some());
+
+        forget_typing(&ctx);
+
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_none());
+    }
 
     fn app() -> App {
         App::with(

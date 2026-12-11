@@ -1,6 +1,7 @@
 // No console window behind the app on Windows.
 #![windows_subsystem = "windows"]
 
+mod clip;
 mod events;
 mod fixture;
 mod jobs;
@@ -429,6 +430,9 @@ struct App {
     tool_busy: Option<&'static str>,
     /// Stop was pressed on the running tool: ask first.
     stop_tool: bool,
+    /// A dialog with a password field was open: once it closes, what egui kept of the typing
+    /// (its undo steps hold the text) is dropped.
+    typed_secret: bool,
     /// The zoom this app last set for the window's size; None once the user zoomed by hand.
     auto_zoom: Option<f32>,
     tool_status: String,
@@ -630,6 +634,8 @@ impl App {
         std::panic::set_hook(Box::new(move |info| {
             if thread::current().name() == Some("main") {
                 store::remove_open_copies();
+                // The app is about to end: no key is left in memory for a crash report.
+                password::forget_keys_now();
             }
             before(info);
         }));
@@ -750,6 +756,7 @@ impl App {
             tool: 0,
             tool_busy: None,
             stop_tool: false,
+            typed_secret: false,
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             tool_status: String::new(),

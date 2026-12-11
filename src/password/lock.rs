@@ -539,6 +539,22 @@ pub fn forget_keys() {
     keys().clear();
 }
 
+/// `forget_keys` for a crash: when this thread already holds the keys (it panicked while
+/// using them), waiting for them would hang, so they are left and false is returned.
+pub fn forget_keys_now() -> bool {
+    match KEYS.try_lock() {
+        Ok(mut keys) => {
+            keys.clear();
+            true
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            e.into_inner().clear();
+            true
+        }
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +589,14 @@ mod tests {
             recovery: Some(vec![9; crypt::WRAPPED]),
             pending: Some(Pending::Remove),
         }
+    }
+
+    #[test]
+    fn a_crash_while_the_keys_are_in_use_does_not_hang() {
+        // Clearing every key would upset the other tests, so only the held case is tried.
+        let held = keys();
+        assert!(!forget_keys_now());
+        drop(held);
     }
 
     #[test]
