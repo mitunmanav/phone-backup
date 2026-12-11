@@ -486,7 +486,6 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     let end = Instant::now() + Duration::from_secs(15);
     while Instant::now() < end && !stopped() {
         if let Ok(socket) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
             if let Ok(answer) = serde_json::from_str::<Value>(&ask(&socket, &request))
                 && answer["ok"] == true
@@ -544,13 +543,35 @@ fn next_id(op: &str) -> String {
     format!("{op}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Sends one line and returns the one line that answers it; empty when the connection ends.
+/// The longest hello answer taken. The real one is under 200 bytes; an app that holds the
+/// helper's port must not fill this computer's memory with a line that never ends.
+const MAX_HELLO: u64 = 4096;
+
+/// Sends one line and returns the one line that answers it within five seconds in all; empty
+/// when the connection ends, the time runs out or the line is longer than `MAX_HELLO`.
 fn ask(mut socket: &TcpStream, request: &str) -> String {
-    let mut reply = String::new();
-    if writeln!(socket, "{request}").is_ok() {
-        let _ = BufReader::new(socket).read_line(&mut reply);
+    let mut reply = Vec::new();
+    if writeln!(socket, "{request}").is_err() {
+        return String::new();
     }
-    reply
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut reader = BufReader::new(socket);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return String::new();
+        }
+        let _ = socket.set_read_timeout(Some(left.min(LOOK)));
+        let room = (MAX_HELLO + 1).saturating_sub(reply.len() as u64);
+        match (&mut reader).take(room).read_until(b'\n', &mut reply) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(_) if reply.last() == Some(&b'\n') && reply.len() as u64 <= MAX_HELLO => {
+                return String::from_utf8(reply).unwrap_or_default();
+            }
+            _ => return String::new(),
+        }
+    }
 }
 
 /// The phone's messages app now, as the helper sees it.
@@ -1110,6 +1131,25 @@ mod tests {
         let asked = Instant::now();
 
         assert_eq!(list_all(&mut conn, "contacts"), Err(Failure::Lost));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hello_answer_that_never_ends_is_not_kept() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            while phone.write_all(&[b'x'; 1024]).is_ok() {}
+        });
+        let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let asked = Instant::now();
+
+        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#), "");
         assert!(
             asked.elapsed() < Duration::from_secs(5),
             "{:?}",
