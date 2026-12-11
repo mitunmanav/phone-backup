@@ -66,12 +66,7 @@ fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
 fn get_adb_into(dir: &Path) -> Result<(), String> {
     let part = dir.join("platform-tools.part");
     let _ = fs::remove_dir_all(&part);
-    fs::create_dir_all(&part).map_err(|e| {
-        format!(
-            "Cannot save to {}: {e}. Move this app to a folder you can change, such as your Desktop, then try again.",
-            dir.display()
-        )
-    })?;
+    fs::create_dir_all(&part).map_err(|e| cannot_save(dir, &e))?;
     let zip = part.join("platform-tools.zip");
     let result = run_tool(
         windows_tool("curl.exe")

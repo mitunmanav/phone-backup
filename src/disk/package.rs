@@ -28,14 +28,11 @@ pub fn is_packaged() -> bool {
 /// The folder this app may keep adb and scrcpy in, or None when no folder is known.
 pub fn tools_dir() -> Option<PathBuf> {
     let exe_dir = exe_dir();
-    let writable = exe_dir.as_deref().is_some_and(can_write_in);
+    let packaged = is_packaged();
+    // The Store version's own folder is never used, so there is no need to try writing there.
+    let writable = !packaged && exe_dir.as_deref().is_some_and(can_write_in);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    pick_tools_dir(
-        is_packaged(),
-        exe_dir.as_deref(),
-        writable,
-        local.as_deref(),
-    )
+    pick_tools_dir(packaged, exe_dir.as_deref(), writable, local.as_deref())
 }
 
 /// The folders to look for adb and scrcpy in, in order: beside this app (not for the Store
