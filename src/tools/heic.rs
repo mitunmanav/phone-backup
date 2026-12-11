@@ -269,6 +269,18 @@ fn name(path: &Path) -> String {
 
 /// A HEIC photo's bytes as a JPG, upright, with its Exif, and whether the Exif was kept.
 fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    // A damaged photo can make the decoder panic; that photo is then one that could not be
+    // read, and the rest are still converted.
+    unpanicked(|| decoded_to_jpg(data))?
+}
+
+/// Runs `f`, with a panic as an error.
+fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| "the picture could not be decoded".to_string())
+}
+
+fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     use zune_heic::zune_core::bytestream::ZCursor;
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
     // The picture's size is read from its header, before any pixels are made.
@@ -322,9 +334,38 @@ fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<(Vec<u8>, 
     Ok((out, kept))
 }
 
+/// True for the start of Exif's own data: a TIFF header, little- or big-endian.
+fn is_tiff(b: &[u8]) -> bool {
+    b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")
+}
+
+/// The Exif from a HEIC file without what may come before its TIFF header: the 4-byte offset
+/// HEIF puts in front, and "Exif\0\0". A JPG adds its own "Exif\0\0".
+fn tiff_of(exif: Vec<u8>) -> Vec<u8> {
+    let after_name = |b: &[u8]| b.strip_prefix(b"Exif\0\0").map(<[u8]>::to_vec);
+    if is_tiff(&exif) {
+        return exif;
+    }
+    if let Some(rest) = after_name(&exif) {
+        return rest;
+    }
+    let start = exif
+        .get(..4)
+        .map(|n| 4 + u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+    match start.and_then(|s| exif.get(s..)) {
+        Some(rest) if is_tiff(rest) => rest.to_vec(),
+        Some(rest) => after_name(rest).filter(|t| is_tiff(t)).unwrap_or(exif),
+        None => exif,
+    }
+}
+
 /// Sets the Exif orientation (tag 0x0112 in the first IFD) to 1, "as stored", so viewers do not
 /// turn an already upright picture a second time.
-fn upright(mut exif: Vec<u8>) -> Vec<u8> {
+fn upright(exif: Vec<u8>) -> Vec<u8> {
+    let mut exif = tiff_of(exif);
+    if !is_tiff(&exif) {
+        return exif;
+    }
     let le = exif.starts_with(b"II");
     let u16_at = |b: &[u8], i: usize| {
         let x = [*b.get(i)?, *b.get(i + 1)?];
@@ -388,6 +429,30 @@ mod tests {
         let be = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0".to_vec();
         assert_eq!(upright(be)[18..20], [0, 1]);
         assert_eq!(upright(b"junk".to_vec()), b"junk");
+    }
+
+    #[test]
+    fn exif_with_heif_s_offset_or_its_name_in_front_is_still_made_upright() {
+        let mut offset = vec![0, 0, 0, 6];
+        offset.extend_from_slice(b"Exif\0\0");
+        offset.extend(exif(0));
+        let mut named = b"Exif\0\0".to_vec();
+        named.extend(exif(0));
+        let mut bare_offset = vec![0, 0, 0, 0];
+        bare_offset.extend(exif(0));
+
+        for e in [offset, named, bare_offset] {
+            let fixed = upright(e);
+            assert!(fixed.starts_with(b"II*\0"));
+            assert_eq!(fixed[18..20], [1, 0]);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_makes_the_decoder_panic_is_only_unread() {
+        let failed = unpanicked(|| -> u8 { panic!("bad picture") });
+        assert!(failed.is_err());
+        assert_eq!(unpanicked(|| 7), Ok(7));
     }
 
     #[test]
