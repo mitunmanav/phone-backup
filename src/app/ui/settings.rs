@@ -261,7 +261,8 @@ impl App {
                 self.update = None;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                 thread::spawn(move || {
-                    let _ = tx.send(Event::Msg(0, Msg::Update(phone::check_update())));
+                    let found = crate::jobs::caught(phone::check_update).and_then(|r| r);
+                    let _ = tx.send(Event::Msg(0, Msg::Update(found)));
                     ctx.request_repaint();
                 });
             }

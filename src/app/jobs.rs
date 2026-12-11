@@ -607,9 +607,47 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// One look for phones, by `look`, every 2 seconds: what it found when that differs from `last`.
+/// While `busy` a job uses the phone, and may change what the list shows, such as the battery,
+/// so nothing is looked at and the next look is sent whatever it finds. A look that fails inside
+/// counts the same, so a bad answer from one phone never ends the looking.
+pub(crate) fn new_look<T: PartialEq + Clone>(
+    busy: bool,
+    last: &mut Option<T>,
+    look: impl FnOnce() -> T,
+) -> Option<T> {
+    let seen = if busy { None } else { caught(look).ok() };
+    match seen {
+        Some(seen) if last.as_ref() != Some(&seen) => {
+            *last = Some(seen.clone());
+            Some(seen)
+        }
+        Some(_) => None,
+        None => {
+            *last = None;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looking_for_phones_goes_on_after_a_look_fails() {
+        let mut last = None;
+
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+        assert_eq!(new_look(false, &mut last, || 1), None);
+        assert_eq!(
+            new_look(false, &mut last, || -> u8 { panic!("bad answer") }),
+            None
+        );
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+        assert_eq!(new_look(true, &mut last, || 2), None);
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+    }
 
     fn summary(name: &str) -> Summary {
         Summary {

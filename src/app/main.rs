@@ -607,18 +607,14 @@ impl App {
                 // The window hears only of changes, so it stays asleep while nothing happens.
                 let mut last = None;
                 loop {
-                    if !busy.load(Ordering::Relaxed) {
-                        let seen = (phone::detect(), phone::adb_installed());
-                        if last.as_ref() != Some(&seen) {
-                            if tx.send(Event::Msg(0, Msg::Phones(seen.0.clone()))).is_err() {
-                                break;
-                            }
-                            last = Some(seen);
-                            ctx.request_repaint();
+                    let look = || (phone::detect(), phone::adb_installed());
+                    if let Some((phones, _)) =
+                        jobs::new_look(busy.load(Ordering::Relaxed), &mut last, look)
+                    {
+                        if tx.send(Event::Msg(0, Msg::Phones(phones))).is_err() {
+                            break;
                         }
-                    } else {
-                        // A job may change what the phone list shows, such as the battery.
-                        last = None;
+                        ctx.request_repaint();
                     }
                     thread::sleep(Duration::from_secs(2));
                 }
@@ -630,7 +626,7 @@ impl App {
         // And plain copies on their way to a phone, left by a restore that crashed.
         restore::remove_old_push_copies(&env::temp_dir(), std::time::SystemTime::now());
         let dest = app.dest.clone();
-        thread::spawn(move || library::remove_stale_unpacks(&dest));
+        thread::spawn(move || jobs::caught(|| library::remove_stale_unpacks(&dest)));
         // A crash of the window itself still deletes this run's plain copies.
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
