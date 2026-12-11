@@ -17,11 +17,10 @@ on:
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
+# Building and testing run with read rights only. The publish job, which runs none of the
+# project's code, is the only one that can write.
 permissions:
-  contents: write
-  # Build proof: a signed record that these files came from this workflow and commit.
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release
@@ -34,6 +33,9 @@ jobs:
     # copy of this file runs, so every branch keeps this guard.
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    outputs:
+      new: ${{ steps.version.outputs.new }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,22 +132,18 @@ jobs:
           Copy-Item "companion/build/outputs/apk/release/companion-release.apk" $helper
           $asset, $helper | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content "SHA256SUMS.txt" -Encoding ascii
 
-      # Anyone can then check a download with `gh attestation verify <file> --repo <owner>/phone-backup`.
-      - name: Record build proof
-        if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      # Handed to the publish job, which signs the build proof and publishes them.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.version.outputs.new == 'true'
         with:
-          subject-path: |
+          name: release-files
+          path: |
             PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe
             PhoneBackupHelper-${{ steps.version.outputs.version }}.apk
             SHA256SUMS.txt
-
-      # The same proof for the Store package, in its own step because a pre-release has none.
-      - name: Record build proof for the Store package
-        if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-') && github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/PhoneBackup-${{ steps.version.outputs.version }}-x64.msix
+            dist/PhoneBackup-${{ steps.version.outputs.version }}-x64.msix
+          if-no-files-found: error
+          retention-days: 1
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-')
@@ -155,31 +153,65 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  publish:
+    name: Publish release
+    needs: release
+    if: needs.release.outputs.new == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Build proof: a signed record that these files came from this workflow and commit.
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      # For the release notes only: nothing from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/release-notes
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+
+      # Anyone can then check a download with `gh attestation verify <file> --repo <owner>/phone-backup`.
+      - name: Record build proof
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            PhoneBackup-${{ env.VERSION }}-windows-x64.exe
+            PhoneBackupHelper-${{ env.VERSION }}.apk
+            SHA256SUMS.txt
+
+      # The same proof for the Store package, in its own step because a pre-release has none.
+      - name: Record build proof for the Store package
+        if: ${{ !contains(env.VERSION, '-') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/PhoneBackup-${{ env.VERSION }}-x64.msix
+
       # Hand-written notes for this version (docs/release-notes/<version>.md) are the release text.
       # Without them GitHub lists the merged pull requests instead.
       - name: Find the release notes
         id: notes
-        if: steps.version.outputs.new == 'true'
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
         run: |
-          $file = "docs/release-notes/$env:VERSION.md"
-          if (Test-Path $file) { "path=$file" >> $env:GITHUB_OUTPUT }
+          file="docs/release-notes/$VERSION.md"
+          if [ -f "$file" ]; then echo "path=$file" >> "$GITHUB_OUTPUT"; fi
 
       - name: Publish GitHub Release
-        # Repeats the job's guard, so one mistyped line cannot publish another branch.
-        if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
-          tag_name: v${{ steps.version.outputs.version }}
+          tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
-          name: Phone Backup ${{ steps.version.outputs.version }}
+          name: Phone Backup ${{ env.VERSION }}
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: ${{ steps.notes.outputs.path == '' }}
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          prerelease: ${{ contains(env.VERSION, '-') }}
           fail_on_unmatched_files: true
           files: |
-            PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe
-            PhoneBackupHelper-${{ steps.version.outputs.version }}.apk
+            PhoneBackup-${{ env.VERSION }}-windows-x64.exe
+            PhoneBackupHelper-${{ env.VERSION }}.apk
             SHA256SUMS.txt
