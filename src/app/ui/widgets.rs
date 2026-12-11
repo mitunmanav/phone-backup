@@ -82,10 +82,17 @@ pub(crate) fn cut_middle(ui: &egui::Ui, s: &str, size: f32, wght: f32, max_w: f3
             .size()
             .x
     };
+    cut_to(s, max_w, width)
+}
+
+/// `s` with letters taken from its middle until `width` says it fits in `max_w`. When even four
+/// letters do not fit, the shortest cut, never the whole name.
+fn cut_to(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
     if width(s) <= max_w {
         return s.to_owned();
     }
     let chars: Vec<char> = s.chars().collect();
+    let mut shortest = s.to_owned();
     for keep in (4..chars.len()).rev() {
         let tail = keep * 2 / 5;
         let short: String = chars[..keep - tail]
@@ -96,8 +103,9 @@ pub(crate) fn cut_middle(ui: &egui::Ui, s: &str, size: f32, wght: f32, max_w: f3
         if width(&short) <= max_w {
             return short;
         }
+        shortest = short;
     }
-    s.to_owned()
+    shortest
 }
 
 /// A list of choices under a control; returns the one picked.
@@ -829,11 +837,11 @@ pub(crate) fn dialog(
         .show(ctx, |ui| {
             let room = ctx.content_rect();
             // 16 px of window shows on each side of the narrowest window.
-            ui.set_width(width.min(room.width() - 72.0));
+            ui.set_width(width.min(room.width() - 72.0).max(0.0));
             ui.label(RichText::new(title).font(semibold(20.0)));
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
-                .max_height(room.height() - 160.0)
+                .max_height((room.height() - 160.0).max(0.0))
                 .auto_shrink([false, true])
                 .show(ui, body);
             ui.add_space(12.0);
@@ -883,11 +891,11 @@ fn modal(
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
             let room = ctx.content_rect();
-            ui.set_width(440f32.min(room.width() - 72.0));
+            ui.set_width(440f32.min(room.width() - 72.0).max(0.0));
             ui.add(egui::Label::new(RichText::new(title).font(semibold(20.0))).wrap());
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
-                .max_height(room.height() - 160.0)
+                .max_height((room.height() - 160.0).max(0.0))
                 .auto_shrink([false, true])
                 .show(ui, body);
             ui.add_space(12.0);
@@ -988,7 +996,26 @@ pub(crate) fn time_left(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{days_ago, logo_pixels, short_path_fitting, tile_grid, time_left};
+    use super::{cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left};
+
+    /// Ten units a letter, as a fixed-width font would measure it.
+    fn letters(s: &str) -> f32 {
+        s.chars().count() as f32 * 10.0
+    }
+
+    #[test]
+    fn a_long_name_loses_its_middle_and_keeps_both_ends() {
+        assert_eq!(cut_to("holiday-photos.zip", 100.0, letters), "holida…zip");
+        assert_eq!(cut_to("short.zip", 100.0, letters), "short.zip");
+    }
+
+    #[test]
+    fn a_name_too_long_for_four_letters_is_still_cut() {
+        let shown = cut_to("holiday-photos.zip", 20.0, letters);
+
+        assert_eq!(shown.chars().count(), 5, "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+    }
 
     #[test]
     fn says_how_long_ago() {

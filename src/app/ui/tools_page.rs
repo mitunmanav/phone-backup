@@ -255,7 +255,7 @@ impl App {
         }
         let (x0, x1) = (lx + size * 0.62, rx - size * 0.62);
         p.hline(x0..=x1, y, Stroke::new(2.0, t.line));
-        if self.tool_busy == Some(k.id) && self.motion {
+        if self.tool_busy == Some(k.id) && self.motion && x1 > x0 {
             let time = ctx.input(|i| i.time) as f32;
             let gap = (x1 - x0) / 3.0;
             for n in 0..3 {
@@ -537,7 +537,7 @@ impl App {
                     );
                     if merged && let Some(f) = &folder {
                         let data = f.join("data");
-                        if primary(ui, t, "Undo", true) {
+                        if primary(ui, t, "Undo", can) {
                             self.tool_msg = Some(("contacts", tools::unmerge_contacts(f)));
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {

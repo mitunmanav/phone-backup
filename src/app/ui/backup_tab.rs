@@ -46,6 +46,9 @@ const INSTALL_CARD: (&str, &str) = (
 );
 
 /// Under "Ready to back up" while contacts and messages are picked.
+/// Under the backup button while two phones are in File transfer mode.
+const TWO_PHONES: &str =
+    "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
 const HELPER_NOTE: &str =
     "For contacts and messages, a helper app goes on the phone and is removed after";
 
@@ -689,6 +692,8 @@ impl App {
         let ready = !adb.is_empty() || mtp.is_some();
         // File transfer mode can only reach files.
         let mtp_only = adb.is_empty() && mtp.is_some();
+        // Two phones in File transfer mode cannot be told apart, so neither is backed up.
+        let two_mtp = mtp_only && self.two_in_file_transfer();
         if !adb.is_empty() && !busy {
             self.measure();
         }
@@ -878,6 +883,7 @@ impl App {
                 "Copied files are safe.".into(),
             ),
             Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
+            Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
             Phase::Idle if !picked => ("Pick something to back up".into(), String::new()),
             Phase::Idle if adb.len() > 1 => (
                 format!("Ready to back up {name}"),
@@ -906,7 +912,8 @@ impl App {
                 _ => "Back up now",
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
-            enabled: open.is_some() || ready && picked && !(mtp_only && self.mtp_reading),
+            enabled: open.is_some()
+                || ready && picked && !two_mtp && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -1531,6 +1538,27 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn two_phones_in_file_transfer_mode_keep_back_up_now_off() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.pick.files = true;
+        let mtp = |name: &str| Phone::Mtp { name: name.into() };
+        let mut cmd = None;
+
+        app.phones = Some(vec![mtp("Jo"), mtp("Sam")]);
+        drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        let two = cmd.take().expect("the page was drawn");
+        app.phones = Some(vec![mtp("Jo")]);
+        drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        let one = cmd.expect("the page was drawn");
+
+        assert!(!two.enabled);
+        assert!(two.note.contains("Unplug one"), "{}", two.note);
+        assert_eq!(two.title, "Connect one phone at a time");
+        assert!(one.enabled);
     }
 
     #[test]
