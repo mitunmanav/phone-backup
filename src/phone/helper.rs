@@ -127,7 +127,8 @@ impl Conn {
             if left.is_zero() {
                 return Err(Failure::Lost);
             }
-            let _ = self.writer.set_read_timeout(Some(left.min(LOOK)));
+            // On the socket that reads: on Windows a cloned socket may not share it.
+            let _ = self.reader.get_ref().set_read_timeout(Some(left.min(LOOK)));
             let room = (self.most + 1).saturating_sub(self.partial.len() as u64);
             let read = (&mut self.reader)
                 .take(room)
