@@ -1445,6 +1445,23 @@ fn a_restore_cut_short_leaves_airplane_mode_for_the_next_connect_to_turn_off() {
 }
 
 #[test]
+fn a_restore_that_panics_still_turns_airplane_mode_off() {
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.airplane_mode(false);
+
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        take_over(&phone, marks.path(), false, &quiet, || {
+            panic!("a restore that went wrong")
+        })
+    }));
+
+    assert!(crashed.is_err());
+    assert_eq!(phone.airplane_on(), Some(false));
+    assert!(!marked(marks.path(), phone.serial()));
+}
+
+#[test]
 fn a_phone_that_does_not_answer_gets_no_airplane_mode_and_no_mark() {
     let marks = folder();
     let phone = FakePhone::new();

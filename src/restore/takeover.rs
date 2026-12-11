@@ -93,6 +93,29 @@ fn turn_on(device: &dyn Device, marks: &Path) -> bool {
     false
 }
 
+/// Turns airplane mode off when dropped while still armed: a restore that panics must not leave
+/// the phone offline until the next connect.
+struct Airplane<'a> {
+    device: &'a dyn Device,
+    marks: &'a Path,
+    on: bool,
+}
+
+impl Airplane<'_> {
+    /// Turns it off now, if this turned it on. True when the phone would not turn it off.
+    fn still_on(mut self) -> bool {
+        std::mem::take(&mut self.on) && !turn_off(self.device, self.marks)
+    }
+}
+
+impl Drop for Airplane<'_> {
+    fn drop(&mut self) {
+        if self.on {
+            turn_off(self.device, self.marks);
+        }
+    }
+}
+
 /// Runs `work`, a restore (or, with `transfer`, a transfer) that changes the phone, with the phone
 /// taken over: the helper's notice on its screen and airplane mode on, where each can be. Neither
 /// stops the restore when the phone will not have it. Airplane mode is turned off again at the
@@ -106,10 +129,14 @@ pub fn take_over(
 ) -> Result<(String, usize), String> {
     let say = |s: &str| report(Msg::Status(s.into()));
     let notice = device.notice(transfer, &say).ok();
-    let on = turn_on(device, marks);
+    let airplane = Airplane {
+        device,
+        marks,
+        on: turn_on(device, marks),
+    };
     let mut result = work();
     drop(notice);
-    if on && !turn_off(device, marks) {
+    if airplane.still_on() {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if !text.is_empty() {
             text.push('\n');
