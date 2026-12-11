@@ -386,3 +386,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 97. ID back after a reset: delete `.phone-backup-id` from the phone (as a factory reset would),
     restore its backup from the Restore tab, then back up again. Look for: the restore says it
     put the ID file back; the backup goes into the old folder.
+98. Phone ID over File transfer: delete `.phone-backup-id` from the phone, turn USB debugging
+    off, and back up over File transfer into an empty folder. Look for: the backup says it saved
+    a small ID file on the phone (if it says the phone refused it, note the phone model); the
+    phone's storage has `.phone-backup-id` again; the backup folder has `phone-tag.txt`.
