@@ -127,10 +127,16 @@ fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
         .lines()
         .filter_map(|l| {
             let (id, dir) = l.split_once('\t')?;
-            // Only folders a restore names so, in case the list was edited.
+            // Only folders a restore names so, on the storage a restore writes to, in case the
+            // list was edited.
             let name = dir.rsplit('/').next()?;
-            (name.starts_with(TEMP) && name.ends_with(".part") && !dir.contains(".."))
-                .then(|| (id.to_string(), dir.to_string()))
+            let on_storage = dir.starts_with("/sdcard/") || dir.starts_with("/storage/");
+            (on_storage
+                && name.starts_with(TEMP)
+                && name.ends_with(".part")
+                && !dir.contains("..")
+                && !dir.chars().any(char::is_control))
+            .then(|| (id.to_string(), dir.to_string()))
         })
         .collect())
 }
@@ -345,10 +351,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join(PENDING),
-            "P\t/sdcard/DCIM\nP\t/sdcard/../.phone-backup-restore-1.part\n",
+            "P\t/sdcard/DCIM\n\
+             P\t/sdcard/../.phone-backup-restore-1.part\n\
+             P\t/data/app/.phone-backup-restore-1.part\n\
+             P\t.phone-backup-restore-1.part\n\
+             P\t/sdcard/a\x1b/.phone-backup-restore-1.part\n",
         )
         .unwrap();
 
         assert!(pending_lines(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_pending_list_keeps_folders_on_the_phone_and_its_sd_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = temp_folders(&["/sdcard/DCIM", "/storage/1A2B-3C4D/Music"]);
+        save_pending(dir.path(), "P", &folders).unwrap();
+
+        let kept: Vec<String> = pending_lines(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(kept, folders);
     }
 }
