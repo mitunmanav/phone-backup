@@ -1,5 +1,6 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
+use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::not_backed_up;
 use crate::backup::checksums::{
     CHECKSUMS, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums,
@@ -10,6 +11,7 @@ use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
+use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
@@ -82,11 +84,23 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         .map_err(phone)?;
     let info = device.device_info();
     let name = info.model.clone();
-    let root = dest.join(safe_name(&format!("{}_{}", info.model, info.serial_number)));
-    let notes: Vec<String> = shared_serial(&info.serial_number)
-        .then(|| SHARED_SERIAL.to_string())
-        .into_iter()
-        .collect();
+    let folder = safe_name(&format!("{}_{}", info.model, info.serial_number));
+    let shared = shared_serial(&info.serial_number);
+    let on_phone = read_tag(&device).await?;
+    let chosen = tag::choose(
+        dest,
+        &folder,
+        &info.model,
+        on_phone.as_deref(),
+        None,
+        shared,
+    )?;
+    let root = chosen.root;
+    let mut notes = Vec::new();
+    // Until the phone holds an ID, phones that share a serial number cannot be told apart.
+    if shared && chosen.to_phone {
+        notes.push(SHARED_SERIAL.to_string());
+    }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -97,6 +111,14 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             root.display()
         )
     };
+    if !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists() && root != dest.join(&folder)
+    {
+        notes.push(tag::another_phone(&folder, &root));
+    }
+    // The folder takes the ID only once the phone holds it: File transfer only reads it.
+    if !chosen.to_phone {
+        tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
+    }
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
@@ -233,6 +255,33 @@ fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
 /// The phone side failed, so the advice is about the phone.
 fn phone(e: mtp_rs::Error) -> String {
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
+}
+
+/// The ID Phone Backup saved at the top of the phone's own storage (see `tag`), or None when it
+/// holds none. A file of that name too big to be one is not read.
+async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
+    let failed = |e: mtp_rs::Error| {
+        if lost(&e) {
+            DISCONNECTED.to_string()
+        } else {
+            phone(e)
+        }
+    };
+    let storages = device.storages().await.map_err(failed)?;
+    let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
+    let Some(storage) = storages.get(main_storage(&types)) else {
+        return Ok(None);
+    };
+    let top = storage.collect_objects(None).await.map_err(failed)?;
+    let Some(file) = top
+        .objects
+        .iter()
+        .find(|o| o.filename == tag::ON_PHONE && !o.is_folder() && o.size <= 64)
+    else {
+        return Ok(None);
+    };
+    let bytes = storage.download_to_vec(file.handle).await.map_err(failed)?;
+    Ok(tag::valid(&String::from_utf8_lossy(&bytes)))
 }
 
 /// True when the phone is gone or no longer answers: every later step would fail too.
@@ -1061,6 +1110,31 @@ mod tests {
         use super::super::*;
         use crate::phone::shell;
         use std::collections::BTreeSet;
+
+        /// Android 10 and later give File transfer a random serial number, not USB debugging's,
+        /// so only the ID the USB debugging backup saved on the phone leads to its folder.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn both_modes_back_a_phone_up_into_one_folder() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let model = shell(&serial, "getprop ro.product.model")
+                .trim()
+                .replace('-', " ");
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                apps: false,
+                data: false,
+                folders: BTreeSet::from(["E2E".to_string()]),
+                ..Pick::default()
+            };
+            let phone = crate::phone::AdbDevice::new(serial.as_str());
+            let usb = crate::backup::adb_backup(&phone, &model, tmp.path(), pick.clone(), &|_| {})
+                .unwrap();
+
+            let mtp = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
+
+            assert_eq!(mtp.root, usb.root);
+        }
 
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
