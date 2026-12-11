@@ -190,7 +190,7 @@ fn delete_one(
     if !real.starts_with(folder) || !twin.starts_with(folder) || real == twin {
         return Deleted::Outside;
     }
-    let Ok(_held) = hold(keep) else {
+    let Ok(_held) = disk::hold(keep) else {
         return Deleted::Failed;
     };
     let Ok(at) = disk::reserve(path) else {
@@ -251,20 +251,6 @@ fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
         Err(_) if path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(_) => fs::rename(at, path),
     }
-}
-
-/// Opens `keep` so that, on Windows, no other program can change, move or delete it until the
-/// returned file is closed; it can still be read.
-fn hold(keep: &Path) -> std::io::Result<fs::File> {
-    let mut open = fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ only: others may read, but not write or delete.
-        open.share_mode(1);
-    }
-    open.open(keep)
 }
 
 /// True when the backup file at `a` (sealed when `a_sealed`, whatever its name) holds the same

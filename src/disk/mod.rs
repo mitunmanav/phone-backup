@@ -353,6 +353,20 @@ pub fn recycle(_: &Path) -> Result<(), String> {
     Err("Deleting backups works on Windows only.".into())
 }
 
+/// Opens `path` so that, on Windows, no other program can change, move or delete it until the
+/// returned file is closed; it can still be read.
+pub fn hold(path: &Path) -> io::Result<fs::File> {
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only: others may read, but not write or delete.
+        open.share_mode(1);
+    }
+    open.open(path)
+}
+
 /// True when both files hold the same bytes.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     use std::io::BufReader;

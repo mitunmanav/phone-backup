@@ -213,6 +213,12 @@ pub fn delete_from_phone(
         .filter(|(p, ..)| safe_to_delete(p))
         .cloned()
         .collect();
+    // Each copy on this computer is held, so it cannot change or go between the check and the
+    // end of the phone step: it is the only copy once the phone's is deleted.
+    let (safe, _held): (Vec<OnPhone>, Vec<fs::File>) = safe
+        .into_iter()
+        .filter_map(|f| disk::hold(&f.3).ok().map(|h| (f, h)))
+        .unzip();
     let checked = local_copies_match(root, safe);
     let id = format!(
         "{}-{}",
@@ -567,6 +573,34 @@ mod tests {
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
         assert!(msg.contains("1 file stayed on the phone"), "{msg}");
+    }
+
+    /// Windows keeps the hold; elsewhere any program can still change a file.
+    #[cfg(windows)]
+    #[test]
+    fn the_backup_copy_cannot_change_while_the_phone_deletes() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/a.jpg", "photo");
+        let copy = file.3.clone();
+        let tried = std::sync::Mutex::new(Vec::new());
+        // Another program tries to change and delete the copy while the phone step runs.
+        let phone = ShellOnly {
+            run: |_: &str| {
+                let mut t = tried.lock().unwrap();
+                t.push(fs::write(&copy, "changed").is_err());
+                t.push(fs::remove_file(&copy).is_err());
+                None
+            },
+            there: || true,
+        };
+
+        delete_from_phone(&phone, &dir, &[file]).unwrap();
+
+        let tried = tried.into_inner().unwrap();
+        assert!(!tried.is_empty() && tried.iter().all(|&refused| refused));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "photo");
+        // Once the phone step ends, the copy is let go.
+        fs::remove_file(&copy).unwrap();
     }
 
     /// A phone that is there when the delete starts and gone once it has run.
