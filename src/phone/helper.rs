@@ -523,7 +523,7 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
 /// Removing it while it is leaves some phones with none. Not killed by Stop, since it decides
 /// whether the helper may be removed.
 fn sms_app(serial: &str) -> Option<bool> {
-    let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application";
+    let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application; echo __pb_end=$?";
     let out = logged(adb().args(["-s", serial, "shell", cmd])).ok();
     read_sms_app(
         out.as_ref()
@@ -533,17 +533,23 @@ fn sms_app(serial: &str) -> Option<bool> {
 }
 
 /// The answer to `sms_app`'s question, from what the phone printed (None: adb did not run).
-/// The settings line always prints something, "null" when no app holds the role, so an empty
-/// answer means the phone did not answer.
+/// Naming the helper anywhere keeps it, the safe side. Otherwise the settings command must
+/// have ended well (`__pb_end=0` last) and printed something, "null" when no app holds the
+/// role; an error, a cut-off answer or an empty one means the phone did not answer.
 fn read_sms_app(out: Option<&str>) -> Option<bool> {
     let out = out?;
     if out.contains(PACKAGE) {
-        Some(true)
-    } else if out.trim().is_empty() {
-        None
-    } else {
-        Some(false)
+        return Some(true);
     }
+    let mut lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.pop() != Some("__pb_end=0") || lines.is_empty() {
+        return None;
+    }
+    Some(false)
 }
 
 /// True only when the phone said the helper is not its messages app.
@@ -1232,11 +1238,20 @@ mod tests {
         assert!(!removable(read_sms_app(None)));
         assert!(!removable(read_sms_app(Some(""))));
         assert!(!removable(read_sms_app(Some("\r\n"))));
+        assert!(!removable(read_sms_app(Some("__pb_end=0\n"))));
+    }
+
+    #[test]
+    fn a_failed_or_cut_off_role_check_keeps_the_helper() {
+        let failed = "Error: unknown command 'role'\nnull\n__pb_end=1\n";
+        assert_eq!(read_sms_app(Some(failed)), None);
+        assert_eq!(read_sms_app(Some("null\n")), None);
+        assert_eq!(read_sms_app(Some("null\n__pb_en")), None);
     }
 
     #[test]
     fn a_null_messages_app_answer_counts_as_not_the_helper() {
-        let answer = read_sms_app(Some("\nnull\n"));
+        let answer = read_sms_app(Some("\nnull\r\n__pb_end=0\r\n"));
 
         assert_eq!(answer, Some(false));
         assert!(removable(answer));
