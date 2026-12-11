@@ -116,14 +116,17 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
 
 ## Store package
 
-To check the Microsoft Store package on Windows (needs the Windows SDK):
+To check the Microsoft Store package on Windows (needs the Windows SDK, and the Android SDK for
+the phone helper):
 
 ```powershell
-cargo build --release
+$env:PB_REQUIRE_HELPER = 1
+powershell -ExecutionPolicy Bypass -File build-helper.ps1
 powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1
 ```
 
-This makes `dist\PhoneBackup-<version>-x64.msix`. Then, in an administrator PowerShell:
+`build-helper.ps1` builds the phone helper and then the release exe with it inside;
+`PB_REQUIRE_HELPER` stops the build if the helper is missing, so the package never lacks it. This makes `dist\PhoneBackup-<version>-x64.msix`. Then, in an administrator PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\msix\test-install.ps1
