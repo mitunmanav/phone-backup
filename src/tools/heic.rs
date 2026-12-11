@@ -61,7 +61,7 @@ fn heic_until(
             words::count(i + 1),
             files(heic.len())
         ));
-        match converted_before(folder, dst) {
+        match converted_before(folder, src, dst) {
             Ok(true) => {
                 had += 1;
                 continue;
@@ -184,17 +184,22 @@ fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// True when the JPG is already in the backup, whole. A plain JPG left in a backup whose
-/// password now protects it is sealed here. Err when it cannot be sealed.
-fn converted_before(folder: &Path, dst: &Path) -> Result<bool, String> {
+/// True when the JPG of `src` is already in the backup, whole, and made from the photo as it is
+/// now. A plain JPG left in a backup whose password now protects it is sealed here. Err when it
+/// cannot be sealed.
+fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, String> {
     let Some(at) = store::stored(dst) else {
         return Ok(false);
     };
+    // Each JPG is given its photo's time, so another time means the photo changed since.
+    if !same_time(src, &at) {
+        return Ok(false);
+    }
     if store::is_sealed(&at) {
         return Ok(true);
     }
     // Earlier versions wrote the file in place, so a crash could leave half a JPG.
-    if !fs::read(&at).is_ok_and(|b| b.ends_with(&[0xff, 0xd9])) {
+    if !ends_whole(&at) {
         return Ok(false);
     }
     match store::seal_in(folder, &at).map_err(|e| e.to_string())? {
@@ -221,6 +226,31 @@ fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> Result<(), String>
         set_time(&at, t);
     }
     Ok(())
+}
+
+/// True when the file ends with a JPG's end mark. Only the last two bytes are read.
+fn ends_whole(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut end = [0; 2];
+    fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::End(-2))?;
+            f.read_exact(&mut end)
+        })
+        .is_ok_and(|()| end == [0xff, 0xd9])
+}
+
+/// True when both files have the same time, give or take the 2 seconds an older drive keeps.
+fn same_time(a: &Path, b: &Path) -> bool {
+    let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (time(a), time(b)) {
+        (Some(a), Some(b)) => {
+            let apart = a.duration_since(b).or_else(|_| b.duration_since(a));
+            apart.is_ok_and(|d| d <= std::time::Duration::from_secs(2))
+        }
+        // A time that cannot be read is no sign of a change.
+        _ => true,
+    }
 }
 
 fn set_time(path: &Path, t: std::time::SystemTime) {
@@ -439,9 +469,10 @@ mod tests {
         let root = dir.path();
         fs::create_dir_all(root.join("files")).unwrap();
         password::set_password(root, "pw", password::Scope::All).unwrap();
+        let src = put(root, "files/x.heic", b"heic");
         let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
 
-        let before = converted_before(root, &dst);
+        let before = converted_before(root, &src, &dst);
         password::forget(root);
 
         assert_eq!(before, Ok(true));
@@ -453,13 +484,31 @@ mod tests {
     fn half_a_jpg_or_a_side_file_is_not_converted_before() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let src = put(root, "files/x.heic", b"heic");
         let dst = root.join("jpg/files/x.jpg");
         put(root, "jpg/files/x.jpg.part", b"\xff\xd8jpg\xff\xd9");
-        assert_eq!(converted_before(root, &dst), Ok(false));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
         put(root, "jpg/files/x.jpg", b"\xff\xd8jp");
-        assert_eq!(converted_before(root, &dst), Ok(false));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
         put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
-        assert_eq!(converted_before(root, &dst), Ok(true));
+        assert_eq!(converted_before(root, &src, &dst), Ok(true));
+        put(root, "jpg/files/y.jpg", b"\xff");
+        assert!(!ends_whole(&root.join("jpg/files/y.jpg")));
+    }
+
+    #[test]
+    fn a_photo_changed_since_its_jpg_was_made_is_converted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = put(root, "files/x.heic", b"heic");
+        let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_time(&dst, made);
+
+        set_time(&src, made + std::time::Duration::from_secs(1));
+        assert_eq!(converted_before(root, &src, &dst), Ok(true));
+        set_time(&src, made + std::time::Duration::from_secs(3600));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
     }
 
     #[test]
