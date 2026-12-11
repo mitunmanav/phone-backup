@@ -193,8 +193,17 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     if saved(from).is_none() || saved(into).is_none() {
         return Err("Both folders must be phone backups.".into());
     }
-    if from == into {
+    // The same folder can be named in two ways (capitals, a link, `..`), so compare where they are.
+    let (a, b) = (fs::canonicalize(from), fs::canonicalize(into));
+    let (a, b) = match (&a, &b) {
+        (Ok(a), Ok(b)) => (a.as_path(), b.as_path()),
+        _ => (from, into),
+    };
+    if a == b {
         return Err("Choose two different backups.".into());
+    }
+    if a.starts_with(b) || b.starts_with(a) {
+        return Err("One backup is inside the other. Choose two backups side by side.".into());
     }
     if let Some(b) = [from, into].into_iter().find(|b| !is_ours(b)) {
         return Err(format!(
@@ -720,6 +729,31 @@ mod tests {
         assert_eq!(err, LOCKED);
         assert!(asked.get());
         forget(&b);
+    }
+
+    #[test]
+    fn merge_refuses_one_backup_named_two_ways_or_one_inside_the_other() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        let inner = a.join("old").join("Pixel 8_B");
+        put(&a, &[("files/x.jpg", "x")]);
+        put(&inner, &[("files/y.jpg", "y")]);
+        // Windows does not tell capitals apart; elsewhere a link to the folder above does it.
+        #[cfg(windows)]
+        let again = root.path().join("PIXEL 8_a");
+        #[cfg(unix)]
+        let again = {
+            let link = root.path().join("same");
+            std::os::unix::fs::symlink(root.path(), &link).unwrap();
+            link.join("Pixel 8_A")
+        };
+
+        let same = merge_backups(&a, &again, &|_| {});
+        let nested = merge_backups(&inner, &a, &|_| {});
+
+        assert_eq!(same.unwrap_err(), "Choose two different backups.");
+        assert!(nested.unwrap_err().contains("inside the other"));
+        assert!(inner.join("files/y.jpg").exists());
     }
 
     #[test]
