@@ -259,8 +259,17 @@ pub fn save_archive(
         let sum = w.sum();
         if let Some(old) = listed.get(&rel(root, f)) {
             // A plain file that rotted since its backup keeps its old sum, so the damage
-            // still shows. A sealed file that opened is whole: its seal is checked.
-            let kept = if !is_sealed(f) && *old != sum {
+            // still shows. A sealed file that opened is whole since it was sealed (its seal
+            // is checked), and is listed by its sealed bytes; it is listed by any other sum
+            // only when it had rotted before it was sealed, and then that old sum is kept too.
+            let damaged = if is_sealed(f) {
+                let sealed = crate::backup::sha256_bytes(f)
+                    .map_err(|e| format!("Cannot read {name}: {e}"))?;
+                *old != hex(&sealed)
+            } else {
+                *old != sum
+            };
+            let kept = if damaged {
                 changed += 1;
                 old
             } else {
@@ -993,6 +1002,40 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert!(text.contains(&format!("{old}  files/DCIM/a.jpg")), "{text}");
+    }
+
+    #[test]
+    fn a_file_damaged_before_it_was_sealed_keeps_its_old_checksum_in_the_archive() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, out) = (root.path(), out.path());
+        backup(root);
+        let old = load_sums(root).unwrap()["data/sms.txt"].clone();
+        fs::write(root.join("data/sms.txt"), "Row: 0 body=hellO\n").unwrap();
+        set_password(root, "backup pw", Scope::Data).unwrap();
+        let protected = protect(root, &|_| {}).unwrap();
+        assert!(protected.contains("data/sms.txt"), "{protected}");
+        let zip = out.join("Locked.zip");
+
+        let said = save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        let opened = open_archive(&zip, out, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        assert!(
+            said.contains("1 file had changed since it was backed up"),
+            "{said}"
+        );
+        let mut text = String::new();
+        open_zip(&zip)
+            .unwrap()
+            .by_name_decrypt(CHECKSUMS, b"zip pw")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(text.contains(&format!("{old}  data/sms.txt")), "{text}");
+        // The damage still shows after the archive is opened again.
+        let checked = verify(&opened.folder, &|_| {}).unwrap_err();
+        assert!(checked.contains("sms.txt"), "{checked}");
+        forget(&opened.folder);
+        forget(root);
     }
 
     #[test]
