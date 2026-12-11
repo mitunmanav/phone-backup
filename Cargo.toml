@@ -18,7 +18,7 @@ path = "src/app/main.rs"
 
 [dependencies]
 eframe = { version = "0.37.0", features = ["persistence"] }
-mtp-rs = "0.38"
+mtp-rs = "0.41"
 # For saving Phone Backup's ID file over MTP: mtp-rs takes a file as a stream of bytes. Both
 # are already in the build through mtp-rs.
 bytes = "1"
