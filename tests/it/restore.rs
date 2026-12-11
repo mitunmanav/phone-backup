@@ -949,6 +949,28 @@ fn a_picture_whose_copy_never_reached_the_phone_is_named_as_the_reason() {
 }
 
 #[test]
+fn a_damaged_full_copy_of_contacts_is_named_when_the_plain_one_is_used() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    assert!(root.join("data/contacts.json").is_file());
+    fs::write(root.join("data/contacts.json"), "damaged").unwrap();
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let (said, _) = restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert!(said.contains("Contacts: added 2 of 2."), "{said}");
+    assert!(
+        said.contains("Contacts: the backup's full copy could not be used"),
+        "{said}"
+    );
+    assert_eq!(new.contacts().len(), old.contacts().len());
+}
+
+#[test]
 fn a_second_personal_restore_adds_nothing() {
     let dest = folder();
     let (_, root) = personal_backed_up(dest.path());

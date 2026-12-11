@@ -142,23 +142,30 @@ fn refused(name: &str, why: &Failure) -> Option<String> {
     }
 }
 
-/// What one kind of `PERSONAL` holds in the backup: items by helper kind, and kinds whose copy
-/// could not be read.
+/// What one kind of `PERSONAL` holds in the backup: items by helper kind, kinds whose copy
+/// could not be read, and kinds read from the plain copy as the full one could not be used.
 struct Saved {
     items: Vec<(&'static str, &'static str, Vec<Value>)>,
     unreadable: Vec<&'static str>,
+    plain_only: Vec<&'static str>,
 }
 
 fn read_saved(folder: &Path, which: [bool; 4], version: Option<&AsOf>) -> Saved {
     let mut saved = Saved {
         items: Vec::new(),
         unreadable: Vec::new(),
+        plain_only: Vec::new(),
     };
     for (kind, name, _) in KINDS.iter().filter(|(.., k)| which[*k]) {
         match saved_items(folder, version, kind) {
             None => saved.unreadable.push(name),
-            Some(items) if items.is_empty() => {}
-            Some(items) => saved.items.push((kind, name, items)),
+            Some((items, _)) if items.is_empty() => {}
+            Some((items, json_unused)) => {
+                if json_unused {
+                    saved.plain_only.push(name);
+                }
+                saved.items.push((kind, name, items));
+            }
         }
     }
     saved
@@ -190,10 +197,17 @@ pub(crate) fn restore_personal(
         report(Msg::Locked(root));
         return Err(LOCKED.into());
     }
-    let Saved { items, unreadable } = read_saved(folder, which, version);
+    let Saved {
+        items,
+        unreadable,
+        plain_only,
+    } = read_saved(folder, which, version);
     let mut said: Vec<String> = unreadable
         .iter()
         .map(|name| format!("{name}: the backup's copy could not be read, so they were left out."))
+        .chain(plain_only.iter().map(|name| format!(
+            "{name}: the backup's full copy could not be used, so its plain copy was used instead; some details, such as a contact's address, may not come back."
+        )))
         .collect();
     let mut failed_all = if check { 0 } else { unreadable.len() };
     for (k, name) in PERSONAL.iter().enumerate() {

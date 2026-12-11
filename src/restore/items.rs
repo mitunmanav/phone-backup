@@ -33,10 +33,15 @@ pub(super) fn data_path(root: &Path, version: Option<&AsOf>, name: &str) -> Opti
     file_in(root, version, &format!("data/{name}"))
 }
 
-/// The saved items of one helper kind as of run `version`, in the shape the helper adds them.
-/// Empty when the backup does not hold that kind; None when it does but its copy could not be
-/// read (a damaged or still locked sealed copy).
-pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Option<Vec<Value>> {
+/// The saved items of one helper kind as of run `version`, in the shape the helper adds them,
+/// and whether the helper's full copy (JSON) was there but not used, so only the plain text's
+/// fields come back. Empty when the backup does not hold that kind; None when it does but its
+/// copy could not be read (a damaged or still locked sealed copy).
+pub(super) fn saved_items(
+    root: &Path,
+    version: Option<&AsOf>,
+    kind: &str,
+) -> Option<(Vec<Value>, bool)> {
     let read = |name: &str| -> Option<Option<String>> {
         match data_path(root, version, name) {
             None => Some(None),
@@ -47,15 +52,19 @@ pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Op
     // The helper's JSON holds every field; backups from before it, or from phones that refused
     // it, only have the text. A JSON left by an earlier backup is stale once the text differs:
     // the text of a run that wrote a JSON is that JSON's own rows.
-    let items = |keys: &[&str]| -> Vec<Value> {
+    let mut json_unused = false;
+    let mut items = |keys: &[&str]| -> Vec<Value> {
         let text_rows_now = rows(&text, keys);
         let json_name = data_file(kind).replace(".txt", ".json");
-        if let Some(Some(json)) = read(&json_name)
-            && let Ok(items) = serde_json::from_str::<Vec<Value>>(&json)
+        let json = read(&json_name);
+        if let Some(Some(json)) = &json
+            && let Ok(items) = serde_json::from_str::<Vec<Value>>(json)
             && rows(&text_rows(&items, keys), keys) == text_rows_now
         {
             return items;
         }
+        // Unreadable, damaged or stale: the user hears that details may be missing.
+        json_unused = json != Some(None);
         text_rows_now
             .into_iter()
             .map(|row| {
@@ -64,14 +73,15 @@ pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Op
             })
             .collect()
     };
-    Some(match kind {
+    let items = match kind {
         "contacts" => contacts(&items(&CONTACT_KEYS)),
         "calllog" => items(&CALL_KEYS),
         "calendar" => live_events(items(&EVENT_KEYS)),
         "sms" => items(&SMS_KEYS),
         "mms" => mms_items(&attachments(root, version), &text),
         _ => Vec::new(),
-    })
+    };
+    Some((items, json_unused))
 }
 
 /// True when the saved text of data file `name` has rows. Reads only the start of the file; a
@@ -995,20 +1005,20 @@ mod tests {
             ),
         ]);
         let root = dir.path();
-        let people = saved_items(root, None, "contacts").unwrap();
+        let people = saved_items(root, None, "contacts").unwrap().0;
         assert_eq!(people.len(), 1);
         assert_eq!(people[0]["name"], "Ann, Jr");
         assert_eq!(people[0]["rows"].as_array().unwrap().len(), 3);
         assert_eq!(
-            saved_items(root, None, "sms").unwrap(),
+            saved_items(root, None, "sms").unwrap().0,
             [json!({"address":"12","date":"5","type":"1","body":"two\nlines"})]
         );
         assert_eq!(
-            saved_items(root, None, "calllog").unwrap(),
+            saved_items(root, None, "calllog").unwrap().0,
             [json!({"number":"12","date":"5","duration":"3","type":"2"})]
         );
         assert_eq!(
-            saved_items(root, None, "calendar").unwrap()[0]["title"],
+            saved_items(root, None, "calendar").unwrap().0[0]["title"],
             "Dentist"
         );
         assert!(
@@ -1021,7 +1031,10 @@ mod tests {
     #[test]
     fn a_kind_the_backup_lacks_is_empty() {
         let dir = backup(&[]);
-        assert_eq!(saved_items(dir.path(), None, "sms"), Some(Vec::new()));
+        assert_eq!(
+            saved_items(dir.path(), None, "sms"),
+            Some((Vec::new(), false))
+        );
         assert!(!has_rows(dir.path(), "sms.txt"));
     }
 
@@ -1035,7 +1048,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            saved_items(dir.path(), None, "sms").unwrap()[0]["read"],
+            saved_items(dir.path(), None, "sms").unwrap().0[0]["read"],
             "1"
         );
     }
@@ -1053,11 +1066,12 @@ mod tests {
                 r#"[{"number":"111","date":"5","duration":"3","type":"2","new":"0"}]"#,
             ),
         ]);
-        let calls = saved_items(dir.path(), None, "calllog").unwrap();
+        let (calls, json_unused) = saved_items(dir.path(), None, "calllog").unwrap();
         assert_eq!(
             calls,
             [json!({"number":"222","date":"5","duration":"3","type":"2"})]
         );
+        assert!(json_unused);
     }
 
     const MMS: &str = "Row: 0 _id=4, date=100, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=10, mid=4, ct=application/smil, cl=smil.xml, text=<smil/>\nRow: 1 _id=11, mid=4, ct=text/plain, cl=text_0.txt, text=Look\nRow: 2 _id=12, mid=4, ct=image/jpeg, cl=a.jpg, text=NULL\nRow: 3 _id=13, mid=4, ct=image/jpeg, cl=b.jpg, text=NULL\n\nAddresses:\nRow: 0 msg_id=4, address=+911, type=137\nRow: 0 msg_id=4, address=insert-address-token, type=151\n";
@@ -1066,7 +1080,7 @@ mod tests {
     fn picture_messages_carry_their_people_and_saved_files() {
         let dir = backup(&[("mms.txt", MMS)]);
         fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
         assert_eq!(items.len(), 1);
         let m = &items[0];
         assert_eq!(
@@ -1110,7 +1124,7 @@ mod tests {
         fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
         fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
 
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
 
         assert_eq!(items[0]["parts"][2]["file"], "12_a.jpg");
     }
@@ -1123,7 +1137,7 @@ mod tests {
         ]);
         fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
 
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
 
         assert_eq!(items[0]["lost"], true);
     }
