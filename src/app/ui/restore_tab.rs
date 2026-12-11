@@ -1529,13 +1529,18 @@ impl App {
             PwStep::Lock => password::forget(&path),
             PwStep::Rekey | PwStep::NewRecovery => {
                 let root = path.clone();
-                // Until the key is made, the password dialog's buttons wait: a second click
-                // would make a second key and the first shown would stop working.
+                // Until the key is made, the password dialog stays with its buttons waiting: a
+                // second click would make a second key and the first shown would stop working,
+                // and the window must not look free while the key is on its way.
+                self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
                 self.ask_busy = true;
                 self.later(
                     move || password::make_recovery(&root),
                     |app, r| {
                         app.ask_busy = false;
+                        if matches!(app.ask, Some(Ask::Password(..))) {
+                            app.ask = None;
+                        }
                         match r.and_then(|r| r) {
                             Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
                             Err(e) => {
@@ -2098,6 +2103,11 @@ mod tests {
         app.password_step(dir.path().to_path_buf(), PwStep::Rekey);
 
         assert!(app.ask_busy);
+        // The dialog stays on screen while the key is made.
+        assert!(matches!(
+            app.ask,
+            Some(Ask::Password(_, PwStep::Menu { .. }))
+        ));
     }
 
     #[test]
