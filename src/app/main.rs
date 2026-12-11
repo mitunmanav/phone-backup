@@ -791,6 +791,37 @@ impl App {
     }
 }
 
+impl App {
+    /// True while any dialog is up, which Esc closes first.
+    fn dialog_open(&self) -> bool {
+        self.wifi_open
+            || self.picker.is_some()
+            || self.choosing
+            || self.ask.is_some()
+            || self.confirm.is_some()
+            || self.stop_tool
+            || self.confirm_key_close
+            || self.confirm_close
+    }
+
+    /// Esc leaves a page for the one it opened from, unless it closed a dialog in this frame
+    /// (`dialog_was_open`) or a dialog is still up.
+    fn esc_after_dialogs(&mut self, ctx: &egui::Context, dialog_was_open: bool) {
+        if dialog_was_open || self.dialog_open() || !ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            return;
+        }
+        match self.tab {
+            // Privacy and License open from Settings.
+            Tab::Privacy | Tab::License => self.go(Tab::Settings),
+            Tab::Help => self.go(self.help_from),
+            // With the search box focused, Esc only leaves the box.
+            Tab::Read if ctx.memory(|m| m.focused().is_none()) => self.go(Tab::Tools),
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.auto_zoom(ui.ctx());
@@ -827,6 +858,8 @@ impl eframe::App for App {
             self.on_tool(done);
         }
 
+        // Esc that closes a dialog must not also leave the page under it.
+        let dialog_was_open = self.dialog_open();
         self.closing_window(ui.ctx());
         let t = tokens(ui.visuals().dark_mode);
         if self.wifi_open {
@@ -843,21 +876,7 @@ impl eframe::App for App {
         // After the recovery key dialog, so this question shows on top of it.
         self.key_close_question(ui.ctx());
 
-        // Esc leaves Privacy and License for Settings, where they open from.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            match self.tab {
-                Tab::Privacy | Tab::License => self.go(Tab::Settings),
-                Tab::Help => self.go(self.help_from),
-                _ => {}
-            }
-        }
-        // With the search box focused, Esc only leaves the box.
-        if self.tab == Tab::Read
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && ui.ctx().memory(|m| m.focused().is_none())
-        {
-            self.go(Tab::Tools);
-        }
+        self.esc_after_dialogs(ui.ctx(), dialog_was_open);
         // A side rail when there is room, a strip across the top when not, nothing on the intro.
         let full = ui.max_rect();
         let main = if self.intro.is_some() {

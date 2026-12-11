@@ -494,6 +494,41 @@ mod tests {
         )
     }
 
+    /// One frame in which Esc is pressed, with the page's Esc handled after the dialogs.
+    fn esc_frame(app: &mut App, dialog_was_open: bool) {
+        let ctx = app.ctx.clone();
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![esc],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.esc_after_dialogs(ui.ctx(), dialog_was_open));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn esc_that_closes_a_dialog_leaves_the_page_where_it_is() {
+        let mut app = app();
+        app.tab = Tab::Privacy;
+        esc_frame(&mut app, true);
+        assert!(app.tab == Tab::Privacy);
+
+        app.stop_tool = true;
+        assert!(app.dialog_open());
+        esc_frame(&mut app, false);
+        assert!(app.tab == Tab::Privacy);
+
+        app.stop_tool = false;
+        esc_frame(&mut app, false);
+        assert!(app.tab == Tab::Settings);
+    }
+
     #[test]
     fn a_tool_number_too_big_shows_the_last_tool() {
         let mut app = app();
