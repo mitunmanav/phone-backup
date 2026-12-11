@@ -146,6 +146,8 @@ fn time_left_guess(
     });
     bytes
         .or(file_fraction)
+        // More done than counted at the start (files that grew) is all done, not a negative wait.
+        .map(|f| f.min(1.0))
         .filter(|f| *f > 0.0 && spent > 5.0)
         .map(|f| time_left((spent * (1.0 - f) / f) as u64))
 }
@@ -1757,6 +1759,11 @@ mod tests {
     fn time_left_waits_for_a_real_guess() {
         // No guess at fraction 0, by files or by bytes, and none in the first five seconds.
         assert_eq!(time_left_guess(None, Some(0.0), 60.0), None);
+        // Files that grew while copied can count past the total: that is done, not negative.
+        assert_eq!(
+            time_left_guess(Some(([3_000; 6], [2_000; 6])), None, 60.0).as_deref(),
+            Some("less than a minute left")
+        );
         assert_eq!(
             time_left_guess(Some(([0; 6], [2_000; 6])), None, 60.0),
             None

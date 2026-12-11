@@ -343,6 +343,8 @@ struct App {
     free: Option<(PathBuf, Option<u64>, Instant)>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
+    /// True once this job's progress started its clock; a later status line does not restart it.
+    timed: bool,
     /// When Pause was pressed, while the job is paused.
     paused_at: Option<Instant>,
     result: Option<Result<Vec<Summary>, String>>,
@@ -704,6 +706,7 @@ impl App {
             tiles: None,
             free: None,
             progress_from: Instant::now(),
+            timed: false,
             paused_at: None,
             result: None,
             pair_addr: prefs.pair_addr,

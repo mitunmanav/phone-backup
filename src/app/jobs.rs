@@ -142,6 +142,8 @@ impl App {
         self.status = "Starting…".into();
         self.now.clear();
         self.fraction = None;
+        self.progress_from = Instant::now();
+        self.timed = false;
         self.tiles = None;
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.

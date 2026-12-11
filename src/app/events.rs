@@ -86,8 +86,11 @@ impl App {
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
                 self.status = line;
-                if fraction.is_some() && self.fraction.is_none() {
+                // The clock starts at the job's first counted progress, once: a status line
+                // between two counts must not start the time left over.
+                if fraction.is_some() && !self.timed {
                     self.progress_from = Instant::now();
+                    self.timed = true;
                 }
                 self.fraction = fraction;
             }
@@ -497,6 +500,29 @@ mod tests {
         ));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.export_msg.is_none());
+    }
+
+    #[test]
+    fn a_status_line_mid_job_does_not_start_the_time_left_over() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let progress = |done| Msg::Progress {
+            done,
+            total: 10,
+            now: String::new(),
+        };
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(1)));
+        app.progress_from -= Duration::from_secs(60);
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Status("Reading the phone's list…".into()),
+        ));
+        app.on_event(Event::Msg(id, progress(2)));
+
+        assert!(app.progress_from.elapsed() >= Duration::from_secs(60));
+        app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]
