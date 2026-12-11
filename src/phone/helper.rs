@@ -434,6 +434,20 @@ impl Helper {
     }
 }
 
+impl Drop for Helper {
+    /// Says bye, so the helper ends at once. Without it, a helper left on the phone as its
+    /// messages app keeps waiting ten minutes for this connection to go quiet before it stops.
+    /// The answer is not waited for.
+    fn drop(&mut self) {
+        let conn = self.conn.get_mut();
+        if conn.broken {
+            return;
+        }
+        let _ = conn.writer.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = conn.send(&format!(r#"{{"id":"{}","op":"bye"}}"#, next_id("bye")));
+    }
+}
+
 /// What to tell the user when the phone refused to install the helper, from adb's words.
 fn install_error(said: &str) -> String {
     if said.contains("UPDATE_INCOMPATIBLE") || said.contains("VERSION_DOWNGRADE") {
@@ -1158,6 +1172,20 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_closed_by_this_app_hears_bye() {
+        let (conn, server) = silent();
+        drop(Helper {
+            conn: RefCell::new(conn),
+            installed: None,
+        });
+
+        let (phone, _) = server.accept().unwrap();
+        let mut said = String::new();
+        BufReader::new(phone).read_line(&mut said).unwrap();
+        assert!(said.contains(r#""op":"bye""#), "{said}");
+    }
+
+    #[test]
     fn an_error_answer_to_an_insert_is_its_failure() {
         let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"unknown_kind\"}\n"]);
         let id = next_id("insert");
@@ -1552,12 +1580,16 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
             let (token, proof) = (token(), token());
-            let Helper { conn, installed } = start_with(&serial, &token, &proof, &|_| {}).unwrap();
-            let installed = installed.expect("start_with installs the helper");
+            let mut helper = start_with(&serial, &token, &proof, &|_| {}).unwrap();
+            let installed = helper
+                .installed
+                .take()
+                .expect("start_with installs the helper");
             let port = installed.port;
             assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
-            // The helper serves one connection at a time.
-            drop(conn);
+            // The helper serves one connection at a time. Closed without a bye, it stays up.
+            helper.conn.get_mut().broken = true;
+            drop(helper);
             let connect = || {
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
                 socket
