@@ -2,7 +2,7 @@
 
 use crate::backup::{
     CHECKSUMS, Job, Pick, RESTORE_REPORT, app_folder_denied, load_renamed, load_sums, phone_sums,
-    rel, report_lost, save_report, sha256,
+    rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{LOCKED, Msg, hold, stopped};
@@ -1382,7 +1382,7 @@ pub fn restore_version(
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
-    restore_in(
+    let (mut said, failed) = restore_in(
         (device, phone),
         folder,
         pick,
@@ -1391,7 +1391,12 @@ pub fn restore_version(
         false,
         check,
         report,
-    )
+    )?;
+    // Only a restore to the phone itself: a transfer never hands one phone's ID to another.
+    if !check && let Some(line) = tag::give_back(device, phone, folder) {
+        said = format!("{said}\n{line}");
+    }
+    Ok((said, failed))
 }
 
 /// `restore` for phone (device, name); with `apps_too`, `only` limits the apps as well as the

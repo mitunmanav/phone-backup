@@ -27,7 +27,7 @@ pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
-pub use tag::{NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
+pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use {

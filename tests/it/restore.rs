@@ -2,9 +2,9 @@
 //! goes to a phone: protected backups, unfinished copies and links together.
 
 use crate::common::{
-    FakePhone, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
+    FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
 };
-use phone_backup::backup::{Pick, adb_backup, update_sums};
+use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, protect, set_password};
@@ -1203,4 +1203,56 @@ fn a_phone_that_does_not_answer_gets_no_airplane_mode_and_no_mark() {
 
     assert_eq!(said, Ok(("done".into(), 0)));
     assert!(!marked(marks.path(), phone.serial()));
+}
+
+#[test]
+fn a_reset_phone_gets_its_id_back_from_a_restore_and_backs_up_into_its_folder_again() {
+    let dest = folder();
+    let (phone, root) = backed_up(dest.path());
+    let id = phone.file(ID_FILE).expect("the ID file");
+    // A factory reset takes the ID file and gives a new Android ID.
+    phone.remove(ID_FILE);
+    phone.set_android_id("b2");
+
+    let (said, _) = restore_version(
+        &phone,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(phone.file(ID_FILE), Some(id));
+    assert!(said.contains(ID_PUT_BACK), "{said}");
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+    assert_eq!(s.root, root);
+}
+
+#[test]
+fn a_restore_gives_no_id_where_two_phones_share_the_serial_number() {
+    let dest = folder();
+    let (phone, root) = backed_up(dest.path());
+    put(
+        &dest.path().join("Pixel_FAKE0001_2"),
+        &[("files/x.txt", "x")],
+    );
+    phone.remove(ID_FILE);
+
+    restore_version(
+        &phone,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(phone.file(ID_FILE), None);
 }

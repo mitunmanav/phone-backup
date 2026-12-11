@@ -5,8 +5,11 @@
 //! backups apart.
 
 use crate::backup::adb::PHONE_ID;
+use crate::backup::adb::backup_folder;
+use crate::backup::mtp::shared_serial;
 use crate::disk::write_whole;
 use crate::password::crypt;
+use crate::phone::Device;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -213,6 +216,34 @@ pub(crate) fn choose(
         }
     }
     unreachable!("1.. never ends")
+}
+
+/// What a restore tells the user when it has put the backup's ID back on the phone.
+pub const ID_PUT_BACK: &str = "Phone Backup put its small ID file back on the phone, so its next backups go on in this backup's folder.";
+
+/// After a restore of the backup in `root` to `phone`, of model `model`: puts the backup's ID
+/// back on the phone when the phone holds none and the backup is its own, as after a factory
+/// reset. The backup is its own only when its folder is named after this phone's model and
+/// serial number, that serial number is not one many phones share, and no second folder beside
+/// it shows another phone giving it too. Says so when it did.
+pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<&'static str> {
+    let name = backup_folder(phone, model).ok()?;
+    if shared_serial(&phone.id()) {
+        return None;
+    }
+    let dest = root.parent()?;
+    if root.file_name()? != name.as_str() || dest.join(format!("{name}_2")).exists() {
+        return None;
+    }
+    if phone.tag().ok()?.is_some() {
+        return None;
+    }
+    let (tag, held_model) = tag_of(root).ok()??;
+    if !same_model(&held_model, model) {
+        return None;
+    }
+    phone.put_tag(&tag).ok()?;
+    Some(ID_PUT_BACK)
 }
 
 /// Saves the ID `tag` and the phone's `model` in its backup folder `root`, unless it holds an

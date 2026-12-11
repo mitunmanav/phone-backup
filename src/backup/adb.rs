@@ -389,7 +389,7 @@ pub const PHONE_ID: &str = "phone-id.txt";
 
 /// The name of the phone's backup folder: model and serial number. Over Wi-Fi the adb serial is
 /// an address that changes, so it never stands in for the phone's own serial number.
-fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
+pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
     let id = phone.id();
     if id == phone.serial() && is_wifi(phone.serial()) {
         return Err(NO_SERIAL.into());
