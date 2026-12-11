@@ -3,6 +3,7 @@ package org.phonebackup.companion
 import android.Manifest
 import android.app.Activity
 import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -40,16 +41,26 @@ class MainActivity : Activity() {
             }
         })
         if (smsRole) {
-            // A screen opened again (such as on turning the phone) is still the same request.
-            if (savedInstanceState != null) return
+            // A screen opened again (such as on turning the phone, or after Android closed the
+            // helper while the phone asked) is still the same request.
+            if (savedInstanceState != null) {
+                asking = savedInstanceState.getString("asking") ?: asking
+                return
+            }
             asking = intent?.getStringExtra("ask") ?: ""
             val ask = if (Build.VERSION.SDK_INT >= 29) {
                 getSystemService(RoleManager::class.java).createRequestRoleIntent(RoleManager.ROLE_SMS)
             } else {
                 Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
             }
-            @Suppress("DEPRECATION")
-            startActivityForResult(ask, 2)
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(ask, 2)
+            } catch (_: ActivityNotFoundException) {
+                // Some tablets have no screen for choosing the messages app: say no at once.
+                if (asking.isNotEmpty()) answer = "$asking:denied"
+                finish()
+            }
             return
         }
         requestPermissions(
@@ -60,6 +71,11 @@ class MainActivity : Activity() {
             ),
             1,
         )
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("asking", asking)
     }
 
     @Deprecated("Deprecated in Java")
