@@ -86,11 +86,20 @@ jobs:
           COMPANION_KEYSTORE_BASE64: ${{ secrets.COMPANION_KEYSTORE_BASE64 }}
           COMPANION_KEY_PASSWORD: ${{ secrets.COMPANION_KEY_PASSWORD }}
         run: |
+          # Without the key the helper would be signed with a throwaway one, and phones could
+          # not update it from the released version.
+          if (-not $env:COMPANION_KEYSTORE_BASE64 -or -not $env:COMPANION_KEY_PASSWORD) {
+            throw 'The release key for the phone helper is missing from the secrets of this repository.'
+          }
           $env:COMPANION_KEYSTORE = "$env:RUNNER_TEMP\companion.p12"
-          [IO.File]::WriteAllBytes($env:COMPANION_KEYSTORE, [Convert]::FromBase64String($env:COMPANION_KEYSTORE_BASE64))
-          companion\gradlew.bat -p companion assembleRelease
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item $env:COMPANION_KEYSTORE
+          try {
+            [IO.File]::WriteAllBytes($env:COMPANION_KEYSTORE, [Convert]::FromBase64String($env:COMPANION_KEYSTORE_BASE64))
+            companion\gradlew.bat -p companion assembleRelease
+            if ($LASTEXITCODE -ne 0) { throw "Gradle failed (exit code $LASTEXITCODE)." }
+          } finally {
+            # Gone whether or not the build worked.
+            Remove-Item $env:COMPANION_KEYSTORE -ErrorAction SilentlyContinue
+          }
 
       - name: Check, test and build
         if: steps.version.outputs.new == 'true'
