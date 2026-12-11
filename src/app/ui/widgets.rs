@@ -856,6 +856,17 @@ pub(crate) fn dialog(
 /// A dialog that asks before doing something: a title, a body that scrolls when the window is
 /// short, the button that does it (first, as on Windows) and the safe answer `no`. Some(true) for
 /// the button, Some(false) for `no`, Esc or a click outside; None while it stays open.
+/// A dialog's text box `r`: the cursor starts in it while nothing else has focus, so Tab can
+/// still move on to the buttons. True when Enter was pressed in it, which answers the dialog as
+/// its main button does.
+pub(crate) fn typed_in(ui: &egui::Ui, r: &egui::Response) -> bool {
+    let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if !entered && ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    entered
+}
+
 pub(crate) fn confirm(
     ctx: &egui::Context,
     title: &str,
@@ -996,7 +1007,55 @@ pub(crate) fn time_left(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left};
+    use super::{
+        cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left, typed_in,
+    };
+    use crate::egui;
+
+    /// One frame of a dialog with a text box and a button, given `keys`: whether Enter was
+    /// pressed in the box, and whether the box then has the cursor.
+    fn dialog_frame(ctx: &egui::Context, keys: &[egui::Key]) -> (bool, bool) {
+        let events = keys
+            .iter()
+            .flat_map(|&key| {
+                [true, false].map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+            })
+            .collect();
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut text = String::from("Pixel");
+        let mut out = (false, false);
+        let mut drawn = ctx.run_ui(input, |ui| {
+            let r = ui.text_edit_singleline(&mut text);
+            out = (typed_in(ui, &r), r.has_focus());
+            let _ = ui.button("Rename");
+        });
+        drawn.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn a_dialogs_text_box_takes_the_cursor_lets_tab_leave_and_takes_enter() {
+        let ctx = egui::Context::default();
+        let _ = dialog_frame(&ctx, &[]);
+        assert_eq!(dialog_frame(&ctx, &[]), (false, true));
+        // Tab moves on to the button, and the box does not take the cursor back.
+        let _ = dialog_frame(&ctx, &[egui::Key::Tab]);
+        assert_eq!(dialog_frame(&ctx, &[]), (false, false));
+
+        let ctx = egui::Context::default();
+        let _ = dialog_frame(&ctx, &[]);
+        let _ = dialog_frame(&ctx, &[]);
+        assert!(dialog_frame(&ctx, &[egui::Key::Enter]).0);
+    }
 
     /// Ten units a letter, as a fixed-width font would measure it.
     fn letters(s: &str) -> f32 {

@@ -1081,9 +1081,10 @@ impl App {
                 )
             }
             Ask::Rename(_, name, err) => {
+                let mut entered = false;
                 confirm(ctx, "Rename backup", "Rename", "Cancel", true, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    r.request_focus();
+                    entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
@@ -1091,6 +1092,7 @@ impl App {
                         "The next backup of this phone starts a new folder with its usual name.",
                     ));
                 })
+                .or(entered.then_some(true))
             }
             Ask::Unlock(path, password, err, _, recovery, can_recover) => {
                 let (name, _) = label_of(path);
@@ -1101,6 +1103,7 @@ impl App {
                     format!("Password for {name}")
                 };
                 let can_recover = *can_recover;
+                let mut entered = false;
                 confirm(ctx, &title, "Unlock", "Cancel", ready, |ui| {
                     ui.label(if *recovery {
                         "Type the recovery key you kept when the password was set."
@@ -1110,7 +1113,8 @@ impl App {
                     let edit = egui::TextEdit::singleline(&mut **password)
                         .password(!*recovery)
                         .desired_width(f32::INFINITY);
-                    ui.add_enabled(!busy, edit).request_focus();
+                    let r = ui.add_enabled(!busy, edit);
+                    entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
@@ -1130,6 +1134,7 @@ impl App {
                     }
                     ui.label(muted("It stays unlocked until you close Phone Backup."));
                 })
+                .or((entered && ready).then_some(true))
             }
             Ask::Password(path, step) => {
                 let (name, _) = label_of(path);
@@ -1175,6 +1180,7 @@ impl App {
             }
             Ask::OpenArchive(_, pw) => {
                 let ready = !pw.is_empty();
+                let mut entered = false;
                 confirm(
                     ctx,
                     "Password for this archive",
@@ -1185,10 +1191,12 @@ impl App {
                         let edit = egui::TextEdit::singleline(&mut **pw)
                             .password(true)
                             .desired_width(f32::INFINITY);
-                        ui.add(edit).request_focus();
+                        let r = ui.add(edit);
+                        entered = typed_in(ui, &r);
                         ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
                     },
                 )
+                .or((entered && ready).then_some(true))
             }
             Ask::History(path, runs, pick) => {
                 let (name, _) = label_of(path);
