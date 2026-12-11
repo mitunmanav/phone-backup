@@ -185,9 +185,16 @@ fn read_cache() -> std::sync::MutexGuard<'static, Option<Cache>> {
     READ.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The cache's key for a backup folder: one for every spelling of it, so a change saved
+/// through one spelling is seen through the others.
+fn cache_key(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
 fn forget_read(root: &Path) {
+    let key = cache_key(root);
     if let Some(cache) = read_cache().as_mut() {
-        cache.remove(root);
+        cache.remove(&key);
     }
 }
 
@@ -206,19 +213,21 @@ fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, String> {
     let stamp = fs::metadata(&main)
         .ok()
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let key = stamp.map(|_| cache_key(root));
     if cached
         && let Some((len, time)) = stamp
-        && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(root))
+        && let Some(key) = &key
+        && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(key))
         && (*l, *t) == (len, time)
     {
         return Ok(Some(lock.clone()));
     }
     match read_lock(&main) {
         Ok(Some(lock)) => {
-            if let Some((len, time)) = stamp {
+            if let (Some((len, time)), Some(key)) = (stamp, key) {
                 read_cache()
                     .get_or_insert_default()
-                    .insert(root.to_path_buf(), (len, time, lock.clone()));
+                    .insert(key, (len, time, lock.clone()));
             }
             Ok(Some(lock))
         }
@@ -867,6 +876,28 @@ mod tests {
             fs::read(root.join(LOCK_COPY)).unwrap()
         );
         assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_change_is_seen_through_another_spelling_of_the_folder() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let other = root.join("d").join("..");
+        let before = lock_of(&other).unwrap().unwrap();
+        let time = fs::metadata(root.join(LOCK)).unwrap().modified().unwrap();
+
+        change_password(root, "pw2").unwrap();
+        // The same size and time: only the cache can tell.
+        fs::File::options()
+            .write(true)
+            .open(root.join(LOCK))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+
+        assert_ne!(lock_of(&other).unwrap().unwrap().salt, before.salt);
     }
 
     #[test]
