@@ -691,7 +691,8 @@ fn take_sms_role(
 /// If the helper is the phone's messages app (this job made it so, or an earlier restore that
 /// was cut short left it so), opens the phone's default apps screen and waits for the user to
 /// choose another one again, even after a Stop. If they do not, the helper stays on the phone,
-/// since removing the messages app leaves some phones with none, and the returned note says so.
+/// since removing the messages app leaves some phones with none, and the returned note says so;
+/// `HOLDS_MESSAGES_ROLE` then stays set, so closing the window still says it.
 fn give_back_sms_role(
     helper: &mut Helper,
     phone: &str,
@@ -699,7 +700,7 @@ fn give_back_sms_role(
     report: &dyn Fn(Msg),
 ) -> Option<String> {
     let note = hand_back_sms_role(helper, phone, previous, report);
-    helper::HOLDS_MESSAGES_ROLE.store(false, Ordering::Relaxed);
+    helper::HOLDS_MESSAGES_ROLE.store(note.is_some(), Ordering::Relaxed);
     note
 }
 
@@ -767,6 +768,38 @@ mod tests {
             line("Contacts", 5, 0, 0, 0, Said::Done),
             "Contacts: added 0 of 5. 5 were already on the phone."
         );
+    }
+
+    /// A helper on this computer that proves itself, says it is still the messages app once,
+    /// then closes, as a phone that stopped answering does.
+    fn helper_that_stays_default() -> Helper {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (phone, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(phone.try_clone().unwrap());
+            let mut phone = phone;
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            writeln!(phone, r#"{{"id":1,"ok":true,"proto":1,"proof":"p"}}"#).unwrap();
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            let id = serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].clone();
+            writeln!(phone, r#"{{"id":{id},"ok":true,"default":true,"name":""}}"#).unwrap();
+        });
+        Helper::connect(port, "t", "p").unwrap()
+    }
+
+    #[test]
+    fn a_helper_left_as_the_messages_app_is_still_flagged() {
+        let mut helper = helper_that_stays_default();
+        let previous = Previous::App("Messages".into());
+
+        let note = give_back_sms_role(&mut helper, "Pixel", &previous, &|_| {});
+
+        assert!(note.is_some_and(|n| n.contains("still the messages app")));
+        assert!(helper::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed));
     }
 
     #[test]
