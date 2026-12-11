@@ -31,6 +31,16 @@ pub fn transfer_check(
     pick: Pick,
     report: &dyn Fn(Msg),
 ) -> (Option<RunFiles>, Result<String, String>) {
+    // Before the backup, which can take hours: without the new phone it is wasted.
+    if !to.0.connected() {
+        return (
+            None,
+            Err(format!(
+                "{} is not connected. Plug it in, then check the transfer again.",
+                to.1
+            )),
+        );
+    }
     let (s, ran) = match adb_backup_run(from.0, from.1, dest, pick.clone(), report) {
         Ok(s) => s,
         Err(e) => return (None, Err(format!("Backing up {}: {e}", from.1))),

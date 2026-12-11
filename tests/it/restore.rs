@@ -779,6 +779,27 @@ fn sealing_a_checked_backup_makes_the_transfer_ask_for_a_new_check() {
     assert!(new.pushed().is_empty());
 }
 
+#[test]
+fn a_transfer_to_an_unplugged_phone_backs_up_nothing() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::new();
+    new.unplug();
+
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+
+    assert!(made.is_none(), "{checked:?}");
+    assert!(checked.unwrap_err().contains("New"));
+    assert_eq!(old.pulls(), 0);
+}
+
 /// A phone with a contact, two calls, a single and a weekly event, two texts and a picture
 /// message, backed up with everything but apps into `dest`; and the backup folder.
 fn personal_backed_up(dest: &std::path::Path) -> (FakePhone, std::path::PathBuf) {
