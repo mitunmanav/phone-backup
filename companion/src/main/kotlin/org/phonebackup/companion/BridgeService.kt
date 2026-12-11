@@ -134,7 +134,14 @@ class BridgeService : Service() {
         socket.soTimeout = HELLO_MS
         val reader = socket.getInputStream().bufferedReader()
         val writer = socket.getOutputStream().bufferedWriter()
-        val first = parse(reader.readLimitedLine()) ?: return true
+        // A connection that says nothing in time, or drops before hello, is closed on its own;
+        // the helper keeps listening for the PC.
+        val line = try {
+            reader.readLimitedLine()
+        } catch (_: IOException) {
+            return true
+        }
+        val first = parse(line) ?: return true
         val id = first.opt("id")
         if (first.optString("op") != "hello" || !tokenMatches(first.optString("token"))) {
             writer.send(JSONObject().put("id", id).put("ok", false).put("error", "bad_token"))
