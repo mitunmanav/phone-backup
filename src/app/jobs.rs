@@ -162,11 +162,19 @@ impl App {
         let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), self.job_id);
         thread::spawn(move || {
             job::keep_awake(true);
-            let report = |m: Msg| {
+            let paced = std::sync::Mutex::new(Paced::default());
+            let send = |m: Msg| {
                 let _ = tx.send(Event::Msg(id, m));
                 ctx.request_repaint();
             };
+            let report = |m: Msg| {
+                let out = paced.lock().map(|mut p| p.pass(m, Instant::now()));
+                out.into_iter().flatten().for_each(send);
+            };
             let end = caught(|| work(&report)).unwrap_or_else(fail);
+            if let Some(held) = paced.lock().ok().and_then(|mut p| p.held.take()) {
+                send(held);
+            }
             job::keep_awake(false);
             // A stop or pause left on would cut short the size checks that run between jobs.
             job::STOP.store(false, Ordering::Relaxed);
@@ -607,6 +615,35 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// The shortest time between two counts of files passed on to the window.
+const PROGRESS_GAP: Duration = Duration::from_millis(100);
+
+/// Passes on at most one count of files every `PROGRESS_GAP`: a backup of small files can count
+/// thousands a second, and each count would wake the window. The newest count held back goes
+/// out before the next other message, so the window never sees them out of order.
+#[derive(Default)]
+struct Paced {
+    sent: Option<Instant>,
+    held: Option<Msg>,
+}
+
+impl Paced {
+    /// The messages to send now for `m`, which came at `now`.
+    fn pass(&mut self, m: Msg, now: Instant) -> Vec<Msg> {
+        let Msg::Progress { done, total, .. } = &m else {
+            return self.held.take().into_iter().chain([m]).collect();
+        };
+        let last = done >= total;
+        if !last && self.sent.is_some_and(|t| now < t + PROGRESS_GAP) {
+            self.held = Some(m);
+            return Vec::new();
+        }
+        self.sent = Some(now);
+        self.held = None;
+        vec![m]
+    }
+}
+
 /// One look for phones, by `look`, every 2 seconds: what it found when that differs from `last`.
 /// While `busy` a job uses the phone, and may change what the list shows, such as the battery,
 /// so nothing is looked at and the next look is sent whatever it finds. A look that fails inside
@@ -633,6 +670,41 @@ pub(crate) fn new_look<T: PartialEq + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file counts among `out`.
+    fn counts(out: &[Msg]) -> Vec<usize> {
+        out.iter()
+            .map(|m| match m {
+                Msg::Progress { done, .. } => *done,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn counts_of_files_reach_the_window_a_few_times_a_second() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let count = |done| Msg::Progress {
+            done,
+            total: 100,
+            now: String::new(),
+        };
+
+        assert_eq!(counts(&paced.pass(count(1), at(0))), [1]);
+        assert!(counts(&paced.pass(count(2), at(30))).is_empty());
+        assert!(counts(&paced.pass(count(3), at(60))).is_empty());
+        assert_eq!(counts(&paced.pass(count(4), at(110))), [4]);
+        assert!(counts(&paced.pass(count(5), at(120))).is_empty());
+        // A status line comes after the count held back, never before it.
+        let out = paced.pass(Msg::Status("Checking…".into()), at(130));
+        assert_eq!(counts(&out), [5, 0]);
+        assert!(counts(&paced.pass(count(99), at(140))).is_empty());
+        // The last count always goes, at once.
+        assert_eq!(counts(&paced.pass(count(100), at(150))), [100]);
+        assert!(paced.held.is_none());
+    }
 
     #[test]
     fn looking_for_phones_goes_on_after_a_look_fails() {
