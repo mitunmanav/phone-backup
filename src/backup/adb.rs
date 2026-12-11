@@ -297,15 +297,27 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
         return Err(NOT_MEASURED.into());
     }
     for (remote_root, _) in found {
-        let list = parse_listing(&ask(&listing_command(&remote_root))).ok_or(NOT_MEASURED)?;
-        files.extend(
-            list.rows.into_iter().filter_map(|(size, _, path)| {
-                Some((under(&path, &remote_root)?.to_string(), size))
-            }),
-        );
+        files.extend(measured(
+            &ask(&listing_command(&remote_root)),
+            &remote_root,
+        )?);
     }
     let apps = parse_apps(&ask(APPS)).ok_or(NOT_MEASURED)?;
     Ok((files, apps.0.iter().map(|a| a.0).sum()))
+}
+
+/// The files of one storage's listing, as (path inside it, size). A listing the phone did not
+/// finish, or finished with a folder it could not read, would give too small a size, so it is
+/// an error.
+fn measured(printed: &str, remote_root: &str) -> Result<Vec<(String, u64)>, String> {
+    let list = parse_listing(printed)
+        .filter(|l| l.complete)
+        .ok_or(NOT_MEASURED)?;
+    Ok(list
+        .rows
+        .into_iter()
+        .filter_map(|(size, _, path)| Some((under(&path, remote_root)?.to_string(), size)))
+        .collect())
 }
 
 const NOT_PULLED: &str =
@@ -333,7 +345,7 @@ pub fn pull_one(
         .into_iter()
         .map(|(root, _)| format!("{root}/{rel}"))
         .collect();
-    pull_from_first(&remotes, to, stop, |remote| {
+    pull_from_first(&remotes, to, stop, STALL, |remote| {
         unattended(adb().args(["-s", serial, "pull", "-a", remote]).arg(to)).spawn()
     })
 }
@@ -347,23 +359,37 @@ fn unattended(c: &mut std::process::Command) -> &mut std::process::Command {
         .stderr(Stdio::null())
 }
 
+/// How long a copy from the phone may go without one more byte coming before it is given up:
+/// the phone was unplugged or stopped answering.
+const STALL: Duration = Duration::from_secs(60);
+
 /// Runs the copy `start` makes of each of `remotes` in turn until one brings the file `to`,
-/// watching `stop` meanwhile.
+/// watching `stop` meanwhile. A copy that brings nothing more for `stall` is ended.
 fn pull_from_first(
     remotes: &[String],
     to: &Path,
     stop: &std::sync::atomic::AtomicBool,
+    stall: Duration,
     start: impl Fn(&str) -> std::io::Result<std::process::Child>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    // Ends the copy and removes what came of it.
+    let end = |copy: &mut std::process::Child| {
+        let _ = copy.kill();
+        let _ = copy.wait();
+        let _ = fs::remove_file(to);
+    };
     for remote in remotes {
         let mut copy = start(remote).map_err(|e| format!("adb could not start: {e}"))?;
+        let mut came = (None, std::time::Instant::now());
         loop {
             if stop.load(Ordering::Relaxed) {
-                let _ = copy.kill();
-                let _ = copy.wait();
-                let _ = fs::remove_file(to);
+                end(&mut copy);
                 return Err(STOPPED.into());
+            }
+            let size = fs::metadata(to).ok().map(|m| m.len());
+            if size != came.0 {
+                came = (size, std::time::Instant::now());
             }
             match copy.try_wait() {
                 Ok(Some(ended)) if ended.success() && to.is_file() => return Ok(()),
@@ -372,8 +398,15 @@ fn pull_from_first(
                     let _ = fs::remove_file(to);
                     break;
                 }
+                Ok(None) if came.1.elapsed() >= stall => {
+                    end(&mut copy);
+                    return Err(NOT_PULLED.into());
+                }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    end(&mut copy);
+                    return Err(e.to_string());
+                }
             }
         }
     }
@@ -1436,6 +1469,29 @@ mod tests {
     }
 
     #[test]
+    fn sizes_come_only_from_a_listing_the_phone_finished() {
+        let whole = "5 1700000000 /sdcard/a.jpg\n7 1700000000 /sdcard/DCIM/b.jpg\n__pb_end=0\n";
+        let part =
+            "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Private': Permission denied\n__pb_end=1\n";
+
+        assert_eq!(
+            measured(&printed(whole, ""), "/sdcard"),
+            Ok(vec![
+                ("a.jpg".to_string(), 5),
+                ("DCIM/b.jpg".to_string(), 7)
+            ])
+        );
+        assert_eq!(
+            measured(&printed(part, ""), "/sdcard"),
+            Err(NOT_MEASURED.into())
+        );
+        assert_eq!(
+            measured("5 1700000000 /sdcard/a.jpg\n", "/sdcard"),
+            Err(NOT_MEASURED.into())
+        );
+    }
+
+    #[test]
     fn a_denied_normal_folder_makes_the_listing_incomplete() {
         let out =
             "5 1700000000 /sdcard/a.jpg\nfind: '/sdcard/Private': Permission denied\n__pb_end=1\n";
@@ -1499,7 +1555,7 @@ mod tests {
         ];
         let stop = std::sync::atomic::AtomicBool::new(false);
 
-        let r = pull_from_first(&remotes, &to, &stop, |remote| {
+        let r = pull_from_first(&remotes, &to, &stop, STALL, |remote| {
             if remote.starts_with("/sdcard") {
                 cmd("exit 1")
             } else {
@@ -1519,7 +1575,7 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
 
         // Half a file came, then the copy failed.
-        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, STALL, |_| {
             cmd(&format!("echo half> \"{}\" & exit 1", to.display()))
         });
 
@@ -1536,12 +1592,39 @@ mod tests {
         let started = std::time::Instant::now();
 
         // A copy that would take half a minute.
-        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, STALL, |_| {
             fs::write(&to, "part").unwrap();
             cmd("ping -n 30 127.0.0.1")
         });
 
         assert_eq!(r, Err(STOPPED.to_string()));
+        assert!(!to.exists());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_phone_copy_that_brings_nothing_more_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+
+        // Part of the file came, then the phone stopped answering.
+        let r = pull_from_first(
+            &["/sdcard/clip.mp4".into()],
+            &to,
+            &stop,
+            Duration::from_secs(1),
+            |_| {
+                fs::write(&to, "part").unwrap();
+                #[cfg(windows)]
+                return cmd("ping -n 30 127.0.0.1");
+                #[cfg(not(windows))]
+                return std::process::Command::new("sleep").arg("30").spawn();
+            },
+        );
+
+        assert_eq!(r, Err(NOT_PULLED.to_string()));
         assert!(!to.exists());
         assert!(started.elapsed() < Duration::from_secs(10));
     }
