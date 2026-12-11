@@ -285,11 +285,7 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
-    if let (Some(w), Some(h)) = (d.width(), d.height())
-        && too_many_pixels(w, h)
-    {
-        return Err(TOO_LARGE.into());
-    }
+    header_size_ok(d.width(), d.height())?;
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
         return Err("no size".into());
@@ -308,6 +304,16 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
     // The decoder has already turned the picture upright.
     encode_jpg(&rgb, d.exif_data().map(|e| upright(e.clone())))
+}
+
+/// A picture's size from its header, before any pixels are made: one over [`MAX_PIXELS`], or
+/// with no size to check, is refused, since its pixels could fill the memory.
+fn header_size_ok(w: Option<usize>, h: Option<usize>) -> Result<(), String> {
+    match (w, h) {
+        (Some(w), Some(h)) if too_many_pixels(w, h) => Err(TOO_LARGE.into()),
+        (Some(_), Some(_)) => Ok(()),
+        _ => Err("no size".into()),
+    }
 }
 
 /// True when a picture of `w` by `h` pixels is over [`MAX_PIXELS`].
@@ -597,6 +603,18 @@ mod tests {
                 .join("bad.jpg")
                 .exists()
         );
+    }
+
+    #[test]
+    fn a_photo_whose_header_gives_no_size_is_not_decoded() {
+        assert_eq!(header_size_ok(Some(8_064), Some(6_048)), Ok(()));
+        assert_eq!(
+            header_size_ok(Some(20_000), Some(20_000)),
+            Err(TOO_LARGE.into())
+        );
+        assert_eq!(header_size_ok(None, Some(10)), Err("no size".into()));
+        assert_eq!(header_size_ok(Some(10), None), Err("no size".into()));
+        assert_eq!(header_size_ok(None, None), Err("no size".into()));
     }
 
     #[test]
