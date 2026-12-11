@@ -16,14 +16,23 @@ pub(crate) fn key_at_risk(ask: Option<&Ask>, ask_busy: bool) -> bool {
     ask_busy || matches!(ask, Some(Ask::Recovery(_, _, false)))
 }
 
-/// What the "Still stopping" dialog says. `messages_app` is true while a restore may have made
-/// the helper the phone's messages app: closing now leaves it so.
-pub(crate) fn still_stopping_words(messages_app: bool) -> String {
+/// The title and words of the dialog shown when a job asked to end has not, after a while.
+/// `stoppable` is false for a job that cannot stop part way and was left to finish: a tool that
+/// cannot stop, or a delete. `messages_app` is true while a restore may have made the helper the
+/// phone's messages app: closing now leaves it so.
+pub(crate) fn still_stopping_words(stoppable: bool, messages_app: bool) -> (&'static str, String) {
+    if !stoppable {
+        return (
+            "Still working",
+            "It has not finished yet. It cannot stop part way, so closing now may leave it half done."
+                .into(),
+        );
+    }
     let mut words = "The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.".to_string();
     if messages_app {
         words += " Phone Backup Helper is still the messages app on the phone: choose your messages app again in Settings, under Default apps.";
     }
-    words
+    ("Still stopping", words)
 }
 
 /// Tools that look at `tools::STOP` and so can stop early; the others always run to the end.
@@ -196,7 +205,14 @@ impl App {
             self.confirm_key_close = false;
         }
         if self.closing && !running {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if key {
+                // The job ended with a recovery key on screen: ask once, as for a close, and
+                // keep the window open if the answer is to keep it.
+                self.closing = false;
+                self.confirm_key_close = true;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         // The job ended while this was being asked: nothing is left to stop.
         if self.confirm_close && !running {
@@ -351,21 +367,17 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
         }
-        let answer = confirm(
-            ctx,
-            "Still stopping",
-            "Close anyway",
-            "Keep waiting",
-            true,
-            |ui| {
-                ui.add(
-                    egui::Label::new(still_stopping_words(
-                        phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
-                    ))
-                    .wrap(),
-                );
-            },
+        let stoppable = match self.tool_busy {
+            Some(tool) if !self.busy.load(Ordering::Relaxed) => tool_can_stop(tool),
+            _ => self.job != Job::Delete,
+        };
+        let (title, words) = still_stopping_words(
+            stoppable,
+            phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
         );
+        let answer = confirm(ctx, title, "Close anyway", "Keep waiting", true, |ui| {
+            ui.add(egui::Label::new(words).wrap());
+        });
         match answer {
             Some(true) => {
                 self.force_close = true;
@@ -408,9 +420,41 @@ mod tests {
     }
 
     #[test]
+    fn a_job_left_to_finish_is_not_said_to_be_stopping() {
+        let (title, words) = still_stopping_words(false, false);
+
+        assert_eq!(title, "Still working");
+        assert!(words.contains("cannot stop part way"), "{words}");
+        assert_eq!(still_stopping_words(true, false).0, "Still stopping");
+    }
+
+    #[test]
+    fn a_recovery_key_shown_as_the_job_ends_is_asked_about_once_and_can_stay() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // Close was chosen while the job ran; it ended by showing a new recovery key.
+        app.closing = true;
+        app.ask = Some(Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        ));
+
+        app.closing_window(&ctx);
+        assert!(app.confirm_key_close && !app.closing);
+        // Keep open: the question does not come back.
+        app.confirm_key_close = false;
+        app.closing_window(&ctx);
+        assert!(!app.confirm_key_close && !app.closing);
+    }
+
+    #[test]
     fn closing_anyway_during_a_messages_restore_says_to_switch_back() {
-        let during = still_stopping_words(true);
-        let other = still_stopping_words(false);
+        let (_, during) = still_stopping_words(true, true);
+        let (_, other) = still_stopping_words(true, false);
 
         assert!(
             during.contains("choose your messages app again in Settings, under Default apps"),
