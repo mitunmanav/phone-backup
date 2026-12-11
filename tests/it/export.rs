@@ -158,7 +158,8 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
     password::set_password(root, "pw", password::Scope::Data).unwrap();
     let sms = "Row: 0 address=+15550100, date=1767225600000, type=1, body=Hi\n";
     let sealed = store::write_file(root, &root.join("data/sms.txt"), sms.as_bytes()).unwrap();
-    fs::remove_file(root.join("data/sms.txt")).unwrap();
+    // Sealing the new copy took out the plain one that small_backup made.
+    assert!(!root.join("data/sms.txt").exists());
     let mut bytes = fs::read(&sealed).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
