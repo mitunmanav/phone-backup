@@ -33,7 +33,11 @@ jobs:
       - name: Check that every action is pinned to a commit
         shell: bash
         run: |
-          if grep -nE '^\s*-?\s*uses:' .github/workflows/*.yml | grep -vE 'uses:\s*[^@[:space:]]+@[0-9a-f]{40}(\s|$)'; then
+          # Workflows and any actions of this repo's own, in either spelling of the extension.
+          # An action of this repo (./path) is pinned by the commit that runs it.
+          dirs=$(ls -d .github/workflows .github/actions 2>/dev/null || true)
+          if grep -rnE --include='*.yml' --include='*.yaml' '^\s*-?\s*uses:' $dirs |
+            grep -vE 'uses:\s*([^@[:space:]]+@[0-9a-f]{40}|\./[^[:space:]]+)(\s|$)'; then
             echo "::error::Pin the actions above to a full 40-character commit SHA, with the version in a comment."
             exit 1
           fi
