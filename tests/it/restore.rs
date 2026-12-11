@@ -926,6 +926,29 @@ fn a_first_batch_without_an_answer_leaves_the_count_unconfirmed() {
 }
 
 #[test]
+fn a_picture_whose_copy_never_reached_the_phone_is_named_as_the_reason() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    // The helper's inbox cannot be written, as on a phone whose storage is full.
+    new.read_only("/sdcard/Android/data/org.phonebackup.companion");
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("Picture messages: added 0 of 1."), "{said}");
+    assert!(
+        said.contains("1 picture message attachment could not be copied to the phone"),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_second_personal_restore_adds_nothing() {
     let dest = folder();
     let (_, root) = personal_backed_up(dest.path());

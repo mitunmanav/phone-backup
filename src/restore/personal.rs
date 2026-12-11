@@ -412,9 +412,10 @@ struct Adding<'a> {
 impl Adding<'_> {
     /// Adds `new` and returns how many the phone now shows, how many failed, whether the phone
     /// confirmed those counts (false when it could not be asked afterwards: they are then the
-    /// helper's own; and when a batch got no answer), and how it ended early: Ok with a line when only this kind stopped, Err
-    /// when the restore must end. `saved` is every saved item of the kind, `lacking` how many of
-    /// them the phone lacked before.
+    /// helper's own; and when a batch got no answer), and a line to add or how it ended early:
+    /// Ok with a line when only this kind stopped or a note is due, Err when the restore must
+    /// end. `saved` is every saved item of the kind, `lacking` how many of them the phone
+    /// lacked before.
     fn all(
         &mut self,
         new: &[&Value],
@@ -487,6 +488,14 @@ impl Adding<'_> {
             added = shown;
             confirmed = true;
         }
+        // The helper counts a message whose picture never arrived as failed; this says why.
+        if let Some(note) = files.as_ref().and_then(Attachments::unsent_note) {
+            end = Some(match end {
+                None => Ok(note),
+                Some(Ok(line)) => Ok(format!("{note}\n{line}")),
+                Some(Err(e)) => Err(format!("{note}\n{e}")),
+            });
+        }
         (added, failed, confirmed && !lost, end)
     }
 }
@@ -504,6 +513,8 @@ struct Attachments {
     by_name: HashMap<String, PathBuf>,
     /// Plain copies of sealed attachments; None when no temporary folder could be made.
     scratch: Option<Scratch>,
+    /// How many attachments could not be opened or did not reach the phone whole.
+    unsent: usize,
 }
 
 impl Attachments {
@@ -521,7 +532,17 @@ impl Attachments {
         Self {
             by_name,
             scratch: Scratch::new().ok(),
+            unsent: 0,
         }
+    }
+
+    /// Why some picture messages were not added, when an attachment did not reach the phone.
+    fn unsent_note(&self) -> Option<String> {
+        Some(match self.unsent {
+            0 => return None,
+            1 => "1 picture message attachment could not be copied to the phone, so its message was not added. Restore again to retry.".to_string(),
+            n => format!("{} picture message attachments could not be copied to the phone, so their messages were not added. Restore again to retry.", count(n)),
+        })
     }
 
     /// Pushes the attachments of `batch` (picture messages) to `inbox`, where the helper reads
@@ -537,19 +558,42 @@ impl Attachments {
             return Vec::new();
         }
         let into = self.scratch.as_mut().and_then(|s| s.batch().ok());
-        let files: Vec<PathBuf> = names
-            .iter()
-            .filter_map(|name| {
-                let local = self.by_name.get(*name)?;
-                Scratch::pushable(local, name, 0, into.as_deref())
-                    .ok()
-                    .map(|(p, _)| p)
-            })
-            .collect();
+        let mut sending: Vec<(&str, PathBuf)> = Vec::new();
+        for name in &names {
+            let Some(local) = self.by_name.get(*name) else {
+                continue;
+            };
+            match Scratch::pushable(local, name, 0, into.as_deref()) {
+                Ok((file, _)) => sending.push((name, file)),
+                Err(_) => self.unsent += 1,
+            }
+        }
+        let files: Vec<PathBuf> = sending.iter().map(|(_, f)| f.clone()).collect();
         device.shell_each("mkdir -p", &[inbox]);
         for chunk in files.chunks(100) {
             let _ = device.push(chunk, &format!("{inbox}/"));
         }
+        // adb says nothing when a push fails (a full phone): what is in the inbox whole counts.
+        let at: Vec<String> = sending
+            .iter()
+            .map(|(n, _)| format!("{inbox}/{n}"))
+            .collect();
+        let paths: Vec<&str> = at.iter().map(String::as_str).collect();
+        let said = device.shell_each("stat -c '%s %n'", &paths).out;
+        let arrived: HashMap<&str, u64> = said
+            .lines()
+            .filter_map(|l| {
+                let (size, path) = l.trim_end_matches('\r').split_once(' ')?;
+                Some((path, size.parse().ok()?))
+            })
+            .collect();
+        self.unsent += sending
+            .iter()
+            .zip(&paths)
+            .filter(|((_, file), at)| {
+                arrived.get(**at).copied() != std::fs::metadata(file).ok().map(|m| m.len())
+            })
+            .count();
         // The plain copies are on the phone now: gone before the next batch's are made.
         if let Some(dir) = into {
             let _ = std::fs::remove_dir_all(dir);
