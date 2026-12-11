@@ -1404,10 +1404,10 @@ mod tests {
         let run_dir = root.join(HISTORY).join("r2");
         let _ = fs::remove_file(run_dir.join(RUN));
         // The folder's own time says nothing reliable: here it is before r1.
-        fs::File::open(&run_dir)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
-            .unwrap();
+        set_folder_time(
+            &run_dir,
+            UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+        );
 
         let runs = runs(root);
 
@@ -1415,6 +1415,22 @@ mod tests {
         assert_eq!(order, [("r1", 1), ("r2", 2)]);
         assert_eq!(runs[1].when, 1_700_000_100);
         assert_eq!(runs[1].added, [("files/new.txt".to_string(), 3)]);
+    }
+
+    fn set_folder_time(dir: &Path, time: std::time::SystemTime) {
+        #[cfg(not(windows))]
+        let folder = fs::File::open(dir);
+        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, and its time only with
+        // FILE_WRITE_ATTRIBUTES.
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .access_mode(0x0100)
+                .custom_flags(0x0200_0000)
+                .open(dir)
+        };
+        folder.unwrap().set_modified(time).unwrap();
     }
 
     #[test]
