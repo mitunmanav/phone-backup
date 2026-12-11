@@ -66,6 +66,13 @@ pub trait Device: Send + Sync {
     /// given up after a minute. Err when it could not run or the phone is gone.
     fn shell_to_end(&self, line: &str) -> Result<String, String>;
 
+    /// `shell_to_end`, with no time limit while the phone still answers: for a step that must
+    /// report what it did and can take the phone more than a minute, such as checking and
+    /// deleting a batch of big videos.
+    fn shell_through(&self, line: &str) -> Result<String, String> {
+        self.shell_to_end(line)
+    }
+
     /// Runs `<cmd> 'path' 'path' ...` in batches that fit one command line, each to the end
     /// even after Stop, and returns everything it printed, with the paths of every batch whose
     /// answer did not come back whole: those may or may not have been acted on.
@@ -205,6 +212,10 @@ impl Device for AdbDevice {
         logged(adb().args(["-s", &self.serial, "shell", line]))
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .map_err(|e| e.to_string())
+    }
+
+    fn shell_through(&self, line: &str) -> Result<String, String> {
+        Ok(super::adb::shell_through(&self.serial, line))
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {

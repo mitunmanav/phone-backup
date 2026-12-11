@@ -91,6 +91,14 @@ pub fn shell(serial: &str, cmd: &str) -> String {
     String::from_utf8_lossy(&run_logged(c, TEXT)).into_owned()
 }
 
+/// [`shell`], run to its end even after Stop, for as long as the phone still answers: for a
+/// step that must report what it did and may take the phone longer than a minute.
+pub(crate) fn shell_through(serial: &str, cmd: &str) -> String {
+    let mut c = adb();
+    c.args(["-s", serial, "shell", cmd]);
+    String::from_utf8_lossy(&run_logged(c, THROUGH)).into_owned()
+}
+
 /// Runs a command and returns its stdout, or what it printed so far if Stop is pressed.
 /// Unlike `output()`, this kills the command on Stop: a long `find` or `adb pull` would
 /// otherwise keep running after the window closes. It is also ended when the phone it names
@@ -141,6 +149,9 @@ struct Watch {
     every: Duration,
     /// The most it may print, in bytes.
     most: usize,
+    /// Whether Stop ends it: [`stopped`] for most commands, never for a step that must report
+    /// what it did.
+    stop: fn() -> bool,
 }
 
 /// The most one phone command may print: far above a listing of a million files, but a
@@ -173,12 +184,20 @@ const COPY: Watch = Watch {
     answers,
     every: Duration::from_secs(15),
     most: MAX_OUTPUT,
+    stop: stopped,
 };
 
 /// Shell commands: one silent for [`IDLE`] on a phone that no longer answers is ended too.
 const TEXT: Watch = Watch {
     idle: Some(IDLE),
     ..COPY
+};
+
+/// Shell commands that must report what they did, such as a delete: as [`TEXT`], but Stop
+/// does not end them.
+const THROUGH: Watch = Watch {
+    stop: || false,
+    ..TEXT
 };
 
 /// What a command run by `run_with` did.
@@ -262,7 +281,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                         asked = Instant::now();
                         !connected(s)
                     });
-                if stopped() || stalled || gone {
+                if (watch.stop)() || stalled || gone {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -896,6 +915,34 @@ mod tests {
         assert!(ran.stalled);
         assert_eq!(ran.code, None);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn stop_ends_a_command_at_once() {
+        let (mut c, tick) = ticking();
+        let started = Instant::now();
+
+        let ran = run_with(
+            &mut c,
+            Watch {
+                stop: || true,
+                ..TEXT
+            },
+        );
+
+        assert_eq!(ran.code, None);
+        assert!(started.elapsed() < tick * 2);
+    }
+
+    #[test]
+    fn a_step_run_through_goes_on_to_its_end() {
+        let (mut c, _) = ticking();
+
+        let ran = run_with(&mut c, THROUGH);
+
+        assert_eq!(ran.code, Some(0));
+        assert!(!(THROUGH.stop)());
+        assert!(!ran.stalled);
     }
 
     /// A command for the phone `serial` that prints nothing for a while, then "done".

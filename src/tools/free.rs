@@ -158,7 +158,8 @@ pub fn match_on_phone(
     let each = |cmd, paths: &[&str]| phone::each(cmd, paths, |line| run(phone, line));
     let sized = same_size(wanted, &each("stat -c '%s %n'", &paths));
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
-    let found = local_copies_match(root, same_sum(&sized, &each("sha256sum", &paths)));
+    // Hashing a batch of big videos can take the phone far longer than a minute.
+    let found = local_copies_match(root, same_sum(&sized, &phone.hash_each(&paths).out));
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -240,8 +241,12 @@ pub fn delete_from_phone(
         .collect();
     let mut out = String::new();
     for (_, line) in step_lines(&steps, DELETED) {
-        // A cable pulled mid-line must not stop a file half way, moved aside and not back.
-        out += &run(phone, &format!("trap '' HUP PIPE; {line}")).unwrap_or_default();
+        // A cable pulled mid-line must not stop a file half way, moved aside and not back. Each
+        // step hashes its file again, so a line of big videos can take the phone minutes: it
+        // runs as long as the phone answers, and is never cut off with files deleted unsaid.
+        out += &phone
+            .shell_through(&format!("trap '' HUP PIPE; {line}"))
+            .unwrap_or_default();
     }
     let (gone, kept) = deleted(&out, checked.len());
     // A phone unplugged midway answers nothing; files may be gone that it did not report.
@@ -492,6 +497,69 @@ mod tests {
         assert_eq!(deleted(out, 3).0, HashSet::from([0, 1, 2]));
         assert!(deleted(out, 3).1.is_empty());
         assert!(deleted("", 3).0.is_empty());
+    }
+
+    /// A phone where every shell line works, but checking or deleting big files takes it past
+    /// the one-minute limit of a plain to-the-end line.
+    struct SlowToHash<R>(R);
+
+    impl<R: Fn(&str) -> String + Send + Sync> Device for SlowToHash<R> {
+        fn serial(&self) -> &str {
+            "test"
+        }
+        fn id(&self) -> String {
+            "test".into()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            Ok((self.0)(line))
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            if line.contains("sha256sum '") || line.contains("mv ") {
+                return Err("timed out".into());
+            }
+            self.shell(line)
+        }
+        fn shell_through(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn big_videos_that_take_the_phone_minutes_are_still_matched_and_counted() {
+        let (_dir, dir) = real_dir();
+        let video = saved(&dir, "/sdcard/DCIM/v.mp4", "a long video");
+        let sum = video.2.clone();
+        let phone = SlowToHash(move |line: &str| {
+            if line.starts_with("sha256sum /dev/null") {
+                // The SHA-256 of nothing: this phone can make checksums.
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /dev/null\n"
+                    .into()
+            } else if line.starts_with("stat -c") {
+                "12 /sdcard/DCIM/v.mp4\n".into()
+            } else if line.starts_with("sha256sum '") {
+                format!("{sum}  /sdcard/DCIM/v.mp4\nphone-backup-done\n")
+            } else if line.contains("mv ") {
+                "DEL:0\nphone-backup-deleted\n".into()
+            } else {
+                String::new()
+            }
+        });
+
+        let (found, left) = match_on_phone(&phone, &dir, std::slice::from_ref(&video)).unwrap();
+        let msg = delete_from_phone(&phone, &dir, &found).unwrap();
+
+        assert_eq!((found.len(), left), (1, 0));
+        assert!(msg.starts_with("Deleted 1 file from the phone"), "{msg}");
     }
 
     #[test]
