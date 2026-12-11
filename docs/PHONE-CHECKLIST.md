@@ -400,3 +400,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 101. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
      phone or emulator. Look for: the helper starts on both, and the Default apps screen opens
      when the restore asks to change the messages app.
+102. Deep backup to the Recycle Bin (no phone needed): on a Windows 10 PC, or one where
+     `LongPathsEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem` is 0, make a
+     backup, then inside its folder add folders until one file's full path is over 300
+     characters. Delete the backup from the app. Look for: it goes to the Recycle Bin with that
+     file in it, and restores from the bin whole. If Windows refuses instead, note the message
+     and the Windows version; nothing should be lost.
