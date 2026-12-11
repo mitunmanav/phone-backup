@@ -740,8 +740,10 @@ impl App {
                 t,
                 "Delete ticked copies…",
                 can && !self.ticked.is_empty() && !all_gone,
-            ) {
-                self.confirm = Some(Confirm::Copies(self.ticked_copies()));
+            ) && let Some(f) = &folder
+            {
+                // The backup they were found in, whatever is chosen when the answer comes.
+                self.confirm = Some(Confirm::Copies(f.clone(), self.ticked_copies()));
             }
             quiet(ui, t, "Find again", can).clicked()
         } else {
@@ -846,7 +848,7 @@ impl App {
     pub(crate) fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (title, body, yes) = match c {
-            Confirm::Copies(list) => (
+            Confirm::Copies(_, list) => (
                 format!("Delete {} from the backup?", files(list.len())),
                 format!(
                     "This frees {} on this computer. One copy of each file stays in the backup. While the phone still has these files, the next backup copies them again.",
@@ -877,22 +879,27 @@ impl App {
         }) else {
             return;
         };
-        match self.confirm.take() {
-            Some(Confirm::Copies(list)) if yes => {
+        if let Some(c) = self.confirm.take() {
+            self.confirmed(c, yes);
+        }
+    }
+
+    /// Does what a delete question asked, when the answer was `yes`.
+    fn confirmed(&mut self, c: Confirm, yes: bool) {
+        match c {
+            Confirm::Copies(folder, list) if yes => {
                 self.dupes = None;
-                // Copies are only listed for the chosen backup.
-                let folder = self.chosen.clone().unwrap_or_default();
                 self.run_tool("dupes", move |_| {
                     tools::Done::Text(tools::delete_copies(&folder, &list))
                 });
             }
-            Some(Confirm::Phone(..)) if yes && self.many_phones() => {
+            Confirm::Phone(..) if yes && self.many_phones() => {
                 self.tool_msg = Some((
                     "phone",
                     Err("Another phone was connected, so nothing was deleted. Unplug the other phones and try again.".into()),
                 ));
             }
-            Some(Confirm::Phone(serial, folder, list, _)) if yes => {
+            Confirm::Phone(serial, folder, list, _) if yes => {
                 self.free_pick = None;
                 self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
@@ -960,6 +967,36 @@ mod tests {
         let (head, rest) = news(m);
         assert_eq!(head, "Deleted 3 files from the phone, freeing 4.5 MB");
         assert!(rest.starts_with("1 file stayed") && rest.ends_with("could not be deleted."));
+    }
+
+    #[test]
+    fn copies_are_deleted_from_the_backup_they_were_found_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let found_in = dir.path().canonicalize().unwrap().join("Pixel_1");
+        fs::create_dir_all(found_in.join("files")).unwrap();
+        let (keep, copy) = (found_in.join("files/a.jpg"), found_in.join("files/b.jpg"));
+        fs::write(&keep, "same").unwrap();
+        fs::write(&copy, "same").unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // Another backup was chosen while the question was up.
+        app.chosen = Some(dir.path().join("Pixel_2"));
+
+        app.confirmed(
+            Confirm::Copies(found_in, vec![(copy.clone(), 4, keep.clone())]),
+            true,
+        );
+        let done = loop {
+            match app.tool_rx.recv().unwrap() {
+                tools::Done::Status(_) => continue,
+                done => break done,
+            }
+        };
+
+        assert!(matches!(done, tools::Done::Text(Ok(_))));
+        assert!(!copy.exists() && keep.exists());
     }
 
     #[test]

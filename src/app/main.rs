@@ -474,9 +474,9 @@ type Rows = Vec<(usize, Option<usize>)>;
 
 /// A delete that asks first.
 enum Confirm {
-    /// Copies in the backup on this computer.
-    /// Copies to delete: each with its size and a copy of the same file that stays.
-    Copies(Vec<(PathBuf, u64, PathBuf)>),
+    /// Copies to delete in the backup folder they were found in: each with its size and a copy
+    /// of the same file that stays.
+    Copies(PathBuf, Vec<(PathBuf, u64, PathBuf)>),
     /// Files on the phone (serial) whose copy in the backup (folder) matches, and how many
     /// chosen ones do not.
     Phone(String, PathBuf, Vec<tools::OnPhone>, usize),
