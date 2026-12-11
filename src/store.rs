@@ -284,16 +284,21 @@ pub fn needs_password(root: &Path, files: bool) -> bool {
 /// Writes `bytes` to `path` in backup `root`, sealed when its password protects that place.
 /// Returns where the file is.
 pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    match seal_in(root, path)? {
+    let sealed = crypt::sealed_path(path);
+    let (at, other) = match seal_in(root, path)? {
         Some(k) => {
-            let sealed = crypt::sealed_path(path);
             write_whole(&sealed, &crypt::encrypt_bytes(&k, bytes))?;
-            Ok(sealed)
+            (sealed, path.to_path_buf())
         }
         None => {
             write_whole(path, bytes)?;
-            Ok(path.to_path_buf())
+            (path.to_path_buf(), sealed)
         }
+    };
+    // An older copy in the other form would be read in place of this one, or kept beside it.
+    match fs::remove_file(&other) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(at),
     }
 }
 
@@ -403,6 +408,26 @@ mod tests {
         assert_eq!(*read_file(&sms).unwrap(), b"hello");
         assert_eq!(*read_file(&at).unwrap(), b"hello");
         assert_eq!(plain_sha256(&at).unwrap(), sum_of(b"hello"));
+    }
+
+    #[test]
+    fn a_new_copy_takes_out_the_older_copy_in_the_other_form() {
+        let root = Protected::new(Scope::Data);
+        let sms = root.path().join("data/sms.txt");
+        fs::create_dir_all(sms.parent().unwrap()).unwrap();
+        fs::write(&sms, b"old plain").unwrap();
+
+        let at = write_file(root.path(), &sms, b"new sealed").unwrap();
+
+        assert!(!sms.exists());
+        assert_eq!(*read_file(&sms).unwrap(), b"new sealed");
+
+        let note = root.path().join("note.txt");
+        let sealed_note = crypt::sealed_path(&note);
+        fs::copy(&at, &sealed_note).unwrap();
+        write_file(root.path(), &note, b"plain").unwrap();
+        assert!(!sealed_note.exists());
+        assert_eq!(*read_file(&note).unwrap(), b"plain");
     }
 
     #[test]
