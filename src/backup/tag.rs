@@ -115,6 +115,18 @@ fn held(dir: &Path) -> Result<Held, String> {
     })
 }
 
+/// True when `a` and `b` name the same model. `adb devices`, which USB debugging names a phone
+/// by, turns every character but letters and digits into "_", which the app shows as a space:
+/// File transfer's "SM-G991B" is USB debugging's "SM G991B".
+fn same_model(a: &str, b: &str) -> bool {
+    let plain = |m: &str| -> String {
+        m.chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect()
+    };
+    plain(a) == plain(b)
+}
+
 /// The folder in `dest` that holds the ID `tag` for a phone of model `model`, under any name.
 fn find(dest: &Path, tag: &str, model: &str) -> Result<Option<PathBuf>, String> {
     let Ok(entries) = fs::read_dir(dest) else {
@@ -129,7 +141,7 @@ fn find(dest: &Path, tag: &str, model: &str) -> Result<Option<PathBuf>, String> 
     for dir in dirs {
         if let Some((held, held_model)) = tag_of(&dir)?
             && held == tag
-            && held_model == model
+            && same_model(&held_model, model)
         {
             return Ok(Some(dir));
         }
@@ -272,6 +284,25 @@ mod tests {
 
         assert_eq!(name(&f), "Pixel 8_R58M12");
         assert!(!f.to_phone);
+    }
+
+    /// USB debugging names a model as `adb devices` does, with "-" turned into a space.
+    #[test]
+    fn a_phone_finds_its_folder_whichever_way_its_model_was_spelled() {
+        let dest = tempfile::tempdir().unwrap();
+        mark(&dest.path().join("SM G991B_R58M12"), A, "SM G991B").unwrap();
+
+        let f = choose(
+            dest.path(),
+            "SM-G991B_9f86d0",
+            "SM-G991B",
+            Some(A),
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(name(&f), "SM G991B_R58M12");
     }
 
     #[test]
