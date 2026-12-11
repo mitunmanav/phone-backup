@@ -1,8 +1,8 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, rel,
-    save_renamed, unhashed, update_sums_with, write_sums,
+    CHECKSUMS, Hasher, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums, rel,
+    renamed_damage_note, save_renamed, unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
@@ -485,7 +485,8 @@ pub fn adb_backup_run(
         )
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
-    let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (renamed_before, renamed_bad) =
+        load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
     let sums_before = sum_file.sums;
@@ -562,6 +563,7 @@ pub fn adb_backup_run(
         mut problems,
     } = plan;
     problems.extend(damaged);
+    problems.extend(renamed_damage_note(renamed_bad));
     problems.extend(stale);
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.
     for j in &mut jobs {

@@ -16,14 +16,38 @@ pub const RENAMED: &str = "renamed.txt";
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
 /// the list could not be read. A backup without one has none renamed.
 pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
-    Ok(read_or_empty(&root.join(RENAMED))?
-        .lines()
+    load_renamed_counted(root).map(|(map, _)| map)
+}
+
+/// [`load_renamed`], with how many lines could not be read: blank lines aside, those that are
+/// not a path inside the backup, a tab and a phone path.
+pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, String>, usize)> {
+    let text = read_or_empty(&root.join(RENAMED))?;
+    let mut map = BTreeMap::new();
+    let mut bad = 0;
+    for l in text.lines().map(|l| l.trim_end_matches('\r')) {
         // safe_name turns tabs into `_`, so the first tab always ends the local path.
-        .filter_map(|l| {
-            let (local, remote) = l.trim_end_matches('\r').split_once('\t')?;
-            inside(local).then(|| (local.to_string(), remote.to_string()))
-        })
-        .collect())
+        match l.split_once('\t') {
+            Some((local, remote)) if inside(local) => {
+                map.insert(local.to_string(), remote.to_string());
+            }
+            _ if l.is_empty() => {}
+            _ => bad += 1,
+        }
+    }
+    Ok((map, bad))
+}
+
+/// The problem note for `bad` lines of the list of renamed files that could not be read, or
+/// None.
+pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
+    (bad > 0).then(|| match bad {
+        1 => "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.".to_string(),
+        n => format!(
+            "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names.",
+            count(n)
+        ),
+    })
 }
 
 /// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
@@ -778,6 +802,25 @@ mod tests {
 
         assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
         assert_eq!(read.bad_lines, 2);
+    }
+
+    #[test]
+    fn bad_lines_of_the_rename_list_are_counted_and_named() {
+        let dir = backup(&[]);
+        let list = "files/_CON.txt\t/sdcard/CON.txt\nno tab here\n../x\t/sdcard/x\n\n";
+        fs::write(dir.path().join(RENAMED), list).unwrap();
+
+        let (map, bad) = load_renamed_counted(dir.path()).unwrap();
+
+        assert_eq!(map.len(), 1);
+        assert_eq!(bad, 2);
+        assert_eq!(
+            renamed_damage_note(bad).as_deref(),
+            Some(
+                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names."
+            )
+        );
+        assert_eq!(renamed_damage_note(0), None);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 use crate::backup::adb::not_backed_up;
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, sha256,
-    unhashed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums,
+    renamed_damage_note, save_renamed, sha256, unhashed, update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -96,7 +96,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         )
     };
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
-    let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (renamed_before, renamed_bad) =
+        load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
     let stale = stale_staging_note(&remove_stale_staging(&root));
@@ -114,7 +115,11 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
-    let mut problems: Vec<String> = damaged.into_iter().chain(stale).collect();
+    let mut problems: Vec<String> = damaged
+        .into_iter()
+        .chain(renamed_damage_note(renamed_bad))
+        .chain(stale)
+        .collect();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
