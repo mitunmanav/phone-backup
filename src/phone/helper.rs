@@ -1619,6 +1619,16 @@ mod tests {
             assert!(!refused.contains(&proof), "{refused}");
             drop(wrong);
 
+            // A connection that never says hello is closed after a few seconds, not ten minutes.
+            let silent = connect();
+            silent
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut said = String::new();
+            let read = BufReader::new(&silent).read_line(&mut said);
+            assert!(matches!(read, Ok(0)), "{read:?} {said}");
+            drop(silent);
+
             // Past the line limit the connection closes and the service stays up.
             let long = connect();
             assert_eq!(ask(&long, &"x".repeat(70_000)), "");

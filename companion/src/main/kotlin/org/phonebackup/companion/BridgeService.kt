@@ -34,6 +34,8 @@ import kotlin.concurrent.thread
 private const val PORT = 47621
 private const val PROTO = 1
 private const val IDLE_MS = 10 * 60 * 1000
+/** How long a new connection has to say hello: the PC does at once, and the helper serves one at a time. */
+private const val HELLO_MS = 10 * 1000
 private const val MAX_LINE_CHARS = 64 * 1024
 /** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
 private const val PENDING = "phonebackup-pending"
@@ -106,7 +108,8 @@ class BridgeService : Service() {
 
     /** Runs one connection. Returns false once the PC says bye. */
     private fun handle(socket: Socket): Boolean {
-        socket.soTimeout = IDLE_MS
+        // Another app on the phone that connects and says nothing must not hold the helper for long.
+        socket.soTimeout = HELLO_MS
         val reader = socket.getInputStream().bufferedReader()
         val writer = socket.getOutputStream().bufferedWriter()
         val first = parse(reader.readLimitedLine()) ?: return true
@@ -116,6 +119,7 @@ class BridgeService : Service() {
             return true
         }
         writer.send(hello(id))
+        socket.soTimeout = IDLE_MS
         while (true) {
             val request = parse(reader.readLimitedLine()) ?: return true
             if (request.optString("op") == "bye") {
