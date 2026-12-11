@@ -339,12 +339,18 @@ pub struct Listing {
     pub unreadable: usize,
     /// Links and junctions in the backup, left alone.
     pub links: usize,
+    /// Phone paths of files whose names are not safe to write to on the phone.
+    pub unsafe_names: Vec<String>,
+    /// Phone paths of files of the version whose older copy is missing from the history.
+    pub missing_old: Vec<String>,
 }
 
 impl Listing {
-    /// What the list leaves out because it could not be read or is a link, or None.
+    /// What the list leaves out because it could not be read, is a link, has a name not safe
+    /// on the phone or lost its older copy, or None.
     pub fn note(&self) -> Option<String> {
-        let lines = unread_lines(self.unreadable, self.links, "left out");
+        let mut lines = name_lines(&self.unsafe_names, &self.missing_old, "left out");
+        lines.extend(unread_lines(self.unreadable, self.links, "left out"));
         (!lines.is_empty()).then(|| lines.join(" "))
     }
 }
@@ -363,6 +369,8 @@ pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, S
             .collect(),
         unreadable: scan.unreadable,
         links: scan.links,
+        unsafe_names: scan.unsafe_names,
+        missing_old: scan.missing_old,
     })
 }
 
@@ -383,6 +391,35 @@ pub fn no_files_saved(e: &str) -> bool {
 
 /// Lines for the files and folders of a backup that could not be read and the links left
 /// alone; what they hold is `what` ("not put back", "left out").
+/// What is said of files `what` (left out, not put back) as their phone names are not safe to
+/// write to (`unsafe_names`), or as the older copies of the version are missing (`missing_old`).
+fn name_lines(unsafe_names: &[String], missing_old: &[String], what: &str) -> Vec<String> {
+    let are = |n: usize| if n == 1 { "is" } else { "are" };
+    let examples = |list: &[String]| list.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let mut said = Vec::new();
+    if !unsafe_names.is_empty() {
+        let n = unsafe_names.len();
+        said.push(format!(
+            "{} {} {what} because their names on the phone are not safe to write to, for example {}.",
+            files(n),
+            are(n),
+            examples(unsafe_names)
+        ));
+    }
+    if !missing_old.is_empty() {
+        let n = missing_old.len();
+        said.push(format!(
+            "{} of that version {} {what} because the older {} kept in the backup's history {} missing, for example {}.",
+            files(n),
+            are(n),
+            if n == 1 { "copy" } else { "copies" },
+            are(n),
+            examples(missing_old)
+        ));
+    }
+    said
+}
+
 fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
     let mut said = Vec::new();
     if unreadable > 0 {
@@ -519,26 +556,11 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
             examples(&mut left_out.iter().map(|j| j.remote.as_str()))
         ));
     }
-    if !scan.unsafe_names.is_empty() {
-        let n = scan.unsafe_names.len();
-        said.push(format!(
-            "{} {} not put back because their names on the phone are not safe to write to, for example {}.",
-            files(n),
-            are(n),
-            examples(&mut scan.unsafe_names.iter().map(String::as_str))
-        ));
-    }
-    if !scan.missing_old.is_empty() {
-        let n = scan.missing_old.len();
-        said.push(format!(
-            "{} of that version {} not put back because the older {} kept in the backup's history {} missing, for example {}.",
-            files(n),
-            are(n),
-            if n == 1 { "copy" } else { "copies" },
-            are(n),
-            examples(&mut scan.missing_old.iter().map(String::as_str))
-        ));
-    }
+    said.extend(name_lines(
+        &scan.unsafe_names,
+        &scan.missing_old,
+        "not put back",
+    ));
     said.extend(unread_lines(scan.unreadable, scan.links, "not put back"));
     if !scan.missing.is_empty() {
         let cards: Vec<String> = scan.missing.iter().map(|(c, _)| c.clone()).collect();
@@ -1913,6 +1935,19 @@ mod tests {
         let dir = backup(&["files/a.jpg"]);
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         assert!(not_whole(dir.path(), &jobs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_picker_list_names_files_whose_names_are_not_safe_on_the_phone() {
+        let listing = Listing {
+            unsafe_names: vec!["/sdcard/a\\b".into()],
+            ..Listing::default()
+        };
+
+        assert_eq!(
+            listing.note().unwrap(),
+            "1 file is left out because their names on the phone are not safe to write to, for example /sdcard/a\\b."
+        );
     }
 
     #[test]

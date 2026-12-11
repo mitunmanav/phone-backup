@@ -457,6 +457,29 @@ fn the_picker_list_says_what_it_could_not_read() {
     );
 }
 
+#[test]
+fn the_picker_list_says_when_an_older_copy_is_missing_from_history() {
+    let dest = folder();
+    let (phone, root) = backed_up(dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let [first, second] = [0, 1].map(|i| runs(&root)[i].name.clone());
+    fs::remove_file(
+        root.join("history")
+            .join(second)
+            .join("files/Documents/notes.txt"),
+    )
+    .unwrap();
+
+    let listing = backup_listing(&root, Some(&first)).unwrap();
+
+    assert_eq!(listing.files.len(), 2);
+    assert_eq!(
+        listing.note().unwrap(),
+        "1 file of that version is left out because the older copy kept in the backup's history is missing, for example /sdcard/Documents/notes.txt."
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn nothing_outside_the_backup_is_offered_through_a_link() {
