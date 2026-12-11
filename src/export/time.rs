@@ -62,21 +62,27 @@ fn civil(days: i64) -> (i64, u16, u16) {
 #[cfg(windows)]
 pub(crate) fn local(ms: i64) -> Option<Parts> {
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx,
+    };
     // FILETIME counts 100 ns steps from 1601.
     let t = u64::try_from(ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?).ok()?;
     let ft = FILETIME {
         dwLowDateTime: t as u32,
         dwHighDateTime: (t >> 32) as u32,
     };
-    // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
+    // SAFETY: each call only reads and fills the structs it is given.
     let s = unsafe {
         let mut utc = std::mem::zeroed();
         if FileTimeToSystemTime(&ft, &mut utc) == 0 {
             return None;
         }
+        // The zone with its rules for every year: an old time gets the daylight saving rules of
+        // its own year, not this year's, which could put it an hour off.
+        let mut zone = std::mem::zeroed();
+        GetDynamicTimeZoneInformation(&mut zone);
         let mut s = utc;
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s) == 0 {
+        if SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut s) == 0 {
             return None;
         }
         s
@@ -93,6 +99,18 @@ pub(crate) fn local(ms: i64) -> Option<Parts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local time is Windows' own; this checks the call works for old and new years alike.
+    #[cfg(windows)]
+    #[test]
+    fn local_time_is_found_for_old_and_new_years() {
+        for ms in [0, 631_152_000_000, 1_767_225_600_000, 4_102_444_800_000] {
+            let [y, mo, d, h, mi, _] = local(ms).unwrap();
+            let [uy, ..] = utc(ms).unwrap();
+            assert!(y.abs_diff(uy) <= 1 && (1..=12).contains(&mo) && (1..=31).contains(&d));
+            assert!(h < 24 && mi < 60);
+        }
+    }
 
     #[test]
     fn works_out_utc_dates_without_the_system() {
