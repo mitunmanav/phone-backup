@@ -94,8 +94,9 @@ impl Drop for Scratch {
     }
 }
 
-/// Removes scratch folders in `temp` not changed for a day before `now`.
-fn sweep(temp: &Path, now: SystemTime) {
+/// Removes scratch folders in `temp` not changed for a day before `now`. Runs before each
+/// restore and at app start, so plain copies a crash left never wait for the next restore.
+pub fn sweep(temp: &Path, now: SystemTime) {
     for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
         let old = entry
             .metadata()

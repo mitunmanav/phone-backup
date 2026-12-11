@@ -621,6 +621,8 @@ impl App {
         // Plain copies of locked files left by a run that crashed or was killed, and archives
         // it was unpacking (a slow or network drive must not hold up the window).
         remove_old_open_copies(&env::temp_dir(), std::process::id());
+        // And plain copies on their way to a phone, left by a restore that crashed.
+        restore::remove_old_push_copies(&env::temp_dir(), std::time::SystemTime::now());
         let dest = app.dest.clone();
         thread::spawn(move || library::remove_stale_unpacks(&dest));
         // A crash of the window itself still deletes this run's plain copies.

@@ -11,7 +11,8 @@ use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::{Device, LINE};
 use phone_backup::restore::{
     SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
-    restore_apps, restore_files, restore_version, take_over, transfer_check, transfer_now,
+    remove_old_push_copies, restore_apps, restore_files, restore_version, take_over,
+    transfer_check, transfer_now,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -1396,4 +1397,21 @@ fn a_restore_gives_no_id_where_two_phones_share_the_serial_number() {
     .unwrap();
 
     assert_eq!(phone.file(ID_FILE), None);
+}
+
+#[test]
+fn plain_copies_a_crash_left_go_at_the_next_start() {
+    let temp = folder();
+    for name in ["phone-backup-push-1-1", "other"] {
+        fs::create_dir(temp.path().join(name)).unwrap();
+    }
+    let day_later = std::time::SystemTime::now() + std::time::Duration::from_secs(2 * 24 * 3600);
+
+    remove_old_push_copies(temp.path(), day_later);
+
+    let left: Vec<_> = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["other"]);
 }
