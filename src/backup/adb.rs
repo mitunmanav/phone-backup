@@ -620,6 +620,12 @@ pub fn adb_backup_run(
         &rec,
         &stale_apks(disk.files.keys(), &apps, &failed),
     ));
+    // An app whose new pieces did not all arrive keeps its older list too: still there, not gone.
+    let kept_lists: Vec<PathBuf> = pieces
+        .keys()
+        .filter(|dir| failed.iter().any(|f| f.parent() == Some(dir.as_path())))
+        .map(|dir| dir.join(PIECES))
+        .collect();
     let mut lists = Vec::new();
     for (path, text) in piece_lists(&pieces, &failed) {
         match keep_data(&rec, &path, &text) {
@@ -675,7 +681,7 @@ pub fn adb_backup_run(
         .collect();
     // Only for the run's record: sums that cannot be read note nothing as gone.
     let sums = read_sums(&root);
-    let everything: HashSet<PathBuf> = listed.into_iter().collect();
+    let everything: HashSet<PathBuf> = listed.into_iter().chain(kept_lists).collect();
     rec.gone(gone_from(&root, &sums, &tops, &everything));
     problems.extend(rec.finish());
 

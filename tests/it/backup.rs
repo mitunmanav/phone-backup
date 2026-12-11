@@ -519,6 +519,9 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
 
     assert_eq!(broken.errors.len(), 2, "{:?}", broken.errors);
     assert_eq!(old, ("old base".into(), "old split".into()));
+    // The app's old list stayed in the backup, so the run that kept it does not call it gone.
+    let kept = &runs(&root)[1];
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
     assert_eq!(text(&root, "apps/com.x/split.apk"), "new split!");
     assert_eq!(
         text(&root, "apps/com.x/pieces.txt"),
