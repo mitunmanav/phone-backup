@@ -75,6 +75,29 @@ fn a_restore_whose_gallery_scan_works_does_not_ask_for_a_restart() {
 }
 
 #[test]
+fn a_restore_of_picked_files_speaks_only_of_them() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    // A name the phone cannot take, which the picker already left out of its list.
+    fs::write(
+        root.join("renamed.txt"),
+        "files/Documents/notes.txt\t/sdcard/Documents/a\\b.txt\n",
+    )
+    .unwrap();
+    let picked: std::collections::HashSet<_> =
+        [root.join("files/DCIM/Camera/a.jpg")].into_iter().collect();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, Some(&picked), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 1 file back"), "{said}");
+    assert!(!said.contains("not safe"), "{said}");
+    let (whole, _) = restore_files(&FakePhone::new(), &root, None, None, false, &quiet).unwrap();
+    assert!(whole.contains("not safe to write to"), "{whole}");
+}
+
+#[test]
 fn files_without_a_checksum_are_left_out_of_a_restore() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());

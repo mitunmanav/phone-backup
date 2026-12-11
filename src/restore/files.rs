@@ -834,6 +834,14 @@ fn restore_files_as(
     let mut scan = scan_as_of(folder, Some(&volumes.join(" ")), version)?;
     let mut jobs = std::mem::take(&mut scan.jobs);
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
+    // Picked files are chosen from a list that already named what the backup leaves out; a
+    // restore of them speaks of them alone.
+    if only.is_some() {
+        scan.unsafe_names.clear();
+        scan.missing_old.clear();
+        scan.case_twins.clear();
+        (scan.unreadable, scan.links) = (0, 0);
+    }
     if let Some(sealed) = jobs.iter().find(|j| is_sealed(&j.local))
         && let Some(root) = root_of(&sealed.local)
         && locked(&root)
