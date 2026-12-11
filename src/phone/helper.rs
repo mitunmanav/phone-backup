@@ -199,23 +199,14 @@ fn start_with(
     }
 
     say(STARTING);
-    let sdk = shell(serial, "getprop ro.build.version.sdk");
-    let am = match sdk.trim().parse::<u32>() {
-        Ok(26..) => "start-foreground-service",
-        _ => "startservice",
-    };
+    let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
     let start =
         format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
     let started = logged(adb().args(["-s", serial, "shell", &start]));
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
     }
-    // `am` says "Error: ..." on its output when the phone refused to start the service.
-    if let Some(words) = started.as_ref().ok().and_then(|o| {
-        let said =
-            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
-        start_refused(&said)
-    }) {
+    if let Some(words) = started.as_ref().ok().and_then(am_refused) {
         return Err(format!(
             "The phone would not start Phone Backup Helper ({words}). Restart the phone, then try again."
         ));
@@ -327,6 +318,21 @@ const NO_FORWARD: &str = "adb could not open a connection to the phone. Try agai
 /// What `hello` says when nothing answered. `start_with` then asks the phone why.
 const SILENT: &str =
     "The helper app on the phone did not answer. Unlock the phone, then try again.";
+
+/// The `am` command that starts the helper on a phone whose `getprop ro.build.version.sdk` said
+/// `sdk`. Android 8 (26) and newer stop a plain service started from the computer; a phone that
+/// did not say is most likely one of those.
+fn start_verb(sdk: &str) -> &'static str {
+    match sdk.trim().parse::<u32>() {
+        Ok(..26) => "startservice",
+        _ => "start-foreground-service",
+    }
+}
+
+/// The words of `am`'s "Error: ..." line when the phone refused; phones print it on either output.
+fn am_refused(out: &std::process::Output) -> Option<String> {
+    start_refused(&(String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)))
+}
 
 /// The words of `am`'s "Error: ..." line, when it printed one.
 fn start_refused(said: &str) -> Option<String> {
@@ -616,7 +622,7 @@ impl Helper {
         let open = |action: &str| {
             let start = format!("am start -a {action}");
             logged(adb().args(["-s", serial, "shell", &start]))
-                .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Error"))
+                .is_ok_and(|o| am_refused(&o).is_none())
         };
         if !open("android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
             open("android.settings.SETTINGS");
@@ -820,6 +826,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::net::TcpListener;
+    use std::process::Output;
 
     /// A fake helper on this computer, listening on the returned port. It answers each request
     /// line with the next of `answers` (each may hold several lines; `@ID` stands for the
@@ -1051,6 +1058,33 @@ mod tests {
                 .contains("Install via USB")
         );
         assert_eq!(why("something new"), "the phone refused it");
+    }
+
+    #[test]
+    fn the_helper_is_started_the_way_its_android_wants() {
+        assert_eq!(start_verb("23\n"), "startservice");
+        assert_eq!(start_verb("26\n"), "start-foreground-service");
+        assert_eq!(start_verb("35"), "start-foreground-service");
+    }
+
+    #[test]
+    fn a_phone_that_hides_its_android_version_gets_the_newer_start() {
+        // Most phones are Android 8 or newer, where the older start fails.
+        assert_eq!(start_verb(""), "start-foreground-service");
+        assert_eq!(start_verb("error: closed"), "start-foreground-service");
+    }
+
+    #[test]
+    fn a_screen_the_phone_would_not_open_is_seen_on_either_output() {
+        let said = |out: &str, err: &str| Output {
+            status: Default::default(),
+            stdout: out.into(),
+            stderr: err.into(),
+        };
+        let unknown = "Error: Activity not started, unable to resolve Intent\n";
+        assert!(am_refused(&said("Starting: Intent { act=x }\n", unknown)).is_some());
+        assert!(am_refused(&said(unknown, "")).is_some());
+        assert!(am_refused(&said("Starting: Intent { act=x }\n", "")).is_none());
     }
 
     #[test]
