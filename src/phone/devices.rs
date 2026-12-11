@@ -29,7 +29,7 @@ pub fn detect() -> Vec<Phone> {
             let out = phone_state(serial);
             *battery = low_battery(&out);
             *level = battery_level(&out);
-            *form = device_form(out.lines().last().unwrap_or(""));
+            *form = form_in(&out);
         }
     }
     if !phones.is_empty() {
@@ -135,7 +135,7 @@ fn phone_state(serial: &str) -> String {
                 "-s",
                 serial,
                 "shell",
-                "dumpsys battery; getprop ro.build.characteristics",
+                "dumpsys battery; echo __pb_form=$(getprop ro.build.characteristics)",
             ]),
             QUICK,
         )
@@ -230,6 +230,14 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
         }
     }
     phones
+}
+
+/// The form in `phone_state`'s answer, from its marked line; a phone when that line is missing.
+fn form_in(state: &str) -> Form {
+    state
+        .lines()
+        .find_map(|l| l.strip_prefix("__pb_form="))
+        .map_or(Form::Phone, device_form)
 }
 
 /// TV or watch from `ro.build.characteristics` (such as "nosdcard,watch"); anything else is a phone.
@@ -380,6 +388,18 @@ mod tests {
         assert!(is_wifi("adb-R58M-x._adb-tls-connect._tcp"));
         assert!(!is_wifi("R58M"));
         assert!(!is_wifi("emulator-5554"));
+    }
+
+    #[test]
+    fn the_form_is_read_from_its_own_line_wherever_it_comes() {
+        let state = "Current Battery Service state:\n  level: 85\n__pb_form=nosdcard,watch\nWARNING: linker: unused DT entry\n";
+        assert!(form_in(state) == Form::Watch);
+    }
+
+    #[test]
+    fn a_phone_that_gave_no_form_line_is_a_phone() {
+        // Cut short before the form line: the battery lines say nothing about the form.
+        assert!(form_in("Current Battery Service state:\n  tv\n") == Form::Phone);
     }
 
     #[test]
