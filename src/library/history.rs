@@ -277,6 +277,14 @@ fn add_logged(run: &mut Run, dir: &Path) {
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
     {
+        // A run with no record of its own takes its place and start from its log.
+        if run.seq == 0
+            && let Some(seq) = v["seq"].as_u64()
+        {
+            run.seq = seq;
+            run.when = v["when"].as_i64().unwrap_or(run.when);
+            continue;
+        }
         let path =
             |e: &serde_json::Value| e["path"].as_str().filter(|p| inside(p)).map(String::from);
         if let Some(path) = path(&v["added"]) {
@@ -298,11 +306,16 @@ fn add_logged(run: &mut Run, dir: &Path) {
     }
 }
 
-/// Sorts runs oldest first. The clock places them; runs that recorded their place (`seq`) then
-/// take the clock's places for their group in that order, so a clock set back cannot swap
-/// two of them.
+/// Sorts runs oldest first. Runs from versions before runs were numbered (`seq` 0) came before
+/// any numbered run, so they go first, in the clock's order. The clock places the rest; runs
+/// that recorded their place then take the clock's places for their group in that order, so a
+/// clock set back cannot swap two of them. A run whose record is damaged has lost its place
+/// and is placed by the clock alone.
 fn in_order(runs: &mut [Run]) {
-    runs.sort_by(|a, b| (a.when, &a.name).cmp(&(b.when, &b.name)));
+    runs.sort_by(|a, b| {
+        let numbered = |r: &Run| r.seq > 0 || r.damaged;
+        (numbered(a), a.when, &a.name).cmp(&(numbered(b), b.when, &b.name))
+    });
     let slots: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].seq > 0).collect();
     let mut placed: Vec<Run> = slots
         .iter()
@@ -771,8 +784,9 @@ impl Recorder {
     /// not be.
     fn log_all(&self, lines: &[serde_json::Value]) -> bool {
         let mut log = self.log.borrow_mut();
+        let fresh = log.is_none();
         let written = (|| {
-            if log.is_none() {
+            if fresh {
                 fs::create_dir_all(&self.dir)?;
                 *log = Some(
                     fs::OpenOptions::new()
@@ -784,7 +798,19 @@ impl Recorder {
             let Some(file) = log.as_mut() else {
                 return Ok(());
             };
-            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            let mut text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            // The run's place and start lead its log, so a run stopped by a crash before its
+            // record was saved still sorts where it ran.
+            if fresh {
+                let run = self.run.borrow();
+                text.insert_str(
+                    0,
+                    &format!(
+                        "{}\n",
+                        serde_json::json!({"seq": run.seq, "when": run.when})
+                    ),
+                );
+            }
             file.write_all(text.as_bytes())?;
             file.sync_data()
         })();
@@ -1366,6 +1392,45 @@ mod tests {
         assert!(!runs(root)[1].finished);
     }
 
+    #[test]
+    fn a_run_that_crashed_before_its_record_keeps_its_place_from_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1_700_000_000, &[("files/a.txt", "one")]);
+        let rec = Recorder::named(root, "r2", 1_700_000_100);
+        fs::write(root.join("files/new.txt"), "new").unwrap();
+        rec.added(&root.join("files/new.txt"), 3);
+        std::mem::forget(rec);
+        let run_dir = root.join(HISTORY).join("r2");
+        let _ = fs::remove_file(run_dir.join(RUN));
+        // The folder's own time says nothing reliable: here it is before r1.
+        fs::File::open(&run_dir)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+
+        let runs = runs(root);
+
+        let order: Vec<_> = runs.iter().map(|r| (r.name.as_str(), r.seq)).collect();
+        assert_eq!(order, [("r1", 1), ("r2", 2)]);
+        assert_eq!(runs[1].when, 1_700_000_100);
+        assert_eq!(runs[1].added, [("files/new.txt".to_string(), 3)]);
+    }
+
+    #[test]
+    fn runs_from_older_versions_stay_first_when_the_clock_was_set_back() {
+        let run = |name: &str, when, seq| Run {
+            name: name.into(),
+            when,
+            seq,
+            ..Run::default()
+        };
+        let mut runs = vec![run("r3", 50, 2), run("r1", 100, 0), run("r2", 200, 1)];
+        in_order(&mut runs);
+        let names: Vec<_> = runs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["r1", "r2", "r3"]);
+    }
+
     /// A run numbered 1 again would sort before the runs it follows, and a restore would take
     /// their copies for the latest.
     #[test]
@@ -1454,7 +1519,9 @@ mod tests {
         replace(&a, "two");
         fs::write(&new, "new").unwrap();
         rec.added(&new, 3);
-        assert_eq!(before.lines().count(), 2);
+        // The run's place first, then one line for each file.
+        assert_eq!(before.lines().count(), 3);
+        assert!(before.starts_with("{\"seq\":2,"), "{before}");
         assert!(before.contains("\"files/a.txt\"") && before.contains("\"files/new.txt\""));
         assert_eq!(lines(), before);
     }
