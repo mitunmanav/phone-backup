@@ -13,7 +13,7 @@ pub use staging::{
 pub use walk::{Found, Walk, walk};
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Component, Path};
 
 /// Bytes the current user may still write on the drive holding `path`.
@@ -189,6 +189,58 @@ pub fn no_link_below(root: &Path, path: &Path) -> bool {
 /// unreadable: false.
 pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Opens `path`, a file below `root`, to read, refusing a link or junction on the way. The
+/// file is opened without following a link, and the folders are looked at again once it is
+/// open, so a link swapped in after the first look is refused too.
+pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
+    let refused = || io::Error::other("a link or junction is on its way");
+    if !no_link_below(root, path) {
+        return Err(refused());
+    }
+    let file = open_no_follow(path)?;
+    if !no_link_below(root, path) {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+/// Opens the file at `path` to read, but not through a link: Err when `path` is one.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other("the file is a link"));
+    }
+    // A reparse point that is no link, such as a file OneDrive keeps in the cloud: opened the
+    // ordinary way, so the system fetches what it holds.
+    drop(file);
+    fs::File::open(path)
+}
+
+/// Opens the file at `path` to read, but not through a link: Err when `path` is one, also
+/// when it became one while it was being opened.
+#[cfg(not(windows))]
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::File::open(path)?;
+    let (opened, there) = (file.metadata()?, fs::symlink_metadata(path)?);
+    if there.file_type().is_symlink() || (opened.dev(), opened.ino()) != (there.dev(), there.ino())
+    {
+        return Err(io::Error::other("the file is a link"));
+    }
+    Ok(file)
 }
 
 /// True when `path` is a file itself, not a link to one.
@@ -489,6 +541,31 @@ mod tests {
 
         assert!(!is_link(&file));
         assert!(no_link_below(dir.path(), &file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_inside_reads_a_file_but_never_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "not the backup's").unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("a.txt"), "abc").unwrap();
+        symlink(&secret, files.join("b.txt")).unwrap();
+        symlink(outside.path(), dir.path().join("linked")).unwrap();
+
+        let mut text = String::new();
+        open_inside(dir.path(), &files.join("a.txt"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc");
+        assert!(open_inside(dir.path(), &files.join("b.txt")).is_err());
+        assert!(open_inside(dir.path(), &dir.path().join("linked/secret.txt")).is_err());
+        // A file turned into a link after the folders were looked at is still refused.
+        assert!(open_no_follow(&files.join("b.txt")).is_err());
     }
 
     #[test]

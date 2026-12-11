@@ -1,7 +1,7 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{is_device_name, no_link_below, walk, write_whole};
+use crate::disk::{self, is_device_name, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
@@ -188,9 +188,13 @@ pub fn rel(root: &Path, path: &Path) -> String {
 }
 
 pub fn sha256(path: &Path) -> io::Result<String> {
+    to_hex(sha256_bytes(path)?)
+}
+
+fn to_hex(sum: [u8; 32]) -> io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
-    for b in sha256_bytes(path)? {
+    for b in sum {
         hex.push(HEX[usize::from(b >> 4)] as char);
         hex.push(HEX[usize::from(b & 15)] as char);
     }
@@ -199,8 +203,13 @@ pub fn sha256(path: &Path) -> io::Result<String> {
 
 /// SHA-256 of a file, read in chunks so large videos never sit in memory.
 pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
+    sha256_of(fs::File::open(path)?)
+}
+
+/// SHA-256 of what is left to read in `file`.
+fn sha256_of(mut file: fs::File) -> io::Result<[u8; 32]> {
     use sha2::Digest;
-    let (mut file, mut hasher) = (fs::File::open(path)?, sha2::Sha256::new());
+    let mut hasher = sha2::Sha256::new();
     // 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
     let mut buf = vec![0; 1 << 18];
     loop {
@@ -598,11 +607,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 /// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
 /// it could lead anywhere on this computer, so the file counts as one that could not be read.
 fn read_inside(root: &Path, path: &str) -> io::Result<String> {
-    let at = root.join(path);
-    if !no_link_below(root, &at) {
-        return Err(io::Error::other("a link or junction is on its way"));
-    }
-    sha256(&at)
+    to_hex(sha256_of(disk::open_inside(root, &root.join(path))?)?)
 }
 
 /// "for example a, b, c": the first three paths.
