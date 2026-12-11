@@ -1,7 +1,8 @@
 //! Puts the helper APK where src/phone/helper.rs embeds it from. Without a built APK (no Android
 //! tools on this computer) the file is empty: the app still builds, only the helper is missing,
-//! and cargo says so. With PB_REQUIRE_HELPER set, as the release and CI builds set it, a missing
-//! APK fails the build instead, so no published copy ever ships without its helper.
+//! and cargo says so. With PB_REQUIRE_HELPER set (to anything but 0), as the release and CI builds
+//! set it, a missing, empty or broken APK fails the build instead, so no published copy ever
+//! ships without its helper.
 //! Also gives the exe its icon, the one Explorer and shortcuts show.
 
 use std::path::Path;
@@ -14,14 +15,26 @@ fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     let embedded = Path::new(&out).join("helper.apk");
     let apk = "companion/build/outputs/apk/release/companion-release.apk";
-    if std::fs::copy(apk, &embedded).is_err() {
-        if std::env::var_os("PB_REQUIRE_HELPER").is_some() {
+    // "0" or nothing means not required, as a reader of PB_REQUIRE_HELPER=0 would expect.
+    let required = std::env::var("PB_REQUIRE_HELPER").is_ok_and(|v| !v.is_empty() && v != "0");
+    let problem = match std::fs::copy(apk, &embedded) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("is missing".to_string()),
+        Err(e) => Some(format!("cannot be copied: {e}")),
+        // An APK is a zip: one that is empty or cut short would fail only on the phone.
+        Ok(_) => match std::fs::read(&embedded) {
+            Ok(bytes) if bytes.starts_with(b"PK\x03\x04") => None,
+            Ok(_) => Some("is not a whole APK".to_string()),
+            Err(e) => Some(format!("cannot be read: {e}")),
+        },
+    };
+    if let Some(problem) = problem {
+        if required {
             panic!(
-                "{apk} is missing, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
+                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
             );
         }
         println!(
-            "cargo::warning=Built WITHOUT the phone helper: contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
+            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
         );
         std::fs::write(&embedded, b"").unwrap();
     }
