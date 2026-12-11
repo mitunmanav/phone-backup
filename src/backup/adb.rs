@@ -169,6 +169,13 @@ pub(crate) fn app_folder_denied(line: &str) -> bool {
         .any(|w| w[0] == "android" && (w[1] == "data" || w[1] == "obb"))
 }
 
+/// The path inside the storage `remote_root` of `path`, as the listing gave it; None for a path
+/// outside it. A doubled `/`, as some phones' `find` print, is not part of the path.
+fn under<'a>(path: &'a str, remote_root: &str) -> Option<&'a str> {
+    let rel = path.strip_prefix(remote_root)?.strip_prefix('/')?;
+    Some(rel.trim_start_matches('/'))
+}
+
 /// The files under `remote_root`, or None when the phone did not finish the list.
 fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
     parse_listing(
@@ -284,11 +291,10 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
         return Err(NOT_MEASURED.into());
     }
     for (remote_root, _) in found {
-        let prefix = format!("{remote_root}/");
         let list = parse_listing(&ask(&listing_command(&remote_root))).ok_or(NOT_MEASURED)?;
         files.extend(
             list.rows.into_iter().filter_map(|(size, _, path)| {
-                Some((path.strip_prefix(&prefix)?.to_string(), size))
+                Some((under(&path, &remote_root)?.to_string(), size))
             }),
         );
     }
@@ -761,18 +767,17 @@ fn plan_storage(
     }
     plan.problems
         .extend(list.broken_names.iter().map(|n| not_backed_up(n)));
-    let prefix = format!("{remote_root}/");
     let mut rows = list.rows;
     // The same order on every run, so new clashes are numbered the same way.
     rows.sort_by(|a, b| a.2.cmp(&b.2));
     // A file sorted before a folder that gets its name on Windows must not take that name.
     for (_, _, path) in &rows {
-        if let Some(rel) = path.strip_prefix(&prefix) {
+        if let Some(rel) = under(path, remote_root) {
             names.hold_folders(&natural(top, rel));
         }
     }
     for (size, mtime, path) in rows {
-        let Some(rel) = path.strip_prefix(&prefix) else {
+        let Some(rel) = under(&path, remote_root) else {
             continue;
         };
         let local = names.claim(&path, &format!("{top}/{rel}"), &natural(top, rel));
@@ -1310,6 +1315,13 @@ mod tests {
             list.rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
             [format!("{root}/a.jpg")]
         );
+    }
+
+    #[test]
+    fn a_listed_path_with_a_doubled_slash_is_still_inside_its_storage() {
+        assert_eq!(under("/sdcard//DCIM/a.jpg", "/sdcard"), Some("DCIM/a.jpg"));
+        assert_eq!(under("/sdcard/DCIM/a.jpg", "/sdcard"), Some("DCIM/a.jpg"));
+        assert_eq!(under("/sdcard2/a.jpg", "/sdcard"), None);
     }
 
     #[test]
