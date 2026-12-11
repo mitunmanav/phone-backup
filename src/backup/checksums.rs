@@ -209,16 +209,18 @@ pub(crate) fn update_sums_with(
     ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
-    update_sums_by(root, fresh, known, ready, &sha256, report)
+    update_sums_by(root, fresh, known, ready, &sha256, &stopped, report)
 }
 
-/// `update_sums_with`, with `hash` making each new sum.
+/// `update_sums_with`, with `hash` making each new sum. Once `stop` is true, only `fresh` files
+/// are still hashed: they are on this computer already and would have no sum otherwise.
 fn update_sums_by(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     mut ready: HashMap<PathBuf, String>,
     hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
     let file = load_sum_file(root)?;
@@ -252,18 +254,23 @@ fn update_sums_by(
         }
     }
     let mut said = usize::MAX;
+    let arrived: std::collections::HashSet<&PathBuf> = fresh.iter().collect();
     // None when Stop left the file unread, Err when it could not be read.
-    let hashed = par_map(&todo, |p| (!stopped()).then(|| hash(p)), &mut |n| {
-        // Many files: say how far it got, a few times a second at most.
-        if todo.len() > 100 && n / 100 != said / 100 {
-            said = n;
-            report(Msg::Status(format!(
-                "Saving checksums: {} of {}…",
-                count(n),
-                files(todo.len())
-            )));
-        }
-    });
+    let hashed = par_map(
+        &todo,
+        |p| (arrived.contains(p) || !stop()).then(|| hash(p)),
+        &mut |n| {
+            // Many files: say how far it got, a few times a second at most.
+            if todo.len() > 100 && n / 100 != said / 100 {
+                said = n;
+                report(Msg::Status(format!(
+                    "Saving checksums: {} of {}…",
+                    count(n),
+                    files(todo.len())
+                )));
+            }
+        },
+    );
     let mut unread = 0;
     for (p, sum) in todo.iter().zip(hashed) {
         match sum {
@@ -312,7 +319,8 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
-/// it is still in memory and the copy does not wait for it.
+/// it is still in memory and the copy does not wait for it. Stop does not end it: every file
+/// queued has arrived on this computer and needs its sum.
 pub(crate) struct Hasher {
     tx: Option<std::sync::mpsc::Sender<PathBuf>>,
     workers: Vec<std::thread::JoinHandle<Vec<(PathBuf, String)>>>,
@@ -330,9 +338,6 @@ impl Hasher {
                     loop {
                         let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok(path) = next else { break };
-                        if stopped() {
-                            break;
-                        }
                         if let Ok(sum) = sha256(&path) {
                             done.push((path, sum));
                         }
@@ -935,6 +940,32 @@ mod tests {
     }
 
     #[test]
+    fn after_stop_a_file_that_arrived_still_gets_its_sum() {
+        let dir = backup(&[("files/new.jpg", "abc"), ("files/old.jpg", "xyz")]);
+        let (new, old) = (
+            dir.path().join("files/new.jpg"),
+            dir.path().join("files/old.jpg"),
+        );
+
+        update_sums_by(
+            dir.path(),
+            std::slice::from_ref(&new),
+            &[new.clone(), old],
+            HashMap::new(),
+            &sha256,
+            &|| true,
+            &quiet,
+        )
+        .unwrap();
+
+        // The file already in the backup waits for the next run, so Stop ends soon.
+        assert_eq!(
+            read_sums(dir.path()).into_iter().collect::<Vec<_>>(),
+            [("files/new.jpg".to_string(), ABC.to_string())]
+        );
+    }
+
+    #[test]
     fn a_file_that_cannot_be_hashed_is_counted() {
         let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "xyz")]);
         let (a, b) = (
@@ -946,8 +977,16 @@ mod tests {
             false => sha256(p),
         };
 
-        let unread =
-            update_sums_by(dir.path(), &[], &[a, b], HashMap::new(), &locked, &quiet).unwrap();
+        let unread = update_sums_by(
+            dir.path(),
+            &[],
+            &[a, b],
+            HashMap::new(),
+            &locked,
+            &|| false,
+            &quiet,
+        )
+        .unwrap();
 
         assert_eq!(unread, 1);
         assert_eq!(
