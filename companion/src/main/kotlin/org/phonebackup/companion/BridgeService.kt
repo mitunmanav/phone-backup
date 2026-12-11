@@ -45,7 +45,11 @@ class BridgeService : Service() {
     @Volatile private var token: String? = null
     /** Said back in hello, so the PC knows it reached this app and not another one on the port. */
     @Volatile private var proof: String? = null
+    /** Guards `serving` and `startedAgain`: starts come on the main thread, the end of serve() on its own. */
+    private val lock = Any()
     private var serving = false
+    /** A start came while serve() was running and no connection has come since: serve again if it ends. */
+    private var startedAgain = false
 
     override fun onBind(intent: Intent?) = null
 
@@ -57,9 +61,15 @@ class BridgeService : Service() {
         getExternalFilesDir("in")
         if (token.isNullOrEmpty()) {
             stopSelf()
-        } else if (!serving) {
-            serving = true
-            thread { serve() }
+            return START_NOT_STICKY
+        }
+        synchronized(lock) {
+            if (serving) {
+                startedAgain = true
+            } else {
+                serving = true
+                thread { serve() }
+            }
         }
         return START_NOT_STICKY
     }
@@ -91,7 +101,10 @@ class BridgeService : Service() {
                 // Nothing else stops the service if the PC disappears.
                 server.soTimeout = IDLE_MS
                 var open = true
-                while (open) open = server.accept().use { handle(it) }
+                while (open) open = server.accept().use {
+                    synchronized(lock) { startedAgain = false }
+                    handle(it)
+                }
             }
         } catch (_: BindException) {
             // Another app holds the port. Without this note the PC could only say "unlock the phone".
@@ -102,7 +115,16 @@ class BridgeService : Service() {
         } catch (_: IOException) {
             // A timeout or a dropped connection: the PC starts the service again if it still needs it.
         } finally {
-            stopSelf()
+            // A start that came while this was ending is a PC about to connect: it must find a listener.
+            synchronized(lock) {
+                if (startedAgain) {
+                    startedAgain = false
+                    thread { serve() }
+                } else {
+                    serving = false
+                    stopSelf()
+                }
+            }
         }
     }
 
