@@ -1,6 +1,7 @@
 //! Saving personal data during a backup: messages, MMS attachments and contacts.
 
 use crate::backup::adb::{complete, ended, listed};
+use crate::backup::names::file_name;
 use crate::disk::{Staged, safe_name};
 use crate::export::mms_tables;
 use crate::library::{AsOf, Recorder, file_in};
@@ -160,7 +161,11 @@ impl SavedFile {
             return true;
         };
         // The backup names a part without a name "part"; its text gives such a name as empty.
-        let named = |n: &str| of.file == safe_name(&format!("{id}_{n}"));
+        // Backups made before names ending in ".pbenc" got a "_" kept them without it.
+        let named = |n: &str| {
+            let given = format!("{id}_{n}");
+            of.file == file_name(&given) || of.file == safe_name(&given)
+        };
         let name = name.trim();
         of.mid == mid && of.date == date && (named(name) || name.is_empty() && named("part"))
     }
@@ -282,7 +287,7 @@ fn save_attachments(
                 continue;
             }
         };
-        let plain = dir.join(safe_name(&format!("{id}_{name}")));
+        let plain = dir.join(file_name(&format!("{id}_{name}")));
         let sealed = crypt::sealed_path(&plain);
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);
@@ -529,6 +534,21 @@ mod tests {
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
         assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn an_attachment_named_like_a_sealed_copy_is_saved_under_another_name() {
+        let (_root, dir, rec) = backup();
+        let parts = "Row: 0 _id=3, mid=4, ct=application/octet-stream, cl=x.pbenc\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"not sealed")));
+
+        assert!(got.all_saved);
+        assert_eq!(
+            fs::read_to_string(dir.join("3_x.pbenc_")).unwrap(),
+            "not sealed"
+        );
+        assert!(!dir.join("3_x.pbenc").exists());
     }
 
     #[test]
