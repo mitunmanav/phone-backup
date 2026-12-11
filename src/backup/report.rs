@@ -1,8 +1,8 @@
 //! The reports a backup and a restore leave beside the files, and facts for fixing problems.
 
-use crate::backup::Summary;
 use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
+use crate::backup::{Kept, Summary};
 use crate::disk::write_whole;
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
@@ -126,14 +126,17 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
         body += &format!(" The backup holds {}.", files(held));
     }
     body += "\n";
-    for (what, ok) in &s.data {
-        let state = if *ok {
-            "saved"
-        } else {
-            "the phone did not allow reading it"
+    for (what, kept) in &s.data {
+        let state = match kept {
+            Kept::Saved => "saved",
+            Kept::Partly => {
+                "saved, but some of their pictures could not be; back up again to try them again"
+            }
+            Kept::Refused => "the phone did not allow reading it",
+            Kept::NotSaved => "could not be saved on this computer",
         };
         body += &format!("{what}: {state}\n");
-        if *what == "Contacts" && *ok {
+        if *what == "Contacts" && *kept == Kept::Saved {
             body += &format!("{NO_CONTACT_PHOTOS}\n");
         }
     }
@@ -255,7 +258,7 @@ mod tests {
             files: 3,
             copied: 1,
             errors: vec![r"/sdcard/b.jpg -> C:\b.jpg".into()],
-            data: vec![("Contacts", true), ("Messages", false)],
+            data: vec![("Contacts", Kept::Saved), ("Messages", Kept::Refused)],
             notes: vec!["Some messages may be missing.".into()],
             problems: vec![],
             full: true,
@@ -294,7 +297,7 @@ mod tests {
             files: 0,
             copied: 0,
             errors: vec![],
-            data: vec![("Contacts", true)],
+            data: vec![("Contacts", Kept::Saved)],
             notes: vec![],
             problems: vec![],
             full: true,

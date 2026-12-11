@@ -66,7 +66,9 @@ pub(crate) fn running_words(status: &str, now: &str) -> (String, String) {
 /// Files that could not be copied, what the phone refused to give, and what else went wrong.
 pub(crate) fn problems(done: &[Summary]) -> usize {
     done.iter()
-        .map(|s| s.errors.len() + s.data.iter().filter(|d| !d.1).count() + s.problems.len())
+        .map(|s| {
+            s.errors.len() + s.data.iter().filter(|d| d.1 != Kept::Saved).count() + s.problems.len()
+        })
         .sum()
 }
 
@@ -1336,7 +1338,7 @@ impl App {
                 for s in summaries {
                     // A clean backup has said all it needs in the command bar.
                     let clean = s.errors.is_empty()
-                        && s.data.iter().all(|d| d.1)
+                        && s.data.iter().all(|d| d.1 == Kept::Saved)
                         && s.notes.is_empty()
                         && s.problems.is_empty()
                         && s.full
@@ -1387,8 +1389,8 @@ impl App {
                         }
                         if s.full {
                             let mut saved: Vec<_> = s.pick.apps.then(|| "installed apps".to_string()).into_iter().collect();
-                            saved.extend(s.data.iter().filter(|d| d.1).map(|d| d.0.to_lowercase()));
-                            let refused: Vec<_> = s.data.iter().filter(|d| !d.1).map(|d| d.0.to_lowercase()).collect();
+                            saved.extend(s.data.iter().filter(|d| matches!(d.1, Kept::Saved | Kept::Partly)).map(|d| d.0.to_lowercase()));
+                            let refused: Vec<_> = s.data.iter().filter(|d| d.1 == Kept::Refused).map(|d| d.0.to_lowercase()).collect();
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
@@ -1397,6 +1399,10 @@ impl App {
                             }
                             if !refused.is_empty() {
                                 ui.label(format!("Your phone did not allow reading {}.", or_list(&refused)));
+                            }
+                            // Data this computer could not save has its own note, below.
+                            if s.data.iter().any(|d| d.1 == Kept::Partly) {
+                                ui.label("Some pictures in picture messages could not be saved. Back up again to try them again.");
                             }
                         } else {
                             ui.label("Apps, contacts and messages were not saved. Turn on USB debugging to include them.");
@@ -1636,10 +1642,13 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         };
-        assert_eq!(problems(&[summary(0, vec![("Contacts", true)])]), 0);
+        assert_eq!(problems(&[summary(0, vec![("Contacts", Kept::Saved)])]), 0);
         assert_eq!(
             problems(&[
-                summary(2, vec![("Contacts", true), ("Messages", false)]),
+                summary(
+                    2,
+                    vec![("Contacts", Kept::Saved), ("Messages", Kept::Refused)]
+                ),
                 summary(1, vec![]),
             ]),
             4

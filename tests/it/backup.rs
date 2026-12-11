@@ -1,8 +1,10 @@
 //! Backing up a phone, and a backup folder as the other features read it: checksums and
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
-use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
-use phone_backup::backup::{CHECKSUMS, Pick, REPORT, adb_backup, load_sums, update_sums, verify};
+use crate::common::{FakePhone, TIME, back_up, files_only, folder, personal_only, put};
+use phone_backup::backup::{
+    CHECKSUMS, Kept, Pick, REPORT, adb_backup, load_sums, update_sums, verify,
+};
 use phone_backup::disk::walk;
 use phone_backup::job::STOPPED;
 use phone_backup::library::{file_as_of, runs};
@@ -584,5 +586,63 @@ fn a_backup_with_an_unhashable_file_says_so() {
             .any(|p| p.starts_with("1 file could not be read to save its checksum")),
         "{:?}",
         s.problems
+    );
+}
+
+/// A backup folder for the fake phone in `dest` whose `data` folder is a file, so nothing of
+/// the personal data can be saved there; and the folder.
+fn data_folder_blocked(dest: &Path) -> PathBuf {
+    let root = dest.join("Pixel_FAKE0001");
+    put(&root, &[("data", "a file where the data folder goes")]);
+    root
+}
+
+#[test]
+fn personal_data_this_computer_could_not_save_is_not_blamed_on_the_phone() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = data_folder_blocked(dest.path());
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Contacts", Kept::NotSaved)),
+        "{:?}",
+        s.data
+    );
+    let report = text(&root, REPORT);
+    assert!(
+        report.contains("Contacts: could not be saved on this computer"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("Contacts: the phone did not allow"),
+        "{report}"
+    );
+}
+
+#[test]
+fn picture_messages_saved_without_some_pictures_are_partly_saved() {
+    let phone = FakePhone::with_helper();
+    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
+    let dest = folder();
+    let root = dest.path().join("Pixel_FAKE0001");
+    put(
+        &root,
+        &[("data/mms", "a file where the pictures folder goes")],
+    );
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Partly)),
+        "{:?}",
+        s.data
+    );
+    let report = text(&root, REPORT);
+    assert!(
+        report.contains("Picture messages: saved, but some of their pictures could not be"),
+        "{report}"
     );
 }

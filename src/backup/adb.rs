@@ -9,7 +9,7 @@ use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
-use crate::backup::{Pick, Summary, is_junk, kind};
+use crate::backup::{Kept, Pick, Summary, is_junk, kind};
 use crate::disk::{
     fits, free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole,
 };
@@ -1052,8 +1052,8 @@ fn copy_files(
 /// What the personal data step did.
 #[derive(Default)]
 struct Personal {
-    /// (what, saved?) for each kind of data.
-    saved: Vec<(&'static str, bool)>,
+    /// What became of each kind of data.
+    saved: Vec<(&'static str, Kept)>,
     notes: Vec<String>,
     /// Files written this time.
     written: Vec<PathBuf>,
@@ -1174,12 +1174,13 @@ fn save_personal(
         if ok && let Some(note) = helper::plain_note(label, fuller.plain) {
             out.notes.push(note);
         }
-        // Read from the phone and every file of it saved.
-        let mut saved = ok;
+        let mut kept = if ok { Kept::Saved } else { Kept::Refused };
         if ok {
             if file == "mms.txt" {
                 let att = mms_attachments(phone, &dir.join("mms"), rec, &text);
-                saved &= att.all_saved;
+                if !att.all_saved {
+                    kept = Kept::Partly;
+                }
                 out.written.extend(att.written);
                 out.held.extend(att.held);
                 if att.stop.is_some() {
@@ -1188,13 +1189,13 @@ fn save_personal(
                 }
             }
             if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), &mut out.written) {
-                saved = false;
+                kept = Kept::NotSaved;
                 out.notes.push(format!(
                     "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
                 ));
             }
         }
-        out.saved.push((label, saved));
+        out.saved.push((label, kept));
     }
     if helper.is_some() {
         status(helper::REMOVING);

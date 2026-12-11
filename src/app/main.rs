@@ -16,7 +16,7 @@ use eframe::egui::{
 use fixture::*;
 use jobs::Event;
 use lifecycle::remove_old_open_copies;
-use phone_backup::backup::{KINDS, Pick, Summary, Tally};
+use phone_backup::backup::{KINDS, Kept, Pick, Summary, Tally};
 use phone_backup::job::Msg;
 use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;

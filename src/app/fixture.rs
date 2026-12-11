@@ -93,9 +93,9 @@ impl App {
                     copied: 1,
                     errors: vec!["x".into()],
                     data: vec![
-                        ("Contacts", true),
-                        ("Call history", false),
-                        ("Messages", false),
+                        ("Contacts", Kept::Saved),
+                        ("Call history", Kept::Refused),
+                        ("Messages", Kept::Refused),
                     ],
                     notes: vec![
                         "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into(),
@@ -416,7 +416,7 @@ impl App {
                         files: 128_456,
                         copied: 1_093,
                         errors: vec![],
-                        data: vec![("Contacts", true), ("Messages", true)],
+                        data: vec![("Contacts", Kept::Saved), ("Messages", Kept::Saved)],
                         notes: vec![],
                         problems: vec![],
                         full: true,

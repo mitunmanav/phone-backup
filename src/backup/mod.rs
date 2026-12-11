@@ -37,14 +37,27 @@ use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// What a backup did with one kind of personal data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Read from the phone and saved on this computer.
+    Saved,
+    /// Picture messages saved, but some of their pictures were not.
+    Partly,
+    /// The phone did not allow reading it.
+    Refused,
+    /// Read from the phone, but this computer could not save it.
+    NotSaved,
+}
+
 pub struct Summary {
     pub name: String,
     pub root: PathBuf,
     pub files: usize,
     pub copied: usize,
     pub errors: Vec<String>,
-    /// (what, saved?) for contacts, call history, messages and the calendar. Empty for MTP.
-    pub data: Vec<(&'static str, bool)>,
+    /// What became of contacts, call history, messages and the calendar. Empty for MTP.
+    pub data: Vec<(&'static str, Kept)>,
     /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
     pub notes: Vec<String>,
     /// What went wrong besides the copies, one sentence each: a list the backup could not save,
