@@ -964,8 +964,9 @@ fn restore_files_as(
             sending = right.into_iter().map(|(_, j)| j).collect();
         }
         // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
-        // temp folder and goes with it.
-        let steps: Vec<String> = sending
+        // temp folder and goes with it, in the same line, so broken copies never wait on the
+        // phone for the rest of the restore. The folder stays listed until the end, in case.
+        let mut steps: Vec<String> = sending
             .iter()
             .enumerate()
             .map(|(i, j)| {
@@ -973,6 +974,7 @@ fn restore_files_as(
                 publish_step(i, &at, &j.remote, j.size)
             })
             .collect();
+        steps.push(format!("rm -rf {}", sh_quote(temp)));
         let done = publish(device, &steps);
         for (i, job) in sending.into_iter().enumerate() {
             if done.moved.contains(&i) {

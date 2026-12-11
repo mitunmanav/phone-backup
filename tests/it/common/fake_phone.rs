@@ -1072,6 +1072,12 @@ fn publish(s: &mut State, line: &str) -> String {
             out += &format!("OK:{i}\n");
         }
     }
+    // The batch's temp folder goes at the end of the line.
+    for step in line.split("; ").filter(|step| step.starts_with("rm -rf ")) {
+        if let Some(dir) = words(step).get(2) {
+            remove(s, dir);
+        }
+    }
     out
 }
 

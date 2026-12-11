@@ -544,6 +544,32 @@ fn a_broken_copy_is_removed_without_touching_a_file_another_app_made() {
 }
 
 #[test]
+fn each_batchs_temp_folder_goes_before_the_next_batch_is_published() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    // Broken copies caught by their size, in the publish line.
+    new.break_pushes();
+    new.drop_sha256sum();
+
+    let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    let lines = new.shell_lines();
+    let at = |f: &dyn Fn(&String) -> bool| lines.iter().position(f);
+    let first_gone = at(&|l| l.contains("rm -rf ") && l.contains("-0.part"));
+    let second_published = at(&|l| l.contains("echo HAD:") && l.contains("-1.part"));
+    assert!(
+        first_gone.is_some() && first_gone < second_published,
+        "{said}\n{lines:#?}"
+    );
+    assert!(
+        new.paths().iter().all(|p| !p.contains(".part")),
+        "{:?}",
+        new.paths()
+    );
+}
+
+#[test]
 fn a_broken_copy_that_could_not_be_removed_is_named_not_skipped_next_time() {
     let dest = folder();
     let (old, root) = backed_up(dest.path());
