@@ -140,6 +140,17 @@ jobs:
         shell: powershell
         run: packaging\msix\build.ps1 -AllowNoHelper
 
+      - name: Check the package has its taskbar icons
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $msix = (Get-ChildItem dist -Filter 'PhoneBackup-*-x64.msix' | Select-Object -First 1).FullName
+          $zip = [IO.Compression.ZipFile]::OpenRead($msix)
+          try { $names = $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }
+          $want = @('resources.pri') + (16, 24, 32, 48, 256 | ForEach-Object { "Assets/Square44x44Logo.targetsize-${_}_altform-unplated.png" })
+          $missing = $want | Where-Object { $names -notcontains $_ }
+          if ($missing) { throw "The package is missing: $($missing -join ', ')" }
+
       # Runners are administrators, which the script needs.
       - name: Install and start the package
         shell: powershell

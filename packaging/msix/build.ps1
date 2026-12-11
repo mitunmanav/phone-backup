@@ -68,6 +68,11 @@ $makeAppx = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
 if (-not $makeAppx) {
     throw "MakeAppx.exe was not found in $kits. Install the Windows SDK."
 }
+# MakePri.exe sits beside it; it lists the taskbar icon sizes so Windows can pick them.
+$makePri = Join-Path (Split-Path $makeAppx) 'makepri.exe'
+if (-not (Test-Path $makePri)) {
+    throw "MakePri.exe was not found beside $makeAppx. Install the Windows SDK."
+}
 
 # The folder the package is made from: the exe, the filled manifest, the logos.
 $layout = Join-Path $Out 'msix-layout'
@@ -106,9 +111,23 @@ try {
     Save-Logo 'Square150x150Logo.png' 150 150
     Save-Logo 'Wide310x150Logo.png' 310 150
     Save-Logo 'StoreLogo.png' 50 50
+    # The taskbar, Start list and Alt+Tab ask for these exact sizes. The "unplated" ones are drawn
+    # with no colored square behind them, as other apps' icons are on the taskbar.
+    foreach ($size in 16, 24, 32, 48, 256) {
+        Save-Logo "Square44x44Logo.targetsize-$size.png" $size $size
+        Save-Logo "Square44x44Logo.targetsize-${size}_altform-unplated.png" $size $size
+    }
 } finally {
     $logo.Dispose()
 }
+
+# Without this index Windows only sees the plain file names, not the sizes above.
+$priConfig = Join-Path $Out 'priconfig.xml'
+& $makePri createconfig /cf $priConfig /dq en-US /pv 10.0.0 /o | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "MakePri createconfig failed (exit code $LASTEXITCODE)." }
+& $makePri new /pr $layout /cf $priConfig /mn (Join-Path $layout 'AppxManifest.xml') /of (Join-Path $layout 'resources.pri') /o | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "MakePri failed (exit code $LASTEXITCODE)." }
+Remove-Item $priConfig
 
 $msix = Join-Path $Out "PhoneBackup-$Version-x64.msix"
 & $makeAppx pack /d $layout /p $msix /o | Out-Host

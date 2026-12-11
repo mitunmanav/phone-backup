@@ -3,7 +3,7 @@
 - `AppxManifest.xml`: the package description; `build.ps1` fills in its `{{...}}` values.
 - `listing.md`: the Store listing text (description and search terms), pasted into Partner Center.
 - `identity.json`: the package name and publisher, as Partner Center gives them (Product management, Product identity).
-- `build.ps1`: turns `target\release\phone-backup.exe` into `dist\PhoneBackup-<version>-x64.msix`, making the logos from `assets\logo.png`.
+- `build.ps1`: turns `target\release\phone-backup.exe` into `dist\PhoneBackup-<version>-x64.msix`, making the logos from `assets\logo.png` (with the taskbar sizes and their index, `resources.pri`).
 - The exe must carry the phone helper: build it with `build-helper.ps1`, not plain `cargo build`. The script refuses an exe without it.
 - The one command, after that build: `powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1`
 - The `.msix` is unsigned on purpose: the Store signs it when it is uploaded.
