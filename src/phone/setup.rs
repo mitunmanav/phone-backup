@@ -124,10 +124,14 @@ pub fn check_update() -> Result<Option<String>, String> {
 
 /// The version in a ".../releases/tag/v1.2.3" address, when it is newer than `current`.
 fn newer_release(address: &str, current: &str) -> Result<Option<String>, String> {
+    // A test version such as 1.0.0-rc1 reads as its numbers, and comes before 1.0.0 itself.
     let numbers = |v: &str| {
-        v.split('.')
+        let (numbers, test) = v.split_once('-').map_or((v, false), |(n, _)| (n, true));
+        let numbers = numbers
+            .split('.')
             .map(|n| n.parse::<u32>().ok())
-            .collect::<Option<Vec<_>>>()
+            .collect::<Option<Vec<_>>>()?;
+        Some((numbers, !test))
     };
     let latest = address.rsplit_once("/tag/v").map_or("", |x| x.1.trim());
     let Some(new) = numbers(latest) else {
@@ -346,6 +350,23 @@ mod tests {
         assert_eq!(new(&at("0.8.0"), "0.9.0"), Ok(None));
         assert!(new("", "0.9.0").is_err());
         assert!(new("https://github.com/a/b/releases", "0.9.0").is_err());
-        assert!(new(&at("1.0.0-rc1"), "0.9.0").is_err());
+        assert!(new(&at("1.0"), "0.9.0").is_ok());
+        assert!(new(&at("one"), "0.9.0").is_err());
+    }
+
+    #[test]
+    fn a_test_version_reads_as_its_numbers() {
+        let at = |v: &str| format!("https://github.com/a/b/releases/tag/v{v}");
+        let new = newer_release;
+        assert_eq!(new(&at("1.0.0-rc1"), "0.9.0"), Ok(Some("1.0.0-rc1".into())));
+        assert_eq!(new(&at("0.8.0"), "0.9.0-rc1"), Ok(None));
+    }
+
+    #[test]
+    fn the_finished_release_is_newer_than_its_test_version() {
+        let at = |v: &str| format!("https://github.com/a/b/releases/tag/v{v}");
+        let new = newer_release;
+        assert_eq!(new(&at("1.0.0"), "1.0.0-rc1"), Ok(Some("1.0.0".into())));
+        assert_eq!(new(&at("1.0.0-rc1"), "1.0.0"), Ok(None));
     }
 }
