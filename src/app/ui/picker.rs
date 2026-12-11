@@ -93,7 +93,7 @@ fn dir_name(dir: &Path, folder: &Path) -> String {
 
 /// Frees the thumbnails not on screen once more than `keep` are loaded. They are made again
 /// when scrolled back to.
-fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: usize) {
+pub(crate) fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: usize) {
     if thumbs.len() > keep {
         thumbs.retain(|path, _| shown.contains(path));
     }

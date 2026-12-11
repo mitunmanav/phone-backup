@@ -4,6 +4,11 @@ use crate::*;
 /// How many messages of a conversation are drawn at first, and how many more each click adds.
 const PAGE: usize = 200;
 const ROW: f32 = 48.0;
+/// Past this many previews, those of messages no longer on screen are freed.
+const PREVIEWS_KEPT: usize = 200;
+
+/// Paths to make previews of, each asked under its request's number.
+type PreviewAsk = (u64, Vec<PathBuf>);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Part {
@@ -29,12 +34,14 @@ pub(crate) struct Reading {
     /// Previews of the open conversation's attachments on screen, made on a worker. None: not
     /// a picture. Another conversation drops them.
     previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    /// The conversation, messages drawn and messages found that previews were asked for.
-    previews_for: Option<(usize, usize, usize)>,
+    /// The conversation, messages drawn and search words that previews were asked for.
+    previews_for: Option<(usize, usize, String)>,
     /// The newest preview request; a worker making older ones stops, and what it made is dropped.
     preview_gen: Arc<AtomicU64>,
     preview_tx: mpsc::Sender<(u64, PathBuf, Option<egui::ColorImage>)>,
     preview_rx: mpsc::Receiver<(u64, PathBuf, Option<egui::ColorImage>)>,
+    /// The one worker that makes previews, started at the first request.
+    preview_ask: Option<mpsc::Sender<PreviewAsk>>,
     /// Everything search looks in, in lower case, made at the first search instead of on
     /// every key press.
     lower: Option<Lower>,
@@ -88,6 +95,7 @@ impl Reading {
             preview_gen: Arc::new(AtomicU64::new(0)),
             preview_tx,
             preview_rx,
+            preview_ask: None,
             lower: None,
         };
         r.refilter();
@@ -245,39 +253,32 @@ impl Reading {
             });
             self.previews.insert(path, texture);
         }
-        let want = (index, self.limit, self.open_shown.len());
-        if self.previews_for == Some(want) {
+        // The search words, not how many messages they find: two searches can find as many.
+        let want = (index, self.limit, self.query.clone());
+        if self.previews_for.as_ref() == Some(&want) {
             return;
         }
-        if self.previews_for.is_none_or(|(i, ..)| i != index) {
+        if self.previews_for.as_ref().is_none_or(|(i, ..)| *i != index) {
             self.previews.clear();
         }
         self.previews_for = Some(want);
         let from = self.open_shown.len().saturating_sub(self.limit);
-        let paths = preview_paths(
-            &self.book.threads[index].messages,
-            &self.open_shown[from..],
-            &self.previews,
-        );
+        let messages = &self.book.threads[index].messages;
+        let on_screen = preview_paths(messages, &self.open_shown[from..], &HashMap::<_, ()>::new());
+        forget_thumbs(&mut self.previews, &on_screen, PREVIEWS_KEPT);
+        let paths = preview_paths(messages, &self.open_shown[from..], &self.previews);
         let asked = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let (tx, ctx, newest) = (
-            self.preview_tx.clone(),
-            ctx.clone(),
-            self.preview_gen.clone(),
-        );
-        // One worker at a time: it stops once a newer request is made or the page closes.
-        thread::spawn(move || {
-            for path in paths {
-                if newest.load(Ordering::Relaxed) != asked {
-                    break;
-                }
-                let image = thumbnail(&path);
-                if tx.send((asked, path, image)).is_err() {
-                    break;
-                }
-                ctx.request_repaint();
-            }
+        let ask = self.preview_ask.get_or_insert_with(|| {
+            let (ask, asks) = mpsc::channel();
+            let (tx, ctx, newest) = (
+                self.preview_tx.clone(),
+                ctx.clone(),
+                self.preview_gen.clone(),
+            );
+            thread::spawn(move || make_previews(&asks, &tx, &ctx, &newest));
+            ask
         });
+        let _ = ask.send((asked, paths));
     }
 
     fn messages(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -356,6 +357,34 @@ impl Reading {
 
 /// The attachments of the messages on screen (`shown`) that have no preview yet, newest
 /// first: those are at the bottom, where the conversation opens.
+/// The preview worker: makes the pictures of the newest request, one at a time, until a newer
+/// request comes or the page closes, which ends it.
+fn make_previews(
+    asks: &mpsc::Receiver<PreviewAsk>,
+    tx: &mpsc::Sender<(u64, PathBuf, Option<egui::ColorImage>)>,
+    ctx: &egui::Context,
+    newest: &AtomicU64,
+) {
+    while let Ok(mut ask) = asks.recv() {
+        // Requests that came while it worked: only the newest matters.
+        while let Ok(newer) = asks.try_recv() {
+            ask = newer;
+        }
+        let (asked, paths) = ask;
+        for path in paths {
+            if newest.load(Ordering::Relaxed) != asked {
+                break;
+            }
+            // A picture that makes the decoder fail inside has no preview, and the rest do.
+            let image = crate::jobs::caught(|| thumbnail(&path)).ok().flatten();
+            if tx.send((asked, path, image)).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn preview_paths<T>(
     messages: &[crate::export::Said],
     shown: &[usize],
@@ -565,6 +594,51 @@ impl App {
 mod tests {
     use super::*;
     use crate::export::Thread;
+
+    #[test]
+    fn previews_are_asked_again_for_new_search_words_and_old_ones_are_freed() {
+        let said = |text: &str, file: &str| crate::export::Said {
+            when: String::new(),
+            me: false,
+            text: text.into(),
+            files: vec![(file.into(), Some(PathBuf::from(file)))],
+        };
+        let messages = vec![said("beach day", "a.jpg"), said("park day", "b.jpg")];
+        let book = Book {
+            threads: vec![Thread {
+                who: "Ann".into(),
+                messages,
+            }],
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut r = Reading::new(String::new(), book);
+        let ctx = egui::Context::default();
+        let asked = |r: &Reading| r.preview_gen.load(Ordering::Relaxed);
+        r.open(0);
+
+        r.load_previews(&ctx, 0);
+        r.load_previews(&ctx, 0);
+        assert_eq!(asked(&r), 1);
+
+        // Each search finds one message: a new count would not tell them apart.
+        r.query = "beach".into();
+        r.refilter();
+        r.load_previews(&ctx, 0);
+        r.query = "park".into();
+        r.refilter();
+        for n in 0..PREVIEWS_KEPT {
+            r.previews
+                .insert(PathBuf::from(format!("old{n}.jpg")), None);
+        }
+        r.previews.insert(PathBuf::from("b.jpg"), None);
+        r.load_previews(&ctx, 0);
+
+        assert_eq!(asked(&r), 3);
+        assert_eq!(r.previews.len(), 1);
+        assert!(r.previews.contains_key(Path::new("b.jpg")));
+    }
 
     #[test]
     fn an_attachment_that_cannot_be_copied_out_says_why() {
