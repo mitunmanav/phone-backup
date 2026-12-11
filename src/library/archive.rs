@@ -16,7 +16,7 @@ use crate::password::{
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
 use crate::words::{changed_since_backup, count, files, size, were};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -106,16 +106,36 @@ fn copy_until_stopped(r: impl Read, w: &mut impl Write, stop: &dyn Fn() -> bool)
 /// ending in `.part` included, but not exports, this app's unfinished copies, links, or the
 /// backup's own checksums and password files, which do not describe the archive's files. Err
 /// when a folder cannot be read, so an archive never leaves files out without saying so.
-fn archive_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+fn archive_files(root: &Path, sealed: bool) -> Result<Vec<PathBuf>, String> {
     let found = walk(root, is_scratch_folder);
     if let Some((path, e)) = found.errors.first() {
         return Err(format!("Cannot read {}: {e}", path.display()));
     }
-    Ok(found
+    let all: Vec<PathBuf> = found
         .files
         .into_iter()
         .filter(|f| ![CHECKSUMS, LOCK, LOCK_COPY].contains(&f.rel.as_str()))
         .map(|f| f.path)
+        .collect();
+    // A file kept both plain and sealed (`x` and `x.pbenc`, left by a stop part way through
+    // a password change) would go in the zip twice under one name. Only the form the backup
+    // uses now is added: the sealed one in a backup with a password, else the plain one.
+    let names: HashSet<&PathBuf> = all.iter().collect();
+    let pair = |f: &PathBuf| {
+        if is_sealed(f) {
+            names.contains(&plain_path(f))
+        } else {
+            names.contains(&crypt::sealed_path(f))
+        }
+    };
+    let keep: Vec<bool> = all
+        .iter()
+        .map(|f| !pair(f) || is_sealed(f) == sealed)
+        .collect();
+    Ok(all
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(f, k)| k.then_some(f))
         .collect())
 }
 
@@ -191,7 +211,7 @@ pub fn save_archive(
         Some(_) => Some(key(root).ok_or(LOCKED)?),
         None => None,
     };
-    let list = archive_files(root)?;
+    let list = archive_files(root, lock.is_some())?;
     // Only files the backup lists are listed in the archive: its own reports and history
     // change on the next backup, and must not read as damage then.
     // Checksums that cannot be read would make an archive that lists nothing to check.
@@ -1051,6 +1071,39 @@ mod tests {
         assert_eq!(err, STOPPED_OPEN);
         assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
         forget(root);
+    }
+
+    #[test]
+    fn a_file_kept_both_plain_and_sealed_goes_in_once_in_the_form_in_use() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, out) = (root.path(), out.path());
+        backup(root);
+        set_password(root, "backup pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // A stop part way through left the old plain copy beside the sealed one.
+        fs::write(root.join("data/sms.txt"), "an older plain copy").unwrap();
+        let zip = out.join("Pair.zip");
+
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        let mut text = String::new();
+        open_zip(&zip)
+            .unwrap()
+            .by_name_decrypt("data/sms.txt", b"zip pw")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "Row: 0 body=hello\n");
+        forget(root);
+
+        // Without a password, the plain copy is the one in use.
+        let plain = tempfile::tempdir().unwrap();
+        let plain = plain.path();
+        backup(plain);
+        fs::write(plain.join("data/sms.txt.pbenc"), "left by an old password").unwrap();
+        let list = archive_files(plain, false).unwrap();
+        assert!(list.contains(&plain.join("data/sms.txt")));
+        assert!(!list.contains(&plain.join("data/sms.txt.pbenc")));
     }
 
     #[test]
