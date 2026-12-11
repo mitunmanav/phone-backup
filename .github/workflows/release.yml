@@ -120,14 +120,20 @@ jobs:
       - name: Build Store package
         if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-')
         shell: powershell
-        run: packaging\msix\build.ps1 -Version ${{ steps.version.outputs.version }}
+        # The version goes in through env, not into the script's text, so no value can change
+        # what the script runs.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: packaging\msix\build.ps1 -Version $env:VERSION
 
       - name: Package release and checksums
         if: steps.version.outputs.new == 'true'
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $asset = "PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe"
-          $helper = "PhoneBackupHelper-${{ steps.version.outputs.version }}.apk"
+          $asset = "PhoneBackup-$env:VERSION-windows-x64.exe"
+          $helper = "PhoneBackupHelper-$env:VERSION.apk"
           Copy-Item "target/release/phone-backup.exe" $asset
           Copy-Item "companion/build/outputs/apk/release/companion-release.apk" $helper
           $asset, $helper | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content "SHA256SUMS.txt" -Encoding ascii

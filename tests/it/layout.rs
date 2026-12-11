@@ -256,3 +256,61 @@ fn enclosing_mod<'a>(before: &[&'a str], depth: usize) -> Option<&'a str> {
     let opener = opener.strip_prefix("pub(crate) ").unwrap_or(opener);
     opener.strip_prefix("mod ")?.strip_suffix(" {")
 }
+
+/// The lines of every `run:` script in a workflow, each with its line number: the `run:` line's
+/// own text, and for `run: |` the lines indented under it.
+fn run_scripts(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let line = lines[n];
+        let key = line
+            .trim_start()
+            .strip_prefix("- ")
+            .unwrap_or(line.trim_start());
+        let Some(rest) = key.strip_prefix("run:") else {
+            n += 1;
+            continue;
+        };
+        out.push((n + 1, rest.to_string()));
+        n += 1;
+        if rest.trim() == "|" {
+            while n < lines.len() && (lines[n].trim().is_empty() || indent(lines[n]) > indent(line))
+            {
+                out.push((n + 1, lines[n].to_string()));
+                n += 1;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn workflow_scripts_take_step_values_from_env_not_their_text() {
+    // A value pasted into a script's text by `${{ }}` becomes code if it ever holds a quote or a
+    // semicolon. Through `env:` it stays a value whatever it holds.
+    for (rel, path) in fs::read_dir(repo().join(".github/workflows"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.strip_prefix(repo()).unwrap().display().to_string(), p))
+    {
+        let text = fs::read_to_string(&path).unwrap();
+        for (n, line) in run_scripts(&text) {
+            for source in ["steps.", "needs.", "inputs.", "github.event"] {
+                assert!(
+                    !line.contains(&format!("${{{{ {source}")),
+                    "{rel}:{n}: a `run:` script reads `${{{{ {}... }}}}` from its own text. Pass it in through the step's `env:` and read it as an environment variable.",
+                    source.trim_end_matches('.')
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_script_is_read_whole_and_nothing_after_it() {
+    let text = "      - run: echo one\n      - name: two\n        run: |\n          echo ${{ steps.a.outputs.b }}\n\n          echo three\n        env:\n          X: ${{ steps.c.outputs.d }}\n";
+    let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(lines, [1, 3, 4, 5, 6]);
+}
