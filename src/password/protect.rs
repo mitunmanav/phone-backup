@@ -105,10 +105,11 @@ struct Converted {
 /// are), then renames them in the checksums and the history. Needs the backup unlocked.
 fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Converted, String> {
     let key = key(root).ok_or(LOCKED)?;
-    let listed = listed_sums(root)?;
     let mut out = Converted::default();
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
+        // Read each time: the run that moved a copy into history lists its sum.
+        let listed = listed_sums(root)?;
         let todo: Vec<PathBuf> = backup_files_all(root)?
             .into_iter()
             .filter(|f| {
@@ -467,6 +468,23 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
+    }
+
+    #[test]
+    fn a_damaged_copy_moved_into_history_keeps_its_listed_sum() {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/sms.txt", "one")]);
+        let plain = root.join("data/sms.txt");
+        fs::write(&plain, "onX").unwrap();
+        set_time(&plain, 1_600_000_000);
+        set_password(root, "pw", Scope::Data).unwrap();
+        // A newer copy, sealed, as a backup after a stopped Lock leaves it.
+        crate::store::write_file(root, &plain, b"two").unwrap();
+
+        let said = protect(root, &|_| {}).unwrap();
+
+        assert!(said.contains("Verify will keep listing it."), "{said}");
     }
 
     #[test]
