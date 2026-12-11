@@ -13,7 +13,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
 use crate::disk::{
-    fits, free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole,
+    fits, free_on, remove_stale_staging, safe_name, stale_staging_note, write_whole,
 };
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
@@ -587,7 +587,9 @@ pub fn adb_backup_run(
     };
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
-    if let Some(free) = free_space(dest)
+    // The drive the backup folder is on, which may be another one than `dest`'s when the
+    // folder is a link to it.
+    if let Some(free) = free_on(&root)
         && !fits(needed, Some(free))
     {
         return Err(format!(
