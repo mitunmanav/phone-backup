@@ -141,9 +141,11 @@ fn missing_piece_line(names: &[String]) -> Option<String> {
     ))
 }
 
-/// Lists every app on the phone, then an end line, so a list cut short shows; a list that
-/// failed says so.
-const PACKAGES: &str = "pm list packages || echo __pb_failed; echo __pb_end=0";
+/// Lists every app of the phone's main user, then an end line, so a list cut short shows; a
+/// list that failed says so. An app only in a work profile is not there for the user. A phone
+/// whose `pm` does not take `--user` lists every app.
+const PACKAGES: &str =
+    "pm list packages --user 0 || pm list packages || echo __pb_failed; echo __pb_end=0";
 
 /// The apps in what [`PACKAGES`] printed, or None when the list failed or did not come whole:
 /// an app missing from a part of the list would look not installed. Every phone lists the

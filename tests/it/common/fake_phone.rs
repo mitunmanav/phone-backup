@@ -43,6 +43,8 @@ struct State {
     files: BTreeMap<String, (Vec<u8>, i64)>,
     /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
     apps: BTreeSet<String>,
+    /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
+    work_apps: BTreeSet<String>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
     pulls: usize,
@@ -369,6 +371,11 @@ impl FakePhone {
                 (bytes.as_bytes().to_vec(), TIME),
             );
         }
+    }
+
+    /// Installs an app in the phone's work profile only.
+    pub fn add_work_app(&self, package: &str) {
+        self.state().work_apps.insert(package.into());
     }
 
     pub fn remove(&self, path: &str) {
@@ -940,6 +947,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             let mut out = "package:android\n".to_string();
             for pkg in &s.apps {
                 out += &format!("package:{pkg}\n");
+            }
+            // Without `--user 0` the list holds every profile's apps.
+            if !line.starts_with("pm list packages --user 0") {
+                for pkg in &s.work_apps {
+                    out += &format!("package:{pkg}\n");
+                }
             }
             if line.ends_with("; echo __pb_end=0") {
                 out += "__pb_end=0\n";

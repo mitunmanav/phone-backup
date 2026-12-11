@@ -313,6 +313,19 @@ fn a_restore_installs_only_the_apps_the_phone_lacks() {
 }
 
 /// An old phone with one app of two pieces, backed up with its apps only; and the backup.
+#[test]
+fn an_app_only_in_the_work_profile_is_still_installed() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let new = FakePhone::new();
+    new.add_work_app("com.lost");
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.installed(), [["base.apk", "split_en.apk"]], "{said}");
+}
+
 fn apps_backed_up(dest: &std::path::Path) -> std::path::PathBuf {
     let old = FakePhone::new();
     old.add_app("com.lost", &[("base.apk", "lost"), ("split_en.apk", "en")]);
