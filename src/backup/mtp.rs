@@ -257,6 +257,24 @@ fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a 
     }
 }
 
+/// Holds the names of the `folders` listed in the phone folder `rel` of `top`, before any file
+/// next to them is named: a file whose name becomes a folder's on Windows, such as "a:b" beside
+/// a folder "a_b", must not take that folder's place, or nothing inside it could be copied.
+fn hold_listed_folders<'a>(
+    names: &mut Names,
+    top: &str,
+    rel: &str,
+    folders: impl IntoIterator<Item = &'a str>,
+) {
+    for folder in folders {
+        let inside = match rel {
+            "" => format!("{folder}/a"),
+            rel => format!("{rel}/{folder}/a"),
+        };
+        names.hold_folders(&natural(top, &inside));
+    }
+}
+
 /// Moves files whose name ends in `.part-download` into this run's history. An older version
 /// left such files when it crashed mid-download, but a phone file can carry the name too, so
 /// none is deleted: a real one is copied again this run, and the old copy stays in history.
@@ -421,6 +439,15 @@ async fn walk(
             };
             // Sorted, so the same file gets the same " (2)" name on every run.
             objects.sort_by(|a, b| a.filename.cmp(&b.filename));
+            hold_listed_folders(
+                if n == main { names } else { &mut cards },
+                &top,
+                &rel,
+                objects
+                    .iter()
+                    .filter(|o| o.is_folder())
+                    .map(|o| o.filename.as_str()),
+            );
             for obj in objects {
                 let path = if rel.is_empty() {
                     obj.filename.clone()
@@ -1097,6 +1124,26 @@ mod tests {
 
         let names: Vec<&str> = tops.iter().map(String::as_str).collect();
         assert_eq!(names, ["", "DCIM", "Download", "Music"]);
+    }
+
+    #[test]
+    fn a_file_never_takes_the_name_of_a_folder_beside_it() {
+        let mut names = Names::new(Default::default(), []);
+        hold_listed_folders(&mut names, "files", "Docs", ["a_b"]);
+
+        let file = names.claim(
+            "/sdcard/Docs/a:b",
+            "files/Docs/a:b",
+            &natural("files", "Docs/a:b"),
+        );
+        let inside = names.claim(
+            "/sdcard/Docs/a_b/x.txt",
+            "files/Docs/a_b/x.txt",
+            &natural("files", "Docs/a_b/x.txt"),
+        );
+
+        assert_eq!(file, "files/Docs/a_b (2)");
+        assert_eq!(inside, "files/Docs/a_b/x.txt");
     }
 
     #[test]
