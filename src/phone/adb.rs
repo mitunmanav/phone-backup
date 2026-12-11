@@ -199,7 +199,13 @@ const ERR_TAIL: usize = 4096;
 /// when it prints nothing for longer than `watch` allows and the phone then does not answer;
 /// in the last two cases the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
-    let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+    // No input: a command that waits for some would otherwise wait on this app's own.
+    let Ok(mut child) = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
         return Ran::default();
     };
     let serial = serial_of(c);
