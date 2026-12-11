@@ -1092,7 +1092,9 @@ const QUERIES: [(&str, &str, &str); 5] = [
     (
         "Picture messages",
         "mms.txt",
-        "content query --uri content://mms --projection _id:date:msg_box:sub; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type; done",
+        // Several reads in one line: each failure is kept in `f`, so the line ends badly when
+        // any read did, not only the last.
+        "f=0; content query --uri content://mms --projection _id:date:msg_box:sub || f=1; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text || f=1; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type || f=1; done; [ $f = 0 ]",
     ),
 ];
 
@@ -1322,6 +1324,33 @@ mod tests {
         ];
         assert_eq!(batched, want);
         assert_eq!(one_by_one, want);
+    }
+
+    /// Runs the picture-message read on this computer's shell, with a `content` that is killed
+    /// silently on the parts: the read must not count as whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_message_read_killed_partway_is_not_whole() {
+        let (_, _, mms) = QUERIES[4];
+        let run = |parts_fail: bool| {
+            let content = format!(
+                "content() {{ case \"$*\" in *mms/part*) {} ;; *) echo 'Row: 0 _id=1' ;; esac; }}; ",
+                if parts_fail {
+                    "return 137"
+                } else {
+                    "echo 'Row: 0 _id=7'"
+                }
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(content + &ended(mms))
+                .output()
+                .unwrap();
+            complete(&String::from_utf8_lossy(&out.stdout)).map(str::to_string)
+        };
+
+        assert!(run(false).is_some_and(|text| text.contains("_id=7")));
+        assert_eq!(run(true), None);
     }
 
     /// Runs the listing on this computer's shell for a folder whose name has a line break: the
