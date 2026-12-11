@@ -48,9 +48,15 @@ $name = $manifest.Package.Identity.Name
 $publisher = $manifest.Package.Identity.Publisher
 Write-Host "Name: $name, publisher: $publisher"
 
+# The same app from the Microsoft Store has the same name and publisher. This test would replace
+# it, and its clean-up would remove it, so it runs only on a PC without it.
+$fromStore = Get-AppxPackage -Name $name | Where-Object { $_.SignatureKind -eq 'Store' }
+if ($fromStore) { throw 'Phone Backup from the Microsoft Store is installed on this PC. Test on another PC, or uninstall it first.' }
+
 $work = Join-Path $env:TEMP ('phone-backup-test-install-' + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 $cert = $null
+$installed = $false
 $failed = $false
 try {
     Write-Host 'Making a throwaway signing certificate...'
@@ -71,6 +77,7 @@ try {
 
     Write-Host 'Installing...'
     Add-AppxPackage -Path $signed
+    $installed = $true
     $package = Get-AppxPackage -Name $name
     if (-not $package) { throw "$name is not installed after Add-AppxPackage." }
 
@@ -98,12 +105,27 @@ try {
     $failed = $true
     Write-Host "FAILED: $_" -ForegroundColor Red
 } finally {
-    Write-Host 'Removing the app and the certificate...'
-    Get-AppxPackage -Name $name | Remove-AppxPackage
+    # The certificate first: a PC must not keep trusting it if a later step fails. Each step
+    # runs on its own, so one that fails still lets the others run.
+    Write-Host 'Removing the certificate and the app...'
     if ($cert) {
         foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\TrustedPeople') {
-            $path = Join-Path $store $cert.Thumbprint
-            if (Test-Path $path) { Remove-Item $path }
+            try {
+                $path = Join-Path $store $cert.Thumbprint
+                if (Test-Path $path) { Remove-Item $path }
+            } catch {
+                $failed = $true
+                Write-Host "Could not remove the test certificate from ${store}: $_" -ForegroundColor Red
+            }
+        }
+    }
+    if ($installed) {
+        try {
+            # Only the copy this test signed, never one from the Store.
+            Get-AppxPackage -Name $name | Where-Object { $_.SignatureKind -ne 'Store' } | Remove-AppxPackage
+        } catch {
+            $failed = $true
+            Write-Host "Could not remove the test app: $_" -ForegroundColor Red
         }
     }
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
