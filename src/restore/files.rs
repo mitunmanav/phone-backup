@@ -600,7 +600,10 @@ pub fn flags(list: &[(PathBuf, u64, i64)], now: i64) -> Vec<u8> {
     let mut seen = HashSet::new();
     list.iter()
         .map(|(path, size, mtime)| {
-            let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            // A sealed copy is named for the file it holds, not with its `.pbenc` ending.
+            let name = plain_path(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase());
             let mut f = 0;
             if *size >= 1_000_000_000 {
                 f |= 1;
@@ -1638,6 +1641,16 @@ mod tests {
             (PathBuf::from("e.txt"), 0, now),
         ];
         assert_eq!(flags(&list, now), [0, 2, 4, 1, 8]);
+    }
+
+    #[test]
+    fn a_sealed_copy_counts_as_a_duplicate_of_its_plain_twin() {
+        let now = 2_000_000_000;
+        let list = [
+            (PathBuf::from("a/IMG.jpg"), 5, now),
+            (PathBuf::from("b/IMG.jpg.pbenc"), 5, now),
+        ];
+        assert_eq!(flags(&list, now), [0, 2]);
     }
 
     #[test]
