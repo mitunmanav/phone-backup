@@ -33,8 +33,13 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     if !is_ours(path) {
         return Err(NOT_OURS.into());
     }
+    if path.file_name().is_some_and(|n| n == name) {
+        return Ok(path.to_path_buf());
+    }
     let new = path.with_file_name(name);
-    if new.exists() {
+    // On Windows a name that differs only in capitals finds the backup itself.
+    let itself = fs::canonicalize(&new).ok() == fs::canonicalize(path).ok();
+    if new.exists() && !itself {
         return Err("A folder with that name is already there.".into());
     }
     fs::rename(path, &new).map_err(|e| {
@@ -53,6 +58,8 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     if !is_ours(path) {
         return Err(NOT_OURS.into());
     }
+    // A key unlocked for it would otherwise stay in memory until the app closes.
+    crate::password::forget(path);
     recycle(path)?;
     if path.exists() {
         return Err(format!(
@@ -733,6 +740,24 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_can_be_renamed_to_its_own_name_in_other_capitals() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("pixel 8");
+        put(&a, &[("files/x.jpg", "12345")]);
+
+        assert_eq!(rename_backup(&a, "pixel 8").unwrap(), a);
+        let moved = rename_backup(&a, "Pixel 8").unwrap();
+
+        assert_eq!(moved, root.path().join("Pixel 8"));
+        let names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Pixel 8"]);
+        assert_eq!(folder_size(&moved), 5);
+    }
+
+    #[test]
     fn never_deletes_a_folder_that_is_not_a_backup() {
         let root = tempfile::tempdir().unwrap();
         let other = root.path().join("Notes");
@@ -754,5 +779,20 @@ mod tests {
 
         assert!(deleted.is_ok(), "{deleted:?}");
         assert!(!a.exists() && b.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_backup_does_not_keep_its_key_in_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        put(&a, &[("files/x.jpg", "x")]);
+        set_password(&a, "a", Scope::Data).unwrap();
+        let lock = lock_of(&a).unwrap().unwrap();
+        assert!(crate::password::key_of(&lock).is_some());
+
+        delete_backup(&a).unwrap();
+
+        assert!(crate::password::key_of(&lock).is_none());
     }
 }
