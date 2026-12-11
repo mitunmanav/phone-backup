@@ -4,8 +4,9 @@
 //! It never holds the password or the data key itself.
 //!
 //! Every sealed file depends on this one small file, so it is saved like this: written whole
-//! and synced under a staging name, renamed into place, then the same again for a second copy,
-//! `encryption.json.bak`. If the first is ever damaged, the copy still opens the backup.
+//! and synced under a staging name and renamed into place, first as a second copy,
+//! `encryption.json.bak`, then as itself. If the first is ever damaged, the copy still opens
+//! the backup.
 
 use crate::disk::write_whole;
 use crate::password::crypt::{self, Key};
@@ -236,9 +237,34 @@ pub fn has_password(root: &Path) -> bool {
 
 /// Saves both copies, each synced before it replaces the old one.
 fn save(root: &Path, lock: &Lock) -> Result<(), String> {
+    save_with(root, lock, write_whole)
+}
+
+/// [`save`] with its own write. The copy goes first: [`LOCK`] is read first, so if it then
+/// cannot be saved, the old one still answers, the copy is put back as it was, and the error
+/// the caller gets is true: nothing changed.
+fn save_with(
+    root: &Path,
+    lock: &Lock,
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
     let text = lock.to_json();
-    let saved = write_whole(&root.join(LOCK), text.as_bytes())
-        .and_then(|()| write_whole(&root.join(LOCK_COPY), text.as_bytes()));
+    let copy = root.join(LOCK_COPY);
+    let old_copy = match fs::read(&copy) {
+        Ok(old) => Ok(Some(old)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let saved = write(&copy, text.as_bytes()).and_then(|()| {
+        write(&root.join(LOCK), text.as_bytes()).inspect_err(|_| {
+            // An old copy that could not be read stays replaced: the old main file answers.
+            let _ = match &old_copy {
+                Ok(Some(old)) => write(&copy, old),
+                Ok(None) => fs::remove_file(&copy),
+                Err(_) => Ok(()),
+            };
+        })
+    });
     forget_read(root);
     saved.map_err(|e| format!("Cannot save {LOCK}: {e}"))
 }
@@ -766,6 +792,36 @@ mod tests {
         fs::remove_file(root.join(LOCK)).unwrap();
         assert!(has_password(root));
         assert!(lock_of(root).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_save_changes_nothing() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let read = || {
+            (
+                fs::read_to_string(root.join(LOCK)).unwrap(),
+                fs::read_to_string(root.join(LOCK_COPY)).unwrap(),
+            )
+        };
+        let before = read();
+        let mut changed = lock_of(root).unwrap().unwrap();
+        changed.scope = Scope::All;
+        // Each of the two writes fails in turn.
+        for fails in [LOCK, LOCK_COPY] {
+            let write = |path: &Path, bytes: &[u8]| {
+                if path.ends_with(fails) {
+                    Err(std::io::Error::other("full"))
+                } else {
+                    write_whole(path, bytes)
+                }
+            };
+
+            assert!(save_with(root, &changed, write).is_err());
+
+            assert_eq!(read(), before, "{fails} failed");
+        }
     }
 
     #[test]
