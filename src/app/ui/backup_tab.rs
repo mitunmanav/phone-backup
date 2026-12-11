@@ -1067,26 +1067,31 @@ impl App {
         (adb_phones == 1 && current && !measured).then(|| why.clone())
     }
 
-    /// The room left on the backup folder's drive, read in the background and again after a
-    /// while; None until it is known.
+    /// The room left on the backup folder's drive, read in the background and again a while
+    /// after the last reading came; None until it is known. A drive slow to answer is asked
+    /// once at a time, so readings never pile up.
     pub(crate) fn free_space(&mut self) -> Option<u64> {
         let stale = match &self.free {
-            Some((dest, _, at)) => *dest != self.dest || at.elapsed() > FREE_AGAIN,
+            Some((dest, _, at, asking)) => {
+                *dest != self.dest || (!asking && at.elapsed() > FREE_AGAIN)
+            }
             None => true,
         };
         if stale {
             let dest = self.dest.clone();
             // The last reading stays shown for the same folder while it is read again.
             let old = self.free.take().filter(|f| f.0 == dest).and_then(|f| f.1);
-            self.free = Some((dest.clone(), old, Instant::now()));
+            self.free = Some((dest.clone(), old, Instant::now(), true));
             let asked = dest.clone();
             self.later(
                 move || disk::free_on(&asked),
                 move |app, r| {
-                    if let Some((d, free, _)) = &mut app.free
+                    if let Some((d, free, at, asking)) = &mut app.free
                         && *d == dest
                     {
                         *free = r.ok().flatten();
+                        *at = Instant::now();
+                        *asking = false;
                     }
                 },
             );
@@ -1477,6 +1482,29 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn the_room_on_a_slow_drive_is_asked_once_at_a_time() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let long_ago = Instant::now() - FREE_AGAIN * 2;
+        let dest = app.dest.clone();
+
+        // Still waiting for the answer to the last question: no second one.
+        app.free = Some((dest.clone(), Some(5), long_ago, true));
+        assert_eq!(app.free_space(), Some(5));
+        assert_eq!(
+            app.free.as_ref().map(|f| (f.2, f.3)),
+            Some((long_ago, true))
+        );
+
+        // Answered a while ago: asked again, the last reading shown meanwhile.
+        app.free = Some((dest, Some(5), long_ago, false));
+        assert_eq!(app.free_space(), Some(5));
+        assert!(app.free.as_ref().is_some_and(|f| f.2 > long_ago && f.3));
     }
 
     /// The window just after the backup `s` ended.

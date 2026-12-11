@@ -338,9 +338,10 @@ struct App {
     stopped_at: Option<f32>,
     /// The running or last backup's bytes copied and to copy, per tile (`Msg::Tiles`).
     tiles: Option<([u64; 6], [u64; 6])>,
-    /// The folder last asked about, the room left on it (None while it is read, or unknown), and
-    /// when it was read; None after a backup changes that.
-    free: Option<(PathBuf, Option<u64>, Instant)>,
+    /// The folder last asked about, the room left on it (None while it is read, or unknown),
+    /// when it was asked or last read, and whether it is being read now; None after a backup
+    /// changes that.
+    free: Option<(PathBuf, Option<u64>, Instant, bool)>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
