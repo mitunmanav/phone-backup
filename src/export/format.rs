@@ -5,7 +5,7 @@ use super::time::when;
 
 pub(crate) fn csv_field(s: &str) -> String {
     // A leading ' stops spreadsheets running a phone's text as a formula; Excel hides it.
-    let s = &if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let s = &if s.starts_with(['=', '+', '-', '@', '|', '%', '\t', '\r']) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -252,6 +252,9 @@ mod tests {
         assert_eq!(csv_field("+1 555"), "'+1 555");
         assert_eq!(csv_field("@a,b"), "\"'@a,b\"");
         assert_eq!(csv_field("a=b"), "a=b");
+        // Older spreadsheets also start a command or a formula with these.
+        assert_eq!(csv_field("|cmd"), "'|cmd");
+        assert_eq!(csv_field("%x"), "'%x");
     }
 
     #[test]
