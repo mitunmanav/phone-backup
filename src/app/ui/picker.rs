@@ -569,6 +569,10 @@ unsafe fn bitmap_picture(
         };
         let mut px = vec![0u8; w as usize * h as usize * 4];
         let dc = CreateCompatibleDC(std::ptr::null_mut());
+        // Out of GDI handles: no picture, rather than reading through a null handle.
+        if dc.is_null() {
+            return None;
+        }
         let rows = GetDIBits(
             dc,
             bitmap,
