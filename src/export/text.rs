@@ -62,41 +62,72 @@ pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             count += 1;
         }
     }
+    // A line counts as a row's start only when the row it starts holds every key: a line in a
+    // message's text that merely looks like one does not.
+    let record = |start: usize, end: usize| {
+        let head = lines[start].split_once(' ')?.1.split_once(' ')?.1;
+        let text = std::iter::once(head)
+            .chain(lines[start + 1..end].iter().copied())
+            .collect::<Vec<_>>()
+            .join("\n");
+        values(&text, keys)
+    };
     let mut starts = vec![0; count];
-    let (mut want, mut before) = (count, lines.len());
-    for &(i, n) in candidates.iter().rev() {
-        if want > 0 && n == want - 1 && i < before {
-            want -= 1;
-            starts[want] = i;
-            before = i;
-        }
+    let mut before = lines.len();
+    for want in (0..count).rev() {
+        let numbered: Vec<usize> = candidates
+            .iter()
+            .filter(|&&(i, n)| n == want && i < before)
+            .map(|&(i, _)| i)
+            .collect();
+        let Some(&last) = numbered.last() else {
+            break;
+        };
+        let start = numbered
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| record(i, before).is_some())
+            .unwrap_or(last);
+        starts[want] = start;
+        before = start;
     }
     starts
         .iter()
         .enumerate()
-        .filter_map(|(k, &start)| {
-            let end = starts.get(k + 1).copied().unwrap_or(lines.len());
-            let head = lines[start].split_once(' ')?.1.split_once(' ')?.1;
-            let record = std::iter::once(head)
-                .chain(lines[start + 1..end].iter().copied())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut rest = record.strip_prefix(first)?.strip_prefix('=')?;
-            let mut values = Vec::new();
-            for key in &keys[1..] {
-                let (value, next) = rest.split_once(&format!(", {key}="))?;
-                values.push(value);
-                rest = next;
-            }
-            values.push(rest);
-            Some(
-                values
-                    .into_iter()
-                    .map(|v| if v == "NULL" { "" } else { v }.to_string())
-                    .collect(),
-            )
-        })
+        .filter_map(|(k, &start)| record(start, starts.get(k + 1).copied().unwrap_or(lines.len())))
         .collect()
+}
+
+/// Keys whose values are never free text, so they are found from the record's end: text before
+/// them (a calendar event's description, say) may hold ", rrule=" itself.
+const FROM_END: [&str; 1] = ["rrule"];
+
+/// One record, "a=1, b=x, y" without its "Row: n ", as its values in `keys` order. NULL is "".
+fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
+    let mut rest = record.strip_prefix(*keys.first()?)?.strip_prefix('=')?;
+    let mut middle = &keys[1..];
+    let mut tail = None;
+    if let Some((last, before)) = middle.split_last()
+        && FROM_END.contains(last)
+    {
+        let (r, t) = rest.rsplit_once(&format!(", {last}="))?;
+        (rest, tail, middle) = (r, Some(t), before);
+    }
+    let mut values = Vec::new();
+    for key in middle {
+        let (value, next) = rest.split_once(&format!(", {key}="))?;
+        values.push(value);
+        rest = next;
+    }
+    values.push(rest);
+    values.extend(tail);
+    Some(
+        values
+            .into_iter()
+            .map(|v| if v == "NULL" { "" } else { v }.to_string())
+            .collect(),
+    )
 }
 
 /// Output of several `content query` runs one after another, split into one text per run. Each
@@ -263,6 +294,27 @@ mod tests {
             "Hi\nRow: 1 address=+2, date=6, type=1, body=fake"
         );
         assert_eq!(found[1], ["+3", "7", "2", "ok"]);
+    }
+
+    #[test]
+    fn a_line_in_the_last_message_that_looks_like_its_own_row_stays_in_it() {
+        let text = "Row: 0 address=1, date=5, type=1, body=hi\n\
+                    Row: 1 address=2, date=6, type=1, body=look\n\
+                    Row: 1 address=evil";
+        let r = rows(text, &["address", "date", "type", "body"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0][3], "hi");
+        assert_eq!(r[1][3], "look\nRow: 1 address=evil");
+    }
+
+    #[test]
+    fn a_repeat_rule_is_read_from_the_end_of_its_event() {
+        let text = "Row: 0 title=Club, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, \
+                    description=Notes, rrule=FREQ=DAILY in the old plan, rrule=NULL";
+        let r = rows(text, &EVENT_KEYS);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0][5], "Notes, rrule=FREQ=DAILY in the old plan");
+        assert_eq!(r[0][6], "");
     }
 
     #[test]
