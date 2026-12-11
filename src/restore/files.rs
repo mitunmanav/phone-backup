@@ -204,20 +204,24 @@ fn remote_for(
 /// the Tools all use it.
 // See Android shared storage: https://developer.android.com/training/data-storage/shared
 fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> {
+    // Not SD cards but other names for the phone's own storage, where the app folders sit
+    // deeper and the check below would miss them.
+    let own = matches!(root, "/storage/emulated" | "/storage/self");
     let relative = remote.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
-    let valid = relative.is_some_and(|p| {
-        !p.contains('\\')
-            && !p.chars().any(char::is_control)
-            && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
-            && !matches!(
-                p.to_ascii_lowercase()
-                    .split('/')
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                ["android", "data" | "obb"]
-            )
-    });
+    let valid = !own
+        && relative.is_some_and(|p| {
+            !p.contains('\\')
+                && !p.chars().any(char::is_control)
+                && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                && !matches!(
+                    p.to_ascii_lowercase()
+                        .split('/')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    ["android", "data" | "obb"]
+                )
+        });
     if valid {
         Ok(())
     } else {
@@ -1654,6 +1658,28 @@ mod tests {
     }
 
     #[test]
+    fn folders_named_for_the_phones_own_storage_are_not_cards() {
+        let dir = backup(&[
+            "files/DCIM/a.jpg",
+            "sdcard_emulated/0/Android/data/com.x/f",
+            "sdcard_self/primary/DCIM/b.jpg",
+        ]);
+
+        let scan = scan(dir.path(), Some("emulated self")).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/a.jpg"]);
+        let mut unsafe_names = scan.unsafe_names.clone();
+        unsafe_names.sort();
+        assert_eq!(
+            unsafe_names,
+            [
+                "/storage/emulated/0/Android/data/com.x/f",
+                "/storage/self/primary/DCIM/b.jpg"
+            ]
+        );
+    }
+
+    #[test]
     fn maps_saved_files_to_phone_paths() {
         let dir = backup(&[
             "files/DCIM/Camera/a.jpg",
@@ -2213,6 +2239,15 @@ mod tests {
                 validate_restore_destination("/sdcard", path).is_err(),
                 "{path}"
             );
+        }
+        for (root, path) in [
+            (
+                "/storage/emulated",
+                "/storage/emulated/0/Android/data/com.x/f",
+            ),
+            ("/storage/self", "/storage/self/primary/DCIM/a.jpg"),
+        ] {
+            assert!(validate_restore_destination(root, path).is_err(), "{path}");
         }
         assert!(validate_restore_destination("/sdcard", "/sdcard/DCIM/a.jpg").is_ok());
         assert!(validate_restore_destination("/storage/ABCD", "/storage/ABCD/a.jpg").is_ok());
