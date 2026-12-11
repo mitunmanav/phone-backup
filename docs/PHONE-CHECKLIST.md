@@ -368,3 +368,11 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
     "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
     holds the new message.
+93. A folder with a line break: on the phone, make a folder whose name has a line break in it
+    (a file manager app that allows it, or `adb shell mkdir "/sdcard/E2E/odd$(printf '\n')folder"`)
+    and put a photo in it. Back up over USB debugging, then over File transfer mode. Look for:
+    each report names the photo as not backed up because its name has a line break, and no
+    other file is added for it. Try this on an Android 6 phone or emulator too.
+94. Stop keeps checksums: back up a phone with many photos over USB debugging and press Stop
+    after a few have copied. Then run Verify on the Tools page. Look for: Verify does not say
+    that any file has no checksum.
