@@ -183,3 +183,55 @@ fn heic_to_jpg_says_what_it_could_not_read() {
         "This backup has no HEIC photos. 1 file or folder in the backup could not be read, so what it holds is left out."
     );
 }
+
+/// A 32 by 16 photo, red on the left and blue on the right, taken 2025:07:04 10:30:00 by its
+/// Exif. Made with libheif, as a phone's camera makes one.
+const TWO_COLORS: &[u8] = include_bytes!("data/two-colors.heic");
+
+#[test]
+fn heic_to_jpg_saves_a_matching_jpg_and_keeps_the_photos_date() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/two-colors.heic", TWO_COLORS);
+    let root = back_up(&phone, dest.path());
+
+    let said = heic_to_jpg(&root, &|_| {}).unwrap();
+
+    assert_eq!(said, "Saved 1 file as JPG in the backup's jpg folder.");
+    let jpg = std::fs::read(root.join("jpg/files/DCIM/two-colors.jpg")).unwrap();
+    let picture = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(picture.dimensions(), (32, 16));
+    // JPG is lossy, so each side is checked as near its color, not equal to it.
+    let near = |at: (u32, u32), want: [u8; 3]| {
+        let got = picture.get_pixel(at.0, at.1).0;
+        assert!(
+            got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 24),
+            "{at:?}: {got:?}, wanted about {want:?}"
+        );
+    };
+    near((3, 8), [220, 30, 30]);
+    near((28, 8), [30, 60, 220]);
+    // The photo's date goes along in the JPG's Exif.
+    let exif = jpg
+        .windows(6)
+        .position(|w| w == b"Exif\0\0")
+        .expect("the JPG has no Exif");
+    assert!(
+        jpg[exif..].windows(19).any(|w| w == b"2025:07:04 10:30:00"),
+        "the JPG's Exif lost the photo's date"
+    );
+
+    // A second run finds the JPG already there and leaves it.
+    let again = heic_to_jpg(&root, &|_| {}).unwrap();
+
+    assert_eq!(
+        again,
+        "Saved 0 files as JPG in the backup's jpg folder. 1 file was converted before."
+    );
+    assert_eq!(
+        std::fs::read(root.join("jpg/files/DCIM/two-colors.jpg")).unwrap(),
+        jpg
+    );
+}
