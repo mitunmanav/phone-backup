@@ -42,6 +42,9 @@ struct Scan {
     /// Files of an earlier version whose copy in history is missing or not a plain file: the
     /// phone path each would go back to.
     missing_old: Vec<String>,
+    /// Phone paths that differ from an earlier file's only in capital letters: the phone's
+    /// storage ignores letter case, so it cannot hold both.
+    case_twins: Vec<String>,
     /// Each folder of the backup that goes back to the phone, as (folder, phone path).
     roots: Vec<(String, String)>,
     /// `renamed.txt`: path inside the backup to the phone path.
@@ -69,6 +72,38 @@ fn mtime_of(path: &Path) -> i64 {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The phone paths a restore has given out so far, as written and as the phone's storage sees
+/// them, ignoring letter case.
+#[derive(Default)]
+struct Taken {
+    exact: HashSet<String>,
+    folded: HashSet<String>,
+}
+
+/// What [`Taken::take`] found.
+#[derive(PartialEq)]
+enum Take {
+    /// The path was not taken yet (it is now).
+    New,
+    /// The very same path was taken: a file saved two ways, which goes back once.
+    Same,
+    /// Another path that differs only in capital letters was taken.
+    Twin,
+}
+
+impl Taken {
+    fn take(&mut self, remote: &str) -> Take {
+        if self.exact.contains(remote) {
+            Take::Same
+        } else if !self.folded.insert(remote.to_lowercase()) {
+            Take::Twin
+        } else {
+            self.exact.insert(remote.to_string());
+            Take::New
+        }
+    }
 }
 
 /// The files saved in a backup folder and the phone path each goes back to: `files` goes to
@@ -132,7 +167,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     // A list that cannot be read stops here: taken for an empty one, renamed files would go
     // back to the phone under their changed names, beside or instead of the real ones.
     out.renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
-    let mut taken = HashSet::new();
+    let mut taken = Taken::default();
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
@@ -154,8 +189,13 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 out.unsafe_names.push(remote);
                 continue;
             }
-            if !taken.insert(remote.clone()) {
-                continue;
+            match taken.take(&remote) {
+                Take::New => {}
+                Take::Same => continue,
+                Take::Twin => {
+                    out.case_twins.push(remote);
+                    continue;
+                }
             }
             out.jobs.push(Job {
                 remote,
@@ -263,7 +303,10 @@ fn scan_as_of(
             old
         })
         .collect();
-    let mut taken: HashSet<String> = scan.jobs.iter().map(|j| j.remote.clone()).collect();
+    let mut taken = Taken::default();
+    for j in &scan.jobs {
+        let _ = taken.take(&j.remote);
+    }
     let mut only_old: Vec<(&String, &PathBuf)> = v
         .swap
         .iter()
@@ -287,8 +330,13 @@ fn scan_as_of(
             scan.unsafe_names.push(remote);
             continue;
         }
-        if !taken.insert(remote.clone()) {
-            continue;
+        match taken.take(&remote) {
+            Take::New => {}
+            Take::Same => continue,
+            Take::Twin => {
+                scan.case_twins.push(remote);
+                continue;
+            }
         }
         let Some(local) = v.file(root, key) else {
             continue;
@@ -347,13 +395,20 @@ pub struct Listing {
     pub unsafe_names: Vec<String>,
     /// Phone paths of files of the version whose older copy is missing from the history.
     pub missing_old: Vec<String>,
+    /// Phone paths that differ from another file's only in capital letters.
+    pub case_twins: Vec<String>,
 }
 
 impl Listing {
     /// What the list leaves out because it could not be read, is a link, has a name not safe
     /// on the phone or lost its older copy, or None.
     pub fn note(&self) -> Option<String> {
-        let mut lines = name_lines(&self.unsafe_names, &self.missing_old, "left out");
+        let mut lines = name_lines(
+            &self.unsafe_names,
+            &self.missing_old,
+            &self.case_twins,
+            "left out",
+        );
         lines.extend(unread_lines(self.unreadable, self.links, "left out"));
         (!lines.is_empty()).then(|| lines.join(" "))
     }
@@ -375,6 +430,7 @@ pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, S
         links: scan.links,
         unsafe_names: scan.unsafe_names,
         missing_old: scan.missing_old,
+        case_twins: scan.case_twins,
     })
 }
 
@@ -396,8 +452,14 @@ pub fn no_files_saved(e: &str) -> bool {
 /// Lines for the files and folders of a backup that could not be read and the links left
 /// alone; what they hold is `what` ("not put back", "left out").
 /// What is said of files `what` (left out, not put back) as their phone names are not safe to
-/// write to (`unsafe_names`), or as the older copies of the version are missing (`missing_old`).
-fn name_lines(unsafe_names: &[String], missing_old: &[String], what: &str) -> Vec<String> {
+/// write to (`unsafe_names`), as the older copies of the version are missing (`missing_old`), or
+/// as another file's name differs only in capital letters (`case_twins`).
+fn name_lines(
+    unsafe_names: &[String],
+    missing_old: &[String],
+    case_twins: &[String],
+    what: &str,
+) -> Vec<String> {
     let are = |n: usize| if n == 1 { "is" } else { "are" };
     let examples = |list: &[String]| list.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
     let mut said = Vec::new();
@@ -419,6 +481,15 @@ fn name_lines(unsafe_names: &[String], missing_old: &[String], what: &str) -> Ve
             if n == 1 { "copy" } else { "copies" },
             are(n),
             examples(missing_old)
+        ));
+    }
+    if !case_twins.is_empty() {
+        let n = case_twins.len();
+        said.push(format!(
+            "{} {} {what} because another file in the backup has the same name apart from capital letters, and the phone cannot keep both, for example {}.",
+            files(n),
+            are(n),
+            examples(case_twins)
         ));
     }
     said
@@ -563,6 +634,7 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
     said.extend(name_lines(
         &scan.unsafe_names,
         &scan.missing_old,
+        &scan.case_twins,
         "not put back",
     ));
     said.extend(unread_lines(scan.unreadable, scan.links, "not put back"));
@@ -1152,7 +1224,8 @@ fn restore_files_as(
             + hidden.len()
             + not_made.values().sum::<usize>()
             + left_out.len()
-            + scan.missing_old.len(),
+            + scan.missing_old.len()
+            + scan.case_twins.len(),
     ))
 }
 
@@ -1794,6 +1867,39 @@ mod tests {
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         assert_eq!(remotes(&jobs), ["/sdcard/Docs/CON.txt"]);
         assert!(alone(&jobs[0]));
+    }
+
+    #[test]
+    fn names_that_differ_only_in_capitals_go_back_once_and_are_named() {
+        // Saved on a computer that tells the two apart; the phone's storage does not.
+        let dir = backup(&["files/DCIM/a.jpg", "files/DCIM/b.jpg"]);
+        fs::write(
+            dir.path().join("renamed.txt"),
+            "files/DCIM/b.jpg\t/sdcard/DCIM/A.jpg\n",
+        )
+        .unwrap();
+
+        let scan = scan(dir.path(), None).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/a.jpg"]);
+        assert_eq!(scan.case_twins, ["/sdcard/DCIM/A.jpg"]);
+        assert_eq!(
+            name_lines(&[], &[], &scan.case_twins, "not put back"),
+            [
+                "1 file is not put back because another file in the backup has the same name apart from capital letters, and the phone cannot keep both, for example /sdcard/DCIM/A.jpg."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_saved_two_ways_goes_back_once_without_a_word() {
+        // Once over adb and once in File transfer mode, from the phone's only SD card.
+        let dir = backup(&["sdcard_1234-AB/Music/s.mp3", "storage_SD card/Music/s.mp3"]);
+
+        let scan = scan(dir.path(), Some("emulated self 1234-AB")).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/storage/1234-AB/Music/s.mp3"]);
+        assert!(scan.case_twins.is_empty());
     }
 
     #[test]
