@@ -154,7 +154,9 @@ fn entry_options<'k>(
         .compression_method(method)
         .last_modified_time(zip_time(when))
         .large_file(size >= u32::MAX as u64 / 2);
-    if let Ok(secs) = u32::try_from(when) {
+    // The field holds a signed 32-bit time: one past 2038 would read as 1901 elsewhere, so such
+    // a file keeps only the basic zip time.
+    if let Ok(secs) = i32::try_from(when) {
         let mut field = vec![1];
         field.extend_from_slice(&secs.to_le_bytes());
         opts.add_extra_field(EXTENDED_TIME, field, false)
@@ -436,8 +438,9 @@ fn entry_time<R: Read>(f: &zip::read::ZipFile<'_, R>) -> Option<u64> {
         zip::extra_fields::ExtraField::ExtendedTimestamp(t) => t.mod_time(),
         _ => None,
     });
-    if let Some(t) = exact {
-        return Some(u64::from(t));
+    // Signed: a time before 1970 is not one this app can set, so the basic time is used.
+    if let Some(t) = exact.and_then(|t| u64::try_from(t as i32).ok()) {
+        return Some(t);
     }
     let t = f.last_modified()?;
     secs_of(&format!(
@@ -881,6 +884,29 @@ mod tests {
 
         let back = fs::metadata(opened.folder.join("files/DCIM/a.jpg")).unwrap();
         assert_eq!(back.modified().unwrap(), odd);
+    }
+
+    #[test]
+    fn a_file_time_after_2038_is_not_written_as_one_before_1970() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        // 2040, to an even second: the basic zip time has 2-second steps.
+        let late = UNIX_EPOCH + Duration::from_secs(2_208_988_800);
+        fs::File::options()
+            .write(true)
+            .open(root.path().join("files/DCIM/a.jpg"))
+            .unwrap()
+            .set_modified(late)
+            .unwrap();
+        let zip = out.path().join("Pixel.zip");
+
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip).unwrap()).unwrap();
+        let entry = archive.by_name("files/DCIM/a.jpg").unwrap();
+        let fields = entry.extra_data_fields().count();
+        assert_eq!(entry_time(&entry), Some(2_208_988_800));
+        assert_eq!(fields, 0);
     }
 
     #[test]
