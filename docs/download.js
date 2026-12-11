@@ -6,26 +6,33 @@
   const box = $("release");
   if (!box) return;
   const key = "release", hour = 3600e3;
+  // Only links into this project's own releases are put on the page.
+  const ours = url => typeof url === "string" && url.startsWith("https://github.com/mitunmanav/phone-backup/releases/");
+  // A release the page can show: a tag, and a list of files that may be empty.
+  const usable = r => r && typeof r.tag_name === "string" && ours(r.html_url) && Array.isArray(r.assets);
   let rel = null;
   try {
     const kept = JSON.parse(localStorage.getItem(key) || "null");
-    if (kept && Date.now() - kept.at < hour) rel = kept.rel;
+    if (kept && Date.now() - kept.at < hour && usable(kept.rel)) rel = kept.rel;
   } catch {}
   if (!rel) {
     try {
       const r = await fetch("https://api.github.com/repos/mitunmanav/phone-backup/releases/latest");
       if (r.ok) {
         const all = await r.json();
-        // Keep only what the page shows.
-        rel = { tag_name: all.tag_name, published_at: all.published_at, html_url: all.html_url,
-                assets: all.assets.map(a => ({ name: a.name, size: a.size, browser_download_url: a.browser_download_url })) };
-        try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), rel })); } catch {}
+        if (usable(all)) {
+          // Keep only what the page shows.
+          rel = { tag_name: all.tag_name, published_at: all.published_at, html_url: all.html_url,
+                  assets: all.assets.map(a => ({ name: a.name, size: a.size, browser_download_url: a.browser_download_url })) };
+          try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), rel })); } catch {}
+        }
       }
     } catch {}
   }
   if (rel) {
-    const exe = rel.assets.find(a => a.name.endsWith(".exe"));
-    const sums = rel.assets.find(a => a.name === "SHA256SUMS.txt");
+    const file = test => rel.assets.find(a => a && typeof a.name === "string" && test(a.name) && ours(a.browser_download_url));
+    const exe = file(name => name.endsWith(".exe"));
+    const sums = file(name => name === "SHA256SUMS.txt");
     $("version").textContent = rel.tag_name.replace(/^v/, "");
     $("date").textContent = new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
     $("notes").href = rel.html_url;
