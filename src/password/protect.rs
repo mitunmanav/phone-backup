@@ -149,7 +149,7 @@ fn convert(
             break;
         }
     }
-    let damaged = rename_lists(root, &out.fresh)?;
+    let damaged = rename_lists(root, scope, &out.fresh)?;
     out.damaged.extend(damaged);
     if stopped() {
         return Err(format!(
@@ -270,7 +270,11 @@ fn sum_to_list(
 /// earlier, stopped change sealed that no longer matched their sum; they keep it. Err when a
 /// list could not be saved: the change is then not finished, and running it again rewrites
 /// them.
-fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<Vec<String>, String> {
+fn rename_lists(
+    root: &Path,
+    scope: Option<Scope>,
+    fresh: &HashMap<PathBuf, String>,
+) -> Result<Vec<String>, String> {
     let now_named = |dir: &Path, rel: &str| {
         if dir.join(rel).exists() {
             return rel.to_string();
@@ -307,8 +311,8 @@ fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<Vec<Str
         write_sums(root, &sums).map_err(|e| format!("Cannot save the checksums: {e}"))?;
     }
     // Files a run added may since have moved into a later run's history, so their name follows
-    // the rule rather than the disk.
-    let scope = lock_of(root).ok().flatten().map(|l| l.scope);
+    // the rule rather than the disk: the scope being changed to, None when the password is
+    // being removed, though the password itself is still there until the end.
     let by_rule = |dir: &Path, rel: &str| {
         let now = now_named(dir, rel);
         if dir.join(&now).exists() {
@@ -329,7 +333,8 @@ fn rename_lists(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<Vec<Str
 /// Points a backup's lists at its files as they are now: for a backup unpacked from an
 /// archive, whose files are all plain. `fresh` gives the SHA-256 of each file unpacked.
 pub fn relist(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
-    rename_lists(root, fresh).map(drop)
+    let scope = lock_of(root).ok().flatten().map(|l| l.scope);
+    rename_lists(root, scope, fresh).map(drop)
 }
 
 /// Words for files that no longer matched their checksum before they were converted.
@@ -591,6 +596,28 @@ mod tests {
         );
         assert!(verify(root, &|_| {}).is_ok());
         assert_eq!(*read(Some("r1"), "data/sms.txt").unwrap(), "one");
+    }
+
+    #[test]
+    fn removing_the_password_gives_files_no_longer_kept_their_plain_names() {
+        let b = Backup::new();
+        let root = b.path();
+        run(
+            root,
+            "r1",
+            &[("data/old.txt", "gone"), ("data/sms.txt", "one")],
+        );
+        set_password(root, "pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // Gone from the backup since, so only the rule says what its name is.
+        fs::remove_file(root.join("data/old.txt.pbenc")).unwrap();
+        let listed = || fs::read_to_string(root.join("history/r1/run.json")).unwrap();
+        assert!(listed().contains("data/old.txt.pbenc"), "{}", listed());
+
+        unprotect(root, &|_| {}).unwrap();
+
+        assert!(!listed().contains(".pbenc"), "{}", listed());
+        assert!(listed().contains("data/old.txt"), "{}", listed());
     }
 
     #[test]
