@@ -390,3 +390,13 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     off, and back up over File transfer into an empty folder. Look for: the backup says it saved
     a small ID file on the phone (if it says the phone refused it, note the phone model); the
     phone's storage has `.phone-backup-id` again; the backup folder has `phone-tag.txt`.
+99. A stuck phone: plug in a phone with USB debugging on, then revoke USB debugging
+    authorizations in Developer options and unplug and replug it quickly, or run
+    `adb reconnect offline` while it is being set up, so `adb devices` lists it as offline.
+    Look for: the Backup page shows "A phone is plugged in, but USB debugging is not
+    answering…" instead of only "Connect your phone".
+100. TV or watch: plug in an Android TV or watch with USB debugging on (an emulator is fine).
+     Look for: the Backup page shows its TV or watch icon, and a phone still shows a phone.
+101. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
+     phone or emulator. Look for: the helper starts on both, and the Default apps screen opens
+     when the restore asks to change the messages app.
