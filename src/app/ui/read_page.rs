@@ -398,6 +398,13 @@ fn attachment(
             .clicked();
     }
     clicked |= ui.link(name).on_hover_text(hint).clicked();
+    let failed = NOT_SHOWN.lock().ok().and_then(|n| match n.as_ref() {
+        Some((p, why)) if p == path => Some(why.clone()),
+        _ => None,
+    });
+    if let Some(why) = failed {
+        ui.add(egui::Label::new(RichText::new(why).color(ui.visuals().error_fg_color)).wrap());
+    }
     // A sealed file means nothing in Explorer, so a plain copy is made and shown instead, never
     // opened: opening a file named "photo.bat" would run it.
     // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
@@ -405,6 +412,7 @@ fn attachment(
         static OPENING: AtomicBool = AtomicBool::new(false);
         if !OPENING.swap(true, Ordering::Relaxed) {
             let path = path.to_path_buf();
+            let ctx = ui.ctx().clone();
             thread::spawn(move || {
                 // Cleared however the thread ends, so a failure never blocks the next click.
                 struct Opened;
@@ -414,18 +422,41 @@ fn attachment(
                     }
                 }
                 let _opened = Opened;
-                if let Ok(copy) = store::open_copy(&path) {
-                    show_in_folder(&copy);
+                let shown = show_copy(&path);
+                if let Ok(mut n) = NOT_SHOWN.lock() {
+                    *n = shown.err().map(|why| (path, why));
                 }
+                ctx.request_repaint();
             });
         }
     } else if clicked {
-        show_in_folder(path);
+        let shown = show_in_folder(path).map_err(|e| not_shown(&e));
+        if let Ok(mut n) = NOT_SHOWN.lock() {
+            *n = shown.err().map(|why| (path.to_path_buf(), why));
+        }
+    }
+}
+
+/// The attachment last clicked that could not be shown, and why: said under it until a click on
+/// any attachment works.
+static NOT_SHOWN: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+/// Makes a plain copy of the sealed file `path` and shows it in its folder.
+fn show_copy(path: &Path) -> Result<(), String> {
+    let copy = store::open_copy(path).map_err(|e| not_shown(&e))?;
+    show_in_folder(&copy).map_err(|e| not_shown(&e))
+}
+
+/// Why an attachment could not be shown, in the words under it.
+fn not_shown(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "This file is missing from the backup.".into(),
+        _ => format!("This file could not be shown: {e}"),
     }
 }
 
 /// Opens the folder of `path` in Explorer with the file selected, without opening the file.
-fn show_in_folder(path: &Path) {
+fn show_in_folder(path: &Path) -> std::io::Result<()> {
     let mut explorer = phone::explorer();
     // Explorer reads this argument itself and does not accept it quoted as a whole.
     #[cfg(windows)]
@@ -433,7 +464,9 @@ fn show_in_folder(path: &Path) {
         &mut explorer,
         format!("/select,\"{}\"", path.display()),
     );
-    let _ = explorer.spawn();
+    #[cfg(not(windows))]
+    let _ = path;
+    explorer.spawn().map(drop)
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.
@@ -532,6 +565,22 @@ impl App {
 mod tests {
     use super::*;
     use crate::export::Thread;
+
+    #[test]
+    fn an_attachment_that_cannot_be_copied_out_says_why() {
+        let dir = std::env::temp_dir().join(format!("pb-attach-{}", std::process::id()));
+        let gone = dir.join("photo.jpg.pbenc");
+
+        assert_eq!(
+            show_copy(&gone),
+            Err("This file is missing from the backup.".to_string())
+        );
+        let other = std::io::Error::other("the disk is full");
+        assert_eq!(
+            not_shown(&other),
+            "This file could not be shown: the disk is full"
+        );
+    }
 
     #[test]
     fn previews_are_made_only_for_messages_on_screen_newest_first() {
