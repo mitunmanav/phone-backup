@@ -1393,7 +1393,7 @@ pub fn restore_version(
         report,
     )?;
     // Only a restore to the phone itself: a transfer never hands one phone's ID to another.
-    if !check && let Some(line) = tag::give_back(device, phone, folder) {
+    if !check && let Some(line) = tag::give_back(device, phone, backup_root(folder)) {
         said = format!("{said}\n{line}");
     }
     Ok((said, failed))
@@ -1414,8 +1414,9 @@ pub(crate) fn restore_in(
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     let (mut said, mut failed) = (Vec::new(), 0);
+    let root = backup_root(folder);
     if !check {
-        said.extend(stale_staging_note(&remove_stale_staging(folder)));
+        said.extend(stale_staging_note(&remove_stale_staging(root)));
     }
     let mut keep = |(m, n)| {
         said.push(m);
@@ -1423,9 +1424,7 @@ pub(crate) fn restore_in(
     };
     // The history is read once for the whole restore. A version a later backup removed stops
     // it: it must not quietly become the latest.
-    let found = version
-        .map(|name| as_of(backup_root(folder), name))
-        .transpose();
+    let found = version.map(|name| as_of(root, name)).transpose();
     let mut result = found.as_ref().map(|_| ()).map_err(String::clone);
     let version = found.ok().flatten();
     let version = version.as_ref();
@@ -1436,20 +1435,13 @@ pub(crate) fn restore_in(
     }
     if pick.apps && result.is_ok() {
         let apps_only = only.filter(|_| apps_too);
-        result = restore_apps(device, folder, apps_only, check, report)
+        result = restore_apps(device, root, apps_only, check, report)
             .or_else(|e| none_saved("Apps", e))
             .map(&mut keep);
     }
     if pick.data && result.is_ok() {
-        result = restore_personal(
-            (device, phone),
-            folder,
-            pick.personal,
-            version,
-            check,
-            report,
-        )
-        .map(&mut keep);
+        result = restore_personal((device, phone), root, pick.personal, version, check, report)
+            .map(&mut keep);
     }
     let mut result = match result {
         Ok(()) => Ok((
@@ -1464,7 +1456,7 @@ pub(crate) fn restore_in(
     if !check {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if let Err(e) = save_report(
-            &folder.join(RESTORE_REPORT),
+            &root.join(RESTORE_REPORT),
             &format!("Restore to {phone}"),
             text,
         ) {

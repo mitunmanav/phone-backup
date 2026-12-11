@@ -794,6 +794,36 @@ fn contacts_calls_and_calendar_come_back_after_a_restore() {
     assert!(new.texts().is_empty());
 }
 
+/// The `files` folder can be picked in place of the backup; contacts still come back.
+#[test]
+fn a_restore_from_the_files_folder_brings_contacts_back_too() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    std::fs::create_dir_all(root.join("files")).unwrap();
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let (said, _) = restore_version(
+        &new,
+        "Pixel",
+        &root.join("files"),
+        pick,
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(said.contains("Contacts: added 2 of 2."), "{said}");
+    assert_eq!(new.contacts(), old.contacts());
+    assert!(root.join("restore-report.txt").is_file());
+    assert!(!root.join("files/restore-report.txt").exists());
+}
+
 #[test]
 fn a_second_personal_restore_adds_nothing() {
     let dest = folder();
