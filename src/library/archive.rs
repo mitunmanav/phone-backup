@@ -406,8 +406,11 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
         let f = a.by_index_raw(i).map_err(|_| damaged())?;
         let name = f.name().map_err(|_| damaged())?.into_owned();
         // Phone Backup never writes such a name, so the archive was made or changed elsewhere:
-        // leaving the file out without a word would lose it quietly.
-        if f.enclosed_name().is_none() {
+        // leaving the file out without a word would lose it quietly. On Windows the zip
+        // library also turns down names Windows cannot keep, so those are told apart first.
+        let climbs = name.split(['/', '\\']).any(|part| part == "..");
+        let outside = f.enclosed_name().is_none();
+        if outside && (climbs || !unfit_for_windows(&name)) {
             return Err(format!(
                 "This archive holds a file named {name} that would land outside its folder, so it was not opened."
             ));
