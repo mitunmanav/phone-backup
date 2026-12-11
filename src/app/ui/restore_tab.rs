@@ -572,7 +572,7 @@ impl App {
                 .on_disabled_hover_text("Wait for the job to finish.")
                 .clicked()
             {
-                self.ask = Some(Ask::History(b.clone(), listed_runs(&b), version));
+                self.show_ask(Ask::History(b.clone(), listed_runs(&b), version));
             }
         }
         ui.add_enabled(
@@ -794,21 +794,21 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.ask = Some(Ask::Rename(path, name, None));
+                self.show_ask(Ask::Rename(path, name, None));
             }
             Some((2, path)) => self.verify(path),
             Some((3, path)) => self.export(path),
-            Some((4, path)) => self.ask = Some(Ask::Copy(path, None)),
+            Some((4, path)) => self.show_ask(Ask::Copy(path, None)),
             Some((5, path)) => {
                 if !password::has_password(&path) {
-                    self.ask = Some(Ask::Password(path, PwStep::new()));
+                    self.show_ask(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
-                    self.ask = Some(Ask::Password(path.clone(), PwStep::menu(&path)));
+                    self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
                 }
             }
             Some((_, path)) => {
                 let older = listed_runs(&path).len().saturating_sub(1);
-                self.ask = Some(Ask::Delete(path, older));
+                self.show_ask(Ask::Delete(path, older));
             }
             None => {}
         }
@@ -1044,13 +1044,7 @@ impl App {
     pub(crate) fn ask_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let busy = self.ask_busy;
         let Some(ask) = &mut self.ask else { return };
-        let label_of = |path: &Path| {
-            self.backups
-                .iter()
-                .find(|b| b.path == path)
-                .map(|b| (Self::label(&self.backups, b), b.bytes))
-                .unwrap_or_else(|| (path.display().to_string(), None))
-        };
+        let label_of = |path: &Path| backup_label(&self.backups, path);
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let answer = match ask {
             Ask::Delete(path, older) => {
@@ -1262,6 +1256,29 @@ impl App {
                     ));
                 })
             }
+            Ask::TakeOver(plan, transfer, _) => {
+                let wifi = phone::is_wifi(&plan.0);
+                let (title, go, what) = match transfer {
+                    true => (
+                        "Leave the phone alone during the transfer",
+                        "Transfer",
+                        "transfer",
+                    ),
+                    false => (
+                        "Leave the phone alone during the restore",
+                        "Restore",
+                        "restore",
+                    ),
+                };
+                confirm(ctx, title, go, "Cancel", true, |ui| {
+                    ui.add(egui::Label::new(take_over_words(what, wifi)).wrap());
+                    ui.label(muted(&if wifi {
+                        format!("The phone shows a notice until the {what} ends.")
+                    } else {
+                        format!("The phone shows a notice until the {what} ends, then airplane mode goes off again.")
+                    }));
+                })
+            }
             Ask::Note(title, text) => {
                 let text = text.clone();
                 dialog(ctx, "note", title, 440.0, "OK", |ui| {
@@ -1286,8 +1303,10 @@ impl App {
                 Some(Ask::Password(path, step)) => self.password_step(path, step),
                 Some(ask @ Ask::Unlock(..)) => self.check_password(ask),
                 Some(Ask::Recovery(..) | Ask::Note(..)) => {}
-                Some(Ask::SpaceUnknown(plan, _, true)) => self.transfer_anyway(plan),
-                Some(Ask::SpaceUnknown(plan, _, false)) => self.restore_anyway(plan),
+                Some(Ask::SpaceUnknown(plan, _, transfer)) => {
+                    self.show_ask(Ask::TakeOver(plan, transfer, true))
+                }
+                Some(Ask::TakeOver(plan, transfer, ok)) => self.run_agreed(plan, transfer, ok),
                 Some(Ask::Archive(path, pw, again, _, must)) => {
                     if pw.is_empty() && again.is_empty() {
                         self.save_zip(path, None);
@@ -1297,7 +1316,7 @@ impl App {
                         } else {
                             "Use at least 8 characters."
                         };
-                        self.ask = Some(Ask::Archive(path, pw, again, Some(why.into()), must));
+                        self.show_ask(Ask::Archive(path, pw, again, Some(why.into()), must));
                     } else {
                         self.save_zip(path, Some(pw.to_string()));
                     }
@@ -1315,7 +1334,7 @@ impl App {
                         };
                         self.scan(&dir);
                     }
-                    Err(e) => self.ask = Some(Ask::Rename(path, name, Some(e))),
+                    Err(e) => self.show_ask(Ask::Rename(path, name, Some(e))),
                 },
                 None => {}
             },
@@ -1334,7 +1353,7 @@ impl App {
             return;
         };
         let (root, key) = (path.clone(), typed.clone());
-        self.ask = Some(Ask::Unlock(path, typed, None, job, recovery, can));
+        self.show_ask(Ask::Unlock(path, typed, None, job, recovery, can));
         self.ask_busy = true;
         self.later(
             move || {
@@ -1402,7 +1421,7 @@ impl App {
                     sure,
                     err,
                 };
-                self.ask = Some(Ask::Password(path.clone(), step));
+                self.show_ask(Ask::Password(path.clone(), step));
                 if failed {
                     return;
                 }
@@ -1426,7 +1445,7 @@ impl App {
                         match r.and_then(|r| r) {
                             Ok(key) => {
                                 app.protect(path.clone(), false);
-                                app.ask = Some(match key {
+                                app.show_ask(match key {
                                     Ok(key) => Ask::Recovery(path, key.into(), false),
                                     Err(e) => no_recovery_key(&e),
                                 });
@@ -1435,7 +1454,7 @@ impl App {
                                 if let PwStep::New { err, .. } = &mut step {
                                     *err = Some(e);
                                 }
-                                app.ask = Some(Ask::Password(path, step));
+                                app.show_ask(Ask::Password(path, step));
                             }
                         }
                     },
@@ -1446,7 +1465,7 @@ impl App {
                 let typed = pw.clone();
                 let failed = err.is_some();
                 let step = PwStep::Change { pw, again, err };
-                self.ask = Some(Ask::Password(path.clone(), step));
+                self.show_ask(Ask::Password(path.clone(), step));
                 if failed {
                     return;
                 }
@@ -1481,7 +1500,7 @@ impl App {
                     again: Default::default(),
                     err: None,
                 };
-                self.ask = Some(Ask::Password(path, step));
+                self.show_ask(Ask::Password(path, step));
             }
             PwStep::Finish => {
                 let remove = password::lock_of(&path)
@@ -1495,16 +1514,23 @@ impl App {
                     self.tidy_msg = Some(Err(e));
                 }
             },
+            PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
             PwStep::Lock => password::forget(&path),
-            PwStep::NewRecovery => {
+            PwStep::Rekey | PwStep::NewRecovery => {
                 let root = path.clone();
+                // Until the key is made, the password dialog's buttons wait: a second click
+                // would make a second key and the first shown would stop working.
+                self.ask_busy = true;
                 self.later(
                     move || password::make_recovery(&root),
-                    |app, r| match r.and_then(|r| r) {
-                        Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
-                        Err(e) => {
-                            app.job = Job::Protect;
-                            app.tidy_msg = Some(Err(e));
+                    |app, r| {
+                        app.ask_busy = false;
+                        match r.and_then(|r| r) {
+                            Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
+                            Err(e) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err(e));
+                            }
                         }
                     },
                 );
@@ -1512,9 +1538,15 @@ impl App {
         }
     }
 
-    /// Runs the job that stopped to ask for a password again.
-    fn unlocked(&mut self, job: Option<Job>) {
-        if job == Some(Job::Backup) {
+    /// Runs the job that stopped to ask for a password again. A backup still copying another
+    /// phone cannot start a second one, so the new backup waits for it to end.
+    pub(crate) fn unlocked(&mut self, job: Option<Job>) {
+        if job != Some(Job::Backup) {
+            return;
+        }
+        if self.busy.load(Ordering::Relaxed) {
+            self.again = true;
+        } else {
             self.start();
         }
     }
@@ -1525,7 +1557,7 @@ impl App {
     pub(crate) fn ask_password(&mut self, folder: &Path, files: bool) -> bool {
         let ask = store::needs_password(folder, files);
         if ask {
-            self.ask = Some(Ask::unlock(folder.to_path_buf(), None));
+            self.show_ask(Ask::unlock(folder.to_path_buf(), None));
         }
         ask
     }
@@ -1575,6 +1607,49 @@ fn no_recovery_key(why: &str) -> Ask {
             "The password is set, but its recovery key could not be made: {why} Choose Lock on the backup, then Make a recovery key, to try again."
         ),
     )
+}
+
+/// A backup's name for a dialog, and its size when known. A folder not in the list goes by its
+/// own name, not its full path, which would also become the printable key page's file name.
+fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>) {
+    backups
+        .iter()
+        .find(|b| b.path == path)
+        .map(|b| (App::label(backups, b), b.bytes))
+        .unwrap_or_else(|| {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            (name, None)
+        })
+}
+
+/// What the dialog before a restore or transfer (`what`) says. Airplane mode is left out for a
+/// phone on Wi-Fi, which never gets it (see `restore::take_over`).
+fn take_over_words(what: &str, wifi: bool) -> String {
+    let lost = "Don't use the phone: files saved on it at the same time could be lost.";
+    if wifi {
+        format!("During the {what}, Phone Backup takes over your phone. {lost}")
+    } else {
+        format!(
+            "During the {what}, Phone Backup takes over your phone and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes. {lost}"
+        )
+    }
+}
+
+/// The menu's protect button: widening runs at once, narrowing asks first (`asks_first`).
+fn scope_choice(all: bool) -> (PwStep, &'static str) {
+    if all {
+        (PwStep::Narrow, "Protect only personal data")
+    } else {
+        (PwStep::Scope(password::Scope::All), "Protect everything")
+    }
+}
+
+/// Menu choices that drop protection or cannot be undone ask first, on a page of their own.
+fn asks_first(step: &PwStep) -> bool {
+    matches!(step, PwStep::Remove | PwStep::Narrow | PwStep::Rekey)
 }
 
 /// The password dialog: give the backup a password, or change, widen, narrow, lock or remove
@@ -1706,13 +1781,9 @@ fn password_dialog(
                         }
                     }
                     ui.add_space(8.0);
-                    let (widen, words) = if all {
-                        (password::Scope::Data, "Protect only personal data")
-                    } else {
-                        (password::Scope::All, "Protect everything")
-                    };
+                    let (go, words) = scope_choice(all);
                     if quiet(ui, t, words, pending.is_none()).clicked() {
-                        next = Some(PwStep::Scope(widen));
+                        next = Some(go);
                     }
                     let (words, hint) = if recovery {
                         (
@@ -1726,7 +1797,11 @@ fn password_dialog(
                         )
                     };
                     if quiet(ui, t, words, true).on_hover_text(hint).clicked() {
-                        next = Some(PwStep::NewRecovery);
+                        next = Some(if recovery {
+                            PwStep::Rekey
+                        } else {
+                            PwStep::NewRecovery
+                        });
                     }
                     if quiet(ui, t, "Lock now", true)
                         .on_hover_text("Asks for the password again before the backup is read.")
@@ -1740,9 +1815,9 @@ fn password_dialog(
                 },
             );
             match next {
-                // Removing asks first, on the next page.
-                Some(PwStep::Remove) => {
-                    *step = PwStep::Remove;
+                // Removing, narrowing and a new recovery key ask first, on the next page.
+                Some(go) if asks_first(&go) => {
+                    *step = go;
                     None
                 }
                 Some(go) => {
@@ -1752,6 +1827,32 @@ fn password_dialog(
                 None => answer,
             }
         }
+        PwStep::Narrow => confirm(
+            ctx,
+            &format!("Protect only personal data in {name}?"),
+            "Protect only personal data",
+            "Cancel",
+            true,
+            |ui| {
+                ui.label(
+                    "Photos, videos and other files are opened and saved without the password.",
+                );
+                ui.label(muted(
+                    "Anyone who can open the backup folder can then see them. Contacts, calls, messages and calendar stay protected.",
+                ));
+            },
+        ),
+        PwStep::Rekey => confirm(
+            ctx,
+            &format!("New recovery key for {name}?"),
+            "Make a new key",
+            "Cancel",
+            true,
+            |ui| {
+                ui.label("The old recovery key stops working.");
+                ui.label(muted("The new one is shown once. Keep it somewhere safe."));
+            },
+        ),
         // Steps chosen in the menu run at once and show no page of their own.
         PwStep::Finish | PwStep::Scope(_) | PwStep::Lock | PwStep::NewRecovery => Some(true),
     }
@@ -1767,7 +1868,9 @@ fn recovery_dialog(
     kept: &mut bool,
 ) -> bool {
     let muted = |s: &str| RichText::new(s).color(t.muted);
-    must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
+    // Why the printable page could not be saved, kept while this dialog is open.
+    let failed = egui::Id::unique("recovery page not saved");
+    let done = must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
         ui.label("If the password is ever forgotten, this key opens the backup instead. It is shown only now.");
         ui.add_space(8.0);
         ui.label(RichText::new(key).monospace().size(18.0).color(t.ink));
@@ -1781,15 +1884,33 @@ fn recovery_dialog(
                     .set_file_name(format!("Phone Backup recovery key - {name}.html"))
                     .add_filter("Web page", &["html"])
                     .save_file()
-                && fs::write(&file, recovery_page(name, key)).is_ok()
             {
-                let _ = phone::explorer().arg(&file).spawn();
+                match fs::write(&file, recovery_page(name, key)) {
+                    Ok(()) => {
+                        ui.data_mut(|d| d.remove::<String>(failed));
+                        let _ = phone::explorer().arg(&file).spawn();
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "Could not save {}: {e}. Choose another folder, or use Copy instead.",
+                            file.display()
+                        );
+                        ui.data_mut(|d| d.insert_temp(failed, why));
+                    }
+                }
             }
         });
+        if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
+            ui.label(RichText::new(e).color(t.error));
+        }
         ui.label(muted("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup."));
         ui.add_space(6.0);
         ui.checkbox(kept, "I have kept the recovery key somewhere safe.");
-    })
+    });
+    if done {
+        ctx.data_mut(|d| d.remove::<String>(failed));
+    }
+    done
 }
 
 /// A page to print with the backup's name and its recovery key.
@@ -1827,6 +1948,19 @@ mod tests {
             level: None,
             form: phone::Form::Phone,
         }
+    }
+
+    #[test]
+    fn the_take_over_words_name_airplane_mode_only_over_usb() {
+        let usb = take_over_words("restore", false);
+        assert!(usb.contains("turns on airplane mode"), "{usb}");
+        assert!(
+            usb.contains("files saved on it at the same time could be lost"),
+            "{usb}"
+        );
+        let wifi = take_over_words("transfer", true);
+        assert!(!wifi.contains("airplane"), "{wifi}");
+        assert!(wifi.starts_with("During the transfer,"), "{wifi}");
     }
 
     fn saved(path: &str, name: &str) -> library::Saved {
@@ -1893,6 +2027,36 @@ mod tests {
         // A run stopped part way that replaced nothing is not a version.
         assert_eq!(listed(vec![run(true, 0), run(false, 0)]).len(), 1);
         assert_eq!(listed(vec![run(true, 0), run(false, 2)]).len(), 2);
+    }
+
+    #[test]
+    fn a_backup_not_in_the_list_goes_by_its_folder_name() {
+        let (name, bytes) = backup_label(&[], Path::new("D:/Backups/Pixel_8_ab12"));
+
+        assert_eq!(name, "Pixel_8_ab12");
+        assert_eq!(bytes, None);
+    }
+
+    #[test]
+    fn narrowing_or_a_new_recovery_key_asks_first() {
+        let (narrow, _) = scope_choice(true);
+        assert!(matches!(narrow, PwStep::Narrow) && asks_first(&narrow));
+        assert!(asks_first(&PwStep::Rekey));
+        assert!(asks_first(&PwStep::Remove));
+        // Widening and a first recovery key lose nothing, so they run at once.
+        let (widen, _) = scope_choice(false);
+        assert!(!asks_first(&widen));
+        assert!(!asks_first(&PwStep::NewRecovery));
+    }
+
+    #[test]
+    fn making_a_recovery_key_holds_the_password_buttons() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+
+        app.password_step(dir.path().to_path_buf(), PwStep::Rekey);
+
+        assert!(app.ask_busy);
     }
 
     #[test]

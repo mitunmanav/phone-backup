@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Google publishes no checksum for this download, so HTTPS is the only check on it.
 const PLATFORM_TOOLS: &str =
@@ -65,12 +66,7 @@ fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
 fn get_adb_into(dir: &Path) -> Result<(), String> {
     let part = dir.join("platform-tools.part");
     let _ = fs::remove_dir_all(&part);
-    fs::create_dir_all(&part).map_err(|e| {
-        format!(
-            "Cannot save to {}: {e}. Move this app to a folder you can change, such as your Desktop, then try again.",
-            dir.display()
-        )
-    })?;
+    fs::create_dir_all(&part).map_err(|e| cannot_save(dir, &e))?;
     let zip = part.join("platform-tools.zip");
     let result = run_tool(
         windows_tool("curl.exe")
@@ -123,10 +119,14 @@ pub fn check_update() -> Result<Option<String>, String> {
 
 /// The version in a ".../releases/tag/v1.2.3" address, when it is newer than `current`.
 fn newer_release(address: &str, current: &str) -> Result<Option<String>, String> {
+    // A test version such as 1.0.0-rc1 reads as its numbers, and comes before 1.0.0 itself.
     let numbers = |v: &str| {
-        v.split('.')
+        let (numbers, test) = v.split_once('-').map_or((v, false), |(n, _)| (n, true));
+        let numbers = numbers
+            .split('.')
             .map(|n| n.parse::<u32>().ok())
-            .collect::<Option<Vec<_>>>()
+            .collect::<Option<Vec<_>>>()?;
+        Some((numbers, !test))
     };
     let latest = address.rsplit_once("/tag/v").map_or("", |x| x.1.trim());
     let Some(new) = numbers(latest) else {
@@ -147,7 +147,11 @@ fn install_adb(zip: &Path, part: &Path, dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("Could not unpack adb ({e}). Try again."))?;
     let unpacked = part.join("platform-tools");
-    if !unpacked.join("adb.exe").is_file() {
+    if !["adb.exe"]
+        .iter()
+        .chain(&ADB_DLLS)
+        .all(|f| unpacked.join(f).is_file())
+    {
         return Err("The download did not contain adb. Try again.".into());
     }
     let target = dir.join("platform-tools");
@@ -157,8 +161,31 @@ fn install_adb(zip: &Path, part: &Path, dir: &Path) -> Result<(), String> {
             target.display()
         ));
     }
-    fs::rename(&unpacked, &target)
-        .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
+    // A virus scanner may hold the new files for a moment while it looks at them.
+    retried(5, Duration::from_millis(500), || {
+        fs::rename(&unpacked, &target)
+    })
+    .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
+}
+
+/// The files adb.exe will not start without, shipped beside it.
+const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
+
+/// Runs `step` up to `tries` times, `nap` apart, until it works; its last error otherwise.
+fn retried<T, E>(
+    tries: usize,
+    nap: Duration,
+    mut step: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut result = step();
+    for _ in 1..tries {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(nap);
+        result = step();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -191,6 +218,9 @@ mod tests {
         let src = root.join("src");
         fs::create_dir_all(src.join("platform-tools")).unwrap();
         fs::write(src.join("platform-tools/adb.exe"), "").unwrap();
+        for dll in ADB_DLLS {
+            fs::write(src.join("platform-tools").join(dll), "").unwrap();
+        }
         let zip = zip_platform_tools(&src, &root.join("pt.zip"));
         let tools = root.join("Local").join("Phone Backup").join("tools");
 
@@ -215,6 +245,9 @@ mod tests {
         fs::write(tools.join("readme.txt"), "").unwrap();
         let broken = zip_of("broken.zip");
         fs::write(tools.join("adb.exe"), "").unwrap();
+        for dll in ADB_DLLS {
+            fs::write(tools.join(dll), "").unwrap();
+        }
         let whole = zip_of("whole.zip");
 
         assert!(install_adb(&broken, &part, &dir).is_err());
@@ -230,6 +263,46 @@ mod tests {
         fs::remove_dir_all(part.join("platform-tools")).ok();
         assert!(install_adb(&whole, &part, &dir).is_err());
         assert!(dir.join("platform-tools/mine.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_without_the_files_adb_needs_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        fs::create_dir_all(src.join("platform-tools")).unwrap();
+        fs::create_dir_all(&part).unwrap();
+        fs::write(src.join("platform-tools/adb.exe"), "").unwrap();
+        fs::write(src.join("platform-tools").join(ADB_DLLS[0]), "").unwrap();
+        let zip = zip_platform_tools(&src, &root.join("pt.zip"));
+
+        assert!(install_adb(&zip, &part, &dir).is_err());
+        assert!(!dir.join("platform-tools").exists());
+    }
+
+    #[test]
+    fn a_move_refused_for_a_moment_is_tried_again() {
+        let mut refusals = 2;
+        let moved = retried(5, Duration::ZERO, || {
+            if refusals > 0 {
+                refusals -= 1;
+                Err("in use")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(moved, Ok(()));
+    }
+
+    #[test]
+    fn a_move_still_refused_gives_up() {
+        let mut tries = 0;
+        let moved: Result<(), _> = retried(5, Duration::ZERO, || {
+            tries += 1;
+            Err("in use")
+        });
+        assert_eq!((moved, tries), (Err("in use"), 5));
     }
 
     /// Checks that Google's and GitHub's addresses still work. `cargo full` runs them.
@@ -272,6 +345,23 @@ mod tests {
         assert_eq!(new(&at("0.8.0"), "0.9.0"), Ok(None));
         assert!(new("", "0.9.0").is_err());
         assert!(new("https://github.com/a/b/releases", "0.9.0").is_err());
-        assert!(new(&at("1.0.0-rc1"), "0.9.0").is_err());
+        assert!(new(&at("1.0"), "0.9.0").is_ok());
+        assert!(new(&at("one"), "0.9.0").is_err());
+    }
+
+    #[test]
+    fn a_test_version_reads_as_its_numbers() {
+        let at = |v: &str| format!("https://github.com/a/b/releases/tag/v{v}");
+        let new = newer_release;
+        assert_eq!(new(&at("1.0.0-rc1"), "0.9.0"), Ok(Some("1.0.0-rc1".into())));
+        assert_eq!(new(&at("0.8.0"), "0.9.0-rc1"), Ok(None));
+    }
+
+    #[test]
+    fn the_finished_release_is_newer_than_its_test_version() {
+        let at = |v: &str| format!("https://github.com/a/b/releases/tag/v{v}");
+        let new = newer_release;
+        assert_eq!(new(&at("1.0.0"), "1.0.0-rc1"), Ok(Some("1.0.0".into())));
+        assert_eq!(new(&at("1.0.0-rc1"), "1.0.0"), Ok(None));
     }
 }

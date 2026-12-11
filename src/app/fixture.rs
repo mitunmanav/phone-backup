@@ -93,9 +93,9 @@ impl App {
                     copied: 1,
                     errors: vec!["x".into()],
                     data: vec![
-                        ("Contacts", true),
-                        ("Call history", false),
-                        ("Messages", false),
+                        ("Contacts", Kept::Saved),
+                        ("Call history", Kept::Refused),
+                        ("Messages", Kept::Refused),
                     ],
                     notes: vec![
                         "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into(),
@@ -158,6 +158,11 @@ impl App {
             Fixture::One => {
                 self.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
                 self.backups = vec![saved("Jo", true, false, Some(1))];
+                let tops = ["", "DCIM", "Download", "Music", "WhatsApp"];
+                self.mtp_folders = Some((
+                    "Jo".into(),
+                    Some(Ok(tops.iter().map(|s| s.to_string()).collect())),
+                ));
             }
             // One ordinary phone with USB debugging and a few backups: the everyday case.
             Fixture::Pixel => {
@@ -218,9 +223,9 @@ impl App {
 
 impl App {
     // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
-    // [delete|rename|copy|password|password-menu|unlock|recovery] [light|dark] [wifi] [busy [paused]] [stopask] [stoptool] [choose] [done] [stopped] [noadb[=working|failed]] [badusb] [zoom=<factor>] [scroll=<px>] [pick=<backup folder>]
+    // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
     // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>]" opens
-    // straight on test data; delete, rename and copy open that dialog for the first backup; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; pick= opens the file picker on a real folder; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
+    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
     // picture of the window and closes.
     // update=working|new|same|failed also shows that result of Check for updates.
     /// Returns the words it does not know.
@@ -267,7 +272,7 @@ impl App {
                         run("2026-11-10_143205", "USB or Wi-Fi", 57, 3),
                     ];
                     let pick = Some(runs[1].name.clone());
-                    self.ask = Some(Ask::History(b.unwrap_or_default(), runs, pick));
+                    self.show_ask(Ask::History(b.unwrap_or_default(), runs, pick));
                 }
                 "delete" | "rename" | "copy" | "password" | "password-menu" | "unlock"
                 | "recovery" => {
@@ -278,7 +283,7 @@ impl App {
                         .map(|b| b.path.clone())
                         .unwrap_or_default();
                     let into = self.backups.get(1).map(|b| b.path.clone());
-                    self.ask = Some(match word {
+                    self.show_ask(match word {
                         "delete" => Ask::Delete(b, 3),
                         "rename" => Ask::Rename(
                             b,
@@ -310,6 +315,19 @@ impl App {
                         _ => Ask::Copy(b, into),
                     });
                 }
+                "takeover" => {
+                    self.tab = Tab::Restore;
+                    let b = self.backups.first().map(|b| b.path.clone());
+                    let plan = (
+                        "R58M".into(),
+                        b.unwrap_or_default(),
+                        true,
+                        false,
+                        None,
+                        [false; 4],
+                    );
+                    self.show_ask(Ask::TakeOver(plan, false, false));
+                }
                 "tools" => self.tab = Tab::Tools,
                 _ if word.starts_with("tool=") => {
                     self.tool = word[5..].parse::<usize>().unwrap_or(0).min(TOOL_COUNT - 1)
@@ -336,6 +354,7 @@ impl App {
                     .ok();
                 }
                 "choose" => self.choosing = true,
+                "pickfiles" => self.open_phone_picker(),
                 "stopask" => (self.confirm_close, self.stop_only) = (true, true),
                 "paused" => {
                     job::PAUSE.store(true, Ordering::Relaxed);
@@ -343,6 +362,7 @@ impl App {
                 }
                 "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
                 "badusb" => self.phones = Some(vec![Phone::UsbFailed]),
+                "stuck" => self.phones = Some(vec![Phone::Stuck]),
                 _ if word.starts_with("noadb") => {
                     self.adb_ok = false;
                     self.adb_working = word == "noadb=working";
@@ -375,6 +395,7 @@ impl App {
                         ],
                     ));
                 }
+                "install" => self.status = phone::HELPER_INSTALLING.into(),
                 "done" if self.tab != Tab::Backup => {
                     self.restore_msg = Some(Ok((
                         "Copied 1,093 files back to the phone. 47,120 files were already there."
@@ -396,7 +417,7 @@ impl App {
                         files: 128_456,
                         copied: 1_093,
                         errors: vec![],
-                        data: vec![("Contacts", true), ("Messages", true)],
+                        data: vec![("Contacts", Kept::Saved), ("Messages", Kept::Saved)],
                         notes: vec![],
                         problems: vec![],
                         full: true,
@@ -424,6 +445,7 @@ impl App {
                     ctx.set_zoom_factor(word[5..].parse().unwrap_or(1.0))
                 }
                 _ if word.starts_with("pick=") => self.open_picker(ctx, word[5..].into(), false),
+                _ if word.starts_with("big=") => self.show_big(word[4..].into(), word[4..].into()),
                 _ if word.starts_with("read=") => {
                     if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
                         self.reading = Some(Reading::new("Test backup".into(), book));

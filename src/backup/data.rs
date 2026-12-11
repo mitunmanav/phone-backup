@@ -1,6 +1,7 @@
 //! Saving personal data during a backup: messages, MMS attachments and contacts.
 
 use crate::backup::adb::{complete, ended, listed};
+use crate::backup::names::file_name;
 use crate::disk::{Staged, safe_name};
 use crate::export::mms_tables;
 use crate::library::{AsOf, Recorder, file_in};
@@ -28,6 +29,8 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
         Some(_) => crypt::sealed_path(path),
         None => path.to_path_buf(),
     };
+    // A copy there that cannot be read is still replaced, not added.
+    let existed = target.exists();
     let old = fs::read(&target).ok();
     // A sealed copy differs on every write, so the bytes inside it are compared.
     let same = match (key, &old) {
@@ -53,8 +56,18 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     if key.is_some() && path.exists() {
         rec.move_old(path)?;
     }
-    staged.commit()?;
-    if old.is_none() {
+    if let Err(e) = staged.commit() {
+        // With no sealed copy in its place, the plain one comes back from history.
+        if key.is_some()
+            && let Err(back) = rec.put_back(path)
+        {
+            return Err(std::io::Error::other(format!(
+                "{e}; the older copy is in this run's history ({back})"
+            )));
+        }
+        return Err(e);
+    }
+    if !existed {
         rec.added(&target, bytes.len() as u64);
     }
     Ok((target, true))
@@ -150,7 +163,11 @@ impl SavedFile {
             return true;
         };
         // The backup names a part without a name "part"; its text gives such a name as empty.
-        let named = |n: &str| of.file == safe_name(&format!("{id}_{n}"));
+        // Backups made before names ending in ".pbenc" got a "_" kept them without it.
+        let named = |n: &str| {
+            let given = format!("{id}_{n}");
+            of.file == file_name(&given) || of.file == safe_name(&given)
+        };
         let name = name.trim();
         of.mid == mid && of.date == date && (named(name) || name.is_empty() && named("part"))
     }
@@ -205,11 +222,12 @@ fn parts_text(list: &BTreeMap<u64, SavedPart>) -> String {
 const READ_END: &[u8] = b"\n__pb_read=0\n";
 
 /// The shell line that prints the bytes of picture message part `id`, then a line saying
-/// whether the phone printed an error. `content read` says nothing when it fails partway, and
-/// `exec-out` mixes its error text into the bytes, so the phone looks at that text itself.
+/// whether the phone printed an error or `content read` failed. `content read` says nothing
+/// when it fails partway, and `exec-out` mixes its error text into the bytes, so the phone
+/// looks at that text, and at its exit code (not 0 when it was killed), itself.
 fn read_part(id: u64) -> String {
     format!(
-        "{{ e=$(content read --uri content://mms/part/{id} 2>&1 >&3); }} 3>&1; case \"$e\" in *Exception*|*Error*) r=1;; *) r=0;; esac; printf '\\n__pb_read=%s\\n' $r"
+        "{{ e=$(content read --uri content://mms/part/{id} 2>&1 >&3); s=$?; }} 3>&1; case \"$e\" in *Exception*|*Error*) r=1;; *) r=$s;; esac; printf '\\n__pb_read=%s\\n' $r"
     )
 }
 
@@ -271,7 +289,7 @@ fn save_attachments(
                 continue;
             }
         };
-        let plain = dir.join(safe_name(&format!("{id}_{name}")));
+        let plain = dir.join(file_name(&format!("{id}_{name}")));
         let sealed = crypt::sealed_path(&plain);
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);
@@ -405,6 +423,28 @@ mod tests {
     use super::*;
     use crate::job::STOPPED;
 
+    /// Runs the read line on this computer's shell, with `content` printing half a file and
+    /// then ending with `code` and no error text, as when the phone kills it.
+    #[cfg(unix)]
+    #[test]
+    fn an_attachment_read_killed_with_no_error_text_is_not_saved() {
+        let run = |code: u8| {
+            let line = format!(
+                "content() {{ printf half; return {code}; }}; {}",
+                read_part(5)
+            );
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .output()
+                .unwrap()
+                .stdout
+        };
+
+        assert_eq!(split_trailer(&run(0)), Some(&b"half"[..]));
+        assert_eq!(split_trailer(&run(137)), None);
+    }
+
     #[test]
     fn writes_vcards() {
         let rows = "Row: 0 contact_id=7, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann; Lee, data1=+1 555\n\
@@ -496,6 +536,21 @@ mod tests {
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
         assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn an_attachment_named_like_a_sealed_copy_is_saved_under_another_name() {
+        let (_root, dir, rec) = backup();
+        let parts = "Row: 0 _id=3, mid=4, ct=application/octet-stream, cl=x.pbenc\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"not sealed")));
+
+        assert!(got.all_saved);
+        assert_eq!(
+            fs::read_to_string(dir.join("3_x.pbenc_")).unwrap(),
+            "not sealed"
+        );
+        assert!(!dir.join("3_x.pbenc").exists());
     }
 
     #[test]
@@ -703,6 +758,64 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         // Only the file itself is in the data folder: no staging file is left.
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_could_not_be_read_is_replaced_not_added() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sms = root.join("data/sms.txt");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(&sms, "old").unwrap();
+        fs::set_permissions(&sms, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&sms).is_ok() {
+            eprintln!("this user reads any file: nothing checked");
+            return;
+        }
+        let rec = Recorder::start(root, "test").unwrap();
+
+        keep_data(&rec, &sms, "new").unwrap();
+        rec.finish();
+
+        let runs = crate::library::runs(root);
+        assert!(runs[0].added.is_empty(), "{:?}", runs[0].added);
+        assert_eq!(runs[0].replaced.len(), 1);
+    }
+
+    /// Windows only: Linux lets a file be renamed over a read-only one, so the copy would take its
+    /// place there.
+    #[cfg(windows)]
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_leaves_the_plain_one_latest() {
+        use crate::password::{Scope, set_password};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sms = root.join("data/sms.txt");
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(&sms, "old plain").unwrap();
+        set_password(root, "pw", Scope::All).unwrap();
+        // A plain copy left from before the password, and a read-only sealed copy the new one
+        // cannot be renamed over.
+        fs::write(&sms, "old plain").unwrap();
+        let sealed = crypt::sealed_path(&sms);
+        fs::write(&sealed, "old sealed").unwrap();
+        let read_only = |on: bool| {
+            let mut p = fs::metadata(&sealed).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&sealed, p).unwrap();
+        };
+        read_only(true);
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let got = keep_data(&rec, &sms, "new");
+        rec.finish();
+        read_only(false);
+
+        assert!(got.is_err());
+        assert_eq!(fs::read_to_string(&sms).unwrap(), "old plain");
+        crate::password::forget(root);
     }
 
     /// Against a real phone or emulator with the seeded picture message (docs/e2e-seed.sh). It

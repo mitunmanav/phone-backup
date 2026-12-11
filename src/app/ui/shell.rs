@@ -45,15 +45,18 @@ impl App {
             self.help_page(ui, t);
             return None;
         }
-        if self.tab == Tab::Backup {
-            let cmd = self.backup_tab(ui, t);
-            self.backup_result(ui, t);
-            return Some(cmd);
-        }
-        if self.tab == Tab::Restore {
-            return Some(self.restore_tab(ui, t));
-        }
-        Some(self.transfer_tab(ui, t))
+        let cmd = match self.tab {
+            Tab::Backup => {
+                let cmd = self.backup_tab(ui, t);
+                self.backup_result(ui, t);
+                cmd
+            }
+            Tab::Restore => self.restore_tab(ui, t),
+            _ => self.transfer_tab(ui, t),
+        };
+        // Restore and transfer install the helper too, for their notice on the phone.
+        self.install_card(ui, t);
+        Some(cmd)
     }
 
     /// 0 to 1 over `secs` since the page changed, eased out; 1 at once with animations off.
@@ -70,10 +73,16 @@ impl App {
     }
 
     /// Opens a page, reading the backup folder for the pages that list its backups. While a job
-    /// runs, only Help opens (and leads back): the job's Stop is on its own page.
+    /// runs, only Help and Settings open (and lead back): the job's Stop is on its own page.
     pub(crate) fn go(&mut self, tab: Tab) {
-        if self.running() && !open_while_running(self.tab, tab, self.help_from) {
-            return;
+        if self.running() {
+            // Help and Settings are the only ways off the job's page, so it is the page left.
+            if !matches!(self.tab, Tab::Help | Tab::Settings) {
+                self.job_page = self.tab;
+            }
+            if !open_while_running(self.tab, tab, self.job_page) {
+                return;
+            }
         }
         // Messages stay in memory only while they are on screen.
         self.reading = None;
@@ -532,10 +541,10 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-/// Whether page `to` may open from page `from` while a job runs: the job's page stays on
-/// screen, with its Stop, except for Help and the way back from it.
-fn open_while_running(from: Tab, to: Tab, help_from: Tab) -> bool {
-    to == from || to == Tab::Help || (from == Tab::Help && to == help_from)
+/// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help and
+/// Settings (read-only) open, and lead back to the job's page with its Stop.
+fn open_while_running(from: Tab, to: Tab, job_page: Tab) -> bool {
+    to == from || matches!(to, Tab::Help | Tab::Settings) || to == job_page
 }
 
 #[cfg(test)]
@@ -543,11 +552,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_help_opens_while_a_job_runs() {
-        assert!(!open_while_running(Tab::Backup, Tab::Settings, Tab::Backup));
-        assert!(open_while_running(Tab::Backup, Tab::Help, Tab::Backup));
-        assert!(open_while_running(Tab::Help, Tab::Backup, Tab::Backup));
-        assert!(!open_while_running(Tab::Help, Tab::Settings, Tab::Backup));
+    fn only_help_and_settings_open_while_a_job_runs_and_lead_back_to_its_page() {
+        let open = |from, to| open_while_running(from, to, Tab::Backup);
+
+        assert!(open(Tab::Backup, Tab::Help) && open(Tab::Backup, Tab::Settings));
+        assert!(open(Tab::Help, Tab::Backup) && open(Tab::Settings, Tab::Backup));
+        // Settings links to Help, and Help leads back to it.
+        assert!(open(Tab::Settings, Tab::Help) && open(Tab::Help, Tab::Settings));
+        assert!(!open(Tab::Backup, Tab::Tools) && !open(Tab::Settings, Tab::Restore));
     }
 
     #[test]
@@ -563,13 +575,19 @@ mod tests {
     }
 
     #[test]
-    fn a_running_job_keeps_its_page() {
+    fn a_running_job_lets_settings_open_then_leads_back_to_its_page() {
         let mut app = App::with(
             egui::Context::default(),
             crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         );
+        app.tab = Tab::Restore;
         app.busy.store(true, Ordering::Relaxed);
+
         app.go(Tab::Settings);
-        assert!(app.tab == Tab::Backup);
+        assert!(app.tab == Tab::Settings);
+        app.go(Tab::Backup);
+        assert!(app.tab == Tab::Settings, "only the job's own page");
+        app.go(Tab::Restore);
+        assert!(app.tab == Tab::Restore);
     }
 }

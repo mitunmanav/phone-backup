@@ -97,7 +97,7 @@ enum Deleted {
     Gone,
     /// Not the same as the copy that stays: put back.
     Differs,
-    /// Not the same, and a new file took its name meanwhile: it stays at this private name.
+    /// Not the same, and a new file took its name meanwhile: it is kept at this name beside it.
     SetAside(PathBuf),
     /// Outside the backup, or the same file as the copy that stays.
     Outside,
@@ -126,8 +126,8 @@ fn delete_copies_with(
             Deleted::Failed => failed += 1,
         }
     }
-    // Drops the sums of files no longer in the folder; hashes nothing.
-    let sums = backup::update_sums(folder, &[], &[], &|_| {});
+    // Drops the sums of files no longer in the folder; hashes only the copies kept aside.
+    let sums = backup::update_sums(folder, &[], &aside, &|_| {});
     let mut msg = format!(
         "Deleted {} from the backup, freeing {}.",
         copies(gone),
@@ -210,8 +210,36 @@ fn delete_one(
     }
     match put_back(&at, path) {
         Ok(()) => Deleted::Differs,
-        Err(_) => Deleted::SetAside(at),
+        // A staging name would be swept away by a later backup, so it gets a plain one.
+        Err(_) => Deleted::SetAside(keep_visible(&at, path).unwrap_or(at)),
     }
+}
+
+/// Moves the copy at `at` to a plain name beside `path` that no file has: "a (kept by duplicate
+/// finder).jpg", then "... finder 2).jpg" and so on. A sealed copy keeps its `.pbenc` ending.
+fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let plain = store::plain_path(path);
+    let name = plain.file_name().unwrap_or_default().to_string_lossy();
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name.as_ref(), String::new()),
+    };
+    for n in 1..1000 {
+        let tag = match n {
+            1 => "kept by duplicate finder".to_string(),
+            n => format!("kept by duplicate finder {n}"),
+        };
+        let mut to = plain.with_file_name(format!("{stem} ({tag}){ext}"));
+        if store::is_sealed(path) {
+            to = crate::password::crypt::sealed_path(&to);
+        }
+        match put_back(at, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 /// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
@@ -441,6 +469,29 @@ mod tests {
         assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
         assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 3);
+        // Kept under a plain name beside it, never a staging name a later backup sweeps away.
+        let kept = dir.path().join("files/b (kept by duplicate finder).jpg");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "edit");
+        assert!(msg.contains("b (kept by duplicate finder).jpg"), "{msg}");
+        let sums = fs::read_to_string(dir.path().join(backup::CHECKSUMS)).unwrap();
+        assert!(sums.contains("b (kept by duplicate finder).jpg"), "{sums}");
+    }
+
+    #[test]
+    fn a_kept_name_that_is_taken_gets_a_number_and_a_sealed_one_stays_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg.pbenc", "x");
+        put(
+            dir.path(),
+            "files/a (kept by duplicate finder).jpg.pbenc",
+            "taken",
+        );
+
+        assert_eq!(
+            keep_visible(&put(dir.path(), "files/.p.part", "y"), &a).unwrap(),
+            dir.path()
+                .join("files/a (kept by duplicate finder 2).jpg.pbenc")
+        );
     }
 
     #[test]

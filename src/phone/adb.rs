@@ -105,6 +105,12 @@ pub(crate) fn run_said(mut c: Command) -> Option<String> {
         .then(|| String::from_utf8_lossy(&ran.out).into_owned() + &ran.err)
 }
 
+/// True when adb's answer to an install holds its own "Success" line. The word alone is not
+/// enough: a refusal can name a file or folder called Success.
+pub(crate) fn said_success(said: &str) -> bool {
+    said.lines().any(|l| l.trim() == "Success")
+}
+
 /// `run_with`, with the command in the debug log.
 fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
@@ -193,7 +199,13 @@ const ERR_TAIL: usize = 4096;
 /// when it prints nothing for longer than `watch` allows and the phone then does not answer;
 /// in the last two cases the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
-    let Ok(mut child) = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else {
+    // No input: a command that waits for some would otherwise wait on this app's own.
+    let Ok(mut child) = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
         return Ran::default();
     };
     let serial = serial_of(c);
@@ -568,6 +580,17 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::phone::device::answered;
+
+    #[test]
+    fn an_install_succeeds_only_on_adbs_own_success_line() {
+        assert!(said_success("Performing Streamed Install\r\nSuccess\r\n"));
+        assert!(!said_success(
+            "adb: failed to install C:\\Success\\app.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n"
+        ));
+        assert!(!said_success(
+            "Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Success]\n"
+        ));
+    }
 
     #[test]
     fn stopping_the_server_without_adb_does_nothing() {

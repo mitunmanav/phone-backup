@@ -1,30 +1,36 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
+use crate::backup::adb::PHONE_ID;
+use crate::backup::adb::not_backed_up;
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, sha256,
-    unhashed, update_sums,
+    CHECKSUMS, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums,
+    renamed_damage_note, save_renamed, sha256, unhashed, update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
+use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::{Staged, remove_stale_staging, safe_name, stale_staging_note};
+use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
 use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
-use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeMap, HashSet};
+use crate::words::size;
+use bytes::Bytes;
+use futures_util::stream;
+use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Serial numbers that more than one phone gives. File transfer mode has no other way to tell
 /// phones apart, so a backup of such a phone says so.
-const SHARED_SERIALS: [&str; 7] = [
+const SHARED_SERIALS: [&str; 8] = [
     "0123456789ABCDEF",
     "1234567890ABCDEF",
     "0000000000000000",
@@ -32,12 +38,14 @@ const SHARED_SERIALS: [&str; 7] = [
     "1234567890",
     "123456789",
     "unknown",
+    // What Android 9 and older give over File transfer when the phone has no serial.
+    "????????",
 ];
 
 const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share, and File transfer mode cannot tell such phones apart: another phone of the same model backed up here this way would share this folder. Turn on USB debugging to keep their backups apart.";
 
 /// True when `serial` is one that many phones give, or none.
-fn shared_serial(serial: &str) -> bool {
+pub(crate) fn shared_serial(serial: &str) -> bool {
     let serial = serial.trim();
     serial.is_empty()
         || SHARED_SERIALS
@@ -78,11 +86,23 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         .map_err(phone)?;
     let info = device.device_info();
     let name = info.model.clone();
-    let root = dest.join(safe_name(&format!("{}_{}", info.model, info.serial_number)));
-    let notes: Vec<String> = shared_serial(&info.serial_number)
-        .then(|| SHARED_SERIAL.to_string())
-        .into_iter()
-        .collect();
+    let folder = safe_name(&format!("{}_{}", info.model, info.serial_number));
+    let shared = shared_serial(&info.serial_number);
+    let on_phone = read_tag(&device).await?;
+    let chosen = tag::choose(
+        dest,
+        &folder,
+        &info.model,
+        on_phone.as_deref(),
+        None,
+        shared,
+    )?;
+    let root = chosen.root;
+    let mut notes = Vec::new();
+    // Until the phone holds an ID, phones that share a serial number cannot be told apart.
+    if shared && chosen.to_phone {
+        notes.push(SHARED_SERIAL.to_string());
+    }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -93,15 +113,35 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             root.display()
         )
     };
+    if !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists() && root != dest.join(&folder)
+    {
+        notes.push(tag::another_phone(&folder, &root));
+    }
+    // The folder takes the ID only once the phone holds it: an ID only the folder holds would
+    // keep the phone out of it.
+    let held = !chosen.to_phone || put_tag(&device, &chosen.tag).await;
+    if chosen.to_phone {
+        notes.push(
+            if held {
+                tag::SAVED_ON_PHONE
+            } else {
+                tag::NOT_ON_PHONE
+            }
+            .into(),
+        );
+    }
+    if held {
+        tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
+    }
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
-    let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (renamed_before, renamed_bad) =
+        load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
-    // Only "Check file contents" compares a file the quick check skips with the backup's sum.
-    let sums_before = pick.check_contents.then_some(sum_file.sums);
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
-    let rec = Recorder::start(&root, "MTP").map_err(|e| cannot(CHECKSUMS, e))?;
+    let rec =
+        Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut disk = Disk::read(&root);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
@@ -109,20 +149,15 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 
     let mut w = Walked::default();
     let walked = walk(
-        &device,
-        &root,
-        pick,
-        &disk,
-        exact,
-        sums_before.as_ref(),
-        &rec,
-        &mut names,
-        &mut w,
-        report,
+        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
-    let mut problems: Vec<String> = damaged.into_iter().chain(stale).collect();
+    let mut problems: Vec<String> = damaged
+        .into_iter()
+        .chain(renamed_damage_note(renamed_bad))
+        .chain(stale)
+        .collect();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
@@ -185,6 +220,42 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     Ok(s)
 }
 
+/// The top folders of the phone in File transfer mode, on all its storages, for the folder
+/// choice; "" stands for files not in any folder, as in `Pick::folders`. Only the top of each
+/// storage is read: a size would need every file listed, which takes minutes this way.
+#[tokio::main(flavor = "current_thread")]
+pub async fn mtp_folders() -> Result<Vec<String>, String> {
+    let devices = MtpDevice::list_devices().map_err(phone)?;
+    let found = only_phone(&devices, |d| d.vendor_id)?;
+    let device = MtpDevice::open_by_location(found.location_id)
+        .await
+        .map_err(phone)?;
+    let mut tops = BTreeSet::new();
+    for storage in device.storages().await.map_err(phone)? {
+        let listed = storage.collect_objects(None).await.map_err(phone)?;
+        add_tops(
+            &mut tops,
+            listed
+                .objects
+                .iter()
+                .map(|o| (o.filename.as_str(), o.is_folder())),
+        );
+    }
+    Ok(tops.into_iter().collect())
+}
+
+/// Adds to `tops` what one storage's top holds, as (name, is a folder): each folder the backup
+/// walks, and "" when a file there is backed up.
+fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
+    for (name, folder) in top {
+        if folder && name != ".thumbnails" {
+            tops.insert(name.to_string());
+        } else if !folder && !is_junk(&format!("/sdcard/{name}")) {
+            tops.insert(String::new());
+        }
+    }
+}
+
 /// Moves files whose name ends in `.part-download` into this run's history. An older version
 /// left such files when it crashed mid-download, but a phone file can carry the name too, so
 /// none is deleted: a real one is copied again this run, and the old copy stays in history.
@@ -198,6 +269,59 @@ fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
 /// The phone side failed, so the advice is about the phone.
 fn phone(e: mtp_rs::Error) -> String {
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
+}
+
+/// Saves the ID `id` at the top of the phone's own storage (see `tag`). True only when the phone
+/// then gives it back. A file of that name already there, which is not a valid ID, is left as it
+/// is and nothing is saved.
+async fn put_tag(device: &MtpDevice, id: &str) -> bool {
+    let Ok(storages) = device.storages().await else {
+        return false;
+    };
+    let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
+    let Some(storage) = storages.get(main_storage(&types)) else {
+        return false;
+    };
+    let Ok(top) = storage.collect_objects(None).await else {
+        return false;
+    };
+    if top.objects.iter().any(|o| o.filename == tag::ON_PHONE) {
+        return false;
+    }
+    let text = format!("{id}\n");
+    let info = NewObjectInfo::file(tag::ON_PHONE, text.len() as u64);
+    let data = stream::iter([Ok::<_, std::io::Error>(Bytes::from(text))]);
+    if storage.upload(None, info, data).await.is_err() {
+        return false;
+    }
+    matches!(read_tag(device).await, Ok(Some(back)) if back == id)
+}
+
+/// The ID Phone Backup saved at the top of the phone's own storage (see `tag`), or None when it
+/// holds none. A file of that name too big to be one is not read.
+async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
+    let failed = |e: mtp_rs::Error| {
+        if lost(&e) {
+            DISCONNECTED.to_string()
+        } else {
+            phone(e)
+        }
+    };
+    let storages = device.storages().await.map_err(failed)?;
+    let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
+    let Some(storage) = storages.get(main_storage(&types)) else {
+        return Ok(None);
+    };
+    let top = storage.collect_objects(None).await.map_err(failed)?;
+    let Some(file) = top
+        .objects
+        .iter()
+        .find(|o| o.filename == tag::ON_PHONE && !o.is_folder() && o.size <= 64)
+    else {
+        return Ok(None);
+    };
+    let bytes = storage.download_to_vec(file.handle).await.map_err(failed)?;
+    Ok(tag::valid(&String::from_utf8_lossy(&bytes)))
 }
 
 /// True when the phone is gone or no longer answers: every later step would fail too.
@@ -222,9 +346,9 @@ fn only_phone<T>(devices: &[T], vendor: impl Fn(&T) -> u16) -> Result<&T, &'stat
 
 /// Walks every storage of the phone and copies the picked files that changed. With `exact`,
 /// every copy in the backup carries the phone's time, so any other time means a change. With
-/// `sums` (the backup's checksums, given when "Check file contents" is on), a file whose size
-/// and time are unchanged is downloaded again, as the phone cannot hash it in this mode, and
-/// replaces the backup's copy only when its contents differ.
+/// "Check file contents" on, a file whose size and time are unchanged is downloaded again, as
+/// the phone cannot hash it in this mode, and replaces the backup's copy only when its contents
+/// differ from the copy's on this computer.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
     device: &MtpDevice,
@@ -232,7 +356,6 @@ async fn walk(
     pick: &Pick,
     disk: &Disk,
     exact: bool,
-    sums: Option<&BTreeMap<String, String>>,
     rec: &Recorder,
     names: &mut Names,
     w: &mut Walked,
@@ -318,6 +441,15 @@ async fn walk(
                 if is_junk(&format!("/sdcard/{path}")) {
                     continue;
                 }
+                let on_phone = if n == main {
+                    format!("/sdcard/{path}")
+                } else {
+                    format!("{top}/{path}")
+                };
+                if let Some(line) = broken_name(&on_phone) {
+                    w.errors.push(line);
+                    continue;
+                }
                 // Every listed file is named, picked or not, so each keeps its path.
                 let own = format!("{top}/{path}");
                 let local = if n == main {
@@ -358,18 +490,20 @@ async fn walk(
                     }
                     w.kept.push(local);
                 };
-                if same.is_some() && sums.is_none() {
+                if same.is_some() && !pick.check_contents {
                     keep(local, w);
                     continue;
                 }
-                // The backup's sum of a copy the quick check calls the same; with none, the
-                // download replaces the copy.
-                let same_as = same
-                    .and(sums)
-                    .and_then(|sums| backup_sum(root, sums, &local));
+                // The sum of a copy the quick check calls the same; with none, the download
+                // replaces the copy.
+                let same_as = same.and_then(|_| backup_sum(&local));
                 // Pause waits between files, never inside a download.
                 if hold() {
                     return Err(STOPPED.into());
+                }
+                // The walk copies as it lists, so room is checked file by file.
+                if let Some(full) = no_room(&local, obj.size, free_on(root)) {
+                    return Err(full);
                 }
                 let got = download(
                     storage,
@@ -397,6 +531,15 @@ async fn walk(
         }
     }
     Ok(())
+}
+
+/// The problem line for a phone file whose path has a line break, in its own name or a
+/// folder's: the backup's lists keep one file a line, so it is not backed up. None for any
+/// other path.
+fn broken_name(on_phone: &str) -> Option<String> {
+    on_phone
+        .contains(['\n', '\r'])
+        .then(|| not_backed_up(on_phone))
 }
 
 /// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
@@ -467,7 +610,7 @@ async fn download(
                 return Err(Fail::Stopped);
             }
             let chunk = chunk?;
-            got += chunk.len() as u64;
+            got = counted(got, chunk.len(), size)?;
             out.write_all(&chunk)?;
         }
         out.flush()?;
@@ -498,8 +641,43 @@ async fn download(
     if seal.is_some() {
         rec.move_old(&plain)?;
     }
-    ready.commit()?;
+    if let Err(e) = ready.commit() {
+        // With no sealed copy in its place, the plain one comes back from history.
+        if seal.is_some()
+            && let Err(back) = rec.put_back(&plain)
+        {
+            return Err(Fail::Other(format!(
+                "{e}; the older copy is in this run's history ({back})"
+            )));
+        }
+        return Err(e.into());
+    }
     Ok(true)
+}
+
+/// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
+/// A phone that sends more than it listed is stopped before the extra is written.
+fn counted(got: u64, chunk: usize, size: u64) -> Result<u64, Fail> {
+    let got = got + chunk as u64;
+    if got > size {
+        return Err(Fail::Other(format!(
+            "sent more than the {size} bytes the phone listed"
+        )));
+    }
+    Ok(got)
+}
+
+/// Why `local`, `needed` bytes long, is not downloaded: the computer's drive has `free` bytes,
+/// too few to leave the room the USB-debugging backup keeps. None when it fits or the drive does
+/// not say.
+fn no_room(local: &Path, needed: u64, free: Option<u64>) -> Option<String> {
+    let free = free.filter(|_| !fits(needed, free))?;
+    Some(format!(
+        "Not enough space on this computer: {} needs {}, but only {} is free. Free up space or choose another folder, then back up again. The files copied so far are kept.",
+        local.display(),
+        size(needed),
+        size(free)
+    ))
 }
 
 /// True when a file's size and phone time after its download are those the walk listed. A
@@ -527,8 +705,8 @@ fn ready_copy(
             seal_into(staged.path(), local, key, phone_time.unwrap_or_else(now))
         }
         None => {
-            if let Some(t) = phone_time {
-                staged.file()?.set_modified(system_time(t))?;
+            if let Some(t) = phone_time.and_then(system_time) {
+                staged.file()?.set_modified(t)?;
             }
             Ok(staged)
         }
@@ -541,11 +719,13 @@ fn ready_copy(
 /// backup tries again.
 fn redate(local: &Path, phone_time: Option<i64>, copy_time: i64, fat: bool) -> bool {
     match phone_time {
-        Some(t) if times_differ(t, copy_time, fat) => fs::File::options()
-            .write(true)
-            .open(local)
-            .and_then(|f| f.set_modified(system_time(t)))
-            .is_ok(),
+        Some(t) if times_differ(t, copy_time, fat) => system_time(t).is_some_and(|t| {
+            fs::File::options()
+                .write(true)
+                .open(local)
+                .and_then(|f| f.set_modified(t))
+                .is_ok()
+        }),
         _ => true,
     }
 }
@@ -674,8 +854,8 @@ mod tests {
             .commit()
             .unwrap();
 
-        assert_eq!(time_of(&plain), system_time(PHONE_TIME));
-        assert_eq!(time_of(&sealed), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&plain)), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&sealed)), system_time(PHONE_TIME));
     }
 
     #[test]
@@ -702,7 +882,7 @@ mod tests {
 
         assert!(redate(&local, Some(PHONE_TIME), downloaded_at, false));
 
-        assert_eq!(time_of(&local), system_time(PHONE_TIME));
+        assert_eq!(Some(time_of(&local)), system_time(PHONE_TIME));
         assert_eq!(fs::read(&local).unwrap(), b"photo");
     }
 
@@ -852,6 +1032,36 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_choice_lists_top_folders_and_loose_files_as_the_backup_matches_them() {
+        let mut tops = BTreeSet::new();
+        // The phone's storage, then an SD card with a folder of the same name.
+        add_tops(
+            &mut tops,
+            [
+                ("DCIM", true),
+                ("Download", true),
+                (".thumbnails", true),
+                ("notes.txt", false),
+            ],
+        );
+        add_tops(&mut tops, [("DCIM", true), ("Music", true)]);
+
+        let names: Vec<&str> = tops.iter().map(String::as_str).collect();
+        assert_eq!(names, ["", "DCIM", "Download", "Music"]);
+    }
+
+    #[test]
+    fn junk_alone_at_the_top_is_not_a_loose_file() {
+        let mut tops = BTreeSet::new();
+        add_tops(
+            &mut tops,
+            [("DCIM", true), (".pending-1700000000-a.jpg", false)],
+        );
+
+        assert!(!tops.contains(""), "{tops:?}");
+    }
+
+    #[test]
     fn a_folder_listed_twice_is_walked_once() {
         let mut queued = HashSet::new();
 
@@ -878,10 +1088,53 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_would_fill_the_drive_stops_the_backup() {
+        let file = Path::new(r"D:\Backups\files\DCIM\video.mp4");
+
+        let full = no_room(file, 5_000_000_000, Some(1_000_000_000)).unwrap();
+
+        assert!(
+            full.starts_with("Not enough space on this computer"),
+            "{full}"
+        );
+        assert!(full.contains("video.mp4"), "{full}");
+        // Room left, or a drive that does not say: the download goes ahead.
+        assert_eq!(no_room(file, 5_000, Some(1_000_000_000)), None);
+        assert_eq!(no_room(file, 5_000_000_000, None), None);
+    }
+
+    #[test]
+    fn a_download_longer_than_its_size_stops() {
+        let got = counted(0, 6, 10).ok().unwrap();
+        let whole = counted(got, 4, 10).ok().unwrap();
+
+        assert_eq!(whole, 10);
+        assert!(matches!(counted(whole, 1, 10), Err(Fail::Other(_))));
+    }
+
+    #[test]
+    fn a_file_with_a_line_break_in_its_path_is_named_as_not_backed_up() {
+        assert_eq!(
+            broken_name("/sdcard/odd\nfolder/a.jpg").as_deref(),
+            Some(
+                "/sdcard/odd⏎folder/a.jpg was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
+            )
+        );
+        assert!(broken_name("/sdcard/DCIM/b\r.jpg").is_some());
+        assert_eq!(broken_name("/sdcard/DCIM/a b.jpg"), None);
+    }
+
+    #[test]
     fn a_serial_many_phones_share_is_noted() {
         assert!(shared_serial("0123456789abcdef"));
         assert!(shared_serial(" "));
         assert!(!shared_serial("R58M12ABCDE"));
+    }
+
+    /// Android 9 and older give "????????" over File transfer when the phone has no serial.
+    #[test]
+    fn the_serial_of_a_phone_without_one_is_shared() {
+        assert!(shared_serial("????????"));
     }
 
     #[test]
@@ -897,6 +1150,56 @@ mod tests {
         use super::super::*;
         use crate::phone::shell;
         use std::collections::BTreeSet;
+
+        /// Android 10 and later give File transfer a random serial number, not USB debugging's,
+        /// so only the ID the USB debugging backup saved on the phone leads to its folder.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn both_modes_back_a_phone_up_into_one_folder() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let model = shell(&serial, "getprop ro.product.model")
+                .trim()
+                .replace('-', " ");
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                apps: false,
+                data: false,
+                folders: BTreeSet::from(["E2E".to_string()]),
+                ..Pick::default()
+            };
+            let phone = crate::phone::AdbDevice::new(serial.as_str());
+            let usb = crate::backup::adb_backup(&phone, &model, tmp.path(), pick.clone(), &|_| {})
+                .unwrap();
+
+            let mtp = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
+
+            assert_eq!(mtp.root, usb.root);
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            shell(&serial, &format!("rm -f /sdcard/{}", tag::ON_PHONE));
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                apps: false,
+                data: false,
+                folders: BTreeSet::from(["E2E".to_string()]),
+                ..Pick::default()
+            };
+
+            let s = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
+
+            assert!(
+                s.notes.iter().any(|n| n == tag::SAVED_ON_PHONE),
+                "{:?}",
+                s.notes
+            );
+            let on_phone = shell(&serial, &format!("cat /sdcard/{}", tag::ON_PHONE));
+            let in_folder = fs::read_to_string(s.root.join(PHONE_TAG)).unwrap();
+            assert_eq!(in_folder.lines().next(), Some(on_phone.trim()));
+        }
 
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]

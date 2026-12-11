@@ -2,19 +2,47 @@
 
 use crate::backup::Job;
 use crate::disk::{is_fat, is_staging};
-use crate::store::{is_sealed, plain_path, plain_sha256, plain_size};
-use std::collections::{BTreeMap, HashMap};
+use crate::store::{plain_path, plain_sha256, plain_size};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
-/// Where a backup pulls files before they take their place; removed when the pull ends. A
-/// staging name, so every walk of the backup leaves it out.
+/// The pull folder as named before each program had its own; removed when a backup starts.
 pub(crate) const PULLING: &str = ".phone-backup-pulling.part";
 /// The same folder as named by test builds before version 2; removed when a backup starts.
 pub(crate) const OLD_PULLING: &str = ".pulling";
+/// Start of the name of a program's own pull folder; its process id and `.part` follow.
+const PULLING_OF: &str = ".phone-backup-pulling-";
+
+/// Where this program's backup pulls files before they take their place; removed when the pull
+/// ends. The process id in the name keeps apart two programs backing up into one folder, as two
+/// people signed in to Windows can. A staging name, so every walk of the backup leaves it out.
+pub(crate) fn pulling(root: &Path) -> PathBuf {
+    root.join(format!("{PULLING_OF}{}.part", std::process::id()))
+}
+
+/// Removes the pull folders of `root` that backups left when they crashed: those of programs no
+/// longer running, and the ones older builds made, which have no owner in their name. Another
+/// program's folder is left alone while it runs.
+pub(crate) fn remove_stale_pulling(root: &Path) {
+    for left in [PULLING, OLD_PULLING] {
+        let _ = fs::remove_dir_all(root.join(left));
+    }
+    let me = std::process::id();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let owner = name
+            .strip_prefix(PULLING_OF)
+            .and_then(|n| n.strip_suffix(".part"))
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid == me || !crate::disk::process_alive(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
@@ -91,12 +119,16 @@ impl Disk {
     }
 
     /// The size and time of the file at `path`, or None when the backup does not have it. A file
-    /// the walk does not list is asked about directly, in case its folder could not be read.
+    /// the walk does not list is asked about directly, in case its folder could not be read; a
+    /// link there is not followed, as the walk follows none.
     pub(crate) fn stamp(&self, path: &Path) -> Option<Stamp> {
         match self.files.get(path) {
             Some(s) => Some(*s),
             None if self.complete => None,
-            None => fs::metadata(path).ok().map(|m| stamp(&m)),
+            None => fs::symlink_metadata(path)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map(|m| stamp(&m)),
         }
     }
 
@@ -126,12 +158,14 @@ fn unix_seconds(t: SystemTime) -> i64 {
     }
 }
 
-/// The time `secs` seconds after 1970, or before it when negative.
-pub(crate) fn system_time(secs: i64) -> SystemTime {
+/// The time `secs` seconds after 1970, or before it when negative. None when this computer
+/// cannot hold it, as for a broken date a phone gives: the copy then keeps its own.
+pub(crate) fn system_time(secs: i64) -> Option<SystemTime> {
+    let span = Duration::from_secs(secs.unsigned_abs());
     if secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs())
+        UNIX_EPOCH.checked_add(span)
     } else {
-        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+        UNIX_EPOCH.checked_sub(span)
     }
 }
 
@@ -155,18 +189,12 @@ pub(crate) fn phone_sums(out: &str) -> HashMap<&str, &str> {
         .collect()
 }
 
-/// The SHA-256 the backup holds for the phone file kept at `local`: its line in `sums`, or for a
-/// copy sealed with the backup's password, that of the file inside it. None when there is none.
-pub(crate) fn backup_sum(
-    root: &Path,
-    sums: &BTreeMap<String, String>,
-    local: &Path,
-) -> Option<String> {
-    if is_sealed(local) {
-        let digest = plain_sha256(local).ok()?;
-        return Some(digest.iter().map(|b| format!("{b:02x}")).collect());
-    }
-    sums.get(&crate::backup::rel(root, local)).cloned()
+/// The SHA-256 of the phone file kept at `local`, read from the copy on this computer (for a
+/// copy sealed with the backup's password, of the file inside it), so a copy changed on the
+/// drive since its checksum was saved is seen. None when it cannot be read.
+pub(crate) fn backup_sum(local: &Path) -> Option<String> {
+    let digest = plain_sha256(local).ok()?;
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// With "Check file contents" on: true when a file the quick check would skip must be copied
@@ -194,6 +222,71 @@ pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A walk that could not read every folder asks about a file directly: a folder or a link
+    /// in its place is no copy of it.
+    #[test]
+    fn a_folder_or_link_in_a_files_place_is_not_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Disk::default();
+        let folder = dir.path().join("a.jpg");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(disk.stamp(&folder), None);
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.jpg");
+            fs::write(&outside, "four").unwrap();
+            let link = dir.path().join("b.jpg");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(disk.stamp(&link), None);
+        }
+    }
+
+    /// As when two people signed in to Windows back up into one shared folder.
+    #[test]
+    fn a_pull_folder_of_a_program_still_running_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Another process that runs until its input closes.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let theirs = root.join(format!(".phone-backup-pulling-{}.part", other.id()));
+        let crashed = root.join(".phone-backup-pulling-999999.part");
+        let unnamed = [root.join(PULLING), root.join(OLD_PULLING)];
+        for folder in unnamed.iter().chain([&theirs, &crashed]) {
+            fs::create_dir_all(folder.join("batch")).unwrap();
+        }
+
+        remove_stale_pulling(root);
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(theirs.join("batch").exists());
+        assert!(!crashed.exists());
+        assert!(unnamed.iter().all(|f| !f.exists()));
+        assert_ne!(pulling(root), theirs);
+        assert!(is_staging(
+            &pulling(root).file_name().unwrap().to_string_lossy()
+        ));
+    }
+
+    #[test]
+    fn a_phone_time_the_computer_cannot_hold_does_not_stop_the_backup() {
+        for secs in [i64::MAX, i64::MIN] {
+            let _ = system_time(secs);
+        }
+        // Windows keeps times in 100-nanosecond steps from 1601, which ends long before this.
+        #[cfg(windows)]
+        assert_eq!(system_time(i64::MAX), None);
+        assert_eq!(
+            system_time(-5),
+            UNIX_EPOCH.checked_sub(Duration::from_secs(5))
+        );
+        assert_eq!(system_time(5), Some(UNIX_EPOCH + Duration::from_secs(5)));
+    }
 
     fn job(local: &Path, size: u64, mtime: i64) -> Job {
         Job {
@@ -328,8 +421,8 @@ mod tests {
             "the quick check skips it"
         );
         let ours = crate::backup::sha256(&local).unwrap();
-        let sums = BTreeMap::from([("files/a.txt".to_string(), ours.clone())]);
-        let backup = backup_sum(root, &sums, &local);
+        let backup = backup_sum(&local);
+        assert_eq!(backup.as_deref(), Some(ours.as_str()));
         let other = "f".repeat(64);
         let out = format!("{other}  /sdcard/a.txt\n");
         let same = format!("{}  /sdcard/a.txt\n", ours.to_uppercase());

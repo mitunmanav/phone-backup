@@ -1,5 +1,9 @@
 use crate::*;
 
+/// Above Settings opened while a job runs.
+pub(crate) const SETTINGS_WAIT: &str =
+    "A job is running. Settings can be looked at now and changed when it ends.";
+
 impl App {
     fn change_folder(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
@@ -35,7 +39,18 @@ impl App {
     }
 
     /// Things you set on the left; facts and links, which are not settings, on the right.
+    /// Read-only while a job runs: a change of folder or tools mid-job could pull the job's
+    /// ground away, so everything waits for it to end.
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        let busy = self.running();
+        if busy {
+            ui.add(egui::Label::new(txt(SETTINGS_WAIT, 13.0, 600.0, t.ink)).wrap());
+            ui.add_space(10.0);
+        }
+        ui.add_enabled_ui(!busy, |ui| self.settings_body(ui, t));
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let w = ui.available_width();
         if w >= 640.0 {
             let side = (w * 0.3).clamp(240.0, 380.0);
@@ -368,59 +383,57 @@ fn side_row(ui: &mut egui::Ui, t: &Tokens, glyph: &str, label: &str) -> bool {
     clicked
 }
 
-/// A tiny copy of the app in that theme: side rail, cable, tiles. `kinds` lists the themes it
-/// shows, side by side, each `true` being dark.
+/// The theme as one big shape in its own colours: a sun for light, a moon for dark, with "Aa" in
+/// its ink. `kinds` lists the themes it shows, each `true` being dark; two share the card along a
+/// slanted line, the sun on the left.
 fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bool) -> bool {
     use egui::pos2;
     let (all, r) = ui.allocate_exact_size(vec2(148.0, 118.0), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
     let card = Rect::from_min_size(all.min, vec2(148.0, 92.0));
-    let each = card.width() / kinds.len() as f32;
+    let p = ui.painter();
+    let at = |x: f32, y: f32| pos2(card.left() + x, card.top() + y);
+    p.rect_filled(card, RADIUS, tokens(kinds[0]).bg);
+    if let [first, second] = kinds {
+        // The second theme from the slant rightwards; the slant runs inside the rounded corners.
+        let (top, bottom) = (92.0, 56.0);
+        let right = card.with_min_x(card.left() + bottom);
+        p.with_clip_rect(right.intersect(ui.clip_rect()))
+            .rect_filled(card, RADIUS, tokens(*second).bg);
+        p.add(egui::Shape::convex_polygon(
+            vec![at(bottom, 0.0), at(top, 0.0), at(bottom, card.height())],
+            tokens(*first).bg,
+            Stroke::NONE,
+        ));
+    }
+    let n = kinds.len() as f32;
     for (i, dark) in kinds.iter().enumerate() {
         let k = tokens(*dark);
-        let clip = Rect::from_min_size(
-            card.min + vec2(i as f32 * each, 0.0),
-            vec2(each, card.height()),
+        // Shapes sit at a quarter and three quarters across when two share the card.
+        let cx = card.width() * (0.5 + (i as f32 - (n - 1.0) / 2.0) * 0.46);
+        let c = at(cx, 38.0);
+        if *dark {
+            p.circle_filled(c, 16.5, k.accent);
+            p.circle_filled(c + vec2(8.2, -6.3), 14.0, k.bg);
+            p.circle_filled(c + vec2(17.5, 8.7), 1.5, k.ink);
+            p.circle_filled(c + vec2(10.7, 16.5), 1.0, k.muted);
+        } else {
+            p.circle_filled(c, 11.6, k.accent);
+            for ray in 0..8 {
+                let d = egui::Vec2::angled(ray as f32 * std::f32::consts::FRAC_PI_4);
+                p.line_segment([c + d * 16.5, c + d * 22.3], Stroke::new(2.5, k.accent));
+            }
+        }
+        put(
+            ui,
+            at(cx, card.height() - 13.0),
+            Align2::CENTER_CENTER,
+            txt("Aa", 15.0, 600.0, k.ink),
+            60.0,
         );
-        let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-        p.rect_filled(card, RADIUS, k.bg);
-        let rail = Rect::from_min_max(card.min, pos2(card.left() + 26.0, card.bottom()));
-        let corners = egui::CornerRadius {
-            nw: RADIUS,
-            sw: RADIUS,
-            ne: 0,
-            se: 0,
-        };
-        p.rect_filled(rail, corners, k.surface);
-        for n in 0..3 {
-            let c = pos2(card.left() + 13.0, card.top() + 16.0 + n as f32 * 18.0);
-            let fill = if n == 0 { k.accent } else { k.line };
-            p.rect_filled(Rect::from_center_size(c, vec2(12.0, 9.0)), 2, fill);
-        }
-        let mid = card.top() + 22.0;
-        let (x0, x1) = (card.left() + 46.0, card.right() - 22.0);
-        let phone = Rect::from_center_size(pos2(card.left() + 38.0, mid), vec2(9.0, 16.0));
-        p.rect_filled(phone, 2, k.ink);
-        let pc = Rect::from_center_size(pos2(card.right() - 14.0, mid), vec2(14.0, 11.0));
-        p.rect_filled(pc, 2, k.ink);
-        let line: Vec<egui::Pos2> = (0..=16)
-            .map(|i| {
-                let s = i as f32 / 16.0;
-                pos2(x0 + (x1 - x0) * s, mid + 12.0 * s * (1.0 - s) * 4.0)
-            })
-            .collect();
-        p.add(egui::Shape::line(line, Stroke::new(2.0, k.accent)));
-        for n in 0..3 {
-            let at = pos2(card.left() + 32.0 + n as f32 * 36.0, card.bottom() - 32.0);
-            let edge = if n == 0 { k.accent } else { k.line };
-            p.rect(
-                Rect::from_min_size(at, vec2(32.0, 24.0)),
-                3,
-                k.surface,
-                Stroke::new(1.0, edge),
-                StrokeKind::Inside,
-            );
-        }
+    }
+    if on {
+        badge(ui, t, at(card.width() - 12.0, 12.0), 1.0);
     }
     let edge = if on {
         Stroke::new(2.0, t.accent)

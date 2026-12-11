@@ -83,6 +83,16 @@ pub fn is_fat(_: &Path) -> bool {
     false
 }
 
+/// Room a backup leaves free on the computer's drive, so Windows itself is not left with a full
+/// disk.
+pub const SPARE: u64 = 200_000_000;
+
+/// True when `needed` more bytes can be written and still leave `SPARE` free. A drive that did
+/// not say how much is `free` is not refused.
+pub fn fits(needed: u64, free: Option<u64>) -> bool {
+    free.is_none_or(|free| needed.saturating_add(SPARE) <= free)
+}
+
 /// Free room for `path`, which may not exist yet: the nearest folder that does answers for it.
 pub fn free_on(path: &Path) -> Option<u64> {
     path.ancestors().find_map(free_space)
@@ -108,20 +118,27 @@ pub fn safe_name(name: &str) -> String {
     if s.ends_with(['.', ' ']) {
         s = s.trim_end_matches(['.', ' ']).to_string() + "_";
     }
-    let stem = s.split('.').next().unwrap_or("").to_uppercase();
+    if is_device_name(&s) || s.is_empty() {
+        s.insert(0, '_');
+    }
+    s
+}
+
+/// True for a name Windows takes for a device, such as CON, NUL, COM1 or CONIN$, with any
+/// extension: "nul.txt" and "CON .txt" are devices too, as Windows drops the spaces before the
+/// dot.
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem = stem.to_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {
             let mut c = n.chars();
             matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
         })
     };
-    let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
         || numbered("COM")
-        || numbered("LPT");
-    if reserved || s.is_empty() {
-        s.insert(0, '_');
-    }
-    s
+        || numbered("LPT")
 }
 
 /// `name` cut to `NAME_MOST` UTF-16 units, as Windows counts them, keeping a short extension.
@@ -149,7 +166,7 @@ fn shortened(name: String) -> String {
 }
 
 /// True when `path` lies inside `root` and no part of it below `root`, `path` itself included,
-/// is a symbolic link, a Windows junction or another reparse point: opening `path` then reads
+/// is a symbolic link, a Windows junction or a mount point: opening `path` then reads
 /// a file inside `root`. `root` and the folders above it are not looked at, so a backup kept
 /// in a linked folder is still read. A part that is not there counts as no link; opening it
 /// then fails on its own.
@@ -166,21 +183,12 @@ pub fn no_link_below(root: &Path, path: &Path) -> bool {
             .all(|p| !is_link(p))
 }
 
-/// True when `path` is a link or a Windows reparse point (a junction, a mount point, a file
-/// kept in the cloud). Not there, or unreadable: false.
+/// True when `path` is a link: on Windows a symbolic link, a junction or a mount point. Rust
+/// counts there only reparse points whose tag is a "name surrogate", one that points at another
+/// place; a file OneDrive keeps in the cloud is a reparse point too, but no link. Not there, or
+/// unreadable: false.
 fn is_link(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// True while process `pid` runs on this computer. A process this user may not look at
@@ -297,6 +305,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_copy_fits_only_with_room_to_spare() {
+        assert!(fits(1_000, Some(SPARE + 1_000)));
+        assert!(!fits(1_001, Some(SPARE + 1_000)));
+        assert!(!fits(1, Some(0)));
+        // A drive that does not say how much is free is not refused.
+        assert!(fits(u64::MAX, None));
+    }
+
+    #[test]
     fn makes_windows_safe_names() {
         let cases = [
             ("photo.jpg", "photo.jpg"),
@@ -312,6 +329,8 @@ mod tests {
             ("LPT³.txt", "_LPT³.txt"),
             ("CONIN$", "_CONIN$"),
             ("conout$.txt", "_conout$.txt"),
+            ("CON .txt", "_CON .txt"),
+            ("aux  .log", "_aux  .log"),
             ("COMMA", "COMMA"),
             ("COM10", "COM10"),
             ("CONSOLE.txt", "CONSOLE.txt"),
@@ -398,6 +417,68 @@ mod tests {
         let safe = no_link_below(dir.path(), &dir.path().join("files/a.jpg"));
 
         assert!(!safe);
+    }
+
+    /// OneDrive's cloud files are reparse points whose tag lacks the "name surrogate" bit: they
+    /// are the file itself, not a link to another. A made-up tag of that kind stands in here.
+    #[cfg(windows)]
+    #[test]
+    fn a_reparse_point_that_is_not_a_link_is_read() {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn DeviceIoControl(
+                device: *mut c_void,
+                code: u32,
+                input: *const c_void,
+                input_len: u32,
+                output: *mut c_void,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("files").join("a.jpg");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "abc").unwrap();
+        // REPARSE_GUID_DATA_BUFFER: a tag that is neither Microsoft's nor a name surrogate, the
+        // data's length, a reserved word, the tag's GUID, then the data.
+        let mut buffer = Vec::new();
+        buffer.extend(0x0000_0123u32.to_le_bytes());
+        buffer.extend(4u16.to_le_bytes());
+        buffer.extend(0u16.to_le_bytes());
+        buffer.extend([7u8; 16]);
+        buffer.extend([1u8; 4]);
+        let open = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&file)
+            .unwrap();
+        let mut returned = 0;
+        // SAFETY: the handle is open for writing; `buffer` and `returned` outlive the call, and
+        // the call writes no output.
+        let set = unsafe {
+            DeviceIoControl(
+                open.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+        drop(open);
+
+        assert!(!is_link(&file));
+        assert!(no_link_below(dir.path(), &file));
     }
 
     #[test]

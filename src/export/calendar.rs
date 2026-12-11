@@ -26,8 +26,9 @@ pub(crate) struct Event {
     pub duration: String,
     /// Times a repeating event was left out, as Android saves them.
     pub exdate: String,
-    /// Deleted or cancelled, or one changed time of a repeating event: the series itself
-    /// already covers that time, so on its own it would show twice.
+    /// Deleted or cancelled, a cancelled single time of a repeating event included. A moved or
+    /// changed single time is not hidden: it is written as an event of its own, since the
+    /// backup does not say which time of the series it replaces.
     pub hidden: bool,
 }
 
@@ -77,10 +78,7 @@ fn from_item(item: &Value) -> Event {
         rrule: s("rrule"),
         duration: s("duration"),
         exdate: s("exdate"),
-        hidden: set("deleted")
-            || s("eventStatus") == "2"
-            || set("original_id")
-            || set("original_sync_id"),
+        hidden: set("deleted") || s("eventStatus") == "2",
     }
 }
 
@@ -131,7 +129,7 @@ fn end_ms(e: &Event, start: i64) -> i64 {
 }
 
 /// A calendar file Google Calendar, Outlook and phones can import. Deleted and cancelled
-/// events, and single changed times of a repeating event, are left out.
+/// events are left out.
 pub(crate) fn ics(events: &[Event]) -> String {
     let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
     let now = std::time::SystemTime::now()
@@ -338,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_out_cancelled_deleted_and_changed_single_times() {
+    fn leaves_out_cancelled_and_deleted_but_keeps_a_moved_time() {
         let json = r#"[
             {"title":"Gym","dtstart":"100","rrule":"FREQ=WEEKLY","deleted":"0","eventStatus":"1"},
             {"title":"Gym moved","dtstart":"700","original_id":"5","eventStatus":"1"},
@@ -350,8 +348,9 @@ mod tests {
             .map(|i| format!("Row: {i} title=x, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n"))
             .collect::<String>();
         let ics = ics(&events(&text, Some(json)));
-        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1);
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2, "{ics}");
         assert!(ics.contains("SUMMARY:Gym\r\n"));
+        assert!(ics.contains("SUMMARY:Gym moved\r\n"));
     }
 
     #[test]

@@ -125,15 +125,15 @@ pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String
     saved_attachments(root, version).0
 }
 
-/// Leaves out events the phone deleted or cancelled, and the single changed or cancelled
-/// occurrences of a repeating event: on their own they would come back as extra events. The
-/// series comes back whole, so a moved occurrence is back at its usual time.
+/// Leaves out events the phone deleted or cancelled, a cancelled single occurrence of a
+/// repeating event included. A moved or changed single occurrence comes back as an event of
+/// its own: the backup does not say which time of the series it replaces, and leaving it out
+/// would lose the meeting. The series also comes back whole, at its usual times.
 pub(super) fn live_events(events: Vec<Value>) -> Vec<Value> {
     let set = |e: &Value, k| !matches!(str_of(e, k), "" | "0" | "NULL");
     events
         .into_iter()
         .filter(|e| !set(e, "deleted") && str_of(e, "eventStatus") != "2")
-        .filter(|e| !set(e, "original_id") && !set(e, "original_sync_id"))
         .collect()
 }
 
@@ -888,18 +888,18 @@ mod tests {
     }
 
     #[test]
-    fn deleted_cancelled_and_single_occurrence_events_stay_out() {
+    fn deleted_and_cancelled_events_stay_out_and_a_moved_occurrence_comes_back() {
         let events = json!([
             {"title":"Gym","dtstart":"100","rrule":"FREQ=WEEKLY","deleted":"0","eventStatus":"1"},
-            {"title":"Gym","dtstart":"700","original_id":"5","eventStatus":"2"},
-            {"title":"Gym","dtstart":"1400","original_sync_id":"abc"},
+            {"title":"Gym off","dtstart":"700","original_id":"5","eventStatus":"2"},
+            {"title":"Gym moved","dtstart":"1400","original_sync_id":"abc"},
             {"title":"Old","dtstart":"9","deleted":"1"},
             {"title":"Called off","dtstart":"9","eventStatus":"2"},
             {"title":"Dentist","dtstart":"1"},
         ]);
         let kept = live_events(list(events));
         let titles: Vec<&str> = kept.iter().map(|e| str_of(e, "title")).collect();
-        assert_eq!(titles, ["Gym", "Dentist"]);
+        assert_eq!(titles, ["Gym", "Gym moved", "Dentist"]);
     }
 
     #[test]

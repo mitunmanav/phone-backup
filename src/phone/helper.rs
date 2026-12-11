@@ -1,19 +1,20 @@
 //! Runs the Android helper app for one job: installed fresh, then removed again.
 //! See docs/android-design.md section 3.2.
 //!
-//! Three layers: installing and removing the helper (`start_with`, `Installed`), the wire
-//! protocol (`Conn`, `hello`, `list_all`, `insert`), and merging its answers into a backup
-//! (`fuller`, `note`, `text_rows`).
+//! Three layers: installing and removing the helper (`start_with`, `Installed`, and
+//! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
+//! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
 use crate::job::stopped;
 use crate::password::{crypt, hex};
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, shell};
+use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,8 @@ struct Conn {
     reader: BufReader<TcpStream>,
     /// The longest answer line taken, in bytes.
     most: u64,
+    /// How long a request may wait for its own answer, however many other lines come.
+    wait: Duration,
 }
 
 /// The longest answer line taken from the helper. One item is a few KB; a line that never ends
@@ -74,17 +77,19 @@ const MAX_LINE: u64 = 16 << 20;
 
 impl Conn {
     fn new(socket: TcpStream) -> std::io::Result<Self> {
+        // A helper that stops reading must not hold a request, such as a big insert, forever.
+        socket.set_write_timeout(Some(Duration::from_secs(60)))?;
         Ok(Self {
             reader: BufReader::new(socket.try_clone()?),
             writer: socket,
             most: MAX_LINE,
+            wait: Duration::from_secs(60),
         })
     }
 
-    fn timeout(&self, secs: u64) {
-        let _ = self
-            .writer
-            .set_read_timeout(Some(Duration::from_secs(secs)));
+    fn timeout(&mut self, secs: u64) {
+        self.wait = Duration::from_secs(secs);
+        let _ = self.writer.set_read_timeout(Some(self.wait));
     }
 
     fn send(&mut self, line: &str) -> Result<(), Failure> {
@@ -103,10 +108,18 @@ impl Conn {
     }
 
     /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
-    /// that came too late are skipped. An error answer becomes its `Failure`.
+    /// that came too late are skipped, for no longer than `wait` in all. An error answer becomes
+    /// its `Failure`.
     fn reply(&mut self, request: &str, id: &str) -> Result<Value, Failure> {
         self.send(request)?;
+        let asked = Instant::now();
         loop {
+            if stopped() {
+                return Err(Failure::Stopped);
+            }
+            if asked.elapsed() > self.wait {
+                return Err(Failure::Lost);
+            }
             let answer = self.next()?;
             if answer["id"] != id {
                 continue;
@@ -174,53 +187,26 @@ fn start_with(
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
+    // The copy a notice on screen put there serves this job too; the notice removes it.
+    let borrowed = showing(serial);
     let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
-        keep: false,
+        keep: borrowed,
     };
-    // A copy left by an earlier job because it is still the messages app stays; the install
-    // below replaces it in place, so one the phone could not answer about stays too.
-    if removable(sms_app(serial)) {
-        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
-    }
-    let file = std::env::temp_dir().join(format!("phone-backup-helper-{token}.apk"));
-    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
-    say(INSTALLING);
-    // No time limit: the phone may wait for the user to confirm the install, or run a Play
-    // Protect check first. Stop or an unplug still end it.
-    let mut install = adb();
-    install
-        .args(["-s", serial, "install", "-r", "-g"])
-        .arg(&file);
-    let said = run_said(install);
-    let _ = fs::remove_file(&file);
-    if let Some(e) = interrupted(serial) {
-        return Err(e.into());
-    }
-    let said = said.ok_or_else(|| NO_ADB.to_string())?;
-    if !said.contains("Success") {
-        return Err(install_error(&said));
+    if !borrowed {
+        put_on(serial, token, say)?;
     }
 
     say(STARTING);
-    let sdk = shell(serial, "getprop ro.build.version.sdk");
-    let am = match sdk.trim().parse::<u32>() {
-        Ok(26..) => "start-foreground-service",
-        _ => "startservice",
-    };
+    let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
     let start =
         format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
     let started = logged(adb().args(["-s", serial, "shell", &start]));
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
     }
-    // `am` says "Error: ..." on its output when the phone refused to start the service.
-    if let Some(words) = started.as_ref().ok().and_then(|o| {
-        let said =
-            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
-        start_refused(&said)
-    }) {
+    if let Some(words) = started.as_ref().ok().and_then(am_refused) {
         return Err(format!(
             "The phone would not start Phone Backup Helper ({words}). Restart the phone, then try again."
         ));
@@ -242,6 +228,89 @@ fn start_with(
     Ok(helper)
 }
 
+/// Installs the helper, replacing an older copy. `name` makes the installer's file on this
+/// computer its own.
+fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
+    // A copy left by an earlier job because it is still the messages app stays; the install
+    // below replaces it in place, so one the phone could not answer about stays too.
+    if removable(sms_app(serial)) {
+        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+    }
+    let file = std::env::temp_dir().join(format!("phone-backup-helper-{name}.apk"));
+    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
+    say(INSTALLING);
+    // No time limit: the phone may wait for the user to confirm the install, or run a Play
+    // Protect check first. Stop or an unplug still end it.
+    let mut install = adb();
+    install
+        .args(["-s", serial, "install", "-r", "-g"])
+        .arg(&file);
+    let said = run_said(install);
+    let _ = fs::remove_file(&file);
+    if let Some(e) = interrupted(serial) {
+        return Err(e.into());
+    }
+    let said = said.ok_or_else(|| NO_ADB.to_string())?;
+    if !said_success(&said) {
+        return Err(install_error(&said));
+    }
+    Ok(())
+}
+
+/// The helper's full-screen notice on a phone (see `Device::notice`). Dropping it closes the
+/// notice and removes the helper, unless the helper is the phone's messages app.
+pub struct Notice {
+    installed: Installed,
+}
+
+/// The adb serials of phones showing a notice. A helper started on one of them meanwhile uses
+/// the copy already there: installing it again would close the notice, and some phones ask the
+/// user to tap Install each time.
+static SHOWING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn showing(serial: &str) -> bool {
+    let list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter().any(|s| s == serial)
+}
+
+/// Installs the helper and opens its notice that a restore (or, with `transfer`, a transfer) is
+/// changing the phone.
+pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
+    if APK.is_empty() {
+        return Err(NO_HELPER.into());
+    }
+    let installed = Installed {
+        serial: serial.to_string(),
+        port: 0,
+        keep: false,
+    };
+    put_on(serial, &token(), say)?;
+    let open = format!("am start -n {PACKAGE}/.NoticeActivity --ez transfer {transfer}");
+    let _ = logged(adb().args(["-s", serial, "shell", &open]));
+    SHOWING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(serial.to_string());
+    Ok(Notice { installed })
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        let serial = self.installed.serial.clone();
+        SHOWING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s| *s != serial);
+        // Removing the helper closes the notice. One that stays as the messages app is told
+        // to close it.
+        if !removable(sms_app(&serial)) {
+            self.installed.keep = true;
+            let close = format!("am start -n {PACKAGE}/.NoticeActivity --ez done true");
+            let _ = logged(adb().args(["-s", &serial, "shell", &close]));
+        }
+    }
+}
+
 const NO_HELPER: &str = "This copy of Phone Backup was built without its phone helper, so contacts, calls, messages and calendar cannot be read. Get Phone Backup from the Microsoft Store or GitHub.";
 
 const NO_FORWARD: &str = "adb could not open a connection to the phone. Try again.";
@@ -249,6 +318,21 @@ const NO_FORWARD: &str = "adb could not open a connection to the phone. Try agai
 /// What `hello` says when nothing answered. `start_with` then asks the phone why.
 const SILENT: &str =
     "The helper app on the phone did not answer. Unlock the phone, then try again.";
+
+/// The `am` command that starts the helper on a phone whose `getprop ro.build.version.sdk` said
+/// `sdk`. Android 8 (26) and newer stop a plain service started from the computer; a phone that
+/// did not say is most likely one of those.
+fn start_verb(sdk: &str) -> &'static str {
+    match sdk.trim().parse::<u32>() {
+        Ok(..26) => "startservice",
+        _ => "start-foreground-service",
+    }
+}
+
+/// The words of `am`'s "Error: ..." line when the phone refused; phones print it on either output.
+fn am_refused(out: &std::process::Output) -> Option<String> {
+    start_refused(&(String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)))
+}
 
 /// The words of `am`'s "Error: ..." line, when it printed one.
 fn start_refused(said: &str) -> Option<String> {
@@ -538,7 +622,7 @@ impl Helper {
         let open = |action: &str| {
             let start = format!("am start -a {action}");
             logged(adb().args(["-s", serial, "shell", &start]))
-                .is_ok_and(|o| !String::from_utf8_lossy(&o.stdout).contains("Error"))
+                .is_ok_and(|o| am_refused(&o).is_none())
         };
         if !open("android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
             open("android.settings.SETTINGS");
@@ -607,8 +691,9 @@ pub struct Fuller {
 /// The helper's `items`, unless the old method sees more rows: a phone can hide rows from an
 /// ordinary app without saying so, and a backup must not shrink because of it. Then each row
 /// the helper did not give is added to its items with the fields of `old`'s text (`keys`), so
-/// no row is lost and the others keep every detail. When the helper gave a row `old` lacks, the
-/// two disagree beyond hiding and `old` alone is kept.
+/// no row is lost and the others keep every detail. A row the helper gave that `old` lacks is
+/// one that arrived after `old` was read when it is dated after every row of `old` (by a `date`
+/// key); any other such row means the two disagree beyond hiding, and `old` alone is kept.
 pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
     let as_old = |old: String| Fuller {
         plain: old.lines().filter(|l| l.starts_with("Row: ")).count(),
@@ -624,8 +709,14 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
     };
     let old_rows = crate::export::rows(&old, keys);
     let helper_rows = crate::export::rows(&text_rows(&items, keys), keys);
+    // A message or call that came in while the backup ran is newer than all `old` gave.
+    let date_at = keys.iter().position(|k| *k == "date");
+    let date = |row: &Vec<String>| date_at.and_then(|i| row.get(i)?.parse::<i64>().ok());
+    let newest = old_rows.iter().filter_map(date).max();
+    let arrived = |row: &Vec<String>| newest.is_some_and(|n| date(row).is_some_and(|d| d > n));
+    let late = helper_rows.iter().filter(|r| arrived(r)).count();
     let mut plain = 0;
-    if old_rows.len() > helper_rows.len() {
+    if old_rows.len() > helper_rows.len() - late {
         let mut left: HashMap<&Vec<String>, usize> = HashMap::new();
         for row in &old_rows {
             *left.entry(row).or_default() += 1;
@@ -633,6 +724,7 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
         for row in &helper_rows {
             match left.get_mut(row) {
                 Some(n) if *n > 0 => *n -= 1,
+                _ if arrived(row) => {}
                 _ => return as_old(old),
             }
         }
@@ -734,6 +826,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::net::TcpListener;
+    use std::process::Output;
 
     /// A fake helper on this computer, listening on the returned port. It answers each request
     /// line with the next of `answers` (each may hold several lines; `@ID` stands for the
@@ -851,6 +944,24 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_that_talks_but_never_answers_is_given_up_on() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            // Lines for some other request, without end, until the connection closes.
+            while phone.write_all(b"{\"id\":\"other\",\"ok\":true}\n").is_ok() {}
+        });
+        let mut conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
+        conn.wait = Duration::from_millis(200);
+
+        assert_eq!(
+            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1"),
+            Err(Failure::Lost)
+        );
+    }
+
+    #[test]
     fn an_error_answer_to_an_insert_is_its_failure() {
         let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"unknown_kind\"}\n"]);
         let id = next_id("insert");
@@ -947,6 +1058,33 @@ mod tests {
                 .contains("Install via USB")
         );
         assert_eq!(why("something new"), "the phone refused it");
+    }
+
+    #[test]
+    fn the_helper_is_started_the_way_its_android_wants() {
+        assert_eq!(start_verb("23\n"), "startservice");
+        assert_eq!(start_verb("26\n"), "start-foreground-service");
+        assert_eq!(start_verb("35"), "start-foreground-service");
+    }
+
+    #[test]
+    fn a_phone_that_hides_its_android_version_gets_the_newer_start() {
+        // Most phones are Android 8 or newer, where the older start fails.
+        assert_eq!(start_verb(""), "start-foreground-service");
+        assert_eq!(start_verb("error: closed"), "start-foreground-service");
+    }
+
+    #[test]
+    fn a_screen_the_phone_would_not_open_is_seen_on_either_output() {
+        let said = |out: &str, err: &str| Output {
+            status: Default::default(),
+            stdout: out.into(),
+            stderr: err.into(),
+        };
+        let unknown = "Error: Activity not started, unable to resolve Intent\n";
+        assert!(am_refused(&said("Starting: Intent { act=x }\n", unknown)).is_some());
+        assert!(am_refused(&said(unknown, "")).is_some());
+        assert!(am_refused(&said("Starting: Intent { act=x }\n", "")).is_none());
     }
 
     #[test]
@@ -1048,6 +1186,46 @@ mod tests {
         let json: Vec<Value> = serde_json::from_str(&saved.json.unwrap()).unwrap();
         let text_of_json = crate::export::rows(&text_rows(&json, &keys), &keys);
         assert_eq!(crate::export::rows(&saved.text, &keys), text_of_json);
+    }
+
+    /// A message arrives after `content query` read the list and before the helper did, while
+    /// the phone hides another one from the helper.
+    #[test]
+    fn a_message_that_arrives_during_the_backup_keeps_the_others_details() {
+        let keys = ["date", "a"];
+        let old = "Row: 0 date=1, a=x\nRow: 1 date=2, a=y\nRow: 2 date=3, a=z\n";
+        let helper = items(json!([
+            {"date":"1","a":"x","b":"rich"},
+            {"date":"3","a":"z","b":"rich"},
+            {"date":"4","a":"w","b":"rich"}
+        ]));
+
+        let saved = fuller(old.to_string(), &keys, helper);
+
+        let json: Value = serde_json::from_str(&saved.json.unwrap()).unwrap();
+        assert_eq!(
+            (json, saved.plain),
+            (
+                json!([
+                    {"date":"1","a":"x","b":"rich"},
+                    {"date":"3","a":"z","b":"rich"},
+                    {"date":"4","a":"w","b":"rich"},
+                    {"date":"2","a":"y"}
+                ]),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn a_helper_row_older_than_the_old_list_still_keeps_the_old_list() {
+        let keys = ["date", "a"];
+        let old = "Row: 0 date=5, a=x\nRow: 1 date=6, a=y\n";
+        let helper = items(json!([{"date":"4","a":"q"}]));
+
+        let saved = fuller(old.to_string(), &keys, helper);
+
+        assert_eq!((saved.text.as_str(), saved.json), (old, None));
     }
 
     #[test]

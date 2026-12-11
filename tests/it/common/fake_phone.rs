@@ -6,7 +6,7 @@
 
 use super::fake_helper::{Mms, Part, Personal, serve};
 use phone_backup::job::STOPPED;
-use phone_backup::phone::{DISCONNECTED, Device, Helper};
+use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
+
+/// Where the phone keeps Phone Backup's ID for it.
+pub const ID_FILE: &str = "/sdcard/.phone-backup-id";
 
 /// The time `put` gives a file, in Unix seconds.
 pub const TIME: i64 = 1_700_000_000;
@@ -48,6 +51,8 @@ struct State {
     pushes: usize,
     /// After this many whole pushes, the next copies half of each file and the phone is gone.
     push_cut: Option<usize>,
+    /// The phone does not let Phone Backup save its ID file.
+    id_refused: bool,
     gone: bool,
     stopped: bool,
     lines: Vec<String>,
@@ -57,6 +62,8 @@ struct State {
     during_pull: BTreeMap<String, (Vec<u8>, i64)>,
     /// Files whose pulls copy only half of them.
     half_pulls: BTreeSet<String>,
+    /// App installer files whose `stat` fails in the app list.
+    unstat: BTreeSet<String>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
@@ -74,7 +81,18 @@ struct State {
     /// Folders where nothing can be made or saved.
     read_only: BTreeSet<String>,
     pushed: Vec<String>,
+    /// The computer's path of every file pushed, in order.
+    pushed_from: Vec<PathBuf>,
+    /// For each push, how many files pushed before it were still on the computer then.
+    left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
+    /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
+    /// whose shell cannot.
+    airplane: Option<bool>,
+    /// For each push, whether airplane mode was on then.
+    airplane_at_push: Vec<bool>,
+    /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
+    stay_on: Option<u8>,
 }
 
 pub struct FakePhone {
@@ -114,6 +132,40 @@ impl FakePhone {
             helper: true,
             ..FakePhone::new()
         }
+    }
+
+    /// An empty phone connected over Wi-Fi: its adb serial is an address and port.
+    pub fn on_wifi() -> Self {
+        FakePhone {
+            serial: "192.168.1.20:5555".into(),
+            ..FakePhone::new()
+        }
+    }
+
+    /// Gives the phone a shell that reads and switches airplane mode, as Android 11 and later
+    /// have, with airplane mode `on` or off now.
+    pub fn airplane_mode(&self, on: bool) {
+        self.state().airplane = Some(on);
+    }
+
+    /// Whether airplane mode is on; None on a phone whose shell cannot say.
+    pub fn airplane_on(&self) -> Option<bool> {
+        self.state().airplane
+    }
+
+    /// For each push, whether airplane mode was on then.
+    pub fn airplane_during_pushes(&self) -> Vec<bool> {
+        self.state().airplane_at_push.clone()
+    }
+
+    /// Sets "stay awake while charging" as the phone keeps it; None leaves it not set.
+    pub fn set_stay_on(&self, value: Option<u8>) {
+        self.state().stay_on = value;
+    }
+
+    /// "Stay awake while charging" now; None while it is not set.
+    pub fn stay_on(&self) -> Option<u8> {
+        self.state().stay_on
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -333,9 +385,11 @@ impl FakePhone {
         self.state().files.get(path).map(|f| f.1)
     }
 
-    /// Every file path on the phone, sorted.
+    /// Every file path on the phone but Phone Backup's ID file, sorted: the files that are
+    /// the user's.
     pub fn paths(&self) -> Vec<String> {
-        self.state().files.keys().cloned().collect()
+        let s = self.state();
+        s.files.keys().filter(|p| *p != ID_FILE).cloned().collect()
     }
 
     /// Makes listing the folder `root` fail, as for an SD card the phone cannot read.
@@ -390,6 +444,11 @@ impl FakePhone {
         self.state().half_pulls.insert(path.into());
     }
 
+    /// From now on, `stat` of the app installer at `path` fails in the app list.
+    pub fn break_stat(&self, path: &str) {
+        self.state().unstat.insert(path.into());
+    }
+
     /// From now on, each push copies only half of every file.
     pub fn break_pushes(&self) {
         self.state().short_pushes = true;
@@ -429,17 +488,24 @@ impl FakePhone {
         self.state().read_only.insert(folder.into());
     }
 
-    /// Undoes `break_pushes`, `break_pull` and `stick`: the phone works as it should again.
+    /// Undoes `break_pushes`, `break_pull`, `break_stat` and `stick`: the phone works as it
+    /// should again.
     pub fn mend(&self) {
         let mut s = self.state();
         s.short_pushes = false;
         s.half_pulls.clear();
+        s.unstat.clear();
         s.stuck.clear();
     }
 
     /// Gives the phone another Android ID, as another phone with the same serial number has.
     pub fn set_android_id(&self, id: &str) {
         *self.android_id.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
+    }
+
+    /// Makes the phone refuse Phone Backup's ID file, as a phone whose storage is full does.
+    pub fn refuse_id_file(&self) {
+        self.state().id_refused = true;
     }
 
     /// Unplugs the phone now.
@@ -462,6 +528,12 @@ impl FakePhone {
         self.state().pushed.clone()
     }
 
+    /// For each push, how many files pushed before it were still on the computer then: the
+    /// plain copies of a protected backup are deleted batch by batch.
+    pub fn earlier_pushes_left(&self) -> Vec<usize> {
+        self.state().left_at_push.clone()
+    }
+
     /// The installer file names of each install, in order.
     pub fn installed(&self) -> Vec<Vec<String>> {
         self.state().installed.clone()
@@ -473,6 +545,51 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         s.lines.push(line.into());
+        // Phone Backup's ID file is read, or saved and read back, in one line.
+        if line.contains(ID_FILE) {
+            if let Some(tag) = line.strip_prefix("echo ").and_then(|r| r.split(' ').next())
+                && !s.id_refused
+            {
+                s.files
+                    .insert(ID_FILE.into(), (format!("{tag}\n").into_bytes(), TIME));
+            }
+            return Ok(match s.files.get(ID_FILE) {
+                Some((b, _)) => format!("{}\n__pb_tag=1\n", String::from_utf8_lossy(b)),
+                None => "__pb_tag=0\n".into(),
+            });
+        }
+        if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
+            return Ok(match (s.airplane, rest.trim()) {
+                // What an older phone prints for a command its shell does not have.
+                (None, _) => "Unknown command: airplane-mode\n".into(),
+                (Some(on), "") => format!("{}\n", if on { "enabled" } else { "disabled" }),
+                (Some(_), "enable") => {
+                    s.airplane = Some(true);
+                    String::new()
+                }
+                (Some(_), "disable") => {
+                    s.airplane = Some(false);
+                    String::new()
+                }
+                _ => "Unknown command\n".into(),
+            });
+        }
+        if let Some(rest) = line.strip_prefix("settings ")
+            && let Some((verb, rest)) = rest.split_once(" global stay_on_while_plugged_in")
+        {
+            return Ok(match (verb, rest.trim().parse()) {
+                ("get", _) => s.stay_on.map_or("null".into(), |v| v.to_string()) + "\n",
+                ("put", Ok(v)) => {
+                    s.stay_on = Some(v);
+                    String::new()
+                }
+                ("delete", _) => {
+                    s.stay_on = None;
+                    "Deleted 1 rows\n".into()
+                }
+                _ => "Bad argument\n".into(),
+            });
+        }
         // Picture messages are read with `content query`, each answer ended as `ended` makes it.
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
             return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
@@ -551,6 +668,11 @@ impl Device for FakePhone {
         Helper::connect(port, token, proof)
     }
 
+    /// The real notice needs the helper installed on a phone; a restore goes on without it.
+    fn notice(&self, _transfer: bool, _say: &dyn Fn(&str)) -> Result<Notice, String> {
+        Err("No notice on a made-up phone.".into())
+    }
+
     fn pull(&self, remotes: &[&str], to: &Path) {
         let mut s = self.state();
         if s.gone || s.stopped {
@@ -591,6 +713,11 @@ impl Device for FakePhone {
             return Err("the phone is gone".into());
         }
         s.pushes += 1;
+        let airplane = s.airplane == Some(true);
+        s.airplane_at_push.push(airplane);
+        let left = s.pushed_from.iter().filter(|p| p.exists()).count();
+        s.left_at_push.push(left);
+        s.pushed_from.extend_from_slice(locals);
         let cut = s.push_cut.is_some_and(|n| s.pushes > n);
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;
@@ -726,19 +853,31 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     }
     if line.starts_with("find ") {
         let root = under(arg(1));
-        return s
+        // A listing that asks for its exit code gets it, and its errors.
+        let ended = line.ends_with("; echo __pb_end=$?");
+        if ended && s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
+            return format!("find: '{root}': Input/output error\n__pb_end=1\n");
+        }
+        let out: String = s
             .files
             .keys()
             .filter(|p| p.starts_with(&root))
             .map(|p| format!("{p}\n"))
             .collect();
+        return match ended {
+            true => out + "__pb_end=0\n",
+            false => out,
+        };
     }
     if line.starts_with("pkgs=$(pm list packages -3)") {
         let mut out = String::new();
         for pkg in &s.apps {
             let dir = format!("/data/app/{pkg}/");
             for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
-                out += &format!("{} {t} {pkg} {p}\n", b.len());
+                out += &match s.unstat.contains(p) {
+                    true => format!("__pb_app_failed {pkg}\n"),
+                    false => format!("{} {t} {pkg} {p}\n", b.len()),
+                };
             }
         }
         return out + "__pb_end=0\n";

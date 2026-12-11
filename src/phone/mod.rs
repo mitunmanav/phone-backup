@@ -1,6 +1,7 @@
 //! The connected phone: finding adb, spotting devices, Wi-Fi pairing, updates and the helper app.
 
 mod adb;
+mod awake;
 mod device;
 mod devices;
 pub(crate) mod helper;
@@ -13,10 +14,12 @@ pub use adb::{
     step_lines, stop_server, storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
+pub use awake::{Awake, awake_left_on, awake_marked, awake_marks, stay_awake};
 pub use device::{AdbDevice, Device, Each};
+pub(crate) use devices::is_phone;
+pub use devices::is_wifi;
 pub use devices::{TWO_MTP, detect};
-pub(crate) use devices::{is_phone, is_wifi};
-pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING};
+pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice};
 pub use setup::{check_update, explorer, get_adb, windows_tool};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 
@@ -43,6 +46,8 @@ pub enum Phone {
     },
     /// Plugged in with USB debugging on, but "Allow" not tapped yet.
     Unauthorized,
+    /// Plugged in by USB, but adb cannot talk to it: "offline" or "no permissions".
+    Stuck,
     Mtp {
         name: String,
     },

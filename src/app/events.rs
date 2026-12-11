@@ -38,6 +38,10 @@ impl App {
                     End::Msg(msg) => self.on_msg(msg),
                     End::Backup(done, failed) => self.backup_ended(done, failed),
                 }
+                // A phone that already finished only copies what changed, so this is quick.
+                if std::mem::take(&mut self.again) {
+                    self.start();
+                }
             }
         }
     }
@@ -69,6 +73,8 @@ impl App {
             Msg::Phones(p) => {
                 self.phones = Some(p);
                 self.adb_ok = phone::adb_installed();
+                self.airplane_left_on();
+                self.awake_left_on();
             }
             Msg::Status(s) => {
                 self.status = s;
@@ -235,6 +241,17 @@ impl App {
         }
     }
 
+    /// Shows a dialog the user asked for, in place of the open one. A recovery key on screen
+    /// is never replaced, even by a click in the frame it arrived: the new dialog waits until
+    /// the key dialog closes.
+    pub(crate) fn show_ask(&mut self, ask: Ask) {
+        if matches!(self.ask, Some(Ask::Recovery(..))) {
+            self.asks_waiting.push(ask);
+        } else {
+            self.ask = Some(ask);
+        }
+    }
+
     /// A Tools job's news.
     pub(crate) fn on_tool(&mut self, done: tools::Done) {
         let which = if matches!(done, tools::Done::Status(_)) {
@@ -255,7 +272,7 @@ impl App {
             tools::Done::Status(s) => self.tool_status = s,
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
-            | tools::Done::Matched(_, Err(e))
+            | tools::Done::Matched(_, _, Err(e))
             | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
             tools::Done::Book(Ok(book)) => {
                 let name = self
@@ -266,7 +283,7 @@ impl App {
                 self.go(Tab::Read);
                 self.reading = Some(Reading::new(name, book));
             }
-            tools::Done::Matched(_, Ok((list, left))) if list.is_empty() => {
+            tools::Done::Matched(_, _, Ok((list, left))) if list.is_empty() => {
                 self.tool_msg = Some((
                     which,
                     Err(format!(
@@ -275,8 +292,8 @@ impl App {
                     )),
                 ))
             }
-            tools::Done::Matched(serial, Ok((list, left))) => {
-                self.confirm = Some(Confirm::Phone(serial, list, left));
+            tools::Done::Matched(serial, folder, Ok((list, left))) => {
+                self.confirm = Some(Confirm::Phone(serial, folder, list, left));
             }
             tools::Done::Text(r) => self.tool_msg = Some((which, r)),
             tools::Done::Opened(r) => {
@@ -318,7 +335,7 @@ fn locked_out(done: &tools::Done) -> bool {
         tools::Done::Text(Err(e))
         | tools::Done::Book(Err(e))
         | tools::Done::Dupes(Err(e))
-        | tools::Done::Matched(_, Err(e)) => e == job::LOCKED,
+        | tools::Done::Matched(_, _, Err(e)) => e == job::LOCKED,
         _ => false,
     }
 }
@@ -367,6 +384,28 @@ mod tests {
         assert!(app.running(), "the new job is still running");
         assert!(app.preview.is_none() && app.restore_msg.is_none());
         assert!(app.checking.is_some());
+    }
+
+    #[test]
+    fn a_backup_unlocked_while_another_phone_copies_runs_when_the_job_ends() {
+        let mut app = app();
+        // A folder that cannot be made: the backup started at the end fails at once, with no
+        // phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        app.dest = file.path().join("backups");
+        running(&mut app, Job::Backup, 1);
+
+        app.unlocked(Some(Job::Backup));
+
+        assert!(app.again);
+        assert_eq!(app.job_id, 1, "nothing starts while the job runs");
+        app.on_event(Event::End(
+            1,
+            End::Backup(Vec::new(), vec!["One: locked".into()]),
+        ));
+        assert!(!app.again);
+        assert!(app.running() && app.job == Job::Backup);
+        assert_eq!(app.job_id, 2);
     }
 
     #[test]
@@ -422,6 +461,29 @@ mod tests {
         app.on_msg(Msg::Locked("b".into()));
         assert!(matches!(app.ask, Some(Ask::Recovery(..))));
         assert!(matches!(app.asks_waiting[..], [Ask::Unlock(..)]));
+    }
+
+    #[test]
+    fn a_click_does_not_replace_a_recovery_key_on_screen() {
+        let mut app = app();
+        let key = "KEY".to_string().into();
+        app.ask = Some(Ask::Recovery("a".into(), key, false));
+
+        app.show_ask(Ask::Copy("b".into(), None));
+
+        assert!(matches!(app.ask, Some(Ask::Recovery(..))));
+        assert!(matches!(app.asks_waiting[..], [Ask::Copy(..)]));
+    }
+
+    #[test]
+    fn a_click_replaces_any_other_dialog() {
+        let mut app = app();
+        app.ask = Some(Ask::Note("a".into(), "b".into()));
+
+        app.show_ask(Ask::Copy("b".into(), None));
+
+        assert!(matches!(app.ask, Some(Ask::Copy(..))));
+        assert!(app.asks_waiting.is_empty());
     }
 
     #[test]

@@ -55,7 +55,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 ## Backup
 
 5. Back up the seeded phone. While it runs, the backup folder holds
-   `.phone-backup-pulling.part`; afterwards it is gone. Look for: no `.part` file or folder
+   `.phone-backup-pulling-<number>.part`; afterwards it is gone. Look for: no `.part` file or folder
    left anywhere in the backup, and no `.pulling` folder from an older test build.
 6. Back up a phone over USB debugging, then over Wi-Fi. Look for: the backup folder holds
    `phone-id.txt` with one short line of letters and digits, and both backups go into that same
@@ -168,6 +168,14 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     `restored_sd_photos_appear_in_media_store` with `cargo phone`, then restore a backup with
     photos saved from the SD card. Look for: the test passes, and the restored photos show in
     the Gallery without a restart.
+41. Taking over the phone: on Android 12 or later over USB, with airplane mode off, restore
+    files. Look for: the PC asks first and names airplane mode; the phone shows "Restore in
+    progress" and stays awake; airplane mode is on while files go back and off at the end; the
+    notice closes by itself. Repeat with airplane mode already on: it stays on. Repeat a
+    restore of messages: the helper installs once, not twice.
+42. Pull the cable during a taken-over restore, then plug it back in. Look for: airplane mode is
+    turned off within a few seconds and a note says so. Restore on Android 6 to 10, and over
+    Wi-Fi: no airplane mode, the PC's question leaves it out over Wi-Fi, and the restore works.
 
 ## Tools and exports
 
@@ -275,3 +283,126 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     small Beta tag after both names in the page list, the line "Beta: works in our tests, tried
     on fewer phones so far." under both page headings, and "Report a problem" opening the bug
     form, which asks Which part?. Back up, Restore and Settings show no tag.
+
+## Release 2.1.0
+
+76. Keeping the phone awake: in Developer options, note "Stay awake" (off), and set the screen
+    to sleep after 15 seconds. Back up over USB for a few minutes without touching the phone.
+    Look for: the screen stays on during the backup, "Stay awake" is on while it runs and off
+    again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
+    in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
+    transfer (both phones stay on).
+77. Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
+    the phone's top folders are listed (no sizes) within a second or two, with "Files not in a
+    folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
+    DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
+    the list too.
+78. Sounds on time: in Settings, click each sound in turn, quickly. Look for: each starts the
+    moment it is clicked and cuts off the one before. Run a short backup with the window
+    minimized. Look for: the sound plays as the job ends, not seconds later.
+79. Restore picker: on Restore, choose a backup with a few thousand photos and open "Choose
+    files". Look for: folders on the left with counts, pictures on the right, scrolling stays
+    smooth. Click a photo's ⤢ button: it opens large; Esc goes back to the grid, a second Esc closes the
+    picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
+    are left out.
+80. Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
+    files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
+    the result's limits line says 2 picked files. Open the picker again and Select all, Done:
+    the backup is by type and folder again.
+81. Transfer cable: run a transfer. Look for: the cable is coiled before it starts, straightens
+    from the top as the percent rises, and coils again when the next one starts. With Windows
+    "Animation effects" off, it stays coiled.
+82. Theme pictures: open Settings, Look. Look for: Light shows a copper sun, Dark a copper moon,
+    each with "Aa", in that theme's colours; Follow Windows shows the sun and the moon split by
+    a slanted line. The chosen one has a copper edge and a tick. Click each: the app changes
+    theme and the tick moves. Under Dark, move Darkness: the Dark picture's background follows.
+83. Picker fills the window: on Restore, open "Choose files". Look for: the picker covers the
+    whole window, with the title, Select all, Select none, the count and Done in one bar at the
+    top, and more rows of pictures than before. Make the window as narrow as it goes. Look for:
+    Select all and Select none move under the title, and the folders become a drop-down above
+    the pictures.
+84. Click to tick: in the picker, click the middle of a photo. Look for: it unticks, and a
+    second click ticks it again; the count changes each time. Each photo has a round ⤢ button
+    in its bottom-right corner that turns copper when pointed at. Click it: the photo opens
+    large, and its tick did not change.
+85. Large photo: open a photo's ⤢. Look for: it fills the window under a bar with "Back to the
+    files" and its tick. Round arrows on each side, and the Left and Right keys, step to the
+    photo before and after, skipping files that are not photos; there is no arrow past the
+    first or last. Untick it there: the grid shows it unticked. Esc goes back to the grid. Open
+    a HEIC photo from an iPhone or a Samsung: it says it cannot be shown here, with "Open in
+    Photos", which opens it in Windows' Photos app. On a password-protected backup, Open in
+    Photos still works.
+86. Play: in the Restore picker, click a video's ⤢ and a song's ▶. Look for: each opens in
+    Windows' own player (Media Player or Films & TV); PDFs and other files have no button. On a
+    password-protected backup they play too. Close the picker: the copies made to play them
+    are gone from the temporary folder (%TEMP%\phone-backup-open-…), or go when the app closes
+    if the player still has one open. With USB debugging on, open "Pick single files…" and
+    click a video's ⤢. Look for: "Copying … from the phone…" with a bar that fills, then the
+    video plays. Click a photo's ⤢: it copies, then shows large. Start a long video, click
+    Cancel: the bar goes and nothing opens. Start one and pull the cable: it says the phone did
+    not send the file.
+87. Video previews: on Restore, open "Choose files" on a backup with videos. Look for: each
+    video's tile shows a picture from the video, the same as File Explorer shows for it, a
+    moment after its photos. Videos in a password-protected backup, and videos in "Pick single
+    files…", still show "MP4".
+88. Many at once: in the picker, Select none. Click the third photo, then Shift+click the
+    tenth. Look for: the third to the tenth are ticked, and the count says 8. Click the twelfth
+    to untick it, then Shift+click the fifteenth: the twelfth to the fifteenth are unticked,
+    as the twelfth is. Press Ctrl+A: every file shown is ticked. Select none, then press
+    on a photo and drag across a row and down: each tile passed is ticked. Press on a ticked
+    photo and drag: each tile passed is unticked. Pick a folder on the left: Ctrl+A ticks only
+    that folder's files.
+89. Sort: in the picker, open "Sort: Name". Look for: Name, Newest first, Largest first and
+    Type. Pick each: the files reorder at once, Newest first puts the latest photo first, and
+    Largest first puts videos before photos. Pick a folder: it keeps the order chosen. In
+    "Pick single files…", Newest first is not offered: the phone's files have no dates there.
+90. App list after an app update: with USB debugging on, update an app that has split
+    installers (most Play Store apps), then back up with Apps ticked. Look for: the report has
+    no line "The phone did not list every installer file of …", and the app's folder under
+    apps holds the new pieces only, with a pieces.txt that names each of them.
+91. Check file contents: back up with "Check file contents" ticked, then again with nothing
+    changed on the phone. Look for: the second run copies nothing. Over File transfer mode the
+    same holds, though each file is read again.
+92. A message during the backup: with USB debugging on and the helper installed, start a
+    backup with Contacts, calls and messages ticked, and send the phone a text message while
+    it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
+    "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
+    holds the new message.
+93. A folder with a line break: on the phone, make a folder whose name has a line break in it
+    (a file manager app that allows it, or `adb shell mkdir "/sdcard/E2E/odd$(printf '\n')folder"`)
+    and put a photo in it. Back up over USB debugging, then over File transfer mode. Look for:
+    each report names the photo as not backed up because its name has a line break, and no
+    other file is added for it. Try this on an Android 6 phone or emulator too.
+94. Stop keeps checksums: back up a phone with many photos over USB debugging and press Stop
+    after a few have copied. Then run Verify on the Tools page. Look for: Verify does not say
+    that any file has no checksum.
+95. Phone ID over USB debugging: back up a phone over USB debugging into an empty folder. Look
+    for: the backup says it saved a small ID file on the phone; the phone's storage has a hidden
+    file `.phone-backup-id`; the backup folder has `phone-tag.txt`; a second backup goes into the
+    same folder and says nothing about the ID.
+96. One folder both ways: on an Android 10 or later phone, back up over USB debugging, then turn
+    USB debugging off and back up over File transfer to the same place. Look for: both backups
+    go into the same folder, and the File transfer backup does not copy `.phone-backup-id`.
+97. ID back after a reset: delete `.phone-backup-id` from the phone (as a factory reset would),
+    restore its backup from the Restore tab, then back up again. Look for: the restore says it
+    put the ID file back; the backup goes into the old folder.
+98. Phone ID over File transfer: delete `.phone-backup-id` from the phone, turn USB debugging
+    off, and back up over File transfer into an empty folder. Look for: the backup says it saved
+    a small ID file on the phone (if it says the phone refused it, note the phone model); the
+    phone's storage has `.phone-backup-id` again; the backup folder has `phone-tag.txt`.
+99. A stuck phone: plug in a phone with USB debugging on, then revoke USB debugging
+    authorizations in Developer options and unplug and replug it quickly, or run
+    `adb reconnect offline` while it is being set up, so `adb devices` lists it as offline.
+    Look for: the Backup page shows "A phone is plugged in, but USB debugging is not
+    answering…" instead of only "Connect your phone".
+100. TV or watch: plug in an Android TV or watch with USB debugging on (an emulator is fine).
+     Look for: the Backup page shows its TV or watch icon, and a phone still shows a phone.
+101. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
+     phone or emulator. Look for: the helper starts on both, and the Default apps screen opens
+     when the restore asks to change the messages app.
+102. Deep backup to the Recycle Bin (no phone needed): on a Windows 10 PC, or one where
+     `LongPathsEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem` is 0, make a
+     backup, then inside its folder add folders until one file's full path is over 300
+     characters. Delete the backup from the app. Look for: it goes to the Recycle Bin with that
+     file in it, and restores from the bin whole. If Windows refuses instead, note the message
+     and the Windows version; nothing should be lost.

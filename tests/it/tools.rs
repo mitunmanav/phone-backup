@@ -1,7 +1,7 @@
 //! The Tools page's jobs on a backup and its phone: Free up space deletes from the phone only
 //! what the backup holds whole.
 
-use crate::common::{FakePhone, back_up, folder, put};
+use crate::common::{FakePhone, ID_FILE, back_up, folder, put};
 use phone_backup::restore::backup_files;
 use phone_backup::tools::{
     NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg,
@@ -10,9 +10,9 @@ use phone_backup::tools::{
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// A backed-up phone with three photos, and every file of its backup, as Free up space is
+/// A backed-up phone with three photos, its backup folder, and every file of that backup, as Free up space is
 /// given them.
-fn backed_up(dest: &Path) -> (FakePhone, Vec<OnPhone>) {
+fn backed_up(dest: &Path) -> (FakePhone, PathBuf, Vec<OnPhone>) {
     let phone = FakePhone::new();
     for name in ["a", "b", "c"] {
         phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
@@ -23,32 +23,35 @@ fn backed_up(dest: &Path) -> (FakePhone, Vec<OnPhone>) {
         .into_iter()
         .map(|f| f.0)
         .collect();
-    (phone, chosen_on_phone(&root, &chosen).unwrap())
+    let wanted = chosen_on_phone(&root, &chosen).unwrap();
+    (phone, root, wanted)
 }
 
 #[test]
 fn free_up_space_deletes_only_files_whose_checksum_matches() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
+    let (phone, root, wanted) = backed_up(dest.path());
     // Same size, other contents.
     phone.put("/sdcard/DCIM/c.jpg", "photo C");
 
-    let (matched, left) = match_on_phone(&phone, &wanted).unwrap();
-    let said = delete_from_phone(&phone, &matched).unwrap();
+    let (matched, left) = match_on_phone(&phone, &root, &wanted).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
 
     assert_eq!((matched.len(), left), (2, 1));
     assert!(said.starts_with("Deleted 2 files from the phone"), "{said}");
     assert_eq!(phone.paths(), ["/sdcard/DCIM/c.jpg"]);
+    // Phone Backup's ID file is not a backed-up file, so it stays.
+    assert!(phone.file(ID_FILE).is_some());
 }
 
 #[test]
 fn free_up_space_keeps_a_file_changed_on_the_phone_after_the_check() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
-    let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
     phone.put("/sdcard/DCIM/b.jpg", "photo b, edited on the phone");
 
-    let said = delete_from_phone(&phone, &matched).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
 
     assert!(said.starts_with("Deleted 2 files from the phone"), "{said}");
     assert!(said.contains("1 file stayed on the phone because it changed there"));
@@ -61,10 +64,10 @@ fn free_up_space_keeps_a_file_changed_on_the_phone_after_the_check() {
 #[test]
 fn free_up_space_on_an_unplugged_phone_deletes_nothing() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
+    let (phone, root, wanted) = backed_up(dest.path());
     phone.unplug();
 
-    let e = match_on_phone(&phone, &wanted).unwrap_err();
+    let e = match_on_phone(&phone, &root, &wanted).unwrap_err();
 
     assert!(e.starts_with("The phone was disconnected"), "{e}");
     assert_eq!(phone.paths().len(), 3);
@@ -73,10 +76,10 @@ fn free_up_space_on_an_unplugged_phone_deletes_nothing() {
 #[test]
 fn free_up_space_on_a_phone_without_checksums_deletes_nothing() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
+    let (phone, root, wanted) = backed_up(dest.path());
     phone.drop_sha256sum();
 
-    let e = match_on_phone(&phone, &wanted).unwrap_err();
+    let e = match_on_phone(&phone, &root, &wanted).unwrap_err();
 
     assert_eq!(e, NO_CHECKSUMS);
     assert_eq!(phone.paths().len(), 3);
@@ -85,11 +88,11 @@ fn free_up_space_on_a_phone_without_checksums_deletes_nothing() {
 #[test]
 fn free_up_space_keeps_a_file_changed_on_the_phone() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
-    let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
     phone.save_when_moved("/sdcard/DCIM/b.jpg", "photo b, saved again by another app");
 
-    let said = delete_from_phone(&phone, &matched).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
 
     assert!(said.starts_with("Deleted 3 files from the phone"), "{said}");
     assert_eq!(phone.paths(), ["/sdcard/DCIM/b.jpg"]);
@@ -102,12 +105,12 @@ fn free_up_space_keeps_a_file_changed_on_the_phone() {
 #[test]
 fn free_up_space_names_a_changed_file_kept_under_another_name() {
     let dest = folder();
-    let (phone, wanted) = backed_up(dest.path());
-    let (matched, _) = match_on_phone(&phone, &wanted).unwrap();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
     phone.put("/sdcard/DCIM/b.jpg", "photo b, edited on the phone");
     phone.save_when_moved("/sdcard/DCIM/b.jpg", "photo b, saved again by another app");
 
-    let said = delete_from_phone(&phone, &matched).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
 
     assert!(said.starts_with("Deleted 2 files from the phone"), "{said}");
     assert!(

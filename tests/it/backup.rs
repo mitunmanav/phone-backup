@@ -1,8 +1,11 @@
 //! Backing up a phone, and a backup folder as the other features read it: checksums and
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
-use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
-use phone_backup::backup::{CHECKSUMS, Pick, REPORT, adb_backup, load_sums, update_sums, verify};
+use crate::common::{FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put};
+use phone_backup::backup::{
+    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup, load_sums,
+    update_sums, verify,
+};
 use phone_backup::disk::walk;
 use phone_backup::job::STOPPED;
 use phone_backup::library::{file_as_of, runs};
@@ -123,6 +126,23 @@ fn a_first_backup_copies_every_file_and_app_of_the_phone() {
     assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
     assert_eq!(text(&s.root, "apps/com.example/base.apk"), "installer");
     assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn a_pick_of_two_single_files_backs_up_only_those_two() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let pick = Pick {
+        only: ["DCIM/Camera/a.jpg".into(), "Documents/notes.txt".into()].into(),
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 2, "{:?}", s.errors);
+    assert_eq!(text(&s.root, "files/DCIM/Camera/a.jpg"), "photo a");
+    assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
+    assert!(!s.root.join("files/DCIM/Camera/b.jpg").exists());
 }
 
 #[test]
@@ -399,6 +419,31 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
 }
 
 #[test]
+fn checking_contents_copies_again_a_computer_copy_changed_on_the_drive() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let copy = root.join("files/Documents/notes.txt");
+    let when = fs::metadata(&copy).unwrap().modified().unwrap();
+    fs::write(&copy, "NOTES").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes");
+}
+
+#[test]
 fn a_file_rewritten_while_it_is_copied_is_not_kept_and_is_copied_next_time() {
     let phone = phone_with_photos();
     phone.save_during_pull("/sdcard/Documents/notes.txt", "NOTES", TIME + 60);
@@ -451,6 +496,38 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
     assert_eq!(
         text(&root, "apps/com.x/pieces.txt"),
         "base.apk\t9\nsplit.apk\t10\n"
+    );
+}
+
+#[test]
+fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
+    let phone = FakePhone::new();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    let pieces = text(&root, "apps/com.x/pieces.txt");
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.break_stat("/data/app/com.x/split.apk");
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
+    assert_eq!(text(&root, "apps/com.x/pieces.txt"), pieces);
+    assert!(
+        s.problems.iter().any(|p| p.contains("com.x")),
+        "{:?}",
+        s.problems
     );
 }
 
@@ -511,4 +588,124 @@ fn a_backup_with_an_unhashable_file_says_so() {
         "{:?}",
         s.problems
     );
+}
+
+/// A backup folder for the fake phone in `dest` whose `data` folder is a file, so nothing of
+/// the personal data can be saved there; and the folder.
+fn data_folder_blocked(dest: &Path) -> PathBuf {
+    let root = dest.join("Pixel_FAKE0001");
+    put(&root, &[("data", "a file where the data folder goes")]);
+    root
+}
+
+#[test]
+fn personal_data_this_computer_could_not_save_is_not_blamed_on_the_phone() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = data_folder_blocked(dest.path());
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Contacts", Kept::NotSaved)),
+        "{:?}",
+        s.data
+    );
+    let report = text(&root, REPORT);
+    assert!(
+        report.contains("Contacts: could not be saved on this computer"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("Contacts: the phone did not allow"),
+        "{report}"
+    );
+}
+
+#[test]
+fn picture_messages_saved_without_some_pictures_are_partly_saved() {
+    let phone = FakePhone::with_helper();
+    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
+    let dest = folder();
+    let root = dest.path().join("Pixel_FAKE0001");
+    put(
+        &root,
+        &[("data/mms", "a file where the pictures folder goes")],
+    );
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Partly)),
+        "{:?}",
+        s.data
+    );
+    let report = text(&root, REPORT);
+    assert!(
+        report.contains("Picture messages: saved, but some of their pictures could not be"),
+        "{report}"
+    );
+}
+
+#[test]
+fn the_first_backup_saves_the_phones_id_on_it_and_in_its_folder_and_says_so() {
+    let phone = phone_with_photos();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    let on_phone = String::from_utf8(phone.file(ID_FILE).expect("the ID file")).unwrap();
+    assert_eq!(on_phone.trim().len(), 32, "{on_phone}");
+    assert_eq!(
+        text(&s.root, PHONE_TAG),
+        format!("{}\nPixel\n", on_phone.trim())
+    );
+    assert!(
+        s.notes.contains(&SAVED_ON_PHONE.to_string()),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn the_phones_id_file_is_not_backed_up() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(!s.root.join("files").join(".phone-backup-id").exists());
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
+
+#[test]
+fn a_phone_holding_an_id_backs_up_into_the_folder_holding_it_under_any_name() {
+    let phone = phone_with_photos();
+    let id = "0123456789abcdef0123456789abcdef";
+    phone.put(ID_FILE, format!("{id}\n"));
+    let dest = folder();
+    // As a File transfer backup of the same phone names its folder.
+    let other = dest.path().join("Pixel_9f86d081884c7d659a2feaa0c55ad015");
+    put(&other, &[(PHONE_TAG, &format!("{id}\nPixel\n"))]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.root, other);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
+
+#[test]
+fn a_phone_that_refuses_the_id_file_is_still_backed_up_and_the_user_told() {
+    let phone = phone_with_photos();
+    phone.refuse_id_file();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(text(&s.root, "files/Documents/notes.txt"), "notes");
+    assert!(s.notes.contains(&NOT_ON_PHONE.to_string()), "{:?}", s.notes);
+    // The folder holds no ID the phone does not hold, so a File transfer backup still finds it.
+    assert!(!s.root.join(PHONE_TAG).exists());
 }

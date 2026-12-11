@@ -1,13 +1,17 @@
 //! The one way the library talks to a phone. `AdbDevice` is a real phone through adb; scenario
 //! tests drive the same code with a phone made of files in memory.
 
+use crate::backup::tag;
 use crate::job::{STOPPED, stopped};
 use crate::phone::adb::{
     DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
-    run_said, sh_quote, shell,
+    run_said, said_success, sh_quote, shell,
 };
-use crate::phone::helper::{self, Helper};
+use crate::phone::helper::{self, Helper, Notice};
 use std::path::{Path, PathBuf};
+
+/// Why a backup ends when the phone did not say whether it holds Phone Backup's ID.
+const NO_TAG_ANSWER: &str = "The phone did not answer when asked for Phone Backup's ID file. Unlock the phone, then press Try again.";
 
 /// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
 const EMPTY_SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -31,6 +35,22 @@ pub trait Device: Send + Sync {
         real.then(|| id.to_string())
     }
 
+    /// The ID Phone Backup saved on the phone (see `backup::tag`), or None when it holds none.
+    /// Err, in words for the user, when the phone did not answer.
+    fn tag(&self) -> Result<Option<String>, String> {
+        let said = self.shell_to_end(tag::READ)?;
+        tag::answer(&said).ok_or_else(|| NO_TAG_ANSWER.into())
+    }
+
+    /// Saves the ID `id` on the phone. Ok only when the phone gives it back.
+    fn put_tag(&self, id: &str) -> Result<(), String> {
+        let said = self.shell_to_end(&tag::write_line(id))?;
+        match tag::answer(&said) {
+            Some(Some(held)) if held == id => Ok(()),
+            _ => Err(tag::NOT_ON_PHONE.into()),
+        }
+    }
+
     /// True when the phone has `sha256sum`. Older Android versions do not, and there a copy can
     /// only be checked by its size.
     fn can_hash(&self) -> bool {
@@ -50,20 +70,14 @@ pub trait Device: Send + Sync {
     /// even after Stop, and returns everything it printed, with the paths of every batch whose
     /// answer did not come back whole: those may or may not have been acted on.
     fn shell_each(&self, cmd: &str, paths: &[&str]) -> Each {
-        let mut each = Each::default();
-        let end = format!("; echo {EACH_END}");
-        for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
-            let line = std::iter::once(cmd.to_string())
-                .chain(batch.iter().map(|p| sh_quote(p)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let said = self.shell_to_end(&format!("{line}{end}"));
-            match said.ok().as_deref().and_then(answered) {
-                Some(o) => each.out += o,
-                None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),
-            }
-        }
-        each
+        each_by(cmd, paths, |line| self.shell_to_end(line))
+    }
+
+    /// `sha256sum` of `paths`, as [`Device::shell_each`] runs it, but each batch runs as long as
+    /// the phone still answers, as [`Device::shell`] does: hashing a batch of big videos can take
+    /// the phone far longer than a minute. Stop ends it; the batches cut short are unanswered.
+    fn hash_each(&self, paths: &[&str]) -> Each {
+        each_by("sha256sum", paths, |line| self.shell(line))
     }
 
     /// Runs one shell line and returns its output as bytes, untouched: for files, such as picture
@@ -80,6 +94,14 @@ pub trait Device: Send + Sync {
     /// start, in words for the user. `say` hears each step, in words for the user.
     fn helper(&self, say: &dyn Fn(&str)) -> Result<Helper, String> {
         helper::start(self.serial(), say)
+    }
+
+    /// Installs the helper app and opens its full-screen notice asking the user to leave the phone
+    /// alone while a restore (or, with `transfer`, a transfer) changes it. Dropping the returned
+    /// `Notice` closes it and removes the app again. Err, in words for the user, when the phone
+    /// would not take the helper: the restore goes on without the notice.
+    fn notice(&self, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
+        helper::notice(self.serial(), transfer, say)
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several
@@ -123,6 +145,25 @@ pub struct Each {
 
 /// The last line of each `shell_each` batch: without it the answer was cut short.
 const EACH_END: &str = "phone-backup-done";
+
+/// Runs `<cmd> 'path' 'path' ...` with `run`, in batches that fit one command line; see
+/// [`Device::shell_each`].
+fn each_by(cmd: &str, paths: &[&str], run: impl Fn(&str) -> Result<String, String>) -> Each {
+    let mut each = Each::default();
+    let end = format!("; echo {EACH_END}");
+    for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
+        let line = std::iter::once(cmd.to_string())
+            .chain(batch.iter().map(|p| sh_quote(p)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let said = run(&format!("{line}{end}"));
+        match said.ok().as_deref().and_then(answered) {
+            Some(o) => each.out += o,
+            None => each.unanswered.extend(batch.iter().map(|p| p.to_string())),
+        }
+    }
+    each
+}
 
 /// What a batch printed before its end line, or None when the end line is missing.
 pub(crate) fn answered(out: &str) -> Option<&str> {
@@ -187,7 +228,7 @@ impl Device for AdbDevice {
         c.args(["-s", &self.serial, "install-multiple"]).args(apks);
         // With the error output: adb says there why the phone refused the app.
         let said = run_said(c).ok_or_else(|| NO_ADB.to_string())?;
-        if said.contains("Success") {
+        if said_success(&said) {
             Ok(())
         } else {
             Err(said)
@@ -259,5 +300,50 @@ mod tests {
         assert_eq!(each.unanswered, paths[100..]);
         assert!(each.out.starts_with("rm -f '/sdcard/0'"));
         assert!(!each.out.contains("half"));
+    }
+
+    /// A phone that takes over a minute to hash: a command run to the end gives up on it, one
+    /// run as long as the phone answers does not.
+    struct SlowHash;
+
+    impl Device for SlowHash {
+        fn serial(&self) -> &str {
+            "slow"
+        }
+
+        fn id(&self) -> String {
+            "slow".into()
+        }
+
+        fn shell(&self, line: &str) -> Result<String, String> {
+            let (cmd, end) = line.rsplit_once("; echo ").unwrap();
+            Ok(format!("{cmd}\n{end}\n"))
+        }
+
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Err("no answer in time".into())
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn hashing_waits_for_a_slow_phone() {
+        let each = SlowHash.hash_each(&["/sdcard/big.mp4"]);
+
+        assert!(each.unanswered.is_empty());
+        assert!(each.out.starts_with("sha256sum '/sdcard/big.mp4'"));
     }
 }

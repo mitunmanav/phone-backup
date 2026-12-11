@@ -11,7 +11,7 @@ pub use history::{
 };
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
-use crate::backup::{CHECKSUMS, PHONE_ID, RENAMED, REPORT};
+use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
 use crate::disk::is_staging;
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
@@ -54,7 +54,15 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
 /// history. A folder of the user's own that merely has a `files` or `apps` folder has none, so
 /// deleting, renaming and merging leave it alone.
 pub(crate) fn is_ours(path: &Path) -> bool {
-    let own = [REPORT, "errors.log", CHECKSUMS, RENAMED, LOCK, PHONE_ID];
+    let own = [
+        REPORT,
+        "errors.log",
+        CHECKSUMS,
+        RENAMED,
+        LOCK,
+        PHONE_ID,
+        PHONE_TAG,
+    ];
     own.iter().any(|name| path.join(name).is_file())
         || fs::read_dir(path.join(HISTORY))
             .into_iter()
@@ -92,7 +100,10 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     let folder = path.file_name()?.to_string_lossy().into_owned();
     Some(Saved {
         path: path.to_path_buf(),
-        name: model_of(&folder, path.join(PHONE_ID).is_file()),
+        name: model_of(
+            &folder,
+            path.join(PHONE_ID).is_file() || path.join(PHONE_TAG).is_file(),
+        ),
         files,
         apps,
         personal,
@@ -126,6 +137,16 @@ mod tests {
         assert_eq!(model_of("Note 9_0123456789ABCDEF_2", true), "Note 9");
         assert_eq!(model_of("Note 9_0123456789ABCDEF", true), "Note 9");
         assert_eq!(model_of("Pixel_12", false), "Pixel");
+    }
+
+    #[test]
+    fn a_second_phones_folder_marked_by_its_id_alone_shows_the_model_alone() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("Note 9_0123456789ABCDEF_2");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join(PHONE_TAG), "aaaa\nNote 9\n").unwrap();
+
+        assert_eq!(saved(&root).unwrap().name, "Note 9");
     }
 
     #[test]

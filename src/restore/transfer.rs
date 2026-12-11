@@ -1,6 +1,6 @@
 //! Moving one phone onto another through a backup.
 
-use crate::backup::{Pick, Summary, adb_backup, adb_backup_run};
+use crate::backup::{Kept, Pick, Summary, adb_backup, adb_backup_run};
 use crate::job::Msg;
 use crate::phone::Device;
 use crate::restore::files::restore_in;
@@ -62,17 +62,15 @@ pub fn transfer_check(
     (Some((s.root, ran)), said)
 }
 
-/// Which of `PERSONAL` the run `s` could not read from the phone.
+/// What the run `s` did with the personal data `label`, if it asked for it.
+fn kept(s: &Summary, label: &str) -> Option<Kept> {
+    s.data.iter().find(|(l, _)| *l == label).map(|(_, k)| *k)
+}
+
+/// Which of `PERSONAL` the run `s` did not save: the phone did not allow reading it, or this
+/// computer could not save it.
 fn unread(s: &Summary) -> [bool; 4] {
-    let mut out = [false; 4];
-    for (label, saved) in &s.data {
-        if let Some(k) = PERSONAL.iter().position(|p| p == label)
-            && !saved
-        {
-            out[k] = true;
-        }
-    }
-    out
+    PERSONAL.map(|p| matches!(kept(s, p), Some(Kept::Refused | Kept::NotSaved)))
 }
 
 fn remember_unread(root: &Path, s: &Summary) {
@@ -88,25 +86,35 @@ fn recall_unread(root: &Path) -> [bool; 4] {
         .unwrap_or_default()
 }
 
-/// `pick` without the personal data the source run `s` could not read from `from` (the old
+/// `pick` without the personal data the source run `s` did not save from `from` (the old
 /// phone's name), and a line for each kind left out. Picture messages share the Messages
-/// choice, so those not read only get a line.
+/// choice, so those not saved only get a line.
 fn transfer_scope(s: &Summary, mut pick: Pick, from: &str) -> (Pick, Vec<String>) {
     let mut said = Vec::new();
     for (k, off) in unread(s).into_iter().enumerate() {
         if off && pick.data && pick.personal[k] {
             pick.personal[k] = false;
-            said.push(format!(
-                "{} could not be read from {from}, so they will not move.",
-                PERSONAL[k]
-            ));
+            let why = match kept(s, PERSONAL[k]) {
+                Some(Kept::NotSaved) => "could not be saved on this computer".to_string(),
+                _ => format!("could not be read from {from}"),
+            };
+            said.push(format!("{} {why}, so they will not move.", PERSONAL[k]));
         }
     }
-    let mms_unread = s.data.iter().any(|(l, ok)| *l == "Picture messages" && !ok);
-    if mms_unread && pick.data && pick.personal[3] {
-        said.push(format!(
-            "Picture messages could not be read from {from}; only those saved in an earlier backup of it can move."
-        ));
+    if pick.data && pick.personal[3] {
+        let line = match kept(s, "Picture messages") {
+            Some(Kept::Refused) => Some(format!(
+                "Picture messages could not be read from {from}; only those saved in an earlier backup of it can move."
+            )),
+            Some(Kept::NotSaved) => Some(format!(
+                "Picture messages from {from} could not be saved on this computer; only those saved in an earlier backup of it can move."
+            )),
+            Some(Kept::Partly) => Some(format!(
+                "Some pictures in picture messages from {from} could not be saved, so those pictures will not move."
+            )),
+            _ => None,
+        };
+        said.extend(line);
     }
     (pick, said)
 }
@@ -169,7 +177,15 @@ fn safety_ok(s: &Summary) -> bool {
 /// What to say about a safety backup that `safety_ok` let through, and how many things it
 /// could not save or went wrong besides its copies.
 fn safety_said(s: &Summary) -> (String, usize) {
-    let unsaved: Vec<&str> = s.data.iter().filter(|d| !d.1).map(|d| d.0).collect();
+    let unsaved: Vec<String> = s
+        .data
+        .iter()
+        .filter_map(|(label, kept)| match kept {
+            Kept::Saved => None,
+            Kept::Partly => Some(format!("some pictures in {}", label.to_lowercase())),
+            Kept::Refused | Kept::NotSaved => Some(label.to_string()),
+        })
+        .collect();
     let mut said = format!("Safety backup of {} saved in {}", s.name, s.root.display());
     said += &match unsaved.len() {
         0 => ".".to_string(),
@@ -238,7 +254,7 @@ mod tests {
     use super::*;
     use crate::phone::AdbDevice;
 
-    fn summary(errors: &[&str], data: &[(&'static str, bool)], notes: &[&str]) -> Summary {
+    fn summary(errors: &[&str], data: &[(&'static str, Kept)], notes: &[&str]) -> Summary {
         Summary {
             name: "New".into(),
             root: PathBuf::from("New_1"),
@@ -280,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_safety_backup_with_only_a_note_lets_the_move_go_on() {
-        let s = summary(&[], &[("Messages", true)], &[EMPTY_SMS]);
+        let s = summary(&[], &[("Messages", Kept::Saved)], &[EMPTY_SMS]);
         assert!(safety_ok(&s));
         let (said, missed) = safety_said(&s);
         assert!(said.contains(EMPTY_SMS), "{said}");
@@ -310,7 +326,11 @@ mod tests {
 
     #[test]
     fn a_safety_backup_says_what_it_could_not_save() {
-        let s = summary(&[], &[("Contacts", true), ("Messages", false)], &[]);
+        let s = summary(
+            &[],
+            &[("Contacts", Kept::Saved), ("Messages", Kept::Refused)],
+            &[],
+        );
         assert!(safety_ok(&s));
         let (said, missed) = safety_said(&s);
         assert_eq!(
@@ -325,11 +345,11 @@ mod tests {
         let s = summary(
             &[],
             &[
-                ("Contacts", true),
-                ("Call history", false),
-                ("Messages", true),
-                ("Calendar", true),
-                ("Picture messages", false),
+                ("Contacts", Kept::Saved),
+                ("Call history", Kept::Refused),
+                ("Messages", Kept::Saved),
+                ("Calendar", Kept::Saved),
+                ("Picture messages", Kept::Refused),
             ],
             &[],
         );
@@ -345,8 +365,32 @@ mod tests {
     }
 
     #[test]
+    fn data_this_computer_could_not_save_does_not_move_and_says_why() {
+        let s = summary(&[], &[("Contacts", Kept::NotSaved)], &[]);
+        let (pick, said) = transfer_scope(&s, Pick::default(), "Old");
+        assert!(!pick.personal[0]);
+        assert_eq!(
+            said,
+            ["Contacts could not be saved on this computer, so they will not move."]
+        );
+    }
+
+    #[test]
+    fn picture_messages_partly_saved_move_and_say_what_is_missing() {
+        let s = summary(&[], &[("Picture messages", Kept::Partly)], &[]);
+        let (pick, said) = transfer_scope(&s, Pick::default(), "Old");
+        assert!(pick.personal[3]);
+        assert_eq!(
+            said,
+            [
+                "Some pictures in picture messages from Old could not be saved, so those pictures will not move."
+            ]
+        );
+    }
+
+    #[test]
     fn a_kind_not_picked_needs_no_line() {
-        let s = summary(&[], &[("Calendar", false)], &[]);
+        let s = summary(&[], &[("Calendar", Kept::Refused)], &[]);
         let mut pick = Pick::default();
         pick.personal[2] = false;
         let (_, said) = transfer_scope(&s, pick, "Old");

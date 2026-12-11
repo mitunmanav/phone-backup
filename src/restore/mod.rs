@@ -6,6 +6,7 @@ mod items;
 mod personal;
 mod publish;
 mod scratch;
+mod takeover;
 mod transfer;
 
 pub use apps::{restore_apps, saved_apps};
@@ -13,5 +14,7 @@ pub use files::{
     FLAGS, Listing, SPACE_UNKNOWN, backup_files, backup_listing, flags, no_files_saved,
     restore_files, restore_version, saved_files,
 };
+pub(crate) use files::{rescan, storage_of};
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
+pub use takeover::{airplane_left_on, marked, marks_dir, take_over};
 pub use transfer::{transfer_check, transfer_now};

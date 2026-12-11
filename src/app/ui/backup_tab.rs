@@ -39,6 +39,12 @@ pub(crate) struct Cord<'a> {
     pub(crate) coil: Option<Rect>,
 }
 
+/// The card in the middle of the page while the helper installs: the phone may wait for a tap.
+const INSTALL_CARD: (&str, &str) = (
+    "Tap Install on your phone",
+    "Only if the phone asks. On some phones the button says Install anyway. Phone Backup Helper is removed again at the end.",
+);
+
 /// Under "Ready to back up" while contacts and messages are picked.
 const HELPER_NOTE: &str =
     "For contacts and messages, a helper app goes on the phone and is removed after";
@@ -60,7 +66,9 @@ pub(crate) fn running_words(status: &str, now: &str) -> (String, String) {
 /// Files that could not be copied, what the phone refused to give, and what else went wrong.
 pub(crate) fn problems(done: &[Summary]) -> usize {
     done.iter()
-        .map(|s| s.errors.len() + s.data.iter().filter(|d| !d.1).count() + s.problems.len())
+        .map(|s| {
+            s.errors.len() + s.data.iter().filter(|d| d.1 != Kept::Saved).count() + s.problems.len()
+        })
         .sum()
 }
 
@@ -234,6 +242,16 @@ impl App {
         )
         .flatten(Some(0.15));
         let mut len = measure(&pts);
+        // How far the copy has really gone.
+        let (target, known) = match phase {
+            Phase::Running => (self.fraction.unwrap_or(0.0), self.fraction.is_some()),
+            Phase::Stopped => (self.stopped_at.unwrap_or(0.0), false),
+            Phase::Done(_) => (1.0, false),
+            Phase::Idle => (0.0, false),
+        };
+        let fill = ctx.animate_value_with_time(key("fill"), target, secs(0.35));
+        // Along a coil, where its straightened part ends: the lit part ends there too.
+        let mut unrolled = None;
         // A coiled phone cord you can pull: drag it anywhere, let go and it springs back.
         if let Some(bounds) = coil {
             let rope_id = key("coil");
@@ -286,16 +304,24 @@ impl App {
             let turns = rest * 0.3;
             let thin = (rest / reach.max(1.0)).clamp(0.35, 1.0);
             let dots = ((reach / 1.2) as usize).max(2);
+            // The copy unrolls the cord as it goes: the copied part hangs straight, the rest stays
+            // coiled. Still, as Windows asks, it stays coiled throughout.
+            let open = if self.motion { reach * fill } else { 0.0 };
             pts = (0..=dots)
                 .map(|i| {
                     let d = reach * i as f32 / dots as f32;
                     let turn = d / reach.max(1.0) * turns;
                     let fade = (d.min(reach - d) / 20.0).min(1.0);
+                    let coiled = ((d - open) / 24.0).clamp(0.0, 1.0);
                     walk(&line, &line_len, d)
-                        + vec2(turn.sin() * 7.0, turn.cos() * 3.5) * fade * thin
+                        + vec2(turn.sin() * 7.0, turn.cos() * 3.5) * fade * thin * coiled
                 })
                 .collect();
             len = measure(&pts);
+            if self.motion {
+                let i = (open / reach.max(1.0) * dots as f32).round() as usize;
+                unrolled = Some(len[i.min(dots)]);
+            }
         }
         let total = len[len.len() - 1];
         let at = |d: f32| walk(&pts, &len, d);
@@ -303,14 +329,7 @@ impl App {
         p.add(egui::Shape::line(pts.clone(), Stroke::new(wire, t.border)));
 
         // The copied part, lit as far as the copy has really gone.
-        let (target, known) = match phase {
-            Phase::Running => (self.fraction.unwrap_or(0.0), self.fraction.is_some()),
-            Phase::Stopped => (self.stopped_at.unwrap_or(0.0), false),
-            Phase::Done(_) => (1.0, false),
-            Phase::Idle => (0.0, false),
-        };
-        let fill = ctx.animate_value_with_time(key("fill"), target, secs(0.35));
-        let reach = total * fill;
+        let reach = unrolled.unwrap_or(total * fill);
         let done = matches!(phase, Phase::Done(_));
         let sweep = ctx.animate_bool_with_time(key("sweep"), done, secs(0.9));
         let along = move |q: Pos2| if vertical { q.y } else { q.x };
@@ -587,12 +606,15 @@ impl App {
             };
             put(ui, pos2(lx, by), left_top, title(&name), left_max);
             put(ui, pos2(lx, sub_y), left_top, sub(&how), left_max);
-            // Dropped 4 points so its baseline meets the larger name.
+            // The whole path, so where backups go is plain without opening Settings; cut in the
+            // middle when long. Dropped 4 points so its baseline meets the larger name.
+            let path = self.dest.display().to_string();
+            let path = short_path_in(ui, &path, 13.0, 600.0, right_max);
             let shown = put(
                 ui,
                 pos2(rx, by + 4.0),
                 Align2::RIGHT_TOP,
-                txt(&dest_name, 13.0, 600.0, t.ink),
+                txt(&path, 13.0, 600.0, t.ink),
                 right_max,
             );
             ui.interact(shown, ui.scope_id().with("dest"), egui::Sense::hover())
@@ -619,6 +641,43 @@ impl App {
         if !narrow {
             put(ui, pos2(mid, sub_y), mid_align, sub(&word_note), 160.0);
         }
+    }
+
+    /// Over the middle of the page while the helper installs, so a phone waiting for a tap is
+    /// not missed. Draws nothing at any other time.
+    pub(crate) fn install_card(&self, ui: &mut egui::Ui, t: &Tokens) {
+        if !self.running() || self.status != phone::HELPER_INSTALLING {
+            return;
+        }
+        // Centred by the height it had last frame, so it fits its words at any width.
+        let id = ui.scope_id().with("install card");
+        let height = ui.data(|d| d.get_temp(id)).unwrap_or(180.0);
+        let page = ui.clip_rect();
+        let width = (page.width() - 32.0).min(440.0);
+        let card = Rect::from_center_size(page.center(), vec2(width, height));
+        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0).as_deref(), 44.0);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+        let drawn = egui::Frame::new()
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(12)
+            .inner_margin(24)
+            .show(&mut ui, |ui| {
+                ui.set_width(width - 48.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(glyph)
+                            .font(FontId::new(size, FontFamily::Name("icons".into())))
+                            .color(t.accent),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(txt(INSTALL_CARD.0, 22.0, 600.0, t.ink));
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(txt(INSTALL_CARD.1, 13.0, 400.0, t.muted)).wrap());
+                });
+            });
+        let height = drawn.response.rect.height();
+        ui.data_mut(|d| d.insert_temp(id, height));
     }
 
     pub(crate) fn backup_tab(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Cmd {
@@ -718,9 +777,10 @@ impl App {
                 self.connect_help(ui, t, false);
             }
         } else if let Some(phones) = &self.phones {
-            let (allow, bad_usb) = (
+            let (allow, bad_usb, stuck) = (
                 phones.contains(&Phone::Unauthorized),
                 phones.contains(&Phone::UsbFailed),
+                phones.contains(&Phone::Stuck),
             );
             if allow {
                 ui.add(
@@ -739,6 +799,17 @@ impl App {
                         egui::Label::new(
                             RichText::new(
                                 "Windows found a USB device it cannot use. If that is your phone, unplug it, unlock it and plug it in again. Still nothing? Try another cable and USB port: some cables only charge.",
+                            )
+                            .color(t.error),
+                        )
+                        .wrap(),
+                    );
+                }
+                if stuck {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "A phone is plugged in, but USB debugging is not answering. Unplug it, unlock it and plug it in again. Still nothing? Turn USB debugging off and on again in Developer options.",
                             )
                             .color(t.error),
                         )
@@ -791,6 +862,10 @@ impl App {
         let report_saved =
             matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
+            Phase::Running if self.again => (
+                running_words(&self.status, &self.now).0,
+                "The unlocked backup runs when this one ends.".into(),
+            ),
             Phase::Running => running_words(&self.status, &self.now),
             Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
@@ -828,7 +903,8 @@ impl App {
                 Phase::Stopped => "Try again",
                 _ => "Back up now",
             },
-            enabled: open.is_some() || ready && picked,
+            // The phone takes one File transfer session: the folder list's ends in a moment.
+            enabled: open.is_some() || ready && picked && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -1027,10 +1103,38 @@ impl App {
     /// Folders, types and the size limit for photos, videos and files, with the size of each.
     pub(crate) fn choose_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let serial = self.adb_phone().map(|p| p.0);
-        let reading = matches!(&self.sizes, Some((s, None)) if Some(s) == serial.as_ref());
+        let mtp = match self.connected() {
+            (adb, Some(name)) if adb.is_empty() => Some(name),
+            _ => None,
+        };
+        if let Some(name) = &mtp {
+            self.read_mtp_folders(name);
+        }
         let tally = self
             .measured()
             .map(|(_, t)| (t.folders.clone(), t.kinds, t.total, t.count));
+        let mtp_list = self
+            .mtp_folders
+            .as_ref()
+            .filter(|(n, _)| Some(n) == mtp.as_ref())
+            .map(|(_, list)| list);
+        let reading = matches!(&self.sizes, Some((s, None)) if Some(s) == serial.as_ref())
+            || matches!(mtp_list, Some(None));
+        // Each folder the choice can name, with its size when it is known.
+        let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
+            match (&tally, mtp_list) {
+                (Some((sizes, ..)), _) => {
+                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(*b))).collect())
+                }
+                (None, Some(Some(Ok(names)))) => {
+                    Some(names.iter().map(|n| (n.clone(), None)).collect())
+                }
+                _ => None,
+            };
+        let mtp_err = match mtp_list {
+            Some(Some(Err(e))) => Some(format!("Could not read the phone's folders: {e}")),
+            _ => None,
+        };
         let pick = &mut self.pick;
         // A tick box on the left and the size of that choice on the right; long names are cut.
         let row =
@@ -1055,6 +1159,9 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new(s).font(semibold(14.0)));
         };
+        // Single files need the phone's list, which only USB debugging reads.
+        let listed = tally.is_some();
+        let mut open_files = false;
         let close = dialog(
             ctx,
             "choose",
@@ -1062,82 +1169,103 @@ impl App {
             480.0,
             "Done",
             |ui| {
-                heading(ui, "Types");
-                for (k, name) in KINDS.iter().enumerate() {
-                    let bytes = tally.as_ref().map(|t| t.1[k]);
-                    row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
-                }
-                heading(ui, "Folders");
-                match &tally {
-                    Some((sizes, ..)) => {
-                        let mut all = pick.folders.is_empty();
-                        if ui.checkbox(&mut all, "All folders").changed() {
-                            // Unticking starts with every folder ticked, so one can be left out.
-                            pick.folders = if all {
-                                BTreeSet::new()
-                            } else {
-                                sizes.keys().cloned().collect()
-                            };
+                let picked = pick.only.len();
+                if picked > 0 {
+                    ui.label(format!(
+                        "Only the {} you picked {} backed up. Types, folders and size do not apply.",
+                        files(picked),
+                        if picked == 1 { "is" } else { "are" }
+                    ));
+                    ui.horizontal(|ui| {
+                        if listed && ui.button("Change…").clicked() {
+                            open_files = true;
                         }
-                        // Folders chosen on an earlier run stay listed even when this phone lacks them.
-                        let mut names: Vec<String> = sizes
-                            .keys()
-                            .chain(&pick.folders)
-                            .cloned()
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        // Files not in a folder go last, after the folders.
-                        names.sort_by_key(|n| n.is_empty());
-                        let last = pick.folders.len() == 1;
-                        for name in names {
-                            let mut on = all || pick.folders.contains(&name);
-                            // The last ticked folder stays: none ticked would mean all again.
-                            let enabled = !all && !(last && on);
-                            let bytes = sizes.get(&name).copied();
-                            let label = match name.as_str() {
-                                "" => "Files not in a folder".into(),
-                                n => n.into(),
-                            };
-                            if row(ui, &mut on, enabled, label, bytes) {
-                                if on {
-                                    pick.folders.insert(name);
+                        if ui.button("Back up by type and folder").clicked() {
+                            pick.only.clear();
+                        }
+                    });
+                } else if listed && ui.button("Pick single files…").clicked() {
+                    open_files = true;
+                }
+                // Greyed out while single files are picked: they decide alone.
+                ui.add_enabled_ui(pick.only.is_empty(), |ui| {
+                    heading(ui, "Types");
+                    for (k, name) in KINDS.iter().enumerate() {
+                        let bytes = tally.as_ref().map(|t| t.1[k]);
+                        row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
+                    }
+                    heading(ui, "Folders");
+                    match &known {
+                        Some(sizes) => {
+                            let mut all = pick.folders.is_empty();
+                            if ui.checkbox(&mut all, "All folders").changed() {
+                                // Unticking starts with every folder ticked, so one can be left out.
+                                pick.folders = if all {
+                                    BTreeSet::new()
                                 } else {
-                                    pick.folders.remove(&name);
+                                    sizes.keys().cloned().collect()
+                                };
+                            }
+                            // Folders chosen on an earlier run stay listed even when this phone lacks them.
+                            let mut names: Vec<String> = sizes
+                                .keys()
+                                .chain(&pick.folders)
+                                .cloned()
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect();
+                            // Files not in a folder go last, after the folders.
+                            names.sort_by_key(|n| n.is_empty());
+                            let last = pick.folders.len() == 1;
+                            for name in names {
+                                let mut on = all || pick.folders.contains(&name);
+                                // The last ticked folder stays: none ticked would mean all again.
+                                let enabled = !all && !(last && on);
+                                let bytes = sizes.get(&name).copied().flatten();
+                                let label = match name.as_str() {
+                                    "" => "Files not in a folder".into(),
+                                    n => n.into(),
+                                };
+                                if row(ui, &mut on, enabled, label, bytes) {
+                                    if on {
+                                        pick.folders.insert(name);
+                                    } else {
+                                        pick.folders.remove(&name);
+                                    }
                                 }
                             }
                         }
+                        None if reading => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Reading the phone…");
+                            });
+                        }
+                        None => {
+                            let why = mtp_err.as_deref().unwrap_or(
+                                "Turn on USB debugging to choose folders and see sizes.",
+                            );
+                            ui.add(egui::Label::new(RichText::new(why).color(t.muted)).wrap());
+                        }
                     }
-                    None if reading => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Reading the phone…");
-                        });
-                    }
-                    None => {
-                        ui.label(
-                            RichText::new("Turn on USB debugging to choose folders and see sizes.")
-                                .color(t.muted),
-                        );
-                    }
-                }
-                heading(ui, "Size");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Skip files over");
-                    let label = |m: Option<u64>| m.map_or("No limit".into(), size);
-                    egui::ComboBox::from_id_salt("max_size")
-                        .selected_text(label(pick.max_size))
-                        .show_ui(ui, |ui| {
-                            for m in [
-                                None,
-                                Some(100_000_000),
-                                Some(500_000_000),
-                                Some(1_000_000_000),
-                                Some(4_000_000_000),
-                            ] {
-                                ui.selectable_value(&mut pick.max_size, m, label(m));
-                            }
-                        });
+                    heading(ui, "Size");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Skip files over");
+                        let label = |m: Option<u64>| m.map_or("No limit".into(), size);
+                        egui::ComboBox::from_id_salt("max_size")
+                            .selected_text(label(pick.max_size))
+                            .show_ui(ui, |ui| {
+                                for m in [
+                                    None,
+                                    Some(100_000_000),
+                                    Some(500_000_000),
+                                    Some(1_000_000_000),
+                                    Some(4_000_000_000),
+                                ] {
+                                    ui.selectable_value(&mut pick.max_size, m, label(m));
+                                }
+                            });
+                    });
                 });
                 heading(ui, "Checking");
                 ui.checkbox(&mut pick.check_contents, "Check file contents");
@@ -1157,7 +1285,34 @@ impl App {
                 }
             },
         );
+        if open_files {
+            self.open_phone_picker();
+        }
         self.choosing = !close;
+        if close {
+            // Read again at the next open: the phone's folders may have changed.
+            self.mtp_folders = None;
+        }
+    }
+
+    /// Reads the top folders of the phone `name` in File transfer mode, unless they are read or
+    /// being read. Not on test data, and not while a job runs: the phone takes one session.
+    fn read_mtp_folders(&mut self, name: &str) {
+        let have = self.mtp_folders.as_ref().is_some_and(|(n, _)| n == name);
+        if have || self.mtp_reading || self.running() || self.fixture != Fixture::Real {
+            return;
+        }
+        self.mtp_folders = Some((name.to_string(), None));
+        self.mtp_reading = true;
+        let name = name.to_string();
+        self.later(backup::mtp_folders, move |app, r| {
+            app.mtp_reading = false;
+            if let Some((n, list @ None)) = &mut app.mtp_folders
+                && *n == name
+            {
+                *list = Some(r.and_then(|r| r));
+            }
+        });
     }
 
     /// What the last backup did.
@@ -1195,7 +1350,7 @@ impl App {
                 for s in summaries {
                     // A clean backup has said all it needs in the command bar.
                     let clean = s.errors.is_empty()
-                        && s.data.iter().all(|d| d.1)
+                        && s.data.iter().all(|d| d.1 == Kept::Saved)
                         && s.notes.is_empty()
                         && s.problems.is_empty()
                         && s.full
@@ -1246,8 +1401,8 @@ impl App {
                         }
                         if s.full {
                             let mut saved: Vec<_> = s.pick.apps.then(|| "installed apps".to_string()).into_iter().collect();
-                            saved.extend(s.data.iter().filter(|d| d.1).map(|d| d.0.to_lowercase()));
-                            let refused: Vec<_> = s.data.iter().filter(|d| !d.1).map(|d| d.0.to_lowercase()).collect();
+                            saved.extend(s.data.iter().filter(|d| matches!(d.1, Kept::Saved | Kept::Partly)).map(|d| d.0.to_lowercase()));
+                            let refused: Vec<_> = s.data.iter().filter(|d| d.1 == Kept::Refused).map(|d| d.0.to_lowercase()).collect();
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
@@ -1256,6 +1411,10 @@ impl App {
                             }
                             if !refused.is_empty() {
                                 ui.label(format!("Your phone did not allow reading {}.", or_list(&refused)));
+                            }
+                            // Data this computer could not save has its own note, below.
+                            if s.data.iter().any(|d| d.1 == Kept::Partly) {
+                                ui.label("Some pictures in picture messages could not be saved. Back up again to try them again.");
                             }
                         } else {
                             ui.label("Apps, contacts and messages were not saved. Turn on USB debugging to include them.");
@@ -1323,7 +1482,22 @@ mod tests {
 
     /// Every line of text the page draws under the backup for `s`.
     fn result_text(s: Summary) -> String {
-        let mut app = after(s);
+        drawn_text(&mut after(s), |app, ui, t| app.backup_result(ui, t))
+    }
+
+    /// Every line of text the whole page draws for the test data `fixture`.
+    fn page_text(fixture: &str) -> String {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, fixture).is_empty());
+        drawn_text(&mut app, |app, ui, t| {
+            app.content(ui, t);
+        })
+    }
+
+    /// Every line of text `draw` puts on the screen.
+    fn drawn_text(app: &mut App, mut draw: impl FnMut(&mut App, &mut egui::Ui, &Tokens)) -> String {
         let mut fonts = egui::FontDefinitions::default();
         let plain = fonts.families[&egui::FontFamily::Proportional].clone();
         for name in ["semibold", "icons"] {
@@ -1334,7 +1508,10 @@ mod tests {
         let ctx = app.ctx.clone();
         ctx.set_fonts(fonts);
         let t = tokens(false);
-        let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| app.backup_result(ui, &t));
+        // A dialog is only measured in its first frame, and drawn from the second.
+        let mut first = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
+        first.textures_delta.clear();
+        let mut drawn = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
         drawn.textures_delta.clear();
         let mut text = String::new();
         for clipped in &drawn.shapes {
@@ -1351,6 +1528,70 @@ mod tests {
             }
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn while_the_helper_installs_a_card_says_what_to_tap_on_the_phone() {
+        let text = page_text("pixel busy install");
+
+        assert!(text.contains(INSTALL_CARD.0), "{text}");
+        assert!(text.contains(INSTALL_CARD.1), "{text}");
+    }
+
+    #[test]
+    fn the_install_card_goes_when_that_step_ends() {
+        let text = page_text("pixel busy");
+
+        assert!(!text.contains(INSTALL_CARD.0), "{text}");
+    }
+
+    /// Every line of text the "Choose files to back up" dialog draws for the test data `fixture`.
+    fn choose_text(fixture: &str) -> String {
+        let mut app = after(backed_up(true));
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, fixture).is_empty());
+        drawn_text(&mut app, |app, ui, t| {
+            app.choose_dialog(&ui.ctx().clone(), t)
+        })
+    }
+
+    #[test]
+    fn in_file_transfer_mode_the_choose_dialog_lists_the_phones_folders() {
+        let text = choose_text("one choose");
+
+        assert!(text.contains("DCIM") && text.contains("Download"), "{text}");
+        assert!(text.contains("Files not in a folder"), "{text}");
+        assert!(!text.contains("Turn on USB debugging"), "{text}");
+    }
+
+    #[test]
+    fn the_backup_page_shows_where_backups_go_in_full() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        app.dest = PathBuf::from(r"E:\Family\Phone backups");
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.content(ui, t);
+        });
+        assert!(text.contains(r"E:\Family\Phone backups"), "{text}");
+    }
+
+    #[test]
+    fn settings_opened_during_a_job_say_they_wait_for_it() {
+        use super::super::settings::SETTINGS_WAIT;
+        assert!(page_text("pixel busy settings").contains(SETTINGS_WAIT));
+        assert!(!page_text("pixel settings").contains(SETTINGS_WAIT));
+    }
+
+    #[test]
+    fn restore_and_transfer_show_the_install_card_too() {
+        for page in ["restore", "transfer"] {
+            let text = page_text(&format!("pixel {page} busy install"));
+
+            assert!(text.contains(INSTALL_CARD.0), "{page}: {text}");
         }
     }
 
@@ -1413,10 +1654,13 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         };
-        assert_eq!(problems(&[summary(0, vec![("Contacts", true)])]), 0);
+        assert_eq!(problems(&[summary(0, vec![("Contacts", Kept::Saved)])]), 0);
         assert_eq!(
             problems(&[
-                summary(2, vec![("Contacts", true), ("Messages", false)]),
+                summary(
+                    2,
+                    vec![("Contacts", Kept::Saved), ("Messages", Kept::Refused)]
+                ),
                 summary(1, vec![]),
             ]),
             4

@@ -10,6 +10,12 @@ pub(crate) fn close_needs_asking(busy: bool, tool_busy: Option<&str>) -> bool {
     busy || tool_busy.is_some()
 }
 
+/// Closing must also ask while a new recovery key is on screen and not yet ticked as kept, or
+/// while a password is being set or checked: the key is shown only once.
+pub(crate) fn key_at_risk(ask: Option<&Ask>, ask_busy: bool) -> bool {
+    ask_busy || matches!(ask, Some(Ask::Recovery(_, _, false)))
+}
+
 /// What the "Still stopping" dialog says. `messages_app` is true while a restore may have made
 /// the helper the phone's messages app: closing now leaves it so.
 pub(crate) fn still_stopping_words(messages_app: bool) -> String {
@@ -157,15 +163,22 @@ impl App {
     /// the window closes once the job has ended.
     pub(crate) fn closing_window(&mut self, ctx: &egui::Context) {
         let running = self.running();
-        if ctx.input(|i| i.viewport().close_requested())
-            && close_needs_asking(self.busy.load(Ordering::Relaxed), self.tool_busy)
-            && !self.force_close
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if !self.closing {
-                self.confirm_close = true;
-                self.stop_only = false;
+        let key = key_at_risk(self.ask.as_ref(), self.ask_busy);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_close {
+            if key {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_key_close = true;
+            } else if close_needs_asking(self.busy.load(Ordering::Relaxed), self.tool_busy) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.closing {
+                    self.confirm_close = true;
+                    self.stop_only = false;
+                }
             }
+        }
+        // The key was kept, or the password step ended with no key, while this was being asked.
+        if self.confirm_key_close && !key {
+            self.confirm_key_close = false;
         }
         if self.closing && !running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -179,6 +192,44 @@ impl App {
         }
         if self.closing && running {
             self.still_stopping(ctx);
+        }
+    }
+
+    /// Asks whether to close while a recovery key is on screen or a password is being set.
+    /// Closing anyway goes on to the job's own question when a job runs.
+    pub(crate) fn key_close_question(&mut self, ctx: &egui::Context) {
+        if !self.confirm_key_close {
+            return;
+        }
+        let body = if self.ask_busy {
+            "The password is still being set or checked. Closing now may lose its new recovery key before you see it."
+        } else {
+            "Your recovery key is still on screen. It is shown only once: without it, a forgotten password locks you out of this backup for good."
+        };
+        // Esc or a click outside means keep open, the safe answer.
+        if let Some(yes) = confirm(
+            ctx,
+            "Close anyway?",
+            "Close anyway",
+            "Keep open",
+            true,
+            |ui| {
+                ui.add(egui::Label::new(body).wrap());
+            },
+        ) {
+            self.confirm_key_close = false;
+            if !yes {
+                return;
+            }
+            if self.running() {
+                if !self.closing {
+                    self.confirm_close = true;
+                    self.stop_only = false;
+                }
+            } else {
+                self.force_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -209,6 +260,8 @@ impl App {
         }) {
             if yes {
                 job::STOP.store(true, Ordering::Relaxed);
+                // Stop also drops a backup that was waiting for this one to end.
+                self.again = false;
                 if tool.is_some() {
                     tools::STOP.store(true, Ordering::Relaxed);
                 }
@@ -356,6 +409,28 @@ mod tests {
         assert!(close_needs_asking(false, Some("zip")));
         assert!(close_needs_asking(true, None));
         assert!(!close_needs_asking(false, None));
+    }
+
+    #[test]
+    fn closing_asks_while_a_recovery_key_is_on_screen() {
+        let key = |kept| {
+            Ask::Recovery(
+                PathBuf::from("C:/backup"),
+                String::from("ABCD").into(),
+                kept,
+            )
+        };
+
+        assert!(key_at_risk(Some(&key(false)), false));
+        // Ticked as kept: the user has it.
+        assert!(!key_at_risk(Some(&key(true)), false));
+        // A password being set may end in a key.
+        assert!(key_at_risk(None, true));
+        assert!(!key_at_risk(None, false));
+        assert!(!key_at_risk(
+            Some(&Ask::Note("a".into(), "b".into())),
+            false
+        ));
     }
 
     /// A process that runs until its input is closed.

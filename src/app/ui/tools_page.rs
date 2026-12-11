@@ -53,7 +53,7 @@ const TOOLS: [Tool; 7] = [
         id: "contacts",
         short: "Fix contacts",
         name: "Duplicate contacts",
-        note: "Merges contacts with the same name, number or email into a new file.",
+        note: "Merges contacts with the same name that share a number or email into a new file.",
         glyph: "\u{E77B}",
         safe: "contacts.vcf stays as it is.",
         input: ("\u{E77B}", "contacts.vcf"),
@@ -491,7 +491,7 @@ impl App {
                     {
                         let (pw, again) = (Default::default(), Default::default());
                         let must = password::has_password(&f);
-                        self.ask = Some(Ask::Archive(f, pw, again, None, must));
+                        self.show_ask(Ask::Archive(f, pw, again, None, must));
                     }
                     if quiet(ui, t, "Open a .zip…", !running).clicked()
                         && let Some(zip) = rfd::FileDialog::new()
@@ -500,7 +500,7 @@ impl App {
                     {
                         match library::archive_has_password(&zip) {
                             Ok(true) => {
-                                self.ask = Some(Ask::OpenArchive(zip, Default::default(), None))
+                                self.show_ask(Ask::OpenArchive(zip, Default::default(), None))
                             }
                             Ok(false) => self.open_zip(zip, None),
                             Err(e) => self.tool_msg = Some(("zip", Err(e))),
@@ -563,9 +563,10 @@ impl App {
                             say("Checking the files on the phone…".into());
                             tools::Done::Matched(
                                 serial.clone(),
+                                f.clone(),
                                 tools::chosen_on_phone(&f, &chosen).and_then(|wanted| {
                                     let device = phone::AdbDevice::new(serial.as_str());
-                                    tools::match_on_phone(&device, &wanted)
+                                    tools::match_on_phone(&device, &f, &wanted)
                                 }),
                             )
                         });
@@ -852,7 +853,7 @@ impl App {
                 ),
                 format!("Delete {}", files(list.len())),
             ),
-            Confirm::Phone(_, list, left) => {
+            Confirm::Phone(_, _, list, left) => {
                 let mut body = format!(
                     "This frees {} on the phone. Their copies in the backup are exactly the same and stay on this computer. Deleted files cannot be brought back on the phone except by restoring them.",
                     size(list.iter().map(|(_, n, _, _)| n).sum())
@@ -890,12 +891,12 @@ impl App {
                     Err("Another phone was connected, so nothing was deleted. Unplug the other phones and try again.".into()),
                 ));
             }
-            Some(Confirm::Phone(serial, list, _)) if yes => {
+            Some(Confirm::Phone(serial, folder, list, _)) if yes => {
                 self.free_pick = None;
                 self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
                     let device = phone::AdbDevice::new(serial);
-                    tools::Done::Text(tools::delete_from_phone(&device, &list))
+                    tools::Done::Text(tools::delete_from_phone(&device, &folder, &list))
                 });
             }
             _ => {}

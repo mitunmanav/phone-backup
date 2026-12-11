@@ -48,6 +48,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Shown while a restore changes the phone. singleTask, so "done" reaches the one on screen. -->
+        <activity
+            android:name=".NoticeActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask" />
+
         <receiver
             android:name=".SmsReceiver"
             android:exported="true"

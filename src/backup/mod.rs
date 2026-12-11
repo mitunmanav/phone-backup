@@ -9,9 +9,10 @@ mod mtp;
 mod names;
 mod pull;
 mod report;
+pub(crate) mod tag;
 
-pub(crate) use adb::PIECES;
-pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, read_sizes, too_long};
+pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, pull_one, read_sizes, too_long};
+pub(crate) use adb::{PIECES, app_folder_denied};
 pub(crate) use checksums::inside;
 pub(crate) use checksums::load_sum_file;
 pub use checksums::{
@@ -21,11 +22,12 @@ pub use checksums::{
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
-pub use mtp::mtp_backup;
+pub use mtp::{mtp_backup, mtp_folders};
 pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
+pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use {
@@ -37,14 +39,27 @@ use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// What a backup did with one kind of personal data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// Read from the phone and saved on this computer.
+    Saved,
+    /// Picture messages saved, but some of their pictures were not.
+    Partly,
+    /// The phone did not allow reading it.
+    Refused,
+    /// Read from the phone, but this computer could not save it.
+    NotSaved,
+}
+
 pub struct Summary {
     pub name: String,
     pub root: PathBuf,
     pub files: usize,
     pub copied: usize,
     pub errors: Vec<String>,
-    /// (what, saved?) for contacts, call history, messages and the calendar. Empty for MTP.
-    pub data: Vec<(&'static str, bool)>,
+    /// What became of contacts, call history, messages and the calendar. Empty for MTP.
+    pub data: Vec<(&'static str, Kept)>,
     /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
     pub notes: Vec<String>,
     /// What went wrong besides the copies, one sentence each: a list the backup could not save,
@@ -72,6 +87,9 @@ pub struct Pick {
     pub kinds: [bool; 5],
     /// Files bigger than this many bytes are skipped.
     pub max_size: Option<u64>,
+    /// Backup only: single files picked by hand, as paths inside the phone's storage. When any
+    /// are picked, only they are copied, whatever the folders, types and size say.
+    pub only: BTreeSet<String>,
     /// Backup only: a file whose size and time are unchanged is still compared by contents, and
     /// copied when they differ. Off by default, as it reads every file again.
     pub check_contents: bool,
@@ -97,6 +115,7 @@ impl Default for Pick {
             folders: BTreeSet::new(),
             kinds: [true; 5],
             max_size: None,
+            only: BTreeSet::new(),
             check_contents: false,
             personal: [true; 4],
             space_unknown_ok: false,
@@ -109,11 +128,19 @@ impl Default for Pick {
 impl Pick {
     /// True when the file at `rel` (its path inside the phone's storage) is to be copied.
     pub fn wants(&self, rel: &str, size: u64) -> bool {
+        if !self.only.is_empty() {
+            return self.only.contains(rel);
+        }
         self.kinds[kind(rel)] && self.max_size.is_none_or(|m| size <= m) && self.in_folders(rel)
     }
 
     /// The folder, type and size choices in words, or "" when they copy everything.
     pub fn limits(&self) -> String {
+        match self.only.len() {
+            0 => {}
+            1 => return "Only 1 picked file.".into(),
+            n => return format!("Only {n} picked files."),
+        }
         let and = |items: Vec<String>| match items.split_last() {
             Some((last, [])) => last.clone(),
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
@@ -229,6 +256,8 @@ pub(crate) fn is_junk(path: &str) -> bool {
         || path.contains("/.cache/")
         || (path.contains("/Android/data/") && path.contains("/cache/"))
         || (path.contains("/WhatsApp/Media/") && path.contains("/WhatsApp Stickers/"))
+        // Phone Backup's own ID file, which a restore must never put on another phone.
+        || path.ends_with(&format!("/{}", tag::ON_PHONE))
 }
 
 #[cfg(test)]
@@ -246,6 +275,19 @@ mod tests {
     }
 
     #[test]
+    fn picked_files_alone_are_wanted_whatever_the_other_choices() {
+        let mut pick = Pick {
+            kinds: [false; 5],
+            folders: ["Music".to_string()].into(),
+            ..Pick::default()
+        };
+        pick.only = ["DCIM/a.jpg".to_string(), "b.txt".to_string()].into();
+        assert!(pick.wants("DCIM/a.jpg", 1) && pick.wants("b.txt", 1));
+        assert!(!pick.wants("DCIM/c.jpg", 1) && !pick.wants("Music/a.jpg", 1));
+        assert_eq!(pick.limits(), "Only 2 picked files.");
+    }
+
+    #[test]
     fn skips_junk() {
         assert!(is_junk("/sdcard/DCIM/.thumbnails/1.jpg"));
         assert!(is_junk("/sdcard/Android/data/com.x/cache/a"));
@@ -254,7 +296,8 @@ mod tests {
         assert!(is_junk("/sdcard/Movies/.cache/x.bin"));
         let wa = "/sdcard/Android/media/com.whatsapp/WhatsApp/Media";
         assert!(is_junk(&format!("{wa}/WhatsApp Stickers/s.webp")));
-        assert!(!is_junk(&format!("{wa}/WhatsApp Images/IMG-2.jpg")));
+        assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
+        assert!(is_junk("/storage/emulated/0/.phone-backup-id"));
         assert!(!is_junk("/sdcard/Documents/Sent/letter.pdf"));
         assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
     }

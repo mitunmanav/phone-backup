@@ -198,20 +198,23 @@ pub fn runs(root: &Path) -> Vec<Run> {
 /// As [`runs`], but Err when the backup's history folder is there and cannot be read: then
 /// every older version would look gone, and a restore or a tidy-up must not act on that.
 pub(crate) fn try_runs(root: &Path) -> Result<Vec<Run>, String> {
-    let history = root.join(HISTORY);
-    let unreadable = |e: std::io::Error| {
+    read_runs(root).map_err(|e| {
         format!(
             "The older versions of this backup could not be read ({e}). Check the drive, then try again."
         )
-    };
-    let entries = match fs::read_dir(&history) {
+    })
+}
+
+/// [`try_runs`], with the error as the drive gave it.
+fn read_runs(root: &Path) -> std::io::Result<Vec<Run>> {
+    let entries = match fs::read_dir(root.join(HISTORY)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        found => found.map_err(unreadable)?,
+        found => found?,
     };
     let mut runs = Vec::new();
     for e in entries {
-        let e = e.map_err(unreadable)?;
-        if e.file_type().map_err(unreadable)?.is_dir() {
+        let e = e?;
+        if e.file_type()?.is_dir() {
             runs.push(read_run(
                 e.file_name().to_string_lossy().into_owned(),
                 &e.path(),
@@ -490,6 +493,17 @@ pub fn rename_in_runs(
 /// the run's log.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 
+/// The details of the file at `path`, or None when there is no file there. Any other error is
+/// returned: a file whose details cannot be read is never taken for a missing one, or it would
+/// be replaced with no copy kept.
+fn existing(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Records one run while it happens. Each copy kept and each file added goes into the run's
 /// log on the drive as it happens; `run.json` is saved soon after the first change, then at
 /// most every [`SAVE_EVERY`], and once more when the run ends, so a stopped, failed, crashed or
@@ -517,7 +531,9 @@ pub struct Recorder {
 
 impl Recorder {
     /// Starts recording a run. Err when the backup's checksums cannot be read: the copies the
-    /// run moves aside would be kept without their sums, and could never be checked.
+    /// run moves aside would be kept without their sums, and could never be checked. Err too
+    /// when its older versions cannot be listed: the run would be numbered 1 again and sort
+    /// before the runs it follows.
     pub(crate) fn start(root: &Path, how: &str) -> std::io::Result<Recorder> {
         let when = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -534,7 +550,7 @@ impl Recorder {
     }
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
-        let seq = runs(root).iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        let seq = read_runs(root)?.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
         Ok(Recorder {
             root: root.to_path_buf(),
             dir: root.join(HISTORY).join(&name),
@@ -596,14 +612,32 @@ impl Recorder {
     pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
         let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
-            return match fs::metadata(path) {
-                Ok(_) => fs::remove_file(path),
-                Err(_) => Ok(()),
+            return match existing(path)? {
+                Some(_) => fs::remove_file(path),
+                None => Ok(()),
             };
         };
         self.log_replaced(&kept);
         fs::rename(path, &to)?;
         self.note_replaced(kept);
+        Ok(())
+    }
+
+    /// Puts the copy this run kept of `path` back in its place, over whatever is there now,
+    /// when what was to take its place could not: the latest folder holds it again, and the
+    /// run no longer lists it. Nothing to do when this run kept no copy of `path`.
+    pub(crate) fn put_back(&self, path: &Path) -> std::io::Result<()> {
+        let key = rel(&self.root, path);
+        if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
+            return Ok(());
+        }
+        fs::rename(self.dir.join(&key), path)?;
+        let mut run = self.run.borrow_mut();
+        run.replaced.retain(|r| r.path != key);
+        // Saved now, so a record saved earlier never names a copy that is no longer there.
+        if let Err(e) = self.save(&run) {
+            self.failed_with(&e);
+        }
         Ok(())
     }
 
@@ -614,7 +648,7 @@ impl Recorder {
         &self,
         path: &Path,
     ) -> std::io::Result<Option<(Replaced, PathBuf, fs::Metadata)>> {
-        let Ok(meta) = fs::metadata(path) else {
+        let Some(meta) = existing(path)? else {
             return Ok(None);
         };
         let key = rel(&self.root, path);
@@ -622,7 +656,7 @@ impl Recorder {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        if to.exists() {
+        if to.try_exists()? {
             return Ok(None);
         }
         let kept = Replaced {
@@ -886,8 +920,9 @@ fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
 
 /// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
 /// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
-/// Age never removes the newest run, and nothing goes by age while the clock reads earlier
-/// than the newest run's start: the clock is then wrong, and ages read from it would be too.
+/// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
+/// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
+/// ages read from it would be too.
 pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -906,10 +941,16 @@ fn prune_at(
     let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
     let by_age = months.filter(|_| now >= newest);
     let mut gone = 0;
+    // Runs go by age oldest first, only up to the first one that is not old: a middle run that
+    // only looks old (the clock was wrong when it ran) stays, or an older version would show a
+    // later copy.
+    let mut all_old = true;
     for (i, run) in runs.iter().enumerate() {
         let is_newest = i + 1 == runs.len();
-        let old = !is_newest && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
-        if i < too_many || old {
+        all_old = all_old
+            && !is_newest
+            && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
+        if i < too_many || all_old {
             let dir = root.join(HISTORY).join(&run.name);
             remove_run_folder(&dir)
                 .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
@@ -1308,6 +1349,18 @@ mod tests {
         assert!(!runs(root)[1].finished);
     }
 
+    /// A run numbered 1 again would sort before the runs it follows, and a restore would take
+    /// their copies for the latest.
+    #[test]
+    fn a_run_does_not_start_when_the_older_versions_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A file where the folder of older versions should be: listing it fails.
+        fs::write(root.join(HISTORY), "").unwrap();
+
+        assert!(Recorder::start(root, "test").is_err());
+    }
+
     #[test]
     fn a_run_killed_before_its_save_still_links_its_old_copies() {
         let dir = tempfile::tempdir().unwrap();
@@ -1552,6 +1605,27 @@ mod tests {
         assert_eq!(prune_at(root, None, Some(1), 300 * day), Ok(0));
         assert_eq!(prune_at(root, None, Some(1), 501 * day), Ok(2));
         assert_eq!(names(root), ["r3"]);
+    }
+
+    /// A middle run that looks old (the clock was wrong when it ran) stays while an older run
+    /// does not look old: deleting it would make the older version show the wrong copy.
+    #[test]
+    fn pruning_by_age_never_removes_a_middle_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = 86_400;
+        backup(root, "r1", 290 * day, &[("files/a.txt", "one")]);
+        backup(root, "r2", 0, &[("files/a.txt", "two")]);
+        backup(root, "r3", 300 * day, &[("files/a.txt", "three")]);
+
+        assert_eq!(prune_at(root, None, Some(1), 301 * day), Ok(0));
+        assert_eq!(names(root), ["r1", "r2", "r3"]);
+        let text = fs::read_to_string(
+            file_as_of(root, Some("r1"), "files/a.txt")
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(text.unwrap(), "one");
     }
 
     #[test]
@@ -1875,6 +1949,54 @@ mod tests {
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"
         );
+    }
+
+    #[test]
+    fn a_copy_put_back_is_latest_again_and_no_longer_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(
+            root,
+            "r1",
+            1,
+            &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+        );
+        let (a, b) = (root.join("files/a.txt"), root.join("files/b.txt"));
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.move_old(&a).unwrap();
+        rec.keep_old(&b).unwrap();
+        replace(&b, "new");
+        rec.put_back(&a).unwrap();
+        rec.put_back(&b).unwrap();
+        // A file this run kept no copy of is left as it is.
+        rec.put_back(&root.join("files/c.txt")).unwrap();
+        rec.finish();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
+        assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
+    }
+
+    /// A file whose details cannot be read is not taken for a missing one: keeping or moving it
+    /// fails, so nothing replaces it with no copy kept. (A name Windows refuses gives an error
+    /// other than "not found".)
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let unreadable = root.join("files/a*.txt");
+        assert_ne!(
+            fs::metadata(&unreadable).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let rec = Recorder::named(root, "r2", 2);
+        assert!(rec.keep_old(&unreadable).is_err());
+        assert!(rec.move_old(&unreadable).is_err());
+        rec.finish();
     }
 
     mod big {

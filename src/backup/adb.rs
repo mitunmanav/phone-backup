@@ -1,16 +1,20 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, rel,
-    save_renamed, unhashed, update_sums_with, write_sums,
+    CHECKSUMS, Hasher, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums, rel,
+    renamed_damage_note, save_renamed, unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
-use crate::backup::local::{Disk, OLD_PULLING, PULLING, backup_sum, contents_differ, phone_sums};
+use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
+use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
-use crate::backup::pull::pull;
+use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
-use crate::backup::{Pick, Summary, is_junk, kind};
-use crate::disk::{free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole};
+use crate::backup::tag::PHONE_TAG;
+use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
+use crate::disk::{
+    fits, free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole,
+};
 use crate::job::{LOCKED, Msg, STOPPED, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
@@ -19,7 +23,7 @@ use crate::phone::{
 };
 use crate::store::plain_path;
 use crate::words::size;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,22 +68,23 @@ struct Listing {
 const NAMES: &str = "__pb_names_start";
 const NAMES_END: &str = "__pb_names_end";
 
-/// Lists every file under `root` with its size and time, then the exit code, then the names
-/// that hold a line break (LF or CR), which split their line of the listing. Errors go into
-/// the listing too, so a folder that could not be read is seen. Android 6's `find` runs nothing
-/// for `-exec ... +`, so a phone whose `find` does not pass a test file that way runs `stat`
-/// once per file instead.
+/// Lists every file under `root` with its size and time, then the exit code, then the files
+/// whose path holds a line break (LF or CR), in their own name or a folder's, which split their
+/// line of the listing. Errors go into the listing too, so a folder that could not be read is
+/// seen. Android 6's `find` runs nothing for `-exec ... +`, so a phone whose `find` does not
+/// pass a test file that way runs `stat` once per file instead.
 fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -name "*$nl*" -o -name "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
 
 /// What `listing_command` printed, split into the listing and the names with a line break, the
 /// lines those names made taken out of the listing; None when it was cut short.
 fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
-    let (listed, rest) = out.split_once(NAMES)?;
+    // The marker comes after the listing, whose file names may hold its text too.
+    let (listed, rest) = out.rsplit_once(NAMES)?;
     let (names, _) = rest.rsplit_once(NAMES_END)?;
     let names = names
         .strip_prefix("\r\n")
@@ -141,7 +146,7 @@ fn parse_listing(out: &str) -> Option<Listing> {
 }
 
 /// The line for a phone file whose name has a line break, shown as ⏎.
-fn not_backed_up(name: &str) -> String {
+pub(crate) fn not_backed_up(name: &str) -> String {
     let shown = name.replace("\r\n", "⏎").replace(['\n', '\r'], "⏎");
     format!(
         "{shown} was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
@@ -150,7 +155,7 @@ fn not_backed_up(name: &str) -> String {
 
 /// True for a "Permission denied" line of `find` or `stat` about an app's private folder
 /// (`Android/data`, `Android/obb` or a folder inside them), which Android keeps shut on purpose.
-fn app_folder_denied(line: &str) -> bool {
+pub(crate) fn app_folder_denied(line: &str) -> bool {
     let Some(said) = line.strip_suffix(": Permission denied") else {
         return false;
     };
@@ -166,6 +171,13 @@ fn app_folder_denied(line: &str) -> bool {
         .any(|w| w[0] == "android" && (w[1] == "data" || w[1] == "obb"))
 }
 
+/// The path inside the storage `remote_root` of `path`, as the listing gave it; None for a path
+/// outside it. A doubled `/`, as some phones' `find` print, is not part of the path.
+fn under<'a>(path: &'a str, remote_root: &str) -> Option<&'a str> {
+    let rel = path.strip_prefix(remote_root)?.strip_prefix('/')?;
+    Some(rel.trim_start_matches('/'))
+}
+
 /// The files under `remote_root`, or None when the phone did not finish the list.
 fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
     parse_listing(
@@ -176,28 +188,51 @@ fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
 }
 
 /// Lists every installed app's installer files as `size mtime package path`, then the end line.
-/// A failed package list says so, as an empty one would also mean "no apps".
-const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do for a in $(pm path $p | cut -d: -f2); do stat -c "%s %Y $p %n" $a; done; done; echo __pb_end=0"#;
+/// A failed package list says so, as an empty one would also mean "no apps". An app whose
+/// installers could not all be listed is named after `APP_FAILED`.
+const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do paths=$(pm path $p) || { echo __pb_app_failed $p; continue; }; for a in $(echo "$paths" | cut -d: -f2); do stat -c "%s %Y $p %n" $a || echo __pb_app_failed $p; done; done; echo __pb_end=0"#;
+
+/// The start of the line `APPS` prints for an app whose `pm path` or `stat` failed.
+const APP_FAILED: &str = "__pb_app_failed ";
 
 /// One app installer file: (size, mtime, package, path on the phone).
 type Apk = (u64, i64, String, String);
 
-/// Reads what `APPS` printed; None when the package list failed or was cut short.
-fn parse_apps(out: &str) -> Option<Vec<Apk>> {
+/// Reads what `APPS` printed: the installers, and the apps whose installers could not all be
+/// listed, which have none in the list. None when the package list failed or was cut short.
+fn parse_apps(out: &str) -> Option<(Vec<Apk>, BTreeSet<String>)> {
     let mut apks = Vec::new();
+    let mut failed = BTreeSet::new();
     let mut ended = false;
     for line in out.lines().map(|l| l.trim_end_matches('\r')) {
         if line == "__pb_failed" {
             return None;
         }
         ended |= line.starts_with(END);
-        if let Some((size, mtime, rest)) = parse_stat(line)
+        if let Some(pkg) = line.strip_prefix(APP_FAILED) {
+            failed.insert(pkg.trim().to_string());
+        } else if let Some((size, mtime, rest)) = parse_stat(line)
             && let Some((pkg, path)) = rest.trim().split_once(' ')
         {
             apks.push((size, mtime, pkg.to_string(), path.to_string()));
         }
     }
-    ended.then_some(apks)
+    // A part of an app's set alone would make the backup hold old and new pieces mixed.
+    apks.retain(|a| !failed.contains(&a.2));
+    ended.then_some((apks, failed))
+}
+
+/// The problem line for apps whose installers the phone could not all list.
+fn apps_unlisted(failed: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = failed.iter().map(String::as_str).collect();
+    let (what, it) = match names.len() {
+        1 => ("this app", "it keeps its copy"),
+        _ => ("these apps", "they keep their copies"),
+    };
+    format!(
+        "The phone did not list every installer file of {what}, so {it} from the last backup: {}.",
+        names.join(", ")
+    )
 }
 
 /// For the fuzz targets in fuzz/: reads any text as a phone's file listing.
@@ -258,16 +293,83 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
         return Err(NOT_MEASURED.into());
     }
     for (remote_root, _) in found {
-        let prefix = format!("{remote_root}/");
         let list = parse_listing(&ask(&listing_command(&remote_root))).ok_or(NOT_MEASURED)?;
         files.extend(
             list.rows.into_iter().filter_map(|(size, _, path)| {
-                Some((path.strip_prefix(&prefix)?.to_string(), size))
+                Some((under(&path, &remote_root)?.to_string(), size))
             }),
         );
     }
     let apps = parse_apps(&ask(APPS)).ok_or(NOT_MEASURED)?;
-    Ok((files, apps.iter().map(|a| a.0).sum()))
+    Ok((files, apps.0.iter().map(|a| a.0).sum()))
+}
+
+const NOT_PULLED: &str =
+    "The phone did not send the file. Keep the phone plugged in and unlocked, then try again.";
+
+/// Copies one file of the phone's, as `read_sizes` named it (a path inside its storage), to the
+/// file `to`: from the phone's own storage, or else from the SD card that has it. Turning `stop`
+/// true ends the copy and removes what came. Err in words for the user, or `STOPPED`.
+pub fn pull_one(
+    serial: &str,
+    rel: &str,
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let ask = |cmd: &str| {
+        logged_for(
+            adb().args(["-s", serial, "shell", cmd]),
+            Duration::from_secs(60),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+    };
+    let (roots, _) = storages(&ask);
+    let remotes: Vec<String> = roots
+        .into_iter()
+        .map(|(root, _)| format!("{root}/{rel}"))
+        .collect();
+    pull_from_first(&remotes, to, stop, |remote| {
+        adb()
+            .args(["-s", serial, "pull", "-a", remote])
+            .arg(to)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    })
+}
+
+/// Runs the copy `start` makes of each of `remotes` in turn until one brings the file `to`,
+/// watching `stop` meanwhile.
+fn pull_from_first(
+    remotes: &[String],
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    start: impl Fn(&str) -> std::io::Result<std::process::Child>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    for remote in remotes {
+        let mut copy = start(remote).map_err(|e| format!("adb could not start: {e}"))?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                let _ = copy.kill();
+                let _ = copy.wait();
+                let _ = fs::remove_file(to);
+                return Err(STOPPED.into());
+            }
+            match copy.try_wait() {
+                Ok(Some(ended)) if ended.success() && to.is_file() => return Ok(()),
+                // Not on this storage: a part copied is not kept, and the next one is tried.
+                Ok(Some(_)) => {
+                    let _ = fs::remove_file(to);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Err(NOT_PULLED.into())
 }
 
 /// `path` (with `/`) inside `root`, built part by part so it is spelled the way a folder
@@ -287,41 +389,12 @@ pub const PHONE_ID: &str = "phone-id.txt";
 
 /// The name of the phone's backup folder: model and serial number. Over Wi-Fi the adb serial is
 /// an address that changes, so it never stands in for the phone's own serial number.
-fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
+pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
     let id = phone.id();
     if id == phone.serial() && is_wifi(phone.serial()) {
         return Err(NO_SERIAL.into());
     }
     Ok(safe_name(&format!("{model}_{id}")))
-}
-
-/// The backup folder in `dest` for the phone with Android ID `id`: `name` (see
-/// `backup_folder`), or `name_2`, `name_3`... when two phones give the same model and serial
-/// number, as some cheap phones do. The first of these that holds `id`, or no phone's ID yet,
-/// is the phone's; a folder from before IDs were saved goes to the first phone backed up into
-/// it. Without an ID the folder is `name`, as before.
-fn folder_for(dest: &Path, name: &str, id: Option<&str>) -> Result<PathBuf, String> {
-    let Some(id) = id else {
-        return Ok(dest.join(name));
-    };
-    for n in 1.. {
-        let dir = match n {
-            1 => dest.join(name),
-            n => dest.join(format!("{name}_{n}")),
-        };
-        match fs::read_to_string(dir.join(PHONE_ID)) {
-            Ok(held) if held.trim() == id => return Ok(dir),
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
-            Err(e) => {
-                return Err(format!(
-                    "Cannot read {PHONE_ID} in {}: {e}. Close any program using it, then press Try again.",
-                    dir.display()
-                ));
-            }
-        }
-    }
-    unreachable!("1.. never ends")
 }
 
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
@@ -373,7 +446,18 @@ pub fn adb_backup_run(
     let status = |s: String| report(Msg::Status(s));
     let name = backup_folder(phone, model)?;
     let android_id = phone.android_id();
-    let root = folder_for(dest, &name, android_id.as_deref())?;
+    let on_phone = phone
+        .tag()
+        .map_err(|e| phone.interrupted().map_or(e, String::from))?;
+    let chosen = tag::choose(
+        dest,
+        &name,
+        model,
+        on_phone.as_deref(),
+        android_id.as_deref(),
+        shared_serial(&phone.id()),
+    )?;
+    let root = chosen.root;
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -384,29 +468,43 @@ pub fn adb_backup_run(
             root.display()
         )
     };
+    // A folder no phone has marked yet: new, or from before phones were marked.
+    let unmarked = !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists();
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
-    let renamed_before = load_renamed(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (renamed_before, renamed_bad) =
+        load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
     let sums_before = sum_file.sums;
-    // Left by a backup that crashed, or by a test build that named it `.pulling`; only this
-    // app writes there.
-    for left in [PULLING, OLD_PULLING] {
-        let _ = fs::remove_dir_all(root.join(left));
-    }
+    // Left by a backup that crashed; only this app writes there.
+    remove_stale_pulling(&root);
     let stale = stale_staging_note(&remove_stale_staging(&root));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let rec = Recorder::start(&root, "USB or Wi-Fi").map_err(|e| cannot(CHECKSUMS, e))?;
+    let rec = Recorder::start(&root, "USB or Wi-Fi")
+        .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
+    if unmarked && root != dest.join(&name) {
+        notes.push(tag::another_phone(&name, &root));
+    }
     if let Some(id) = &android_id {
-        if !root.join(PHONE_ID).exists() && root != dest.join(&name) {
-            notes.push(format!(
-                "Another phone with the same model and serial number is backed up in {name}, so this phone has its own folder, {}. A phone reset to its factory settings also counts as another phone.",
-                root.file_name().unwrap_or_default().to_string_lossy()
-            ));
-        }
         mark(&root, id).map_err(|e| cannot(PHONE_ID, e))?;
+    }
+    // The folder takes the ID only once the phone holds it: an ID only the folder holds would
+    // keep the phone out of it.
+    let held = !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
+    if chosen.to_phone {
+        notes.push(
+            if held {
+                tag::SAVED_ON_PHONE
+            } else {
+                tag::NOT_ON_PHONE
+            }
+            .into(),
+        );
+    }
+    if held {
+        tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
     let disk = Disk::read(&root);
     let saved = disk.plain_rels(&root);
@@ -464,6 +562,7 @@ pub fn adb_backup_run(
         mut problems,
     } = plan;
     problems.extend(damaged);
+    problems.extend(renamed_damage_note(renamed_bad));
     problems.extend(stale);
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.
     for j in &mut jobs {
@@ -478,21 +577,20 @@ pub fn adb_backup_run(
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let changed = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
-        changed_inside(phone, &root, &jobs, &disk, &sums_before)?
+        changed_inside(phone, &jobs, &disk)?
     } else {
         HashSet::new()
     };
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
     let needed: u64 = jobs.iter().map(|j| j.size).sum();
-    if let Some(free) = free_space(dest) {
-        // 200 MB spare so Windows itself is not left with a full disk.
-        if needed + 200_000_000 > free {
-            return Err(format!(
-                "Not enough space on this computer: the backup needs {} more, but only {} is free. Free up space or choose another folder.",
-                size(needed),
-                size(free)
-            ));
-        }
+    if let Some(free) = free_space(dest)
+        && !fits(needed, Some(free))
+    {
+        return Err(format!(
+            "Not enough space on this computer: the backup needs {} more, but only {} is free. Free up space or choose another folder.",
+            size(needed),
+            size(free)
+        ));
     }
     let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
     let copy = copy_files(
@@ -514,9 +612,10 @@ pub fn adb_backup_run(
     // An app update can drop a split installer; an old one left beside the new ones would make
     // the restore install a mix of versions. An app whose new pieces did not all arrive keeps
     // its older set whole instead.
-    for old in stale_apks(disk.files.keys(), &apps, &failed) {
-        let _ = rec.move_old(&old);
-    }
+    problems.extend(move_stale(
+        &rec,
+        &stale_apks(disk.files.keys(), &apps, &failed),
+    ));
     let mut lists = Vec::new();
     for (path, text) in piece_lists(&pieces, &failed) {
         match keep_data(&rec, &path, &text) {
@@ -601,14 +700,13 @@ pub fn adb_backup_run(
 
 /// The phone paths of the `jobs` the quick check would skip (same size and time) whose
 /// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
-/// compared with the backup's. A file the phone gave no sum for, or the backup has none for,
-/// counts as changed. Err when Stop was pressed or the phone went away meanwhile.
+/// compared with that of the copy on this computer. A file the phone gave no sum for, or whose
+/// copy cannot be read, counts as changed. Err when Stop was pressed or the phone went away
+/// meanwhile.
 fn changed_inside(
     phone: &dyn Device,
-    root: &Path,
     jobs: &[Job],
     disk: &Disk,
-    sums: &BTreeMap<String, String>,
 ) -> Result<HashSet<String>, String> {
     let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
     let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
@@ -621,14 +719,19 @@ fn changed_inside(
         return Err(why.into());
     }
     let on_phone = phone_sums(&out);
-    Ok(same
-        .into_iter()
-        .filter(|j| {
-            let backup = backup_sum(root, sums, &j.local);
-            contents_differ(on_phone.get(j.remote.as_str()).copied(), backup.as_deref())
-        })
-        .map(|j| j.remote.clone())
-        .collect())
+    let mut changed = HashSet::new();
+    for j in same {
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        let theirs = on_phone.get(j.remote.as_str()).copied();
+        // With no phone sum it is copied anyway, so its copy is not read.
+        let ours = theirs.and_then(|_| backup_sum(&j.local));
+        if contents_differ(theirs, ours.as_deref()) {
+            changed.insert(j.remote.clone());
+        }
+    }
+    Ok(changed)
 }
 
 /// Lists one storage of the phone and plans its picked files. Every listed file is named, picked
@@ -665,12 +768,17 @@ fn plan_storage(
     }
     plan.problems
         .extend(list.broken_names.iter().map(|n| not_backed_up(n)));
-    let prefix = format!("{remote_root}/");
     let mut rows = list.rows;
     // The same order on every run, so new clashes are numbered the same way.
     rows.sort_by(|a, b| a.2.cmp(&b.2));
+    // A file sorted before a folder that gets its name on Windows must not take that name.
+    for (_, _, path) in &rows {
+        if let Some(rel) = under(path, remote_root) {
+            names.hold_folders(&natural(top, rel));
+        }
+    }
     for (size, mtime, path) in rows {
-        let Some(rel) = path.strip_prefix(&prefix) else {
+        let Some(rel) = under(&path, remote_root) else {
             continue;
         };
         let local = names.claim(&path, &format!("{top}/{rel}"), &natural(top, rel));
@@ -686,8 +794,9 @@ fn plan_storage(
     Ok(())
 }
 
-/// Plans the app installers: each app's files go to `apps/<package>/`.
-fn plan_apps(root: &Path, mut apks: Vec<Apk>, plan: &mut Plan) {
+/// Plans the app installers: each app's files go to `apps/<package>/`. The apps that `failed`
+/// to list are left as they are, so the app list counts as whole only without them.
+fn plan_apps(root: &Path, (mut apks, failed): (Vec<Apk>, BTreeSet<String>), plan: &mut Plan) {
     apks.sort_by(|a, b| a.3.cmp(&b.3));
     let mut seen = HashSet::new();
     for (size, mtime, pkg, path) in apks {
@@ -707,7 +816,11 @@ fn plan_apps(root: &Path, mut apks: Vec<Apk>, plan: &mut Plan) {
             local,
         });
     }
-    plan.whole.push("apps".into());
+    if failed.is_empty() {
+        plan.whole.push("apps".into());
+    } else {
+        plan.problems.push(apps_unlisted(&failed));
+    }
 }
 
 /// Installers in the app folders of `listed` (folder to the names the phone listed, lower case)
@@ -732,6 +845,21 @@ fn stale_apks<'a>(
                     .is_some_and(|names| !names.contains(&name))
         })
         .cloned()
+        .collect()
+}
+
+/// Moves the `stale` installers into history; a problem line for each one that could not be.
+fn move_stale(rec: &Recorder, stale: &[PathBuf]) -> Vec<String> {
+    stale
+        .iter()
+        .filter_map(|old| {
+            rec.move_old(old).err().map(|e| {
+                format!(
+                    "An old piece of an app, {}, could not be moved into history ({e}), so a restore may install it with the newer pieces.",
+                    old.display()
+                )
+            })
+        })
         .collect()
 }
 
@@ -878,13 +1006,13 @@ fn copy_files(
         report(Msg::Tiles(done, total));
     };
     let new: HashSet<PathBuf> = tried.iter().filter(|p| !existed(p)).cloned().collect();
-    let keep = |old: &Path, replaced: bool| {
-        let kept = if replaced {
-            rec.keep_old(old)
-        } else {
-            rec.move_old(old)
-        };
-        kept.is_ok()
+    let keep = |old: &Path, how: Keep| {
+        match how {
+            Keep::Replaced => rec.keep_old(old),
+            Keep::Removed => rec.move_old(old),
+            Keep::PutBack => rec.put_back(old),
+        }
+        .is_ok()
     };
     // Each batch's record goes to the drive in one sync before any of its files takes its place.
     let ahead = |batch: &[&Job]| {
@@ -923,8 +1051,8 @@ fn copy_files(
 /// What the personal data step did.
 #[derive(Default)]
 struct Personal {
-    /// (what, saved?) for each kind of data.
-    saved: Vec<(&'static str, bool)>,
+    /// What became of each kind of data.
+    saved: Vec<(&'static str, Kept)>,
     notes: Vec<String>,
     /// Files written this time.
     written: Vec<PathBuf>,
@@ -964,15 +1092,17 @@ const QUERIES: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// The start of the last line [`ended`] prints: `0` follows when the phone printed no error.
+/// The start of the last line [`ended`] prints: `0` follows when the phone printed no error
+/// and the query ended well.
 const DATA_END: &str = "__pb_end=";
 
-/// `query`, ending with a line that says whether the phone printed an error. `content` ends
-/// well even when its provider fails partway, and its error text never reaches this computer,
-/// so the phone looks at that text itself.
+/// `query`, ending with a line that says whether the phone printed an error or the query
+/// failed. `content` ends well even when its provider fails partway, and its error text never
+/// reaches this computer, so the phone looks at that text, and at the query's exit code (not
+/// 0 when it was killed), itself.
 pub(crate) fn ended(query: &str) -> String {
     format!(
-        "{{ e=$( {{ {query}; }} 2>&1 >&3 ); }} 3>&1; echo; case \"$e\" in *Exception*|*Error*) echo {DATA_END}1;; *) echo {DATA_END}0;; esac"
+        "{{ e=$( {{ {query}; }} 2>&1 >&3 ); s=$?; }} 3>&1; echo; case \"$e\" in *Exception*|*Error*) echo {DATA_END}1;; *) echo {DATA_END}$s;; esac"
     )
 }
 
@@ -998,6 +1128,13 @@ fn save_personal(
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
+    // Installing the helper and asking for each list take a while: Stop is seen first.
+    if let Some(e) = phone.interrupted() {
+        return Personal {
+            stop: Some(e),
+            ..Personal::default()
+        };
+    }
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
     let (helper, why) = match phone.helper(&status) {
         Ok(helper) => (Some(helper), None),
@@ -1007,6 +1144,10 @@ fn save_personal(
     let dir = root.join("data");
     let mut out = Personal::default();
     for (label, file, query) in QUERIES {
+        if let Some(e) = phone.interrupted() {
+            out.stop = Some(e);
+            break;
+        }
         let said = phone.shell(&ended(query)).unwrap_or_default();
         // A list the phone broke off partway, or one cut short, must not replace the last full
         // copy: it is read as no answer.
@@ -1032,12 +1173,13 @@ fn save_personal(
         if ok && let Some(note) = helper::plain_note(label, fuller.plain) {
             out.notes.push(note);
         }
-        // Read from the phone and every file of it saved.
-        let mut saved = ok;
+        let mut kept = if ok { Kept::Saved } else { Kept::Refused };
         if ok {
             if file == "mms.txt" {
                 let att = mms_attachments(phone, &dir.join("mms"), rec, &text);
-                saved &= att.all_saved;
+                if !att.all_saved {
+                    kept = Kept::Partly;
+                }
                 out.written.extend(att.written);
                 out.held.extend(att.held);
                 if att.stop.is_some() {
@@ -1046,13 +1188,13 @@ fn save_personal(
                 }
             }
             if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), &mut out.written) {
-                saved = false;
+                kept = Kept::NotSaved;
                 out.notes.push(format!(
                     "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
                 ));
             }
         }
-        out.saved.push((label, saved));
+        out.saved.push((label, kept));
     }
     if helper.is_some() {
         status(helper::REMOVING);
@@ -1098,6 +1240,22 @@ mod tests {
     use super::*;
     use crate::backup::checksums::sha256;
     use crate::backup::pull::tests::{FakePhone, job};
+
+    #[test]
+    fn a_stop_before_personal_data_asks_the_phone_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Recorder::start(dir.path(), "test").unwrap();
+        let mut phone = FakePhone::new(&[]);
+        // Stopped already: one pull past the last one allowed.
+        phone.pulls_before_stop = 0;
+        phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let out = save_personal(&phone, dir.path(), &rec, &|_| {});
+
+        assert_eq!(out.stop, Some(STOPPED));
+        assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(out.written.is_empty());
+    }
 
     #[test]
     fn parses_stat_lines() {
@@ -1160,6 +1318,39 @@ mod tests {
         ];
         assert_eq!(batched, want);
         assert_eq!(one_by_one, want);
+    }
+
+    /// Runs the listing on this computer's shell for a folder whose name has a line break: the
+    /// files inside it are named as not backed up, and no part of their name becomes a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_folder_with_a_line_break_is_named_as_not_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("odd\nfolder")).unwrap();
+        fs::write(root.join("odd\nfolder/x.jpg"), "four").unwrap();
+        fs::write(root.join("a.jpg"), "four").unwrap();
+        let root = root.to_str().unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(listing_command(root))
+            .output()
+            .unwrap();
+
+        let list = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
+
+        assert_eq!(list.broken_names, [format!("{root}/odd\nfolder/x.jpg")]);
+        assert_eq!(
+            list.rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
+            [format!("{root}/a.jpg")]
+        );
+    }
+
+    #[test]
+    fn a_listed_path_with_a_doubled_slash_is_still_inside_its_storage() {
+        assert_eq!(under("/sdcard//DCIM/a.jpg", "/sdcard"), Some("DCIM/a.jpg"));
+        assert_eq!(under("/sdcard/DCIM/a.jpg", "/sdcard"), Some("DCIM/a.jpg"));
+        assert_eq!(under("/sdcard2/a.jpg", "/sdcard"), None);
     }
 
     #[test]
@@ -1241,6 +1432,75 @@ mod tests {
         }
     }
 
+    /// A Windows command standing in for one `adb pull`.
+    #[cfg(windows)]
+    fn cmd(line: &str) -> std::io::Result<std::process::Child> {
+        use std::os::windows::process::CommandExt;
+        // cmd reads its line itself: Rust's quoting of an argument would reach it as is.
+        std::process::Command::new("cmd")
+            .raw_arg(format!("/c {line}"))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_phone_file_comes_from_the_sd_card_when_the_phone_lacks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let remotes = [
+            "/sdcard/DCIM/clip.mp4".to_string(),
+            "/storage/AB/DCIM/clip.mp4".into(),
+        ];
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        let r = pull_from_first(&remotes, &to, &stop, |remote| {
+            if remote.starts_with("/sdcard") {
+                cmd("exit 1")
+            } else {
+                cmd(&format!("echo video> \"{}\"", to.display()))
+            }
+        });
+
+        assert_eq!(r, Ok(()));
+        assert!(to.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_phone_file_on_no_storage_is_said_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        // Half a file came, then the copy failed.
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+            cmd(&format!("echo half> \"{}\" & exit 1", to.display()))
+        });
+
+        assert_eq!(r, Err(NOT_PULLED.to_string()));
+        assert!(!to.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_ends_a_phone_copy_and_removes_what_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("clip.mp4");
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let started = std::time::Instant::now();
+
+        // A copy that would take half a minute.
+        let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, |_| {
+            fs::write(&to, "part").unwrap();
+            cmd("ping -n 30 127.0.0.1")
+        });
+
+        assert_eq!(r, Err(STOPPED.to_string()));
+        assert!(!to.exists());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn a_failed_storage_check_keeps_the_phone_and_says_so() {
         let (found, checked) = storages(&|_| String::new());
@@ -1277,6 +1537,25 @@ mod tests {
     }
 
     #[test]
+    fn a_file_named_like_the_listings_marker_is_listed() {
+        let out = printed(
+            "5 1700000000 /sdcard/__pb_names_start.txt\n7 1700000000 /sdcard/b.jpg\n__pb_end=0\n",
+            "",
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(
+            list.rows,
+            [
+                (5, 1_700_000_000, "/sdcard/__pb_names_start.txt".to_string()),
+                (7, 1_700_000_000, "/sdcard/b.jpg".to_string())
+            ]
+        );
+        assert!(list.complete && list.broken_names.is_empty());
+    }
+
+    #[test]
     fn parts_of_a_name_with_a_line_break_never_become_files() {
         let out = printed(
             "5 1700000000 /sdcard/a\n7 1700000000 /sdcard/a\n9 9 /sdcard/b\r\n__pb_end=0\n",
@@ -1292,7 +1571,7 @@ mod tests {
     #[test]
     fn reads_the_app_list() {
         let out = "100 1700000000 com.x /data/app/x/base.apk\n20 1700000000 com.x /data/app/x/split_a.apk\n__pb_end=0\n";
-        let apps = parse_apps(out).unwrap();
+        let (apps, failed) = parse_apps(out).unwrap();
         assert_eq!(apps.len(), 2);
         assert_eq!(
             apps[1],
@@ -1303,7 +1582,26 @@ mod tests {
                 "/data/app/x/split_a.apk".into()
             )
         );
-        assert_eq!(parse_apps("__pb_end=0\n"), Some(Vec::new()));
+        assert!(failed.is_empty());
+        assert_eq!(
+            parse_apps("__pb_end=0\n"),
+            Some((Vec::new(), BTreeSet::new()))
+        );
+    }
+
+    #[test]
+    fn an_app_with_a_piece_not_listed_is_left_out_whole() {
+        let out = "100 1700000000 com.x /data/app/x/base.apk\n__pb_app_failed com.x\r\n5 1700000000 com.y /data/app/y/base.apk\n__pb_end=0\n";
+
+        let (apps, failed) = parse_apps(out).unwrap();
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].2, "com.y");
+        assert_eq!(failed, BTreeSet::from(["com.x".to_string()]));
+        assert!(
+            apps_unlisted(&failed)
+                .ends_with("this app, so it keeps its copy from the last backup: com.x.")
+        );
     }
 
     #[test]
@@ -1313,55 +1611,6 @@ mod tests {
             parse_apps("100 1700000000 com.x /data/app/x/base.apk\n"),
             None
         );
-    }
-
-    #[test]
-    fn a_folder_made_for_another_phone_is_not_reused() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123_2"));
-    }
-
-    #[test]
-    fn a_folder_without_an_id_file_is_taken_over_and_marked() {
-        let dest = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dest.path().join("Note_0123/files")).unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", Some("aaaa")).unwrap();
-        mark(&root, "aaaa").unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123"));
-        assert_eq!(fs::read_to_string(root.join(PHONE_ID)).unwrap(), "aaaa\n");
-        assert_eq!(
-            folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap(),
-            dest.path().join("Note_0123_2")
-        );
-    }
-
-    #[test]
-    fn each_phone_finds_its_own_folder_again() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-        mark(&dest.path().join("Note_0123_2"), "bbbb").unwrap();
-
-        let found = ["aaaa", "bbbb", "cccc"]
-            .map(|id| folder_for(dest.path(), "Note_0123", Some(id)).unwrap());
-
-        let names = found.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
-        assert_eq!(names, ["Note_0123", "Note_0123_2", "Note_0123_3"]);
-    }
-
-    #[test]
-    fn a_phone_without_an_id_keeps_the_folder_named_after_it() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", None).unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123"));
     }
 
     #[test]
@@ -1383,6 +1632,36 @@ mod tests {
                 dir.join("split_old.apk.pbenc")
             ]
         );
+    }
+
+    /// An old piece that cannot be moved (another program holds it open) is named in a problem.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_piece_that_cannot_be_moved_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (held, free) = (
+            root.join("apps/com.x/split_a.apk"),
+            root.join("apps/com.x/split_b.apk"),
+        );
+        fs::create_dir_all(held.parent().unwrap()).unwrap();
+        fs::write(&held, "a").unwrap();
+        fs::write(&free, "b").unwrap();
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held)
+            .unwrap();
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let problems = move_stale(&rec, &[held.clone(), free.clone()]);
+        rec.finish();
+        drop(open);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("split_a.apk"), "{problems:?}");
+        assert!(!free.exists());
     }
 
     #[test]
@@ -1628,6 +1907,28 @@ mod tests {
         assert_eq!(complete(said), None);
     }
 
+    /// Runs the query line on this computer's shell, with `content` printing a row and then
+    /// ending with `code` and no error text, as when the phone kills it.
+    #[cfg(unix)]
+    #[test]
+    fn a_query_killed_with_no_error_text_is_not_saved() {
+        let run = |code: u8| {
+            let line = format!(
+                "content() {{ echo 'Row: 0 a=1'; return {code}; }}; {}",
+                ended("content query --uri content://sms")
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        assert_eq!(complete(&run(0)), Some("Row: 0 a=1\n"));
+        assert_eq!(complete(&run(137)), None);
+    }
+
     #[test]
     fn a_list_without_its_end_line_is_not_saved() {
         let said = "Row: 0 address=1, date=5, type=1, body=hi\nRow: 1 address=2, date=6, ";
@@ -1652,6 +1953,7 @@ mod tests {
     mod on_phone {
         use super::super::*;
         use crate::backup::checksums::verify;
+        use crate::backup::local::pulling;
         use crate::backup::report::REPORT;
         use crate::job::STOP;
         use crate::library::{file_as_of, runs};
@@ -1733,7 +2035,12 @@ mod tests {
                 "first: files {} copied {} errors {:?} data {:?}",
                 first.files, first.copied, first.errors, first.data
             );
-            assert!(first.notes.is_empty(), "{:?}", first.notes);
+            // Only the note that the ID file was saved, on a phone backed up for the first time.
+            assert!(
+                first.notes.iter().all(|n| n == tag::SAVED_ON_PHONE),
+                "{:?}",
+                first.notes
+            );
             assert!(first.problems.is_empty(), "{:?}", first.problems);
             let report = fs::read_to_string(first.root.join(REPORT)).unwrap();
             assert!(
@@ -1887,7 +2194,7 @@ mod tests {
                 fs::read_to_string(e2e.join("Docs/-dash.txt")).unwrap(),
                 "changed\n"
             );
-            assert!(!first.root.join(PULLING).exists());
+            assert!(!pulling(&first.root).exists());
             let msg = verify(&first.root, &quiet).unwrap();
             assert!(msg.starts_with("All "), "{msg}");
 

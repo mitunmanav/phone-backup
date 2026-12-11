@@ -256,14 +256,28 @@ fn update<T>(
     Ok(out)
 }
 
-/// True when a file under `root` is sealed. A backup whose password file went missing still
-/// has them, and a new password would not open them.
-fn has_sealed_files(root: &Path) -> bool {
+/// Refuses a new password when a file under the walked folder is sealed: a backup whose
+/// password file went missing still has them, and a new password would not open them. A folder
+/// that could not be read may hold one too, so it also refuses.
+fn no_sealed_files(walk: &crate::disk::Walk) -> Result<(), String> {
     let ending = format!(".{}", crypt::EXT);
-    crate::disk::walk(root, |_| false)
-        .files
+    if walk.files.iter().any(|f| f.rel.ends_with(&ending)) {
+        return Err(format!(
+            "This backup holds protected files, but its {LOCK} is gone, so a new password would not open them. Put {LOCK} back from a copy of the backup first."
+        ));
+    }
+    // A folder that is not there holds nothing.
+    if let Some((folder, e)) = walk
+        .errors
         .iter()
-        .any(|f| f.rel.ends_with(&ending))
+        .find(|(_, e)| e.kind() != std::io::ErrorKind::NotFound)
+    {
+        return Err(format!(
+            "Cannot read {}: {e}. It may hold protected files, so no password was set.",
+            folder.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Gives the backup a password: a new data key, wrapped by the password, saved in
@@ -274,11 +288,7 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
     if has_password(root) {
         return Err("This backup already has a password.".into());
     }
-    if has_sealed_files(root) {
-        return Err(format!(
-            "This backup holds protected files, but its {LOCK} is gone, so a new password would not open them. Put {LOCK} back from a copy of the backup first."
-        ));
-    }
+    no_sealed_files(&crate::disk::walk(root, |_| false))?;
     fs::create_dir_all(root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
     let (m, t, p) = settings();
     let salt: [u8; 16] = crypt::random();
@@ -556,6 +566,20 @@ mod tests {
         let err = set_password(root.path(), "pw", Scope::Data).unwrap_err();
         assert!(err.contains("is gone"), "{err}");
         assert!(!has_password(root.path()));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_refuses_a_new_password() {
+        let walk = |kind: std::io::ErrorKind| crate::disk::Walk {
+            errors: vec![("C:/backup/data".into(), kind.into())],
+            ..Default::default()
+        };
+
+        let err = no_sealed_files(&walk(std::io::ErrorKind::PermissionDenied)).unwrap_err();
+
+        assert!(err.contains("C:/backup/data"), "{err}");
+        // A folder that is not there holds nothing: a new backup has no folder yet.
+        assert_eq!(no_sealed_files(&walk(std::io::ErrorKind::NotFound)), Ok(()));
     }
 
     #[test]

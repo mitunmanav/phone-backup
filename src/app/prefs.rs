@@ -37,6 +37,51 @@ pub(crate) fn default_dest() -> PathBuf {
     base.join("Phone backups")
 }
 
+/// Names one per line, each ending its line, so {""} saves as a blank line, not as nothing. A
+/// line break or `\` in a name is written as `\n`, `\r` or `\\`, so a name cannot split in two.
+fn as_lines(names: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for name in names {
+        for c in name.chars() {
+            match c {
+                '\\' => out.push_str(r"\\"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                c => out.push(c),
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The names `as_lines` wrote. A `\` before any other letter is kept as it is, as names saved
+/// before line breaks were written this way read back unchanged.
+fn lines_of(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(|line| {
+            let mut name = String::new();
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                let escaped = match (c, chars.peek()) {
+                    ('\\', Some('\\')) => Some('\\'),
+                    ('\\', Some('n')) => Some('\n'),
+                    ('\\', Some('r')) => Some('\r'),
+                    _ => None,
+                };
+                match escaped {
+                    Some(e) => {
+                        chars.next();
+                        name.push(e);
+                    }
+                    None => name.push(c),
+                }
+            }
+            name
+        })
+        .collect()
+}
+
 impl Prefs {
     /// Reads the settings through `get`; anything missing or not usable gets its default.
     pub(crate) fn from_kv(get: impl Fn(&str) -> Option<String>, default_dest: PathBuf) -> Prefs {
@@ -63,7 +108,9 @@ impl Prefs {
             apps: on(1),
             data: on(2),
             // One per line; none: all folders. A blank line is "files in no folder".
-            folders: text("folders").lines().map(str::to_string).collect(),
+            folders: lines_of(&text("folders")),
+            // One per line; none: by folder, type and size.
+            only: lines_of(&text("only")),
             kinds: std::array::from_fn(|k| on(3 + k)),
             max_size: text("max_size").parse().ok(),
             check_contents: text("check_contents") == "1",
@@ -111,10 +158,8 @@ impl Prefs {
             ),
             // Each folder ends its line, so {""} (top-level files only) saves as a blank line,
             // not as nothing, which would load back as all folders.
-            (
-                "folders",
-                p.folders.iter().map(|f| format!("{f}\n")).collect(),
-            ),
+            ("folders", as_lines(&p.folders)),
+            ("only", as_lines(&p.only)),
             (
                 "max_size",
                 p.max_size.map(|m| m.to_string()).unwrap_or_default(),
@@ -159,9 +204,15 @@ mod tests {
                 files: true,
                 apps: false,
                 data: true,
-                folders: [String::new(), "DCIM".into()].into(),
+                folders: [String::new(), "DCIM".into(), "Two\nlines".into()].into(),
                 kinds: [true, false, true, false, true],
                 max_size: Some(4_000_000_000),
+                only: [
+                    "DCIM/a.jpg".into(),
+                    "Download/new\r\nline.txt".into(),
+                    r"odd\name\n.txt".into(),
+                ]
+                .into(),
                 check_contents: true,
                 check_before_restore: false,
                 check_after_restore: false,
@@ -178,6 +229,13 @@ mod tests {
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(read(&pairs) == saved);
+    }
+
+    #[test]
+    fn a_folder_saved_before_line_breaks_were_escaped_reads_back_the_same() {
+        let p = read(&[("folders", "DCIM\nmy\\stuff\n\n")]);
+        let want: BTreeSet<String> = ["DCIM".into(), r"my\stuff".into(), String::new()].into();
+        assert_eq!(p.pick.folders, want);
     }
 
     #[test]

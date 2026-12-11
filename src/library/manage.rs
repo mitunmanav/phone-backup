@@ -1,7 +1,7 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
+    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
     load_sum_file, load_sums, rel, sha256, sums_lost, unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
@@ -64,7 +64,7 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 8] = [
+const OWN_FILES: [&str; 9] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
@@ -73,6 +73,7 @@ const OWN_FILES: [&str; 8] = [
     LOCK,
     LOCK_COPY,
     PHONE_ID,
+    PHONE_TAG,
 ];
 
 /// One of the two backups being merged, with the sums it lists.
@@ -234,7 +235,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             sums: into_file.sums,
         },
     );
-    let (from_names, mut map) = (
+    let (from_names, map) = (
         load_renamed(from).map_err(read)?,
         load_renamed(into).map_err(read)?,
     );
@@ -243,11 +244,27 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let mut damaged_targets = 0;
     let mut kept_names = Vec::new();
     let mut targets = Vec::new();
-    // Copied files get sums whichever way the merge ends.
-    let sums = |targets: &[PathBuf]| update_sums(into, &[], targets, report);
+    // Copied files get sums, and their real phone names, whichever way the merge ends. Files
+    // that kept their name keep their real phone name too; " (2)" copies restore as named.
+    let end = |targets: &[PathBuf], kept_names: &[String]| {
+        let mut map = map.clone();
+        for (local, remote) in &from_names {
+            if kept_names.contains(local) {
+                map.entry(local.clone()).or_insert_with(|| remote.clone());
+            }
+        }
+        let names = write_whole(
+            &into.join(RENAMED),
+            map.iter()
+                .map(|(l, r)| format!("{l}\t{r}\n"))
+                .collect::<String>()
+                .as_bytes(),
+        );
+        (names, update_sums(into, &[], targets, report))
+    };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = sums(&targets);
+            let _ = end(&targets, &kept_names);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -291,7 +308,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = sums(&targets);
+            let _ = end(&targets, &kept_names);
             return Err(format!("Cannot write in {}: {e}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
@@ -300,7 +317,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         match copy {
             Ok(at) => targets.push(at),
             Err(e) => {
-                let _ = sums(&targets);
+                let _ = end(&targets, &kept_names);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
         }
@@ -314,20 +331,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    // Files that kept their name keep their real phone name too; " (2)" copies restore as named.
-    for (local, remote) in from_names {
-        if kept_names.contains(&local) {
-            map.entry(local).or_insert(remote);
-        }
-    }
-    let names = write_whole(
-        &into.join(RENAMED),
-        map.iter()
-            .map(|(l, r)| format!("{l}\t{r}\n"))
-            .collect::<String>()
-            .as_bytes(),
-    );
-    let sums = sums(&targets);
+    let (names, sums) = end(&targets, &kept_names);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),
@@ -424,6 +428,20 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_leaves_each_backup_its_own_phone_id() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Old_A"), root.path().join("New_B"));
+        put(&a, &[("files/a.jpg", "a"), (PHONE_TAG, "aaaa\nOld\n")]);
+        put(&b, &[("files/b.jpg", "b")]);
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/a.jpg").exists());
+        assert!(!b.join(PHONE_TAG).exists());
+        assert!(!b.join("phone-tag (2).txt").exists());
+    }
+
+    #[test]
     fn merges_backups_without_overwriting() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("Old_A"), root.path().join("New_B"));
@@ -492,6 +510,35 @@ mod tests {
             "hidden"
         );
         assert!(!b.join("files/.phone-backup-9-0.part").exists());
+    }
+
+    /// A merge that ends early (here a folder that cannot be made; Stop ends it the same way)
+    /// still lists the real phone names of the files copied so far.
+    #[test]
+    fn a_merge_that_ends_early_keeps_the_phone_names_of_what_it_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/DCIM/a_b.jpg", "renamed"),
+                ("files/z/y.jpg", "blocked"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+        // A file where the folder `files/z` must go.
+        put(&b, &[("files/z", "a file")]);
+
+        assert!(merge_backups(&a, &b, &|_| {}).is_err());
+
+        assert!(b.join("files/DCIM/a_b.jpg").exists());
+        assert_eq!(
+            load_renamed(&b)
+                .unwrap()
+                .get("files/DCIM/a_b.jpg")
+                .map(String::as_str),
+            Some("/sdcard/DCIM/a:b.jpg")
+        );
     }
 
     #[test]

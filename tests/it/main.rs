@@ -9,5 +9,6 @@ mod export;
 mod layout;
 mod library;
 mod password;
+mod phone;
 mod restore;
 mod tools;

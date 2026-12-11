@@ -547,6 +547,10 @@ impl Attachments {
         for chunk in files.chunks(100) {
             let _ = device.push(chunk, &format!("{inbox}/"));
         }
+        // The plain copies are on the phone now: gone before the next batch's are made.
+        if let Some(dir) = into {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         names.iter().map(|n| format!("{inbox}/{n}")).collect()
     }
 }

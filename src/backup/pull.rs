@@ -1,10 +1,10 @@
 //! Copying files from the phone into the backup without ever leaving half a file under a real
-//! name. Each file is pulled into the backup's staging folder (`PULLING`) first; only a whole
+//! name. Each file is pulled into the backup's staging folder (`pulling`) first; only a whole
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
 use crate::backup::adb::parse_stat;
-use crate::backup::local::{PULLING, system_time};
+use crate::backup::local::{pulling, system_time};
 use crate::disk::Staged;
 use crate::job::{Msg, STOPPED, hold};
 use crate::password::crypt;
@@ -36,6 +36,22 @@ pub(crate) const UNCHECKED: &str =
     "the phone did not say whether it changed while copying; it will be copied next time";
 const PIECE_FAILED: &str =
     "another piece of this app did not arrive, so the older pieces were kept together";
+const PIECE_PUT_BACK: &str =
+    "another piece of this app could not take its place, so the older pieces were put back";
+const PIECE_NOT_PUT_BACK: &str = "another piece of this app could not take its place, and this \
+     piece's older copy could not be put back: it is in this run's history";
+
+/// What [`pull`]'s `keep` does with an older copy in the backup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Keep {
+    /// Keeps it in history; a new copy is then renamed over it, so it stays in place until then.
+    Replaced,
+    /// Moves it out of the latest folder into history.
+    Removed,
+    /// Puts back the copy this run kept in history, when what was to take its place could not.
+    /// Nothing to do when the run kept none.
+    PutBack,
+}
 
 /// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
 /// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
@@ -44,10 +60,9 @@ const PIECE_FAILED: &str =
 /// asked again for each file's size and time, and a file that changed while it was copied is
 /// not kept.
 /// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
-/// so their record can be on the drive before the backup changes. `keep(old, replaced)` keeps
-/// an older copy in history: with `replaced` a new copy is then
-/// renamed over it, so it stays in place until then; otherwise it moves out of the latest
-/// folder. False leaves the old one and the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
+/// so their record can be on the drive before the backup changes. `keep(old, how)` keeps
+/// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
+/// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
 /// `.pbenc` path is sealed with `seal` as it takes its place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
@@ -56,12 +71,12 @@ pub(crate) fn pull(
     root: &Path,
     seal: Option<&crypt::Key>,
     ahead: &dyn Fn(&[&Job]),
-    keep: &dyn Fn(&Path, bool) -> bool,
+    keep: &dyn Fn(&Path, Keep) -> bool,
     report: &dyn Fn(Msg),
     each: &dyn Fn(&[Job]),
 ) -> Pulled {
     let total = jobs.len();
-    let tmp = root.join(PULLING);
+    let tmp = pulling(root);
     let mut out = Pulled::default();
     let mut done = 0;
     let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
@@ -103,10 +118,29 @@ pub(crate) fn pull(
             ahead(&ready.iter().map(|(job, _)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
+        // Each piece placed, and whether the backup had an older copy of it.
+        let mut placed = Vec::new();
         for (job, at) in ready {
+            let existed = fs::symlink_metadata(&job.local).is_ok();
             match take_place(at, job, seal, keep) {
-                Ok(()) => arrived.push(job.clone()),
+                Ok(()) => {
+                    arrived.push(job.clone());
+                    placed.push((job, existed));
+                }
                 Err(e) => out.errors.push(failure(job, &e)),
+            }
+        }
+        // A piece of an app that could not take its place: the pieces placed go back to their
+        // older copies, so the app is never left with old and new pieces mixed.
+        if unit.together && arrived.len() < unit.jobs.len() {
+            arrived.clear();
+            for (job, existed) in placed {
+                let why = if undo_place(job, existed, keep) {
+                    PIECE_PUT_BACK
+                } else {
+                    PIECE_NOT_PUT_BACK
+                };
+                out.errors.push(failure(job, why));
             }
         }
         each(&arrived);
@@ -307,13 +341,26 @@ fn arrived_whole(pulled: &Path, job: &Job) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes back a file [`take_place`] put in its job's place: its older copy comes back from
+/// history, or the file goes when the backup had none (`existed` false). False when that failed.
+fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> bool {
+    let local = if existed {
+        keep(&job.local, Keep::PutBack)
+    } else {
+        fs::remove_file(&job.local).is_ok()
+    };
+    // A sealed piece may have moved a plain copy aside too.
+    let plain = crate::store::plain_path(&job.local);
+    local && (plain == job.local || keep(&plain, Keep::PutBack))
+}
+
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
 /// that fails the new copy is dropped.
 fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
-    keep: &dyn Fn(&Path, bool) -> bool,
+    keep: &dyn Fn(&Path, Keep) -> bool,
 ) -> Result<(), String> {
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -325,19 +372,26 @@ fn take_place(
         let staged = staged?;
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
-        if !keep(&job.local, true) || !keep(&crate::store::plain_path(&job.local), false) {
+        let plain = crate::store::plain_path(&job.local);
+        if !keep(&job.local, Keep::Replaced) || !keep(&plain, Keep::Removed) {
             return Err("the older copy could not be moved into history".into());
         }
-        return staged.commit().map_err(|e| e.to_string());
+        // With no sealed copy in its place, the plain one comes back from history.
+        return staged
+            .commit()
+            .map_err(|e| match keep(&plain, Keep::PutBack) {
+                true => e.to_string(),
+                false => format!("{e}; the older copy is in this run's history"),
+            });
     }
-    // adb named the file, so it is staged in `PULLING` rather than beside its place; it is
+    // adb named the file, so it is staged in `pulling` rather than beside its place; it is
     // flushed to the drive before the rename, as `Staged::commit` does.
     fs::OpenOptions::new()
         .write(true)
         .open(pulled)
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
-    if !keep(&job.local, true) {
+    if !keep(&job.local, Keep::Replaced) {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
@@ -360,7 +414,9 @@ pub(crate) fn seal_into(
         crypt::encrypt(key, &mut r, &mut w)?;
         w.into_inner().map_err(|e| e.into_error())?;
     }
-    staged.file()?.set_modified(system_time(mtime))?;
+    if let Some(t) = system_time(mtime) {
+        staged.file()?.set_modified(t)?;
+    }
     Ok(staged)
 }
 
@@ -384,6 +440,8 @@ pub(crate) mod tests {
         pub(crate) why: &'static str,
         pub(crate) pulls: AtomicUsize,
         pub(crate) asked: Mutex<Vec<Vec<String>>>,
+        /// How many times `shell` was asked.
+        pub(crate) shells: AtomicUsize,
     }
 
     impl FakePhone {
@@ -398,6 +456,7 @@ pub(crate) mod tests {
                 why: STOPPED,
                 pulls: AtomicUsize::new(0),
                 asked: Mutex::new(Vec::new()),
+                shells: AtomicUsize::new(0),
             }
         }
 
@@ -416,6 +475,7 @@ pub(crate) mod tests {
         }
 
         fn shell(&self, _: &str) -> Result<String, String> {
+            self.shells.fetch_add(1, Ordering::Relaxed);
             Ok(String::new())
         }
 
@@ -518,7 +578,7 @@ pub(crate) mod tests {
         staged.commit().unwrap();
         assert_eq!(
             fs::metadata(&sealed).unwrap().modified().unwrap(),
-            system_time(1_700_000_000)
+            system_time(1_700_000_000).unwrap()
         );
         let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");
@@ -548,7 +608,7 @@ pub(crate) mod tests {
             fs::read_to_string(root.join("files/D/b_c.txt")).unwrap(),
             "bb"
         );
-        assert!(!root.join(PULLING).exists());
+        assert!(!pulling(root).exists());
     }
 
     #[test]
@@ -585,7 +645,7 @@ pub(crate) mod tests {
             job(root, "/sdcard/D/old.jpg", "files/D/old.jpg", 7),
         ];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path, _: bool| {
+        let keep = |p: &Path, _: Keep| {
             kept.borrow_mut().push(p.to_path_buf());
             true
         };
@@ -599,7 +659,7 @@ pub(crate) mod tests {
         );
         // Nothing went into history: the old copy was never replaced.
         assert!(kept.borrow().iter().all(|p| p.ends_with("first.jpg")));
-        assert!(!root.join(PULLING).exists());
+        assert!(!pulling(root).exists());
     }
 
     #[test]
@@ -752,7 +812,7 @@ pub(crate) mod tests {
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
         let kept = RefCell::new(Vec::new());
-        let keep = |p: &Path, _: bool| {
+        let keep = |p: &Path, _: Keep| {
             kept.borrow_mut().push(p.to_path_buf());
             let _ = fs::remove_file(p);
             true
@@ -774,6 +834,43 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["a.txt.pbenc"]);
+    }
+
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_puts_the_plain_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files/a.txt"), "old plain").unwrap();
+        // A folder where the sealed copy goes, so it cannot be renamed into place.
+        fs::create_dir_all(root.join("files/a.txt.pbenc")).unwrap();
+        let aside = root.join("aside");
+        let key = crypt::Key::random();
+        let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
+        let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6)];
+        let keep = |p: &Path, how: Keep| match how {
+            Keep::Replaced => true,
+            Keep::Removed => fs::rename(p, &aside).is_ok(),
+            Keep::PutBack => !aside.exists() || fs::rename(&aside, p).is_ok(),
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            Some(&key),
+            &|_| {},
+            &keep,
+            &quiet,
+            &|_| {},
+        );
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 1, "{:?}", got.errors);
+        assert_eq!(
+            fs::read_to_string(root.join("files/a.txt")).unwrap(),
+            "old plain"
+        );
     }
 
     #[test]
@@ -829,7 +926,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         // A leftover in place of the staging folder that cannot be removed as a folder.
-        fs::write(root.join(PULLING), "old").unwrap();
+        fs::write(pulling(root), "old").unwrap();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "new")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt", 3)];
 
@@ -863,7 +960,7 @@ pub(crate) mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let left = root.join(PULLING).join("one-0");
+        let left = pulling(root).join("one-0");
         fs::create_dir_all(left.parent().unwrap()).unwrap();
         fs::write(&left, "old").unwrap();
         let _held = fs::OpenOptions::new()
@@ -910,6 +1007,47 @@ pub(crate) mod tests {
         let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
         assert_eq!(read("apps/com.x/base.apk"), "old base");
         assert_eq!(read("apps/com.x/split.apk"), "old split");
+    }
+
+    #[test]
+    fn an_app_whose_piece_cannot_take_its_place_gets_its_old_pieces_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let aside = root.join("aside");
+        fs::create_dir_all(root.join("apps/com.x")).unwrap();
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(root.join("apps/com.x/base.apk"), "old base").unwrap();
+        fs::write(root.join("apps/com.x/split.apk"), "old split").unwrap();
+        let phone = FakePhone::new(&[
+            ("/data/app/com.x/base.apk", "new base"),
+            ("/data/app/com.x/extra.apk", "new extra"),
+            ("/data/app/com.x/split.apk", "new split"),
+        ]);
+        let jobs = vec![
+            job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 8),
+            job(root, "/data/app/com.x/extra.apk", "apps/com.x/extra.apk", 9),
+            job(root, "/data/app/com.x/split.apk", "apps/com.x/split.apk", 9),
+        ];
+        // History here is the folder `aside`; split.apk's older copy cannot be kept.
+        let keep = |p: &Path, how: Keep| {
+            let kept = aside.join(p.file_name().unwrap());
+            match how {
+                Keep::Replaced => {
+                    !p.ends_with("split.apk") && (!p.exists() || fs::copy(p, &kept).is_ok())
+                }
+                Keep::Removed => true,
+                Keep::PutBack => !kept.exists() || fs::rename(&kept, p).is_ok(),
+            }
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 3, "{:?}", got.errors);
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("apps/com.x/base.apk"), "old base");
+        assert_eq!(read("apps/com.x/split.apk"), "old split");
+        assert!(!root.join("apps/com.x/extra.apk").exists());
     }
 
     #[test]

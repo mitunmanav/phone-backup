@@ -28,14 +28,11 @@ pub fn is_packaged() -> bool {
 /// The folder this app may keep adb and scrcpy in, or None when no folder is known.
 pub fn tools_dir() -> Option<PathBuf> {
     let exe_dir = exe_dir();
-    let writable = exe_dir.as_deref().is_some_and(can_write_in);
+    let packaged = is_packaged();
+    // The Store version's own folder is never used, so there is no need to try writing there.
+    let writable = !packaged && exe_dir.as_deref().is_some_and(can_write_in);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    pick_tools_dir(
-        is_packaged(),
-        exe_dir.as_deref(),
-        writable,
-        local.as_deref(),
-    )
+    pick_tools_dir(packaged, exe_dir.as_deref(), writable, local.as_deref())
 }
 
 /// The folders to look for adb and scrcpy in, in order: beside this app (not for the Store
@@ -78,9 +75,17 @@ fn exe_dir() -> Option<PathBuf> {
 
 /// True when a small file can be made and removed in `dir`.
 fn can_write_in(dir: &Path) -> bool {
-    let probe = dir.join(format!(".phone-backup-write-test-{}", std::process::id()));
+    let probe = dir.join(probe_name());
     let made = OpenOptions::new().write(true).create_new(true).open(&probe);
     made.is_ok() && fs::remove_file(&probe).is_ok()
+}
+
+/// A file name no other check, in this app or another copy of it, uses at the same time.
+fn probe_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".phone-backup-write-test-{}-{n}", std::process::id())
 }
 
 #[cfg(test)]
@@ -92,6 +97,12 @@ mod tests {
 
     fn local_tools() -> PathBuf {
         Path::new(LOCAL).join("Phone Backup").join("tools")
+    }
+
+    #[test]
+    fn two_write_checks_never_share_a_file_name() {
+        // Two threads checking the same folder at once must not trip over each other's file.
+        assert_ne!(probe_name(), probe_name());
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
     }
     // adb started with mDNS off answers "ERROR: mdns daemon unavailable"; it would never see the phone.
     let check = logged_for(adb().args(["mdns", "check"]), QUICK);
-    if check.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("unavailable")) {
+    if check.is_ok_and(|o| mdns_off(&o)) {
         return Some(Err("adb on this computer cannot look for phones on the Wi-Fi. Pair with a code below instead.".into()));
     }
     // Only the wait for the scan can be stopped; once paired, the connect is seen through.
@@ -116,12 +116,21 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
     })
 }
 
+/// True when `adb mdns check` said it cannot look for phones; some adb versions say it on the
+/// error output.
+fn mdns_off(check: &std::process::Output) -> bool {
+    [&check.stdout, &check.stderr]
+        .iter()
+        .any(|o| String::from_utf8_lossy(o).contains("unavailable"))
+}
+
 /// The address of the first `adb mdns services` line for `service` whose name and address pass `want`.
 /// Lines hold a name, a service type and an address, like
 /// `phone-backup-abc _adb-tls-pairing._tcp 192.168.1.5:37145`, split by tabs.
 fn find_service(list: &str, service: &str, want: &dyn Fn(&str, &str) -> bool) -> Option<String> {
     list.lines().find_map(|line| {
-        let mut w = line.split_whitespace();
+        // A name may hold spaces; only tabs split the parts.
+        let mut w = line.split('\t').map(str::trim);
         let (name, kind, addr) = (w.next()?, w.next()?, w.next()?);
         (kind.starts_with(service) && want(name, addr)).then(|| addr.to_string())
     })
@@ -206,5 +215,28 @@ mod tests {
             find_service(list, "_adb-tls-pairing", &|n, _| n == "x"),
             None
         );
+    }
+
+    #[test]
+    fn a_phone_whose_network_name_has_a_space_is_found() {
+        let list = "List of discovered mdns services\n\
+            Ann's Pixel\t_adb-tls-connect._tcp\t192.168.1.5:41235\n";
+        let connect = find_service(list, "_adb-tls-connect", &|n, _| n == "Ann's Pixel");
+        assert_eq!(connect.as_deref(), Some("192.168.1.5:41235"));
+    }
+
+    #[test]
+    fn adb_that_cannot_look_on_the_wifi_is_heard_on_either_output() {
+        let said = |out: &str, err: &str| std::process::Output {
+            status: Default::default(),
+            stdout: out.into(),
+            stderr: err.into(),
+        };
+        assert!(mdns_off(&said("", "ERROR: mdns daemon unavailable\n")));
+        assert!(mdns_off(&said("ERROR: mdns daemon unavailable\n", "")));
+        assert!(!mdns_off(&said(
+            "mdns daemon version [Openscreen discovery 0.0.0]\n",
+            ""
+        )));
     }
 }

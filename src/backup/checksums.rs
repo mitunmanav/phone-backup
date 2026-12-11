@@ -1,7 +1,7 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{no_link_below, walk, write_whole};
+use crate::disk::{is_device_name, no_link_below, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
@@ -16,14 +16,38 @@ pub const RENAMED: &str = "renamed.txt";
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
 /// the list could not be read. A backup without one has none renamed.
 pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
-    Ok(read_or_empty(&root.join(RENAMED))?
-        .lines()
+    load_renamed_counted(root).map(|(map, _)| map)
+}
+
+/// [`load_renamed`], with how many lines could not be read: blank lines aside, those that are
+/// not a path inside the backup, a tab and a phone path.
+pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, String>, usize)> {
+    let text = read_or_empty(&root.join(RENAMED))?;
+    let mut map = BTreeMap::new();
+    let mut bad = 0;
+    for l in text.lines().map(|l| l.trim_end_matches('\r')) {
         // safe_name turns tabs into `_`, so the first tab always ends the local path.
-        .filter_map(|l| {
-            let (local, remote) = l.trim_end_matches('\r').split_once('\t')?;
-            inside(local).then(|| (local.to_string(), remote.to_string()))
-        })
-        .collect())
+        match l.split_once('\t') {
+            Some((local, remote)) if inside(local) => {
+                map.insert(local.to_string(), remote.to_string());
+            }
+            _ if l.is_empty() => {}
+            _ => bad += 1,
+        }
+    }
+    Ok((map, bad))
+}
+
+/// The problem note for `bad` lines of the list of renamed files that could not be read, or
+/// None.
+pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
+    (bad > 0).then(|| match bad {
+        1 => "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.".to_string(),
+        n => format!(
+            "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names.",
+            count(n)
+        ),
+    })
 }
 
 /// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
@@ -35,14 +59,15 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
     }
 }
 
-/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`.
+/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`, and no
+/// part Windows takes for a device, such as `CON`.
 pub(crate) fn inside(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', ':'])
         && path
             .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+            .all(|part| !part.is_empty() && part != "." && part != ".." && !is_device_name(part))
 }
 
 /// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
@@ -209,16 +234,18 @@ pub(crate) fn update_sums_with(
     ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
-    update_sums_by(root, fresh, known, ready, &sha256, report)
+    update_sums_by(root, fresh, known, ready, &sha256, &stopped, report)
 }
 
-/// `update_sums_with`, with `hash` making each new sum.
+/// `update_sums_with`, with `hash` making each new sum. Once `stop` is true, only `fresh` files
+/// are still hashed: they are on this computer already and would have no sum otherwise.
 fn update_sums_by(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     mut ready: HashMap<PathBuf, String>,
     hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
+    stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
     let file = load_sum_file(root)?;
@@ -252,18 +279,23 @@ fn update_sums_by(
         }
     }
     let mut said = usize::MAX;
+    let arrived: std::collections::HashSet<&PathBuf> = fresh.iter().collect();
     // None when Stop left the file unread, Err when it could not be read.
-    let hashed = par_map(&todo, |p| (!stopped()).then(|| hash(p)), &mut |n| {
-        // Many files: say how far it got, a few times a second at most.
-        if todo.len() > 100 && n / 100 != said / 100 {
-            said = n;
-            report(Msg::Status(format!(
-                "Saving checksums: {} of {}…",
-                count(n),
-                files(todo.len())
-            )));
-        }
-    });
+    let hashed = par_map(
+        &todo,
+        |p| (arrived.contains(p) || !stop()).then(|| hash(p)),
+        &mut |n| {
+            // Many files: say how far it got, a few times a second at most.
+            if todo.len() > 100 && n / 100 != said / 100 {
+                said = n;
+                report(Msg::Status(format!(
+                    "Saving checksums: {} of {}…",
+                    count(n),
+                    files(todo.len())
+                )));
+            }
+        },
+    );
     let mut unread = 0;
     for (p, sum) in todo.iter().zip(hashed) {
         match sum {
@@ -312,7 +344,8 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
-/// it is still in memory and the copy does not wait for it.
+/// it is still in memory and the copy does not wait for it. Stop does not end it: every file
+/// queued has arrived on this computer and needs its sum.
 pub(crate) struct Hasher {
     tx: Option<std::sync::mpsc::Sender<PathBuf>>,
     workers: Vec<std::thread::JoinHandle<Vec<(PathBuf, String)>>>,
@@ -330,9 +363,6 @@ impl Hasher {
                     loop {
                         let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                         let Ok(path) = next else { break };
-                        if stopped() {
-                            break;
-                        }
                         if let Ok(sum) = sha256(&path) {
                             done.push((path, sum));
                         }
@@ -765,6 +795,35 @@ mod tests {
     }
 
     #[test]
+    fn a_checksum_line_for_a_windows_device_name_is_not_used() {
+        let read = parse_sums(&format!(
+            "{ABC}  files/CON\n{ABC}  files/DCIM/nul.txt\n{ABC}  files/a.jpg\n"
+        ));
+
+        assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
+        assert_eq!(read.bad_lines, 2);
+    }
+
+    #[test]
+    fn bad_lines_of_the_rename_list_are_counted_and_named() {
+        let dir = backup(&[]);
+        let list = "files/_CON.txt\t/sdcard/CON.txt\nno tab here\n../x\t/sdcard/x\n\n";
+        fs::write(dir.path().join(RENAMED), list).unwrap();
+
+        let (map, bad) = load_renamed_counted(dir.path()).unwrap();
+
+        assert_eq!(map.len(), 1);
+        assert_eq!(bad, 2);
+        assert_eq!(
+            renamed_damage_note(bad).as_deref(),
+            Some(
+                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names."
+            )
+        );
+        assert_eq!(renamed_damage_note(0), None);
+    }
+
+    #[test]
     fn a_rename_list_keeps_only_paths_inside_the_backup() {
         let dir = backup(&[]);
         let list = "files/_CON.txt\t/sdcard/CON.txt\r\n../x\t/sdcard/x\n";
@@ -935,6 +994,32 @@ mod tests {
     }
 
     #[test]
+    fn after_stop_a_file_that_arrived_still_gets_its_sum() {
+        let dir = backup(&[("files/new.jpg", "abc"), ("files/old.jpg", "xyz")]);
+        let (new, old) = (
+            dir.path().join("files/new.jpg"),
+            dir.path().join("files/old.jpg"),
+        );
+
+        update_sums_by(
+            dir.path(),
+            std::slice::from_ref(&new),
+            &[new.clone(), old],
+            HashMap::new(),
+            &sha256,
+            &|| true,
+            &quiet,
+        )
+        .unwrap();
+
+        // The file already in the backup waits for the next run, so Stop ends soon.
+        assert_eq!(
+            read_sums(dir.path()).into_iter().collect::<Vec<_>>(),
+            [("files/new.jpg".to_string(), ABC.to_string())]
+        );
+    }
+
+    #[test]
     fn a_file_that_cannot_be_hashed_is_counted() {
         let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "xyz")]);
         let (a, b) = (
@@ -946,8 +1031,16 @@ mod tests {
             false => sha256(p),
         };
 
-        let unread =
-            update_sums_by(dir.path(), &[], &[a, b], HashMap::new(), &locked, &quiet).unwrap();
+        let unread = update_sums_by(
+            dir.path(),
+            &[],
+            &[a, b],
+            HashMap::new(),
+            &locked,
+            &|| false,
+            &quiet,
+        )
+        .unwrap();
 
         assert_eq!(unread, 1);
         assert_eq!(

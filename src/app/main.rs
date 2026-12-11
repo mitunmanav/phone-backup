@@ -16,7 +16,7 @@ use eframe::egui::{
 use fixture::*;
 use jobs::Event;
 use lifecycle::remove_old_open_copies;
-use phone_backup::backup::{KINDS, Pick, Summary, Tally};
+use phone_backup::backup::{KINDS, Kept, Pick, Summary, Tally};
 use phone_backup::job::Msg;
 use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
@@ -85,6 +85,8 @@ fn main() -> eframe::Result {
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 /// What `backup::read_sizes` found: every file and its size, and the size of the apps.
 type Measured = (Vec<(String, u64)>, u64);
+/// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
+type TopFolders = Result<Vec<String>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -146,6 +148,10 @@ enum PwStep {
     },
     /// Asks before the password is removed.
     Remove,
+    /// Asks before photos and files are saved without the password.
+    Narrow,
+    /// Asks before a new recovery key replaces the old one.
+    Rekey,
     /// Chosen in the menu: finish a change that was stopped, protect this much, lock now.
     Finish,
     Scope(password::Scope),
@@ -231,6 +237,9 @@ enum Ask {
     /// A restore, or a transfer when true, whose phone did not say how much space is free: the
     /// plan to run if the user goes on, and what the check said of each storage.
     SpaceUnknown(Plan, Vec<String>, bool),
+    /// A restore, or a transfer when true, about to take over the phone: the plan, and whether
+    /// the user already chose to go on without knowing the free space.
+    TakeOver(Plan, bool, bool),
 }
 
 impl Ask {
@@ -258,6 +267,11 @@ struct App {
     phones_failed: Vec<String>,
     /// Dialogs from workers that wait for the open one to close.
     asks_waiting: Vec<Ask>,
+    /// Phones (adb serials) a restore left in airplane mode that were tried this run.
+    airplane_tried: HashSet<String>,
+    /// Phones (adb serials) a job left with "stay awake while charging" changed that were tried
+    /// this run.
+    awake_tried: HashSet<String>,
     /// The open dialog's answer is being worked out (a password checked): its buttons wait.
     ask_busy: bool,
     /// When Stop and close was chosen, while the job is still stopping.
@@ -308,6 +322,14 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose files to back up" dialog is open.
     choosing: bool,
+    /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
+    /// name, read each time the dialog opens; None inside while they are read.
+    mtp_folders: Option<(String, Option<TopFolders>)>,
+    /// `backup::mtp_folders` has the phone open: a backup in File transfer mode waits for it.
+    mtp_reading: bool,
+    /// A backup was unlocked while another phone's was still copying: a new backup starts when
+    /// the running job ends.
+    again: bool,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -335,10 +357,14 @@ struct App {
     brand: usize,
     /// The page the help page goes back to.
     help_from: Tab,
+    /// The page of the running job, which Help and Settings lead back to.
+    job_page: Tab,
     /// Height of the command bar last frame; its text wraps on narrow windows.
     bar_h: f32,
     /// Asking whether to stop a running backup before closing.
     confirm_close: bool,
+    /// Asking whether to close while a recovery key is on screen or a password is being set.
+    confirm_key_close: bool,
     /// The question came from the Stop button: stopping leaves the window open.
     stop_only: bool,
     /// Close as soon as the stopped backup has finished cleaning up.
@@ -447,8 +473,9 @@ enum Confirm {
     /// Copies in the backup on this computer.
     /// Copies to delete: each with its size and a copy of the same file that stays.
     Copies(Vec<(PathBuf, u64, PathBuf)>),
-    /// Files on the phone (serial) whose backup copy matches, and how many chosen ones do not.
-    Phone(String, Vec<tools::OnPhone>, usize),
+    /// Files on the phone (serial) whose copy in the backup (folder) matches, and how many
+    /// chosen ones do not.
+    Phone(String, PathBuf, Vec<tools::OnPhone>, usize),
 }
 
 impl App {
@@ -566,6 +593,7 @@ impl App {
         if app.auto_zoom.is_some() {
             app.auto_zoom = Some(ctx.zoom_factor());
         }
+        sound::warm();
         {
             // Looks for phones every 2 seconds, except while a job is using a phone.
             let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
@@ -627,6 +655,8 @@ impl App {
             tidying: None,
             phones_failed: Vec::new(),
             asks_waiting: Vec::new(),
+            airplane_tried: HashSet::new(),
+            awake_tried: HashSet::new(),
             ask_busy: false,
             closing_since: None,
             force_close: false,
@@ -655,6 +685,9 @@ impl App {
             sizes: None,
             tally: None,
             choosing: false,
+            mtp_folders: None,
+            mtp_reading: false,
+            again: false,
             status: String::new(),
             now: String::new(),
             fraction: None,
@@ -673,8 +706,10 @@ impl App {
             qr: None,
             brand: 0,
             help_from: Tab::Backup,
+            job_page: Tab::Backup,
             bar_h: 64.0,
             confirm_close: false,
+            confirm_key_close: false,
             stop_only: false,
             closing: false,
             tab: Tab::Backup,
@@ -788,12 +823,15 @@ impl eframe::App for App {
             self.wifi_dialog(ui.ctx(), &t);
         }
         self.picker_dialog(ui.ctx(), &t);
-        if self.choosing {
+        // Hidden while its single-file picker is open, and back when that closes.
+        if self.choosing && self.picker.is_none() {
             self.choose_dialog(ui.ctx(), &t);
         }
         self.ask_dialog(ui.ctx(), &t);
         self.confirm_dialog(ui.ctx());
         self.stop_tool_dialog(ui.ctx());
+        // After the recovery key dialog, so this question shows on top of it.
+        self.key_close_question(ui.ctx());
 
         // Esc leaves Privacy and License for Settings, where they open from.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {

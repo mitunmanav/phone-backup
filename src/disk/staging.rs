@@ -24,19 +24,22 @@ pub fn is_staging(name: &str) -> bool {
     lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
 }
 
-/// True for the name [`Staged`] gives a copy being written by process `pid`:
-/// `.phone-backup-<pid>-<n>.part`, and nothing else.
+/// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
+/// `.phone-backup-<pid>-<n>.part`, or the name `write_whole` gives it,
+/// `.phone-backup-write-<pid>-<n>.part`. None for any other name.
 fn staged_by(name: &str) -> Option<u32> {
     let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let middle = middle.strip_prefix("write-").unwrap_or(middle);
     let (pid, n) = middle.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (digits(pid) && digits(n)).then(|| pid.parse().ok())?
 }
 
-/// Removes the copies other runs left half written under `root`: files named as [`Staged`] names
-/// them, by another process. Only one window of the app runs at a time, so such a file was left
-/// by a run that was killed or crashed. Links are never followed, and other staging folders (a
-/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
+/// Removes the copies other runs left half written under `root`: files named as [`Staged`] or
+/// `write_whole` name them, by another process that is no longer running, so it was killed or
+/// crashed. A copy of a process still running is left alone. Links are never followed, and
+/// other staging folders (a pull or an unpack under way) are left alone. Returns the files that
+/// could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
     let me = std::process::id();
     let mut left = Vec::new();
@@ -49,7 +52,8 @@ pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
                 Ok(t)
                     if t.is_file()
-                        && staged_by(&name).is_some_and(|pid| pid != me)
+                        && staged_by(&name)
+                            .is_some_and(|pid| pid != me && !super::process_alive(pid))
                         && fs::remove_file(entry.path()).is_err() =>
                 {
                     left.push(entry.path());
@@ -141,7 +145,7 @@ impl Staged {
     pub fn commit(mut self) -> io::Result<()> {
         let result = self
             .sync()
-            .and_then(|()| fs::rename(&self.part, &self.dest));
+            .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
             let _ = fs::remove_file(&self.part);
@@ -162,6 +166,27 @@ impl Staged {
                 .sync_all(),
         }
     }
+}
+
+/// Renames `from` over `to`, trying again for about a second while another program holds
+/// either file open, as antivirus does for a moment when it scans a new or replaced file.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if held(&e) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// True for the errors Windows gives when another program has a file open: access denied, a
+/// sharing violation or a lock violation.
+fn held(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 impl Drop for Staged {
@@ -217,6 +242,34 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_process_still_running_stays_and_old_whole_writes_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // Another process that runs until its input closes.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = [
+            format!(".phone-backup-{}-0.part", other.id()),
+            format!(".phone-backup-write-{}-0.part", other.id()),
+        ];
+        let dead = ".phone-backup-write-999999-3.part";
+        for name in live.iter().map(String::as_str).chain([dead]) {
+            fs::write(at(name), "x").unwrap();
+        }
+
+        let left = remove_stale_staging(dir.path());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(live.iter().all(|name| at(name).exists()));
+        assert!(!at(dead).exists());
+    }
+
+    #[test]
     fn half_copies_that_stayed_are_named() {
         let left = [PathBuf::from("files/.phone-backup-9-0.part")];
 
@@ -252,6 +305,33 @@ mod tests {
         staged.commit().unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// As when antivirus scans the old file the moment the new one is to replace it.
+    #[cfg(windows)]
+    #[test]
+    fn commit_waits_for_a_file_held_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.txt");
+        fs::write(&dest, "old").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+        let staged = Staged::new(&dest).unwrap();
+        fs::write(staged.path(), "new").unwrap();
+        let scan = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+
+        let done = staged.commit();
+        scan.join().unwrap();
+
+        done.unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
     }
 
     #[test]
