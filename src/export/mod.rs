@@ -92,8 +92,17 @@ fn export_until(
     let calendar_txt = unread("calendar.txt")?;
     let calendar_json = unread("calendar.json")?;
     // Without calendar.json, deleted and cancelled events cannot be told apart: a calendar.json
-    // that is there but cannot be read keeps the last calendar export.
-    let calendar_read = calendar_txt.is_some() && calendar_json.is_some();
+    // that is there but cannot be read, or is damaged, keeps the last calendar export.
+    let calendar_read = match (&calendar_txt, &calendar_json) {
+        (Some(text), Some(json)) if !json.is_empty() && !calendar::json_fits(text, json) => {
+            problems.push(
+                "calendar.json is damaged, so the calendar export was left as it was.".into(),
+            );
+            false
+        }
+        (Some(_), Some(_)) => true,
+        _ => false,
+    };
     let calendar_json = calendar_json.filter(|j| !j.is_empty());
 
     report(Msg::Status(

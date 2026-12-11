@@ -203,6 +203,32 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
 }
 
 #[test]
+fn a_damaged_calendar_json_keeps_the_last_calendar_export() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[
+            ("data/calendar.txt", row),
+            // Cut off part way: it reads, but its cancelled mark cannot be trusted.
+            ("data/calendar.json", r#"[{"title":"Gym off","deleted":"1""#),
+            ("exports/calendar.ics", "BEGIN:VCALENDAR old"),
+        ],
+    );
+
+    let said = export(root, &|_| {}).unwrap_err();
+
+    assert!(said.contains("calendar.json is damaged"), "{said}");
+    assert!(said.contains("contacts"), "{said}");
+    assert_eq!(
+        read(&root.join(EXPORTS).join("calendar.ics")),
+        "BEGIN:VCALENDAR old"
+    );
+}
+
+#[test]
 fn an_unreadable_calendar_json_keeps_the_last_calendar_export() {
     let root = folder();
     let root = root.path();

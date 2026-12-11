@@ -36,13 +36,23 @@ pub(crate) struct Event {
 /// row, adds what the text does not have: lengths, left-out times, and which are cancelled.
 pub(crate) fn events(text: &str, json: Option<&str>) -> Vec<Event> {
     let rows = rows(text, &EVENT_KEYS);
-    let items = json
-        .and_then(|j| serde_json::from_str::<Vec<Value>>(j).ok())
-        .filter(|items| items.len() == rows.len());
-    match items {
+    match json.and_then(|j| items(j, rows.len())) {
         Some(items) => items.iter().map(from_item).collect(),
         None => rows.iter().map(|r| from_row(r)).collect(),
     }
+}
+
+/// Whether calendar.json can be used for calendar.txt: it reads as a list with one item for
+/// each row. One that is damaged or left from another backup cannot tell which events were
+/// deleted or cancelled.
+pub(crate) fn json_fits(text: &str, json: &str) -> bool {
+    items(json, rows(text, &EVENT_KEYS).len()).is_some()
+}
+
+fn items(json: &str, rows: usize) -> Option<Vec<Value>> {
+    serde_json::from_str::<Vec<Value>>(json)
+        .ok()
+        .filter(|items| items.len() == rows)
 }
 
 fn from_row(row: &[String]) -> Event {
@@ -353,6 +363,16 @@ mod tests {
         assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2, "{ics}");
         assert!(ics.contains("SUMMARY:Gym\r\n"));
         assert!(ics.contains("SUMMARY:Gym moved\r\n"));
+    }
+
+    #[test]
+    fn only_a_calendar_json_with_an_item_for_each_row_fits() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        assert!(json_fits(text, r#"[{"title":"Now","dtstart":"5"}]"#));
+        assert!(!json_fits(text, r#"[{"title":"Now","dtstart":"5"}"#));
+        assert!(!json_fits(text, "[]"));
+        assert!(!json_fits(text, "not json"));
+        assert!(json_fits("", "[]"));
     }
 
     #[test]
