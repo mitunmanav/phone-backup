@@ -618,13 +618,15 @@ impl Helper {
         n("inserted").zip(n("failed")).ok_or(Failure::Lost)
     }
 
-    /// The phone's messages app now; None when the phone did not answer.
+    /// The phone's messages app now; None when the phone did not answer. Not cut short by
+    /// Stop: after a Stop the restore still waits for the user to switch back, and each
+    /// question takes a few seconds at most.
     pub fn sms_role(&self) -> Option<SmsRole> {
         let mut conn = self.conn.borrow_mut();
         conn.timeout(5);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        let reply = conn.reply(&request, &id, true).ok()?;
+        let reply = conn.reply(&request, &id, false).ok()?;
         let s = |key: &str| reply[key].as_str().unwrap_or("").to_string();
         Some(SmsRole {
             default: reply["default"].as_bool()?,
@@ -1050,6 +1052,20 @@ mod tests {
         let mut sent = String::new();
         let _ = BufReader::new(phone).read_line(&mut sent);
         assert_eq!(sent, "");
+    }
+
+    #[test]
+    fn the_messages_app_is_still_asked_after_stop() {
+        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":true,\"default\":true,\"name\":\"\"}\n"]);
+        conn.stopped = || true;
+        let helper = Helper {
+            conn: RefCell::new(conn),
+            installed: None,
+        };
+
+        let role = helper.sms_role();
+
+        assert_eq!(role.map(|r| r.default), Some(true));
     }
 
     #[test]
