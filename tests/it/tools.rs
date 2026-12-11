@@ -45,6 +45,22 @@ fn free_up_space_deletes_only_files_whose_checksum_matches() {
 }
 
 #[test]
+fn free_up_space_says_to_restart_when_the_gallery_scan_fails() {
+    let dest = folder();
+    let (phone, root, wanted) = backed_up(dest.path());
+    phone.cut_answers("content call");
+
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
+
+    assert!(said.starts_with("Deleted 3 files from the phone"), "{said}");
+    assert!(
+        said.ends_with("Restart the phone so the Gallery stops showing the deleted files."),
+        "{said}"
+    );
+}
+
+#[test]
 fn free_up_space_keeps_a_file_changed_on_the_phone_after_the_check() {
     let dest = folder();
     let (phone, root, wanted) = backed_up(dest.path());

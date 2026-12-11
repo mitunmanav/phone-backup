@@ -248,7 +248,7 @@ pub fn delete_from_phone(
         .iter()
         .map(|&i| restore::storage_of(&checked[i].0))
         .collect();
-    restore::rescan(phone, &storages);
+    let rescanned = restore::rescan(phone, &storages);
     let bytes: u64 = gone.iter().map(|&i| checked[i].1).sum();
     let mut msg = format!(
         "Deleted {} from the phone, freeing {}.",
@@ -288,6 +288,9 @@ pub fn delete_from_phone(
             " {} stayed on the phone because {it} changed there or could not be deleted.",
             files(phone_kept)
         );
+    }
+    if !gone.is_empty() && !rescanned {
+        msg += " Restart the phone so the Gallery stops showing the deleted files.";
     }
     Ok(msg)
 }

@@ -48,6 +48,33 @@ fn a_restore_pushes_exactly_the_backed_up_files() {
 }
 
 #[test]
+fn a_restore_whose_gallery_scan_fails_says_to_restart_the_phone() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.cut_answers("content call");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.contains("Restart the phone so the Gallery shows the restored photos."),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_restore_whose_gallery_scan_works_does_not_ask_for_a_restart() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+
+    let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert!(!said.contains("Restart the phone"), "{said}");
+}
+
+#[test]
 fn files_without_a_checksum_are_left_out_of_a_restore() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());

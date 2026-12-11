@@ -633,14 +633,22 @@ fn scan_volumes(storages: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// Asks Android 10 and later to rescan the media volumes of `storages`, so the Gallery shows the
-/// restored files without a restart.
-pub(crate) fn rescan(device: &dyn Device, storages: &BTreeSet<String>) {
-    for volume in scan_volumes(storages) {
-        device.shell_each(
-            "content call --uri content://media --method scan_volume --arg",
-            &[&volume],
-        );
-    }
+/// restored files without a restart. False when a volume's scan failed or got no answer: then
+/// only a restart brings the Gallery up to date.
+pub(crate) fn rescan(device: &dyn Device, storages: &BTreeSet<String>) -> bool {
+    let failed = scan_volumes(storages)
+        .iter()
+        .filter(|volume| {
+            let said = device.shell_each(
+                "content call --uri content://media --method scan_volume --arg",
+                &[volume.as_str()],
+            );
+            !said.unanswered.is_empty()
+                || said.out.contains("Error")
+                || said.out.contains("Exception")
+        })
+        .count();
+    failed == 0
 }
 
 /// "/sdcard" or "/storage/<card>": the storage a phone path is on.
@@ -1030,9 +1038,7 @@ fn restore_files_as(
         .trim()
         .parse()
         .unwrap_or(0);
-    if sdk >= 29 {
-        rescan(device, &reached);
-    }
+    let rescanned = sdk >= 29 && rescan(device, &reached);
 
     if stopped() {
         return Err(format!(
@@ -1122,7 +1128,7 @@ fn restore_files_as(
     if copied > 0 && can_hash == Some(false) {
         msg += " This phone cannot make checksums, so the copies were checked by size only.";
     }
-    if copied > 0 && sdk < 29 {
+    if copied > 0 && !rescanned {
         msg += " Restart the phone so the Gallery shows the restored photos.";
     } else if reached.iter().any(|r| r != "/sdcard") {
         msg += " If the photos on the SD card do not show in the Gallery, restart the phone.";
