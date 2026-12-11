@@ -248,7 +248,8 @@ pub async fn mtp_folders() -> Result<Vec<String>, String> {
 /// walks, and "" when a file there is backed up.
 fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
     for (name, folder) in top {
-        if folder && name != ".thumbnails" {
+        // A folder whose every file the backup skips, such as .cache, is not offered.
+        if folder && !is_junk(&format!("/sdcard/{name}/a")) {
             tops.insert(name.to_string());
         } else if !folder && !is_junk(&format!("/sdcard/{name}")) {
             tops.insert(String::new());
@@ -1096,6 +1097,23 @@ mod tests {
 
         let names: Vec<&str> = tops.iter().map(String::as_str).collect();
         assert_eq!(names, ["", "DCIM", "Download", "Music"]);
+    }
+
+    #[test]
+    fn a_top_folder_the_backup_skips_whole_is_not_offered() {
+        let mut tops = BTreeSet::new();
+        add_tops(
+            &mut tops,
+            [
+                ("DCIM", true),
+                (".cache", true),
+                (".pending-1700000000-a", true),
+                (".trash", true),
+            ],
+        );
+
+        let names: Vec<&str> = tops.iter().map(String::as_str).collect();
+        assert_eq!(names, [".trash", "DCIM"]);
     }
 
     #[test]
