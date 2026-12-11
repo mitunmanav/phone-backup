@@ -181,6 +181,10 @@ pub fn restore_apps(
     let mut unfit = Vec::new();
     if let Some(o) = only {
         (packages, unfit) = only_in(packages, o);
+        // None of the picked files is an app: there is nothing to say about apps.
+        if packages.is_empty() && unfit.is_empty() {
+            return Ok((String::new(), 0));
+        }
     }
     if let Some(sealed) = packages.iter().flat_map(|p| &p.1).find(|a| is_sealed(a))
         && let Some(root) = root_of(sealed)

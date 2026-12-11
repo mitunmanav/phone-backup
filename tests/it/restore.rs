@@ -378,6 +378,22 @@ fn stop_during_the_last_app_install_says_stopped_not_refused() {
     );
 }
 
+#[test]
+fn a_pick_with_no_apps_in_it_says_nothing_about_apps() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let picked: std::collections::HashSet<_> =
+        [root.join("files/DCIM/a.jpg")].into_iter().collect();
+    let new = FakePhone::new();
+
+    let checked = restore_apps(&new, &root, Some(&picked), true, &quiet).unwrap();
+    let done = restore_apps(&new, &root, Some(&picked), false, &quiet).unwrap();
+
+    assert_eq!(checked, (String::new(), 0));
+    assert_eq!(done, (String::new(), 0));
+    assert!(new.shell_lines().is_empty(), "{:?}", new.shell_lines());
+}
+
 /// An old phone with one app of two pieces, backed up with its apps only; and the backup.
 #[test]
 fn an_app_only_in_the_work_profile_is_still_installed() {
