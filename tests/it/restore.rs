@@ -784,6 +784,63 @@ fn a_restore_goes_on_without_the_free_space_once_the_user_says_so() {
 }
 
 #[test]
+fn a_phone_known_to_be_too_full_gets_nothing_and_is_told_how_much_to_free() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    // Under the 200 MB a restore leaves spare on the phone.
+    new.set_free(150_000_000);
+
+    let check = restore_files(&new, &root, None, None, true, &quiet).unwrap_err();
+    let e = restore_files(&new, &root, None, None, false, &quiet).unwrap_err();
+
+    for said in [&check, &e] {
+        assert!(said.starts_with("Not enough space on the phone"), "{said}");
+        assert!(said.contains("Free up space on the phone first."), "{said}");
+    }
+    assert!(new.pushed().is_empty());
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+
+    // Once space is freed, the same restore goes through.
+    new.set_free(1_000_000_000);
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.paths().len(), 3, "{said}");
+}
+
+#[test]
+fn names_windows_cannot_hold_come_back_to_the_phone_as_they_were() {
+    let dest = folder();
+    let old = FakePhone::new();
+    let names = [
+        // A name that clashes with this app's own sealed copies.
+        "/sdcard/Download/key.pbenc",
+        // A name Windows keeps for a device.
+        "/sdcard/Download/CON.txt",
+        // Characters Windows does not allow, in a file and in a folder.
+        "/sdcard/Download/what?.txt",
+        "/sdcard/Download/a:b/inside.txt",
+        // A name ending in a dot, which Windows drops.
+        "/sdcard/Download/draft.",
+    ];
+    for (i, path) in names.iter().enumerate() {
+        old.put(path, format!("file {i}"));
+    }
+    let root = back_up(&old, dest.path());
+    assert!(root.join("renamed.txt").is_file());
+
+    let new = FakePhone::new();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.paths(), old.paths(), "{said}");
+    for path in names {
+        assert_eq!(new.file(path), old.file(path), "{path}");
+    }
+}
+
+#[test]
 fn a_phone_without_stat_free_space_is_measured_with_df() {
     let dest = folder();
     let (old, root) = backed_up(dest.path());

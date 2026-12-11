@@ -39,6 +39,8 @@ enum Cut {
 
 #[derive(Default)]
 struct State {
+    /// Free space the phone says it has, when a test set one; otherwise [`FREE`].
+    free: Option<u64>,
     /// Every file on the phone: path to (contents, modified time).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
@@ -512,6 +514,11 @@ impl FakePhone {
     /// as when the phone's answer is cut short.
     pub fn cut_answers(&self, start: &str) {
         self.state().cut_answers.push(start.into());
+    }
+
+    /// From now on, the phone says it has only `bytes` free, as a nearly full phone does.
+    pub fn set_free(&self, bytes: u64) {
+        self.state().free = Some(bytes);
     }
 
     /// From now on, nothing can be made or saved in `folder` or under it, as on an SD card the
@@ -988,11 +995,11 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             }
             out
         }
-        ("stat", "-f") => format!("{} 4096\n", FREE / 4096),
+        ("stat", "-f") => format!("{} 4096\n", s.free.unwrap_or(FREE) / 4096),
         ("df", "-k") => format!(
             "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse {} 0 {} 0% {}\n",
-            FREE / 1024,
-            FREE / 1024,
+            s.free.unwrap_or(FREE) / 1024,
+            s.free.unwrap_or(FREE) / 1024,
             arg(2)
         ),
         ("stat", "-c") => w[3..]
