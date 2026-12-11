@@ -451,7 +451,8 @@ pub fn rename_in_runs(
     name: &dyn Fn(&Path, &str) -> String,
     fresh: &HashMap<PathBuf, String>,
 ) -> Result<(), String> {
-    for mut run in runs(root) {
+    // A history that cannot be read would keep its old names unseen, and lose its copies.
+    for mut run in try_runs(root)? {
         let dir = root.join(HISTORY).join(&run.name);
         let before = run.clone();
         for (p, _) in &mut run.added {
@@ -991,11 +992,24 @@ pub struct HistoryCheck {
 /// a fresh hash cannot prove its old content. A copy reached through a link or junction is not
 /// read: it could be anywhere on this computer.
 pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
-    let runs = runs(root);
+    let mut found = HistoryCheck::default();
+    let runs = match try_runs(root) {
+        Ok(runs) => runs,
+        Err(e) => {
+            found.lines.push(e);
+            return found;
+        }
+    };
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
     let mut done = 0;
-    let mut found = HistoryCheck::default();
     for run in &runs {
+        if run.damaged {
+            found.lines.push(format!(
+                "Version {}: its record ({HISTORY}/{}/{RUN}) is damaged, so its list of older copies was made again from the files in its folder, without their checksums.",
+                run.title(),
+                run.name
+            ));
+        }
         let dir = root.join(HISTORY).join(&run.name);
         let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for r in &run.replaced {
@@ -1764,6 +1778,28 @@ mod tests {
 
         assert_eq!(runs(root)[1].replaced[0].sum, None);
         assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), Ok(None));
+    }
+
+    #[test]
+    fn verify_names_a_damaged_record_and_a_history_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::write(root.join("history/r2/run.json"), "{\"seq\": 2, \"rep").unwrap();
+
+        let lines = verify_history(root, &|_| {}).lines;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("history/r2/run.json) is damaged"));
+
+        // A history folder that cannot be listed is said, not taken as no history at all.
+        fs::remove_dir_all(root.join(HISTORY)).unwrap();
+        fs::write(root.join(HISTORY), "not a folder").unwrap();
+        let lines = verify_history(root, &|_| {}).lines;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("The older versions of this backup could not be read"));
+        let sealed = |_: &Path, p: &str| format!("{}.pbenc", plain_rel(p));
+        assert!(rename_in_runs(root, &sealed, &HashMap::new()).is_err());
     }
 
     #[test]
