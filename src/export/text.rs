@@ -6,10 +6,31 @@ use std::collections::BTreeMap;
 /// text; _id is "" in backups from before it was saved) and addresses (msg_id, address, type).
 pub(crate) type MmsTables = (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<String>>);
 
+/// mms.txt cut where the parts list starts. A subject can hold a line "Parts:" too, so the cut
+/// is at the first "Parts:" line that the parts list follows: its first row, the phone's "No
+/// result found." or no parts at all.
+fn parts_split(text: &str) -> Option<(&str, &str)> {
+    const MARK: &str = "\nParts:\n";
+    let starts_parts = |rest: &str| {
+        let row = rest.strip_prefix("Row: 0 ").unwrap_or_default();
+        row.starts_with("_id=")
+            || row.starts_with("mid=")
+            || rest.starts_with("No result found.")
+            || rest.trim_start_matches('\n').starts_with("Addresses:\n")
+    };
+    let cuts = || {
+        text.match_indices(MARK)
+            .map(|(at, _)| (&text[..at], &text[at + MARK.len()..]))
+    };
+    cuts()
+        .find(|(_, rest)| starts_parts(rest))
+        .or_else(|| cuts().next())
+}
+
 pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
     // adb on Windows ends each line with \r\n.
     let text = text.replace("\r\n", "\n");
-    let (list, rest) = text.split_once("\nParts:\n")?;
+    let (list, rest) = parts_split(&text)?;
     let (parts, addresses) = rest.rsplit_once("\nAddresses:\n")?;
     let mut part_rows = rows(parts.trim_end(), &["_id", "mid", "ct", "cl", "text"]);
     if part_rows.is_empty() {
@@ -354,6 +375,20 @@ mod tests {
         assert_eq!(list, [["1", "10", "1", ""]]);
         assert_eq!(parts, [["8", "1", "text/plain", "", "Hi"]]);
         assert_eq!(addresses, [["1", "+1", "137"]]);
+    }
+
+    #[test]
+    fn a_subject_with_a_parts_line_does_not_cut_the_message_list() {
+        let text = "Row: 0 _id=1, date=10, msg_box=1, sub=Trip\nParts:\nday one\n\
+                    Row: 1 _id=2, date=20, msg_box=1, sub=NULL\n\nParts:\n\
+                    Row: 0 _id=8, mid=1, ct=text/plain, cl=NULL, text=Hi\n\
+                    Row: 1 _id=9, mid=2, ct=text/plain, cl=NULL, text=Yes\n\nAddresses:\n\
+                    Row: 0 msg_id=1, address=+1, type=137\n";
+        let (list, parts, _) = mms_tables(text).unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0][3], "Trip\nParts:\nday one");
+        assert_eq!(list[1][0], "2");
+        assert_eq!(parts.len(), 2);
     }
 
     #[test]
