@@ -104,7 +104,11 @@ impl Lock {
         let bytes = |k: &str| v[k].as_str().and_then(unhex).ok_or_else(bad);
         let key = |b: Vec<u8>| (b.len() == crypt::WRAPPED).then_some(b).ok_or_else(bad);
         let lock = Lock {
-            id: v["id"].as_str().ok_or_else(bad)?.to_string(),
+            id: v["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(bad)?
+                .to_string(),
             salt: bytes("salt")?,
             m: num("m")?,
             t: num("t")?,
@@ -119,10 +123,14 @@ impl Lock {
                 serde_json::Value::Null => None,
                 r => Some(key(r.as_str().and_then(unhex).ok_or_else(bad)?)?),
             },
-            pending: match v["unfinished"].as_str() {
-                Some("protect") => Some(Pending::Protect),
-                Some("remove") => Some(Pending::Remove),
-                _ => None,
+            // A change this version does not know may be half done: not read as none.
+            pending: match &v["unfinished"] {
+                serde_json::Value::Null => None,
+                p => match p.as_str() {
+                    Some("protect") => Some(Pending::Protect),
+                    Some("remove") => Some(Pending::Remove),
+                    _ => return Err(bad()),
+                },
             },
         };
         if !crypt::sane_settings(lock.m, lock.t, lock.p, lock.salt.len()) {
@@ -760,6 +768,9 @@ mod tests {
             good.replace("\"t\": 1", "\"t\": 0"),
             good.replace("\"t\": 1", "\"t\": 1000000"),
             good.replace(&hex(&[255; crypt::WRAPPED]), "ffff"),
+            good.replace("\"remove\"", "\"rotate\""),
+            good.replace("\"remove\"", "1"),
+            good.replace("\"id\": \"ab\"", "\"id\": \"\""),
         ] {
             assert!(Lock::from_json(&bad).is_err(), "{bad}");
         }
