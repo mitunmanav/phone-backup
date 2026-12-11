@@ -37,7 +37,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Get the check's one package
+      # Every package, and every package those need, at the version and hash in the lock file.
+      - name: Get the check's packages
         run: npm ci --prefix .github/site --no-audit --no-fund
 
       - name: What goes live, links, outside loads and plain English
@@ -46,7 +47,7 @@ jobs:
         run: node .github/site/check.mjs
 
       - name: Valid HTML
-        run: npx --yes html-validate@11.27.0 --config .github/site/htmlvalidate.json docs/*.html
+        run: .github/site/node_modules/.bin/html-validate --config .github/site/htmlvalidate.json docs/*.html
 
       - name: Lighthouse on every page
         run: |

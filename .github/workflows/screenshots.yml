@@ -111,7 +111,7 @@ jobs:
       - name: Make the website and Store files
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check pillow==13.0.0
+          python -m pip install --disable-pip-version-check --only-binary :all: --require-hashes -r .github/site/requirements.txt
           python .github/site/shots.py shots pictures
           cp -r shots/4k pictures/trailer-4k
 
