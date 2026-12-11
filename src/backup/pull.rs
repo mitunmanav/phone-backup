@@ -122,7 +122,12 @@ pub(crate) fn pull(
         let mut placed = Vec::new();
         for (job, at) in ready {
             let existed = fs::symlink_metadata(&job.local).is_ok();
-            match take_place(at, job, seal, keep) {
+            let placed_now = crate::disk::no_link_to_write(root, &job.local)
+                .and_then(|()| take_place(at, job, seal, keep));
+            if placed_now.is_err() {
+                let _ = fs::remove_file(at);
+            }
+            match placed_now {
                 Ok(()) => {
                     arrived.push(job.clone());
                     placed.push((job, existed));

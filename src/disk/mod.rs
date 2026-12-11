@@ -191,6 +191,17 @@ pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// Why a copy was not written to `path` in the backup `root`: a folder on the way, or the
+/// file's own place, is a link or junction, so writing there would reach somewhere else.
+/// Ok when nothing on the way is a link.
+pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
+    if no_link_below(root, path) {
+        Ok(())
+    } else {
+        Err("a link or junction is in its way in the backup folder, so it was not copied".into())
+    }
+}
+
 /// Opens `path`, a file below `root`, to read, refusing a link or junction on the way. The
 /// file is opened without following a link, and the folders are looked at again once it is
 /// open, so a link swapped in after the first look is refused too.

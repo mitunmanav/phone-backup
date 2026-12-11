@@ -166,6 +166,30 @@ fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history()
     assert_eq!(fs::read_to_string(old).unwrap(), "notes");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_backup_never_writes_through_a_linked_folder() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/Documents/b.txt", "notes");
+    let (dest, outside) = (folder(), folder());
+    let root = back_up(&phone, dest.path());
+    // Someone swaps a backup folder for a link to a folder of theirs.
+    fs::remove_dir_all(root.join("files/DCIM")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("files/DCIM")).unwrap();
+    phone.put_at("/sdcard/DCIM/a.jpg", "a new photo", TIME + 60);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert!(
+        s.errors.iter().any(|e| e.contains("link or junction")),
+        "{:?}",
+        s.errors
+    );
+    assert_eq!(text(&root, "files/Documents/b.txt"), "notes");
+}
+
 #[test]
 fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
     let phone = FakePhone::new();

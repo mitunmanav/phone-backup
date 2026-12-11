@@ -501,6 +501,10 @@ async fn walk(
                 if hold() {
                     return Err(STOPPED.into());
                 }
+                if let Err(e) = crate::disk::no_link_to_write(root, &local) {
+                    w.errors.push(format!("{}: {e}", local.display()));
+                    continue;
+                }
                 // The walk copies as it lists, so room is checked file by file.
                 if let Some(full) = no_room(&local, obj.size, free_on(root)) {
                     return Err(full);
