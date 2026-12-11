@@ -125,6 +125,8 @@ impl App {
         }
         tools::STOP.store(false, Ordering::Relaxed);
         self.tool_busy = Some(which);
+        // Looking for phones asks adb too, which must wait while a tool works on the phone.
+        self.phone_job.store(which == "phone", Ordering::Relaxed);
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
@@ -997,6 +999,25 @@ mod tests {
 
         assert!(matches!(done, tools::Done::Text(Ok(_))));
         assert!(!copy.exists() && keep.exists());
+    }
+
+    #[test]
+    fn phones_are_not_looked_for_while_a_tool_works_on_the_phone() {
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        app.run_tool("phone", |_| {
+            tools::Done::Text(Ok("Deleted 2 files.".into()))
+        });
+        let during = app.phone_job.load(Ordering::Relaxed);
+        let done = app.tool_rx.recv().unwrap();
+        app.on_tool(done);
+
+        assert!(during);
+        assert!(!app.phone_job.load(Ordering::Relaxed));
+        assert!(!app.running());
     }
 
     #[test]

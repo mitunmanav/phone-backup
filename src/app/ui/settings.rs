@@ -315,6 +315,9 @@ impl App {
                     ui.add(egui::Spinner::new().size(16.0));
                     ui.label("Saving diagnostics…");
                 });
+            } else if self.running() {
+                // It asks adb about the phones, which a job may be using.
+                muted(ui, "Save diagnostics is ready when the job ends.");
             } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("phone-backup-diagnostics.txt")

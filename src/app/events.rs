@@ -261,6 +261,7 @@ impl App {
             self.tool_busy
         } else {
             self.sizes_changed();
+            self.phone_job.store(false, Ordering::Relaxed);
             self.tool_busy.take()
         }
         .unwrap_or("");
