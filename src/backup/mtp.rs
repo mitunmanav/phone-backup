@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 /// Serial numbers that more than one phone gives. File transfer mode has no other way to tell
 /// phones apart, so a backup of such a phone says so.
-const SHARED_SERIALS: [&str; 7] = [
+const SHARED_SERIALS: [&str; 8] = [
     "0123456789ABCDEF",
     "1234567890ABCDEF",
     "0000000000000000",
@@ -34,6 +34,8 @@ const SHARED_SERIALS: [&str; 7] = [
     "1234567890",
     "123456789",
     "unknown",
+    // What Android 9 and older give over File transfer when the phone has no serial.
+    "????????",
 ];
 
 const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share, and File transfer mode cannot tell such phones apart: another phone of the same model backed up here this way would share this folder. Turn on USB debugging to keep their backups apart.";
@@ -1038,6 +1040,12 @@ mod tests {
         assert!(shared_serial("0123456789abcdef"));
         assert!(shared_serial(" "));
         assert!(!shared_serial("R58M12ABCDE"));
+    }
+
+    /// Android 9 and older give "????????" over File transfer when the phone has no serial.
+    #[test]
+    fn the_serial_of_a_phone_without_one_is_shared() {
+        assert!(shared_serial("????????"));
     }
 
     #[test]
