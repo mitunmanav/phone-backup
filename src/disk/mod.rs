@@ -187,8 +187,18 @@ pub fn no_link_below(root: &Path, path: &Path) -> bool {
 /// counts there only reparse points whose tag is a "name surrogate", one that points at another
 /// place; a file OneDrive keeps in the cloud is a reparse point too, but no link. Not there, or
 /// unreadable: false.
-fn is_link(path: &Path) -> bool {
+pub fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// True when `path` is a file itself, not a link to one.
+pub fn is_plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// True when `path` is a folder itself, not a link or junction to one.
+pub fn is_plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
 /// True while process `pid` runs on this computer. A process this user may not look at

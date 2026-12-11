@@ -12,7 +12,7 @@ pub use history::{
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
-use crate::disk::is_staging;
+use crate::disk::{self, is_staging};
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
 use std::fs;
@@ -52,7 +52,8 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
 
 /// True when `path` holds a file only this app writes at the top of a backup, or a run in its
 /// history. A folder of the user's own that merely has a `files` or `apps` folder has none, so
-/// deleting, renaming and merging leave it alone.
+/// deleting, renaming and merging leave it alone. Links count for nothing: one could make a
+/// folder of the user's own look like a backup.
 pub(crate) fn is_ours(path: &Path) -> bool {
     let own = [
         REPORT,
@@ -63,12 +64,19 @@ pub(crate) fn is_ours(path: &Path) -> bool {
         PHONE_ID,
         PHONE_TAG,
     ];
-    own.iter().any(|name| path.join(name).is_file())
-        || fs::read_dir(path.join(HISTORY))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|run| run.path().join(history::RUN).is_file())
+    if !disk::is_plain_dir(path) {
+        return false;
+    }
+    own.iter().any(|name| disk::is_plain_file(&path.join(name)))
+        || (disk::is_plain_dir(&path.join(HISTORY))
+            && fs::read_dir(path.join(HISTORY))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|run| {
+                    disk::is_plain_dir(&run.path())
+                        && disk::is_plain_file(&run.path().join(history::RUN))
+                }))
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
@@ -76,10 +84,14 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     if is_staging(&path.file_name()?.to_string_lossy()) {
         return None;
     }
+    // A link to a folder is not a backup: deleting or merging "it" would reach elsewhere.
+    if !disk::is_plain_dir(path) {
+        return None;
+    }
     let dirs: Vec<String> = fs::read_dir(path)
         .ok()?
         .flatten()
-        .filter(|e| e.path().is_dir())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     let files = dirs
@@ -160,6 +172,28 @@ mod tests {
 
         assert!(is_ours(&ours));
         assert!(!is_ours(&theirs));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_dressed_as_a_backup_is_not_ours() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Pixel 8_A");
+        fs::create_dir_all(real.join("files")).unwrap();
+        fs::write(real.join(CHECKSUMS), "").unwrap();
+
+        // A folder that only links to a backup, and a folder whose checksum list is a link.
+        let linked = dir.path().join("Linked");
+        symlink(&real, &linked).unwrap();
+        let faked = dir.path().join("Holiday");
+        fs::create_dir_all(faked.join("files")).unwrap();
+        symlink(real.join(CHECKSUMS), faked.join(CHECKSUMS)).unwrap();
+
+        assert!(is_ours(&real));
+        assert!(!is_ours(&linked));
+        assert!(!is_ours(&faked));
+        assert!(saved(&linked).is_none());
     }
 
     #[test]
