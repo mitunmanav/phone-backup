@@ -144,7 +144,7 @@ fn parse_listing(out: &str) -> Option<Listing> {
 }
 
 /// The line for a phone file whose name has a line break, shown as ⏎.
-fn not_backed_up(name: &str) -> String {
+pub(crate) fn not_backed_up(name: &str) -> String {
     let shown = name.replace("\r\n", "⏎").replace(['\n', '\r'], "⏎");
     format!(
         "{shown} was not backed up because its name has a line break in it. Rename it on the phone, then back up again."

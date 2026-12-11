@@ -1,5 +1,6 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
+use crate::backup::adb::not_backed_up;
 use crate::backup::checksums::{
     CHECKSUMS, RENAMED, load_renamed, load_sum_file, load_sums, read_sums, save_renamed, sha256,
     unhashed, update_sums,
@@ -344,6 +345,15 @@ async fn walk(
                 if is_junk(&format!("/sdcard/{path}")) {
                     continue;
                 }
+                let on_phone = if n == main {
+                    format!("/sdcard/{path}")
+                } else {
+                    format!("{top}/{path}")
+                };
+                if let Some(line) = broken_name(&on_phone) {
+                    w.errors.push(line);
+                    continue;
+                }
                 // Every listed file is named, picked or not, so each keeps its path.
                 let own = format!("{top}/{path}");
                 let local = if n == main {
@@ -425,6 +435,15 @@ async fn walk(
         }
     }
     Ok(())
+}
+
+/// The problem line for a phone file whose path has a line break, in its own name or a
+/// folder's: the backup's lists keep one file a line, so it is not backed up. None for any
+/// other path.
+fn broken_name(on_phone: &str) -> Option<String> {
+    on_phone
+        .contains(['\n', '\r'])
+        .then(|| not_backed_up(on_phone))
 }
 
 /// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
@@ -995,6 +1014,18 @@ mod tests {
 
         assert_eq!(whole, 10);
         assert!(matches!(counted(whole, 1, 10), Err(Fail::Other(_))));
+    }
+
+    #[test]
+    fn a_file_with_a_line_break_in_its_path_is_named_as_not_backed_up() {
+        assert_eq!(
+            broken_name("/sdcard/odd\nfolder/a.jpg").as_deref(),
+            Some(
+                "/sdcard/odd⏎folder/a.jpg was not backed up because its name has a line break in it. Rename it on the phone, then back up again."
+            )
+        );
+        assert!(broken_name("/sdcard/DCIM/b\r.jpg").is_some());
+        assert_eq!(broken_name("/sdcard/DCIM/a b.jpg"), None);
     }
 
     #[test]
