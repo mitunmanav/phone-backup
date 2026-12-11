@@ -1173,7 +1173,7 @@ impl App {
                     },
                 )
             }
-            Ask::OpenArchive(_, pw, err) => {
+            Ask::OpenArchive(_, pw) => {
                 let ready = !pw.is_empty();
                 confirm(
                     ctx,
@@ -1186,9 +1186,6 @@ impl App {
                             .password(true)
                             .desired_width(f32::INFINITY);
                         ui.add(edit).request_focus();
-                        if let Some(e) = err {
-                            ui.label(RichText::new(e.as_str()).color(t.error));
-                        }
                         ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
                     },
                 )
@@ -1327,7 +1324,7 @@ impl App {
                         self.save_zip(path, Some(pw));
                     }
                 }
-                Some(Ask::OpenArchive(zip, pw, _)) => self.open_zip(zip, Some(pw)),
+                Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
                 Some(Ask::Rename(path, name, _)) => match library::rename_backup(&path, &name) {
                     Ok(new) => {
                         self.forget_backup(&path);

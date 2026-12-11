@@ -1,7 +1,10 @@
+#[cfg(any(debug_assertions, test))]
 use crate::*;
 
-/// Test data for checking the layout against realistic worst cases. Never shown in release builds.
+/// Test data for checking the layout against realistic worst cases. Only `Real` is ever made in
+/// a release build: the test data itself is left out of it.
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) enum Fixture {
     Real,
     Worst,
@@ -11,6 +14,7 @@ pub(crate) enum Fixture {
     Pixel,
 }
 
+#[cfg(any(debug_assertions, test))]
 impl App {
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
@@ -221,6 +225,7 @@ impl App {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 impl App {
     // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
     // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]

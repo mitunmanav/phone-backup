@@ -73,6 +73,13 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release
 
+      # The made-up phones and backups for layout checks are built into test builds only.
+      - name: Check the release has no test data
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
+          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
+
       # A test build to download from this run's page. Not a release: nobody gets it as an update.
       # Its phone helper is signed with the debug key, so the app swaps out a released helper.
       - name: Package test build
@@ -117,6 +124,13 @@ jobs:
       # No companion app here: build.rs puts in an empty helper, which the package checks do not look at.
       - name: Build release binary
         run: cargo build --locked --release
+
+      # The made-up phones and backups for layout checks are built into test builds only.
+      - name: Check the release has no test data
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
+          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
 
       - name: Build Store package
         shell: powershell

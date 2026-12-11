@@ -17,5 +17,6 @@ pub(crate) use backup_tab::problems;
 pub(crate) use picker::*;
 pub(crate) use read_page::*;
 pub(crate) use theme::*;
+#[cfg(any(debug_assertions, test))]
 pub(crate) use tools_page::TOOL_COUNT;
 pub(crate) use widgets::*;

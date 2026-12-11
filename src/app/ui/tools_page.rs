@@ -15,7 +15,8 @@ struct Tool {
 
 const ICON_PHONE: &str = "\u{E8EA}";
 
-/// How many tools the Tools page offers.
+/// How many tools there are; the test data can open any of them.
+#[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
 const TOOLS: [Tool; 7] = [
@@ -499,9 +500,7 @@ impl App {
                             .pick_file()
                     {
                         match library::archive_has_password(&zip) {
-                            Ok(true) => {
-                                self.show_ask(Ask::OpenArchive(zip, Default::default(), None))
-                            }
+                            Ok(true) => self.show_ask(Ask::OpenArchive(zip, Default::default())),
                             Ok(false) => self.open_zip(zip, None),
                             Err(e) => self.tool_msg = Some(("zip", Err(e))),
                         }

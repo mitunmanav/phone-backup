@@ -230,7 +230,7 @@ enum Ask {
         bool,
     ),
     /// Opening a zip that has a password: the file, the password, why the last try failed.
-    OpenArchive(PathBuf, zeroize::Zeroizing<String>, Option<String>),
+    OpenArchive(PathBuf, zeroize::Zeroizing<String>),
     /// The password dialog of a backup.
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.
@@ -639,7 +639,8 @@ impl App {
             }
             before(info);
         }));
-        if cfg!(debug_assertions) && test_run() {
+        #[cfg(debug_assertions)]
+        if test_run() {
             app.intro = None;
             let spec = env::var("PB_FIXTURE").unwrap_or_default();
             for word in app.apply_fixture(ctx, &spec) {
