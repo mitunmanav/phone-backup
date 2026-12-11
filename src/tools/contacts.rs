@@ -147,9 +147,13 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
                 0 => !k.starts_with("FN:") && h.len() == 2,
                 _ => !k.starts_with("FN:") && h.len() > 2,
             };
+            // Each card tries every card before it: one whose name differs refuses, and the
+            // cards after it may still agree with each other.
             if wanted {
-                for &j in &h[1..] {
-                    join(&mut parent, h[0], j);
+                for (n, &j) in h.iter().enumerate().skip(1) {
+                    for &i in &h[..n] {
+                        join(&mut parent, i, j);
+                    }
                 }
             }
         }
@@ -447,6 +451,22 @@ mod tests {
         let (_, before, after) = merge_vcards(&vcf);
 
         assert_eq!((before, after), (3, 1));
+    }
+
+    #[test]
+    fn two_copies_of_one_person_merge_when_someone_else_shares_their_number() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000|EMAIL:bob@x.com"),
+            card("FN:Bob|TEL:020 7946 0000"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (3, 2), "{out}");
+        assert_eq!(out.matches("FN:Bob").count(), 1, "{out}");
+        assert!(out.contains("FN:Ann"), "{out}");
     }
 
     #[test]
