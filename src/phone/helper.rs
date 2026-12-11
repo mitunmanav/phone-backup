@@ -84,6 +84,10 @@ const MAX_LINE: u64 = 16 << 20;
 /// How often a read that is waiting for the phone looks at Stop.
 const LOOK: Duration = Duration::from_millis(250);
 
+/// The most items one list may hold: far more contacts, messages or events than a phone keeps,
+/// and still a bound on memory if the helper never sends the end line.
+const MAX_ITEMS: usize = 5_000_000;
+
 impl Conn {
     fn new(socket: TcpStream) -> std::io::Result<Self> {
         // A helper that stops reading must not hold a request, such as a big insert, forever.
@@ -821,7 +825,8 @@ pub fn note(file: &str, old: &str, out: &str, saved: bool, why: Option<&str>) ->
 }
 
 /// Reads one list to its end line, whose count must match. Its own id keeps late lines of an
-/// earlier list out of this one.
+/// earlier list out of this one. Each of its lines must come within the wait, however many
+/// lines of other requests come between them.
 fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
     let id = next_id("list");
     let request = format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#);
@@ -833,10 +838,10 @@ fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
     let mut until = Instant::now() + conn.wait;
     loop {
         let mut answer = conn.next(until, true)?;
-        until = Instant::now() + conn.wait;
         if answer["id"] != id.as_str() {
             continue;
         }
+        until = Instant::now() + conn.wait;
         if answer["ok"] == false {
             return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
         }
@@ -847,6 +852,7 @@ fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
             };
         }
         match answer.get_mut("item") {
+            Some(_) if items.len() == MAX_ITEMS => return Err(Failure::Lost),
             Some(item) => items.push(item.take()),
             None => return Err(Failure::Lost),
         }
@@ -1006,6 +1012,17 @@ mod tests {
         );
     }
 
+    /// A fake helper that accepts the connection, then sends `lines` forever without reading.
+    fn chatty(lines: &'static [u8]) -> Conn {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            while phone.write_all(lines).is_ok() {}
+        });
+        Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap()
+    }
+
     /// A fake helper that accepts the connection and then says nothing until it closes.
     fn silent() -> (Conn, TcpListener) {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1084,6 +1101,20 @@ mod tests {
         // The rest of the long line and the line after it are never taken as an answer.
         let until = Instant::now() + Duration::from_secs(1);
         assert_eq!(conn.next(until, true), Err(Failure::Lost));
+    }
+
+    #[test]
+    fn a_list_gives_up_when_only_other_lines_come() {
+        let mut conn = chatty(b"{\"id\":\"other\",\"item\":{}}\n");
+        conn.wait = Duration::from_millis(300);
+        let asked = Instant::now();
+
+        assert_eq!(list_all(&mut conn, "contacts"), Err(Failure::Lost));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
     }
 
     #[test]
