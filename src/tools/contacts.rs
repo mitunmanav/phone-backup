@@ -13,10 +13,15 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     let text = match store::read_file(&src) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(e.to_string()),
-        Err(_) => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             return Err(
                 "This backup has no contacts.vcf. Back up with contacts ticked first.".into(),
             );
+        }
+        Err(e) => {
+            return Err(format!(
+                "Cannot read contacts.vcf: {e}. Verify tells whether it is damaged."
+            ));
         }
     };
     let (merged, before, after) = merge_vcards(&text);
@@ -302,6 +307,24 @@ mod tests {
         password::forget(dir.path());
 
         assert!(merge_contacts(dir.path()).unwrap_err().contains("password"));
+    }
+
+    #[test]
+    fn a_damaged_contacts_file_is_called_damaged_not_missing() {
+        let dir = backup_with_contacts(Some(password::Scope::Data));
+        let root = dir.path();
+        let sealed = password::crypt::sealed_path(&root.join("data/contacts.vcf"));
+        let mut bytes = fs::read(&sealed).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&sealed, bytes).unwrap();
+
+        let said = merge_contacts(root).unwrap_err();
+        password::forget(root);
+
+        assert!(said.starts_with("Cannot read contacts.vcf"), "{said}");
+        assert!(!said.contains("no contacts.vcf"), "{said}");
+        assert!(store::stored(&root.join("data").join(MERGED)).is_none());
     }
 
     #[test]
