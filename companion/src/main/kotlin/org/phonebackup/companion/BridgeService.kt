@@ -565,6 +565,8 @@ class BridgeService : Service() {
 internal fun inboxFile(inbox: File, name: String): File? {
     if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\u0000')) return null
     val file = File(inbox, name)
+    // A link is refused outright: on some systems the canonical path does not follow it.
+    if (java.nio.file.Files.isSymbolicLink(file.toPath())) return null
     return file.takeIf { it.canonicalFile.parentFile == inbox.canonicalFile }
 }
 
