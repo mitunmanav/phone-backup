@@ -5,7 +5,7 @@
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::walk;
-use crate::job::{LOCKED, Msg, stopped};
+use crate::job::{LOCKED, Msg, hold, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{
@@ -120,7 +120,7 @@ fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Co
         let moved_before = out.moved;
         let mut history: Option<Recorder> = None;
         for f in &todo {
-            if stopped() {
+            if hold() {
                 break;
             }
             report(Msg::Progress {
@@ -467,6 +467,43 @@ mod tests {
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
             .unwrap();
+    }
+
+    #[test]
+    fn pause_holds_a_lock_until_it_is_cleared() {
+        use crate::job::PAUSE;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("data/a.txt", "a"), ("data/b.txt", "b")]);
+        set_password(root, "pw", Scope::Data).unwrap();
+        // When Pause was cleared, and when the second file began.
+        let cleared = Arc::new(Mutex::new(None));
+        let second = std::cell::Cell::new(None);
+        let seen = std::cell::Cell::new(0);
+        let report = |m: Msg| {
+            if !matches!(m, Msg::Progress { .. }) {
+                return;
+            }
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                PAUSE.store(true, Ordering::Relaxed);
+                let cleared = cleared.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    *cleared.lock().unwrap() = Some(std::time::Instant::now());
+                    PAUSE.store(false, Ordering::Relaxed);
+                });
+            } else if seen.get() == 2 {
+                second.set(Some(std::time::Instant::now()));
+            }
+        };
+
+        protect(root, &report).unwrap();
+
+        let cleared = cleared.lock().unwrap().expect("Pause was cleared");
+        assert!(second.get().expect("a second file") >= cleared);
     }
 
     #[test]
