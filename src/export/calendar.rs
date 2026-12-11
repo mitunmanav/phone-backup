@@ -232,6 +232,8 @@ fn exdate(text: &str) -> Option<String> {
     let list = dates.join(",");
     Some(match zone {
         _ if dates.iter().all(|d| d.len() == 8) => format!("EXDATE;VALUE=DATE:{list}"),
+        // Times that end in Z are UTC already; a zone beside them is not allowed.
+        Some(_) if dates.iter().all(|d| d.ends_with('Z')) => format!("EXDATE:{list}"),
         Some(zone) => format!("EXDATE;TZID={zone}:{list}"),
         None => format!("EXDATE:{list}"),
     })
@@ -377,6 +379,10 @@ mod tests {
         assert_eq!(
             exdate("20260108,20260115").as_deref(),
             Some("EXDATE;VALUE=DATE:20260108,20260115")
+        );
+        assert_eq!(
+            exdate("Asia/Kolkata;20260108T000000Z,20260115T000000Z").as_deref(),
+            Some("EXDATE:20260108T000000Z,20260115T000000Z")
         );
         assert_eq!(exdate("20260108\r\nX-EVIL:1"), None);
         assert_eq!(exdate("bad zone;20260108"), None);
