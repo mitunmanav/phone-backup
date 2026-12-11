@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,11 +69,20 @@ struct Conn {
     most: u64,
     /// How long a request may wait for its own answer, however many other lines come.
     wait: Duration,
+    /// The start of a line that had not ended when a read paused to look at Stop.
+    partial: Vec<u8>,
+    /// A line ran past `most` or the connection ended: whatever comes next is not a whole line.
+    broken: bool,
+    /// Whether Stop was pressed: `job::stopped`, but a test can give its own.
+    stopped: fn() -> bool,
 }
 
 /// The longest answer line taken from the helper. One item is a few KB; a line that never ends
 /// must not fill this computer's memory.
 const MAX_LINE: u64 = 16 << 20;
+
+/// How often a read that is waiting for the phone looks at Stop.
+const LOOK: Duration = Duration::from_millis(250);
 
 impl Conn {
     fn new(socket: TcpStream) -> std::io::Result<Self> {
@@ -84,43 +93,73 @@ impl Conn {
             writer: socket,
             most: MAX_LINE,
             wait: Duration::from_secs(60),
+            partial: Vec::new(),
+            broken: false,
+            stopped,
         })
     }
 
     fn timeout(&mut self, secs: u64) {
         self.wait = Duration::from_secs(secs);
-        let _ = self.writer.set_read_timeout(Some(self.wait));
     }
 
     fn send(&mut self, line: &str) -> Result<(), Failure> {
         writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
     }
 
-    /// The next answer line; Lost at the end of the connection, on a timeout, a cut line or
-    /// one longer than `most`.
-    fn next(&mut self) -> Result<Value, Failure> {
-        let mut line = String::new();
-        match (&mut self.reader).take(self.most + 1).read_line(&mut line) {
-            Ok(0) | Err(_) => Err(Failure::Lost),
-            Ok(n) if n as u64 > self.most => Err(Failure::Lost),
-            Ok(_) => serde_json::from_str(&line).map_err(|_| Failure::Lost),
+    /// The next answer line, read by `until`. Lost at the end of the connection, when the time
+    /// runs out, on a cut line or one longer than `most`. With `heed_stop`, Stopped as soon as
+    /// Stop is pressed, even while the phone is silent; what was read of a line so far is kept
+    /// for the next call.
+    fn next(&mut self, until: Instant, heed_stop: bool) -> Result<Value, Failure> {
+        if self.broken {
+            return Err(Failure::Lost);
+        }
+        loop {
+            if heed_stop && (self.stopped)() {
+                return Err(Failure::Stopped);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Failure::Lost);
+            }
+            let _ = self.writer.set_read_timeout(Some(left.min(LOOK)));
+            let room = (self.most + 1).saturating_sub(self.partial.len() as u64);
+            let read = (&mut self.reader)
+                .take(room)
+                .read_until(b'\n', &mut self.partial);
+            match read {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Ok(_)
+                    if self.partial.last() == Some(&b'\n')
+                        && self.partial.len() as u64 <= self.most =>
+                {
+                    let line = std::mem::take(&mut self.partial);
+                    return serde_json::from_slice(&line).map_err(|_| Failure::Lost);
+                }
+                // Too long (its rest would read as the next line), cut, closed or failed.
+                _ => {
+                    self.broken = true;
+                    self.partial.clear();
+                    return Err(Failure::Lost);
+                }
+            }
         }
     }
 
     /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
     /// that came too late are skipped, for no longer than `wait` in all. An error answer becomes
-    /// its `Failure`.
-    fn reply(&mut self, request: &str, id: &str) -> Result<Value, Failure> {
+    /// its `Failure`. With `heed_stop`, nothing is sent once Stop is pressed, and the wait ends
+    /// as soon as it is.
+    fn reply(&mut self, request: &str, id: &str, heed_stop: bool) -> Result<Value, Failure> {
+        if heed_stop && (self.stopped)() {
+            return Err(Failure::Stopped);
+        }
         self.send(request)?;
-        let asked = Instant::now();
+        let until = Instant::now() + self.wait;
         loop {
-            if stopped() {
-                return Err(Failure::Stopped);
-            }
-            if asked.elapsed() > self.wait {
-                return Err(Failure::Lost);
-            }
-            let answer = self.next()?;
+            let answer = self.next(until, heed_stop)?;
             if answer["id"] != id {
                 continue;
             }
@@ -561,7 +600,10 @@ impl Helper {
 
     /// Everything of one kind on the phone now, even none, or why the whole list did not arrive.
     pub fn items(&self, kind: &str) -> Result<Vec<Value>, Failure> {
-        list_all(&mut self.conn.borrow_mut(), kind)
+        let mut conn = self.conn.borrow_mut();
+        // A big list takes the phone a while to start sending.
+        conn.timeout(60);
+        list_all(&mut conn, kind)
     }
 
     /// Adds one batch of items of `kind` (see `batches`) to the phone. Returns how many were
@@ -571,7 +613,7 @@ impl Helper {
         // Adding a batch of contacts, or picture messages with videos, can take the phone a while.
         conn.timeout(600);
         let id = next_id("insert");
-        let reply = conn.reply(&insert_request(&id, kind, items), &id)?;
+        let reply = conn.reply(&insert_request(&id, kind, items), &id, true)?;
         let n = |key: &str| reply[key].as_u64().map(|n| n as usize);
         n("inserted").zip(n("failed")).ok_or(Failure::Lost)
     }
@@ -582,7 +624,7 @@ impl Helper {
         conn.timeout(5);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        let reply = conn.reply(&request, &id).ok()?;
+        let reply = conn.reply(&request, &id, true).ok()?;
         let s = |key: &str| reply[key].as_str().unwrap_or("").to_string();
         Some(SmsRole {
             default: reply["default"].as_bool()?,
@@ -779,16 +821,17 @@ pub fn note(file: &str, old: &str, out: &str, saved: bool, why: Option<&str>) ->
 /// Reads one list to its end line, whose count must match. Its own id keeps late lines of an
 /// earlier list out of this one.
 fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
-    // A big list takes the phone a while to start sending.
-    conn.timeout(60);
     let id = next_id("list");
-    conn.send(&format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#))?;
+    let request = format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#);
+    if (conn.stopped)() {
+        return Err(Failure::Stopped);
+    }
+    conn.send(&request)?;
     let mut items = Vec::new();
+    let mut until = Instant::now() + conn.wait;
     loop {
-        if stopped() {
-            return Err(Failure::Stopped);
-        }
-        let mut answer = conn.next()?;
+        let mut answer = conn.next(until, true)?;
+        until = Instant::now() + conn.wait;
         if answer["id"] != id.as_str() {
             continue;
         }
@@ -940,7 +983,7 @@ mod tests {
         let mut conn = fake(&[&answer]);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        assert_eq!(conn.reply(&request, &id).unwrap()["default"], false);
+        assert_eq!(conn.reply(&request, &id, true).unwrap()["default"], false);
     }
 
     #[test]
@@ -956,9 +999,75 @@ mod tests {
         conn.wait = Duration::from_millis(200);
 
         assert_eq!(
-            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1"),
+            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1", true),
             Err(Failure::Lost)
         );
+    }
+
+    /// A fake helper that accepts the connection and then says nothing until it closes.
+    fn silent() -> (Conn, TcpListener) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
+        (conn, server)
+    }
+
+    static STOP_SOON: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn stop_ends_the_wait_for_a_silent_helper() {
+        let (mut conn, _server) = silent();
+        conn.timeout(600);
+        conn.stopped = || STOP_SOON.load(Ordering::Relaxed);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            STOP_SOON.store(true, Ordering::Relaxed);
+        });
+        let asked = Instant::now();
+
+        let answer = conn.reply(r#"{"id":"insert-1","op":"insert"}"#, "insert-1", true);
+
+        assert_eq!(answer, Err(Failure::Stopped));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_request_made_after_stop_is_not_sent() {
+        let (mut conn, server) = silent();
+        conn.stopped = || true;
+
+        let answer = conn.reply(r#"{"id":"insert-2","op":"insert"}"#, "insert-2", true);
+
+        assert_eq!(answer, Err(Failure::Stopped));
+        let (phone, _) = server.accept().unwrap();
+        phone
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut sent = String::new();
+        let _ = BufReader::new(phone).read_line(&mut sent);
+        assert_eq!(sent, "");
+    }
+
+    #[test]
+    fn nothing_is_read_after_an_answer_line_longer_than_the_limit() {
+        let long = format!(
+            "{{\"id\":\"@ID\",\"x\":\"{}\"}}\n{{\"id\":\"r-9\",\"ok\":true}}\n",
+            "x".repeat(200)
+        );
+        let mut conn = fake(&[&long]);
+        conn.most = 100;
+
+        assert_eq!(
+            conn.reply(r#"{"id":"r-8"}"#, "r-8", true),
+            Err(Failure::Lost)
+        );
+        // The rest of the long line and the line after it are never taken as an answer.
+        let until = Instant::now() + Duration::from_secs(1);
+        assert_eq!(conn.next(until, true), Err(Failure::Lost));
     }
 
     #[test]
@@ -967,7 +1076,7 @@ mod tests {
         let id = next_id("insert");
         let request = insert_request(&id, "x", &[]);
         assert_eq!(
-            conn.reply(&request, &id),
+            conn.reply(&request, &id, true),
             Err(Failure::Failed("unknown_kind".into()))
         );
     }
@@ -977,7 +1086,7 @@ mod tests {
         let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"not_default_sms\"}\n"]);
         let id = next_id("insert");
         let request = insert_request(&id, "sms", &[]);
-        assert_eq!(conn.reply(&request, &id), Err(Failure::NotDefaultSms));
+        assert_eq!(conn.reply(&request, &id, true), Err(Failure::NotDefaultSms));
     }
 
     fn hello_answer(answer: &str) -> Result<TcpStream, String> {
@@ -1389,7 +1498,7 @@ mod tests {
             let mut conn = Conn::new(right).unwrap();
             assert!(list_all(&mut conn, "contacts").is_ok());
 
-            let bye = conn.reply(r#"{"id":"bye-1","op":"bye"}"#, "bye-1");
+            let bye = conn.reply(r#"{"id":"bye-1","op":"bye"}"#, "bye-1", true);
             assert!(bye.is_ok(), "{bye:?}");
             std::thread::sleep(Duration::from_secs(1));
             let services = shell(&format!("dumpsys activity services {PACKAGE}"));
