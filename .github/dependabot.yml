@@ -11,3 +11,23 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+
+  # Monthly, to keep the number of update requests down: these do not ship in the app.
+  - package-ecosystem: cargo
+    directory: "/fuzz"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: npm
+    directory: "/.github/site"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+
+  # The phone helper does ship, inside the app: weekly, like the app's own crates.
+  - package-ecosystem: gradle
+    directory: "/companion"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
