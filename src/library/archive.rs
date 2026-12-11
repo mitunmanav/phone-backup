@@ -5,7 +5,9 @@
 //! files that are already compressed are stored as they are; text is compressed.
 
 use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
-use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, process_alive, safe_name, walk};
+use crate::disk::{
+    self, STAGING_PREFIX, Staged, free_on, is_staging, process_alive, safe_name, walk,
+};
 use crate::job::{LOCKED, Msg};
 use crate::library::history::stamp;
 use crate::password::{
@@ -14,7 +16,7 @@ use crate::password::{
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
 use crate::words::{changed_since_backup, count, files, size, were};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -334,12 +336,40 @@ struct Survey {
     unpacked: u64,
 }
 
+/// The most entries an archive may hold: far more than any phone's files, yet a list of
+/// names that fits in memory.
+const MAX_ENTRIES: usize = 2_000_000;
+
+/// True when Windows cannot keep `name` (a path inside the archive) as it is: a part with a
+/// character Windows refuses, a trailing dot or space, or a device name such as CON.
+fn unfit_for_windows(name: &str) -> bool {
+    name.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .any(|part| {
+            part.chars().any(|c| c < ' ' || r#"<>:"|?*"#.contains(c))
+                || part.ends_with(['.', ' '])
+                || disk::is_device_name(part)
+        })
+}
+
 /// Looks over every entry first: an archive mixing files with and without a password, or
-/// holding two files whose names differ only in case (one would overwrite the other on
-/// Windows), or a file whose name would land outside the folder, is refused.
+/// holding two entries whose names differ only in case (one would overwrite the other on
+/// Windows), or a name that would land outside the folder or that Windows cannot keep, or
+/// far too many entries, is refused.
 fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, String> {
-    let (mut names, mut seen) = (Vec::new(), HashSet::new());
+    if a.len() > MAX_ENTRIES {
+        return Err(
+            "This archive holds far more files than a phone backup, so it was not opened.".into(),
+        );
+    }
+    // Each name in lower case, and whether it is a folder: two folders may share a name, but
+    // a file may share it with nothing.
+    let (mut names, mut seen) = (Vec::new(), HashMap::<String, bool>::new());
     let (mut with, mut without, mut unpacked) = (0, 0, 0u64);
+    let mut twice = |key: String, folder: bool| match seen.insert(key, folder) {
+        Some(before) => !(before && folder),
+        None => false,
+    };
     for i in 0..a.len() {
         let damaged = || "This file is not a zip archive, or it is damaged.".to_string();
         let f = a.by_index_raw(i).map_err(|_| damaged())?;
@@ -351,8 +381,27 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
                 "This archive holds a file named {name} that would land outside its folder, so it was not opened."
             ));
         }
+        if unfit_for_windows(&name) {
+            return Err(format!(
+                "This archive holds a file named {name} that Windows cannot keep, so it was not opened."
+            ));
+        }
         names.push(name.clone());
+        let key = name.replace('\\', "/").to_lowercase();
+        let parts: Vec<&str> = key.split('/').filter(|p| !p.is_empty()).collect();
+        for n in 1..parts.len() {
+            if twice(parts[..n].join("/"), true) {
+                return Err(format!(
+                    "This archive holds {name} twice, so it was not opened."
+                ));
+            }
+        }
         if f.is_dir() {
+            if twice(parts.join("/"), true) {
+                return Err(format!(
+                    "This archive holds {name} twice, so it was not opened."
+                ));
+            }
             continue;
         }
         if f.encrypted() {
@@ -361,7 +410,7 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
             without += 1;
         }
         unpacked = unpacked.saturating_add(f.size());
-        if !seen.insert(name.replace('\\', "/").to_lowercase()) {
+        if twice(parts.join("/"), false) {
             return Err(format!(
                 "This archive holds {name} twice, so it was not opened."
             ));
@@ -1009,6 +1058,51 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("some do not"), "{err}");
+    }
+
+    #[test]
+    fn names_windows_cannot_keep_are_refused() {
+        let out = tempfile::tempdir().unwrap();
+        for bad in [
+            "files/a?b.jpg",
+            "files/a|b.jpg",
+            "files/CON.txt",
+            "files/notes.",
+            "files/x /a.jpg",
+        ] {
+            let zip = out.path().join("bad.zip");
+            zip_with(&zip, &[("files/ok.jpg", None), (bad, None)]);
+            let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+                .err()
+                .unwrap();
+            assert!(err.contains("Windows cannot keep"), "{bad}: {err}");
+        }
+        assert!(!unfit_for_windows("sdcard_1234-AB/DCIM/IMG_1.jpg"));
+        assert!(!unfit_for_windows(
+            "history/2026-12-08_101010/files/a.txt.pbenc"
+        ));
+    }
+
+    #[test]
+    fn a_file_and_a_folder_named_alike_are_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("case.zip");
+        zip_with(
+            &zip,
+            &[("files/Photos/a.jpg", None), ("files/photos", None)],
+        );
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+        assert!(err.contains("twice"), "{err}");
+
+        // Two files in folders that differ only in case land in one folder: that is fine.
+        let zip = out.path().join("merge.zip");
+        zip_with(
+            &zip,
+            &[("files/Photos/a.jpg", None), ("files/photos/b.jpg", None)],
+        );
+        assert!(open_archive(&zip, out.path(), None, &|_| {}, &|| false).is_ok());
     }
 
     #[test]
