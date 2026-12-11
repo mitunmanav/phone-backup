@@ -1084,6 +1084,34 @@ fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
 }
 
 #[test]
+fn an_unplugged_phone_stops_the_restore_at_the_next_batch() {
+    let dest = folder();
+    let old = FakePhone::new();
+    for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
+        old.put(&format!("/sdcard/{dir}/a.bin"), dir);
+    }
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+    new.unplug_after_pushes(0);
+    let folders = std::cell::RefCell::new(Vec::new());
+    let note = |m: phone_backup::job::Msg| {
+        if let phone_backup::job::Msg::Progress { now, .. } = m
+            && !now.is_empty()
+        {
+            folders.borrow_mut().push(now);
+        }
+    };
+
+    let cut = restore_files(&new, &root, None, None, false, &note);
+
+    assert!(cut.is_err(), "{cut:?}");
+    assert_eq!(
+        *folders.borrow(),
+        ["/sdcard/DCIM/Camera", "/sdcard/Documents"]
+    );
+}
+
+#[test]
 fn a_backup_and_restore_of_two_thousand_files_counts_every_one() {
     let dest = folder();
     let old = FakePhone::new();

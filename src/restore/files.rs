@@ -887,6 +887,10 @@ fn restore_files_as(
             break;
         }
         let Some(there) = there else {
+            // An unplugged phone stops the restore here, not after every batch fails in turn.
+            if !device.connected() {
+                break;
+            }
             broken.extend(batch);
             continue;
         };
