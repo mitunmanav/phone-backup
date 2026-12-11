@@ -298,17 +298,21 @@ pub fn process_alive(pid: u32) -> bool {
 
 /// Total bytes of the files in a folder and the folders inside it.
 pub fn folder_size(path: &Path) -> u64 {
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        // DirEntry metadata does not follow links, so a link cannot loop the walk.
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => folder_size(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+    // A list of folders still to read rather than a call per level, so a very deep folder tree
+    // cannot use up the stack.
+    let mut folders = vec![path.to_path_buf()];
+    let mut total: u64 = 0;
+    while let Some(folder) = folders.pop() {
+        for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            // DirEntry metadata does not follow links, so a link cannot loop the walk.
+            match e.metadata() {
+                Ok(m) if m.is_dir() => folders.push(e.path()),
+                Ok(m) => total = total.saturating_add(m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
 }
 
 #[cfg(windows)]
@@ -596,6 +600,30 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    #[test]
+    fn a_very_deep_folder_is_sized_without_running_out_of_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut at = dir.path().to_path_buf();
+        // Short names keep the path within what every system allows.
+        for _ in 0..300 {
+            at.push("d");
+        }
+        fs::create_dir_all(&at).unwrap();
+        fs::write(at.join("f"), "four").unwrap();
+        fs::write(dir.path().join("g"), "two").unwrap();
+
+        let size = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn({
+                let root = dir.path().to_path_buf();
+                move || folder_size(&root)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(size, 7);
     }
 
     #[cfg(windows)]
