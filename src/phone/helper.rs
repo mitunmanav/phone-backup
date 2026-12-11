@@ -238,7 +238,7 @@ fn start_with(
         keep: borrowed,
     };
     if !borrowed {
-        put_on(serial, token, say)?;
+        put_on(serial, say)?;
     }
 
     say(STARTING);
@@ -273,13 +273,14 @@ fn start_with(
 
 /// Installs the helper, replacing an older copy. `name` makes the installer's file on this
 /// computer its own.
-fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
+fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     // A copy left by an earlier job because it is still the messages app stays; the install
     // below replaces it in place, so one the phone could not answer about stays too.
     if removable(sms_app(serial)) {
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
     }
-    let file = std::env::temp_dir().join(format!("phone-backup-helper-{name}.apk"));
+    // A name of its own: the job's token must not show up in the temp folder.
+    let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
     fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
     say(INSTALLING);
     // No time limit: the phone may wait for the user to confirm the install, or run a Play
@@ -327,7 +328,7 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
         port: 0,
         keep: false,
     };
-    put_on(serial, &token(), say)?;
+    put_on(serial, say)?;
     let open = format!("am start -n {PACKAGE}/.NoticeActivity --ez transfer {transfer}");
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
     SHOWING
