@@ -923,10 +923,10 @@ impl App {
     /// How to get a phone connected: the help page, and Wi-Fi when `wifi`. Without adb, the way
     /// to get it comes first.
     pub(crate) fn connect_help(&mut self, ui: &mut egui::Ui, t: &Tokens, wifi: bool) {
-        // While a job runs the page cannot change, so the links that open another page wait.
+        // While a job runs, Wi-Fi waits; Settings and Help open, as from the bar.
         let free = !self.running();
         ui.horizontal_wrapped(|ui| {
-            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", free).clicked() {
+            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", true).clicked() {
                 self.go(Tab::Settings);
             }
             if quiet(ui, t, "How to turn on USB debugging", true).clicked() {

@@ -254,7 +254,9 @@ impl App {
                 || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
                 || (*tab == Tab::Tools && self.tab == Tab::Read)
                 || (*tab == self.help_from && self.tab == Tab::Help);
-            let sense = if locked {
+            // While a job runs, only Help, Settings and the job's own page open.
+            let shut = locked && !nav_open(self.tab, *tab, self.job_page);
+            let sense = if shut {
                 egui::Sense::hover()
             } else {
                 egui::Sense::click()
@@ -266,9 +268,9 @@ impl App {
             } else {
                 name.to_string()
             };
-            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !locked, on, &said));
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !shut, on, &said));
             focused |= r.has_focus();
-            let hover = if locked {
+            let hover = if shut {
                 0.0
             } else {
                 ui.ctx()
@@ -363,7 +365,7 @@ impl App {
             if r.clicked() && self.tab != *tab {
                 self.go(*tab);
             }
-            if !locked {
+            if !shut {
                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
         }
@@ -547,9 +549,30 @@ fn open_while_running(from: Tab, to: Tab, job_page: Tab) -> bool {
     to == from || matches!(to, Tab::Help | Tab::Settings) || to == job_page
 }
 
+/// Whether the bar's item for `to` opens while a job runs, from page `from`; `job_page` is the
+/// job's page as last left for Help or Settings.
+fn nav_open(from: Tab, to: Tab, job_page: Tab) -> bool {
+    let job_page = if matches!(from, Tab::Help | Tab::Settings) {
+        job_page
+    } else {
+        from
+    };
+    open_while_running(from, to, job_page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_the_jobs_own_page_can_be_clicked_while_a_job_runs() {
+        // On the backup page while it backs up: the bar's Settings opens, Restore does not.
+        assert!(nav_open(Tab::Backup, Tab::Settings, Tab::Restore));
+        assert!(!nav_open(Tab::Backup, Tab::Restore, Tab::Restore));
+        // In Settings, the bar leads back to the job's page only.
+        assert!(nav_open(Tab::Settings, Tab::Backup, Tab::Backup));
+        assert!(!nav_open(Tab::Settings, Tab::Tools, Tab::Backup));
+    }
 
     #[test]
     fn only_help_and_settings_open_while_a_job_runs_and_lead_back_to_its_page() {
