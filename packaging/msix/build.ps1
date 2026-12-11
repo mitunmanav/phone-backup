@@ -58,7 +58,11 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
 $packageVersion = "$Version.0"
 
 # MakeAppx.exe from the newest Windows SDK that has one.
-$kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+# The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
+$kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
+if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+$kits = Join-Path $kitsRoot 'bin'
 $makeAppx = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^\d+(\.\d+){3}$' } |
     Sort-Object { [version]$_.Name } -Descending |

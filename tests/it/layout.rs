@@ -314,3 +314,22 @@ fn a_run_script_is_read_whole_and_nothing_after_it() {
     let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
     assert_eq!(lines, [1, 3, 4, 5, 6]);
 }
+
+#[test]
+fn scripts_find_the_windows_sdk_where_it_was_installed() {
+    // The SDK can sit on another drive; its installer records where. A fixed C:\ path fails there.
+    for rel in [
+        "packaging/msix/build.ps1",
+        "packaging/msix/test-install.ps1",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+    ] {
+        for (n, line) in read(rel).lines().enumerate() {
+            assert!(
+                !line.contains(r"C:\Program Files (x86)\Windows Kits"),
+                "{rel}:{}: the Windows SDK's folder is written out. Read KitsRoot10 from the registry, as build.ps1 does.",
+                n + 1
+            );
+        }
+    }
+}

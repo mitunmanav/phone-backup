@@ -159,7 +159,10 @@ jobs:
       - name: Run Windows App Certification Kit
         shell: powershell
         run: |
-          $appcert = 'C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe'
+          $kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
+          if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+          $appcert = Join-Path $kitsRoot 'App Certification Kit\appcert.exe'
           if (-not (Test-Path $appcert)) {
             Write-Host "::error::appcert.exe is not at $appcert. The runner image no longer has the Windows App Certification Kit."
             exit 1
