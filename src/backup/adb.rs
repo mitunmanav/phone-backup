@@ -5,7 +5,7 @@ use crate::backup::checksums::{
     save_renamed, unhashed, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
-use crate::backup::local::{Disk, OLD_PULLING, PULLING, backup_sum, contents_differ, phone_sums};
+use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
@@ -483,11 +483,8 @@ pub fn adb_backup_run(
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
     let sums_before = sum_file.sums;
-    // Left by a backup that crashed, or by a test build that named it `.pulling`; only this
-    // app writes there.
-    for left in [PULLING, OLD_PULLING] {
-        let _ = fs::remove_dir_all(root.join(left));
-    }
+    // Left by a backup that crashed; only this app writes there.
+    remove_stale_pulling(&root);
     let stale = stale_staging_note(&remove_stale_staging(&root));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
@@ -1938,6 +1935,7 @@ mod tests {
     mod on_phone {
         use super::super::*;
         use crate::backup::checksums::verify;
+        use crate::backup::local::pulling;
         use crate::backup::report::REPORT;
         use crate::job::STOP;
         use crate::library::{file_as_of, runs};
@@ -2173,7 +2171,7 @@ mod tests {
                 fs::read_to_string(e2e.join("Docs/-dash.txt")).unwrap(),
                 "changed\n"
             );
-            assert!(!first.root.join(PULLING).exists());
+            assert!(!pulling(&first.root).exists());
             let msg = verify(&first.root, &quiet).unwrap();
             assert!(msg.starts_with("All "), "{msg}");
 

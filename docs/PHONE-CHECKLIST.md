@@ -55,7 +55,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 ## Backup
 
 5. Back up the seeded phone. While it runs, the backup folder holds
-   `.phone-backup-pulling.part`; afterwards it is gone. Look for: no `.part` file or folder
+   `.phone-backup-pulling-<number>.part`; afterwards it is gone. Look for: no `.part` file or folder
    left anywhere in the backup, and no `.pulling` folder from an older test build.
 6. Back up a phone over USB debugging, then over Wi-Fi. Look for: the backup folder holds
    `phone-id.txt` with one short line of letters and digits, and both backups go into that same

@@ -1,10 +1,10 @@
 //! Copying files from the phone into the backup without ever leaving half a file under a real
-//! name. Each file is pulled into the backup's staging folder (`PULLING`) first; only a whole
+//! name. Each file is pulled into the backup's staging folder (`pulling`) first; only a whole
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
 use crate::backup::adb::parse_stat;
-use crate::backup::local::{PULLING, system_time};
+use crate::backup::local::{pulling, system_time};
 use crate::disk::Staged;
 use crate::job::{Msg, STOPPED, hold};
 use crate::password::crypt;
@@ -76,7 +76,7 @@ pub(crate) fn pull(
     each: &dyn Fn(&[Job]),
 ) -> Pulled {
     let total = jobs.len();
-    let tmp = root.join(PULLING);
+    let tmp = pulling(root);
     let mut out = Pulled::default();
     let mut done = 0;
     let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
@@ -384,7 +384,7 @@ fn take_place(
                 false => format!("{e}; the older copy is in this run's history"),
             });
     }
-    // adb named the file, so it is staged in `PULLING` rather than beside its place; it is
+    // adb named the file, so it is staged in `pulling` rather than beside its place; it is
     // flushed to the drive before the rename, as `Staged::commit` does.
     fs::OpenOptions::new()
         .write(true)
@@ -604,7 +604,7 @@ pub(crate) mod tests {
             fs::read_to_string(root.join("files/D/b_c.txt")).unwrap(),
             "bb"
         );
-        assert!(!root.join(PULLING).exists());
+        assert!(!pulling(root).exists());
     }
 
     #[test]
@@ -655,7 +655,7 @@ pub(crate) mod tests {
         );
         // Nothing went into history: the old copy was never replaced.
         assert!(kept.borrow().iter().all(|p| p.ends_with("first.jpg")));
-        assert!(!root.join(PULLING).exists());
+        assert!(!pulling(root).exists());
     }
 
     #[test]
@@ -922,7 +922,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         // A leftover in place of the staging folder that cannot be removed as a folder.
-        fs::write(root.join(PULLING), "old").unwrap();
+        fs::write(pulling(root), "old").unwrap();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "new")]);
         let jobs = vec![job(root, "/sdcard/a.txt", "files/a.txt", 3)];
 
@@ -956,7 +956,7 @@ pub(crate) mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let left = root.join(PULLING).join("one-0");
+        let left = pulling(root).join("one-0");
         fs::create_dir_all(left.parent().unwrap()).unwrap();
         fs::write(&left, "old").unwrap();
         let _held = fs::OpenOptions::new()

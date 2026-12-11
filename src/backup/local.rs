@@ -10,11 +10,39 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
-/// Where a backup pulls files before they take their place; removed when the pull ends. A
-/// staging name, so every walk of the backup leaves it out.
+/// The pull folder as named before each program had its own; removed when a backup starts.
 pub(crate) const PULLING: &str = ".phone-backup-pulling.part";
 /// The same folder as named by test builds before version 2; removed when a backup starts.
 pub(crate) const OLD_PULLING: &str = ".pulling";
+/// Start of the name of a program's own pull folder; its process id and `.part` follow.
+const PULLING_OF: &str = ".phone-backup-pulling-";
+
+/// Where this program's backup pulls files before they take their place; removed when the pull
+/// ends. The process id in the name keeps apart two programs backing up into one folder, as two
+/// people signed in to Windows can. A staging name, so every walk of the backup leaves it out.
+pub(crate) fn pulling(root: &Path) -> PathBuf {
+    root.join(format!("{PULLING_OF}{}.part", std::process::id()))
+}
+
+/// Removes the pull folders of `root` that backups left when they crashed: those of programs no
+/// longer running, and the ones older builds made, which have no owner in their name. Another
+/// program's folder is left alone while it runs.
+pub(crate) fn remove_stale_pulling(root: &Path) {
+    for left in [PULLING, OLD_PULLING] {
+        let _ = fs::remove_dir_all(root.join(left));
+    }
+    let me = std::process::id();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let owner = name
+            .strip_prefix(PULLING_OF)
+            .and_then(|n| n.strip_suffix(".part"))
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid == me || !crate::disk::process_alive(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
@@ -190,6 +218,37 @@ pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As when two people signed in to Windows back up into one shared folder.
+    #[test]
+    fn a_pull_folder_of_a_program_still_running_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // Another process that runs until its input closes.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let theirs = root.join(format!(".phone-backup-pulling-{}.part", other.id()));
+        let crashed = root.join(".phone-backup-pulling-999999.part");
+        let unnamed = [root.join(PULLING), root.join(OLD_PULLING)];
+        for folder in unnamed.iter().chain([&theirs, &crashed]) {
+            fs::create_dir_all(folder.join("batch")).unwrap();
+        }
+
+        remove_stale_pulling(root);
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(theirs.join("batch").exists());
+        assert!(!crashed.exists());
+        assert!(unnamed.iter().all(|f| !f.exists()));
+        assert_ne!(pulling(root), theirs);
+        assert!(is_staging(
+            &pulling(root).file_name().unwrap().to_string_lossy()
+        ));
+    }
 
     #[test]
     fn a_phone_time_the_computer_cannot_hold_does_not_stop_the_backup() {
