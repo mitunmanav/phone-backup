@@ -20,7 +20,9 @@ use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
 use crate::words::size;
-use mtp_rs::mtp::{ByteRange, MtpDevice, ObjectHandle, Storage, StorageType};
+use bytes::Bytes;
+use futures_util::stream;
+use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
@@ -115,8 +117,20 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     {
         notes.push(tag::another_phone(&folder, &root));
     }
-    // The folder takes the ID only once the phone holds it: File transfer only reads it.
-    if !chosen.to_phone {
+    // The folder takes the ID only once the phone holds it: an ID only the folder holds would
+    // keep the phone out of it.
+    let held = !chosen.to_phone || put_tag(&device, &chosen.tag).await;
+    if chosen.to_phone {
+        notes.push(
+            if held {
+                tag::SAVED_ON_PHONE
+            } else {
+                tag::NOT_ON_PHONE
+            }
+            .into(),
+        );
+    }
+    if held {
         tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
@@ -255,6 +269,32 @@ fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
 /// The phone side failed, so the advice is about the phone.
 fn phone(e: mtp_rs::Error) -> String {
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
+}
+
+/// Saves the ID `id` at the top of the phone's own storage (see `tag`). True only when the phone
+/// then gives it back. A file of that name already there, which is not a valid ID, is left as it
+/// is and nothing is saved.
+async fn put_tag(device: &MtpDevice, id: &str) -> bool {
+    let Ok(storages) = device.storages().await else {
+        return false;
+    };
+    let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
+    let Some(storage) = storages.get(main_storage(&types)) else {
+        return false;
+    };
+    let Ok(top) = storage.collect_objects(None).await else {
+        return false;
+    };
+    if top.objects.iter().any(|o| o.filename == tag::ON_PHONE) {
+        return false;
+    }
+    let text = format!("{id}\n");
+    let info = NewObjectInfo::file(tag::ON_PHONE, text.len() as u64);
+    let data = stream::iter([Ok::<_, std::io::Error>(Bytes::from(text))]);
+    if storage.upload(None, info, data).await.is_err() {
+        return false;
+    }
+    matches!(read_tag(device).await, Ok(Some(back)) if back == id)
 }
 
 /// The ID Phone Backup saved at the top of the phone's own storage (see `tag`), or None when it
@@ -1134,6 +1174,31 @@ mod tests {
             let mtp = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
 
             assert_eq!(mtp.root, usb.root);
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            shell(&serial, &format!("rm -f /sdcard/{}", tag::ON_PHONE));
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                apps: false,
+                data: false,
+                folders: BTreeSet::from(["E2E".to_string()]),
+                ..Pick::default()
+            };
+
+            let s = mtp_backup(tmp.path(), &pick, &|_| {}).unwrap();
+
+            assert!(
+                s.notes.iter().any(|n| n == tag::SAVED_ON_PHONE),
+                "{:?}",
+                s.notes
+            );
+            let on_phone = shell(&serial, &format!("cat /sdcard/{}", tag::ON_PHONE));
+            let in_folder = fs::read_to_string(s.root.join(PHONE_TAG)).unwrap();
+            assert_eq!(in_folder.lines().next(), Some(on_phone.trim()));
         }
 
         #[test]
