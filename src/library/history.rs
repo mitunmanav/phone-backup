@@ -631,6 +631,10 @@ impl Recorder {
         if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
             return Ok(());
         }
+        // The copy kept by `keep_old` can be a second name of the very file still at `path`;
+        // renaming one name of a file over another does nothing on Linux and macOS, so both
+        // would stay. With `path` gone first, the kept copy moves back on every system.
+        let _ = fs::remove_file(path);
         fs::rename(self.dir.join(&key), path)?;
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
@@ -2020,6 +2024,24 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
+        assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
+    }
+
+    #[test]
+    fn a_copy_kept_and_put_back_before_anything_replaced_it_leaves_no_history_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let a = root.join("files/a.txt");
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.keep_old(&a).unwrap();
+        // The new copy never took its place.
+        rec.put_back(&a).unwrap();
+        rec.finish();
+
+        assert_eq!(fs::read_to_string(&a).unwrap(), "one");
+        assert!(!root.join("history/r2/files/a.txt").exists());
         assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
     }
 
