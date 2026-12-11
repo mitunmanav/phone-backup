@@ -356,6 +356,19 @@ pub fn plain_len(sealed: u64) -> Option<u64> {
     (sealed_len(plain) == sealed).then_some(plain)
 }
 
+/// For the fuzz targets in fuzz/: reads any bytes as a sealed file and as a wrapped key, as a
+/// doctored backup could hand them over. They must fail, never crash.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_sealed(data: &[u8]) {
+    let key = Key::from_bytes([7; 32]);
+    let _ = decrypt_bytes(&key, data);
+    let _ = plain_len(data.len() as u64);
+    let _ = unwrap(&key, data);
+    if let Ok(mut opened) = Opener::new(&key, data) {
+        let _ = io::copy(&mut opened, &mut io::sink());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,8 @@
 name: Fuzz
 
-# By hand only: feeds random text to the parsers that read what a phone answers (file listing,
-# app list, checksum file) and fails if any of them crashes or hangs. The targets are in fuzz/.
+# By hand only: feeds random input to the parsers that read what a phone answers (file listing,
+# app list, the helper's items) or what a backup holds (checksum file, data rows, sealed files),
+# and fails if any of them crashes or hangs. The targets are in fuzz/.
 on:
   workflow_dispatch:
     inputs:
@@ -19,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [listing, apps, sums]
+        target: [listing, apps, sums, sealed, rows, items]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

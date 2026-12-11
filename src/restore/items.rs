@@ -636,6 +636,24 @@ pub(super) fn missing<'a>(
     (saved.len(), new.collect())
 }
 
+/// For the fuzz targets in fuzz/: reads any text as the helper's list of the phone's items, and
+/// as a backup's picture messages, then matches every item as a restore does.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_items(text: &str) {
+    let _ = mms_items(&HashMap::new(), text);
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    for kind in ["contacts", "calendar", "sms", "mms", "calls"] {
+        let saved = as_saved(kind, items.clone());
+        for item in &saved {
+            let _ = record_key(kind, item);
+            let _ = unsendable(kind, item);
+        }
+        let _ = more_details(&saved, &items);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

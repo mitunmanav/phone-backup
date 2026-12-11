@@ -1,5 +1,5 @@
-# Fuzz targets for the parsers that read what a phone answers: random text must never crash
-# them or hang them. Linux and nightly Rust only; run by the "Fuzz" workflow, or locally:
+# Fuzz targets for the parsers that read what a phone or a backup holds: random input must never
+# crash them or hang them. Linux and nightly Rust only; run by the "Fuzz" workflow, or locally:
 #   cargo install cargo-fuzz --locked
 #   cargo +nightly fuzz run listing
 [package]
@@ -36,6 +36,27 @@ bench = false
 [[bin]]
 name = "sums"
 path = "fuzz_targets/sums.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed"
+path = "fuzz_targets/sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rows"
+path = "fuzz_targets/rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "items"
+path = "fuzz_targets/items.rs"
 test = false
 doc = false
 bench = false

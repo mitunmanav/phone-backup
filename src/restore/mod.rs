@@ -15,6 +15,9 @@ pub use files::{
     restore_files, restore_version, saved_files,
 };
 pub(crate) use files::{rescan, storage_of};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use items::fuzz_items;
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
 pub use scratch::sweep as remove_old_push_copies;
 pub use takeover::{airplane_left_on, marked, marks_dir, take_over};

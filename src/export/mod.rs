@@ -237,6 +237,14 @@ fn said(root: &Path, out: &Path, made: &[&str], problems: &[String]) -> Result<S
     Err(said)
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a data file of rows, as `adb content query`
+/// writes them, with a key that repeats and one read from the end.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_rows(text: &str) {
+    let _ = text::rows(text, &["address", "date", "body", "rrule"]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
