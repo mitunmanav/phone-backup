@@ -137,20 +137,35 @@ pub(crate) fn say_already_open() {
 
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
 /// crashed or was killed never deleted its own. This run's folder (`pid`) is kept, and so is
-/// that of a run still going: one window runs per user session, but a second session of the
-/// same user shares this temp folder, and a window runs anyway when the system cannot say
-/// whether another is open.
+/// that of a run still going, unless nothing was added to it for [`OPEN_COPIES_KEPT`]: one
+/// window runs per user session, but a second session of the same user shares this temp
+/// folder, and a window runs anyway when the system cannot say whether another is open.
 pub(crate) fn remove_old_open_copies(temp: &Path, pid: u32) {
+    remove_open_copies_older_than(temp, pid, OPEN_COPIES_KEPT);
+}
+
+/// How long the folder of a run that still seems to go keeps its plain copies with nothing
+/// added. After a crash Windows may give the run's number to another program, which would
+/// otherwise keep them for as long as it runs.
+const OPEN_COPIES_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn remove_open_copies_older_than(temp: &Path, pid: u32, kept: Duration) {
     let Ok(entries) = fs::read_dir(temp) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
+        let untouched = || {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= kept))
+        };
         let other_run = name
             .to_str()
             .and_then(|n| n.strip_prefix("phone-backup-open-"))
             .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n != pid && !disk::process_alive(n));
+            .is_some_and(|n| n != pid && (!disk::process_alive(n) || untouched()));
         // Never a link: only a real folder of this app's is removed.
         if other_run && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
@@ -482,6 +497,21 @@ mod tests {
         drop(running.stdin.take());
         running.wait().unwrap();
         assert!(kept);
+    }
+
+    /// Windows may give an ended run's number to another program, which then looks like it.
+    #[test]
+    fn opened_copies_untouched_for_too_long_are_removed_even_if_their_number_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut running = waiting_process();
+        let theirs = opened_by(temp.path(), running.id());
+
+        remove_open_copies_older_than(temp.path(), std::process::id(), Duration::ZERO);
+
+        let kept = theirs.exists();
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        assert!(!kept);
     }
 
     #[test]
