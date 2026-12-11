@@ -46,6 +46,8 @@ pub enum Phone {
     },
     /// Plugged in with USB debugging on, but "Allow" not tapped yet.
     Unauthorized,
+    /// Plugged in by USB, but adb cannot talk to it: "offline" or "no permissions".
+    Stuck,
     Mtp {
         name: String,
     },

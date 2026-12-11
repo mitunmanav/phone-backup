@@ -777,9 +777,10 @@ impl App {
                 self.connect_help(ui, t, false);
             }
         } else if let Some(phones) = &self.phones {
-            let (allow, bad_usb) = (
+            let (allow, bad_usb, stuck) = (
                 phones.contains(&Phone::Unauthorized),
                 phones.contains(&Phone::UsbFailed),
+                phones.contains(&Phone::Stuck),
             );
             if allow {
                 ui.add(
@@ -798,6 +799,17 @@ impl App {
                         egui::Label::new(
                             RichText::new(
                                 "Windows found a USB device it cannot use. If that is your phone, unplug it, unlock it and plug it in again. Still nothing? Try another cable and USB port: some cables only charge.",
+                            )
+                            .color(t.error),
+                        )
+                        .wrap(),
+                    );
+                }
+                if stuck {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "A phone is plugged in, but USB debugging is not answering. Unplug it, unlock it and plug it in again. Still nothing? Turn USB debugging off and on again in Developer options.",
                             )
                             .color(t.error),
                         )

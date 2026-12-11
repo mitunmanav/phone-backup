@@ -13,20 +13,10 @@ pub fn detect() -> Vec<Phone> {
     let mut phones = out
         .map(|o| parse_adb_devices(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
-    // One phone on both USB and Wi-Fi is listed twice; keep the faster USB entry.
-    if phones
-        .iter()
-        .filter(|p| matches!(p, Phone::Adb { .. }))
-        .count()
-        > 1
-    {
-        phones.sort_by_key(|p| matches!(p, Phone::Adb { wifi: true, .. }));
-        let mut seen = std::collections::HashSet::new();
-        phones.retain(|p| match p {
-            Phone::Adb { serial, .. } => seen.insert(listed_id(serial)),
-            _ => true,
-        });
-    }
+    // Said only when no phone can be used: a stuck phone may still be in File transfer mode.
+    let stuck = phones.contains(&Phone::Stuck);
+    phones.retain(|p| p != &Phone::Stuck);
+    drop_wifi_twins(&mut phones, listed_id);
     for p in &mut phones {
         if let Phone::Adb {
             serial,
@@ -59,11 +49,45 @@ pub fn detect() -> Vec<Phone> {
     if !mtp.is_empty() {
         return mtp;
     }
-    if usb_problem() {
+    if stuck {
+        vec![Phone::Stuck]
+    } else if usb_problem() {
         vec![Phone::UsbFailed]
     } else {
         Vec::new()
     }
+}
+
+/// One phone on both USB and Wi-Fi is listed twice: keeps the faster USB entry. Two phones that
+/// give the same `id` on the same kind of link are two phones, as cheap ones can share a serial.
+fn drop_wifi_twins(phones: &mut Vec<Phone>, id: impl Fn(&str) -> String) {
+    // Asking a phone its id takes a moment; only a Wi-Fi entry can be a twin.
+    if !phones
+        .iter()
+        .any(|p| matches!(p, Phone::Adb { wifi: true, .. }))
+    {
+        return;
+    }
+    let on_usb: std::collections::HashSet<String> = phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Adb {
+                serial,
+                wifi: false,
+                ..
+            } => Some(id(serial)),
+            _ => None,
+        })
+        .collect();
+    if on_usb.is_empty() {
+        return;
+    }
+    phones.retain(|p| match p {
+        Phone::Adb {
+            serial, wifi: true, ..
+        } => !on_usb.contains(&id(serial)),
+        _ => true,
+    });
 }
 
 /// Said when more than one phone is in File transfer mode: the list cannot tell which is which,
@@ -200,6 +224,8 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
             }
             // "authorizing" is the moment the Allow prompt is on screen.
             "unauthorized" | "authorizing" => phones.push(Phone::Unauthorized),
+            // A Wi-Fi phone that left the network stays offline in the list for a while.
+            "offline" | "no" if !is_wifi(serial) => phones.push(Phone::Stuck),
             _ => {}
         }
     }
@@ -266,8 +292,9 @@ mod tests {
         );
         assert!(matches!(&phones[1], Phone::Adb { wifi: true, model, .. } if model == "SM G991B"));
         assert!(phones[2] == Phone::Unauthorized);
-        assert!(phones[3] == Phone::Unauthorized);
-        assert_eq!(phones.len(), 4);
+        assert!(phones[3] == Phone::Stuck);
+        assert!(phones[4] == Phone::Unauthorized);
+        assert_eq!(phones.len(), 5);
     }
 
     #[test]
@@ -285,10 +312,66 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_adb_has_no_permission_for_is_not_listed_as_ready() {
+    fn a_phone_adb_has_no_permission_for_is_listed_as_stuck() {
         let text = "List of devices attached\n\
             R58M  no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n";
+        assert!(parse_adb_devices(text) == [Phone::Stuck]);
+    }
+
+    #[test]
+    fn an_offline_phone_on_usb_is_listed_as_stuck() {
+        let text = "List of devices attached\nZX1  offline usb:1-1 transport_id:2\n";
+        assert!(parse_adb_devices(text) == [Phone::Stuck]);
+    }
+
+    #[test]
+    fn an_offline_phone_on_wifi_is_left_out() {
+        // adb keeps a phone that left the network as offline for a while; unplugging means nothing there.
+        let text = "List of devices attached\n192.168.1.5:41235  offline\n";
         assert!(parse_adb_devices(text).is_empty());
+    }
+
+    fn usb(serial: &str) -> Phone {
+        Phone::Adb {
+            serial: serial.into(),
+            model: "Pixel".into(),
+            wifi: is_wifi(serial),
+            battery: None,
+            level: None,
+            form: Form::Phone,
+        }
+    }
+
+    fn serials(phones: &[Phone]) -> Vec<&str> {
+        phones
+            .iter()
+            .filter_map(|p| match p {
+                Phone::Adb { serial, .. } => Some(serial.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_phone_on_both_usb_and_wifi_is_listed_once_by_usb() {
+        let mut phones = vec![usb("192.168.1.5:41235"), usb("R58M")];
+        drop_wifi_twins(&mut phones, |_| "R58M".into());
+        assert_eq!(serials(&phones), ["R58M"]);
+    }
+
+    #[test]
+    fn two_usb_phones_that_give_the_same_id_are_both_listed() {
+        // Cheap phones can share a serial such as 0123456789ABCDEF.
+        let mut phones = vec![usb("0123456789ABCDEF"), usb("emulator-5554")];
+        drop_wifi_twins(&mut phones, |_| "0123456789ABCDEF".into());
+        assert_eq!(serials(&phones), ["0123456789ABCDEF", "emulator-5554"]);
+    }
+
+    #[test]
+    fn two_wifi_phones_that_give_the_same_id_are_both_listed() {
+        let mut phones = vec![usb("192.168.1.5:5555"), usb("192.168.1.6:5555")];
+        drop_wifi_twins(&mut phones, |_| "same".into());
+        assert_eq!(serials(&phones), ["192.168.1.5:5555", "192.168.1.6:5555"]);
     }
 
     #[test]
