@@ -72,6 +72,34 @@ fn exports_a_whole_backup() {
 }
 
 #[test]
+fn the_messages_page_shows_each_text_safely_under_its_contact() {
+    let root = folder();
+    small_backup(root.path());
+
+    export(root.path(), &|_| {}).unwrap();
+
+    let html = read(&root.path().join(EXPORTS).join("messages.html"));
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.contains("<meta charset=\"utf-8\">"));
+    // One conversation, headed by the contact's name and number.
+    assert_eq!(html.matches("<section>").count(), 1, "{html}");
+    assert_eq!(html.matches("</section>").count(), 1, "{html}");
+    assert!(html.contains("Ann &quot;A&quot; Lee"), "{html}");
+    // The text arrives as words, never as markup the browser would run.
+    assert!(!html.contains("<script>alert(1)"), "{html}");
+    assert!(
+        html.contains(
+            "Hi, &quot;you&quot;\nline two 😀 &lt;script&gt;alert(1)&lt;/script&gt; &amp; done"
+        ),
+        "{html}"
+    );
+    // The reply is drawn as the phone owner's own message.
+    assert!(html.contains("<div class=\"msg me\">"), "{html}");
+    assert!(html.contains("Ok 👍"), "{html}");
+    assert_eq!(html.matches("<div class=\"msg").count(), 2, "{html}");
+}
+
+#[test]
 fn an_export_removes_files_left_from_an_earlier_one() {
     let root = folder();
     small_backup(root.path());
