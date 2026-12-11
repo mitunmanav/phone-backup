@@ -14,7 +14,7 @@ pub use adb::{
     step_lines, stop_server, storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
-pub use awake::{Awake, awake_left_on, awake_marked, awake_marks, stay_awake};
+pub use awake::{Awake, awake_left_on, awake_marked, awake_marks, mark_of, stay_awake};
 pub use device::{AdbDevice, Device, Each};
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;

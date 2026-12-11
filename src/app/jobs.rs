@@ -527,14 +527,17 @@ impl App {
             return;
         }
         let marks = phone::awake_marks();
+        if !phone::awake_marked(&marks) {
+            return;
+        }
+        // A mark is named after the phone's own serial number, which only the phone can say, so
+        // each phone is asked: one that was on Wi-Fi then may be on USB now.
         let left: Vec<String> = self
             .phones
             .iter()
             .flatten()
             .filter_map(|p| match p {
-                Phone::Adb { serial, .. } if phone::awake_marked(&marks, serial) => {
-                    Some(serial.clone())
-                }
+                Phone::Adb { serial, .. } => Some(serial.clone()),
                 _ => None,
             })
             .collect();

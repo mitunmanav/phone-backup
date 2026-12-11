@@ -146,6 +146,19 @@ impl FakePhone {
         }
     }
 
+    /// The same phone, joined again under adb serial `serial`: as after a Wi-Fi job ends and
+    /// the phone is plugged in by USB, or Wireless debugging starts again on another port.
+    pub fn joined_as(&self, serial: &str) -> Self {
+        FakePhone {
+            serial: serial.into(),
+            id: self.id.clone(),
+            android_id: Mutex::new(self.android_id.lock().unwrap().clone()),
+            state: Arc::clone(&self.state),
+            personal: Arc::clone(&self.personal),
+            helper: self.helper,
+        }
+    }
+
     /// Gives the phone a shell that reads and switches airplane mode, as Android 11 and later
     /// have, with airplane mode `on` or off now.
     pub fn airplane_mode(&self, on: bool) {

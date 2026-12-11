@@ -10,7 +10,7 @@
 //! the phone turn it off when the job could not, such as after an unplug.
 
 use crate::job::Msg;
-use crate::phone::{Device, is_wifi};
+use crate::phone::{Device, is_wifi, mark_of};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,15 +28,6 @@ pub fn marks_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Phone Backup")
         .join("airplane")
-}
-
-/// The mark of the phone with adb serial `serial` in `marks`.
-fn mark_of(marks: &Path, serial: &str) -> PathBuf {
-    let name: String = serial
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    marks.join(name)
 }
 
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.
@@ -170,9 +161,11 @@ mod tests {
     }
 
     #[test]
-    fn every_serial_gets_a_mark_name_windows_allows() {
-        let marks = Path::new("m");
-        assert_eq!(mark_of(marks, "R58M123"), marks.join("R58M123"));
-        assert_eq!(mark_of(marks, "a:b/c\\d"), marks.join("a_b_c_d"));
+    fn a_phone_with_a_serial_windows_keeps_for_a_device_is_marked() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = mark_of(marks.path(), "NUL");
+        fs::write(&mark, "NUL").unwrap();
+        assert!(marked(marks.path(), "NUL"));
+        assert!(!marked(marks.path(), "nul_"));
     }
 }
