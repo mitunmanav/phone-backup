@@ -45,6 +45,12 @@ fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Option<PathBuf>) -
         .find(|p| p.is_file())
 }
 
+/// The program `adb()` starts. With no adb found it is an empty name, which fails to start
+/// rather than letting the system search for some other program called adb.
+fn program(found: Option<PathBuf>) -> PathBuf {
+    found.unwrap_or_default()
+}
+
 pub fn adb_installed() -> bool {
     adb_path().is_some()
 }
@@ -52,7 +58,7 @@ pub fn adb_installed() -> bool {
 /// adb without a console window flashing up on every call.
 pub fn adb() -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut c = Command::new(adb_path().unwrap_or_else(|| "adb".into()));
+    let mut c = Command::new(program(adb_path()));
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     c
@@ -974,5 +980,13 @@ mod tests {
         let out = logged_for(&mut quick(), Duration::from_secs(30)).unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn with_no_adb_found_nothing_else_is_started() {
+        assert_eq!(program(None), PathBuf::new());
+        assert!(Command::new(program(None)).output().is_err());
+        let found = PathBuf::from("tools").join("adb");
+        assert_eq!(program(Some(found.clone())), found);
     }
 }
