@@ -400,7 +400,15 @@ fn take_place(
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
-    fs::rename(pulled, &job.local).map_err(|e| e.to_string())
+    // Antivirus can hold the new file for a moment. Without it in place, the older copy comes
+    // back from history.
+    crate::disk::rename_patiently(pulled, &job.local).map_err(|e| {
+        let _ = fs::remove_file(pulled);
+        match keep(&job.local, Keep::PutBack) {
+            true => e.to_string(),
+            false => format!("{e}; the older copy is in this run's history"),
+        }
+    })
 }
 
 /// A sealed copy of the file at `plain`, staged beside `sealed` with the phone's time `mtime`,
@@ -1012,6 +1020,26 @@ pub(crate) mod tests {
         let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
         assert_eq!(read("apps/com.x/base.apk"), "old base");
         assert_eq!(read("apps/com.x/split.apk"), "old split");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_take_its_place_gives_the_older_copy_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        // A folder where the file goes: the move cannot happen.
+        let job = job(root, "/sdcard/a.jpg", "files/a.jpg", 3);
+        fs::create_dir_all(job.local.join("in the way")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keep = |_: &Path, how: Keep| {
+            asked.borrow_mut().push(how);
+            true
+        };
+
+        assert!(take_place(&pulled, &job, None, &keep).is_err());
+        assert_eq!(*asked.borrow(), [Keep::Replaced, Keep::PutBack]);
+        assert!(!pulled.exists());
     }
 
     #[test]
