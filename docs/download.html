@@ -66,16 +66,17 @@
   </div>
 
   <div class="wrap ways">
-    <div class="way" data-store hidden>
+    <!-- Shown from the start, badge and all, so the page does not move when store.js runs. -->
+    <div class="way" data-store>
       <h2>Microsoft Store</h2>
       <p>The easiest way. It installs and updates by itself, with no Windows warning.</p>
-      <div class="actions"><a class="store-badge" data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36">Get it from Microsoft Store</a></div>
+      <div class="actions"><a class="store-badge" data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36"><picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)"><img src="store/badge-light.svg" width="161" height="44" alt="Get it from Microsoft Store"></picture></a></div>
     </div>
     <div class="release way" id="release" aria-busy="true">
       <h2>GitHub file</h2>
       <p>One file, nothing to install: download it and double-click. Windows may warn you once.</p>
       <div class="actions">
-        <a class="btn primary" data-github id="get" href="https://github.com/mitunmanav/phone-backup/releases/latest">
+        <a class="btn" data-github id="get" href="https://github.com/mitunmanav/phone-backup/releases/latest">
           <span data-px="down"></span>
           Download for Windows
         </a>
