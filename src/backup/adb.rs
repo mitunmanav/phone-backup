@@ -6,10 +6,12 @@ use crate::backup::checksums::{
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
+use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{Keep, pull};
 use crate::backup::report::{held_files, write_report};
-use crate::backup::{Kept, Pick, Summary, is_junk, kind};
+use crate::backup::tag::PHONE_TAG;
+use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
 use crate::disk::{
     fits, free_space, remove_stale_staging, safe_name, stale_staging_note, write_whole,
 };
@@ -395,35 +397,6 @@ fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
     Ok(safe_name(&format!("{model}_{id}")))
 }
 
-/// The backup folder in `dest` for the phone with Android ID `id`: `name` (see
-/// `backup_folder`), or `name_2`, `name_3`... when two phones give the same model and serial
-/// number, as some cheap phones do. The first of these that holds `id`, or no phone's ID yet,
-/// is the phone's; a folder from before IDs were saved goes to the first phone backed up into
-/// it. Without an ID the folder is `name`, as before.
-fn folder_for(dest: &Path, name: &str, id: Option<&str>) -> Result<PathBuf, String> {
-    let Some(id) = id else {
-        return Ok(dest.join(name));
-    };
-    for n in 1.. {
-        let dir = match n {
-            1 => dest.join(name),
-            n => dest.join(format!("{name}_{n}")),
-        };
-        match fs::read_to_string(dir.join(PHONE_ID)) {
-            Ok(held) if held.trim() == id => return Ok(dir),
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
-            Err(e) => {
-                return Err(format!(
-                    "Cannot read {PHONE_ID} in {}: {e}. Close any program using it, then press Try again.",
-                    dir.display()
-                ));
-            }
-        }
-    }
-    unreachable!("1.. never ends")
-}
-
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
 fn mark(root: &Path, id: &str) -> std::io::Result<()> {
     let path = root.join(PHONE_ID);
@@ -473,7 +446,18 @@ pub fn adb_backup_run(
     let status = |s: String| report(Msg::Status(s));
     let name = backup_folder(phone, model)?;
     let android_id = phone.android_id();
-    let root = folder_for(dest, &name, android_id.as_deref())?;
+    let on_phone = phone
+        .tag()
+        .map_err(|e| phone.interrupted().map_or(e, String::from))?;
+    let chosen = tag::choose(
+        dest,
+        &name,
+        model,
+        on_phone.as_deref(),
+        android_id.as_deref(),
+        shared_serial(&phone.id()),
+    )?;
+    let root = chosen.root;
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(LOCKED.into());
@@ -484,6 +468,8 @@ pub fn adb_backup_run(
             root.display()
         )
     };
+    // A folder no phone has marked yet: new, or from before phones were marked.
+    let unmarked = !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists();
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
@@ -498,14 +484,18 @@ pub fn adb_backup_run(
     let rec = Recorder::start(&root, "USB or Wi-Fi")
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
+    if unmarked && root != dest.join(&name) {
+        notes.push(tag::another_phone(&name, &root));
+    }
     if let Some(id) = &android_id {
-        if !root.join(PHONE_ID).exists() && root != dest.join(&name) {
-            notes.push(format!(
-                "Another phone with the same model and serial number is backed up in {name}, so this phone has its own folder, {}. A phone reset to its factory settings also counts as another phone.",
-                root.file_name().unwrap_or_default().to_string_lossy()
-            ));
-        }
         mark(&root, id).map_err(|e| cannot(PHONE_ID, e))?;
+    }
+    tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
+    if chosen.to_phone {
+        notes.push(match phone.put_tag(&chosen.tag) {
+            Ok(()) => tag::SAVED_ON_PHONE.into(),
+            Err(_) => tag::NOT_ON_PHONE.into(),
+        });
     }
     let disk = Disk::read(&root);
     let saved = disk.plain_rels(&root);
@@ -1615,55 +1605,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_made_for_another_phone_is_not_reused() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123_2"));
-    }
-
-    #[test]
-    fn a_folder_without_an_id_file_is_taken_over_and_marked() {
-        let dest = tempfile::tempdir().unwrap();
-        fs::create_dir_all(dest.path().join("Note_0123/files")).unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", Some("aaaa")).unwrap();
-        mark(&root, "aaaa").unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123"));
-        assert_eq!(fs::read_to_string(root.join(PHONE_ID)).unwrap(), "aaaa\n");
-        assert_eq!(
-            folder_for(dest.path(), "Note_0123", Some("bbbb")).unwrap(),
-            dest.path().join("Note_0123_2")
-        );
-    }
-
-    #[test]
-    fn each_phone_finds_its_own_folder_again() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-        mark(&dest.path().join("Note_0123_2"), "bbbb").unwrap();
-
-        let found = ["aaaa", "bbbb", "cccc"]
-            .map(|id| folder_for(dest.path(), "Note_0123", Some(id)).unwrap());
-
-        let names = found.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
-        assert_eq!(names, ["Note_0123", "Note_0123_2", "Note_0123_3"]);
-    }
-
-    #[test]
-    fn a_phone_without_an_id_keeps_the_folder_named_after_it() {
-        let dest = tempfile::tempdir().unwrap();
-        mark(&dest.path().join("Note_0123"), "aaaa").unwrap();
-
-        let root = folder_for(dest.path(), "Note_0123", None).unwrap();
-
-        assert_eq!(root, dest.path().join("Note_0123"));
-    }
-
-    #[test]
     fn finds_installers_the_phone_no_longer_lists() {
         let dir = PathBuf::from("apps").join("com.x");
         let listed = HashMap::from([(dir.clone(), HashSet::from(["base.apk".to_string()]))]);
@@ -2085,7 +2026,12 @@ mod tests {
                 "first: files {} copied {} errors {:?} data {:?}",
                 first.files, first.copied, first.errors, first.data
             );
-            assert!(first.notes.is_empty(), "{:?}", first.notes);
+            // Only the note that the ID file was saved, on a phone backed up for the first time.
+            assert!(
+                first.notes.iter().all(|n| n == tag::SAVED_ON_PHONE),
+                "{:?}",
+                first.notes
+            );
             assert!(first.problems.is_empty(), "{:?}", first.problems);
             let report = fs::read_to_string(first.root.join(REPORT)).unwrap();
             assert!(

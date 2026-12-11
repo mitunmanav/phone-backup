@@ -9,6 +9,7 @@ mod mtp;
 mod names;
 mod pull;
 mod report;
+pub(crate) mod tag;
 
 pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, pull_one, read_sizes, too_long};
 pub(crate) use adb::{PIECES, app_folder_denied};
@@ -26,6 +27,7 @@ pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
+pub use tag::{NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use {
@@ -254,6 +256,8 @@ pub(crate) fn is_junk(path: &str) -> bool {
         || path.contains("/.cache/")
         || (path.contains("/Android/data/") && path.contains("/cache/"))
         || (path.contains("/WhatsApp/Media/") && path.contains("/WhatsApp Stickers/"))
+        // Phone Backup's own ID file, which a restore must never put on another phone.
+        || path.ends_with(&format!("/{}", tag::ON_PHONE))
 }
 
 #[cfg(test)]
@@ -292,7 +296,8 @@ mod tests {
         assert!(is_junk("/sdcard/Movies/.cache/x.bin"));
         let wa = "/sdcard/Android/media/com.whatsapp/WhatsApp/Media";
         assert!(is_junk(&format!("{wa}/WhatsApp Stickers/s.webp")));
-        assert!(!is_junk(&format!("{wa}/WhatsApp Images/IMG-2.jpg")));
+        assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
+        assert!(is_junk("/storage/emulated/0/.phone-backup-id"));
         assert!(!is_junk("/sdcard/Documents/Sent/letter.pdf"));
         assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
     }

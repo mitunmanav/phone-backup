@@ -41,7 +41,7 @@ const SHARED_SERIALS: [&str; 8] = [
 const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share, and File transfer mode cannot tell such phones apart: another phone of the same model backed up here this way would share this folder. Turn on USB debugging to keep their backups apart.";
 
 /// True when `serial` is one that many phones give, or none.
-fn shared_serial(serial: &str) -> bool {
+pub(crate) fn shared_serial(serial: &str) -> bool {
     let serial = serial.trim();
     serial.is_empty()
         || SHARED_SERIALS

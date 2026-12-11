@@ -1,7 +1,7 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
+    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
     load_sum_file, load_sums, rel, sha256, sums_lost, unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
@@ -64,7 +64,7 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 8] = [
+const OWN_FILES: [&str; 9] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
@@ -73,6 +73,7 @@ const OWN_FILES: [&str; 8] = [
     LOCK,
     LOCK_COPY,
     PHONE_ID,
+    PHONE_TAG,
 ];
 
 /// One of the two backups being merged, with the sums it lists.
@@ -424,6 +425,20 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, text).unwrap();
         }
+    }
+
+    #[test]
+    fn a_merge_leaves_each_backup_its_own_phone_id() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Old_A"), root.path().join("New_B"));
+        put(&a, &[("files/a.jpg", "a"), (PHONE_TAG, "aaaa\nOld\n")]);
+        put(&b, &[("files/b.jpg", "b")]);
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/a.jpg").exists());
+        assert!(!b.join(PHONE_TAG).exists());
+        assert!(!b.join("phone-tag (2).txt").exists());
     }
 
     #[test]

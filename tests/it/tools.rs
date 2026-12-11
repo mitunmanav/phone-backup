@@ -1,7 +1,7 @@
 //! The Tools page's jobs on a backup and its phone: Free up space deletes from the phone only
 //! what the backup holds whole.
 
-use crate::common::{FakePhone, back_up, folder, put};
+use crate::common::{FakePhone, ID_FILE, back_up, folder, put};
 use phone_backup::restore::backup_files;
 use phone_backup::tools::{
     NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg,
@@ -40,6 +40,8 @@ fn free_up_space_deletes_only_files_whose_checksum_matches() {
     assert_eq!((matched.len(), left), (2, 1));
     assert!(said.starts_with("Deleted 2 files from the phone"), "{said}");
     assert_eq!(phone.paths(), ["/sdcard/DCIM/c.jpg"]);
+    // Phone Backup's ID file is not a backed-up file, so it stays.
+    assert!(phone.file(ID_FILE).is_some());
 }
 
 #[test]

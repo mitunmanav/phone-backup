@@ -1,6 +1,7 @@
 //! The one way the library talks to a phone. `AdbDevice` is a real phone through adb; scenario
 //! tests drive the same code with a phone made of files in memory.
 
+use crate::backup::tag;
 use crate::job::{STOPPED, stopped};
 use crate::phone::adb::{
     DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
@@ -8,6 +9,9 @@ use crate::phone::adb::{
 };
 use crate::phone::helper::{self, Helper, Notice};
 use std::path::{Path, PathBuf};
+
+/// Why a backup ends when the phone did not say whether it holds Phone Backup's ID.
+const NO_TAG_ANSWER: &str = "The phone did not answer when asked for Phone Backup's ID file. Unlock the phone, then press Try again.";
 
 /// The SHA-256 of an empty file, as `sha256sum /dev/null` prints it.
 const EMPTY_SUM: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -29,6 +33,22 @@ pub trait Device: Send + Sync {
         let id = said.trim();
         let real = !id.is_empty() && id != "null" && id.chars().all(|c| c.is_ascii_alphanumeric());
         real.then(|| id.to_string())
+    }
+
+    /// The ID Phone Backup saved on the phone (see `backup::tag`), or None when it holds none.
+    /// Err, in words for the user, when the phone did not answer.
+    fn tag(&self) -> Result<Option<String>, String> {
+        let said = self.shell_to_end(tag::READ)?;
+        tag::answer(&said).ok_or_else(|| NO_TAG_ANSWER.into())
+    }
+
+    /// Saves the ID `id` on the phone. Ok only when the phone gives it back.
+    fn put_tag(&self, id: &str) -> Result<(), String> {
+        let said = self.shell_to_end(&tag::write_line(id))?;
+        match tag::answer(&said) {
+            Some(Some(held)) if held == id => Ok(()),
+            _ => Err(tag::NOT_ON_PHONE.into()),
+        }
     }
 
     /// True when the phone has `sha256sum`. Older Android versions do not, and there a copy can

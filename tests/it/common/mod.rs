@@ -5,7 +5,7 @@
 mod fake_helper;
 mod fake_phone;
 
-pub use fake_phone::{FakePhone, TIME};
+pub use fake_phone::{FakePhone, ID_FILE, TIME};
 
 use phone_backup::backup::{Pick, adb_backup};
 use std::fs;

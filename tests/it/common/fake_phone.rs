@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
+/// Where the phone keeps Phone Backup's ID for it.
+pub const ID_FILE: &str = "/sdcard/.phone-backup-id";
+
 /// The time `put` gives a file, in Unix seconds.
 pub const TIME: i64 = 1_700_000_000;
 
@@ -48,6 +51,8 @@ struct State {
     pushes: usize,
     /// After this many whole pushes, the next copies half of each file and the phone is gone.
     push_cut: Option<usize>,
+    /// The phone does not let Phone Backup save its ID file.
+    id_refused: bool,
     gone: bool,
     stopped: bool,
     lines: Vec<String>,
@@ -380,9 +385,11 @@ impl FakePhone {
         self.state().files.get(path).map(|f| f.1)
     }
 
-    /// Every file path on the phone, sorted.
+    /// Every file path on the phone but Phone Backup's ID file, sorted: the files that are
+    /// the user's.
     pub fn paths(&self) -> Vec<String> {
-        self.state().files.keys().cloned().collect()
+        let s = self.state();
+        s.files.keys().filter(|p| *p != ID_FILE).cloned().collect()
     }
 
     /// Makes listing the folder `root` fail, as for an SD card the phone cannot read.
@@ -496,6 +503,11 @@ impl FakePhone {
         *self.android_id.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
     }
 
+    /// Makes the phone refuse Phone Backup's ID file, as a phone whose storage is full does.
+    pub fn refuse_id_file(&self) {
+        self.state().id_refused = true;
+    }
+
     /// Unplugs the phone now.
     pub fn unplug(&self) {
         self.state().gone = true;
@@ -533,6 +545,19 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         s.lines.push(line.into());
+        // Phone Backup's ID file is read, or saved and read back, in one line.
+        if line.contains(ID_FILE) {
+            if let Some(tag) = line.strip_prefix("echo ").and_then(|r| r.split(' ').next())
+                && !s.id_refused
+            {
+                s.files
+                    .insert(ID_FILE.into(), (format!("{tag}\n").into_bytes(), TIME));
+            }
+            return Ok(match s.files.get(ID_FILE) {
+                Some((b, _)) => format!("{}\n__pb_tag=1\n", String::from_utf8_lossy(b)),
+                None => "__pb_tag=0\n".into(),
+            });
+        }
         if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
             return Ok(match (s.airplane, rest.trim()) {
                 // What an older phone prints for a command its shell does not have.
