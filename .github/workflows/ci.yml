@@ -65,6 +65,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-fail-fast
 
+      # Downloads Google's adb the way the app does, so the signature check is tried on the
+      # real file.
+      - name: Check the adb download
+        run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
+
       - name: Build release binary
         run: cargo build --locked --release
 

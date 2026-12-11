@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Google publishes no checksum for this download, so HTTPS is the only check on it.
+/// Google publishes no checksum for this download; besides HTTPS, adb.exe and its two DLLs
+/// must carry Google's own valid code signature (see `signed_by_google`).
 const PLATFORM_TOOLS: &str =
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
 
@@ -81,6 +82,8 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
                 "--speed-time",
                 "60",
             ])
+            // Platform Tools is about 8 MB; far more is not that download.
+            .args(["--max-filesize", "200000000"])
             .arg("--output")
             .arg(&zip)
             .arg(PLATFORM_TOOLS),
@@ -88,9 +91,103 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
     .map_err(|e| {
         format!("Could not download adb ({e}). Check the internet connection, then try again.")
     })
-    .and_then(|()| install_adb(&zip, &part, dir));
+    .and_then(|()| install_adb(&zip, &part, dir, &signed_by_google));
     let _ = fs::remove_dir_all(&part);
     result
+}
+
+/// The publisher name on Google's code signature.
+#[cfg_attr(not(windows), allow(dead_code))]
+const GOOGLE: &str = "Google LLC";
+
+/// True when the program at `path` carries a valid code signature, from a certificate Windows
+/// trusts, made out to Google. Anything else, an unsigned file included, is false.
+#[cfg(windows)]
+fn signed_by_google(path: &Path) -> bool {
+    windows::signer(path).as_deref() == Some(GOOGLE)
+}
+
+/// Code signatures are a Windows matter: elsewhere nothing is downloaded.
+#[cfg(not(windows))]
+fn signed_by_google(_: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData, WinVerifyTrust,
+    };
+
+    /// The name on the certificate that signed `path`, once Windows has checked that the
+    /// signature is whole and comes from a certificate it trusts. None otherwise.
+    pub(super) fn signer(path: &Path) -> Option<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut file = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: wide.as_ptr(),
+            ..Default::default()
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            ..Default::default()
+        };
+        data.Anonymous.pFile = &mut file;
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        // SAFETY: `data` and `file` point at `wide`, which outlives both calls; the state the
+        // check opens is closed again below whatever it found.
+        let trusted =
+            unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) }
+                == 0;
+        let name = trusted.then(|| signer_name(data.hWVTStateData)).flatten();
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        // SAFETY: closes the state the call above opened.
+        unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+        name
+    }
+
+    /// The display name of the first signer's own certificate in a checked signature's state.
+    fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+        // SAFETY: `state` is open; each pointer is checked before it is read, and the name is
+        // written into a buffer of the length given.
+        unsafe {
+            let data = WTHelperProvDataFromStateData(state);
+            if data.is_null() {
+                return None;
+            }
+            let signer = WTHelperGetProvSignerFromChain(data, 0, 0, 0);
+            if signer.is_null() {
+                return None;
+            }
+            let cert = WTHelperGetProvCertFromChain(signer, 0);
+            if cert.is_null() || (*cert).pCert.is_null() {
+                return None;
+            }
+            let mut name = [0u16; 256];
+            let len = CertGetNameStringW(
+                (*cert).pCert,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                0,
+                std::ptr::null(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            ) as usize;
+            // The length counts the closing NUL; 1 means no name.
+            (len > 1).then(|| String::from_utf16_lossy(&name[..len - 1]))
+        }
+    }
 }
 
 /// Asks GitHub where its latest-release address points. Some(version) when that is newer than
@@ -136,8 +233,14 @@ fn newer_release(address: &str, current: &str) -> Result<Option<String>, String>
 }
 
 /// Unpacks the download into `part`, a folder of its own, and moves it into place only once
-/// adb.exe is there, so a broken download never leaves half a tool behind.
-fn install_adb(zip: &Path, part: &Path, dir: &Path) -> Result<(), String> {
+/// adb.exe is there and `signed` vouches for it and its DLLs, so a broken or changed download
+/// never leaves a tool behind.
+fn install_adb(
+    zip: &Path,
+    part: &Path,
+    dir: &Path,
+    signed: &dyn Fn(&Path) -> bool,
+) -> Result<(), String> {
     run_tool(
         windows_tool("tar.exe")
             .arg("-xf")
@@ -153,6 +256,16 @@ fn install_adb(zip: &Path, part: &Path, dir: &Path) -> Result<(), String> {
         .all(|f| unpacked.join(f).is_file())
     {
         return Err("The download did not contain adb. Try again.".into());
+    }
+    if !["adb.exe"]
+        .iter()
+        .chain(&ADB_DLLS)
+        .all(|f| signed(&unpacked.join(f)))
+    {
+        return Err(
+            "The downloaded adb is not signed by Google, so it was not installed. Try again later."
+                .into(),
+        );
     }
     let target = dir.join("platform-tools");
     if target.exists() {
@@ -227,7 +340,7 @@ mod tests {
         make_tools_dir(&tools).unwrap();
         let part = tools.join("platform-tools.part");
         fs::create_dir(&part).unwrap();
-        install_adb(&zip, &part, &tools).unwrap();
+        install_adb(&zip, &part, &tools, &|_| true).unwrap();
         assert!(tools.join("platform-tools/adb.exe").is_file());
     }
 
@@ -250,18 +363,18 @@ mod tests {
         }
         let whole = zip_of("whole.zip");
 
-        assert!(install_adb(&broken, &part, &dir).is_err());
+        assert!(install_adb(&broken, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
 
         fs::remove_dir_all(part.join("platform-tools")).unwrap();
-        install_adb(&whole, &part, &dir).unwrap();
+        install_adb(&whole, &part, &dir, &|_| true).unwrap();
         assert!(dir.join("platform-tools/adb.exe").is_file());
 
         // A folder already there is the user's: refuse, and leave it alone.
         fs::remove_file(dir.join("platform-tools/adb.exe")).unwrap();
         fs::write(dir.join("platform-tools/mine.txt"), "").unwrap();
         fs::remove_dir_all(part.join("platform-tools")).ok();
-        assert!(install_adb(&whole, &part, &dir).is_err());
+        assert!(install_adb(&whole, &part, &dir, &|_| true).is_err());
         assert!(dir.join("platform-tools/mine.txt").is_file());
     }
 
@@ -277,8 +390,44 @@ mod tests {
         fs::write(src.join("platform-tools").join(ADB_DLLS[0]), "").unwrap();
         let zip = zip_platform_tools(&src, &root.join("pt.zip"));
 
-        assert!(install_adb(&zip, &part, &dir).is_err());
+        assert!(install_adb(&zip, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_not_signed_by_google_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        let tools = src.join("platform-tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&part).unwrap();
+        for file in ["adb.exe"].iter().chain(&ADB_DLLS) {
+            fs::write(tools.join(file), "").unwrap();
+        }
+        let zip = zip_platform_tools(&src, &root.join("pt.zip"));
+        let unsigned_dll = |f: &Path| f.extension().is_none_or(|e| e != "dll");
+
+        let refused = install_adb(&zip, &part, &dir, &unsigned_dll).unwrap_err();
+        assert!(refused.contains("not signed by Google"), "{refused}");
+        assert!(!dir.join("platform-tools").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_program_signed_by_google_passes_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unsigned = tmp.path().join("adb.exe");
+        fs::write(&unsigned, "MZ").unwrap();
+        assert!(!signed_by_google(&unsigned));
+
+        // Signed, by Microsoft: a real signature, but not Google's.
+        let windir = std::env::var_os("WINDIR").unwrap();
+        let notepad = Path::new(&windir).join("System32").join("notepad.exe");
+        if windows::signer(&notepad).is_some() {
+            assert!(!signed_by_google(&notepad));
+        }
     }
 
     #[test]
@@ -318,6 +467,7 @@ mod tests {
             let dir = tmp.path();
             get_adb_into(dir).unwrap();
             let adb_exe = dir.join("platform-tools/adb.exe");
+            assert!(signed_by_google(&adb_exe));
             assert!(
                 Command::new(adb_exe)
                     .arg("version")
