@@ -9,7 +9,7 @@ use crate::disk::{STAGING_PREFIX, Staged, free_on, is_staging, process_alive, sa
 use crate::job::{LOCKED, Msg};
 use crate::library::history::stamp;
 use crate::password::{
-    LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect, relist,
+    LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect_until, relist,
     set_password,
 };
 use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
@@ -446,7 +446,7 @@ pub fn open_archive(
     let made = unpack(&mut a, &survey, &staging, pw, say, stop)
         .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)))
         .and_then(|(n, (mismatched, missing), mark)| {
-            let sealed = seal_again(&staging, mark.as_ref(), password, say)?;
+            let sealed = seal_again(&staging, mark.as_ref(), password, say, stop)?;
             Ok((n, mismatched, missing, sealed))
         });
     let (n, mismatched, missing, sealed) = match made {
@@ -514,6 +514,7 @@ fn seal_again(
     mark: Option<&serde_json::Value>,
     password: Option<&str>,
     say: &dyn Fn(String),
+    stop: &dyn Fn() -> bool,
 ) -> Result<Option<Recovery>, String> {
     let scope = match mark.and_then(|m| m["scope"].as_str()) {
         Some("data") => Scope::Data,
@@ -524,15 +525,24 @@ fn seal_again(
         return Ok(None);
     };
     set_password(staging, pw, scope)?;
-    protect(staging, &|m| {
-        if let Msg::Progress { done, total, now } = m {
-            say(format!(
-                "Protecting {} of {}: {now}",
-                count(done + 1),
-                files(total)
-            ));
-        }
-    })?;
+    let sealed = protect_until(
+        staging,
+        &|m| {
+            if let Msg::Progress { done, total, now } = m {
+                say(format!(
+                    "Protecting {} of {}: {now}",
+                    count(done + 1),
+                    files(total)
+                ));
+            }
+        },
+        stop,
+    );
+    // The unpack is thrown away on Stop, so the words about finishing it later do not apply.
+    if stop() {
+        return Err(STOPPED_OPEN.into());
+    }
+    sealed?;
     Ok(Some(make_recovery(staging)))
 }
 
@@ -770,7 +780,7 @@ fn secs_of(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::backup::{REPORT, update_sums, verify};
-    use crate::password::{forget, unlock};
+    use crate::password::{forget, protect, unlock};
     use crate::store::read_text;
 
     fn backup(root: &Path) {
@@ -943,6 +953,28 @@ mod tests {
         forget(&opened.folder);
         unlock(&opened.folder, "zip pw").unwrap();
         forget(&opened.folder);
+        forget(root);
+    }
+
+    #[test]
+    fn stop_while_protecting_an_unpacked_backup_keeps_nothing() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, dest) = (root.path(), tempfile::tempdir().unwrap());
+        backup(root);
+        set_password(root, "backup pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
+        let zip = out.path().join("Locked.zip");
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        // Stop is pressed once the unpack has started protecting the files again.
+        let sealing = std::cell::Cell::new(false);
+        let say = |line: String| sealing.set(sealing.get() || line.starts_with("Protecting"));
+        let err = open_archive(&zip, dest.path(), Some("zip pw"), &say, &|| sealing.get())
+            .err()
+            .unwrap();
+
+        assert_eq!(err, STOPPED_OPEN);
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
         forget(root);
     }
 

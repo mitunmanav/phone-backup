@@ -9,4 +9,4 @@ pub use lock::{
     has_recovery, hex, key, key_of, lock_of, locked, make_recovery, set_password, set_scope,
     unlock, unlock_with_recovery,
 };
-pub use protect::{protect, relist, unprotect};
+pub use protect::{protect, protect_until, relist, unprotect};

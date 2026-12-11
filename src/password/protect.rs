@@ -102,8 +102,15 @@ struct Converted {
 }
 
 /// Seals or opens each file so that exactly the files `scope` covers are sealed (None: none
-/// are), then renames them in the checksums and the history. Needs the backup unlocked.
-fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Converted, String> {
+/// are), then renames them in the checksums and the history. Needs the backup unlocked. Ends
+/// early on the job's Stop or when `stop` says so.
+fn convert(
+    root: &Path,
+    scope: Option<Scope>,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+) -> Result<Converted, String> {
+    let stopped = || stopped() || stop();
     let key = key(root).ok_or(LOCKED)?;
     let mut out = Converted::default();
     // An older copy moved into history may itself need converting, so look once more.
@@ -121,7 +128,7 @@ fn convert(root: &Path, scope: Option<Scope>, report: &dyn Fn(Msg)) -> Result<Co
         let moved_before = out.moved;
         let mut history: Option<Recorder> = None;
         for f in &todo {
-            if hold() {
+            if hold() || stop() {
                 break;
             }
             report(Msg::Progress {
@@ -358,13 +365,22 @@ fn moved_note(moved: usize) -> String {
 /// Seals the backup's files for its password's scope: on a new password, after the scope
 /// changed, or to finish a change that was stopped.
 pub fn protect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
+    protect_until(root, report, &|| false)
+}
+
+/// `protect` that also ends when `stop` says so, for a tool with its own Stop button.
+pub fn protect_until(
+    root: &Path,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     if locked(root) {
         report(Msg::Locked(root.to_path_buf()));
         return Err(LOCKED.into());
     }
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
     set_pending(root, Some(Pending::Protect))?;
-    let done = convert(root, Some(lock.scope), report)?;
+    let done = convert(root, Some(lock.scope), report, stop)?;
     set_pending(root, None)?;
     let what = match lock.scope {
         Scope::Data => "Contacts, calls, messages and calendar are",
@@ -386,7 +402,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         return Err(LOCKED.into());
     }
     set_pending(root, Some(Pending::Remove))?;
-    let done = convert(root, None, report)?;
+    let done = convert(root, None, report, &|| false)?;
     let left = backup_files_all(root)?
         .into_iter()
         .filter(|f| is_sealed(f))
