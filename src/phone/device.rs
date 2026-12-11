@@ -5,7 +5,7 @@ use crate::backup::tag;
 use crate::job::{STOPPED, stopped};
 use crate::phone::adb::{
     DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
-    run_said, sh_quote, shell,
+    run_said, said_success, sh_quote, shell,
 };
 use crate::phone::helper::{self, Helper, Notice};
 use std::path::{Path, PathBuf};
@@ -228,7 +228,7 @@ impl Device for AdbDevice {
         c.args(["-s", &self.serial, "install-multiple"]).args(apks);
         // With the error output: adb says there why the phone refused the app.
         let said = run_said(c).ok_or_else(|| NO_ADB.to_string())?;
-        if said.contains("Success") {
+        if said_success(&said) {
             Ok(())
         } else {
             Err(said)

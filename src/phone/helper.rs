@@ -7,7 +7,7 @@
 
 use crate::job::stopped;
 use crate::password::{crypt, hex};
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, shell};
+use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -251,7 +251,7 @@ fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
         return Err(e.into());
     }
     let said = said.ok_or_else(|| NO_ADB.to_string())?;
-    if !said.contains("Success") {
+    if !said_success(&said) {
         return Err(install_error(&said));
     }
     Ok(())
