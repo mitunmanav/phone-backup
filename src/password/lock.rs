@@ -232,7 +232,9 @@ fn read_lock(path: &Path) -> Result<Option<Lock>, String> {
 
 /// True when the backup has a password, or a password file that cannot be read.
 pub fn has_password(root: &Path) -> bool {
-    root.join(LOCK).exists() || root.join(LOCK_COPY).exists()
+    [LOCK, LOCK_COPY]
+        .iter()
+        .any(|name| root.join(name).try_exists().unwrap_or(true))
 }
 
 /// Saves both copies, each synced before it replaces the old one.
@@ -769,6 +771,25 @@ mod tests {
         fs::write(root.path().join(LOCK), "not json").unwrap();
         assert!(has_password(root.path()) && locked(root.path()));
         assert!(lock_of(root.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_looked_in_counts_as_having_a_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Folder::new();
+        let root = root.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::metadata(root.join(LOCK)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("this user looks in any folder: nothing checked");
+            return;
+        }
+
+        let found = has_password(root);
+
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(found);
     }
 
     #[test]

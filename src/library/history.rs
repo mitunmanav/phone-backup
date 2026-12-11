@@ -6,7 +6,7 @@
 use crate::backup::{inside, load_sums, rel, sha256};
 use crate::disk::{Staged, no_link_below, walk, write_whole};
 use crate::job::{Msg, stopped};
-use crate::password::{Scope, crypt, key, lock_of};
+use crate::password::{Scope, crypt, key_of, lock_of};
 use crate::store::{plain_path, protects, stored};
 use crate::words::{count, files};
 use std::cell::{Cell, RefCell};
@@ -551,14 +551,13 @@ impl Recorder {
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
         let seq = read_runs(root)?.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        // A password file that cannot be read may mean a password: copies must not go plain.
+        let lock = lock_of(root).map_err(std::io::Error::other)?;
         Ok(Recorder {
             root: root.to_path_buf(),
             dir: root.join(HISTORY).join(&name),
             sums: load_sums(root)?,
-            seal: lock_of(root)
-                .ok()
-                .flatten()
-                .and_then(|l| Some((key(root)?, l.scope))),
+            seal: lock.and_then(|l| Some((key_of(&l)?, l.scope))),
             run: RefCell::new(Run {
                 name,
                 when,
@@ -1107,7 +1106,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::backup::{keep_data, update_sums};
-    use crate::password::{forget, set_password};
+    use crate::password::{forget, key, set_password};
     use crate::store::read_text;
 
     /// One run: writes `files` (path, text) into the latest folder, keeping replaced copies.
@@ -1357,6 +1356,16 @@ mod tests {
         let root = dir.path();
         // A file where the folder of older versions should be: listing it fails.
         fs::write(root.join(HISTORY), "").unwrap();
+
+        assert!(Recorder::start(root, "test").is_err());
+    }
+
+    /// Copies it moves aside would be kept plain in a backup with a password.
+    #[test]
+    fn a_run_does_not_start_when_the_password_file_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(crate::password::LOCK), "not json").unwrap();
 
         assert!(Recorder::start(root, "test").is_err());
     }
