@@ -1420,7 +1420,7 @@ impl App {
             }
         };
         p.copies.push(dir.clone());
-        let to = dir.join(key.file_name().unwrap_or_default());
+        let to = copy_path(&dir, &key);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         p.fetch = Some(Fetch {
             key: key.clone(),
@@ -1586,9 +1586,27 @@ impl App {
     }
 }
 
+/// Where the copy of phone file `key` goes in `dir`: under its name made legal on Windows, since a
+/// phone name may hold : ? * or be a device name, which Windows refuses or reads as something else.
+fn copy_path(dir: &Path, key: &Path) -> PathBuf {
+    dir.join(disk::safe_name(
+        &key.file_name().unwrap_or_default().to_string_lossy(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_copy_gets_a_name_windows_takes() {
+        let dir = Path::new("slot");
+        let at = |name: &str| copy_path(dir, &Path::new("DCIM").join(name));
+        assert_eq!(at("beach.jpg"), dir.join("beach.jpg"));
+        assert_eq!(at("what?.jpg"), dir.join("what_.jpg"));
+        assert_eq!(at("a:b.mp4"), dir.join("a_b.mp4"));
+        assert_eq!(at("CON.jpg"), dir.join("_CON.jpg"));
+    }
 
     #[test]
     fn previews_pictures_only() {
