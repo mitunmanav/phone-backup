@@ -381,20 +381,16 @@ fn update<T>(
 ) -> Result<T, String> {
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let mut lock = read_through(root, false)?.ok_or("This backup has no password.")?;
-    // A signed file is signed again after the change, which needs the data key; a file from
-    // before 2.1.1 is signed by its first change made with the backup unlocked.
-    let data = key_of(&lock);
-    if data.is_none() && (lock.sig.is_some() || lock.needs_sig()) {
+    // What the password protects is changed only by someone who can open the backup, even in
+    // a file from before 2.1.1 that has no signature to break. A signed file is signed again
+    // after the change, which needs the data key too.
+    let Some(data) = key_of(&lock) else {
         return Err("Unlock the backup first.".into());
-    }
+    };
     let out = change(&mut lock)?;
-    if let Some(data) = &data {
-        lock.sign(data);
-    }
+    lock.sign(&data);
     save(root, &lock)?;
-    if let Some(data) = data {
-        keys().insert(lock.id, (data, true));
-    }
+    keys().insert(lock.id, (data, true));
     Ok(out)
 }
 
@@ -926,6 +922,24 @@ mod tests {
 
         assert_eq!(
             set_scope(root, Scope::Data),
+            Err("Unlock the backup first.".into())
+        );
+        assert_eq!(fs::read(root.join(LOCK)).unwrap(), before);
+    }
+
+    #[test]
+    fn an_old_unsigned_file_is_not_changed_while_locked() {
+        let root = Folder::new();
+        let root = root.path();
+        save_old(root, "pw", None);
+        let before = fs::read(root.join(LOCK)).unwrap();
+
+        assert_eq!(
+            set_scope(root, Scope::Data),
+            Err("Unlock the backup first.".into())
+        );
+        assert_eq!(
+            set_pending(root, Some(Pending::Remove)),
             Err("Unlock the backup first.".into())
         );
         assert_eq!(fs::read(root.join(LOCK)).unwrap(), before);
