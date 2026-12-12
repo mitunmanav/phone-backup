@@ -374,8 +374,10 @@ fn heif_exif_at(head: &[u8]) -> Option<(u64, u64)> {
 
     // The item list: which item is the Exif one.
     let iinf = find(b"iinf")?;
+    // An empty box has no version byte, and is no list.
+    let version = *iinf.first()?;
     let mut at = 4;
-    number(iinf, &mut at, if iinf[0] == 0 { 2 } else { 4 })?;
+    number(iinf, &mut at, if version == 0 { 2 } else { 4 })?;
     let id = boxes(iinf.get(at..)?).into_iter().find_map(|(k, infe)| {
         let v = *infe.first()?;
         if k != *b"infe" || v < 2 {
@@ -554,6 +556,24 @@ mod tests {
         file.extend(mp4_box(b"mdat", &mdat));
         assert_eq!(&file[at as usize..at as usize + 4], [0, 0, 0, 6]);
         file
+    }
+
+    /// The `meta` box of a HEIC file holding `inside`, the boxes a phone puts there.
+    fn heic_meta(inside: &[Vec<u8>]) -> Vec<u8> {
+        let mut meta_body = vec![0, 0, 0, 0];
+        for b in inside {
+            meta_body.extend(b);
+        }
+        let mut file = mp4_box(b"ftyp", b"heicmif1heic");
+        file.extend(mp4_box(b"meta", &meta_body));
+        file
+    }
+
+    #[test]
+    fn a_heic_with_an_empty_item_list_has_no_date_and_no_crash() {
+        let file = heic_meta(&[mp4_box(b"iinf", &[])]);
+
+        assert_eq!(heif_exif_at(&file), None);
     }
 
     #[test]
