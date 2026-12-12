@@ -4,7 +4,9 @@ use crate::backup::{rel, sha256_bytes};
 use crate::disk::{Staged, write_whole};
 use crate::job::LOCKED;
 use crate::library::HISTORY;
-use crate::password::{LOCK, LOCK_COPY, Scope, crypt, hex, key, key_of, lock_of, locked};
+use crate::password::{
+    CHANGED, LOCK, LOCK_COPY, Scope, changed_since_unlock, crypt, hex, key, key_of, lock_of, locked,
+};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -255,6 +257,8 @@ fn copy_with(src: &Path, dst: &Path, seal: Option<&crypt::Key>, hash: bool) -> i
 /// Err when it protects it but was not unlocked.
 pub fn seal_in(root: &Path, path: &Path) -> io::Result<Option<crypt::Key>> {
     match lock_of(root).map_err(io::Error::other)? {
+        // A scope changed outside the app must not send files out plain.
+        Some(l) if changed_since_unlock(&l) => Err(io::Error::other(CHANGED)),
         Some(l) if protects(l.scope, &rel(root, path)) => {
             key_of(&l).map(Some).ok_or_else(locked_error)
         }

@@ -2875,6 +2875,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hkdf",
+ "hmac",
  "image",
  "mtp-rs",
  "qrcodegen",

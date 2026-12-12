@@ -11,7 +11,7 @@
 //! Files are read and written a chunk at a time, so videos never sit whole in memory.
 
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
@@ -30,6 +30,8 @@ const CHUNK: usize = 1 << 20;
 const TAG: usize = 16;
 
 const FILE_INFO: &[u8] = b"phone-backup file key v1";
+
+const SETTINGS_INFO: &[u8] = b"phone-backup settings key v1";
 
 /// Argon2id settings: 64 MiB of memory, 3 passes, 1 lane.
 pub const ARGON_M: u32 = 64 * 1024;
@@ -103,8 +105,18 @@ pub const MAX_ARGON_P: u32 = 8;
 /// Shortest salt read from a password file. New passwords use 16 bytes.
 pub const MIN_SALT: usize = 16;
 
-/// Bytes of a key sealed by [`wrap`]: nonce, key and tag.
-pub const WRAPPED: usize = 12 + 32 + TAG;
+/// Bytes of a key sealed the way versions before 2.1.1 did: nonce, key and tag.
+pub const WRAPPED_OLD: usize = 12 + 32 + TAG;
+
+/// Bytes of a key sealed by [`wrap`]: a first byte that says how, then nonce, key and tag.
+pub const WRAPPED: usize = 1 + WRAPPED_OLD;
+
+/// First byte of a key sealed by [`wrap`].
+const SEALED_V2: u8 = 2;
+
+/// Sealed into every key [`wrap`] makes. A key sealed with it never opens the old way, so its
+/// first byte cannot be taken off to pass it for one sealed before password files were signed.
+const SIGNED: &[u8] = b"phone-backup signed settings v1";
 
 /// True when Argon2id settings read from a file are safe to run: within the limits above.
 pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
@@ -114,8 +126,25 @@ pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
         && salt_len >= MIN_SALT
 }
 
-/// Seals `key` with `with`: a random 12-byte nonce, then the sealed key and its tag (60 bytes).
+/// Seals `key` with `with`: a first byte, a random 12-byte nonce, then the sealed key and its
+/// tag (61 bytes).
 pub fn wrap(with: &Key, key: &Key) -> Vec<u8> {
+    let nonce: [u8; 12] = random();
+    let sealed = Aes256Gcm::new(with.bytes().into())
+        .encrypt(
+            &Nonce::<Aes256Gcm>::from(nonce),
+            Payload {
+                msg: key.bytes().as_slice(),
+                aad: SIGNED,
+            },
+        )
+        .expect("a 32-byte key always seals");
+    [[SEALED_V2].as_slice(), nonce.as_slice(), &sealed].concat()
+}
+
+/// A key sealed the way versions before 2.1.1 did: nonce, key and tag, with nothing bound in.
+#[cfg(test)]
+pub(crate) fn wrap_old(with: &Key, key: &Key) -> Vec<u8> {
     let nonce: [u8; 12] = random();
     let sealed = Aes256Gcm::new(with.bytes().into())
         .encrypt(&Nonce::<Aes256Gcm>::from(nonce), key.bytes().as_slice())
@@ -123,13 +152,41 @@ pub fn wrap(with: &Key, key: &Key) -> Vec<u8> {
     [nonce.as_slice(), &sealed].concat()
 }
 
-/// Opens what `wrap` sealed. None for the wrong key or damaged bytes.
-pub fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Key> {
+/// What [`unwrap`] found in a sealed key.
+pub enum Unwrapped {
+    /// Opened, sealed by [`wrap`].
+    Key(Key),
+    /// Opened, sealed the way versions before 2.1.1 did.
+    Old(Key),
+    /// Sealed by [`wrap`], with its first byte taken off: the file that held it was changed.
+    Changed,
+}
+
+/// Opens what `wrap` sealed, or a key sealed the old way. None for the wrong key or damaged
+/// bytes.
+pub fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Unwrapped> {
+    match wrapped {
+        [SEALED_V2, rest @ ..] if wrapped.len() == WRAPPED => {
+            open_sealed(with, rest, SIGNED).map(Unwrapped::Key)
+        }
+        _ if wrapped.len() == WRAPPED_OLD => match open_sealed(with, wrapped, b"") {
+            Some(key) => Some(Unwrapped::Old(key)),
+            None => open_sealed(with, wrapped, SIGNED).map(|_| Unwrapped::Changed),
+        },
+        _ => None,
+    }
+}
+
+/// Opens a nonce, sealed key and tag sealed with `aad`.
+fn open_sealed(with: &Key, wrapped: &[u8], aad: &[u8]) -> Option<Key> {
     let (nonce, sealed) = wrapped.split_at_checked(12)?;
     let nonce: [u8; 12] = nonce.try_into().ok()?;
     let open = Zeroizing::new(
         Aes256Gcm::new(with.bytes().into())
-            .decrypt(&Nonce::<Aes256Gcm>::from(nonce), sealed)
+            .decrypt(
+                &Nonce::<Aes256Gcm>::from(nonce),
+                Payload { msg: sealed, aad },
+            )
             .ok()?,
     );
     if open.len() != 32 {
@@ -138,6 +195,32 @@ pub fn unwrap(with: &Key, wrapped: &[u8]) -> Option<Key> {
     let mut key = Zeroizing::new([0; 32]);
     key.copy_from_slice(&open);
     Some(Key(key))
+}
+
+/// Signs a password file's `settings` with the data key: HMAC-SHA256 under a key made from it
+/// for this alone, so nobody without the password can change what the file says.
+pub fn sign(key: &Key, settings: &[u8]) -> [u8; 32] {
+    use hmac::Mac;
+    let mut mac = settings_mac(key);
+    mac.update(settings);
+    mac.finalize().into_bytes().into()
+}
+
+/// True when `sig` is [`sign`] of `settings` with `key`. Compared in constant time.
+pub fn signed(key: &Key, settings: &[u8], sig: &[u8]) -> bool {
+    use hmac::Mac;
+    let mut mac = settings_mac(key);
+    mac.update(settings);
+    mac.verify_slice(sig).is_ok()
+}
+
+fn settings_mac(key: &Key) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::KeyInit as _;
+    let mut k = Zeroizing::new([0; 32]);
+    hkdf::Hkdf::<sha2::Sha256>::new(None, key.bytes())
+        .expand(SETTINGS_INFO, k.as_mut_slice())
+        .expect("32 bytes is a valid HKDF length");
+    hmac::Hmac::<sha2::Sha256>::new_from_slice(k.as_slice()).expect("HMAC takes any key length")
 }
 
 /// The key for one file: HKDF-SHA256 of the data key, salted with the file's id.
@@ -532,14 +615,52 @@ mod tests {
         assert!(decrypt_bytes(&k, &swapped).is_err());
     }
 
+    fn opened(found: Option<Unwrapped>) -> (&'static str, Option<[u8; 32]>) {
+        match found {
+            Some(Unwrapped::Key(k)) => ("new", Some(*k.bytes())),
+            Some(Unwrapped::Old(k)) => ("old", Some(*k.bytes())),
+            Some(Unwrapped::Changed) => ("changed", None),
+            None => ("none", None),
+        }
+    }
+
     #[test]
     fn wraps_and_unwraps_the_data_key() {
         let (pw, data) = (key(4), Key::random());
         let wrapped = wrap(&pw, &data);
-        assert_eq!(wrapped.len(), 12 + 32 + 16);
-        assert_eq!(unwrap(&pw, &wrapped).unwrap().bytes(), data.bytes());
+        assert_eq!(wrapped.len(), 1 + 12 + 32 + 16);
+        assert_eq!(opened(unwrap(&pw, &wrapped)), ("new", Some(*data.bytes())));
         assert!(unwrap(&key(5), &wrapped).is_none());
         assert!(unwrap(&pw, &wrapped[..20]).is_none());
+    }
+
+    #[test]
+    fn a_key_sealed_before_2_1_1_still_opens_and_says_so() {
+        let (pw, data) = (key(4), Key::random());
+        let wrapped = wrap_old(&pw, &data);
+        assert_eq!(opened(unwrap(&pw, &wrapped)), ("old", Some(*data.bytes())));
+        assert!(unwrap(&key(5), &wrapped).is_none());
+    }
+
+    #[test]
+    fn a_new_key_with_its_first_byte_taken_off_is_found_out() {
+        let (pw, data) = (key(4), Key::random());
+        let wrapped = wrap(&pw, &data);
+        assert_eq!(opened(unwrap(&pw, &wrapped[1..])), ("changed", None));
+        // Another first byte is damage, not an old key.
+        let mut other = wrapped.clone();
+        other[0] = 3;
+        assert!(unwrap(&pw, &other).is_none());
+    }
+
+    #[test]
+    fn a_signature_matches_only_its_settings_and_key() {
+        let data = Key::random();
+        let sig = sign(&data, b"scope=all");
+        assert!(signed(&data, b"scope=all", &sig));
+        assert!(!signed(&data, b"scope=data", &sig));
+        assert!(!signed(&Key::random(), b"scope=all", &sig));
+        assert!(!signed(&data, b"scope=all", &sig[..31]));
     }
 
     #[test]
