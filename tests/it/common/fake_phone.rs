@@ -5,7 +5,7 @@
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
-use phone_backup::job::STOPPED;
+use phone_backup::job::{Cancel, STOPPED};
 use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -99,6 +99,8 @@ struct State {
     airplane_at_push: Vec<bool>,
     /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
     stay_on: Option<u8>,
+    /// Stop is pressed on these buttons once a shell line holding this text has run.
+    stop_after_line: Option<(String, Cancel)>,
 }
 
 pub struct FakePhone {
@@ -593,6 +595,23 @@ impl FakePhone {
         self.state().pulls
     }
 
+    /// Presses Stop on `cancel` as soon as a shell line holding `text` has run, as a user
+    /// would while the phone works on it.
+    pub fn stop_after_line(&self, text: &str, cancel: &Cancel) {
+        self.state().stop_after_line = Some((text.into(), cancel.clone()));
+    }
+
+    /// Presses Stop if `line` is the one `stop_after_line` waits for.
+    fn after_line(&self, line: &str) {
+        let pressed = self
+            .state()
+            .stop_after_line
+            .take_if(|(text, _)| line.contains(text.as_str()));
+        if let Some((_, cancel)) = pressed {
+            cancel.stop();
+        }
+    }
+
     /// Every shell line the job sent, in order.
     pub fn shell_lines(&self) -> Vec<String> {
         self.state().lines.clone()
@@ -700,11 +719,15 @@ impl Device for FakePhone {
     }
 
     fn shell(&self, line: &str) -> Result<String, String> {
-        self.run(line)
+        let out = self.run(line);
+        self.after_line(line);
+        out
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        self.run(line)
+        let out = self.run(line);
+        self.after_line(line);
+        out
     }
 
     /// Answers only `content read` of a picture message part, ended as the backup asks.

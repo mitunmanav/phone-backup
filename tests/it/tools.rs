@@ -2,10 +2,11 @@
 //! what the backup holds whole.
 
 use crate::common::{FakePhone, ID_FILE, back_up, folder, put};
+use phone_backup::job::Cancel;
 use phone_backup::restore::backup_files;
 use phone_backup::tools::{
-    NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates, heic_to_jpg,
-    match_on_phone,
+    CHECK_STOPPED, NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates,
+    heic_to_jpg, match_on_phone,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,8 +14,13 @@ use std::path::{Path, PathBuf};
 /// A backed-up phone with three photos, its backup folder, and every file of that backup, as Free up space is
 /// given them.
 fn backed_up(dest: &Path) -> (FakePhone, PathBuf, Vec<OnPhone>) {
+    backed_up_photos(dest, &["a", "b", "c"])
+}
+
+/// [`backed_up`] with a photo for each of `names`.
+fn backed_up_photos(dest: &Path, names: &[&str]) -> (FakePhone, PathBuf, Vec<OnPhone>) {
     let phone = FakePhone::new();
-    for name in ["a", "b", "c"] {
+    for name in names {
         phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
     }
     let root = back_up(&phone, dest);
@@ -74,6 +80,57 @@ fn free_up_space_keeps_a_file_changed_on_the_phone_after_the_check() {
     assert_eq!(
         phone.file("/sdcard/DCIM/b.jpg").as_deref(),
         Some(&b"photo b, edited on the phone"[..])
+    );
+}
+
+#[test]
+fn free_up_space_stopped_while_checking_deletes_nothing() {
+    let dest = folder();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let cancel = Cancel::new();
+    let _tool = cancel.enter();
+    phone.stop_after_line("stat", &cancel);
+
+    let e = match_on_phone(&phone, &root, &wanted).unwrap_err();
+
+    assert_eq!(e, CHECK_STOPPED);
+    assert_eq!(phone.paths().len(), 3, "the three photos stay");
+}
+
+#[test]
+fn free_up_space_stopped_midway_says_what_it_deleted_and_what_is_left() {
+    let dest = folder();
+    let names: Vec<String> = (0..40).map(|i| format!("photo {i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (phone, root, wanted) = backed_up_photos(dest.path(), &names);
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
+    let cancel = Cancel::new();
+    let _tool = cancel.enter();
+    // Stop is pressed while the phone runs the first line of deletes.
+    phone.stop_after_line("DEL:", &cancel);
+
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
+
+    let left = phone.paths().len();
+    let deleted = names.len() - left;
+    assert!(deleted > 0 && left > 0, "{deleted} deleted, {left} left");
+    assert!(
+        said.starts_with(&format!(
+            "You stopped deleting. Deleted {deleted} files from the phone"
+        )),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "{left} files stayed on the phone because they had not been reached."
+        )),
+        "{said}"
+    );
+    let deletes = phone.shell_lines();
+    assert_eq!(
+        deletes.iter().filter(|l| l.contains("DEL:")).count(),
+        1,
+        "no delete line starts after Stop"
     );
 }
 
@@ -169,6 +226,47 @@ fn duplicates_say_what_they_could_not_read() {
         unread.as_deref(),
         Some("1 file or folder in the backup could not be read, so what it holds is left out.")
     );
+}
+
+#[test]
+fn duplicates_stopped_midway_change_nothing() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    for name in ["a", "b", "c", "d"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), "same photo");
+    }
+    let root = back_up(&phone, dest.path());
+    let before = backup_files(&root, None).unwrap();
+    let cancel = Cancel::new();
+    let _tool = cancel.enter();
+
+    // Stop is pressed when the search first says how far it is.
+    let e = duplicates(&root, &|_| cancel.stop()).unwrap_err();
+
+    assert_eq!(e, "You stopped the search. Nothing was changed.");
+    assert_eq!(backup_files(&root, None).unwrap(), before);
+}
+
+#[test]
+fn heic_to_jpg_stopped_midway_keeps_what_it_saved() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/first.heic", TWO_COLORS);
+    phone.put("/sdcard/DCIM/second.heic", TWO_COLORS);
+    let root = back_up(&phone, dest.path());
+    let cancel = Cancel::new();
+    let _tool = cancel.enter();
+
+    // Stop is pressed while the first photo is converted.
+    let said = heic_to_jpg(&root, &|_| cancel.stop()).unwrap();
+
+    assert_eq!(
+        said,
+        "You stopped converting. Saved 1 file as JPG in the backup's jpg folder."
+    );
+    let jpg = root.join("jpg/files/DCIM");
+    let made: Vec<_> = std::fs::read_dir(&jpg).unwrap().flatten().collect();
+    assert_eq!(made.len(), 1, "{made:?}");
 }
 
 #[test]

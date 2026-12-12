@@ -551,6 +551,58 @@ fn a_shared_button_pressed_in_a_test_is_found_but_not_on_a_phone_or_in_the_app()
     assert_eq!(button_presses("src/a.rs", &text), ["src/a.rs:7"]);
 }
 
+/// Lines of `text` that declare a `static` Stop or Pause button, an `AtomicBool` that every
+/// job would share. A counter of looks at Stop is no button.
+fn shared_buttons(rel: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let Some((head, kind)) = line.split_once(':') else {
+                return false;
+            };
+            if !kind.trim_start().starts_with("AtomicBool") {
+                return false;
+            }
+            let words: Vec<&str> = head.split_whitespace().collect();
+            let Some(at) = words.iter().position(|w| *w == "static") else {
+                return false;
+            };
+            let name = words
+                .get(at + 1)
+                .map_or("", |n| n.trim_start_matches("mut "));
+            let name = name.to_ascii_uppercase();
+            name.contains("STOP") || name.contains("PAUSE")
+        })
+        .map(|(n, _)| format!("{rel}:{}", n + 1))
+        .collect()
+}
+
+#[test]
+fn stop_and_pause_belong_to_one_job_not_the_whole_app() {
+    // A shared button reaches whatever job runs next, and a test that presses it stops every
+    // other test's job: each job gets its own `job::Cancel` instead.
+    for dir in ["src", "tests"] {
+        for (rel, path) in rust_files(dir) {
+            let found = shared_buttons(&rel, &fs::read_to_string(&path).unwrap());
+            assert!(
+                found.is_empty(),
+                "{found:?}: a Stop or Pause button is kept in a static, so every job shares it. Give each job its own job::Cancel."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_static_stop_or_pause_button_is_found() {
+    let text = "pub @ STOP: AtomicBool = AtomicBool::new(false);\n@ TOOL_PAUSED: AtomicBool = AtomicBool::new(false);\n@ OPENING: AtomicBool = AtomicBool::new(false);\n@ STOP_LOOKS: AtomicU64 = AtomicU64::new(0);\nfn stop(x: u8) {}\nlet stopped: bool = true;\n"
+        .replace('@', concat!("sta", "tic"));
+
+    assert_eq!(
+        shared_buttons("src/a.rs", &text),
+        ["src/a.rs:1", "src/a.rs:2"]
+    );
+}
+
 /// Each `on_phone` test in `text`, with whether it is ignored until a phone is set.
 fn phone_tests(text: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = text.lines().collect();
