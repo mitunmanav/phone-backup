@@ -275,10 +275,14 @@ fn install_adb(
         ));
     }
     // A virus scanner may hold the new files for a moment while it looks at them.
-    retried(5, Duration::from_millis(500), || {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "moves the unpacked adb folder into a free name on the same drive: a folder rename is all or nothing"
+    )]
+    let moved = retried(5, Duration::from_millis(500), || {
         fs::rename(&unpacked, &target)
-    })
-    .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
+    });
+    moved.map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
 }
 
 /// The files adb.exe will not start without, shipped beside it.

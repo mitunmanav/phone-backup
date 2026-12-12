@@ -77,6 +77,10 @@ pub fn sealed_path(path: &std::path::Path) -> std::path::PathBuf {
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0; N];
     // The OS random source does not fail on any Windows or Linux this app runs on.
+    #[expect(
+        clippy::expect_used,
+        reason = "no random source means no safe key at all, and the OS source does not fail on any system this app runs on"
+    )]
     getrandom::fill(&mut b).expect("the system random number source failed");
     b
 }
@@ -130,6 +134,7 @@ pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
 /// tag (61 bytes).
 pub fn wrap(with: &Key, key: &Key) -> Vec<u8> {
     let nonce: [u8; 12] = random();
+    #[expect(clippy::expect_used, reason = "sealing 32 bytes in memory cannot fail")]
     let sealed = Aes256Gcm::new(with.bytes().into())
         .encrypt(
             &Nonce::<Aes256Gcm>::from(nonce),
@@ -214,6 +219,10 @@ pub fn signed(key: &Key, settings: &[u8], sig: &[u8]) -> bool {
     mac.verify_slice(sig).is_ok()
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "32 bytes is a valid HKDF length and HMAC takes any key length: neither can fail"
+)]
 fn settings_mac(key: &Key) -> hmac::Hmac<sha2::Sha256> {
     use hmac::KeyInit as _;
     let mut k = Zeroizing::new([0; 32]);
@@ -226,6 +235,7 @@ fn settings_mac(key: &Key) -> hmac::Hmac<sha2::Sha256> {
 /// The key for one file: HKDF-SHA256 of the data key, salted with the file's id.
 fn file_cipher(key: &Key, id: &[u8; ID]) -> Aes256Gcm {
     let mut k = Zeroizing::new([0; 32]);
+    #[expect(clippy::expect_used, reason = "32 bytes is a valid HKDF length")]
     hkdf::Hkdf::<sha2::Sha256>::new(Some(id), key.bytes())
         .expand(FILE_INFO, k.as_mut_slice())
         .expect("32 bytes is a valid HKDF length");
@@ -343,6 +353,10 @@ impl<R: Read> Opener<R> {
         if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
             return Err(damaged());
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "the head read above is exactly the magic and the id"
+        )]
         let id: [u8; ID] = head[4..].try_into().expect("HEAD is magic and id");
         let mut cur = vec![0; CHUNK + TAG];
         let n = read_full(&mut r, &mut cur)?;
@@ -413,6 +427,10 @@ impl<R: Read> std::fmt::Debug for Opener<R> {
 /// Seals bytes in memory.
 pub fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sealed_len(plain.len() as u64) as usize);
+    #[expect(
+        clippy::expect_used,
+        reason = "sealing into memory has nothing that can fail"
+    )]
     encrypt(key, &mut &plain[..], &mut out).expect("writing to memory does not fail");
     out
 }

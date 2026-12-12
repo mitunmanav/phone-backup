@@ -520,6 +520,10 @@ pub(crate) fn logo_pixels(small: bool) -> (Vec<u8>, usize) {
     } else {
         include_bytes!("../../../assets/logo.png")
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "the logo is built into the exe from assets/, the same valid PNG on every run"
+    )]
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .expect("the bundled logo is a valid PNG")
         .into_rgba8();

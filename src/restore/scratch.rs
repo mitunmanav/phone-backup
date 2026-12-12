@@ -66,6 +66,10 @@ impl Scratch {
         if is_sealed(local) {
             copy_plain(local, &copy, None)?;
         } else {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a scratch copy that nothing reads if the copy is cut off: the error ends this item"
+            )]
             fs::copy(local, &copy)?;
             // The copy keeps a read-only mark, and could not then take its time below.
             let mut perms = fs::metadata(&copy)?.permissions();

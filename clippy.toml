@@ -1,0 +1,15 @@
+# Ways of writing a file that bypass src/disk. A write cut off by a crash, an unplug or a full
+# disk leaves a half file behind; the writers in src/disk write beside the file and swap it in
+# whole. Code outside src/disk uses those (store::write_file, disk::Staged and friends).
+disallowed-methods = [
+    { path = "std::fs::write", reason = "a cut-off write leaves a half file: use store::write_file or disk::Staged" },
+    { path = "std::fs::copy", reason = "a cut-off copy leaves a half file: copy through src/disk" },
+    { path = "std::fs::rename", reason = "a rename over a file can lose it on some disks: move through src/disk" },
+    { path = "std::fs::hard_link", reason = "links are made in src/disk only, where the rules for them live" },
+    { path = "std::fs::File::create", reason = "a file written in place is half there until it ends: use disk::Staged" },
+]
+
+# Tests may stop at the first surprise; the app must not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

@@ -710,6 +710,10 @@ fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBu
         if fs::symlink_metadata(&folder).is_ok() {
             continue;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "moves a finished folder into a free name on the same drive: a folder rename is all or nothing"
+        )]
         match fs::rename(staging, &folder) {
             Ok(()) => return Ok(folder),
             // Another program took the name in the meantime.

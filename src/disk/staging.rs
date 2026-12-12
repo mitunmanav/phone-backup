@@ -134,10 +134,11 @@ impl Staged {
 
     /// The open staging file, for writing in this process.
     pub fn file(&mut self) -> io::Result<&mut File> {
-        if self.file.is_none() {
-            self.file = Some(fs::OpenOptions::new().write(true).open(&self.part)?);
-        }
-        Ok(self.file.as_mut().expect("opened above"))
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => fs::OpenOptions::new().write(true).open(&self.part)?,
+        };
+        Ok(self.file.insert(file))
     }
 
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.

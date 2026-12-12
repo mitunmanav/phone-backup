@@ -290,6 +290,10 @@ fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     }
     // A name of its own: the job's token must not show up in the temp folder.
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a temp file with a name of its own, handed to adb install, which refuses a cut-off APK"
+    )]
     fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
     say(INSTALLING);
     // No time limit: the phone may wait for the user to confirm the install, or run a Play
@@ -777,22 +781,22 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
     let most = if kind == "mms" { 20 } else { 200 };
     // Room for the longest id `next_id` makes.
     let empty = insert_request(&format!("insert-{}", u64::MAX), kind, &[]).len();
-    let (mut out, mut too_big) = (vec![Vec::new()], 0);
-    let mut size = empty;
+    let (mut out, mut too_big) = (Vec::new(), 0);
+    let (mut batch, mut size) = (Vec::new(), empty);
     for item in items {
         let len = item.to_string().len() + 1;
         if empty + len > MAX_REQUEST {
             too_big += 1;
             continue;
         }
-        let last = out.last_mut().unwrap();
-        if last.len() == most || size + len > MAX_REQUEST {
-            out.push(Vec::new());
+        if batch.len() == most || size + len > MAX_REQUEST {
+            out.push(std::mem::take(&mut batch));
             size = empty;
         }
-        out.last_mut().unwrap().push(*item);
+        batch.push(*item);
         size += len;
     }
+    out.push(batch);
     out.retain(|b| !b.is_empty());
     (out, too_big)
 }

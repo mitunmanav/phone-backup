@@ -4,6 +4,12 @@
 //! set it, a missing, empty or broken APK fails the build instead, so no published copy ever
 //! ships without its helper.
 //! Also gives the exe its icon, the one Explorer and shortcuts show.
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::disallowed_methods,
+    reason = "a build script stops the build on any problem, and writes only into cargo's own output folder"
+)]
 
 use std::path::Path;
 

@@ -196,6 +196,10 @@ fn delete_one(
     let Ok(at) = disk::reserve(path) else {
         return Deleted::Failed;
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "moves the file aside to a reserved name on the same drive before it is checked and deleted"
+    )]
     if fs::rename(path, &at).is_err() {
         let _ = fs::remove_file(&at);
         return Deleted::Failed;
@@ -244,6 +248,10 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
 
 /// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
 /// link gives the name only if it is free; a drive without hard links is checked first.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a hard link takes the name only if it is free, so the file never lands on one that came meanwhile"
+)]
 fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
     match fs::hard_link(at, path) {
         Ok(()) => fs::remove_file(at),

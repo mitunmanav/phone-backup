@@ -506,6 +506,7 @@ const RECOVERY_LEN: usize = 32;
 /// The key a recovery key's 20 bytes give. They are random, so no slow Argon2id is needed.
 fn recovery_key(bytes: &[u8]) -> Key {
     let mut k = Zeroizing::new([0; 32]);
+    #[expect(clippy::expect_used, reason = "32 bytes is a valid HKDF length")]
     hkdf::Hkdf::<sha2::Sha256>::new(None, bytes)
         .expand(RECOVERY_INFO, k.as_mut_slice())
         .expect("32 bytes is a valid HKDF length");

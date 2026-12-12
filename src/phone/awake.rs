@@ -113,6 +113,10 @@ pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Awake<'a>>
         Some(before) => before,
         None => {
             let text = now.map_or("null".into(), |v| v.to_string());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "waits for the crash-safe writer (plan P6): a mark cut short reads as no mark"
+            )]
             fs::create_dir_all(marks)
                 .and_then(|_| fs::write(&mark, text))
                 .ok()?;

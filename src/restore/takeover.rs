@@ -72,6 +72,10 @@ fn turn_on(device: &dyn Device, marks: &Path) -> bool {
         return false;
     }
     let mark = mark_of(marks, device.serial());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits for the crash-safe writer (plan P6): a mark cut short still names this phone or reads as none"
+    )]
     let marked = fs::create_dir_all(marks).and_then(|_| fs::write(&mark, device.serial()));
     if marked.is_err() {
         return false;

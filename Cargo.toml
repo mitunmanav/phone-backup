@@ -60,6 +60,11 @@ unused_must_use = "deny"
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"
+# The app reports a problem and goes on; a panic closes a job half done. Tests are allowed
+# (clippy.toml), and each other place is an #[expect] with its reason.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
 
 # The released exe: whole-program optimization and no debug symbols make it smaller and faster.
 # Panics still unwind, so a failing job reports its error instead of closing the window.

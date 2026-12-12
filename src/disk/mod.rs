@@ -1,4 +1,8 @@
 //! Files and folders on this computer: free space, safe names, sizes, the Recycle Bin and safe writes.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "src/disk is where the plain file writes live, wrapped so the rest of the app cannot leave a half file"
+)]
 
 mod atomic_write;
 mod package;

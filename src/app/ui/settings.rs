@@ -328,6 +328,10 @@ impl App {
                 self.diag_err = None;
                 let dest = self.dest.clone();
                 let file = path.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "waits for the crash-safe writer (plan P6): a cut-off save is reported and can be saved again"
+                )]
                 self.later(
                     move || fs::write(&file, backup::diagnostics(&dest)),
                     move |app, r| {

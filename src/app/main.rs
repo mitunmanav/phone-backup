@@ -1,5 +1,7 @@
 // No console window behind the app on Windows.
 #![windows_subsystem = "windows"]
+// Tests build their made-up backups with plain writes; the app writes through src/disk.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod clip;
 mod events;
