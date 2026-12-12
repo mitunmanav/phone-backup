@@ -321,6 +321,7 @@ fn scripts_find_the_windows_sdk_where_it_was_installed() {
     for rel in [
         "packaging/msix/build.ps1",
         "packaging/msix/test-install.ps1",
+        "packaging/msix/wack.ps1",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
     ] {

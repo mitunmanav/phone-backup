@@ -8,3 +8,4 @@
 - The one command, after that build: `powershell -ExecutionPolicy Bypass -File packaging\msix\build.ps1`
 - The `.msix` is unsigned on purpose: the Store signs it when it is uploaded.
 - `test-install.ps1` is for testing only: in an administrator PowerShell it signs a copy with a throwaway certificate, installs it, starts it, then removes it all.
+- `wack.ps1` runs Microsoft's own app checks (the Windows App Certification Kit, part of the Windows SDK) on a package, the checks the Store runs on an upload: `powershell -ExecutionPolicy Bypass -File packaging\msix\wack.ps1 -Msix dist\PhoneBackup-<version>-x64.msix`, in an administrator PowerShell. CI runs it on every pull request, and Release on the package it publishes.

@@ -1,0 +1,40 @@
+# Runs Microsoft's own app checks (the Windows App Certification Kit) on a Store package, the
+# same checks the Store runs on an upload, and fails when they fail. Writes wack-report.xml beside
+# the package. Needs the Windows SDK and an administrator PowerShell:
+#   powershell -ExecutionPolicy Bypass -File packaging\msix\wack.ps1 -Msix dist\PhoneBackup-2.1.1-x64.msix
+
+param(
+    [Parameter(Mandatory)][string]$Msix
+)
+
+$ErrorActionPreference = 'Stop'
+$Msix = (Resolve-Path $Msix).Path
+
+# The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
+$kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
+if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+$appcert = Join-Path $kitsRoot 'App Certification Kit\appcert.exe'
+if (-not (Test-Path $appcert)) {
+    Write-Host "::error::appcert.exe is not at $appcert. Install the Windows App Certification Kit (part of the Windows SDK)."
+    exit 1
+}
+
+$report = Join-Path (Split-Path $Msix) 'wack-report.xml'
+Remove-Item $report -ErrorAction SilentlyContinue
+& $appcert test -appxpackagepath $Msix -reportoutputpath $report | Out-Host
+if (-not (Test-Path $report)) {
+    Write-Host "::error::appcert.exe wrote no report (exit code $LASTEXITCODE)."
+    exit 1
+}
+[xml]$xml = Get-Content $report -Raw
+$overall = $xml.REPORT.OVERALL_RESULT
+Write-Host "Overall result: $overall"
+# An optional test can fail while the overall result passes; it is shown as a warning.
+$failed = $xml.SelectNodes('//TEST') | Where-Object { $_.SelectSingleNode('RESULT').InnerText -eq 'FAIL' }
+foreach ($test in $failed) {
+    $level = if ($test.OPTIONAL -eq 'TRUE') { 'warning' } else { 'error' }
+    Write-Host "::${level}::Failed: $($test.NAME)"
+    foreach ($m in $test.SelectNodes('MESSAGES/MESSAGE')) { Write-Host "  $($m.TEXT)" }
+}
+if ($overall -eq 'FAIL') { exit 1 }

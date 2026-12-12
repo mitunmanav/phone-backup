@@ -1,7 +1,8 @@
 name: CI
 
-# Every push to version-2, pull requests, and by hand. On main, Release runs the same checks
-# before it publishes.
+# Every push to version-2, pull requests, and by hand. Release runs the Linux tests and the
+# security check again before it publishes, and Microsoft's app checks on the very package it
+# publishes.
 on:
   push:
     branches: [version-2]
@@ -159,32 +160,8 @@ jobs:
       - name: Run Windows App Certification Kit
         shell: powershell
         run: |
-          $kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
-            ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
-          if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
-          $appcert = Join-Path $kitsRoot 'App Certification Kit\appcert.exe'
-          if (-not (Test-Path $appcert)) {
-            Write-Host "::error::appcert.exe is not at $appcert. The runner image no longer has the Windows App Certification Kit."
-            exit 1
-          }
           $msix = (Get-ChildItem dist -Filter 'PhoneBackup-*-x64.msix' | Select-Object -First 1).FullName
-          $report = Join-Path (Resolve-Path dist) 'wack-report.xml'
-          & $appcert test -appxpackagepath $msix -reportoutputpath $report | Out-Host
-          if (-not (Test-Path $report)) {
-            Write-Host "::error::appcert.exe wrote no report (exit code $LASTEXITCODE)."
-            exit 1
-          }
-          [xml]$xml = Get-Content $report -Raw
-          $overall = $xml.REPORT.OVERALL_RESULT
-          Write-Host "Overall result: $overall"
-          # An optional test can fail while the overall result passes; it is shown as a warning.
-          $failed = $xml.SelectNodes('//TEST') | Where-Object { $_.SelectSingleNode('RESULT').InnerText -eq 'FAIL' }
-          foreach ($test in $failed) {
-            $level = if ($test.OPTIONAL -eq 'TRUE') { 'warning' } else { 'error' }
-            Write-Host "::${level}::Failed: $($test.NAME)"
-            foreach ($m in $test.SelectNodes('MESSAGES/MESSAGE')) { Write-Host "  $($m.TEXT)" }
-          }
-          if ($overall -eq 'FAIL') { exit 1 }
+          packaging\msix\wack.ps1 -Msix $msix
 
       # Unsigned, so it does not install by double-click: it is here to look at, not to use.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
