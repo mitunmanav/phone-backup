@@ -25,6 +25,60 @@ pub fn hold() -> bool {
     stopped()
 }
 
+/// The time a wait goes by. `Real` sleeps; `Test` only counts, so a scenario test of a
+/// three-minute wait for the user takes no time and gives the same answer on every run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    #[default]
+    Real,
+    Test,
+}
+
+/// How a [`poll_until`] wait ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Waited<T> {
+    /// `check` gave this answer.
+    Done(T),
+    /// `cancel` said to stop.
+    Cancelled,
+    /// The time ran out.
+    TimedOut,
+}
+
+/// Asks `check` at once and then every `every` until it answers, `cancel` says to stop or
+/// `limit` has gone by on `clock`. `check` is asked once more when the time is up, so an
+/// answer that came during the last wait still counts.
+pub fn poll_until<T>(
+    clock: Clock,
+    limit: Duration,
+    every: Duration,
+    cancel: impl Fn() -> bool,
+    mut check: impl FnMut() -> Option<T>,
+) -> Waited<T> {
+    let start = std::time::Instant::now();
+    let mut counted = Duration::ZERO;
+    loop {
+        if cancel() {
+            return Waited::Cancelled;
+        }
+        if let Some(answer) = check() {
+            return Waited::Done(answer);
+        }
+        let gone = match clock {
+            Clock::Real => start.elapsed(),
+            Clock::Test => counted,
+        };
+        if gone >= limit {
+            return Waited::TimedOut;
+        }
+        let nap = every.min(limit - gone);
+        match clock {
+            Clock::Real => std::thread::sleep(nap),
+            Clock::Test => counted += nap,
+        }
+    }
+}
+
 /// Runs `work` on every item across a few threads and returns the results in item order.
 /// `tick` runs on the calling thread about 20 times a second with how many items are done, so
 /// progress can be shown by code that is not thread-safe. Four threads at most: more gain little
@@ -160,5 +214,74 @@ mod tests {
             },
             &mut |_| {},
         );
+    }
+
+    #[test]
+    fn a_wait_on_the_test_clock_asks_every_second_up_to_the_limit_and_once_more() {
+        let mut asked = 0;
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!(waited, Waited::TimedOut);
+        assert_eq!(asked, 181);
+    }
+
+    #[test]
+    fn a_wait_ends_on_the_first_answer() {
+        let mut asked = 0;
+        let waited = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                (asked == 3).then_some("switched")
+            },
+        );
+        assert_eq!(waited, Waited::Done("switched"));
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn a_cancel_ends_a_wait_before_the_next_question() {
+        let asked = std::cell::Cell::new(0);
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || asked.get() >= 2,
+            || {
+                asked.set(asked.get() + 1);
+                None
+            },
+        );
+        assert_eq!(waited, Waited::Cancelled);
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn the_last_nap_is_cut_to_the_time_left() {
+        let mut asked = 0;
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_millis(2500),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!(waited, Waited::TimedOut);
+        // At 0, 1, 2 and 2.5 seconds.
+        assert_eq!(asked, 4);
     }
 }

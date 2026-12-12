@@ -1,5 +1,6 @@
 //! Connecting a phone over Wi-Fi, by pairing code or QR code.
 
+use crate::job::{Clock, Waited, poll_until};
 use crate::phone::adb::{NO_ADB, QUICK, adb, adb_installed, logged_for};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -82,21 +83,22 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
     }
     // Only the wait for the scan can be stopped; once paired, the connect is seen through.
     let find = |service: &str, secs: u64, stoppable: bool, want: &dyn Fn(&str, &str) -> bool| {
-        let end = std::time::Instant::now() + Duration::from_secs(secs);
-        while std::time::Instant::now() < end
-            && (!stoppable || QR_WAIT.load(Ordering::Relaxed) == id)
-        {
-            // One adb call that fails or hangs is tried again on the next round, not taken as
-            // "no phone".
-            if let Ok(out) = logged_for(adb().args(["mdns", "services"]), QUICK)
-                && let Some(addr) =
-                    find_service(&String::from_utf8_lossy(&out.stdout), service, want)
-            {
-                return Some(addr);
-            }
-            std::thread::sleep(Duration::from_secs(1));
+        let waited = poll_until(
+            Clock::Real,
+            Duration::from_secs(secs),
+            Duration::from_secs(1),
+            || stoppable && QR_WAIT.load(Ordering::Relaxed) != id,
+            || {
+                // One adb call that fails or hangs is tried again on the next round, not taken
+                // as "no phone".
+                let out = logged_for(adb().args(["mdns", "services"]), QUICK).ok()?;
+                find_service(&String::from_utf8_lossy(&out.stdout), service, want)
+            },
+        );
+        match waited {
+            Waited::Done(addr) => Some(addr),
+            Waited::Cancelled | Waited::TimedOut => None,
         }
-        None
     };
     let Some(pair) = find("_adb-tls-pairing", 120, true, &|n, _| n == name) else {
         return (QR_WAIT.load(Ordering::Relaxed) == id).then(|| Err("No phone scanned the code in 2 minutes. Check that both are on the same Wi-Fi, then show a new code or pair with a code below.".into()));

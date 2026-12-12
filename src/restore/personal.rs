@@ -3,7 +3,7 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
-use crate::job::{LOCKED, Msg, PAUSE, stopped};
+use crate::job::{LOCKED, Msg, PAUSE, Waited, poll_until, stopped};
 use crate::library::AsOf;
 use crate::password::locked;
 use crate::phone::Device;
@@ -668,24 +668,29 @@ fn take_sms_role(
     // The phone may switch from here on, whatever this job does next.
     helper::HOLDS_MESSAGES_ROLE.store(true, Ordering::Relaxed);
     let ask = helper.ask_sms_role();
-    let end = Instant::now() + Duration::from_secs(180);
-    while Instant::now() < end {
-        if stopped() {
-            return Err(STOPPED_DATA.into());
-        }
-        std::thread::sleep(Duration::from_secs(1));
-        let role = helper.sms_role().ok_or(lost)?;
-        if role.default {
-            return Ok(());
-        }
-        // Android also answers no by itself once the user has said no twice.
-        if role.answer == format!("{ask}:denied") {
-            return Err(format!(
+    let waited = poll_until(
+        helper.clock(),
+        Duration::from_secs(180),
+        Duration::from_secs(1),
+        stopped,
+        || {
+            let Some(role) = helper.sms_role() else {
+                return Some(Err(lost.to_string()));
+            };
+            if role.default {
+                return Some(Ok(()));
+            }
+            // Android also answers no by itself once the user has said no twice.
+            (role.answer == format!("{ask}:denied")).then(|| Err(format!(
                 "Messages were not restored: on {phone}, Phone Backup Helper was not chosen as the messages app. Restore again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
-            ));
-        }
+            )))
+        },
+    );
+    match waited {
+        Waited::Done(taken) => taken,
+        Waited::Cancelled => Err(STOPPED_DATA.into()),
+        Waited::TimedOut => Err("Messages were not restored: the phone did not make Phone Backup Helper its messages app. Restore again and choose it when the phone asks.".into()),
     }
-    Err("Messages were not restored: the phone did not make Phone Backup Helper its messages app. Restore again and choose it when the phone asks.".into())
 }
 
 /// If the helper is the phone's messages app (this job made it so, or an earlier restore that
@@ -716,14 +721,21 @@ fn hand_back_sms_role(
         "On {phone}, choose {choose} as the messages app again."
     )));
     helper.open_default_apps();
-    let end = Instant::now() + Duration::from_secs(180);
-    while Instant::now() < end {
-        std::thread::sleep(Duration::from_secs(1));
-        match helper.sms_role() {
-            Some(r) if !r.default => return None,
-            Some(_) => {}
-            None => break,
-        }
+    // Not cut short by Stop: the user still has to switch back.
+    let waited = poll_until(
+        helper.clock(),
+        Duration::from_secs(180),
+        Duration::from_secs(1),
+        || false,
+        || match helper.sms_role() {
+            Some(r) if r.default => None,
+            Some(_) => Some(true),
+            // The phone stopped answering, so the helper may still hold the role.
+            None => Some(false),
+        },
+    );
+    if waited == Waited::Done(true) {
+        return None;
     }
     helper.keep();
     Some(format!(

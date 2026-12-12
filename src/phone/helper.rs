@@ -5,7 +5,7 @@
 //! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
 //! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
-use crate::job::stopped;
+use crate::job::{Clock, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
 use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
 use serde_json::Value;
@@ -182,7 +182,15 @@ pub struct Helper {
     /// None for a helper this app did not install (see `connect`): nothing to open on the phone
     /// or to remove.
     installed: Option<Installed>,
+    /// How long the waits for the user on the phone take (see `on_made_up_phone`).
+    clock: Clock,
+    /// Where the screens this helper opens go when it was not installed by this app: the
+    /// made-up phone of a scenario test.
+    screen: Option<Screen>,
 }
+
+/// Hears the `am start` line of each screen a helper opens on a made-up phone.
+pub type Screen = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Removes the helper when dropped, so every way out of a job cleans up. A phone unplugged by then
 /// keeps it until its next job, which starts by removing the old copy.
@@ -427,12 +435,41 @@ impl Helper {
         Ok(Helper {
             conn: RefCell::new(conn),
             installed: None,
+            clock: Clock::Real,
+            screen: None,
         })
+    }
+
+    /// For a scenario test: the screens this helper opens go to `screen` in place of a phone,
+    /// and its waits for the user count time without sleeping.
+    pub fn on_made_up_phone(mut self, screen: Screen) -> Helper {
+        self.clock = Clock::Test;
+        self.screen = Some(screen);
+        self
+    }
+
+    /// How long the waits for the user on the phone take.
+    pub fn clock(&self) -> Clock {
+        self.clock
     }
 
     /// The adb serial of the phone this app installed the helper on.
     fn serial(&self) -> Option<&str> {
         self.installed.as_ref().map(|i| i.serial.as_str())
+    }
+
+    /// Runs `am start` with `args` on the phone; true when the phone took it. A made-up
+    /// phone always does.
+    fn open(&self, args: &str) -> bool {
+        let line = format!("am start {args}");
+        if let Some(serial) = self.serial() {
+            return logged(adb().args(["-s", serial, "shell", &line]))
+                .is_ok_and(|o| am_refused(&o).is_none());
+        }
+        if let Some(screen) = &self.screen {
+            screen(&line);
+        }
+        true
     }
 }
 
@@ -499,26 +536,29 @@ pub(crate) fn token() -> String {
 /// the helper needs a moment to start listening; until then adb accepts the connection and
 /// closes it.
 fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
-    let end = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < end && !stopped() {
-        if let Ok(socket) = TcpStream::connect(("127.0.0.1", port)) {
+    let waited = poll_until(
+        Clock::Real,
+        Duration::from_secs(15),
+        Duration::from_millis(200),
+        stopped,
+        || {
+            let socket = TcpStream::connect(("127.0.0.1", port)).ok()?;
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
-            if let Ok(answer) = serde_json::from_str::<Value>(&ask(&socket, &request))
-                && answer["ok"] == true
-            {
-                return if answer["proof"] == proof && answer["proto"] == PROTO {
+            let answer = serde_json::from_str::<Value>(&ask(&socket, &request)).ok()?;
+            (answer["ok"] == true).then(|| {
+                if answer["proof"] == proof && answer["proto"] == PROTO {
                     Ok(socket)
                 } else {
-                    Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".into())
-                };
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
+                    Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".to_string())
+                }
+            })
+        },
+    );
+    match waited {
+        Waited::Done(said) => said,
+        Waited::Cancelled => Err(crate::job::STOPPED.into()),
+        Waited::TimedOut => Err(SILENT.into()),
     }
-    if stopped() {
-        return Err(crate::job::STOPPED.into());
-    }
-    Err(SILENT.into())
 }
 
 /// Whether the helper is the phone's messages app; None when the phone did not answer.
@@ -687,36 +727,23 @@ impl Helper {
     pub fn ask_sms_role(&self) -> String {
         // Random, so an answer the phone kept from an earlier run never reads as this one's.
         let ask = format!("ask-{}", token());
-        let start =
-            format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}");
-        if let Some(serial) = self.serial() {
-            shell(serial, &start);
-        }
+        self.open(&format!(
+            "-n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}"
+        ));
         ask
     }
 
     /// Opens the helper's screen on the phone, which asks for the permissions it needs.
     pub fn ask_permissions(&self) {
-        let start = format!("am start -n {PACKAGE}/.MainActivity");
-        if let Some(serial) = self.serial() {
-            shell(serial, &start);
-        }
+        self.open(&format!("-n {PACKAGE}/.MainActivity"));
     }
 
     /// Opens the phone's default apps screen, where the user picks the messages app; the
     /// Settings app on phones too old to have that screen.
     /// Not killed by Stop: after a Stop the user still has to switch back.
     pub fn open_default_apps(&self) {
-        let Some(serial) = self.serial() else {
-            return;
-        };
-        let open = |action: &str| {
-            let start = format!("am start -a {action}");
-            logged(adb().args(["-s", serial, "shell", &start]))
-                .is_ok_and(|o| am_refused(&o).is_none())
-        };
-        if !open("android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
-            open("android.settings.SETTINGS");
+        if !self.open("-a android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
+            self.open("-a android.settings.SETTINGS");
         }
     }
 
@@ -1121,6 +1148,8 @@ mod tests {
         let helper = Helper {
             conn: RefCell::new(conn),
             installed: None,
+            clock: Clock::Real,
+            screen: None,
         };
 
         let role = helper.sms_role();
@@ -1185,6 +1214,8 @@ mod tests {
         drop(Helper {
             conn: RefCell::new(conn),
             installed: None,
+            clock: Clock::Real,
+            screen: None,
         });
 
         let (phone, _) = server.accept().unwrap();
