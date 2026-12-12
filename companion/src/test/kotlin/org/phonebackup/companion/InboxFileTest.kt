@@ -10,6 +10,9 @@ import org.junit.Before
 import org.junit.Test
 
 class InboxFileTest {
+    // The JVM has no android.system.Os, so these tests ask the JVM whether a file is a link.
+    private val jvmLink: (File) -> Boolean = { Files.isSymbolicLink(it.toPath()) }
+
     private lateinit var home: File
     private lateinit var inbox: File
 
@@ -28,18 +31,18 @@ class InboxFileTest {
 
     @Test
     fun anAttachmentInTheInboxIsFound() {
-        assertEquals(File(inbox, "12_a.jpg"), inboxFile(inbox, "12_a.jpg"))
+        assertEquals(File(inbox, "12_a.jpg"), inboxFile(inbox, "12_a.jpg", jvmLink))
     }
 
     @Test
     fun aNameThatLeadsOutOfTheInboxIsRefused() {
-        assertNull(inboxFile(inbox, "../state"))
-        assertNull(inboxFile(inbox, ".."))
-        assertNull(inboxFile(inbox, "."))
-        assertNull(inboxFile(inbox, ""))
-        assertNull(inboxFile(inbox, File(home, "state").path))
-        assertNull(inboxFile(inbox, "sub/12_a.jpg"))
-        assertNull(inboxFile(inbox, "..\\state"))
+        assertNull(inboxFile(inbox, "../state", jvmLink))
+        assertNull(inboxFile(inbox, "..", jvmLink))
+        assertNull(inboxFile(inbox, ".", jvmLink))
+        assertNull(inboxFile(inbox, "", jvmLink))
+        assertNull(inboxFile(inbox, File(home, "state").path, jvmLink))
+        assertNull(inboxFile(inbox, "sub/12_a.jpg", jvmLink))
+        assertNull(inboxFile(inbox, "..\\state", jvmLink))
     }
 
     @Test
@@ -52,6 +55,6 @@ class InboxFileTest {
             assumeNoException(e)
         }
 
-        assertNull(inboxFile(inbox, "link.jpg"))
+        assertNull(inboxFile(inbox, "link.jpg", jvmLink))
     }
 }

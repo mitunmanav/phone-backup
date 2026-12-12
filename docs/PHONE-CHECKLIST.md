@@ -419,7 +419,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      Look for: the Backup page shows its TV or watch icon, and a phone still shows a phone.
 103. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
      phone or emulator. Look for: the helper starts on both, and the Default apps screen opens
-     when the restore asks to change the messages app.
+     when the restore asks to change the messages app. Then restore messages with a picture
+     message that has a photo to the Android 6 or 7 phone. Look for: the message shows with its
+     photo, and the restore ends with the messages app offered back (the helper used to stop
+     there on Android 6 and 7).
 104. Deep backup to the Recycle Bin (no phone needed): on a Windows 10 PC, or one where
      `LongPathsEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem` is 0, make a
      backup, then inside its folder add folders until one file's full path is over 300

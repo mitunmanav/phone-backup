@@ -16,6 +16,9 @@ import android.provider.CalendarContract
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import java.io.BufferedWriter
 import java.io.File
 import java.io.IOException
@@ -569,12 +572,22 @@ class BridgeService : Service() {
  * a name with a folder in it, or one that leads out of the inbox, must not let a doctored backup
  * copy one of this app's own files into a message.
  */
-internal fun inboxFile(inbox: File, name: String): File? {
+internal fun inboxFile(inbox: File, name: String, isLink: (File) -> Boolean = ::isLink): File? {
     if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\u0000')) return null
     val file = File(inbox, name)
     // A link is refused outright: on some systems the canonical path does not follow it.
-    if (java.nio.file.Files.isSymbolicLink(file.toPath())) return null
+    if (isLink(file)) return null
     return file.takeIf { it.canonicalFile.parentFile == inbox.canonicalFile }
+}
+
+/**
+ * Whether `file` is a link. Asked with lstat, which every Android this helper runs on has:
+ * java.nio.file only came with Android 8, and on Android 6 and 7 calling it ends the helper.
+ */
+internal fun isLink(file: File): Boolean = try {
+    OsConstants.S_ISLNK(Os.lstat(file.path).st_mode)
+} catch (_: ErrnoException) {
+    false
 }
 
 /** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */
