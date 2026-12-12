@@ -1272,3 +1272,97 @@ fn a_fixed_name_no_backup_can_hold_is_found() {
     assert!(phone_backup::disk::BackupRel::new("../b").is_none());
     assert!(phone_backup::disk::BackupRel::new("a/../b").is_none());
 }
+
+/// The places outside `store` that ask whether a backup file is sealed, and why each must.
+/// Everywhere else, reading, comparing, hashing and copying a file go through `store`, which
+/// decides alone.
+const ASK_IF_SEALED: [(&str, &str, &str); 4] = [
+    (
+        "src/app/ui/picker.rs",
+        "video_picture",
+        "Windows makes a video's picture from the file on disk, and has none for a sealed one",
+    ),
+    (
+        "src/tools/heic.rs",
+        "converted_before",
+        "a sealed JPG is whole as its seal checks it; a plain one may be cut short or need sealing",
+    ),
+    (
+        "src/restore/scratch.rs",
+        "needs_copy",
+        "adb.exe sends a file as it is on disk, so a sealed one goes through a plain copy",
+    ),
+    (
+        "src/backup/pull.rs",
+        "take_place",
+        "the job's name, chosen by store::seal_in, says whether the pulled file is sealed",
+    ),
+];
+
+/// Where code that is not a test asks whether a file is sealed, as `file:function`.
+fn sealed_questions(rel: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let tests: Vec<usize> = test_lines(rel, text).into_iter().map(|(n, ..)| n).collect();
+    let ask = concat!("is_", "sealed(");
+    (0..lines.len())
+        .filter(|n| lines[*n].contains(ask) && !tests.contains(n))
+        .filter(|n| !lines[*n].trim_start().starts_with("//"))
+        .map(|n| format!("{rel}:{}", fn_around(&lines, n)))
+        .collect()
+}
+
+#[test]
+fn only_store_decides_whether_a_file_is_sealed() {
+    let mut found = Vec::new();
+    for (rel, path) in rust_files("src") {
+        if rel == "src/store.rs" || rel.starts_with("src/password/") {
+            continue;
+        }
+        found.extend(sealed_questions(&rel, &fs::read_to_string(&path).unwrap()));
+    }
+    let allowed: Vec<String> = ASK_IF_SEALED
+        .iter()
+        .map(|(rel, name, _)| format!("{rel}:{name}"))
+        .collect();
+    let extra: Vec<&String> = found.iter().filter(|f| !allowed.contains(f)).collect();
+    assert!(
+        extra.is_empty(),
+        "{extra:?} asks whether a file is sealed. Read, compare, hash or copy it through store::StoredFile or store's functions, which decide."
+    );
+    assert!(ASK_IF_SEALED.len() < 5, "the plan keeps these under 5");
+}
+
+#[test]
+fn each_place_that_asks_if_sealed_says_why_there() {
+    let ask = concat!("is_", "sealed(");
+    for (rel, name, why) in ASK_IF_SEALED {
+        assert!(!why.is_empty());
+        let text = read(rel);
+        assert!(
+            sealed_questions(rel, &text).contains(&format!("{rel}:{name}")),
+            "{rel} no longer asks in `{name}`: take it out of ASK_IF_SEALED."
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let at = (1..lines.len())
+            .find(|n| lines[*n].contains(ask) && fn_around(&lines, *n) == name)
+            .unwrap();
+        assert!(
+            lines[..at]
+                .iter()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("//"))
+                .any(|l| l.contains("Sealed or not, asked here and not in store")),
+            "{rel}:{name} asks whether a file is sealed without a comment saying why there"
+        );
+    }
+}
+
+#[test]
+fn a_question_about_sealing_is_found_but_not_in_tests() {
+    let ask = concat!("is_", "sealed");
+    let text = format!(
+        "fn app(p: &Path) -> bool {{\n    store::{ask}(p)\n}}\n#[cfg(test)]\nmod tests {{\n    fn t() {{\n        assert!(store::{ask}(p));\n    }}\n}}\n"
+    );
+
+    assert_eq!(sealed_questions("src/a.rs", &text), ["src/a.rs:app"]);
+}

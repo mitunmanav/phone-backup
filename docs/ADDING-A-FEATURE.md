@@ -23,6 +23,11 @@ Code that more than one feature needs goes in the shared parts, never copied:
 `src/job.rs` (progress, Stop, Pause), `src/words.rs` (sizes, counts, wording) and
 `src/store.rs` (reading and writing files in a backup, sealed or plain).
 
+A feature never asks whether a backup file is sealed. It reads, compares, hashes and copies it
+through `store` (`store::StoredFile`, `store::open`, `store::same_contents` and the rest), which
+decides; only `store` can call the sealing code at all. The few places that must ask are listed,
+with their reasons, in `ASK_IF_SEALED` in `tests/it/layout.rs`.
+
 A feature is registered in three places:
 
 1. `src/lib.rs`: `pub mod <feature>;`
