@@ -5,6 +5,17 @@
 //! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
 //! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
 use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
@@ -129,7 +140,10 @@ impl Conn {
             }
             // On the socket that reads: on Windows a cloned socket may not share it.
             let _ = self.reader.get_ref().set_read_timeout(Some(left.min(LOOK)));
-            let room = (self.most + 1).saturating_sub(self.partial.len() as u64);
+            let room = self
+                .most
+                .saturating_add(1)
+                .saturating_sub(self.partial.len() as u64);
             let read = (&mut self.reader)
                 .take(room)
                 .read_until(b'\n', &mut self.partial);
@@ -162,14 +176,16 @@ impl Conn {
             return Err(Failure::Stopped);
         }
         self.send(request)?;
-        let until = Instant::now() + self.wait;
+        let until = deadline(self.wait);
         loop {
             let answer = self.next(until, heed_stop)?;
-            if answer["id"] != id {
+            if field(&answer, "id") != id {
                 continue;
             }
-            if answer["ok"] == false {
-                return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
+            if field(&answer, "ok") == false {
+                return Err(Failure::from_code(
+                    field(&answer, "error").as_str().unwrap_or(""),
+                ));
             }
             return Ok(answer);
         }
@@ -384,9 +400,28 @@ fn start_verb(sdk: &str) -> &'static str {
     }
 }
 
+/// The field `key` of a helper answer. A field the answer leaves out reads as null, as indexing
+/// a JSON value does, without indexing.
+fn field<'a>(answer: &'a Value, key: &str) -> &'a Value {
+    static NULL: Value = Value::Null;
+    answer.get(key).unwrap_or(&NULL)
+}
+
+/// The moment `wait` from now. A wait too long for the clock is a year, which no job waits.
+fn deadline(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait)
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))
+        .unwrap_or(now)
+}
+
 /// The words of `am`'s "Error: ..." line when the phone refused; phones print it on either output.
 fn am_refused(out: &std::process::Output) -> Option<String> {
-    start_refused(&(String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)))
+    start_refused(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }
 
 /// The words of `am`'s "Error: ..." line, when it printed one.
@@ -564,8 +599,8 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
             let socket = TcpStream::connect(("127.0.0.1", port)).ok()?;
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
             let answer = serde_json::from_str::<Value>(&ask(&socket, &request)).ok()?;
-            (answer["ok"] == true).then(|| {
-                if answer["proof"] == proof && answer["proto"] == PROTO {
+            (field(&answer, "ok") == true).then(|| {
+                if field(&answer, "proof") == proof && field(&answer, "proto") == PROTO {
                     Ok(socket)
                 } else {
                     Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".to_string())
@@ -637,7 +672,7 @@ fn ask(mut socket: &TcpStream, request: &str) -> String {
     if writeln!(socket, "{request}").is_err() {
         return String::new();
     }
-    let end = Instant::now() + Duration::from_secs(5);
+    let end = deadline(Duration::from_secs(5));
     let mut reader = BufReader::new(socket);
     loop {
         let left = end.saturating_duration_since(Instant::now());
@@ -722,7 +757,11 @@ impl Helper {
         conn.timeout(600);
         let id = next_id("insert");
         let reply = conn.reply(&insert_request(&id, kind, items), &id, true)?;
-        let n = |key: &str| reply[key].as_u64().map(|n| n as usize);
+        let n = |key: &str| {
+            field(&reply, key)
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+        };
         n("inserted").zip(n("failed")).ok_or(Failure::Lost)
     }
 
@@ -735,9 +774,9 @@ impl Helper {
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
         let reply = conn.reply(&request, &id, false).ok()?;
-        let s = |key: &str| reply[key].as_str().unwrap_or("").to_string();
+        let s = |key: &str| field(&reply, key).as_str().unwrap_or("").to_string();
         Some(SmsRole {
-            default: reply["default"].as_bool()?,
+            default: field(&reply, "default").as_bool()?,
             name: s("name"),
             answer: s("request"),
         })
@@ -798,20 +837,20 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
     let most = if kind == "mms" { 20 } else { 200 };
     // Room for the longest id `next_id` makes.
     let empty = insert_request(&format!("insert-{}", u64::MAX), kind, &[]).len();
-    let (mut out, mut too_big) = (Vec::new(), 0);
+    let (mut out, mut too_big) = (Vec::new(), 0usize);
     let (mut batch, mut size) = (Vec::new(), empty);
     for item in items {
-        let len = item.to_string().len() + 1;
-        if empty + len > MAX_REQUEST {
-            too_big += 1;
+        let len = item.to_string().len().saturating_add(1);
+        if empty.saturating_add(len) > MAX_REQUEST {
+            too_big = too_big.saturating_add(1);
             continue;
         }
-        if batch.len() == most || size + len > MAX_REQUEST {
+        if batch.len() == most || size.saturating_add(len) > MAX_REQUEST {
             out.push(std::mem::take(&mut batch));
             size = empty;
         }
         batch.push(*item);
-        size += len;
+        size = size.saturating_add(len);
     }
     out.push(batch);
     out.retain(|b| !b.is_empty());
@@ -854,15 +893,16 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
     let newest = old_rows.iter().filter_map(date).max();
     let arrived = |row: &Vec<String>| newest.is_some_and(|n| date(row).is_some_and(|d| d > n));
     let late = helper_rows.iter().filter(|r| arrived(r)).count();
-    let mut plain = 0;
-    if old_rows.len() > helper_rows.len() - late {
+    let mut plain: usize = 0;
+    if old_rows.len() > helper_rows.len().saturating_sub(late) {
         let mut left: HashMap<&Vec<String>, usize> = HashMap::new();
         for row in &old_rows {
-            *left.entry(row).or_default() += 1;
+            let n = left.entry(row).or_default();
+            *n = n.saturating_add(1);
         }
         for row in &helper_rows {
             match left.get_mut(row) {
-                Some(n) if *n > 0 => *n -= 1,
+                Some(n) if *n > 0 => *n = n.saturating_sub(1),
                 _ if arrived(row) => {}
                 _ => return as_old(old),
             }
@@ -871,14 +911,14 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             let Some(n) = left.get_mut(row).filter(|n| **n > 0) else {
                 continue;
             };
-            *n -= 1;
+            *n = n.saturating_sub(1);
             let fields = keys.iter().zip(row).filter(|(_, v)| !v.is_empty());
             items.push(Value::Object(
                 fields
                     .map(|(k, v)| (k.to_string(), v.as_str().into()))
                     .collect(),
             ));
-            plain += 1;
+            plain = plain.saturating_add(1);
         }
     }
     let json: Vec<String> = items.iter().map(Value::to_string).collect();
@@ -926,18 +966,20 @@ fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
     }
     conn.send(&request)?;
     let mut items = Vec::new();
-    let mut until = Instant::now() + conn.wait;
+    let mut until = deadline(conn.wait);
     loop {
         let mut answer = conn.next(until, true)?;
-        if answer["id"] != id.as_str() {
+        if field(&answer, "id") != id.as_str() {
             continue;
         }
-        until = Instant::now() + conn.wait;
-        if answer["ok"] == false {
-            return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
+        until = deadline(conn.wait);
+        if field(&answer, "ok") == false {
+            return Err(Failure::from_code(
+                field(&answer, "error").as_str().unwrap_or(""),
+            ));
         }
-        if answer["end"] == true {
-            return match answer["count"] == items.len() {
+        if field(&answer, "end") == true {
+            return match field(&answer, "count") == items.len() {
                 true => Ok(items),
                 false => Err(Failure::Lost),
             };
