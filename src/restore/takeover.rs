@@ -10,8 +10,8 @@
 //! the phone turn it off when the job could not, such as after an unplug.
 
 use crate::job::Msg;
-use crate::phone::{Device, is_wifi, mark_of};
-use std::fs;
+use crate::phone::changed::put_back_left;
+use crate::phone::{Changed, Device, is_wifi, mark_of};
 use std::path::{Path, PathBuf};
 
 /// Reads airplane mode as "enabled" or "disabled"; with " enable" or " disable", switches it.
@@ -56,56 +56,22 @@ fn switch(device: &dyn Device, on: bool) -> bool {
     airplane(device) == Some(on)
 }
 
-/// Turns airplane mode off and removes the mark. False when the phone did not answer.
-fn turn_off(device: &dyn Device, marks: &Path) -> bool {
-    let off = switch(device, false);
-    if off {
-        let _ = fs::remove_file(mark_of(marks, device.serial()));
-    }
-    off
+/// Turns airplane mode off again, as it was before a restore turned it on. True when it is off.
+fn turn_off(device: &dyn Device, _note: &str) -> bool {
+    switch(device, false)
 }
 
-/// Turns airplane mode on when the phone is on USB, can switch it and has it off. Marked first,
-/// so no way out of the job leaves it on unmarked. True when it is on.
-fn turn_on(device: &dyn Device, marks: &Path) -> bool {
+/// Turns airplane mode on when the phone is on USB, can switch it and has it off, until the
+/// returned guard is dropped. Marked first, so no way out of the job leaves it on unmarked. None
+/// when it was not turned on; a half switch is turned off at once, as it was off before.
+fn turn_on<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
     if is_wifi(device.serial()) || airplane(device) != Some(false) {
-        return false;
+        return None;
     }
     let mark = mark_of(marks, device.serial());
-    let marked = fs::create_dir_all(marks)
-        .and_then(|_| crate::disk::write_whole(&mark, device.serial().as_bytes()));
-    if marked.is_err() {
-        return false;
-    }
-    if switch(device, true) {
-        return true;
-    }
-    // Half switched or not at all: it was off before, so off is how it is left.
-    turn_off(device, marks);
-    false
-}
-
-/// Turns airplane mode off when dropped while still armed: a restore that panics must not leave
-/// the phone offline until the next connect.
-struct Airplane<'a> {
-    device: &'a dyn Device,
-    marks: &'a Path,
-    on: bool,
-}
-
-impl Airplane<'_> {
-    /// Turns it off now, if this turned it on. True when the phone would not turn it off.
-    fn still_on(mut self) -> bool {
-        std::mem::take(&mut self.on) && !turn_off(self.device, self.marks)
-    }
-}
-
-impl Drop for Airplane<'_> {
-    fn drop(&mut self) {
-        if self.on {
-            turn_off(self.device, self.marks);
-        }
-    }
+    Changed::change(device, mark, device.serial(), turn_off, || {
+        switch(device, true)
+    })
 }
 
 /// Runs `work`, a restore (or, with `transfer`, a transfer) that changes the phone, with the phone
@@ -121,14 +87,10 @@ pub fn take_over(
 ) -> Result<(String, usize), String> {
     let say = |s: &str| report(Msg::Status(s.into()));
     let notice = device.notice(transfer, &say).ok();
-    let airplane = Airplane {
-        device,
-        marks,
-        on: turn_on(device, marks),
-    };
+    let airplane = turn_on(device, marks);
     let mut result = work();
     drop(notice);
-    if airplane.still_on() {
+    if airplane.is_some_and(|on| !on.put_back()) {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if !text.is_empty() {
             text.push('\n');
@@ -141,7 +103,7 @@ pub fn take_over(
 /// When a restore left airplane mode on (see `take_over`), turns it off: Some(true) when it did,
 /// Some(false) when the phone did not answer, None when nothing was left on.
 pub fn airplane_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
-    marked(marks, device.serial()).then(|| turn_off(device, marks))
+    put_back_left(device, &mark_of(marks, device.serial()), turn_off)
 }
 
 #[cfg(test)]
@@ -165,7 +127,7 @@ mod tests {
     fn a_phone_with_a_serial_windows_keeps_for_a_device_is_marked() {
         let marks = tempfile::tempdir().unwrap();
         let mark = mark_of(marks.path(), "NUL");
-        fs::write(&mark, "NUL").unwrap();
+        std::fs::write(&mark, "NUL").unwrap();
         assert!(marked(marks.path(), "NUL"));
         assert!(!marked(marks.path(), "nul_"));
     }

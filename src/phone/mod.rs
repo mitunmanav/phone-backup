@@ -2,6 +2,7 @@
 
 mod adb;
 mod awake;
+pub(crate) mod changed;
 mod device;
 mod devices;
 pub(crate) mod helper;
@@ -14,7 +15,8 @@ pub use adb::{
     storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
-pub use awake::{Awake, awake_left_on, awake_marked, awake_marks, mark_of, stay_awake};
+pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
+pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each};
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;
