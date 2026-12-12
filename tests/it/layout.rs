@@ -964,3 +964,81 @@ fn a_jobs_needs_and_if_are_read_whole() {
     assert!(job(text, "missing").is_empty());
     assert_eq!(job(text, "later"), ["    runs-on: z"]);
 }
+
+/// Places in `files` that tell a job's reasons apart by their words: a copy of a reason's words
+/// outside `src/job.rs`, a reason turned into words and then compared, or one of the old text
+/// constants back again.
+fn reasons_told_by_words(files: &[(String, String)], reasons: &[String]) -> Vec<String> {
+    let compares = ["==", "!=", "starts_with(", "ends_with(", "contains("];
+    let olds =
+        ["LOCKED", "STOPPED", "DISCONNECTED", "STALLED_PHONE"].map(|n| format!("const {n}:"));
+    let mut found = Vec::new();
+    for (rel, text) in files {
+        if rel == "src/job.rs" {
+            continue;
+        }
+        for (n, line) in text.lines().enumerate() {
+            let copied = reasons.iter().any(|r| line.contains(r.as_str()));
+            let worded = line.contains("JobError::")
+                && (line.contains(".to_string()") || line.contains("String::from("))
+                && compares.iter().any(|c| line.contains(c));
+            let old = olds.iter().any(|o| line.contains(o.as_str()));
+            if copied || worded || old {
+                found.push(format!("{rel}:{}", n + 1));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_jobs_reason_is_told_by_its_kind_not_its_words() {
+    use phone_backup::job::JobError;
+    let reasons: Vec<String> = [
+        JobError::Stopped,
+        JobError::Disconnected,
+        JobError::Stalled,
+        JobError::Locked,
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let files: Vec<(String, String)> = ["src", "tests"]
+        .into_iter()
+        .flat_map(rust_files)
+        .map(|(rel, path)| (rel, fs::read_to_string(path).unwrap()))
+        .collect();
+
+    let found = reasons_told_by_words(&files, &reasons);
+
+    assert!(
+        found.is_empty(),
+        "{found:?} tell a job's reason by its words, which change. Match on job::JobError instead."
+    );
+}
+
+#[test]
+fn a_reason_told_by_its_words_is_found() {
+    let reasons = ["Stop was pressed.".to_string()];
+    // Spelled with `@` for the type's name, so this test's own lines are not found.
+    let file = |text: &str| ("src/a.rs".to_string(), text.replace('@', "JobError"));
+    let files = [
+        file("let e = \"Stop was pressed.\";\n"),
+        file("if e == @::Locked.to_string() {}\n"),
+        file("if e.starts_with(&String::from(@::Stopped)) {}\n"),
+        file(&format!(
+            "pub {} = \"x\";\n",
+            concat!("const ", "LOCKED: &str")
+        )),
+        file("if e == @::Locked {}\nErr(@::Stopped.into())\n"),
+        (
+            "src/job.rs".to_string(),
+            "\"Stop was pressed.\"\n".to_string(),
+        ),
+    ];
+
+    assert_eq!(
+        reasons_told_by_words(&files, &reasons),
+        ["src/a.rs:1", "src/a.rs:1", "src/a.rs:1", "src/a.rs:1"]
+    );
+}
