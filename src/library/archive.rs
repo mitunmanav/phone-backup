@@ -403,7 +403,7 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
             ));
         };
         names.push(rel);
-        let key = name.replace('\\', "/").to_lowercase();
+        let key = disk::fold_case(&name.replace('\\', "/"));
         let parts: Vec<&str> = key.split('/').filter(|p| !p.is_empty()).collect();
         for n in 1..parts.len() {
             if twice(parts[..n].join("/"), true) {
@@ -905,6 +905,27 @@ mod tests {
         assert_eq!(secs_of("1970-01-01_000000"), Some(0));
         let t = zip_time(1_794_407_525);
         assert_eq!((t.year(), t.month(), t.day(), t.hour()), (2026, 11, 11, 14));
+    }
+
+    #[test]
+    fn two_greek_names_windows_takes_for_one_are_refused() {
+        let out = tempfile::tempdir().unwrap();
+        let at = out.path().join("twice.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
+        for name in ["files/ΟΔΟΣ", "files/οδοσ"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
+        zip.finish().unwrap();
+
+        let Err(said) = open_archive(&at, out.path(), None, &|_| {}, &|| false) else {
+            panic!("the archive was opened");
+        };
+
+        assert_eq!(
+            said,
+            "This archive holds files/οδοσ twice, so it was not opened."
+        );
     }
 
     #[test]

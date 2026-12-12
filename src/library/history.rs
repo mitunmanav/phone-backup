@@ -5,8 +5,8 @@
 
 use crate::backup::{backup_rel, load_sums, rel, sha256};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, copy_whole, link, no_link_below, rename_patiently, walk,
-    write_whole,
+    BackupRel, BackupRoot, Staged, copy_whole, fold_case, link, no_link_below, rename_patiently,
+    walk, write_whole,
 };
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
@@ -979,7 +979,7 @@ fn gone_from_with(
     listed: &HashSet<PathBuf>,
     any_case: bool,
 ) -> Vec<BackupRel> {
-    let fold = |s: String| if any_case { s.to_lowercase() } else { s };
+    let fold = |s: String| if any_case { fold_case(&s) } else { s };
     let listed: HashSet<String> = listed.iter().map(|p| fold(rel(root, p))).collect();
     sums.keys()
         .filter(|k| {

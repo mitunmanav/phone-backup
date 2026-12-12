@@ -1,7 +1,7 @@
 //! Sorting a backup's photos and videos into year and month folders.
 
 use super::time::local;
-use crate::disk::Staged;
+use crate::disk::{Staged, fold_case};
 use crate::job::Msg;
 use crate::store::StoredFile;
 use crate::words::{count, files};
@@ -167,7 +167,7 @@ fn target(
         };
         n = n.saturating_add(1);
         let target = dir.join(&name);
-        if !taken.insert(target.to_string_lossy().to_lowercase()) {
+        if !taken.insert(fold_case(&target.to_string_lossy())) {
             continue;
         }
         match look(&target) {
@@ -188,7 +188,7 @@ fn target(
             }
             // Someone else's file, or an older version of this photo: left as it is.
             Ok(_) => {
-                taken.remove(&target.to_string_lossy().to_lowercase());
+                taken.remove(&fold_case(&target.to_string_lossy()));
             }
         }
     }

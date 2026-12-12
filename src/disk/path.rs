@@ -47,6 +47,41 @@ pub fn fit_part(part: &str) -> bool {
         && !super::is_device_name(part)
 }
 
+/// `name` with letter case taken out, so two names Windows takes for one file read the same.
+/// Letter by letter, as Windows does: `str::to_lowercase` gives a capital sigma another small
+/// letter at the end of a word than inside one.
+pub fn fold_case(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// True when Windows takes `a` and `b` for the same name: the same letters by Windows' own table
+/// of capital letters. For tests, which hold [`fold_case`] to it.
+#[cfg(all(test, windows))]
+pub(crate) fn same_on_windows(a: &str, b: &str) -> bool {
+    a.encode_utf16()
+        .map(capital)
+        .eq(b.encode_utf16().map(capital))
+}
+
+/// The capital of one UTF-16 unit in Windows' own table, the one file names are compared by.
+#[cfg(all(test, windows))]
+fn capital(c: u16) -> u16 {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlUpcaseUnicodeChar(c: u16) -> u16;
+    }
+    // SAFETY: it takes one UTF-16 unit and gives one back, and reads nothing else.
+    unsafe { RtlUpcaseUnicodeChar(c) }
+}
+
+/// Where Windows' table is not at hand: the same letters, each made small on its own.
+#[cfg(all(test, not(windows)))]
+pub(crate) fn same_on_windows(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 /// A place inside a backup, such as `files/DCIM/a.jpg`. See the module notes.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BackupRel(Cow<'static, str>);
@@ -208,6 +243,35 @@ impl Deref for PhonePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_windows_takes_for_one_fold_to_one() {
+        // A capital sigma at the end of a word has a small letter of its own; Windows knows
+        // only the other one.
+        for (a, b) in [
+            ("IMG.JPG", "img.jpg"),
+            ("ÉTÉ.txt", "été.TXT"),
+            ("ΟΔΟΣ 2.jpg", "οδοσ 2.jpg"),
+        ] {
+            assert!(same_on_windows(a, b), "{a} {b}");
+            assert_eq!(fold_case(a), fold_case(b));
+        }
+        assert_ne!(fold_case("a.jpg"), fold_case("b.jpg"));
+    }
+
+    /// Every letter in turn, so a new version of Rust or Windows cannot part the two unseen.
+    #[cfg(windows)]
+    #[test]
+    fn folding_case_never_parts_letters_windows_takes_for_one() {
+        let mut by_capital = std::collections::HashMap::<u16, String>::new();
+        for c in ('\0'..='\u{ffff}').map(String::from) {
+            let unit = c.encode_utf16().next().unwrap();
+            let first = by_capital
+                .entry(capital(unit))
+                .or_insert_with(|| fold_case(&c));
+            assert_eq!(*first, fold_case(&c), "{c:?}");
+        }
+    }
 
     #[test]
     fn a_backup_path_stays_inside_and_keeps_its_name_on_windows() {

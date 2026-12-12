@@ -12,7 +12,7 @@ mod walk;
 
 pub use bytes::Bytes;
 pub use package::{is_packaged, tool_dirs, tools_dir};
-pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, refused};
+pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,
     rename_patiently, reserve, staging_path, stale_staging_note, write_streamed, write_whole,

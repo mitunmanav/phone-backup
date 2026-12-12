@@ -172,7 +172,7 @@ fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
             let rel = plain.strip_prefix(folder).unwrap_or(&plain);
             let dst = out_root.join(rel).with_extension("jpg");
             let n = seen
-                .entry(dst.to_string_lossy().to_lowercase())
+                .entry(crate::disk::fold_case(&dst.to_string_lossy()))
                 .or_default();
             *n += 1;
             if *n == 1 {

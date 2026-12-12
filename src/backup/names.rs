@@ -1,7 +1,7 @@
 //! Where each phone file goes in the backup. A phone file keeps the same path in the backup on
 //! every run, whatever was picked, so its older copies and its entry in `renamed.txt` stay its own.
 
-use crate::disk::{BackupRel, is_staging, safe_name};
+use crate::disk::{BackupRel, fold_case, is_staging, safe_name};
 use crate::password::crypt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,13 +69,13 @@ pub(crate) struct Names {
     before: BTreeMap<String, String>,
     /// The same, phone path to path in the backup.
     given: HashMap<String, String>,
-    /// Paths in `renamed.txt`, in lower case, to their phone path.
+    /// Paths in `renamed.txt`, in folded case, to their phone path.
     reserved: HashMap<String, String>,
-    /// Files in the backup, in lower case, to their own spelling.
+    /// Files in the backup, in folded case, to their own spelling.
     on_disk: HashMap<String, String>,
-    /// Paths handed out this run, in lower case.
+    /// Paths handed out this run, in folded case.
     taken: HashSet<String>,
-    /// Folders in the backup, in lower case: those of the files in it and of the paths handed
+    /// Folders in the backup, in folded case: those of the files in it and of the paths handed
     /// out or held with [`Names::hold_folders`]. A file never gets a folder's path.
     folders: HashSet<String>,
     /// This run's choices: phone path to (path in the backup, the phone's own name as a path).
@@ -94,7 +94,7 @@ impl Names {
             .collect();
         let on_disk: HashMap<String, String> = on_disk
             .into_iter()
-            .map(|p| (p.to_lowercase(), p.to_string()))
+            .map(|p| (fold_case(p), p.to_string()))
             .collect();
         let mut folders = HashSet::new();
         for path in on_disk.keys() {
@@ -107,7 +107,7 @@ impl Names {
                 .collect(),
             reserved: before
                 .iter()
-                .map(|(local, remote)| (local.to_lowercase(), remote.clone()))
+                .map(|(local, remote)| (fold_case(local), remote.clone()))
                 .collect(),
             on_disk,
             before,
@@ -121,15 +121,15 @@ impl Names {
     /// claimed before it never takes one of their paths. Folder names are never numbered, so a
     /// listing holds every folder before it claims any file.
     pub(crate) fn hold_folders(&mut self, natural: &str) {
-        add_folders(&mut self.folders, &natural.to_lowercase());
+        add_folders(&mut self.folders, &fold_case(natural));
     }
 
     /// The path in the backup for the phone file `remote`. `own` is the phone's name as a path
     /// in the backup (such as "files/x:y/p.jpg"), `natural` the same made legal on Windows.
     pub(crate) fn claim(&mut self, remote: &str, own: &str, natural: &str) -> String {
         if let Some(local) = self.given.get(remote).cloned()
-            && !self.folders.contains(&local.to_lowercase())
-            && self.taken.insert(local.to_lowercase())
+            && !self.folders.contains(&fold_case(&local))
+            && self.taken.insert(fold_case(&local))
         {
             return self.record(remote, local, own);
         }
@@ -138,7 +138,7 @@ impl Names {
                 1 => natural.to_string(),
                 n => numbered(natural, n),
             };
-            let key = candidate.to_lowercase();
+            let key = fold_case(&candidate);
             let reserved_for_other = self.reserved.get(&key).is_some_and(|r| r != remote);
             let unlisted_file = self
                 .on_disk
@@ -162,7 +162,7 @@ impl Names {
     }
 
     fn record(&mut self, remote: &str, local: String, own: &str) -> String {
-        add_folders(&mut self.folders, &local.to_lowercase());
+        add_folders(&mut self.folders, &fold_case(&local));
         self.chosen
             .insert(remote.to_string(), (local.clone(), own.to_string()));
         local
@@ -176,13 +176,13 @@ impl Names {
         let handed_out: HashSet<String> = self
             .chosen
             .values()
-            .map(|(local, _)| local.to_lowercase())
+            .map(|(local, _)| fold_case(local))
             .collect();
         let mut map: BTreeMap<String, String> = self
             .before
             .iter()
             .filter(|(local, remote)| {
-                !self.chosen.contains_key(*remote) && !handed_out.contains(&local.to_lowercase())
+                !self.chosen.contains_key(*remote) && !handed_out.contains(&fold_case(local))
             })
             .map(|(l, r)| (l.clone(), r.clone()))
             .collect();
@@ -216,7 +216,7 @@ pub(crate) fn unclashed(seen: &mut HashSet<String>, path: &Path) -> PathBuf {
         .unwrap_or_default();
     let mut n: usize = 1;
     let mut local = path.to_path_buf();
-    while !seen.insert(local.to_string_lossy().to_lowercase()) {
+    while !seen.insert(fold_case(&local.to_string_lossy())) {
         n = n.saturating_add(1);
         local = path.with_file_name(numbered(&name, n));
     }
@@ -388,6 +388,15 @@ mod tests {
         );
         // The real name goes back to the phone on a restore.
         assert_eq!(n.renamed()["files/DCIM/IMG.JPG"], "/sdcard/DCIM/img.jpg");
+    }
+
+    #[test]
+    fn two_greek_names_windows_takes_for_one_get_their_own_paths() {
+        let mut n = names(&[], &[]);
+
+        let got = run(&mut n, &["/sdcard/ΟΔΟΣ", "/sdcard/οδοσ"]);
+
+        assert_eq!(got, ["files/ΟΔΟΣ", "files/οδοσ (2)"]);
     }
 
     #[test]
