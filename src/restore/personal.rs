@@ -726,15 +726,16 @@ fn hand_back_sms_role(
         "On {phone}, choose {choose} as the messages app again."
     )));
     helper.open_default_apps();
-    // Not cut short by Stop: the user still has to switch back.
+    // Not cut short by Stop: the user still has to switch back. A helper still busy with a
+    // batch that Stop cut short does not answer, but the phone's settings do.
     let waited = poll_until(
         helper.clock(),
         Duration::from_secs(180),
         Duration::from_secs(1),
         || false,
-        || match helper.sms_role() {
-            Some(r) if r.default => None,
-            Some(_) => Some(true),
+        || match helper.holds_sms_role() {
+            Some(true) => None,
+            Some(false) => Some(true),
             // The phone stopped answering, so the helper may still hold the role.
             None => Some(false),
         },

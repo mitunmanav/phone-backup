@@ -415,6 +415,12 @@ impl FakePhone {
         self.personal().role.switches_back = true;
     }
 
+    /// Once the helper has added messages it stops answering about the role, as when Stop cut
+    /// a batch short and it is still adding it.
+    pub fn helper_busy_after_adding(&self) {
+        self.personal().role.quiet_after_adding = true;
+    }
+
     /// The phone's messages app now; "Phone Backup Helper" while the helper is.
     pub fn messages_app_now(&self) -> String {
         let role = &self.personal().role;
@@ -735,11 +741,11 @@ impl Device for FakePhone {
         let (token, proof) = ("fake-token", "fake-proof");
         let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
         let personal = Arc::clone(&self.personal);
-        let screen = move |line: &str| {
+        let shell = move |line: &str| {
             let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
-            p.role.open(line);
+            p.role.shell(line)
         };
-        Ok(Helper::connect(port, token, proof)?.on_made_up_phone(Box::new(screen)))
+        Ok(Helper::connect(port, token, proof)?.on_made_up_phone(Box::new(shell)))
     }
 
     /// The real notice needs the helper installed on a phone; a restore goes on without it.

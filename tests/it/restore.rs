@@ -1255,6 +1255,32 @@ fn messages_come_back_and_the_user_picks_their_messages_app_again() {
 }
 
 #[test]
+fn a_busy_helper_still_sees_the_user_pick_their_messages_app_again() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_switches_back();
+    new.helper_busy_after_adding();
+
+    let (said, _) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(!said.contains("still the messages app"), "{said}");
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
+#[test]
 fn a_user_who_never_switches_back_is_told_the_helper_stays() {
     let dest = folder();
     let (old, root) = personal_backed_up(dest.path());

@@ -184,13 +184,14 @@ pub struct Helper {
     installed: Option<Installed>,
     /// How long the waits for the user on the phone take (see `on_made_up_phone`).
     clock: Clock,
-    /// Where the screens this helper opens go when it was not installed by this app: the
-    /// made-up phone of a scenario test.
-    screen: Option<Screen>,
+    /// Where the shell lines this helper runs on the phone itself go when it was not installed
+    /// by this app: the made-up phone of a scenario test.
+    shell: Option<Shell>,
 }
 
-/// Hears the `am start` line of each screen a helper opens on a made-up phone.
-pub type Screen = Box<dyn Fn(&str) + Send + Sync>;
+/// Runs a shell line on a made-up phone (an `am start` that opens a screen, or the messages-app
+/// question) and gives what it printed.
+pub type Shell = Box<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Removes the helper when dropped, so every way out of a job cleans up. A phone unplugged by then
 /// keeps it until its next job, which starts by removing the old copy.
@@ -444,15 +445,15 @@ impl Helper {
             conn: RefCell::new(conn),
             installed: None,
             clock: Clock::Real,
-            screen: None,
+            shell: None,
         })
     }
 
-    /// For a scenario test: the screens this helper opens go to `screen` in place of a phone,
-    /// and its waits for the user count time without sleeping.
-    pub fn on_made_up_phone(mut self, screen: Screen) -> Helper {
+    /// For a scenario test: the shell lines this helper runs on the phone go to `shell` in place
+    /// of a phone, and its waits for the user count time without sleeping.
+    pub fn on_made_up_phone(mut self, shell: Shell) -> Helper {
         self.clock = Clock::Test;
-        self.screen = Some(screen);
+        self.shell = Some(shell);
         self
     }
 
@@ -474,10 +475,23 @@ impl Helper {
             return logged(adb().args(["-s", serial, "shell", &line]))
                 .is_ok_and(|o| am_refused(&o).is_none());
         }
-        if let Some(screen) = &self.screen {
-            screen(&line);
+        if let Some(shell) = &self.shell {
+            shell(&line);
         }
         true
+    }
+
+    /// Whether the helper is the phone's messages app. Asked of the helper, and when it does
+    /// not answer (still adding a batch that Stop cut short), of the phone's settings, which
+    /// answer while the phone is plugged in. None when neither answers.
+    pub fn holds_sms_role(&self) -> Option<bool> {
+        if let Some(role) = self.sms_role() {
+            return Some(role.default);
+        }
+        if let Some(serial) = self.serial() {
+            return sms_app(serial);
+        }
+        read_sms_app(self.shell.as_ref().map(|shell| shell(SMS_APP)).as_deref())
     }
 }
 
@@ -569,12 +583,14 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     }
 }
 
+/// The shell line that asks the phone which app is its messages app, as `sms_app` reads it.
+pub const SMS_APP: &str = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application; echo __pb_end=$?";
+
 /// Whether the helper is the phone's messages app; None when the phone did not answer.
 /// Removing it while it is leaves some phones with none. Not killed by Stop, since it decides
 /// whether the helper may be removed.
 fn sms_app(serial: &str) -> Option<bool> {
-    let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application; echo __pb_end=$?";
-    let out = logged(adb().args(["-s", serial, "shell", cmd])).ok();
+    let out = logged(adb().args(["-s", serial, "shell", SMS_APP])).ok();
     read_sms_app(
         out.as_ref()
             .map(|o| String::from_utf8_lossy(&o.stdout))
@@ -1155,7 +1171,7 @@ mod tests {
             conn: RefCell::new(conn),
             installed: None,
             clock: Clock::Real,
-            screen: None,
+            shell: None,
         };
 
         let role = helper.sms_role();
@@ -1221,7 +1237,7 @@ mod tests {
             conn: RefCell::new(conn),
             installed: None,
             clock: Clock::Real,
-            screen: None,
+            shell: None,
         });
 
         let (phone, _) = server.accept().unwrap();

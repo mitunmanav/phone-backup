@@ -5,6 +5,7 @@
 //! messages app, so a messages restore never waits for a tap; `Role` plays the user who answers
 //! the phone's messages-app screens.
 
+use phone_backup::phone::SMS_APP;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -115,6 +116,11 @@ pub struct Role {
     answer: String,
     /// Each screen the phone was asked to open: "ask" or "default apps".
     pub screens: Vec<String>,
+    /// The helper stops answering about the role once it has added messages, as one still busy
+    /// with a batch that Stop cut short does; the phone's settings still answer.
+    pub quiet_after_adding: bool,
+    /// Set once the helper has gone quiet.
+    quiet: bool,
 }
 
 impl Role {
@@ -136,7 +142,25 @@ impl Role {
         }
     }
 
+    /// What the phone's shell prints for `line`: the messages app for the settings question,
+    /// nothing for a screen it opens.
+    pub fn shell(&mut self, line: &str) -> String {
+        if line == SMS_APP {
+            let holder = if self.holder.is_empty() {
+                "org.phonebackup.companion"
+            } else {
+                "com.example.messages"
+            };
+            return format!("{holder}\n{holder}\n__pb_end=0\n");
+        }
+        self.open(line);
+        String::new()
+    }
+
     fn answer(&self, id: &Value) -> Value {
+        if self.quiet {
+            return json!({"id": id, "ok": false, "error": "busy"});
+        }
         let helper = self.holder.is_empty();
         json!({
             "id": id,
@@ -484,6 +508,7 @@ fn answers(
                 .filter(|item| personal.insert(kind, item, inbox))
                 .count();
             let failed = items.len() - inserted;
+            personal.role.quiet |= personal.role.quiet_after_adding;
             vec![json!({"id": id, "ok": true, "inserted": inserted, "failed": failed})]
         }
         "sms_role" => vec![personal.role.answer(id)],
