@@ -93,14 +93,19 @@ pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             .join("\n");
         values(&text, keys)
     };
+    // The lines numbered for each row, in order, so each step looks only at its own row's lines:
+    // looking through every candidate for each row slowed a 100,000-message phone to minutes.
+    let mut by_row: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(i, n) in &candidates {
+        if let Some(lines_for) = by_row.get_mut(n) {
+            lines_for.push(i);
+        }
+    }
     let mut starts = vec![0; count];
     let mut before = lines.len();
     for want in (0..count).rev() {
-        let numbered: Vec<usize> = candidates
-            .iter()
-            .filter(|&&(i, n)| n == want && i < before)
-            .map(|&(i, _)| i)
-            .collect();
+        let all = &by_row[want];
+        let numbered = &all[..all.partition_point(|&i| i < before)];
         let Some(&last) = numbered.last() else {
             break;
         };
@@ -283,6 +288,20 @@ mod tests {
                 ["", "1", "2", "x"],
             ]
         );
+    }
+
+    #[test]
+    fn a_big_message_history_is_read_row_by_row() {
+        // Each row's lines are found from its own number. Looking through every row for each one
+        // made this take minutes, and the quick tests would never finish.
+        let text: String = (0..100_000)
+            .map(|n| format!("Row: {n} address=+1555{n}, date={n}, type=1, body=Hi {n}\n"))
+            .collect();
+
+        let read = rows(&text, &SMS);
+
+        assert_eq!(read.len(), 100_000);
+        assert_eq!(read[99_999], ["+155599999", "99999", "1", "Hi 99999"]);
     }
 
     #[test]
