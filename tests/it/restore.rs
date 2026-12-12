@@ -1373,6 +1373,84 @@ fn a_user_who_never_answers_the_helper_gets_no_messages_after_the_wait() {
     assert_eq!(new.messages_app_now(), "Messages");
 }
 
+/// A phone whose messages app is "Messages", with a user who picks it again at the end.
+fn phone_that_switches_back() -> FakePhone {
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_switches_back();
+    new
+}
+
+/// Restores the messages of a backup to `new`, doing `midway` to it once the restore starts
+/// adding them.
+fn restore_messages_cut_short(
+    new: &FakePhone,
+    midway: impl Fn(&FakePhone),
+) -> Result<(String, usize), String> {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let cut = std::cell::Cell::new(false);
+    let report = |m: phone_backup::job::Msg| {
+        if let phone_backup::job::Msg::Status(s) = m
+            && s == "Adding messages…"
+            && !cut.replace(true)
+        {
+            midway(new);
+        }
+    };
+    let said = restore_version(
+        new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &report,
+    );
+    assert!(cut.get(), "the restore never began adding messages");
+    said
+}
+
+#[test]
+fn stop_while_adding_messages_still_gives_the_messages_app_back() {
+    let new = phone_that_switches_back();
+    let cancel = phone_backup::job::Cancel::new();
+    let _job = cancel.enter();
+
+    let said = restore_messages_cut_short(&new, |_| cancel.stop());
+
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
+#[test]
+fn an_unplug_while_adding_messages_still_tries_to_give_the_messages_app_back() {
+    let new = phone_that_switches_back();
+
+    let said = restore_messages_cut_short(&new, |new| {
+        new.unplug();
+        new.hang_up_after_insert();
+    });
+
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+}
+
+#[test]
+fn a_panic_while_adding_messages_still_gives_the_messages_app_back() {
+    let new = phone_that_switches_back();
+
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        restore_messages_cut_short(&new, |_| panic!("a restore that went wrong"))
+    }));
+
+    assert!(crashed.is_err());
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
 #[test]
 fn messages_and_picture_messages_come_back_once() {
     let dest = folder();
