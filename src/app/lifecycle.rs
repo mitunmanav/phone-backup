@@ -301,11 +301,11 @@ impl App {
             ui.add(egui::Label::new(body).wrap());
         }) {
             if yes {
-                job::STOP.store(true, Ordering::Relaxed);
+                self.cancel.stop();
                 // Stop also drops a backup that was waiting for this one to end.
                 self.again = false;
                 if tool.is_some() {
-                    tools::STOP.store(true, Ordering::Relaxed);
+                    self.tool_cancel.stop();
                 }
                 self.closing = !self.stop_only;
                 self.closing_since = self.closing.then(Instant::now);

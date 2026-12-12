@@ -1,19 +1,17 @@
 //! Finding identical files in a backup and deleting the extra copies.
 
 use super::Dupes;
-use super::STOP;
 use crate::words::{files, size};
 use crate::{backup, disk, job, restore, store, words};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// Identical files in the backup's photos and files: same size first, then the same SHA-256.
 /// Also what could not be read, so was not looked at. Stops when the Tools page's Stop button is
 /// pressed.
 pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Dupes, String> {
-    duplicates_until(folder, say, &|| STOP.load(Ordering::Relaxed))
+    duplicates_until(folder, say, &job::stopped)
 }
 
 /// [`duplicates`], ending early when `stop` answers true.

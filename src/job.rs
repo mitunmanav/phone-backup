@@ -2,28 +2,104 @@
 
 use crate::backup::Summary;
 use crate::phone::Phone;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Set by the Stop button; the running adb command is killed and the backup ends.
-pub static STOP: AtomicBool = AtomicBool::new(false);
+/// One job's Stop and Pause buttons. The window makes a new one for each job and keeps it to
+/// press; the job runs under it ([`Cancel::enter`]), so code deep in the job asks [`stopped`]
+/// and [`hold`] without being handed it. Two jobs, or two tests, never see each other's Stop.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<Buttons>);
 
+#[derive(Debug, Default)]
+struct Buttons {
+    stop: AtomicBool,
+    pause: AtomicBool,
+}
+
+thread_local! {
+    /// The job this thread works for, while it does.
+    static CURRENT: RefCell<Option<Cancel>> = const { RefCell::new(None) };
+}
+
+impl Cancel {
+    /// Buttons for a new job: not stopped, not paused.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Presses Stop: the job ends at its next check, and a running adb command is killed.
+    pub fn stop(&self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Presses Pause (true) or Resume (false).
+    pub fn pause(&self, on: bool) {
+        self.0.pause.store(on, Ordering::Relaxed);
+    }
+
+    /// True once Stop was pressed.
+    pub fn stopped(&self) -> bool {
+        self.0.stop.load(Ordering::Relaxed)
+    }
+
+    /// True while paused.
+    pub fn paused(&self) -> bool {
+        self.0.pause.load(Ordering::Relaxed)
+    }
+
+    /// Waits while paused; true when the job was stopped, before or during the wait.
+    pub fn hold(&self) -> bool {
+        while self.paused() && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.stopped()
+    }
+
+    /// Runs the rest of this thread's work under these buttons, until the returned guard is
+    /// dropped: [`stopped`] and [`hold`] on this thread then answer for them.
+    #[must_use = "the job runs under these buttons only while the guard is kept"]
+    pub fn enter(&self) -> Entered {
+        let before = CURRENT.with(|c| c.replace(Some(self.clone())));
+        Entered { before }
+    }
+
+    /// The buttons of the job this thread works for. Outside a job: buttons nobody presses.
+    pub fn current() -> Self {
+        CURRENT.with(|c| c.borrow().clone()).unwrap_or_default()
+    }
+}
+
+/// Keeps a thread working under a job's [`Cancel`]; dropping it puts back what was there.
+#[derive(Debug)]
+pub struct Entered {
+    before: Option<Cancel>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let before = self.before.take();
+        CURRENT.with(|c| *c.borrow_mut() = before);
+    }
+}
+
+/// True once Stop was pressed for the job this thread works for.
 pub fn stopped() -> bool {
-    STOP.load(Ordering::Relaxed)
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(Cancel::stopped))
 }
 
-/// Set by the Pause button: copying waits before its next batch until this is cleared.
-pub static PAUSE: AtomicBool = AtomicBool::new(false);
-
-/// Waits while paused; true when the job was stopped, before or during the wait.
+/// Waits while the job this thread works for is paused; true when it was stopped, before or
+/// during the wait.
 pub fn hold() -> bool {
-    hold_while(&|| PAUSE.load(Ordering::Relaxed))
+    let cancel = Cancel::current();
+    hold_while(&|| cancel.paused())
 }
 
-/// [`hold`] for a pause that `paused` tells of, so a test can pause one job without the
-/// Pause button every other test's job also sees.
+/// [`hold`] for a pause that `paused` tells of, so a test can count how often it is asked.
 pub fn hold_while(paused: &dyn Fn() -> bool) -> bool {
     while paused() && !stopped() {
         std::thread::sleep(Duration::from_millis(200));
@@ -99,11 +175,14 @@ pub fn par_map<T: Sync, R: Send>(
         .clamp(1, 4)
         .min(items.len().max(1));
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // The workers work for the same job, so they see its Stop.
+    let cancel = Cancel::current();
     let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
+                    let _job = cancel.enter();
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +299,95 @@ mod tests {
             },
             &mut |_| {},
         );
+    }
+
+    #[test]
+    fn stop_and_pause_are_pressed_for_one_job_only() {
+        let (mine, theirs) = (Cancel::new(), Cancel::new());
+        let _job = mine.enter();
+        assert!(!stopped());
+
+        theirs.stop();
+        theirs.pause(true);
+        assert!(!stopped());
+        assert!(!hold());
+
+        mine.stop();
+        assert!(stopped());
+        assert!(hold());
+        assert!(theirs.stopped() && mine.stopped());
+    }
+
+    #[test]
+    fn outside_a_job_nothing_is_stopped_and_leaving_one_puts_back_the_last() {
+        assert!(!stopped());
+        let outer = Cancel::new();
+        let _outer = outer.enter();
+        {
+            let inner = Cancel::new();
+            inner.stop();
+            let _inner = inner.enter();
+            assert!(stopped());
+        }
+        assert!(!stopped());
+        outer.stop();
+        assert!(stopped());
+        assert!(Cancel::current().stopped());
+    }
+
+    #[test]
+    fn a_paused_job_waits_until_resumed_or_stopped() {
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        let looks = std::cell::Cell::new(0);
+
+        // Resume is pressed on the second look at the button.
+        cancel.pause(true);
+        let resumed = hold_while(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                cancel.pause(false);
+            }
+            cancel.paused()
+        });
+        assert!(!resumed);
+        assert_eq!(looks.get(), 2);
+
+        // Stop is pressed on the second look instead.
+        looks.set(0);
+        cancel.pause(true);
+        let stopped = hold_while(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                cancel.stop();
+            }
+            cancel.paused()
+        });
+        assert!(stopped);
+        assert!(
+            cancel.hold(),
+            "a stopped job does not wait, even when paused"
+        );
+    }
+
+    #[test]
+    fn par_map_workers_see_their_jobs_stop() {
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        let items: Vec<u32> = (0..64).collect();
+        let seen = par_map(
+            &items,
+            |n| {
+                if *n == 0 {
+                    cancel.stop();
+                }
+                stopped()
+            },
+            &mut |_| {},
+        );
+        assert!(seen[0]);
+        let other = std::thread::spawn(|| par_map(&[1], |_| stopped(), &mut |_| {}));
+        assert_eq!(other.join().unwrap(), [false]);
     }
 
     #[test]

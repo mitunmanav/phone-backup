@@ -5,7 +5,7 @@
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::walk;
-use crate::job::{LOCKED, Msg, PAUSE, hold_while, stopped};
+use crate::job::{Cancel, LOCKED, Msg, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{
@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// The other name of a backup file: `X` for `X.pbenc`, `X.pbenc` for `X`.
 fn other_name(rel: &str) -> String {
@@ -385,9 +384,9 @@ pub fn protect_until(
     protect_paused(root, report, stop, &paused_by_button)
 }
 
-/// Whether the Pause button is down.
+/// Whether the job's Pause button is down.
 fn paused_by_button() -> bool {
-    PAUSE.load(Ordering::Relaxed)
+    Cancel::current().paused()
 }
 
 /// `protect_until` that waits while `paused` says so.

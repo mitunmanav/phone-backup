@@ -2111,7 +2111,7 @@ mod tests {
         use crate::backup::checksums::verify;
         use crate::backup::local::pulling;
         use crate::backup::report::REPORT;
-        use crate::job::STOP;
+        use crate::job::Cancel;
         use crate::library::{file_as_of, runs};
         use crate::password::{Scope, forget, protect, set_password, unlock, unprotect};
         use crate::phone::{AdbDevice, Phone, adb, detect, shell, shell_each};
@@ -2119,7 +2119,6 @@ mod tests {
         use crate::store::{is_sealed, read_text};
         use crate::words::files;
         use std::collections::BTreeSet;
-        use std::sync::atomic::Ordering;
         use std::time::Duration;
 
         fn serial() -> String {
@@ -2440,15 +2439,18 @@ mod tests {
                     }
                 }
             }
-            let stop = || STOP.store(true, Ordering::Relaxed);
-            let r = adb_backup(
-                &phone(),
-                "E2E",
-                dest,
-                pick.clone(),
-                &after_first_folder(stop),
-            );
-            STOP.store(false, Ordering::Relaxed);
+            // Stop is pressed for this backup only; the ones below get buttons of their own.
+            let r = {
+                let cancel = Cancel::new();
+                let _job = cancel.enter();
+                adb_backup(
+                    &phone(),
+                    "E2E",
+                    dest,
+                    pick.clone(),
+                    &after_first_folder(|| cancel.stop()),
+                )
+            };
             assert_eq!(r.err().as_deref(), Some(STOPPED));
             // The phone list keeps working after a stopped job.
             assert_eq!(adb_count(), 1, "still listed once after Stop");
@@ -2661,13 +2663,14 @@ mod tests {
                 shell(&serial, "pm list packages org.phonebackup.companion"),
                 ""
             );
+            let cancel = Cancel::new();
+            let _job = cancel.enter();
             let stop_when_saving = |m: Msg| {
                 if matches!(&m, Msg::Status(s) if s.starts_with("Saving contacts")) {
-                    STOP.store(true, Ordering::Relaxed);
+                    cancel.stop();
                 }
             };
             let r = adb_backup(&phone(), "E2E", dest, pick, &stop_when_saving);
-            STOP.store(false, Ordering::Relaxed);
             assert_eq!(r.err().as_deref(), Some(STOPPED));
             assert_eq!(fs::read_to_string(&sms).unwrap(), before);
         }

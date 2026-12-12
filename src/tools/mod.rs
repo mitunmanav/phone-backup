@@ -13,10 +13,6 @@ pub use heic::heic_to_jpg;
 
 use crate::library;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-
-/// Set by the Tools page's Stop button.
-pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// Groups of identical files, each sorted by path, biggest waste first.
 pub type Groups = Vec<Vec<(PathBuf, u64)>>;

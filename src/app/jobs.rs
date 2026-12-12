@@ -99,7 +99,7 @@ impl App {
                         Err(e) => failed.push(e),
                     }
                     // Stop ends the whole backup, not just this phone's.
-                    if job::STOP.load(Ordering::Relaxed) {
+                    if job::stopped() {
                         break;
                     }
                 }
@@ -134,8 +134,7 @@ impl App {
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
         self.phone_job.store(uses_phone(job), Ordering::Relaxed);
-        job::STOP.store(false, Ordering::Relaxed);
-        job::PAUSE.store(false, Ordering::Relaxed);
+        self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
@@ -160,7 +159,9 @@ impl App {
         work: impl FnOnce(&dyn Fn(Msg)) -> End + Send + 'static,
     ) {
         let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), self.job_id);
+        let cancel = self.cancel.clone();
         thread::spawn(move || {
+            let _job = cancel.enter();
             job::keep_awake(true);
             let paced = std::sync::Mutex::new(Paced::default());
             let send = |m: Msg| {
@@ -176,9 +177,6 @@ impl App {
                 send(held);
             }
             job::keep_awake(false);
-            // A stop or pause left on would cut short the size checks that run between jobs.
-            job::STOP.store(false, Ordering::Relaxed);
-            job::PAUSE.store(false, Ordering::Relaxed);
             let _ = tx.send(Event::End(id, end));
             ctx.request_repaint();
         });

@@ -3,7 +3,7 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
-use crate::job::{LOCKED, Msg, PAUSE, Waited, poll_until, stopped};
+use crate::job::{Cancel, LOCKED, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
 use crate::password::locked;
 use crate::phone::Device;
@@ -625,7 +625,8 @@ impl Attachments {
 /// quiet for ten minutes. True when the job was stopped.
 fn wait_if_paused(helper: &Helper) -> bool {
     let mut last = Instant::now();
-    while PAUSE.load(Ordering::Relaxed) && !stopped() {
+    let cancel = Cancel::current();
+    while cancel.paused() && !stopped() {
         std::thread::sleep(Duration::from_millis(200));
         if last.elapsed() > Duration::from_secs(60) {
             let _ = helper.sms_role();

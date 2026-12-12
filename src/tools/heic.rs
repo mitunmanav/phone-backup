@@ -1,13 +1,11 @@
 //! HEIC photos to JPG, kept inside the backup.
 
-use super::STOP;
 use crate::job::LOCKED;
 use crate::words::files;
 use crate::{restore, store, words};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// The most Exif a JPG can hold: one APP1 segment of 65,535 bytes, less its length and name.
 const EXIF_MAX: usize = 65_527;
@@ -26,7 +24,7 @@ const TOO_LARGE: &str = "too large";
 /// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
 /// the Tools page's Stop button is pressed.
 pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String> {
-    heic_until(folder, say, &|| STOP.load(Ordering::Relaxed))
+    heic_until(folder, say, &crate::job::stopped)
 }
 
 /// [`heic_to_jpg`], ending early when `stop` answers true.

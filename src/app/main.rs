@@ -350,6 +350,8 @@ struct App {
     timed: bool,
     /// When Pause was pressed, while the job is paused.
     paused_at: Option<Instant>,
+    /// The running job's Stop and Pause buttons; each job gets new ones.
+    cancel: job::Cancel,
     result: Option<Result<Vec<Summary>, String>>,
     pair_addr: String,
     pair_code: String,
@@ -435,6 +437,8 @@ struct App {
     /// Which tool the Tools page shows.
     tool: usize,
     tool_busy: Option<&'static str>,
+    /// The running tool's Stop button; each tool gets a new one.
+    tool_cancel: job::Cancel,
     /// Stop was pressed on the running tool: ask first.
     stop_tool: bool,
     /// A dialog with a password field was open: once it closes, what egui kept of the typing
@@ -708,6 +712,7 @@ impl App {
             progress_from: Instant::now(),
             timed: false,
             paused_at: None,
+            cancel: job::Cancel::new(),
             result: None,
             pair_addr: prefs.pair_addr,
             pair_code: String::new(),
@@ -760,6 +765,7 @@ impl App {
             tool_rx,
             tool: 0,
             tool_busy: None,
+            tool_cancel: job::Cancel::new(),
             stop_tool: false,
             typed_secret: false,
             // Off for good once the user zoomed by hand; `new` sets the factor itself.

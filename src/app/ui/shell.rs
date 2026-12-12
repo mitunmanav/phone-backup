@@ -434,7 +434,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = self.busy.load(Ordering::Relaxed);
                     if busy {
-                        let stopping = job::STOP.load(Ordering::Relaxed);
+                        let stopping = self.cancel.stopped();
                         let label = if stopping { "Stopping…" } else { "Stop" };
                         if quiet(ui, t, label, !stopping && self.job != Job::Delete).clicked() {
                             // A stray click must not end a long job: ask first.
@@ -454,7 +454,7 @@ impl App {
                                     Some(at) => self.progress_from += at.elapsed(),
                                     None => self.paused_at = Some(Instant::now()),
                                 }
-                                job::PAUSE.store(self.paused_at.is_some(), Ordering::Relaxed);
+                                self.cancel.pause(self.paused_at.is_some());
                             }
                         }
                     } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {

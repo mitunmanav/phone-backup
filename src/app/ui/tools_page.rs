@@ -123,14 +123,16 @@ impl App {
         if self.running() || self.fixture != Fixture::Real {
             return;
         }
-        tools::STOP.store(false, Ordering::Relaxed);
+        self.tool_cancel = job::Cancel::new();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
         self.phone_job.store(which == "phone", Ordering::Relaxed);
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
+        let cancel = self.tool_cancel.clone();
         thread::spawn(move || {
+            let _tool = cancel.enter();
             job::keep_awake(true);
             let say = |s: String| {
                 let _ = tx.send(tools::Done::Status(s));
@@ -464,9 +466,9 @@ impl App {
 
         ui.horizontal_wrapped(|ui| {
             if self.tool_busy == Some(k.id) {
-                let stopping = tools::STOP.load(Ordering::Relaxed);
+                let stopping = self.tool_cancel.stopped();
                 let label = if stopping { "Stopping…" } else { "Stop" };
-                // Only these look at tools::STOP; the others end on their own, so get no button.
+                // Only these look at Stop; the others end on their own, so get no button.
                 if crate::lifecycle::tool_can_stop(k.id) && quiet(ui, t, label, !stopping).clicked()
                 {
                     self.stop_tool = true;
@@ -787,7 +789,7 @@ impl App {
             return;
         }
         self.run_tool("zip", move |say| {
-            let stop = || tools::STOP.load(Ordering::Relaxed);
+            let stop = job::stopped;
             tools::Done::Text(library::save_archive(
                 &folder,
                 &to,
@@ -802,7 +804,7 @@ impl App {
     pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<zeroize::Zeroizing<String>>) {
         let dest = self.dest.clone();
         self.run_tool("zip", move |say| {
-            let stop = || tools::STOP.load(Ordering::Relaxed);
+            let stop = job::stopped;
             let _ = fs::create_dir_all(&dest);
             tools::Done::Opened(library::open_archive(
                 &zip,
@@ -841,7 +843,7 @@ impl App {
             ui.add(egui::Label::new(body).wrap());
         }) {
             if yes {
-                tools::STOP.store(true, Ordering::Relaxed);
+                self.tool_cancel.stop();
             }
             self.stop_tool = false;
         }

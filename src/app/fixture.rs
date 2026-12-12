@@ -362,7 +362,7 @@ impl App {
                 "pickfiles" => self.open_phone_picker(),
                 "stopask" => (self.confirm_close, self.stop_only) = (true, true),
                 "paused" => {
-                    job::PAUSE.store(true, Ordering::Relaxed);
+                    self.cancel.pause(true);
                     self.paused_at = Some(Instant::now());
                 }
                 "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
