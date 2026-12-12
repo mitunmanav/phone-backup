@@ -110,16 +110,20 @@ moves files with `disk::delete` and `disk::rename_patiently` has those steps cou
 ### Killing the app at every step
 
 A step that fails still gives the job an error, and the job tidies up after itself. A crash or Task
-Manager does not. So turning a password on or off is also killed at each of its steps: the test runs the job
+Manager does not. So two small jobs are also killed at each of their steps: the test runs the job
 in a process of its own (`disk::Killable`), which ends at step number `n` with nothing tidied.
 Then the test starts again on what is left, once for each of the two things the user may do next:
 
 | Job | What the user does next | In |
 |---|---|---|
 | Turning a password on or off | finishes the change, or undoes it | `src/password/protect.rs` |
+| Restore | restores to the same phone, or to another phone first | `src/restore/publish.rs` |
 
 Right after the kill every copy of a file must open and hold what it held, the password must open
-the backup. After the next job the change must be whole, with nothing left over.
+the backup, no file on the phone may be replaced or half there, and every folder left on the phone
+must be on the backup's list. After the next job the change must be whole, with nothing left over.
+For the restore, the phone is a folder on this computer, so it outlives the killed app, and each
+thing done to it counts as a step too (`disk::cut_here`).
 
 This plays out an app that dies, not a power cut that loses what Windows had not yet written to the
 drive.

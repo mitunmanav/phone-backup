@@ -171,7 +171,7 @@ fn pending_text(had: Vec<(String, String)>, id: &str, folders: &[String]) -> Str
 fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
     let text = pending_text(pending_lines(root)?, id, folders);
     if text.is_empty() {
-        return match fs::remove_file(pending_list(root)) {
+        return match disk::delete(&pending_list(root)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
@@ -223,8 +223,11 @@ impl Temps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::{PhonePath, odd};
+    use crate::disk::{Killable, PhonePath, cut_here, odd, walk};
+    use crate::phone::STORAGES;
+    use crate::restore::restore_files;
     use proptest::prelude::*;
+    use std::path::PathBuf;
 
     /// The folders of one restore, each beside a file it may write: on the phone or its SD card.
     fn restore_folders() -> impl Strategy<Value = Vec<String>> {
@@ -357,6 +360,292 @@ mod tests {
                 an_answer_is_never_overread(&done, first, cut)?;
             }
         }
+    }
+
+    /// A phone whose storage is a folder on this computer, so it stays as it is when the app that
+    /// restores to it is killed. Each change to it is a step the app can be killed at.
+    struct DiskPhone {
+        id: &'static str,
+        storage: PathBuf,
+    }
+
+    impl DiskPhone {
+        /// Phone `id`, kept in the folder `dir`.
+        fn new(dir: &Path, id: &'static str) -> DiskPhone {
+            DiskPhone {
+                id,
+                storage: dir.join(id),
+            }
+        }
+
+        /// Where the phone's file or folder `path` is on this computer.
+        fn at(&self, path: &str) -> PathBuf {
+            self.storage.join(path.trim_start_matches('/'))
+        }
+
+        fn put(&self, path: &str, text: &str) {
+            fs::create_dir_all(self.at(path).parent().unwrap()).unwrap();
+            fs::write(self.at(path), text).unwrap();
+        }
+
+        /// Every file on the phone with what it holds, sorted by path.
+        fn files(&self) -> Vec<(String, String)> {
+            let found = walk(&self.storage, |_| false).files;
+            let text = |path| fs::read_to_string(path).unwrap();
+            found
+                .into_iter()
+                .map(|f| (format!("/{}", f.rel), text(f.path)))
+                .collect()
+        }
+
+        /// The folders restores made on the phone that are still there.
+        fn temps(&self) -> Vec<String> {
+            let mut found = Vec::new();
+            let mut todo = vec!["/sdcard".to_string()];
+            while let Some(dir) = todo.pop() {
+                for e in fs::read_dir(self.at(&dir)).unwrap().map(Result::unwrap) {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let path = format!("{dir}/{name}");
+                    if name.starts_with(TEMP) {
+                        found.push(path);
+                    } else if e.file_type().unwrap().is_dir() {
+                        todo.push(path);
+                    }
+                }
+            }
+            found
+        }
+
+        /// Does one step of a publish or clean-up line and returns what it prints.
+        fn step(&self, step: &str) -> String {
+            let quoted: Vec<&str> = step.split('\'').skip(1).step_by(2).collect();
+            if step.starts_with("[ \"$(stat -c %s ") {
+                let (temp, to) = (self.at(quoted[0]), self.at(quoted[1]));
+                let size = step.split("= ").nth(1).unwrap().split(' ').next().unwrap();
+                let i = step.rsplit(':').next().unwrap();
+                if fs::metadata(&temp).map(|m| m.len()).ok() != size.parse().ok() {
+                    String::new()
+                } else if to.exists() {
+                    format!("HAD:{i}\n")
+                } else {
+                    cut_here();
+                    fs::rename(temp, to).unwrap();
+                    format!("OK:{i}\n")
+                }
+            } else if step.starts_with("rm -rf ") {
+                cut_here();
+                let _ = fs::remove_dir_all(self.at(quoted[0]));
+                String::new()
+            } else if step.starts_with("[ -e ") {
+                let there = self.at(quoted[0]).exists();
+                if there {
+                    format!("{}\n", quoted[0])
+                } else {
+                    String::new()
+                }
+            } else {
+                format!("{}\n", step.strip_prefix("echo ").unwrap())
+            }
+        }
+    }
+
+    impl Device for DiskPhone {
+        fn serial(&self) -> &str {
+            self.id
+        }
+
+        fn id(&self) -> String {
+            self.id.into()
+        }
+
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.shell_to_end(line)
+        }
+
+        /// As on an older phone: the copies are checked by their size.
+        fn can_hash(&self) -> bool {
+            false
+        }
+
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            let quoted = || line.split('\'').skip(1).step_by(2);
+            let lines = |of: Vec<String>, end: &str| of.concat() + end + "\n";
+            Ok(if line == STORAGES {
+                "emulated\n__pb_end=0\n".into()
+            } else if line.starts_with("find ") {
+                let files = self.files().into_iter().map(|(path, _)| path + "\n");
+                lines(files.collect(), "__pb_end=0")
+            } else if line.starts_with("stat -f ") {
+                "1000000 4096\n".into()
+            } else if line.starts_with("mkdir -p ") {
+                self.put(LATE.0, LATE.1);
+                for dir in quoted() {
+                    cut_here();
+                    fs::create_dir_all(self.at(dir)).unwrap();
+                }
+                lines(Vec::new(), DONE)
+            } else if line.starts_with("for d in ") {
+                let missing = quoted().filter(|d| !self.at(d).is_dir());
+                lines(missing.map(|d| format!("{d}\n")).collect(), CHECKED)
+            } else if line.starts_with("for f in ") {
+                let there = quoted().filter(|f| self.at(f).exists());
+                lines(there.map(|f| format!("Y {f}\n")).collect(), CHECKED)
+            } else if line.starts_with("getprop ") || line.starts_with("stat -c ") {
+                // No Android version and no sizes: both only change the words at the end.
+                lines(Vec::new(), DONE)
+            } else {
+                assert!(line.starts_with("[ ") || line.starts_with("rm "), "{line}");
+                let steps = line.replace("; }; }", "");
+                steps.split("; ").map(|step| self.step(step)).collect()
+            })
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        /// Each file arrives in two halves, so the app can be killed between them.
+        fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+            for local in locals {
+                let name = local.file_name().unwrap().to_str().unwrap();
+                let at = self.at(&format!("{to}{name}"));
+                let bytes = fs::read(local).unwrap();
+                cut_here();
+                fs::write(&at, &bytes[..bytes.len() / 2]).unwrap();
+                cut_here();
+                fs::write(&at, &bytes).unwrap();
+            }
+            Ok(())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("this phone only takes files".into())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    /// The last line of the answers to the restore's checks of files and folders.
+    const CHECKED: &str = "phone-backup-checked";
+
+    /// The files of the backup the kill test restores, in three folders: so in three batches.
+    const SAVED: [(&str, &str); 4] = [
+        ("DCIM/a.jpg", "photo a"),
+        ("DCIM/b.jpg", "photo b"),
+        ("Music/c.mp3", "song c"),
+        ("Notes/d.txt", "note d"),
+    ];
+
+    /// A file the phone has under the name of one in the backup. No restore may replace it.
+    const ON_PHONE: (&str, &str) = ("/sdcard/DCIM/b.jpg", "another picture");
+
+    /// Such a file too, but saved by another app once the restore has listed the phone's files: its
+    /// batch is never sent, so the folder made for it stays until the restore ends.
+    const LATE: (&str, &str) = ("/sdcard/Notes/d.txt", "another note");
+
+    /// Phones MINE and OTHER and a backup to restore, all in one folder. An earlier restore to
+    /// MINE was cut short, and with `other_waits` one to OTHER too: the backup lists their folders.
+    fn phones_and_backup(other_waits: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("backup");
+        for (path, text) in SAVED {
+            let at = backup.join("files").join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+        }
+        for (id, waits) in [("MINE", true), ("OTHER", other_waits)] {
+            let phone = DiskPhone::new(dir.path(), id);
+            phone.put(ON_PHONE.0, ON_PHONE.1);
+            if waits {
+                let left = temp_folders(&["/sdcard/DCIM"]);
+                phone.put(&format!("{}/a.jpg", left[0]), "pho");
+                save_pending(&backup, id, &left).unwrap();
+            }
+        }
+        dir
+    }
+
+    /// Restores the backup in `dir` to its phone `id`.
+    fn restore_to(id: &'static str, dir: &Path) -> Result<(String, usize), String> {
+        let phone = DiskPhone::new(dir, id);
+        restore_files(&phone, &dir.join("backup"), None, None, false, &|_| {})
+    }
+
+    /// Holds at any moment, on both phones: nothing was replaced, no file is half there under
+    /// its real name, and every folder a restore left is on the list, so a later one finds it.
+    fn assert_nothing_lost(dir: &Path, at: &str) {
+        let listed = pending_lines(&dir.join("backup")).unwrap();
+        for id in ["MINE", "OTHER"] {
+            let phone = DiskPhone::new(dir, id);
+            for temp in phone.temps() {
+                assert!(
+                    listed.contains(&(id.into(), temp.clone())),
+                    "{at}: no restore will remove {temp} from {id}"
+                );
+            }
+            let files = phone.files();
+            assert!(
+                files.contains(&(ON_PHONE.0.into(), ON_PHONE.1.into())),
+                "{at}"
+            );
+            for (path, text) in files {
+                let saved = SAVED.map(|(p, text)| (format!("/sdcard/{p}"), text));
+                let theirs = [ON_PHONE, LATE].map(|(p, text)| (p.to_string(), text));
+                let want = theirs.into_iter().chain(saved).find(|(p, _)| *p == path);
+                assert_eq!(want.map(|w| w.1), Some(text.as_str()), "{at}: {path}");
+            }
+        }
+    }
+
+    /// Phone `id` has every file of the backup once, and nothing else but the file it had.
+    fn assert_restored(dir: &Path, id: &'static str, at: &str) {
+        let phone = DiskPhone::new(dir, id);
+        assert_eq!(phone.temps(), Vec::<String>::new(), "{at}: {id}");
+        let paths: Vec<String> = phone.files().into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, SAVED.map(|(p, _)| format!("/sdcard/{p}")), "{at}");
+        let listed = pending_lines(&dir.join("backup")).unwrap();
+        assert!(listed.iter().all(|(of, _)| of != id), "{at}: {listed:?}");
+    }
+
+    /// A restore to MINE killed at each of its steps on the phone and on this computer. The next
+    /// one is to the same phone, or to the other phone first: each is tried, with folders of the
+    /// other phone on the list and without.
+    #[test]
+    fn a_restore_killed_at_any_step_leaves_no_folder_the_next_one_does_not_remove() {
+        let app = Killable::new(
+            "restore::publish::tests::a_restore_killed_at_any_step_leaves_no_folder_the_next_one_does_not_remove",
+            |dir| assert_eq!(restore_to("MINE", dir).unwrap().1, 0),
+        );
+        let sweep = |other_waits: bool, next: &[&'static str]| {
+            let steps = (0..).find(|&n| {
+                let dir = phones_and_backup(other_waits);
+                let dir = dir.path();
+                let killed = app.run(n, dir);
+                let at = format!("killed at step {n}, other_waits {other_waits}, then {next:?}");
+                assert_nothing_lost(dir, &at);
+                for id in next {
+                    restore_to(id, dir).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    assert_nothing_lost(dir, &at);
+                    assert_restored(dir, id, &at);
+                }
+                let left = pending_lines(&dir.join("backup")).unwrap();
+                let waits = other_waits && !next.contains(&"OTHER");
+                assert_eq!(left.len(), usize::from(waits), "{at}: {left:?}");
+                assert_eq!(pending_list(&dir.join("backup")).exists(), waits, "{at}");
+                !killed
+            });
+            steps.unwrap()
+        };
+        std::thread::scope(|s| {
+            let tries = [false, true].map(|waits| {
+                [["MINE"].as_slice(), &["OTHER", "MINE"]]
+                    .map(|next| s.spawn(move || sweep(waits, next)))
+            });
+            for steps in tries.into_iter().flatten().map(|t| t.join().unwrap()) {
+                // Folders made, files pushed in halves and moved, folders removed, and two lists.
+                assert!(steps > 15, "only {steps} steps were tried");
+            }
+        });
     }
 
     #[test]
