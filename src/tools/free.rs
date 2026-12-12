@@ -135,6 +135,9 @@ fn run(phone: &dyn Device, line: &str) -> Option<String> {
 /// matched by its size, which is not proof enough to delete it.
 pub const NO_CHECKSUMS: &str = "This phone cannot make checksums (older Android versions cannot), so it cannot be checked that its files match the backup. Nothing was deleted.";
 
+/// Why the check ended early: Stop was pressed before anything was deleted.
+pub const CHECK_STOPPED: &str = "You stopped the check. Nothing was deleted.";
+
 /// Of the wanted files, those the phone has with exactly the backup's contents (same size,
 /// then same SHA-256) and whose backup copy on this computer still matches, and how many
 /// of the wanted files are not.
@@ -157,9 +160,16 @@ pub fn match_on_phone(
     // A batch that did not run adds nothing, so its files simply do not match.
     let each = |cmd, paths: &[&str]| phone::each(cmd, paths, |line| run(phone, line));
     let sized = same_size(wanted, &each("stat -c '%s %n'", &paths));
+    if job::stopped() {
+        return Err(CHECK_STOPPED.into());
+    }
     let paths: Vec<&str> = sized.iter().map(|(p, ..)| p.as_str()).collect();
     // Hashing a batch of big videos can take the phone far longer than a minute.
-    let found = local_copies_match(root, same_sum(&sized, &phone.hash_each(&paths).out));
+    let summed = same_sum(&sized, &phone.hash_each(&paths).out);
+    if job::stopped() {
+        return Err(CHECK_STOPPED.into());
+    }
+    let found = local_copies_match(root, summed);
     let left = wanted.len() - found.len();
     Ok((found, left))
 }
@@ -200,7 +210,9 @@ const DELETED: &str = "phone-backup-deleted";
 
 /// Deletes the confirmed files from the phone. Each file's backup copy is checked again
 /// first; then the phone checks each file's contents and deletes it in one step, so a file
-/// that changed since it was chosen stays. Only files the phone says it deleted count.
+/// that changed since it was chosen stays. Only files the phone says it deleted count. Stop
+/// ends it between shell lines: a line that started runs to its end, and the result says what
+/// was deleted and how many were left.
 pub fn delete_from_phone(
     phone: &dyn Device,
     root: &Path,
@@ -240,7 +252,12 @@ pub fn delete_from_phone(
         .map(|(i, ((path, _, sum, _), q))| delete_step(i, path, q, sum))
         .collect();
     let mut out = String::new();
-    for (_, line) in step_lines(&steps, DELETED) {
+    let mut not_reached = 0;
+    for (range, line) in step_lines(&steps, DELETED) {
+        if job::stopped() {
+            not_reached += range.len();
+            continue;
+        }
         // A cable pulled mid-line must not stop a file half way, moved aside and not back. Each
         // step hashes its file again, so a line of big videos can take the phone minutes: it
         // runs as long as the phone answers, and is never cut off with files deleted unsaid.
@@ -266,6 +283,13 @@ pub fn delete_from_phone(
         files(gone.len()),
         size(bytes)
     );
+    if not_reached > 0 {
+        let it = if not_reached == 1 { "it" } else { "they" };
+        msg = format!(
+            "You stopped deleting. {msg} {} stayed on the phone because {it} had not been reached.",
+            files(not_reached)
+        );
+    }
     let backup_changed = confirmed.len() - checked.len();
     if backup_changed > 0 {
         let (its, copy) = if backup_changed == 1 {
@@ -292,7 +316,7 @@ pub fn delete_from_phone(
             names[0]
         );
     }
-    let phone_kept = checked.len() - gone.len() - kept.len();
+    let phone_kept = (checked.len() - not_reached).saturating_sub(gone.len() + kept.len());
     if phone_kept > 0 {
         let it = if phone_kept == 1 { "it" } else { "they" };
         msg += &format!(
@@ -711,6 +735,7 @@ mod tests {
     #[cfg(unix)]
     mod on_this_computer {
         use super::*;
+        use std::sync::atomic::Ordering;
 
         /// A phone whose `/sdcard` is the folder `sdcard` on this computer.
         fn local_phone(sdcard: &str) -> impl Device {
@@ -762,6 +787,72 @@ mod tests {
             let found: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
             assert_eq!(found, ["/sdcard/a.jpg", "/sdcard/it's $x.txt"]);
             assert_eq!(left, 1);
+        }
+
+        #[test]
+        fn stop_ends_the_delete_between_lines_and_says_what_is_left() {
+            let names: Vec<String> = (0..40).map(|i| format!("photo {i:02}.jpg")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let (_dir, sdcard, wanted) = phone_and_backup(&names);
+            let cancel = job::Cancel::new();
+            let _job = cancel.enter();
+            let phone = local_phone(&sdcard);
+            let lines = std::sync::atomic::AtomicUsize::new(0);
+            // Stop is pressed while the phone runs the first delete line.
+            let stops_after_one_line = ShellOnly {
+                run: |line: &str| {
+                    let out = phone.shell(line).ok();
+                    if line.contains(DELETED) && lines.fetch_add(1, Ordering::SeqCst) == 0 {
+                        cancel.stop();
+                    }
+                    out
+                },
+                there: || true,
+            };
+
+            let msg =
+                delete_from_phone(&stops_after_one_line, &backup_of(&sdcard), &wanted).unwrap();
+
+            let left = fs::read_dir(&sdcard).unwrap().count();
+            let deleted = names.len() - left;
+            assert_eq!(lines.load(Ordering::SeqCst), 1, "no line runs after Stop");
+            assert!(deleted > 0 && left > 0, "{deleted} deleted, {left} left");
+            assert!(
+                msg.starts_with(&format!(
+                    "You stopped deleting. Deleted {deleted} files from the phone"
+                )),
+                "{msg}"
+            );
+            assert!(
+                msg.contains(&format!(
+                    "{left} files stayed on the phone because they had not been reached."
+                )),
+                "{msg}"
+            );
+            assert!(!msg.contains("changed there"), "{msg}");
+        }
+
+        #[test]
+        fn stop_during_the_check_deletes_nothing() {
+            let (_dir, sdcard, wanted) = phone_and_backup(&["a.jpg", "b.jpg"]);
+            let cancel = job::Cancel::new();
+            let _job = cancel.enter();
+            let phone = local_phone(&sdcard);
+            // Stop is pressed while the phone reports the files' sizes.
+            let stops_while_sizing = ShellOnly {
+                run: |line: &str| {
+                    if line.starts_with("stat") {
+                        cancel.stop();
+                    }
+                    phone.shell(line).ok()
+                },
+                there: || true,
+            };
+
+            let e = match_on_phone(&stops_while_sizing, &backup_of(&sdcard), &wanted).unwrap_err();
+
+            assert_eq!(e, CHECK_STOPPED);
+            assert_eq!(fs::read_dir(&sdcard).unwrap().count(), 2);
         }
 
         #[test]

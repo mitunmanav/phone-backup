@@ -829,6 +829,10 @@ impl App {
                 "Stop making JPG copies?",
                 "Copies made so far are kept. The HEIC photos are not changed.",
             ),
+            Some("phone") => (
+                "Stop freeing up space?",
+                "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
+            ),
             Some("zip") => (
                 "Stop?",
                 "Nothing is kept from the part done so far. The backup is not changed.",
