@@ -27,6 +27,12 @@ const MARK: &str = "phone-backup-archive.json";
 /// The longest archive marker read; the one this app writes is a few hundred bytes.
 const MAX_MARK: u64 = 64 << 10;
 
+/// Whether `name` is one of `names` in any letter case: on Windows `Encryption.json` is the same
+/// file as `encryption.json`.
+fn is_named(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
 /// The zip "extended timestamp" field: the file time in whole UTC seconds. The basic zip time
 /// has 2-second steps, which would make the next backup copy many files again.
 const EXTENDED_TIME: u16 = 0x5455;
@@ -114,7 +120,7 @@ fn archive_files(root: &Path, sealed: bool) -> Result<Vec<PathBuf>, String> {
     let all: Vec<PathBuf> = found
         .files
         .into_iter()
-        .filter(|f| ![CHECKSUMS, LOCK, LOCK_COPY].contains(&f.rel.as_str()))
+        .filter(|f| f.rel != CHECKSUMS && !is_named(&f.rel, &[LOCK, LOCK_COPY]))
         .map(|f| f.path)
         .collect();
     // A file kept both plain and sealed (`x` and `x.pbenc`, left by a stop part way through
@@ -499,7 +505,7 @@ pub fn open_archive(
     let survey = survey(&mut a)?;
     let ours = survey.names.iter().any(|n| {
         n == CHECKSUMS
-            || n == MARK
+            || is_named(n, &[MARK])
             || ["files/", "apps/", "data/", "sdcard_"]
                 .iter()
                 .any(|p| n.starts_with(p))
@@ -759,10 +765,10 @@ fn unpack<R: Read + io::Seek>(
         }
         let name_s = name.to_string_lossy().replace('\\', "/");
         // A password file is never taken from an archive: the backup gets its own.
-        if name_s == LOCK || name_s == LOCK_COPY {
+        if is_named(&name_s, &[LOCK, LOCK_COPY]) {
             continue;
         }
-        if name_s == MARK {
+        if is_named(&name_s, &[MARK]) {
             // A few hundred bytes when this app wrote it: a damaged archive must not make it
             // fill this computer's memory.
             let mut text = String::new();
@@ -1291,6 +1297,43 @@ mod tests {
         let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
         assert!(opened.folder.join("files/a.jpg").exists());
         assert!(!opened.folder.join(LOCK).exists());
+        assert!(!crate::password::has_password(&opened.folder));
+    }
+
+    #[test]
+    fn password_files_and_the_marker_in_other_letter_case_are_not_unpacked() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("odd.zip");
+        zip_texts(
+            &zip,
+            &[
+                ("files/a.jpg", "photo"),
+                ("Encryption.JSON", "a lock from somewhere else"),
+                ("ENCRYPTION.json.bak", "a lock from somewhere else"),
+                (
+                    "Phone-Backup-Archive.json",
+                    r#"{"version": 1, "scope": "all"}"#,
+                ),
+            ],
+        );
+
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        let mut names: Vec<String> = fs::read_dir(&opened.folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.to_lowercase().starts_with("encryption")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case(MARK)),
+            "{names:?}"
+        );
         assert!(!crate::password::has_password(&opened.folder));
     }
 
