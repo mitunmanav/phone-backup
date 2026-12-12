@@ -131,6 +131,19 @@ fn damaged_line(names: &[String]) -> Option<String> {
     ))
 }
 
+/// The line for apps left out because the backup has no checksum list to check them by, or None.
+fn unchecked_line(names: &[String]) -> Option<String> {
+    let (n, their) = match names.len() {
+        0 => return None,
+        1 => ("1 app".to_string(), "its installer was"),
+        n => (format!("{} apps", count(n)), "their installers were"),
+    };
+    Some(format!(
+        "Left out {n} because this backup has no checksum list, so nothing shows {their} saved whole: {}. Back up the phone again to make the list.",
+        names.join(", ")
+    ))
+}
+
 /// The line for apps left out because their backup lacks a piece, or None.
 fn missing_piece_line(names: &[String]) -> Option<String> {
     let (n, it) = match names.len() {
@@ -205,12 +218,13 @@ pub fn restore_apps(
     let total = packages.len() + unfit.len();
     packages.retain(|(pkg, _)| !installed.contains(pkg));
     unfit.retain(|pkg| !installed.contains(pkg));
-    // Only apps still to install are looked at: one already on the phone needs nothing. As for
-    // files, an installer is sent only when it matches its checksum.
+    // Only apps still to install are looked at: one already on the phone needs nothing. An
+    // installer is sent only when it matches its checksum; a backup without a checksum list
+    // installs no app, since nothing shows its installers are whole.
     report(Msg::Status("Checking the saved apps…".into()));
     let root = apps_root(folder);
     let sums = backup_sums(&root)?;
-    let mut damaged = Vec::new();
+    let (mut damaged, mut unchecked) = (Vec::new(), Vec::new());
     packages = packages
         .into_iter()
         .filter_map(|(pkg, apks)| {
@@ -218,21 +232,30 @@ pub fn restore_apps(
                 unfit.push(pkg);
                 return None;
             };
-            if let Some(sums) = &sums
-                && !set.iter().all(|a| saved_whole(&root, a, sums))
-            {
-                damaged.push(pkg);
-                return None;
+            match &sums {
+                None => {
+                    unchecked.push(pkg);
+                    return None;
+                }
+                Some(sums) if !set.iter().all(|a| saved_whole(&root, a, sums)) => {
+                    damaged.push(pkg);
+                    return None;
+                }
+                Some(_) => {}
             }
             Some((pkg, set))
         })
         .collect();
     unfit.sort();
-    let unfit_said: Vec<String> = [missing_piece_line(&unfit), damaged_line(&damaged)]
-        .into_iter()
-        .flatten()
-        .collect();
-    let left_out = unfit.len() + damaged.len();
+    let unfit_said: Vec<String> = [
+        missing_piece_line(&unfit),
+        damaged_line(&damaged),
+        unchecked_line(&unchecked),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let left_out = unfit.len() + damaged.len() + unchecked.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
         let mut said = match (packages.len(), left_out) {
@@ -491,6 +514,15 @@ mod tests {
         let sums = BTreeMap::from([("apps/com.example/base.apk".to_string(), sum)]);
 
         assert!(saved_whole(dir.path(), &apk, &sums));
+    }
+
+    #[test]
+    fn apps_left_out_for_want_of_a_checksum_list_are_named() {
+        assert_eq!(unchecked_line(&[]), None);
+        assert_eq!(
+            unchecked_line(&["com.a".into(), "com.b".into()]).unwrap(),
+            "Left out 2 apps because this backup has no checksum list, so nothing shows their installers were saved whole: com.a, com.b. Back up the phone again to make the list."
+        );
     }
 
     #[test]

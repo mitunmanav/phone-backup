@@ -462,6 +462,27 @@ fn a_changed_installer_is_left_out_of_an_app_restore() {
 }
 
 #[test]
+fn a_backup_without_its_checksum_list_installs_no_app_and_says_why() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    fs::remove_file(root.join("checksums.sha256")).unwrap();
+    let new = FakePhone::new();
+
+    let (check, _) = restore_apps(&new, &root, None, true, &quiet).unwrap();
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    let why = "Left out 1 app because this backup has no checksum list, so nothing shows its installer was saved whole: com.lost.";
+    assert!(
+        check.starts_with("Apps: none will be installed."),
+        "{check}"
+    );
+    assert!(check.contains(why), "{check}");
+    assert!(said.contains(why), "{said}");
+    assert_eq!(failed, 1);
+    assert!(new.installed().is_empty());
+}
+
+#[test]
 fn a_cut_app_list_installs_nothing_and_says_why() {
     let old = FakePhone::new();
     old.add_app("com.kept", &[("base.apk", "kept")]);
