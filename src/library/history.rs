@@ -568,7 +568,19 @@ impl Recorder {
     }
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
-        let seq = read_runs(root)?.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+        // A damaged record can hold the largest number there is: one more would not fit.
+        let seq = read_runs(root)?
+            .iter()
+            .map(|r| r.seq)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "The record of older versions in this backup is damaged: a run number is too large.",
+                )
+            })?;
         // A password file that cannot be read may mean a password: copies must not go plain.
         let lock = lock_of(root).map_err(std::io::Error::other)?;
         Ok(Recorder {
@@ -995,7 +1007,7 @@ fn prune_at(
         let is_newest = i + 1 == runs.len();
         all_old = all_old
             && !is_newest
-            && by_age.is_some_and(|m| now - run.when > i64::from(m) * 30 * 86_400);
+            && by_age.is_some_and(|m| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400);
         if i < too_many || all_old {
             let dir = root.join(HISTORY).join(&run.name);
             remove_run_folder(&dir)
@@ -1461,6 +1473,41 @@ mod tests {
         in_order(&mut runs);
         let names: Vec<_> = runs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["r1", "r2", "r3"]);
+    }
+
+    /// Sets `key` in run `name`'s record to `value`, as a damaged or hand-edited file might.
+    fn damage_run(root: &Path, name: &str, key: &str, value: serde_json::Value) {
+        let path = root.join(HISTORY).join(name).join(RUN);
+        let mut run: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        run[key] = value;
+        fs::write(&path, run.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_run_number_too_large_to_follow_is_an_error_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 0, &[("files/a.txt", "one")]);
+        damage_run(root, "r1", "seq", serde_json::json!(u64::MAX));
+
+        let started = Recorder::start(root, "test");
+
+        let err = started.err().expect("no run can follow the largest number");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_start_time_far_in_the_past_is_pruned_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let day = 86_400;
+        backup(root, "r1", 0, &[("files/a.txt", "one")]);
+        backup(root, "r2", 100 * day, &[("files/a.txt", "two")]);
+        damage_run(root, "r1", "started", serde_json::json!(i64::MIN));
+
+        assert_eq!(prune_at(root, None, Some(1), 101 * day), Ok(1));
+        assert_eq!(names(root), ["r2"]);
     }
 
     /// A run numbered 1 again would sort before the runs it follows, and a restore would take
