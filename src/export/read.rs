@@ -61,8 +61,8 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     all.sort_by(|a, b| (&a.0, a.1.0).cmp(&(&b.0, b.1.0)));
     let mut threads: Vec<(i64, Thread)> = all
         .chunk_by(|a, b| a.0 == b.0)
-        .map(|chat| {
-            let last = &chat[chat.len() - 1].1;
+        .filter_map(|chat| {
+            let (_, last, _) = chat.last()?;
             let who = match who(&last.1, &last.2) {
                 w if w.is_empty() => "Unknown number".to_string(),
                 w => w,
@@ -76,23 +76,23 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
                     files: files.clone(),
                 })
                 .collect();
-            (last.0, Thread { who, messages })
+            Some((last.0, Thread { who, messages }))
         })
         .collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.0));
     let threads: Vec<Thread> = threads.into_iter().map(|t| t.1).collect();
 
     let mut contacts: Vec<[String; 2]> = contact_rows(&people)
-        .map(|c| {
-            let details = [c[1].as_str(), c[2].as_str()]
+        .map(|[name, numbers, emails]| {
+            let details = [numbers, emails]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("; ");
-            if c[0].is_empty() {
+            if name.is_empty() {
                 [details, String::new()]
             } else {
-                [c[0].clone(), details]
+                [name, details]
             }
         })
         .collect();
@@ -101,12 +101,12 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     let mut calls = calls(&read("call_log.txt")?, &names);
     calls.sort_by_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
     let calls: Vec<[String; 2]> = call_rows(&calls)
-        .map(|c| {
-            let title = match who(&c[1], &c[2]) {
+        .map(|[date, number, name, kind, duration]| {
+            let title = match who(&number, &name) {
                 w if w.is_empty() => "Private number".to_string(),
                 w => w,
             };
-            [title, format!("{}, {}, {}", c[0], c[3], c[4])]
+            [title, format!("{date}, {kind}, {duration}")]
         })
         .collect();
 

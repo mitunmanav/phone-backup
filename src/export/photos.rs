@@ -98,7 +98,9 @@ pub(crate) fn sort_photos(
             Some((y, m)) => to.join(y.to_string()).join(format!("{m:02}")),
             None => to.join("Unknown date"),
         };
-        let time = (*mtime > 0).then(|| UNIX_EPOCH + Duration::from_secs(mtime.unsigned_abs()));
+        let time = Some(*mtime)
+            .filter(|&secs| secs > 0)
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs())));
         let (target, there) =
             match target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)) {
                 Ok(found) => found,
@@ -114,7 +116,7 @@ pub(crate) fn sort_photos(
                 continue;
             }
         }
-        done.sorted += 1;
+        done.sorted = done.sorted.saturating_add(1);
     }
     Ok(done)
 }
@@ -152,7 +154,7 @@ fn target(
     let plain = store::plain_path(path);
     let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
     let ext = plain.extension().map(|e| e.to_string_lossy());
-    let mut n = 1;
+    let mut n: usize = 1;
     loop {
         let name = match (n, &ext) {
             (1, _) => plain
@@ -163,7 +165,7 @@ fn target(
             (_, Some(ext)) => format!("{stem} ({n}).{ext}"),
             (_, None) => format!("{stem} ({n})"),
         };
-        n += 1;
+        n = n.saturating_add(1);
         let target = dir.join(&name);
         if !taken.insert(target.to_string_lossy().to_lowercase()) {
             continue;
@@ -308,19 +310,25 @@ struct Part<'a> {
 
 impl Write for Part<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if self.skip >= b.len() as u64 {
-            self.skip -= b.len() as u64;
+        let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+        if self.skip >= len {
+            self.skip = self.skip.saturating_sub(len);
             return Ok(b.len());
         }
         if self.room == 0 {
             return Err(io::Error::other("enough read"));
         }
-        let from = self.skip as usize;
-        let n = (b.len() - from).min(self.room as usize);
-        self.out.extend_from_slice(&b[from..from + n]);
+        // Less than this write is skipped, so it is a place in it.
+        let from = usize::try_from(self.skip).map_err(io::Error::other)?;
+        let rest = b.get(from..).unwrap_or_default();
+        let room = usize::try_from(self.room).unwrap_or(usize::MAX);
+        let (kept, _) = rest.split_at(rest.len().min(room));
+        self.out.extend_from_slice(kept);
         self.skip = 0;
-        self.room -= n as u64;
-        Ok(from + n)
+        self.room = self
+            .room
+            .saturating_sub(u64::try_from(kept.len()).unwrap_or(u64::MAX));
+        Ok(from.saturating_add(kept.len()))
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -331,36 +339,32 @@ impl Write for Part<'_> {
 /// off at the end of `b` ends the list.
 fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while let Some(head) = b.get(i..i + 8) {
-        let kind = [head[4], head[5], head[6], head[7]];
-        let (size, start) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
-            0 => (b.len() - i, 8),
-            1 => match b.get(i + 8..i + 16) {
-                Some(l) => (
-                    u64::from_be_bytes(l.try_into().unwrap_or_default()) as usize,
-                    16,
-                ),
+    let mut rest = b;
+    while let Some(&[s0, s1, s2, s3, k0, k1, k2, k3]) = rest.first_chunk::<8>() {
+        // A size too big for this computer is a box cut off, so it ends the list.
+        let fits = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        let (size, start) = match u32::from_be_bytes([s0, s1, s2, s3]) {
+            0 => (rest.len(), 8),
+            1 => match rest.get(8..).and_then(<[u8]>::first_chunk::<8>) {
+                Some(l) => (fits(u64::from_be_bytes(*l)), 16),
                 None => break,
             },
-            n => (n as usize, 8),
+            n => (fits(u64::from(n)), 8),
         };
-        let Some(body) = (size >= start)
-            .then(|| b.get(i + start..i.checked_add(size)?))
-            .flatten()
-        else {
+        let Some(body) = (size >= start).then(|| rest.get(start..size)).flatten() else {
             break;
         };
-        out.push((kind, body));
-        i += size;
+        out.push(([k0, k1, k2, k3], body));
+        rest = rest.get(size..).unwrap_or_default();
     }
     out
 }
 
 /// A big-endian number of `n` bytes (0, 2, 4 or 8) from `b` at `*at`, moving `*at` past it.
 fn number(b: &[u8], at: &mut usize, n: usize) -> Option<u64> {
-    let bytes = b.get(*at..at.checked_add(n)?)?;
-    *at += n;
+    let end = at.checked_add(n)?;
+    let bytes = b.get(*at..end)?;
+    *at = end;
     Some(bytes.iter().fold(0, |v, &x| (v << 8) | u64::from(x)))
 }
 
@@ -385,15 +389,15 @@ fn heif_exif_at(head: &[u8]) -> Option<(u64, u64)> {
         }
         let mut at = 4;
         let id = number(infe, &mut at, if v == 2 { 2 } else { 4 })?;
-        at += 2;
-        (infe.get(at..at + 4)? == b"Exif").then_some(id)
+        at = at.checked_add(2)?;
+        (infe.get(at..at.checked_add(4)?)? == b"Exif").then_some(id)
     })?;
 
     // The item locations: where that item's bytes are.
     let iloc = find(b"iloc")?;
     let v = *iloc.first()?;
     let mut at = 4;
-    let sizes = number(iloc, &mut at, 2)? as usize;
+    let sizes = usize::try_from(number(iloc, &mut at, 2)?).ok()?;
     let (off_size, len_size) = (sizes >> 12, (sizes >> 8) & 15);
     let (base_size, index_size) = ((sizes >> 4) & 15, if v == 0 { 0 } else { sizes & 15 });
     // HEIF allows field sizes 0, 4 and 8 only. A length of 0 bytes would let each extent read
@@ -435,10 +439,13 @@ fn heif_exif_at(head: &[u8]) -> Option<(u64, u64)> {
 /// A HEIC Exif item without what HEIF puts before its TIFF data: the 4-byte offset to it, and
 /// "Exif\0\0".
 fn heif_tiff(item: &[u8]) -> &[u8] {
-    let skip = item
-        .get(..4)
-        .map_or(0, |n| u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
-    let tiff = item.get(4 + skip..).unwrap_or_default();
+    let skip = item.first_chunk::<4>().map_or(0, |n| {
+        usize::try_from(u32::from_be_bytes(*n)).unwrap_or(usize::MAX)
+    });
+    let tiff = skip
+        .checked_add(4)
+        .and_then(|from| item.get(from..))
+        .unwrap_or_default();
     tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff)
 }
 
@@ -449,7 +456,7 @@ fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
         bytes
     } else {
         let at = bytes.windows(6).position(|w| w == b"Exif\0\0")?;
-        &bytes[at + 6..]
+        bytes.get(at.checked_add(6)?..)?
     };
     let le = match tiff.get(..2)? {
         b"II" => true,
@@ -457,7 +464,7 @@ fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
         _ => return None,
     };
     let u16_at = |i: usize| {
-        let b = [*tiff.get(i)?, *tiff.get(i + 1)?];
+        let b = [*tiff.get(i)?, *tiff.get(i.checked_add(1)?)?];
         Some(if le {
             u16::from_le_bytes(b)
         } else {
@@ -466,19 +473,20 @@ fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
     };
     let u32_at = |i: usize| {
         let b = tiff.get(i..i.checked_add(4)?)?.try_into().ok()?;
-        Some(if le {
+        let n = if le {
             u32::from_le_bytes(b)
         } else {
             u32::from_be_bytes(b)
-        } as usize)
+        };
+        usize::try_from(n).ok()
     };
     // The value of `tag` in the folder (IFD) at `ifd`: its offset in `tiff`.
     let find = |ifd: usize, tag: u16| -> Option<usize> {
-        let n = u16_at(ifd)? as usize;
+        let n = usize::from(u16_at(ifd)?);
         (0..n.min(512))
-            .map(|k| ifd + 2 + 12 * k)
-            .find(|&e| u16_at(e) == Some(tag))
-            .map(|e| e + 8)
+            .map_while(|k| k.checked_mul(12)?.checked_add(2)?.checked_add(ifd))
+            .find(|&e| u16_at(e) == Some(tag))?
+            .checked_add(8)
     };
     let text_at = |entry: Option<usize>| -> Option<(u16, u16)> {
         let at = u32_at(entry?)?;
@@ -532,6 +540,21 @@ mod tests {
         b.extend(kind);
         b.extend(body);
         b
+    }
+
+    #[test]
+    fn a_box_bigger_than_the_file_ends_the_list() {
+        let mut b = mp4_box(b"ftyp", b"heic");
+        // A 64-bit size near the largest number, then a few bytes.
+        b.extend([0, 0, 0, 1]);
+        b.extend(b"mdat");
+        b.extend(u64::MAX.to_be_bytes());
+        b.extend([1, 2, 3]);
+        let found = boxes(&b);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.first().map(|f| f.0), Some(*b"ftyp"));
+        // A box whose size is smaller than its own header ends it too.
+        assert!(boxes(&[0, 0, 0, 4, b'f', b'r', b'e', b'e']).is_empty());
     }
 
     /// A HEIC file whose Exif item, dated `date`, comes after `gap` bytes of picture: its

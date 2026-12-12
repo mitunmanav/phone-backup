@@ -201,8 +201,10 @@ fn uid(e: &Event) -> String {
         h.update(part.as_bytes());
         h.update([0]);
     }
-    let hex: String = h.finalize()[..12]
+    let hex: String = h
+        .finalize()
         .iter()
+        .take(12)
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{hex}@phone-backup")
@@ -210,10 +212,10 @@ fn uid(e: &Event) -> String {
 
 /// `uid`, or `uid` with "-2", "-3"... when another event in this file already has it.
 fn unique(seen: &mut HashSet<String>, uid: String) -> String {
-    let mut n = 1;
+    let mut n: usize = 1;
     let mut candidate = uid.clone();
     while !seen.insert(candidate.clone()) {
-        n += 1;
+        n = n.saturating_add(1);
         candidate = format!("{n}-{uid}");
     }
     candidate
@@ -275,14 +277,14 @@ pub(crate) fn ics_text(s: &str) -> String {
 /// ICS lines longer than 75 bytes continue on the next line after a space, never mid-letter.
 pub(crate) fn fold(line: &str) -> String {
     let mut out = String::new();
-    let mut len = 0;
+    let mut len: usize = 0;
     for c in line.chars() {
-        if len + c.len_utf8() > 75 {
+        if len.saturating_add(c.len_utf8()) > 75 {
             out += "\r\n ";
             len = 1;
         }
         out.push(c);
-        len += c.len_utf8();
+        len = len.saturating_add(c.len_utf8());
     }
     out + "\r\n"
 }

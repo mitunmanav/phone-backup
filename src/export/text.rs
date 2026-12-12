@@ -19,8 +19,10 @@ fn parts_split(text: &str) -> Option<(&str, &str)> {
             || rest.trim_start_matches('\n').starts_with("Addresses:\n")
     };
     let cuts = || {
-        text.match_indices(MARK)
-            .map(|(at, _)| (&text[..at], &text[at + MARK.len()..]))
+        text.match_indices(MARK).filter_map(|(at, _)| {
+            let (before, rest) = text.split_at_checked(at)?;
+            Some((before, rest.strip_prefix(MARK)?))
+        })
     };
     cuts()
         .find(|(_, rest)| starts_parts(rest))
@@ -95,15 +97,16 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     let mut count = 0;
     for &(_, n) in &candidates {
         if n == count {
-            count += 1;
+            count = usize::saturating_add(count, 1);
         }
     }
     // A line counts as a row's start only when the row it starts holds every key: a line in a
     // message's text that merely looks like one does not.
     let record = |start: usize, end: usize| {
-        let head = lines[start].split_once(' ')?.1.split_once(' ')?.1;
+        let head = lines.get(start)?.split_once(' ')?.1.split_once(' ')?.1;
+        let more = lines.get(start.saturating_add(1)..end).unwrap_or_default();
         let text = std::iter::once(head)
-            .chain(lines[start + 1..end].iter().copied())
+            .chain(more.iter().copied())
             .collect::<Vec<_>>()
             .join("\n");
         values(&text, keys)
@@ -119,8 +122,8 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     let mut starts = vec![0; count];
     let mut before = lines.len();
     for want in (0..count).rev() {
-        let all = &by_row[want];
-        let numbered = &all[..all.partition_point(|&i| i < before)];
+        let all = by_row.get(want).map_or(&[][..], Vec::as_slice);
+        let (numbered, _) = all.split_at(all.partition_point(|&i| i < before));
         let Some(&last) = numbered.last() else {
             break;
         };
@@ -130,13 +133,18 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             .copied()
             .find(|&i| record(i, before).is_some())
             .unwrap_or(last);
-        starts[want] = start;
+        if let Some(at) = starts.get_mut(want) {
+            *at = start;
+        }
         before = start;
     }
     starts
         .iter()
         .enumerate()
-        .filter_map(|(k, &start)| record(start, starts.get(k + 1).copied().unwrap_or(lines.len())))
+        .filter_map(|(k, &start)| {
+            let end = starts.get(k.saturating_add(1)).copied();
+            record(start, end.unwrap_or(lines.len()))
+        })
         .collect()
 }
 
@@ -146,8 +154,8 @@ const FROM_END: [&str; 1] = ["rrule"];
 
 /// One record, "a=1, b=x, y" without its "Row: n ", as its values in `keys` order. NULL is "".
 fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
-    let mut rest = record.strip_prefix(*keys.first()?)?.strip_prefix('=')?;
-    let mut middle = &keys[1..];
+    let (first, mut middle) = keys.split_first()?;
+    let mut rest = record.strip_prefix(*first)?.strip_prefix('=')?;
     let mut tail = None;
     if let Some((last, before)) = middle.split_last()
         && FROM_END.contains(last)
@@ -176,12 +184,21 @@ fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
 pub(crate) fn queries(text: &str) -> Vec<&str> {
     let mut starts: Vec<usize> = text
         .match_indices('\n')
-        .map(|(i, _)| i + 1)
-        .filter(|&i| text[i..].starts_with("Row: 0 ") || text[i..].starts_with("No result"))
+        .map(|(i, _)| i.saturating_add(1))
+        .filter(|&i| {
+            let rest = text.get(i..).unwrap_or_default();
+            rest.starts_with("Row: 0 ") || rest.starts_with("No result")
+        })
         .collect();
     starts.insert(0, 0);
     starts.push(text.len());
-    starts.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+    starts
+        .windows(2)
+        .filter_map(|w| match w {
+            [from, to] => text.get(*from..*to),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A contact: (name, [("TEL" or "EMAIL", value)]), each value once.
@@ -223,7 +240,10 @@ pub(crate) fn number_key(number: &str) -> String {
     if !phone || digits.is_empty() {
         return number.to_lowercase();
     }
-    digits[digits.len().saturating_sub(10)..].iter().collect()
+    digits
+        .iter()
+        .skip(digits.len().saturating_sub(10))
+        .collect()
 }
 
 /// Sorts messages by conversation, then oldest first; each conversation's key is worked out once.

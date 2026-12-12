@@ -18,7 +18,11 @@ pub(crate) fn csv_field(s: &str) -> String {
 }
 
 /// CSV with a byte order mark so Excel reads names in any language correctly.
-pub(crate) fn csv(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+/// A header and its rows, which have one field for each column of the header.
+pub(crate) fn csv<const N: usize>(
+    head: &[&str; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> String {
     let mut out = String::from("\u{feff}");
     out += &head.join(",");
     out += "\r\n";
@@ -66,7 +70,11 @@ input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px 10px; 
     )
 }
 
-pub(crate) fn table(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+/// A header and its rows, which have one cell for each column of the header.
+pub(crate) fn table<const N: usize>(
+    head: &[&str; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> String {
     let mut out = String::from("<table><tr>");
     out += &head
         .iter()
@@ -85,7 +93,7 @@ pub(crate) fn table(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> S
     out + "</table>"
 }
 
-pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = Vec<String>> {
+pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = [String; 3]> {
     contacts.iter().map(|(name, fields)| {
         let all = |kind: &str| {
             fields
@@ -95,7 +103,7 @@ pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = Vec<Stri
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        vec![name.clone(), all("TEL"), all("EMAIL")]
+        [name.clone(), all("TEL"), all("EMAIL")]
     })
 }
 
@@ -111,7 +119,7 @@ pub(crate) fn contacts_html(contacts: &[Person]) -> String {
 
 pub(crate) const CALL_HEAD: [&str; 5] = ["Date", "Number", "Name", "Type", "Duration"];
 
-pub(crate) fn call_rows(calls: &[[String; 5]]) -> impl Iterator<Item = Vec<String>> {
+pub(crate) fn call_rows(calls: &[[String; 5]]) -> impl Iterator<Item = [String; 5]> {
     calls.iter().map(|[number, name, date, duration, kind]| {
         let kind = match kind.as_str() {
             "1" => "Incoming",
@@ -123,7 +131,7 @@ pub(crate) fn call_rows(calls: &[[String; 5]]) -> impl Iterator<Item = Vec<Strin
             other => other,
         };
         let secs: u64 = duration.parse().unwrap_or(0);
-        vec![
+        [
             when(date),
             number.clone(),
             name.clone(),
@@ -145,7 +153,7 @@ pub(crate) fn messages_csv(messages: &[Message]) -> String {
     csv(
         &["Date", "Number", "Name", "Direction", "Text"],
         messages.iter().map(|(ms, number, name, me, text)| {
-            vec![
+            [
                 when(&ms.to_string()),
                 number.clone(),
                 name.clone(),
@@ -242,10 +250,7 @@ mod tests {
     #[test]
     fn escapes_csv_fields() {
         assert_eq!(
-            csv(
-                &["A", "B"],
-                [vec!["plain".into(), NASTY.into()]].into_iter()
-            ),
+            csv(&["A", "B"], [["plain".into(), NASTY.into()]].into_iter()),
             "\u{feff}A,B\r\nplain,\"Hi, \"\"you\"\"\nline two 😀 <script>alert(1)</script> & done\"\r\n"
         );
         assert_eq!(csv_field("=1+1"), "'=1+1");

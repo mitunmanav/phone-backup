@@ -2,6 +2,17 @@
 //! open (CSV, HTML, TXT, ICS), and sorts its photos and videos into year and month folders.
 //! Reads the backup; writes only inside its `exports` folder.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 mod calendar;
 mod format;
 mod photos;
