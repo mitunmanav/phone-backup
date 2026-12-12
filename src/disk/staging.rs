@@ -161,7 +161,6 @@ impl Staged {
     pub fn commit(mut self) -> io::Result<()> {
         let result = reach(Step::Sync)
             .and_then(|()| self.sync())
-            .and_then(|()| reach(Step::Rename))
             .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
@@ -216,8 +215,28 @@ pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
     write_streamed(to, |file| io::copy(&mut source, file).map(drop))
 }
 
-/// The steps of a write through [`Staged`], in order. Tests make one of them fail to show that
-/// a write cut off anywhere leaves the old file or the whole new one.
+/// Adds `text` to the end of `file` and syncs it to the disk. A crash may leave only the start of
+/// `text`, so a reader of such a file passes over a last line cut short.
+pub fn append_synced(file: &mut File, text: &str) -> io::Result<()> {
+    reach(Step::Reserve)?;
+    // In two halves, so a test can cut the write off in the middle.
+    let (first, rest) = text.as_bytes().split_at(text.len() / 2);
+    file.write_all(first)?;
+    reach(Step::Write)?;
+    file.write_all(rest)?;
+    reach(Step::Sync)?;
+    file.sync_data()
+}
+
+/// Deletes the file at `path`.
+pub fn delete(path: &Path) -> io::Result<()> {
+    reach(Step::Delete)?;
+    fs::remove_file(path)
+}
+
+/// The steps that change the disk: those of a write through [`Staged`], in order, and deleting a
+/// file. Tests make one of them fail to show that a job cut off anywhere leaves each file as it
+/// was or whole and new.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Making the staging file.
@@ -226,14 +245,68 @@ pub(crate) enum Step {
     Write,
     /// Flushing the staging file to the disk.
     Sync,
-    /// Renaming the staging file over the destination.
+    /// Renaming the staging file over the destination, or moving any other file.
     Rename,
+    /// Deleting a file with [`delete`].
+    Delete,
 }
 
 #[cfg(test)]
 thread_local! {
     /// The step a test wants the next write on this thread to fail at.
     static FAIL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+    /// The cut [`cut_off`] has asked for.
+    static CUT: std::cell::Cell<Option<Cut>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the steps after the one [`cut_off`] fails do.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// They work: the drive was full, or a file was held, for a moment.
+    Works,
+    /// They fail too: the drive was unplugged.
+    Fails,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Cut {
+    /// Steps still to pass before the one that fails.
+    left: usize,
+    after: After,
+    /// The step that fails was reached.
+    made: bool,
+}
+
+/// Runs `job` with its step number `n` (from 0) failing, whatever kind of step it is. Returns what
+/// `job` did, and false when it has no such step, so ran whole. Tests only.
+#[cfg(test)]
+pub(crate) fn cut_off<T>(n: usize, after: After, job: impl FnOnce() -> T) -> (T, bool) {
+    CUT.set(Some(Cut {
+        left: n,
+        after,
+        made: false,
+    }));
+    let done = job();
+    (done, CUT.take().is_some_and(|c| c.made))
+}
+
+/// Counts a step for [`cut_off`]; true when it must fail.
+#[cfg(test)]
+fn cut_here() -> bool {
+    let Some(mut cut) = CUT.get() else {
+        return false;
+    };
+    let fails = match (cut.made, cut.left) {
+        (true, _) => cut.after == After::Fails,
+        (false, 0) => true,
+        (false, _) => false,
+    };
+    cut.made |= fails;
+    cut.left = cut.left.saturating_sub(1);
+    CUT.set(Some(cut));
+    fails
 }
 
 /// Makes the next writes on this thread fail at `step` until it is called with None. Tests only.
@@ -245,7 +318,7 @@ pub(crate) fn fail_at(step: Option<Step>) {
 /// Ok, except in a test that asked for a failure at `step`.
 fn reach(step: Step) -> io::Result<()> {
     #[cfg(test)]
-    if FAIL_AT.with(std::cell::Cell::get) == Some(step) {
+    if FAIL_AT.with(std::cell::Cell::get) == Some(step) || cut_here() {
         return Err(io::Error::other(format!(
             "a test cut the write off at {step:?}"
         )));
@@ -257,6 +330,7 @@ fn reach(step: Step) -> io::Result<()> {
 /// Renames `from` over `to`, trying again for about a second while another program holds
 /// either file open, as antivirus does for a moment when it scans a new or replaced file.
 pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
     patiently(std::time::Duration::from_millis(100), || {
         fs::rename(from, to)
     })

@@ -4,7 +4,7 @@
 //! running it again carries on where it ended.
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
-use crate::disk::{BackupRel, BackupRoot, walk};
+use crate::disk::{BackupRel, BackupRoot, delete, walk};
 use crate::job::{Cancel, JobError, Msg, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
@@ -55,14 +55,14 @@ fn backup_files_all(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// Deletes a file that was copied. A read-only file is made writable first, as Windows
 /// refuses to delete it otherwise.
 fn remove_source(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    match delete(path) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && cfg!(windows) => {
             let mut perms = fs::metadata(path)?.permissions();
             // Windows only: this clears the read-only mark, it opens nothing to others.
             #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             fs::set_permissions(path, perms)?;
-            fs::remove_file(path)
+            delete(path)
         }
         done => done,
     }
@@ -452,8 +452,9 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::backup::{CHECKSUMS, update_sums, verify};
+    use crate::disk::{After, cut_off};
     use crate::library::file_as_of;
-    use crate::password::lock::{forget, has_password, set_password, set_scope};
+    use crate::password::lock::{forget, has_password, set_password, set_scope, unlock};
     use crate::store::read_text;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -466,6 +467,19 @@ mod tests {
         }
         fn path(&self) -> &Path {
             self.0.path()
+        }
+        /// A second folder holding the same files, with their times.
+        fn copy(&self) -> Backup {
+            let to = Backup::new();
+            for f in walk(self.path(), |_| false).files {
+                let at = to.path().join(&f.rel);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::copy(&f.path, &at).unwrap();
+                let time = fs::metadata(&f.path).unwrap().modified().unwrap();
+                let copy = fs::File::options().write(true).open(&at).unwrap();
+                copy.set_modified(time).unwrap();
+            }
+            to
         }
         fn text(&self, rel: &str) -> String {
             read_text(&self.path().join(rel)).unwrap().to_string()
@@ -886,5 +900,200 @@ mod tests {
         assert!(asked.get());
         assert!(unprotect(root, &|_| {}).is_err());
         assert!(has_password(root));
+    }
+
+    /// The files of [`with_older_versions`]: (version, path, contents), None being the latest.
+    const FILES: [(Option<&str>, &str, &str); 3] = [
+        (Some("r1"), "files/DCIM/a.jpg", "photo"),
+        (None, "files/DCIM/a.jpg", "photo, edited"),
+        (None, "files/empty.txt", ""),
+    ];
+
+    /// A backup made by two runs, whose files are [`FILES`].
+    fn with_older_versions() -> Backup {
+        let b = Backup::new();
+        let made_by = |run: Option<&str>| {
+            FILES
+                .iter()
+                .filter(|f| f.0 == run)
+                .map(|f| (f.1, f.2))
+                .collect::<Vec<_>>()
+        };
+        run(b.path(), "r1", &made_by(Some("r1")));
+        run(b.path(), "r2", &made_by(None));
+        b
+    }
+
+    /// The phone's files in the backup under any name, the older copies too: all but its own lists.
+    fn saved(root: &Path) -> Vec<PathBuf> {
+        let mut files = backup_files_all(root).unwrap();
+        files.retain(|f| !f.ends_with("run.json") && !f.ends_with("run.log"));
+        files
+    }
+
+    /// Every file of [`FILES`] reads as it was, through whichever of its names is there.
+    fn assert_all_read(root: &Path, at: &str) {
+        for (version, path, text) in FILES {
+            let found = file_as_of(root, version, path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{at}: {version:?} lost {path}"));
+            let read = read_text(&found).unwrap_or_else(|| panic!("{at}: cannot read {path}"));
+            assert_eq!(*read, text, "{at}: {version:?} {path}");
+        }
+    }
+
+    /// The app starts again: no key is in memory. The password opens the backup when there is
+    /// one, and when there is none, no file is sealed.
+    fn start_again(root: &Path, at: &str) {
+        forget(root);
+        if has_password(root) {
+            unlock(root, "pw").unwrap_or_else(|e| panic!("{at}: {e}"));
+        } else {
+            let mut sealed = saved(root);
+            sealed.retain(|f| is_sealed(f));
+            assert!(sealed.is_empty(), "{at}: no password opens {sealed:?}");
+        }
+    }
+
+    /// The change is finished: every file has one name, sealed or not as `sealed` says, and
+    /// matches the checksum listed for it.
+    fn assert_finished(root: &Path, sealed: bool, at: &str) {
+        assert_all_read(root, at);
+        let files = saved(root);
+        assert!(
+            files.iter().all(|f| is_sealed(f) == sealed),
+            "{at}: {files:?}"
+        );
+        assert_eq!(files.len(), FILES.len(), "{at}: {files:?}");
+        let said = verify(root, &|_| {});
+        assert!(
+            said.as_ref().is_ok_and(|s| s.starts_with("All ")),
+            "{at}: {said:?}"
+        );
+        let pending = lock_of(root).unwrap().map(|l| l.pending);
+        assert_eq!(pending, sealed.then_some(None), "{at}");
+    }
+
+    /// Runs `change` on a copy of the backup `made` makes, with each of its write steps failing in
+    /// turn: first alone, then with all after it. `check` gets the backup each time and words for
+    /// where it was cut. Returns how many steps the change has.
+    fn at_every_step(
+        made: fn() -> Backup,
+        change: fn(&Path) -> Result<String, String>,
+        check: fn(&Path, &str),
+    ) -> usize {
+        let sweep = move |after: After| {
+            let base = made();
+            let steps = (0..).find(|&n| {
+                let b = base.copy();
+                start_again(b.path(), "a copy");
+                let (said, cut) = cut_off(n, after, || change(b.path()));
+                let at = format!("step {n}, {after:?}");
+                assert!(cut || said.is_ok(), "{at}: {said:?}");
+                check(b.path(), &at);
+                !cut
+            });
+            steps.unwrap()
+        };
+        // Side by side, as each waits on the drive most of the time.
+        std::thread::scope(|s| {
+            let after = s.spawn(move || sweep(After::Fails));
+            let steps = sweep(After::Works);
+            after.join().unwrap();
+            steps
+        })
+    }
+
+    /// Gives the backup its password and seals its files, as the app does on Lock.
+    fn lock_all(root: &Path) -> Result<String, String> {
+        if !has_password(root) {
+            set_password(root, "pw", Scope::All)?;
+        }
+        protect(root, &|_| {})
+    }
+
+    #[test]
+    fn a_password_turned_on_with_any_write_failing_loses_nothing_and_finishes_next_time() {
+        let steps = at_every_step(with_older_versions, lock_all, |root, at| {
+            start_again(root, at);
+            assert_all_read(root, at);
+
+            lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
+            start_again(root, at);
+
+            assert_finished(root, true, at);
+        });
+
+        assert!(steps > 8 * FILES.len(), "only {steps} steps were cut");
+    }
+
+    #[test]
+    fn a_password_turned_off_with_any_write_failing_loses_nothing_and_finishes_next_time() {
+        let locked = || {
+            let b = with_older_versions();
+            lock_all(b.path()).unwrap();
+            b
+        };
+        let steps = at_every_step(
+            locked,
+            |root| unprotect(root, &|_| {}),
+            |root, at| {
+                start_again(root, at);
+                assert_all_read(root, at);
+
+                if has_password(root) {
+                    unprotect(root, &|_| {}).unwrap_or_else(|e| panic!("{at}: {e}"));
+                }
+
+                assert_finished(root, false, at);
+            },
+        );
+
+        assert!(steps > 8 * FILES.len(), "only {steps} steps were cut");
+    }
+
+    #[test]
+    fn two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails() {
+        // A stopped change, then a backup: the plain copy is older than the sealed one.
+        let made = || {
+            let b = Backup::new();
+            let root = b.path();
+            run(root, "r1", &[("files/db.crypt14", "monday")]);
+            set_password(root, "pw", Scope::All).unwrap();
+            set_pending(root, Some(Pending::Protect)).unwrap();
+            set_time(&root.join("files/db.crypt14"), 1_000);
+            let sealed = root.join("files/db.crypt14.pbenc");
+            let newer = crate::store::stored_bytes(Some(&key(root).unwrap()), b"tuesday");
+            fs::write(&sealed, newer).unwrap();
+            set_time(&sealed, 2_000);
+            b
+        };
+        fn held(root: &Path) -> Vec<String> {
+            let mut all: Vec<String> = saved(root)
+                .iter()
+                .map(|f| read_text(f).unwrap().to_string())
+                .collect();
+            all.sort();
+            all.dedup();
+            all
+        }
+
+        let steps = at_every_step(made, lock_all, |root, at| {
+            start_again(root, at);
+            assert_eq!(held(root), ["monday", "tuesday"], "{at}");
+
+            lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
+
+            assert_eq!(held(root), ["monday", "tuesday"], "{at}");
+            let read = |version| {
+                let found = file_as_of(root, version, "files/db.crypt14").unwrap();
+                read_text(&found.unwrap()).unwrap().to_string()
+            };
+            assert_eq!(read(None), "tuesday", "{at}");
+            assert_eq!(read(Some("r1")), "monday", "{at}");
+            assert!(!root.join("files/db.crypt14").exists(), "{at}");
+        });
+
+        assert!(steps > 10, "only {steps} steps were cut");
     }
 }

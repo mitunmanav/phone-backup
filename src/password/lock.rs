@@ -8,7 +8,7 @@
 //! `encryption.json.bak`, then as itself. If the first is ever damaged, the copy still opens
 //! the backup.
 
-use crate::disk::write_whole;
+use crate::disk::{delete, write_whole};
 use crate::password::crypt::{self, Key};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -385,7 +385,7 @@ fn save_with(
             // An old copy that could not be read stays replaced: the old main file answers.
             let _ = match &old_copy {
                 Ok(Some(old)) => write(&copy, old),
-                Ok(None) => fs::remove_file(&copy),
+                Ok(None) => delete(&copy),
                 Err(_) => Ok(()),
             };
         })
@@ -667,7 +667,7 @@ pub(crate) fn drop_password(root: &Path) -> Result<(), String> {
     }
     forget_read(root);
     for name in [LOCK_COPY, LOCK] {
-        match fs::remove_file(root.join(name)) {
+        match delete(&root.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("Cannot remove {name}: {e}"));
             }

@@ -17,12 +17,13 @@ pub use package::{is_packaged, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
-pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,
-    rename_patiently, reserve, staging_path, stale_staging_note, write_streamed, write_whole,
-};
 #[cfg(test)]
-pub(crate) use staging::{Step as WriteStep, fail_at as fail_writes_at};
+pub(crate) use staging::{After, Step as WriteStep, cut_off, fail_at as fail_writes_at};
+pub use staging::{
+    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, is_staging,
+    remove_stale_staging, rename_patiently, reserve, staging_path, stale_staging_note,
+    write_streamed, write_whole,
+};
 pub use walk::{Found, Walk, walk};
 
 use std::fs;
