@@ -10,10 +10,12 @@ pub(crate) fn close_needs_asking(busy: bool, tool_busy: Option<&str>) -> bool {
     busy || tool_busy.is_some()
 }
 
-/// Closing must also ask while a new recovery key is on screen and not yet ticked as kept, or
-/// while a password is being set or checked: the key is shown only once.
-pub(crate) fn key_at_risk(ask: Option<&Ask>, ask_busy: bool) -> bool {
-    ask_busy || matches!(ask, Some(Ask::Recovery(_, _, false)))
+/// Closing must also ask while a new recovery key is on screen or waiting its turn to be shown
+/// and not yet ticked as kept, or while a password is being set or checked: the key is shown
+/// only once.
+pub(crate) fn key_at_risk(ask: Option<&Ask>, waiting: &[Ask], ask_busy: bool) -> bool {
+    let unkept = |a: &Ask| matches!(a, Ask::Recovery(_, _, false));
+    ask_busy || ask.is_some_and(unkept) || waiting.iter().any(unkept)
 }
 
 /// The title and words of the dialog shown when a job asked to end has not, after a while.
@@ -187,9 +189,9 @@ impl App {
     /// the window closes once the job has ended.
     pub(crate) fn closing_window(&mut self, ctx: &egui::Context) {
         let running = self.running();
-        let key = key_at_risk(self.ask.as_ref(), self.ask_busy);
+        let key = key_at_risk(self.ask.as_ref(), &self.asks_waiting, self.ask_busy);
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_close {
-            if key {
+            if key && !self.key_close_ok {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_key_close = true;
             } else if close_needs_asking(self.busy.load(Ordering::Relaxed), self.tool_busy) {
@@ -205,18 +207,24 @@ impl App {
             self.confirm_key_close = false;
         }
         if self.closing && !running {
-            if key {
+            if key && !self.key_close_ok {
                 // The job ended with a recovery key on screen: ask once, as for a close, and
                 // keep the window open if the answer is to keep it.
                 self.closing = false;
                 self.confirm_key_close = true;
             } else {
+                // The key was already asked about: the close it sends is not asked again.
+                self.force_close = self.key_close_ok;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         // The job ended while this was being asked: nothing is left to stop.
         if self.confirm_close && !running {
             self.confirm_close = false;
+        }
+        // The close was given up: a later one asks about the key again.
+        if !self.closing && !self.confirm_close && !self.force_close {
+            self.key_close_ok = false;
         }
         if self.confirm_close {
             self.close_question(ctx);
@@ -234,6 +242,8 @@ impl App {
         }
         let body = if self.ask_busy {
             "The password is still being set or checked. Closing now may lose its new recovery key before you see it."
+        } else if !matches!(self.ask, Some(Ask::Recovery(_, _, false))) {
+            "A new recovery key is waiting to be shown. It is shown only once: without it, a forgotten password locks you out of this backup for good."
         } else {
             "Your recovery key is still on screen. It is shown only once: without it, a forgotten password locks you out of this backup for good."
         };
@@ -252,6 +262,7 @@ impl App {
             if !yes {
                 return;
             }
+            self.key_close_ok = true;
             if self.running() {
                 if !self.closing {
                     self.confirm_close = true;
@@ -480,16 +491,72 @@ mod tests {
             )
         };
 
-        assert!(key_at_risk(Some(&key(false)), false));
+        assert!(key_at_risk(Some(&key(false)), &[], false));
         // Ticked as kept: the user has it.
-        assert!(!key_at_risk(Some(&key(true)), false));
+        assert!(!key_at_risk(Some(&key(true)), &[], false));
         // A password being set may end in a key.
-        assert!(key_at_risk(None, true));
-        assert!(!key_at_risk(None, false));
+        assert!(key_at_risk(None, &[], true));
+        assert!(!key_at_risk(None, &[], false));
         assert!(!key_at_risk(
             Some(&Ask::Note("a".into(), "b".into())),
+            &[],
             false
         ));
+    }
+
+    #[test]
+    fn closing_asks_while_a_recovery_key_waits_behind_another_question() {
+        let key = Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        );
+        let note = Ask::Note("a".into(), "b".into());
+
+        assert!(key_at_risk(Some(&note), &[key], false));
+        assert!(!key_at_risk(
+            Some(&note),
+            &[Ask::Note("c".into(), "d".into())],
+            false
+        ));
+    }
+
+    #[test]
+    fn closing_anyway_with_a_key_during_a_job_asks_about_the_key_once() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.ask = Some(Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        ));
+        // "Close anyway" was chosen for the key, then "Stop and close" for the job, which has
+        // now ended.
+        app.key_close_ok = true;
+        app.closing = true;
+
+        app.closing_window(&ctx);
+
+        assert!(!app.confirm_key_close);
+        assert!(app.force_close);
+    }
+
+    #[test]
+    fn keeping_the_job_going_asks_about_the_key_again_next_time() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // "Close anyway" for the key, then "Keep going" for the job.
+        app.key_close_ok = true;
+
+        app.closing_window(&ctx);
+
+        assert!(!app.key_close_ok);
     }
 
     /// A process that runs until its input is closed.

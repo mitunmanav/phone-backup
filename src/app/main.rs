@@ -371,6 +371,8 @@ struct App {
     confirm_close: bool,
     /// Asking whether to close while a recovery key is on screen or a password is being set.
     confirm_key_close: bool,
+    /// "Close anyway" was chosen for the recovery key: the close goes on without asking again.
+    key_close_ok: bool,
     /// The question came from the Stop button: stopping leaves the window open.
     stop_only: bool,
     /// Close as soon as the stopped backup has finished cleaning up.
@@ -720,6 +722,7 @@ impl App {
             bar_h: 64.0,
             confirm_close: false,
             confirm_key_close: false,
+            key_close_ok: false,
             stop_only: false,
             closing: false,
             tab: Tab::Backup,
