@@ -2,10 +2,10 @@
 //! tests drive the same code with a phone made of files in memory.
 
 use crate::backup::tag;
-use crate::job::{STOPPED, stopped};
+use crate::job::{JobError, stopped};
 use crate::phone::adb::{
-    DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
-    run_said, said_success, sh_quote, shell,
+    LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run, run_said,
+    said_success, sh_quote, shell,
 };
 use crate::phone::helper::{self, Helper, Notice};
 use std::path::{Path, PathBuf};
@@ -130,11 +130,11 @@ pub trait Device: Send + Sync {
 
     /// Why the job must end now: Stop was pressed or the phone is gone. Output read from the
     /// phone just before this answered Some is cut short and must not be saved.
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<JobError> {
         if stopped() {
-            Some(STOPPED)
+            Some(JobError::Stopped)
         } else if !self.connected() {
-            Some(DISCONNECTED)
+            Some(JobError::Disconnected)
         } else {
             None
         }
@@ -250,7 +250,7 @@ impl Device for AdbDevice {
         connected(&self.serial)
     }
 
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<JobError> {
         interrupted(&self.serial)
     }
 }

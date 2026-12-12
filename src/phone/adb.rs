@@ -1,6 +1,6 @@
 //! Finding adb and running its commands on a phone.
 
-use crate::job::{STOPPED, stopped};
+use crate::job::{JobError, stopped};
 use crate::phone::devices::{Kept, kept};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
@@ -526,20 +526,16 @@ pub fn connected(serial: &str) -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
 }
 
-pub const DISCONNECTED: &str = "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue.";
-
-pub const STALLED_PHONE: &str = "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again.";
-
 /// Why the running job must end now: Stop was pressed, the phone stopped answering or it is
 /// gone. Output read from the phone just before this answered Some is cut short and must not
 /// be saved.
-pub fn interrupted(serial: &str) -> Option<&'static str> {
+pub fn interrupted(serial: &str) -> Option<JobError> {
     if stopped() {
-        Some(STOPPED)
+        Some(JobError::Stopped)
     } else if stalled(serial) {
-        Some(STALLED_PHONE)
+        Some(JobError::Stalled)
     } else if !connected(serial) {
-        Some(DISCONNECTED)
+        Some(JobError::Disconnected)
     } else {
         None
     }
@@ -1034,7 +1030,7 @@ mod tests {
         let why = interrupted("stalled-test-phone");
 
         forget_stalled();
-        assert_eq!(why, Some(STALLED_PHONE));
+        assert_eq!(why, Some(JobError::Stalled));
     }
 
     #[test]

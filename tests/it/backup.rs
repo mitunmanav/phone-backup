@@ -7,10 +7,9 @@ use phone_backup::backup::{
     update_sums, verify,
 };
 use phone_backup::disk::walk;
-use phone_backup::job::STOPPED;
+use phone_backup::job::JobError;
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
-use phone_backup::phone::DISCONNECTED;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use std::fs;
@@ -206,7 +205,7 @@ fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
 
     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
 
-    assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
+    assert_eq!(r.err(), Some(JobError::Disconnected.to_string()));
     assert_eq!(text(&root, "files/A/f.txt"), "second, longer");
     assert_eq!(text(&root, "files/B/f.txt"), "first");
     assert_eq!(text(&root, "files/C/f.txt"), "first");
@@ -253,7 +252,7 @@ fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
 
     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
 
-    assert_eq!(r.err().as_deref(), Some(STOPPED));
+    assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
     let saved: Vec<String> = walk(dest.path(), |_| false)
         .files
         .into_iter()

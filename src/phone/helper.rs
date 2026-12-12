@@ -5,7 +5,7 @@
 //! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
 //! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
-use crate::job::{Clock, Waited, poll_until, stopped};
+use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
 use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
 use serde_json::Value;
@@ -575,7 +575,7 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     );
     match waited {
         Waited::Done(said) => said,
-        Waited::Cancelled => Err(crate::job::STOPPED.into()),
+        Waited::Cancelled => Err(JobError::Stopped.into()),
         Waited::TimedOut => Err(SILENT.into()),
     }
 }

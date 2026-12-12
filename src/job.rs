@@ -211,11 +211,73 @@ pub fn par_map<T: Sync, R: Send>(
     out.into_iter().flatten().collect()
 }
 
-pub const STOPPED: &str =
-    "You stopped the backup. Files copied so far are kept; press Try again to continue.";
+/// Why a job ended early, for the code that has to tell one reason from another. Each says to
+/// the user what it always said; only [`JobError::Other`] carries its own words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobError {
+    /// Stop was pressed.
+    Stopped,
+    /// The phone went away.
+    Disconnected,
+    /// The phone stopped answering, so the job was ended.
+    Stalled,
+    /// The backup has a password that was not entered this session (`Msg::Locked`).
+    Locked,
+    /// Anything else, in words for the user.
+    Other(String),
+}
 
-/// The error of a job that stopped to ask for the backup's password (`Msg::Locked`).
-pub const LOCKED: &str = "This backup has a password. Enter it to continue.";
+impl JobError {
+    /// The reason an io error carries, when one of these was put in it (as reading a sealed
+    /// file of a locked backup does).
+    pub fn of_io(e: &std::io::Error) -> Option<JobError> {
+        e.get_ref()?.downcast_ref::<JobError>().cloned()
+    }
+
+    /// An io error of `kind` that carries this reason, for [`JobError::of_io`] to find again.
+    pub fn into_io(self, kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, self)
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JobError::Stopped => {
+                "You stopped the backup. Files copied so far are kept; press Try again to continue."
+            }
+            JobError::Disconnected => {
+                "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue."
+            }
+            JobError::Stalled => {
+                "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again."
+            }
+            JobError::Locked => "This backup has a password. Enter it to continue.",
+            JobError::Other(words) => words,
+        })
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<String> for JobError {
+    fn from(words: String) -> Self {
+        JobError::Other(words)
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(words: &str) -> Self {
+        JobError::Other(words.into())
+    }
+}
+
+/// For the many jobs whose errors are only shown: the reason in words.
+impl From<JobError> for String {
+    fn from(e: JobError) -> Self {
+        e.to_string()
+    }
+}
 
 /// What the backup reports back to the window while it runs.
 pub enum Msg {
@@ -243,7 +305,7 @@ pub enum Msg {
     /// The backup folder checked and what the check found.
     Verified(PathBuf, Result<String, String>),
     /// An export ended: its folder, and what it made or why it stopped.
-    Exported(PathBuf, Result<String, String>),
+    Exported(PathBuf, Result<String, JobError>),
     /// A phone-to-phone check: the source phone's serial, its backup folder and the files and
     /// apps of this run, once backed up.
     Transferred(
@@ -276,6 +338,33 @@ pub fn keep_awake(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_put_in_an_io_error_is_found_again() {
+        let locked = JobError::Locked.into_io(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(locked.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(JobError::of_io(&locked), Some(JobError::Locked));
+        assert_eq!(locked.to_string(), JobError::Locked.to_string());
+
+        // The same words alone are not the reason.
+        let look_alike = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            JobError::Locked.to_string(),
+        );
+        assert_eq!(JobError::of_io(&look_alike), None);
+        assert_eq!(JobError::of_io(&std::io::Error::other("disk full")), None);
+    }
+
+    #[test]
+    fn other_words_stay_as_they_were_written() {
+        let e: JobError = "Cannot read sms.txt".into();
+        assert_eq!(e, JobError::Other("Cannot read sms.txt".into()));
+        assert_eq!(String::from(e), "Cannot read sms.txt");
+        assert_ne!(
+            JobError::from(JobError::Stopped.to_string()),
+            JobError::Stopped
+        );
+    }
 
     #[test]
     fn par_map_keeps_order_and_counts_to_the_end() {

@@ -5,8 +5,8 @@
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
-use phone_backup::job::{Cancel, STOPPED};
-use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
+use phone_backup::job::{Cancel, JobError};
+use phone_backup::phone::{Device, Helper, Notice};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -882,12 +882,12 @@ impl Device for FakePhone {
         !self.state().gone
     }
 
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<JobError> {
         let s = self.state();
         if s.stopped {
-            Some(STOPPED)
+            Some(JobError::Stopped)
         } else if s.gone {
-            Some(DISCONNECTED)
+            Some(JobError::Disconnected)
         } else {
             None
         }

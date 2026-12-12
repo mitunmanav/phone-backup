@@ -173,10 +173,10 @@ impl App {
                 self.finished(r.is_ok());
                 // The backup was locked after the export started: its password is asked for.
                 match (&r, folder.parent()) {
-                    (Err(e), Some(backup)) if e == job::LOCKED => {
+                    (Err(job::JobError::Locked), Some(backup)) => {
                         self.offer_ask(Ask::unlock(backup.to_path_buf(), None));
                     }
-                    _ => self.export_msg = Some((folder, r)),
+                    _ => self.export_msg = Some((folder, r.map_err(String::from))),
                 }
             }
             Msg::Done(r) => match r {
@@ -280,7 +280,7 @@ impl App {
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
             | tools::Done::Matched(_, _, Err(e))
-            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
+            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
             tools::Done::Book(Ok(book)) => {
                 let name = self
                     .backups
@@ -302,7 +302,7 @@ impl App {
             tools::Done::Matched(serial, folder, Ok((list, left))) => {
                 self.confirm = Some(Confirm::Phone(serial, folder, list, left));
             }
-            tools::Done::Text(r) => self.tool_msg = Some((which, r)),
+            tools::Done::Text(r) => self.tool_msg = Some((which, r.map_err(String::from))),
             tools::Done::Opened(r) => {
                 let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
                 self.tool_msg = Some((which, said));
@@ -342,7 +342,7 @@ fn locked_out(done: &tools::Done) -> bool {
         tools::Done::Text(Err(e))
         | tools::Done::Book(Err(e))
         | tools::Done::Dupes(Err(e))
-        | tools::Done::Matched(_, _, Err(e)) => e == job::LOCKED,
+        | tools::Done::Matched(_, _, Err(e)) => *e == job::JobError::Locked,
         _ => false,
     }
 }
@@ -514,7 +514,7 @@ mod tests {
         let out = PathBuf::from("Pixel_1").join(export::EXPORTS);
         app.on_event(Event::End(
             1,
-            End::Msg(Msg::Exported(out, Err(job::LOCKED.into()))),
+            End::Msg(Msg::Exported(out, Err(job::JobError::Locked))),
         ));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.export_msg.is_none());
@@ -548,7 +548,7 @@ mod tests {
         let mut app = app();
         app.chosen = Some("Pixel_1".into());
         app.tool_busy = Some("heic");
-        app.on_tool(tools::Done::Text(Err(job::LOCKED.into())));
+        app.on_tool(tools::Done::Text(Err(job::JobError::Locked)));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.tool_msg.is_none());
     }

@@ -3,7 +3,7 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
-use crate::job::{Cancel, LOCKED, Msg, Waited, poll_until, stopped};
+use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
 use crate::password::locked;
 use crate::phone::Device;
@@ -195,7 +195,7 @@ pub(crate) fn restore_personal(
         && locked(&root)
     {
         report(Msg::Locked(root));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     let Saved {
         items,

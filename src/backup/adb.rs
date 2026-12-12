@@ -15,12 +15,10 @@ use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
 use crate::disk::{
     fits, free_on, remove_stale_staging, safe_name, stale_staging_note, write_whole,
 };
-use crate::job::{LOCKED, Msg, STOPPED, stopped};
+use crate::job::{JobError, Msg, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::phone::{
-    DISCONNECTED, Device, STORAGES, adb, helper, is_wifi, logged_for, sh_quote, storage_names,
-};
+use crate::phone::{Device, STORAGES, adb, helper, is_wifi, logged_for, sh_quote, storage_names};
 use crate::store::plain_path;
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -325,7 +323,7 @@ const NOT_PULLED: &str =
 
 /// Copies one file of the phone's, as `read_sizes` named it (a path inside its storage), to the
 /// file `to`: from the phone's own storage, or else from the SD card that has it. Turning `stop`
-/// true ends the copy and removes what came. Err in words for the user, or `STOPPED`.
+/// true ends the copy and removes what came. Err in words for the user, or `JobError::Stopped` in words.
 pub fn pull_one(
     serial: &str,
     rel: &str,
@@ -385,7 +383,7 @@ fn pull_from_first(
         loop {
             if stop.load(Ordering::Relaxed) {
                 end(&mut copy);
-                return Err(STOPPED.into());
+                return Err(JobError::Stopped.into());
             }
             let size = fs::metadata(to).ok().map(|m| m.len());
             if size != came.0 {
@@ -482,7 +480,7 @@ pub fn adb_backup_run(
     report: &dyn Fn(Msg),
 ) -> Result<(Summary, HashSet<PathBuf>), String> {
     if !phone.connected() {
-        return Err(DISCONNECTED.into());
+        return Err(JobError::Disconnected.into());
     }
     let status = |s: String| report(Msg::Status(s));
     let name = backup_folder(phone, model)?;
@@ -501,7 +499,7 @@ pub fn adb_backup_run(
     let root = chosen.root;
     if locked(&root) {
         report(Msg::Locked(root.clone()));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     let cannot = |what: &str, e: std::io::Error| {
         format!(
@@ -588,10 +586,10 @@ pub fn adb_backup_run(
         }
     }
     if stopped() {
-        return Err(STOPPED.into());
+        return Err(JobError::Stopped.into());
     }
     if !phone.connected() {
-        return Err(DISCONNECTED.into());
+        return Err(JobError::Disconnected.into());
     }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
     save_renamed(&root, &names.renamed()).map_err(|e| cannot(RENAMED, e))?;
@@ -711,7 +709,7 @@ pub fn adb_backup_run(
         }
     };
     if stopped() {
-        return Err(STOPPED.into());
+        return Err(JobError::Stopped.into());
     }
     // Only a run that looked at everything can tell what the phone no longer has.
     let tops: Vec<String> = whole
@@ -771,7 +769,7 @@ fn changed_inside(
     let mut changed = HashSet::new();
     for j in same {
         if stopped() {
-            return Err(STOPPED.into());
+            return Err(JobError::Stopped.into());
         }
         let theirs = on_phone.get(j.remote.as_str()).copied();
         // With no phone sum it is copied anyway, so its copy is not read.
@@ -1108,7 +1106,7 @@ struct Personal {
     /// Picture message attachments the backup holds, new or old.
     held: Vec<PathBuf>,
     /// Set when Stop or an unplug ended the step.
-    stop: Option<&'static str>,
+    stop: Option<JobError>,
 }
 
 /// Each kind of personal data: its name, its file in `data`, and how `content query` lists it.
@@ -1303,7 +1301,7 @@ mod tests {
 
         let out = save_personal(&phone, dir.path(), &rec, &|_| {});
 
-        assert_eq!(out.stop, Some(STOPPED));
+        assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(out.written.is_empty());
     }
@@ -1597,7 +1595,7 @@ mod tests {
             cmd("ping -n 30 127.0.0.1")
         });
 
-        assert_eq!(r, Err(STOPPED.to_string()));
+        assert_eq!(r, Err(JobError::Stopped.to_string()));
         assert!(!to.exists());
         assert!(started.elapsed() < Duration::from_secs(10));
     }
@@ -1947,7 +1945,7 @@ mod tests {
             .to_vec();
         let rec = Recorder::start(root, "test").unwrap();
         let got = copy_files(&phone, root, jobs, &before, &|_| true, &rec, None, &|_| {});
-        assert_eq!(got.err().as_deref(), Some(STOPPED));
+        assert_eq!(got.err(), Some(JobError::Stopped.to_string()));
         let sums = read_sums(root);
         let a = at(root, "files/A/a.txt");
         assert_eq!(fs::read_to_string(&a).unwrap(), "a2 new");
@@ -2451,7 +2449,7 @@ mod tests {
                     &after_first_folder(|| cancel.stop()),
                 )
             };
-            assert_eq!(r.err().as_deref(), Some(STOPPED));
+            assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
             // The phone list keeps working after a stopped job.
             assert_eq!(adb_count(), 1, "still listed once after Stop");
 
@@ -2466,7 +2464,7 @@ mod tests {
                 pick.clone(),
                 &after_first_folder(unplug),
             );
-            assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
+            assert_eq!(r.err(), Some(JobError::Disconnected.to_string()));
             // Plugged back in, for the tests that use the phone over TCP.
             let _ = adb().args(["connect", tcp]).output();
             // Interrupted copies are never mistaken for finished ones.
@@ -2671,7 +2669,7 @@ mod tests {
                 }
             };
             let r = adb_backup(&phone(), "E2E", dest, pick, &stop_when_saving);
-            assert_eq!(r.err().as_deref(), Some(STOPPED));
+            assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
             assert_eq!(fs::read_to_string(&sms).unwrap(), before);
         }
     }

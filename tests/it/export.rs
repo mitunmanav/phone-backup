@@ -2,7 +2,7 @@
 
 use crate::common::{folder, put};
 use phone_backup::export::{EXPORTS, book_as_of, export};
-use phone_backup::job::LOCKED;
+use phone_backup::job::JobError;
 use phone_backup::{password, store};
 use std::fs;
 use std::io::Write;
@@ -121,7 +121,7 @@ fn a_file_that_cannot_be_written_does_not_stop_the_others() {
     // be replaced.
     fs::create_dir_all(root.path().join(EXPORTS).join("messages.csv")).unwrap();
 
-    let said = export(root.path(), &|_| {}).unwrap_err();
+    let said = export(root.path(), &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot write messages.csv"), "{said}");
     assert!(
@@ -174,7 +174,7 @@ fn a_locked_backup_asks_for_its_password_before_exporting() {
 
     let said = export(root, &|_| {});
 
-    assert_eq!(said, Err(LOCKED.to_string()));
+    assert_eq!(said, Err(JobError::Locked));
     assert!(!root.join(EXPORTS).join("photos").exists());
 }
 
@@ -196,7 +196,7 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
     let said = export(root, &|_| {});
     password::forget(root);
 
-    let said = said.unwrap_err();
+    let said = said.unwrap_err().to_string();
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("sms.txt"), "{said}");
     assert!(!root.join(EXPORTS).join("messages.csv").exists());
@@ -218,7 +218,7 @@ fn a_damaged_calendar_json_keeps_the_last_calendar_export() {
         ],
     );
 
-    let said = export(root, &|_| {}).unwrap_err();
+    let said = export(root, &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("calendar.json is damaged"), "{said}");
     assert!(said.contains("contacts"), "{said}");
@@ -245,7 +245,7 @@ fn an_unreadable_calendar_json_keeps_the_last_calendar_export() {
     // cancelled marks it holds are unknown.
     fs::create_dir_all(root.join("data/calendar.json")).unwrap();
 
-    let said = export(root, &|_| {}).unwrap_err();
+    let said = export(root, &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("calendar.json"), "{said}");
@@ -267,7 +267,7 @@ fn an_unreadable_mms_txt_keeps_the_last_messages_export() {
     // A folder where mms.txt goes: it is there but cannot be read.
     fs::create_dir_all(root.join("data/mms.txt")).unwrap();
 
-    let said = export(root, &|_| {}).unwrap_err();
+    let said = export(root, &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("mms.txt"), "{said}");
@@ -316,7 +316,7 @@ fn reads_and_exports_a_protected_backup() {
     assert!(read(&root.join(EXPORTS).join("messages.txt")).contains("Secret hello"));
 
     password::forget(root);
-    assert_eq!(book_as_of(root, None).err(), Some(LOCKED.to_string()));
+    assert_eq!(book_as_of(root, None).err(), Some(JobError::Locked));
 }
 
 #[test]
@@ -552,7 +552,7 @@ fn a_damaged_renamed_list_is_an_export_problem_not_no_photos() {
     // A folder where the renamed list goes: it is there but cannot be read.
     fs::create_dir_all(root.path().join("renamed.txt")).unwrap();
 
-    let said = export(root.path(), &|_| {}).unwrap_err();
+    let said = export(root.path(), &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Photos and videos were not sorted"), "{said}");
     assert!(said.contains("renamed.txt"), "{said}");
@@ -572,7 +572,7 @@ fn a_photo_that_cannot_be_read_is_reported_by_the_export() {
     let said = export(root, &|_| {});
     password::forget(root);
 
-    let said = said.unwrap_err();
+    let said = said.unwrap_err().to_string();
     // The good photo is exported; the damaged one is named, never dropped without a word.
     assert!(said.contains("1 file could not be copied"), "{said}");
     assert!(said.contains("b.jpg"), "{said}");

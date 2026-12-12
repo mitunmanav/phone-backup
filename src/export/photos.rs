@@ -2,7 +2,7 @@
 
 use super::time::local;
 use crate::disk::Staged;
-use crate::job::{LOCKED, Msg};
+use crate::job::{JobError, Msg};
 use crate::password::{self, crypt};
 use crate::words::{count, files};
 use crate::{restore, store};
@@ -263,7 +263,7 @@ fn copy_out(src: &Path, dest: &Path, time: Option<SystemTime>) -> io::Result<()>
 fn key_for(sealed: &Path) -> io::Result<crypt::Key> {
     store::root_of(sealed)
         .and_then(|root| password::key(&root))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, LOCKED))
+        .ok_or_else(|| JobError::Locked.into_io(io::ErrorKind::PermissionDenied))
 }
 
 /// The most of a HEIC's Exif item that is read: far more than a date needs.

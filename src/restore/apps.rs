@@ -4,7 +4,7 @@ use super::files::backup_sums;
 use super::scratch::Scratch;
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::walk;
-use crate::job::{LOCKED, Msg, STOPPED, hold};
+use crate::job::{JobError, Msg, hold};
 use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
@@ -204,7 +204,7 @@ pub fn restore_apps(
         && locked(&root)
     {
         report(Msg::Locked(root));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     if !device.connected() {
         return Err(DISCONNECTED_APPS.into());
@@ -313,7 +313,9 @@ pub fn restore_apps(
         match installed {
             Ok(()) => done += 1,
             // An install cut short by Stop is not the phone refusing the app.
-            Err(_) if device.interrupted() == Some(STOPPED) => return Err(STOPPED_APPS.into()),
+            Err(_) if device.interrupted() == Some(JobError::Stopped) => {
+                return Err(STOPPED_APPS.into());
+            }
             Err(_) if !device.connected() => return Err(DISCONNECTED_APPS.into()),
             Err(why) => failed.push(format!("{pkg} ({why})")),
         }

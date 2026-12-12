@@ -138,8 +138,8 @@ impl App {
                 let _ = tx.send(tools::Done::Status(s));
                 ctx.request_repaint();
             };
-            let done =
-                crate::jobs::caught(|| work(&say)).unwrap_or_else(|e| tools::Done::Text(Err(e)));
+            let done = crate::jobs::caught(|| work(&say))
+                .unwrap_or_else(|e| tools::Done::Text(Err(e.into())));
             job::keep_awake(false);
             let _ = tx.send(done);
             ctx.request_repaint();
@@ -552,7 +552,7 @@ impl App {
                         && !self.ask_password(&f, false)
                     {
                         self.run_tool("contacts", move |_| {
-                            tools::Done::Text(tools::merge_contacts(&f))
+                            tools::Done::Text(tools::merge_contacts(&f).map_err(Into::into))
                         });
                     }
                 }
@@ -567,10 +567,12 @@ impl App {
                             tools::Done::Matched(
                                 serial.clone(),
                                 f.clone(),
-                                tools::chosen_on_phone(&f, &chosen).and_then(|wanted| {
-                                    let device = phone::AdbDevice::new(serial.as_str());
-                                    tools::match_on_phone(&device, &f, &wanted)
-                                }),
+                                tools::chosen_on_phone(&f, &chosen)
+                                    .and_then(|wanted| {
+                                        let device = phone::AdbDevice::new(serial.as_str());
+                                        tools::match_on_phone(&device, &f, &wanted)
+                                    })
+                                    .map_err(Into::into),
                             )
                         });
                     }
@@ -759,7 +761,7 @@ impl App {
         {
             self.dupes = None;
             self.run_tool("dupes", move |say| {
-                tools::Done::Dupes(tools::duplicates(&f, say))
+                tools::Done::Dupes(tools::duplicates(&f, say).map_err(Into::into))
             });
         }
     }
@@ -898,7 +900,7 @@ impl App {
             Confirm::Copies(folder, list) if yes => {
                 self.dupes = None;
                 self.run_tool("dupes", move |_| {
-                    tools::Done::Text(tools::delete_copies(&folder, &list))
+                    tools::Done::Text(tools::delete_copies(&folder, &list).map_err(Into::into))
                 });
             }
             Confirm::Phone(..) if yes && self.many_phones() => {
@@ -912,7 +914,9 @@ impl App {
                 self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
                     let device = phone::AdbDevice::new(serial);
-                    tools::Done::Text(tools::delete_from_phone(&device, &folder, &list))
+                    tools::Done::Text(
+                        tools::delete_from_phone(&device, &folder, &list).map_err(Into::into),
+                    )
                 });
             }
             _ => {}

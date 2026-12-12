@@ -1,6 +1,6 @@
 //! HEIC photos to JPG, kept inside the backup.
 
-use crate::job::LOCKED;
+use crate::job::JobError;
 use crate::words::files;
 use crate::{restore, store, words};
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ const TOO_LARGE: &str = "too large";
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
 /// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
 /// the Tools page's Stop button is pressed.
-pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String> {
+pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, JobError> {
     heic_until(folder, say, &crate::job::stopped)
 }
 
@@ -32,7 +32,7 @@ fn heic_until(
     folder: &Path,
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+) -> Result<String, JobError> {
     let listing = restore::backup_listing(folder, None)?;
     // What could not be read may hold HEIC photos too.
     let left_out = listing.note().map(|n| format!(" {n}")).unwrap_or_default();
@@ -76,7 +76,9 @@ fn heic_until(
         }
         let jpg = match store::read_file(src) {
             Ok(data) => to_jpg_bytes(&data),
-            Err(e) if e.to_string() == LOCKED => return Err(LOCKED.into()),
+            Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => {
+                return Err(JobError::Locked);
+            }
             Err(e) => Err(e.to_string()),
         };
         let (jpg, kept) = match jpg {
@@ -134,7 +136,8 @@ fn heic_until(
         return Err(format!(
             "{msg} Could not save {}: {e}. The rest were not converted.",
             dst.display()
-        ));
+        )
+        .into());
     }
     msg += &left_out;
     if stop() {

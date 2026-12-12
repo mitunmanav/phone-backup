@@ -6,7 +6,7 @@ use crate::backup::{
     unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
-use crate::job::{LOCKED, Msg, stopped};
+use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, runs};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
@@ -217,7 +217,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     for b in [from, into] {
         if locked(b) {
             report(Msg::Locked(b.to_path_buf()));
-            return Err(LOCKED.into());
+            return Err(JobError::Locked.into());
         }
     }
     // Protected files must stay protected: the target's password has to cover them too.
@@ -767,7 +767,7 @@ mod tests {
             asked.set(asked.get() | matches!(m, Msg::Locked(_)))
         })
         .unwrap_err();
-        assert_eq!(err, LOCKED);
+        assert_eq!(err, JobError::Locked.to_string());
         assert!(asked.get());
         forget(&b);
     }

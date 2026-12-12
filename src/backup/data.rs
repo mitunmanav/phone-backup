@@ -4,6 +4,7 @@ use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
 use crate::disk::{Staged, safe_name};
 use crate::export::mms_tables;
+use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
@@ -83,7 +84,7 @@ pub(crate) struct Attachments {
     /// False when one could not be read from the phone or written here.
     pub(crate) all_saved: bool,
     /// Set when Stop or an unplug ended the reading.
-    pub(crate) stop: Option<&'static str>,
+    pub(crate) stop: Option<JobError>,
 }
 
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
@@ -253,7 +254,7 @@ fn save_attachments(
     mms: &str,
     dir: &Path,
     rec: &Recorder,
-    read: &dyn Fn(u64) -> Result<Vec<u8>, &'static str>,
+    read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
 ) -> Attachments {
     let mut out = Attachments {
         all_saved: true,
@@ -421,7 +422,7 @@ fn vcard_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::STOPPED;
+    use crate::job::JobError;
 
     /// Runs the read line on this computer's shell, with `content` printing half a file and
     /// then ending with `code` and no error text, as when the phone kills it.
@@ -730,12 +731,12 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |id: u64| match id {
             1 => Ok(whole(b"one")),
-            _ => Err(STOPPED),
+            _ => Err(JobError::Stopped),
         };
 
         let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
-        assert_eq!(got.stop, Some(STOPPED));
+        assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.written, [dir.join("1_a.jpg"), dir.join(PARTS)]);
         assert!(!dir.join("2_b.png").exists());
         let list = parts_list(&fs::read_to_string(dir.join(PARTS)).unwrap());

@@ -2,7 +2,7 @@
 
 use crate::backup::{rel, sha256_bytes};
 use crate::disk::{Staged, write_whole};
-use crate::job::LOCKED;
+use crate::job::JobError;
 use crate::library::HISTORY;
 use crate::password::{
     CHANGED, LOCK, LOCK_COPY, Scope, changed_since_unlock, crypt, hex, key, key_of, lock_of, locked,
@@ -44,7 +44,7 @@ pub fn is_scratch_folder(rel: &str) -> bool {
 
 /// The error for a sealed file whose backup is not unlocked.
 fn locked_error() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, LOCKED)
+    JobError::Locked.into_io(io::ErrorKind::PermissionDenied)
 }
 
 /// The backup folder holding `path`: the nearest folder above it with a password file.

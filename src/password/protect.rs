@@ -5,7 +5,7 @@
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::walk;
-use crate::job::{Cancel, LOCKED, Msg, hold_while, stopped};
+use crate::job::{Cancel, JobError, Msg, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{
@@ -113,7 +113,7 @@ fn convert(
     paused: &dyn Fn() -> bool,
 ) -> Result<Converted, String> {
     let stopped = || stopped() || stop();
-    let key = key(root).ok_or(LOCKED)?;
+    let key = key(root).ok_or(JobError::Locked)?;
     let mut out = Converted::default();
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
@@ -398,7 +398,7 @@ fn protect_paused(
 ) -> Result<String, String> {
     if locked(root) {
         report(Msg::Locked(root.to_path_buf()));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
     set_pending(root, Some(Pending::Protect))?;
@@ -421,7 +421,7 @@ fn protect_paused(
 pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if locked(root) {
         report(Msg::Locked(root.to_path_buf()));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     set_pending(root, Some(Pending::Remove))?;
     let done = convert(root, None, report, &|| false, &paused_by_button)?;
@@ -880,7 +880,7 @@ mod tests {
         forget(root);
         let asked = std::cell::Cell::new(false);
         let r = protect(root, &|m| asked.set(matches!(m, Msg::Locked(_))));
-        assert_eq!(r, Err(LOCKED.into()));
+        assert_eq!(r, Err(JobError::Locked.into()));
         assert!(asked.get());
         assert!(unprotect(root, &|_| {}).is_err());
         assert!(has_password(root));

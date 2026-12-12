@@ -350,7 +350,7 @@ impl App {
         self.export_msg = None;
         let out = folder.join(export::EXPORTS);
         let failed = out.clone();
-        let fail = |e| End::Msg(Msg::Exported(failed, Err(e)));
+        let fail = |e: String| End::Msg(Msg::Exported(failed, Err(e.into())));
         self.spawn_job(fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {

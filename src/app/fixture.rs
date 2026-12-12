@@ -431,7 +431,7 @@ impl App {
                     }]));
                 }
                 "stopped" => {
-                    self.result = Some(Err("You stopped the backup. Files copied so far are kept; press Try again to continue.".into()));
+                    self.result = Some(Err(job::JobError::Stopped.into()));
                     self.stopped_at = Some(0.62);
                     self.tiles = Some((
                         [31_400_000_000, 2_100_000_000, 0, 0, 0, 0],

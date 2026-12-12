@@ -5,10 +5,10 @@ use crate::backup::{
     rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
-use crate::job::{LOCKED, Msg, hold, stopped};
+use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of};
 use crate::password::locked;
-use crate::phone::{DISCONNECTED, Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
+use crate::phone::{Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
@@ -825,11 +825,13 @@ fn restore_files_as(
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     if !device.connected() {
-        return Err(DISCONNECTED.into());
+        return Err(JobError::Disconnected.into());
     }
     // A failed check would look like a phone without its SD card.
     let Some(volumes) = storage_names(&device.shell(STORAGES).unwrap_or_default()) else {
-        return Err(device.interrupted().unwrap_or(NO_STORAGES).into());
+        return Err(device
+            .interrupted()
+            .map_or_else(|| NO_STORAGES.into(), String::from));
     };
     let mut scan = scan_as_of(folder, Some(&volumes.join(" ")), version)?;
     let mut jobs = std::mem::take(&mut scan.jobs);
@@ -847,7 +849,7 @@ fn restore_files_as(
         && locked(&root)
     {
         report(Msg::Locked(root));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
     let cut = not_whole(backup_root(folder), &jobs)?;

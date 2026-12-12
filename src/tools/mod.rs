@@ -11,6 +11,7 @@ pub use dupes::{delete_copies, duplicates};
 pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, match_on_phone};
 pub use heic::heic_to_jpg;
 
+use crate::job::JobError;
 use crate::library;
 use std::path::PathBuf;
 
@@ -27,13 +28,13 @@ pub type OnPhone = (String, u64, String, PathBuf);
 pub enum Done {
     /// A line saying how far it is.
     Status(String),
-    Dupes(Result<Dupes, String>),
+    Dupes(Result<Dupes, JobError>),
     /// The phone checked, the backup it was checked against, its files whose backup copy
     /// matches, and how many chosen files did not.
-    Matched(String, PathBuf, Result<(Vec<OnPhone>, usize), String>),
-    Text(Result<String, String>),
+    Matched(String, PathBuf, Result<(Vec<OnPhone>, usize), JobError>),
+    Text(Result<String, JobError>),
     /// A backup read for the Read page.
-    Book(Result<crate::export::Book, String>),
+    Book(Result<crate::export::Book, JobError>),
     /// An archive unpacked into a new backup.
     Opened(Result<library::Opened, String>),
 }

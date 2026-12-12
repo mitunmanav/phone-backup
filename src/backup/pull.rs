@@ -6,7 +6,7 @@ use crate::backup::Job;
 use crate::backup::adb::parse_stat;
 use crate::backup::local::{pulling, system_time};
 use crate::disk::Staged;
-use crate::job::{Msg, STOPPED, hold};
+use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
 use crate::phone::Device;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,7 +22,7 @@ pub(crate) struct Pulled {
     /// Files tried that did not arrive, as "phone path -> path here: why".
     pub(crate) errors: Vec<String>,
     /// Set when the pull ended early: Stop, or the phone was unplugged.
-    pub(crate) stop: Option<&'static str>,
+    pub(crate) stop: Option<JobError>,
 }
 
 /// Most files in one `adb pull`, so progress moves inside a big Camera folder.
@@ -81,7 +81,7 @@ pub(crate) fn pull(
     let mut done = 0;
     let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
         if hold() {
-            out.stop = Some(STOPPED);
+            out.stop = Some(JobError::Stopped);
             return false;
         }
         report(Msg::Progress {
@@ -436,8 +436,7 @@ pub(crate) fn seal_into(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::job::STOPPED;
-    use crate::phone::DISCONNECTED;
+    use crate::job::JobError;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -450,7 +449,7 @@ pub(crate) mod tests {
         pub(crate) files: HashMap<String, Vec<u8>>,
         pub(crate) times: HashMap<String, i64>,
         pub(crate) pulls_before_stop: usize,
-        pub(crate) why: &'static str,
+        pub(crate) why: JobError,
         pub(crate) pulls: AtomicUsize,
         pub(crate) asked: Mutex<Vec<Vec<String>>>,
         /// How many times `shell` was asked.
@@ -466,7 +465,7 @@ pub(crate) mod tests {
                     .collect(),
                 times: HashMap::new(),
                 pulls_before_stop: usize::MAX,
-                why: STOPPED,
+                why: JobError::Stopped,
                 pulls: AtomicUsize::new(0),
                 asked: Mutex::new(Vec::new()),
                 shells: AtomicUsize::new(0),
@@ -543,8 +542,8 @@ pub(crate) mod tests {
             !self.gone()
         }
 
-        fn interrupted(&self) -> Option<&'static str> {
-            self.gone().then_some(self.why)
+        fn interrupted(&self) -> Option<JobError> {
+            self.gone().then(|| self.why.clone())
         }
     }
 
@@ -663,7 +662,7 @@ pub(crate) mod tests {
             true
         };
         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
-        assert_eq!(got.stop, Some(STOPPED));
+        assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.arrived.len(), 1);
         assert!(!root.join("files/D/new.jpg").exists());
         assert_eq!(
@@ -683,12 +682,12 @@ pub(crate) mod tests {
         let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "xx")).collect();
         let mut phone = FakePhone::new(&files);
         phone.pulls_before_stop = 1;
-        phone.why = DISCONNECTED;
+        phone.why = JobError::Disconnected;
         let jobs = (0..5)
             .map(|i| job(root, &names[i], &format!("files/F{i}/x.jpg"), 2))
             .collect();
         let got = pull_all(&phone, jobs, root);
-        assert_eq!(got.stop, Some(DISCONNECTED));
+        assert_eq!(got.stop, Some(JobError::Disconnected));
         assert_eq!(phone.pulls.load(Ordering::Relaxed), 2);
     }
 

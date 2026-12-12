@@ -5,6 +5,7 @@ use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
 use super::time::{utc, when};
+use crate::job::JobError;
 use crate::library;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -37,9 +38,9 @@ pub struct Book {
 
 /// Reads a backup's messages, contacts, calls and calendar for the Read page, as the backup was
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
-pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
+pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> {
     let version = version.map(|name| library::as_of(root, name)).transpose()?;
-    let read = |name: &str| -> Result<String, String> {
+    let read = |name: &str| -> Result<String, JobError> {
         let Some(path) = library::file_in(root, version.as_ref(), &format!("data/{name}")) else {
             return Ok(String::new());
         };

@@ -9,9 +9,9 @@ mod setup;
 mod wifi;
 
 pub use adb::{
-    DISCONNECTED, LINE, STALLED_PHONE, STORAGES, adb, adb_installed, adb_path, batches, connected,
-    each, forget_stalled, interrupted, logged, phone_id, run, sh_quote, shell, shell_each,
-    step_lines, stop_server, storage_names,
+    LINE, STORAGES, adb, adb_installed, adb_path, batches, connected, each, forget_stalled,
+    interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,
+    storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{Awake, awake_left_on, awake_marked, awake_marks, mark_of, stay_awake};

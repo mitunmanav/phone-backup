@@ -15,10 +15,10 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
-use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
+use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
-use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
+use crate::phone::{TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
 use crate::words::{count, size};
 use bytes::Bytes;
@@ -106,7 +106,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     let cannot = |what: &str, e: std::io::Error| {
         format!(
@@ -196,7 +196,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     };
     walked?;
     if stopped() {
-        return Err(STOPPED.into());
+        return Err(JobError::Stopped.into());
     }
     // Only for the run's record: sums that cannot be read note nothing as gone.
     let sums = read_sums(&root);
@@ -339,7 +339,7 @@ async fn put_tag(device: &MtpDevice, id: &str) -> bool {
 async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
     let failed = |e: mtp_rs::Error| {
         if lost(&e) {
-            DISCONNECTED.to_string()
+            JobError::Disconnected.to_string()
         } else {
             phone(e)
         }
@@ -401,7 +401,7 @@ async fn walk(
     let mut seen = HashSet::new();
     let storages = device.storages().await.map_err(|e| {
         if lost(&e) {
-            DISCONNECTED.to_string()
+            JobError::Disconnected.to_string()
         } else {
             phone(e)
         }
@@ -425,7 +425,7 @@ async fn walk(
         let mut stack: Vec<(Option<ObjectHandle>, String)> = vec![(None, String::new())];
         while let Some((parent, rel)) = stack.pop() {
             if hold() {
-                return Err(STOPPED.into());
+                return Err(JobError::Stopped.into());
             }
             // Total is unknown until the walk ends, so progress reports 0 for it.
             report(Msg::Progress {
@@ -443,7 +443,7 @@ async fn walk(
                     }
                     c.objects
                 }
-                Err(e) if lost(&e) => return Err(DISCONNECTED.into()),
+                Err(e) if lost(&e) => return Err(JobError::Disconnected.into()),
                 Err(e) => {
                     w.errors.push(format!("{top}/{rel}: {e}"));
                     continue;
@@ -539,7 +539,7 @@ async fn walk(
                 let same_as = same.and_then(|_| backup_sum(&local));
                 // Pause waits between files, never inside a download.
                 if hold() {
-                    return Err(STOPPED.into());
+                    return Err(JobError::Stopped.into());
                 }
                 if let Err(e) = crate::disk::no_link_to_write(root, &local) {
                     w.errors.push(format!("{}: {e}", local.display()));
@@ -567,8 +567,8 @@ async fn walk(
                         }
                         w.copied.push(local);
                     }
-                    Err(Fail::Lost) => return Err(DISCONNECTED.into()),
-                    Err(Fail::Stopped) => return Err(STOPPED.into()),
+                    Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
+                    Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
                     Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", local.display())),
                 }
             }

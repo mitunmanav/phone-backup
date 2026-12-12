@@ -8,7 +8,7 @@ use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
 use crate::disk::{
     self, STAGING_PREFIX, Staged, free_on, is_staging, process_alive, safe_name, walk,
 };
-use crate::job::{LOCKED, Msg};
+use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
 use crate::password::{
     LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect_until, relist,
@@ -202,7 +202,7 @@ pub fn save_archive(
     password: Option<&str>,
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+) -> Result<String, JobError> {
     let lock = lock_of(root)?;
     if lock.as_ref().is_some_and(|l| l.pending.is_some()) {
         return Err(
@@ -214,7 +214,7 @@ pub fn save_archive(
         return Err("This backup has a password, so its archive needs one too.".into());
     }
     let key = match &lock {
-        Some(_) => Some(key(root).ok_or(LOCKED)?),
+        Some(_) => Some(key(root).ok_or(JobError::Locked)?),
         None => None,
     };
     let list = archive_files(root, lock.is_some())?;
@@ -255,7 +255,7 @@ pub fn save_archive(
             (true, Some(k)) => {
                 crypt::Opener::new(k, r).and_then(|o| copy_until_stopped(o, &mut w, stop))
             }
-            (true, None) => Err(io::Error::other(LOCKED)),
+            (true, None) => Err(JobError::Locked.into_io(io::ErrorKind::PermissionDenied)),
             (false, _) => copy_until_stopped(r, &mut w, stop),
         };
         if stop() {
@@ -1196,7 +1196,7 @@ mod tests {
 
         let err = save_archive(root.path(), &zip, Some("pw"), &|_| {}, &|| false).unwrap_err();
 
-        assert!(err.contains("not finished"), "{err}");
+        assert!(err.to_string().contains("not finished"), "{err}");
         assert!(!zip.exists());
         forget(root.path());
     }

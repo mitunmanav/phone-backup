@@ -17,7 +17,7 @@ pub(crate) use calendar::duration_ms;
 pub(crate) use photos::sort_photos_for_test;
 pub(crate) use text::{EVENT_KEYS, mms_tables, number_key};
 
-use crate::job::{LOCKED, Msg};
+use crate::job::{JobError, Msg};
 use crate::words::files;
 use crate::{disk, job, password, store};
 use format::{
@@ -45,20 +45,18 @@ const KINDS: [(&str, &[&str]); 4] = [
 
 /// Writes every export the backup has data for into `<root>/exports` and says what was made.
 /// Stops when the Stop button is pressed.
-pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
+pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, JobError> {
     export_until(root, report, &job::stopped)
 }
 
 /// A data file of a backup as text, sealed or not. None when the backup does not have it;
-/// [`LOCKED`] when it is sealed and the password was not entered this session.
-pub(crate) fn read_data(path: &Path) -> Result<Option<String>, String> {
+/// [`JobError::Locked`] when it is sealed and the password was not entered this session.
+pub(crate) fn read_data(path: &Path) -> Result<Option<String>, JobError> {
     match store::read_file(path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && e.to_string() == LOCKED => {
-            Err(LOCKED.into())
-        }
-        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+        Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => Err(JobError::Locked),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display()).into()),
     }
 }
 
@@ -70,17 +68,17 @@ fn export_until(
     root: &Path,
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+) -> Result<String, JobError> {
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
     // Everything is read first: a locked backup stops here, before any file changes.
     let data = |name: &str| read_data(&root.join("data").join(name));
-    let mut problems = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     let mut unread = |name: &str| match data(name) {
         Ok(text) => Ok(Some(text.unwrap_or_default())),
-        Err(e) if e == LOCKED => Err(e),
+        Err(JobError::Locked) => Err(JobError::Locked),
         Err(e) => {
-            problems.push(e);
+            problems.push(e.into());
             Ok(None)
         }
     };
@@ -197,14 +195,15 @@ fn export_until(
         return Err(format!(
             "You stopped the export. {} sorted so far are in the exports folder.",
             files(photos.sorted)
-        ));
+        )
+        .into());
     }
     if photos.sorted > 0 {
         made.push("photos and videos");
     }
     problems.extend(photos.problem());
     problems.extend(photos.unread);
-    said(root, &out, &made, &problems)
+    Ok(said(root, &out, &made, &problems)?)
 }
 
 /// The three message exports of messages sorted by conversation; none without messages.
@@ -283,7 +282,11 @@ mod tests {
 
         let said = export_until(root.path(), &|_| {}, &|| true);
 
-        assert!(said.unwrap_err().starts_with("You stopped the export."));
+        assert!(
+            said.unwrap_err()
+                .to_string()
+                .starts_with("You stopped the export.")
+        );
         assert!(!root.path().join(EXPORTS).join("photos").exists());
     }
 
