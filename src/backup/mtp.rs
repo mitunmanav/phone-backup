@@ -833,8 +833,20 @@ fn phone_time_seconds(
 }
 
 fn local_phone_time_seconds(modified: Option<&mtp_rs::mtp::DateTime>) -> Option<i64> {
-    let local = phone_time_seconds(modified, mtp_rs::mtp::UtcOffset::UTC)?;
-    utc_of_local(local, pc_utc_offset_minutes_at)
+    phone_moment(modified, pc_utc_offset_minutes_at)
+}
+
+/// The moment of a phone's file time. A time that carries its own offset from UTC is already a
+/// moment; one with none is the clock time where this computer is, `offset_at` giving its offset.
+fn phone_moment(
+    modified: Option<&mtp_rs::mtp::DateTime>,
+    offset_at: impl Fn(i64) -> Option<i16>,
+) -> Option<i64> {
+    let at = phone_time_seconds(modified, mtp_rs::mtp::UtcOffset::UTC)?;
+    if modified?.offset.is_some() {
+        return Some(at);
+    }
+    utc_of_local(at, offset_at)
 }
 
 /// The moment of the clock time `local` (written as if it were UTC), with `offset_at` giving
@@ -932,6 +944,23 @@ mod tests {
             utc_of_local(SPRING + 100 * hour, europe),
             Some(SPRING + 98 * hour)
         );
+    }
+
+    #[test]
+    fn a_phone_time_with_its_own_offset_is_not_shifted_again() {
+        use mtp_rs::mtp::{DateTime, UtcOffset};
+        let at = |hour, offset: Option<i16>| {
+            let mut t = DateTime::new(2026, 6, 15, hour, 0, 0).unwrap();
+            t.offset = offset.map(|m| UtcOffset::from_minutes(m).unwrap());
+            t
+        };
+        // 12:00 in central Europe in summer is 10:00 UTC, whatever this computer's offset.
+        let moment = at(10, Some(0)).to_unix_seconds_with_fallback(UtcOffset::UTC);
+
+        assert_eq!(phone_moment(Some(&at(12, Some(120))), europe), moment);
+        assert_eq!(phone_moment(Some(&at(10, Some(0))), europe), moment);
+        // With no offset it is the clock time here: 12:00 in summer.
+        assert_eq!(phone_moment(Some(&at(12, None)), europe), moment);
     }
 
     const PHONE_TIME: i64 = 1_600_000_000;
