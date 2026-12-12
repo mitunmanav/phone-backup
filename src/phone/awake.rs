@@ -113,12 +113,8 @@ pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Awake<'a>>
         Some(before) => before,
         None => {
             let text = now.map_or("null".into(), |v| v.to_string());
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "waits for the crash-safe writer (plan P6): a mark cut short reads as no mark"
-            )]
             fs::create_dir_all(marks)
-                .and_then(|_| fs::write(&mark, text))
+                .and_then(|_| crate::disk::write_whole(&mark, text.as_bytes()))
                 .ok()?;
             now
         }
@@ -164,6 +160,81 @@ mod tests {
             assert_eq!(name(device), format!("{device}_").as_str());
         }
         assert_eq!(name(""), "_");
+    }
+
+    /// A phone that keeps the setting in memory and lists the shell lines it ran.
+    struct Settings {
+        value: std::sync::Mutex<Option<u8>>,
+        ran: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Device for Settings {
+        fn serial(&self) -> &str {
+            "R58M123"
+        }
+        fn id(&self) -> String {
+            "R58M123".into()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.ran.lock().unwrap().push(line.into());
+            let mut value = self.value.lock().unwrap();
+            if let Some(v) = line.strip_prefix(&format!("settings put {SETTING} ")) {
+                *value = v.parse().ok();
+            } else if line == format!("settings delete {SETTING}") {
+                *value = None;
+            }
+            Ok(value.map_or("null".into(), |v| v.to_string()))
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_saved_whole_changes_nothing() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings {
+            value: Some(2).into(),
+            ran: Vec::new().into(),
+        };
+        for step in [
+            crate::disk::WriteStep::Reserve,
+            crate::disk::WriteStep::Write,
+            crate::disk::WriteStep::Sync,
+            crate::disk::WriteStep::Rename,
+        ] {
+            crate::disk::fail_writes_at(Some(step));
+            let awake = stay_awake(&phone, marks.path());
+            crate::disk::fail_writes_at(None);
+
+            assert!(awake.is_none(), "{step:?}");
+            assert!(!awake_marked(marks.path()), "{step:?}");
+            assert_eq!(*phone.value.lock().unwrap(), Some(2), "{step:?}");
+        }
+        assert!(
+            phone
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| l.starts_with("settings get"))
+        );
+
+        let awake = stay_awake(&phone, marks.path()).unwrap();
+        assert_eq!(*phone.value.lock().unwrap(), Some(2 | EVERY_CHARGER));
+        drop(awake);
+        assert_eq!(*phone.value.lock().unwrap(), Some(2));
+        assert!(!awake_marked(marks.path()));
     }
 
     #[test]

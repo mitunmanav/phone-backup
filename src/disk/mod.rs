@@ -13,6 +13,8 @@ pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,
     rename_patiently, reserve, stale_staging_note, write_streamed, write_whole,
 };
+#[cfg(test)]
+pub(crate) use staging::{Step as WriteStep, fail_at as fail_writes_at};
 pub use walk::{Found, Walk, walk};
 
 use std::fs;
