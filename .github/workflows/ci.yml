@@ -194,6 +194,50 @@ jobs:
       - name: Run library and scenario tests
         run: cargo test --locked --no-fail-fast --lib --test it
 
+  # Every commit is the owner's own: authored by them, with no co-author or tool line. Checks
+  # the commits this push or pull request adds; main's older history is left as it is.
+  commits:
+    name: Commit authors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, so the commits before this push can be found.
+          fetch-depth: 0
+
+      - name: Check each new commit's author and message
+        env:
+          OWNER: "Mitun Manav <238927830+mitunmanav@users.noreply.github.com>"
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$HEAD_SHA" ]; then
+            range="$BASE_SHA..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$AFTER"
+          else
+            # A new branch, or a push that replaced history: everything not on main.
+            range="origin/main..$AFTER"
+          fi
+          bad=0
+          for c in $(git rev-list "$range"); do
+            author="$(git log -1 --format='%an <%ae>' "$c")"
+            if [ "$author" != "$OWNER" ]; then
+              echo "::error::Commit $c is by $author, not $OWNER."
+              bad=1
+            fi
+            if git log -1 --format=%B "$c" | grep -iqE '^co-authored-by:|noreply@anthropic\.com|generated (with|by) .*claude'; then
+              echo "::error::Commit $c names a co-author or a tool in its message."
+              bad=1
+            fi
+          done
+          echo "Checked $(git rev-list --count "$range") commits in $range."
+          exit "$bad"
+
   # Fails when a crate in Cargo.lock has a published security advisory (RustSec database). An
   # exception goes in .cargo/audit.toml, with the reason beside it.
   audit:
