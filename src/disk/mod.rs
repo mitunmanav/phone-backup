@@ -21,6 +21,12 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
 
+/// Gives the file at `from` a second name `to` (a hard link), never over a file already
+/// named `to`. Fails on a drive without hard links (exFAT, FAT32); callers fall back to a copy.
+pub fn link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)
+}
+
 /// Bytes the current user may still write on the drive holding `path`.
 #[cfg(windows)]
 pub fn free_space(path: &Path) -> Option<u64> {

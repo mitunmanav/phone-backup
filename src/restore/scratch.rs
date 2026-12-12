@@ -66,19 +66,9 @@ impl Scratch {
         if is_sealed(local) {
             copy_plain(local, &copy, None)?;
         } else {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a scratch copy that nothing reads if the copy is cut off: the error ends this item"
-            )]
-            fs::copy(local, &copy)?;
-            // The copy keeps a read-only mark, and could not then take its time below.
-            let mut perms = fs::metadata(&copy)?.permissions();
-            if cfg!(windows) && perms.readonly() {
-                // Windows only: this clears the read-only mark, it opens nothing to others.
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                fs::set_permissions(&copy, perms)?;
-            }
+            // A new file, written whole: it never takes the original's read-only mark, so it can
+            // take its time below.
+            crate::disk::copy_whole(local, &copy)?;
         }
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);

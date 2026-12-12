@@ -4,7 +4,7 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use crate::backup::{inside, load_sums, rel, sha256};
-use crate::disk::{Staged, no_link_below, walk, write_whole};
+use crate::disk::{Staged, copy_whole, link, no_link_below, rename_patiently, walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
 use crate::store::{plain_path, protects, stored};
@@ -487,11 +487,7 @@ pub fn rename_in_runs(
         }
         if run != before {
             if run.damaged {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "keeps a damaged list aside before it is saved again; a cut copy leaves the original in place"
-                )]
-                fs::copy(dir.join(RUN), dir.join(DAMAGED_RUN)).map_err(|e| {
+                copy_whole(&dir.join(RUN), &dir.join(DAMAGED_RUN)).map_err(|e| {
                     format!(
                         "Cannot keep {HISTORY}/{}/{RUN} aside before saving it again: {e}",
                         run.name
@@ -614,12 +610,8 @@ impl Recorder {
     /// rename fails or the app ends first. History gets a second name for the same file (a
     /// hard link, instant); a drive without hard links (exFAT, FAT32) gets a full copy.
     /// Fails when it cannot be kept; then it must not be replaced.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "history's second name for a file is a hard link; keep_old_with falls back to a copy on drives without them"
-    )]
     pub(crate) fn keep_old(&self, path: &Path) -> std::io::Result<()> {
-        self.keep_old_with(path, |from, to| fs::hard_link(from, to))
+        self.keep_old_with(path, link)
     }
 
     /// `keep_old`, with `link` making the second name.
@@ -651,11 +643,8 @@ impl Recorder {
             };
         };
         self.log_replaced(&kept);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "moves the replaced copy into history inside the same backup folder, where a rename is all or nothing"
-        )]
-        fs::rename(path, &to)?;
+        // Inside the same backup folder, where a rename is all or nothing.
+        rename_patiently(path, &to)?;
         self.note_replaced(kept);
         Ok(())
     }
@@ -672,11 +661,7 @@ impl Recorder {
         // renaming one name of a file over another does nothing on Linux and macOS, so both
         // would stay. With `path` gone first, the kept copy moves back on every system.
         let _ = fs::remove_file(path);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "moves the kept copy back from history inside the same backup folder"
-        )]
-        fs::rename(self.dir.join(&key), path)?;
+        rename_patiently(&self.dir.join(&key), path)?;
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
         // Saved now, so a record saved earlier never names a copy that is no longer there.

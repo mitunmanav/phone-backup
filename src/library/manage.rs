@@ -43,8 +43,8 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     if new.exists() && !itself {
         return Err("A folder with that name is already there.".into());
     }
-    #[expect(clippy::disallowed_methods, reason = "renames the backup folder the user named; a folder rename is all or nothing")]
-    fs::rename(path, &new).map_err(|e| {
+    // A folder rename is all or nothing.
+    crate::disk::rename_patiently(path, &new).map_err(|e| {
         format!("Windows could not rename it: {e}. Close any window showing files from it and try again.")
     })?;
     Ok(new)

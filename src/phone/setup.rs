@@ -275,12 +275,9 @@ fn install_adb(
         ));
     }
     // A virus scanner may hold the new files for a moment while it looks at them.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "moves the unpacked adb folder into a free name on the same drive: a folder rename is all or nothing"
-    )]
+    // On the same drive, a folder rename is all or nothing.
     let moved = retried(5, Duration::from_millis(500), || {
-        fs::rename(&unpacked, &target)
+        crate::disk::rename_patiently(&unpacked, &target)
     });
     moved.map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
 }
