@@ -115,7 +115,7 @@ Batch 11, file checks:
   A phone without `sha256sum` is checked by size only, and the result says so.
 
 Both restore settings apply to Transfer too. All three are saved with the other settings.
-Real-phone steps for batch 11 are 65 to 71 in [PHONE-CHECKLIST.md](PHONE-CHECKLIST.md).
+Real-phone steps for batch 11 are 67 to 73 in [PHONE-CHECKLIST.md](PHONE-CHECKLIST.md).
 
 ## Checked on this branch
 

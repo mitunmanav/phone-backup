@@ -18,15 +18,15 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 | 3 | 9, 12 | File transfer backups work twice, and photos keep their dates |
 | 4 | 11 | Unplugging during a File transfer backup leaves no half files |
 | 5 | 31 | An SD card backed up in File transfer mode goes back to the card |
-| 6 | 65 | Check file contents finds a file changed in place |
+| 6 | 67 | Check file contents finds a file changed in place |
 | 7 | 24 | Contacts, calls and calendar restore, once |
 | 8 | 25, 26, 27 | Messages restore, a picture message arriving meanwhile is not lost, and a half-added one is removed |
 | 9 | 32 | Apps restore, and one already installed is left alone |
 | 10 | 35 | A restore cut by an unplug finishes next time, with nothing doubled |
-| 11 | 69, 74 | Restored files match their backup, and Gallery shows them on their old dates |
-| 12 | 48, 52 | A locked backup restores, and Lock turns on and off |
-| 13 | 75 | Transfer and Tools show the Beta tag and the Report a problem link |
-| 14 | 73 | The Store version backs up over USB and leaves no adb.exe running |
+| 11 | 71, 76 | Restored files match their backup, and Gallery shows them on their old dates |
+| 12 | 50, 54 | A locked backup restores, and Lock turns on and off |
+| 13 | 77 | Transfer and Tools show the Beta tag and the Report a problem link |
+| 14 | 75 | The Store version backs up over USB and leaves no adb.exe running |
 
 ## Setting up
 
@@ -51,6 +51,26 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
    On Linux or macOS: `PB_E2E_SERIAL=emulator-5554 cargo phone`. They run one at a time and
    touch only `/sdcard/E2E`, a test contact, call and event, and the helper app. Look for: every
    test passes. A real phone works too: use its serial from `adb devices`.
+
+   The steps below name the tests that go with them. These have no step of their own:
+
+   | Test | What it shows |
+   |---|---|
+   | `backs_up_and_restores_the_seeded_files` | The seeded phone backs up with no errors, and its files go back |
+   | `stop_and_unplug_leave_no_half_files_and_a_phone_is_listed_once` | Stop and an unplug leave no half files; one phone on USB and Wi-Fi is listed once |
+   | `history_keeps_every_version` | Three backups with a file changed between them keep each copy, and the first comes back |
+   | `a_password_protected_backup_stays_sealed` | A backup locked for everything stays sealed, passes Verify, restores, and opens when the password goes |
+   | `stop_in_the_data_step_keeps_the_old_data` | Stop while contacts, calls and messages are saved keeps the last full copy |
+   | `both_modes_back_a_phone_up_into_one_folder` | USB debugging and File transfer backups of one phone go into one folder |
+   | `a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so` | A File transfer backup saves the phone's ID on the phone and says so |
+   | `personal_restore_adds_nothing_twice` | Contacts, calls and an event restore once; a second restore adds nothing |
+   | `phone_to_phone_moves_only_this_run` | Phone to phone sends only this run's files, after a safety backup of the other phone |
+   | `frees_space_without_deleting_changed_files` | Free up space keeps a phone file that differs from its backup copy |
+   | `helper_session_keeps_its_safety_rules` | The helper checks its token, serves one connection, closes a silent one and leaves when done |
+   | `helper_contacts_match_the_old_method` | The helper reads the same contacts as the older shell method |
+   | `helper_calls_match_the_old_method` | The helper reads the same calls as the older shell method |
+   | `helper_calendar_matches_the_old_method` | The helper reads the same calendar as the older shell method |
+   | `helper_messages_lose_nothing` | The helper sees the seeded messages, and the backup keeps one Android hides from it |
 
 ## Backup
 
@@ -179,160 +199,160 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 
 ## Tools and exports
 
-41. Free up space on Android 6 or older. Look for: a phone that cannot make checksums (no
+43. Free up space on Android 6 or older. Look for: a phone that cannot make checksums (no
     `sha256sum`) gets "This phone cannot make checksums" and nothing is deleted; one that can
     is sent long file lists in lines it accepts, and the chosen files are deleted.
-42. Free up space, and change one chosen file on the phone between the check and the delete.
+44. Free up space, and change one chosen file on the phone between the check and the delete.
     Look for: that file stays on the phone and the result says so.
-43. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
+45. Free up space on a folder while the camera saves new photos into it. Look for: no new photo
     is deleted, and no `.phone-backup-del-` file is left in the folder unless the result names it.
     `cargo phone` checks one file replaced at that moment
     (`free_up_space_keeps_a_file_replaced_just_before_its_delete`).
-44. Unplug the phone while Free up space deletes. Look for: the result says the phone was
+46. Unplug the phone while Free up space deletes. Look for: the result says the phone was
     disconnected and to choose the files again, and no `.phone-backup-del-` file is left.
-45. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
+47. On a slow phone, Free up space with a video over 20 GB chosen, then back up a folder of
     a million small files. Look for: both run to their end even when the phone prints nothing
     for more than five minutes, and neither says the phone stopped answering.
-46. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
-47. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
+48. HEIC to JPG on real HEIC photos. Look for: the JPGs keep their Exif date and orientation.
+49. Install scrcpy so it is on PATH, then open the Tools page. Look for: the Phone tool that
     shows and controls the phone finds it.
 
 ## Passwords and saved backups
 
-48. Turn a password on, then off, for a backup with read-only files. Look for: every file is
+50. Turn a password on, then off, for a backup with read-only files. Look for: every file is
     sealed, then plain again, and Verify passes both times.
-49. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
-50. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
+51. Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
+52. Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
-51. On Windows, choose Lock on a backup with "Everything" protected, open one of its photos
+53. On Windows, choose Lock on a backup with "Everything" protected, open one of its photos
     from the Read page in another program, then end the app with Task Manager and start it
     again. Look for: the Lock dialog says an opened protected file is an unprotected copy in
     Windows' temporary folder until Phone Backup closes; after the restart, no
     `phone-backup-open-` folder is left in `%TEMP%`.
-52. On a backup with a password, choose Lock, then Change password. Look for: the dialog says a
+54. On a backup with a password, choose Lock, then Change password. Look for: the dialog says a
     copy made earlier still opens with the old password, and that if someone may know it,
     removing the password and setting a new one makes a new key.
 
 ## Window
 
-53. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
+55. Close the window during a zip, a HEIC conversion and a duplicate search. Look for: the app
     asks first, and "Close anyway" closes it.
-54. End the app with Task Manager during a restore, then start it again. Look for: temporary
+56. End the app with Task Manager during a restore, then start it again. Look for: temporary
     copies from the crashed run are cleaned up.
-55. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
+57. Start Phone Backup twice, then end the first with Task Manager and start it again. Look for:
     the second start says Phone Backup is already open and no second window appears; after
     Task Manager ends the first, the app starts normally.
-56. During a restore of messages, once the phone has made Phone Backup Helper its messages
+58. During a restore of messages, once the phone has made Phone Backup Helper its messages
     app, close the window and choose "Close anyway" when it offers. Look for: the dialog says
     to choose the messages app again in Settings, under Default apps.
-57. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
+59. Run a long tool with the PC set to sleep after one minute. Look for: the PC stays awake
     until the tool ends.
-58. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
-59. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
+60. Pair over Wi-Fi with a late answer, and with an IPv6 address. Look for: the phone appears.
+61. Connect two phones, one failing (unauthorized or unplugged mid-backup). Look for: the other
     phone's backup still finishes, and the failing one is named.
-60. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
-61. Open a big video from a locked backup on the Read page. Look for: the password is asked
+62. Press Stop during a backup, wait 30 seconds. Look for: the sizes are read again.
+63. Open a big video from a locked backup on the Read page. Look for: the password is asked
     for, and the video opens.
-62. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
+64. Back up to a very long folder path and to a network (UNC) folder. Look for: both work, or
     the app says why not.
-63. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
-64. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
+65. Run diagnostics while adb hangs. Look for: diagnostics end with what they could read.
+66. Export, or run a tool, on a backup that is locked. Look for: the unlock dialog appears,
     and the job runs once the password is entered.
 
 ## File checks (version 2, batch 11)
 
-65. Back up the seeded phone, then change one file in place without changing its size or date:
+67. Back up the seeded phone, then change one file in place without changing its size or date:
     `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
     (it turns `c2` into `X2`). Back up again with Check file
     contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
     copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
     off again and close and reopen the app: the setting stays off.
-66. Do step 65 again in File transfer mode (USB debugging off). Look for: with Check file
+68. Do step 67 again in File transfer mode (USB debugging off). Look for: with Check file
     contents on, the backup takes about as long as reading every file, copies only the changed
     file, and the history gets no copies of unchanged files.
-67. Send a photo in WhatsApp, delete a photo in the Gallery (so it sits in the phone's trash),
+69. Send a photo in WhatsApp, delete a photo in the Gallery (so it sits in the phone's trash),
     then back up. Look for: the backup holds `WhatsApp Images/Sent/...` and the `.trashed-`
     file; thumbnails and `.cache` folders are still left out.
-68. Back up, then on the PC change the bytes of one backed-up photo, same size (open it in a
+70. Back up, then on the PC change the bytes of one backed-up photo, same size (open it in a
     hex editor, change one byte), and restore to a phone without it. Look for: that photo is not
     put back, and the result says 1 file changed on this computer since the backup and to run
     Verify; every other file is copied. Untick Check files before restoring and restore again:
     the changed photo now goes back.
-69. With `cargo phone`, run `restored_files_match_their_backup_hash`. Then restore a backup of
+71. With `cargo phone`, run `restored_files_match_their_backup_hash`. Then restore a backup of
     a few GB to a real phone with both restore checks on, and again with both off. Look for:
     the test passes; both restores copy every file; the result never says "checked by size
     only" on Android 7 or later; note how much slower the checked restore is.
-70. Restore to an Android 6 or older phone or emulator. Look for: the restore works, and if the
+72. Restore to an Android 6 or older phone or emulator. Look for: the restore works, and if the
     phone has no `sha256sum` the result says the copies were checked by size only.
-71. Untick both restore checks, close and reopen the app. Look for: both stay unticked, and a
+73. Untick both restore checks, close and reopen the app. Look for: both stay unticked, and a
     phone move (Transfer) also skips both checks.
 
 ## Tools folder
 
-72. Copy the GitHub exe into a folder it cannot change, such as `C:\Program Files\PhoneBackupTest`
+74. Copy the GitHub exe into a folder it cannot change, such as `C:\Program Files\PhoneBackupTest`
     (copy it there as administrator), and start it as yourself. Look for: Get adb works and adb
     lands in `%LOCALAPPDATA%\Phone Backup\tools`; a USB backup works.
-73. Store version: start a USB backup, close the app, check Task Manager: no adb.exe left running.
+75. Store version: start a USB backup, close the app, check Task Manager: no adb.exe left running.
 
 ## Release 2.0.0
 
-74. Back up a phone with photos taken on earlier days, then restore them to a phone that does
+76. Back up a phone with photos taken on earlier days, then restore them to a phone that does
     not have them (or delete them from the phone first). Look for: Gallery shows each restored
     photo on the day it was taken, not on the day of the restore.
-75. Open Transfer, then Tools, in a wide and in a narrow window, light and dark. Look for: a
+77. Open Transfer, then Tools, in a wide and in a narrow window, light and dark. Look for: a
     small Beta tag after both names in the page list, the line "Beta: works in our tests, tried
     on fewer phones so far." under both page headings, and "Report a problem" opening the bug
     form, which asks Which part?. Back up, Restore and Settings show no tag.
 
 ## Release 2.1.0
 
-76. Keeping the phone awake: in Developer options, note "Stay awake" (off), and set the screen
+78. Keeping the phone awake: in Developer options, note "Stay awake" (off), and set the screen
     to sleep after 15 seconds. Back up over USB for a few minutes without touching the phone.
     Look for: the screen stays on during the backup, "Stay awake" is on while it runs and off
     again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
     in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
     transfer (both phones stay on).
-77. Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
+79. Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
     the phone's top folders are listed (no sizes) within a second or two, with "Files not in a
     folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
     DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
     the list too.
-78. Sounds on time: in Settings, click each sound in turn, quickly. Look for: each starts the
+80. Sounds on time: in Settings, click each sound in turn, quickly. Look for: each starts the
     moment it is clicked and cuts off the one before. Run a short backup with the window
     minimized. Look for: the sound plays as the job ends, not seconds later.
-79. Restore picker: on Restore, choose a backup with a few thousand photos and open "Choose
+81. Restore picker: on Restore, choose a backup with a few thousand photos and open "Choose
     files". Look for: folders on the left with counts, pictures on the right, scrolling stays
     smooth. Click a photo's ⤢ button: it opens large; Esc goes back to the grid, a second Esc closes the
     picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
     are left out.
-80. Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
+82. Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
     files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
     the result's limits line says 2 picked files. Open the picker again and Select all, Done:
     the backup is by type and folder again.
-81. Transfer cable: run a transfer. Look for: the cable is coiled before it starts, straightens
+83. Transfer cable: run a transfer. Look for: the cable is coiled before it starts, straightens
     from the top as the percent rises, and coils again when the next one starts. With Windows
     "Animation effects" off, it stays coiled.
-82. Theme pictures: open Settings, Look. Look for: Light shows a copper sun, Dark a copper moon,
+84. Theme pictures: open Settings, Look. Look for: Light shows a copper sun, Dark a copper moon,
     each with "Aa", in that theme's colours; Follow Windows shows the sun and the moon split by
     a slanted line. The chosen one has a copper edge and a tick. Click each: the app changes
     theme and the tick moves. Under Dark, move Darkness: the Dark picture's background follows.
-83. Picker fills the window: on Restore, open "Choose files". Look for: the picker covers the
+85. Picker fills the window: on Restore, open "Choose files". Look for: the picker covers the
     whole window, with the title, Select all, Select none, the count and Done in one bar at the
     top, and more rows of pictures than before. Make the window as narrow as it goes. Look for:
     Select all and Select none move under the title, and the folders become a drop-down above
     the pictures.
-84. Click to tick: in the picker, click the middle of a photo. Look for: it unticks, and a
+86. Click to tick: in the picker, click the middle of a photo. Look for: it unticks, and a
     second click ticks it again; the count changes each time. Each photo has a round ⤢ button
     in its bottom-right corner that turns copper when pointed at. Click it: the photo opens
     large, and its tick did not change.
-85. Large photo: open a photo's ⤢. Look for: it fills the window under a bar with "Back to the
+87. Large photo: open a photo's ⤢. Look for: it fills the window under a bar with "Back to the
     files" and its tick. Round arrows on each side, and the Left and Right keys, step to the
     photo before and after, skipping files that are not photos; there is no arrow past the
     first or last. Untick it there: the grid shows it unticked. Esc goes back to the grid. Open
     a HEIC photo from an iPhone or a Samsung: it says it cannot be shown here, with "Open in
     Photos", which opens it in Windows' Photos app. On a password-protected backup, Open in
     Photos still works.
-86. Play: in the Restore picker, click a video's ⤢ and a song's ▶. Look for: each opens in
+88. Play: in the Restore picker, click a video's ⤢ and a song's ▶. Look for: each opens in
     Windows' own player (Media Player or Films & TV); PDFs and other files have no button. On a
     password-protected backup they play too. Close the picker: the copies made to play them
     are gone from the temporary folder (%TEMP%\phone-backup-open-…), or go when the app closes
@@ -341,66 +361,66 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     video plays. Click a photo's ⤢: it copies, then shows large. Start a long video, click
     Cancel: the bar goes and nothing opens. Start one and pull the cable: it says the phone did
     not send the file.
-87. Video previews: on Restore, open "Choose files" on a backup with videos. Look for: each
+89. Video previews: on Restore, open "Choose files" on a backup with videos. Look for: each
     video's tile shows a picture from the video, the same as File Explorer shows for it, a
     moment after its photos. Videos in a password-protected backup, and videos in "Pick single
     files…", still show "MP4".
-88. Many at once: in the picker, Select none. Click the third photo, then Shift+click the
+90. Many at once: in the picker, Select none. Click the third photo, then Shift+click the
     tenth. Look for: the third to the tenth are ticked, and the count says 8. Click the twelfth
     to untick it, then Shift+click the fifteenth: the twelfth to the fifteenth are unticked,
     as the twelfth is. Press Ctrl+A: every file shown is ticked. Select none, then press
     on a photo and drag across a row and down: each tile passed is ticked. Press on a ticked
     photo and drag: each tile passed is unticked. Pick a folder on the left: Ctrl+A ticks only
     that folder's files.
-89. Sort: in the picker, open "Sort: Name". Look for: Name, Newest first, Largest first and
+91. Sort: in the picker, open "Sort: Name". Look for: Name, Newest first, Largest first and
     Type. Pick each: the files reorder at once, Newest first puts the latest photo first, and
     Largest first puts videos before photos. Pick a folder: it keeps the order chosen. In
     "Pick single files…", Newest first is not offered: the phone's files have no dates there.
-90. App list after an app update: with USB debugging on, update an app that has split
+92. App list after an app update: with USB debugging on, update an app that has split
     installers (most Play Store apps), then back up with Apps ticked. Look for: the report has
     no line "The phone did not list every installer file of …", and the app's folder under
     apps holds the new pieces only, with a pieces.txt that names each of them.
-91. Check file contents: back up with "Check file contents" ticked, then again with nothing
+93. Check file contents: back up with "Check file contents" ticked, then again with nothing
     changed on the phone. Look for: the second run copies nothing. Over File transfer mode the
     same holds, though each file is read again.
-92. A message during the backup: with USB debugging on and the helper installed, start a
+94. A message during the backup: with USB debugging on and the helper installed, start a
     backup with Contacts, calls and messages ticked, and send the phone a text message while
     it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
     "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
     holds the new message.
-93. A folder with a line break: on the phone, make a folder whose name has a line break in it
+95. A folder with a line break: on the phone, make a folder whose name has a line break in it
     (a file manager app that allows it, or `adb shell mkdir "/sdcard/E2E/odd$(printf '\n')folder"`)
     and put a photo in it. Back up over USB debugging, then over File transfer mode. Look for:
     each report names the photo as not backed up because its name has a line break, and no
     other file is added for it. Try this on an Android 6 phone or emulator too.
-94. Stop keeps checksums: back up a phone with many photos over USB debugging and press Stop
+96. Stop keeps checksums: back up a phone with many photos over USB debugging and press Stop
     after a few have copied. Then run Verify on the Tools page. Look for: Verify does not say
     that any file has no checksum.
-95. Phone ID over USB debugging: back up a phone over USB debugging into an empty folder. Look
+97. Phone ID over USB debugging: back up a phone over USB debugging into an empty folder. Look
     for: the backup says it saved a small ID file on the phone; the phone's storage has a hidden
     file `.phone-backup-id`; the backup folder has `phone-tag.txt`; a second backup goes into the
     same folder and says nothing about the ID.
-96. One folder both ways: on an Android 10 or later phone, back up over USB debugging, then turn
+98. One folder both ways: on an Android 10 or later phone, back up over USB debugging, then turn
     USB debugging off and back up over File transfer to the same place. Look for: both backups
     go into the same folder, and the File transfer backup does not copy `.phone-backup-id`.
-97. ID back after a reset: delete `.phone-backup-id` from the phone (as a factory reset would),
+99. ID back after a reset: delete `.phone-backup-id` from the phone (as a factory reset would),
     restore its backup from the Restore tab, then back up again. Look for: the restore says it
     put the ID file back; the backup goes into the old folder.
-98. Phone ID over File transfer: delete `.phone-backup-id` from the phone, turn USB debugging
+100. Phone ID over File transfer: delete `.phone-backup-id` from the phone, turn USB debugging
     off, and back up over File transfer into an empty folder. Look for: the backup says it saved
     a small ID file on the phone (if it says the phone refused it, note the phone model); the
     phone's storage has `.phone-backup-id` again; the backup folder has `phone-tag.txt`.
-99. A stuck phone: plug in a phone with USB debugging on, then revoke USB debugging
+101. A stuck phone: plug in a phone with USB debugging on, then revoke USB debugging
     authorizations in Developer options and unplug and replug it quickly, or run
     `adb reconnect offline` while it is being set up, so `adb devices` lists it as offline.
     Look for: the Backup page shows "A phone is plugged in, but USB debugging is not
     answering…" instead of only "Connect your phone".
-100. TV or watch: plug in an Android TV or watch with USB debugging on (an emulator is fine).
+102. TV or watch: plug in an Android TV or watch with USB debugging on (an emulator is fine).
      Look for: the Backup page shows its TV or watch icon, and a phone still shows a phone.
-101. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
+103. Helper start: restore contacts to an Android 8 or later phone, and to an Android 6 or 7
      phone or emulator. Look for: the helper starts on both, and the Default apps screen opens
      when the restore asks to change the messages app.
-102. Deep backup to the Recycle Bin (no phone needed): on a Windows 10 PC, or one where
+104. Deep backup to the Recycle Bin (no phone needed): on a Windows 10 PC, or one where
      `LongPathsEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem` is 0, make a
      backup, then inside its folder add folders until one file's full path is over 300
      characters. Delete the backup from the app. Look for: it goes to the Recycle Bin with that
