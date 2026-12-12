@@ -267,6 +267,9 @@ pub(crate) enum After {
     Works,
     /// They fail too: the drive was unplugged.
     Fails,
+    /// There are none, and nothing tidies up: the app was killed. This ends the process, so
+    /// only a [`Killable`] job asks for it.
+    Killed,
 }
 
 #[cfg(test)]
@@ -292,9 +295,56 @@ pub(crate) fn cut_off<T>(n: usize, after: After, job: impl FnOnce() -> T) -> (T,
     (done, CUT.take().is_some_and(|c| c.made))
 }
 
-/// Counts a step for [`cut_off`]; true when it must fail.
+/// How a process that [`cut_off`] killed ends, unlike one that did its whole job or panicked.
 #[cfg(test)]
-fn cut_here() -> bool {
+const KILLED: i32 = 86;
+
+/// A job a test runs in a process of its own, to kill it at any step as Task Manager or a crash
+/// would: no error is returned, no clean-up runs, and the process is gone when the test goes on.
+#[cfg(test)]
+pub(crate) struct Killable {
+    test: &'static str,
+}
+
+#[cfg(test)]
+impl Killable {
+    const STEP: &str = "PHONE_BACKUP_KILL_AT";
+    const DIR: &str = "PHONE_BACKUP_KILL_IN";
+
+    /// The first thing a test does. `test` is that test's full name: the new process runs the
+    /// same test, and there this does `job` on the folder given to [`Killable::run`] and ends.
+    pub(crate) fn new(test: &'static str, job: impl FnOnce(&Path)) -> Killable {
+        if let (Ok(n), Some(dir)) = (std::env::var(Self::STEP), std::env::var_os(Self::DIR)) {
+            let n = n.parse().unwrap();
+            cut_off(n, After::Killed, || job(Path::new(&dir)));
+            std::process::exit(0);
+        }
+        Killable { test }
+    }
+
+    /// Does the job on `dir`, killed just before its step number `n` (from 0). False when it has
+    /// no such step, so ran whole.
+    pub(crate) fn run(&self, n: usize, dir: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([self.test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(Self::STEP, n.to_string())
+            .env(Self::DIR, dir)
+            // Its temporary files go with `dir`, as it never deletes them itself.
+            .envs([("TMP", dir), ("TMPDIR", dir)])
+            .output()
+            .unwrap();
+        match out.status.code() {
+            Some(KILLED) => true,
+            Some(0) => false,
+            _ => panic!("step {n}: {}", String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+}
+
+/// Counts a step for [`cut_off`]; true when it must fail. A fake phone counts its own steps with
+/// it, so a job that changes both the phone and this computer is cut off between any two.
+#[cfg(test)]
+pub(crate) fn cut_here() -> bool {
     let Some(mut cut) = CUT.get() else {
         return false;
     };
@@ -303,6 +353,9 @@ fn cut_here() -> bool {
         (false, 0) => true,
         (false, _) => false,
     };
+    if fails && cut.after == After::Killed {
+        std::process::exit(KILLED);
+    }
     cut.made |= fails;
     cut.left = cut.left.saturating_sub(1);
     CUT.set(Some(cut));
@@ -623,6 +676,34 @@ mod tests {
         let name = part.file_name().unwrap().to_string_lossy().into_owned();
         assert!(is_staging(&name), "{name}");
         assert_eq!(staged_by(&name), Some(std::process::id()));
+    }
+
+    /// What the crash tests of other modules stand on: a killed process tidies nothing, and what
+    /// it left is known for a dead process's copy.
+    #[test]
+    fn a_write_killed_at_any_step_leaves_the_old_file_and_a_copy_the_next_run_removes() {
+        let app = Killable::new(
+            "disk::staging::tests::a_write_killed_at_any_step_leaves_the_old_file_and_a_copy_the_next_run_removes",
+            |dir| write_whole(&dir.join("mark"), b"the whole new mark").unwrap(),
+        );
+        let mut left = Vec::new();
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("mark");
+            fs::write(&dest, "old").unwrap();
+
+            if !app.run(n, dir.path()) {
+                assert_eq!(fs::read(&dest).unwrap(), b"the whole new mark");
+                break;
+            }
+
+            left.push(fs::read_dir(dir.path()).unwrap().count() - 1);
+            assert_eq!(fs::read(&dest).unwrap(), b"old", "step {n}");
+            assert!(remove_stale_staging(dir.path()).is_empty(), "step {n}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "step {n}");
+        }
+        // Killed before the copy is made, half way through it, before the sync and the rename.
+        assert_eq!(left, [0, 1, 1, 1]);
     }
 
     #[test]

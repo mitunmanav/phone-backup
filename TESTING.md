@@ -107,6 +107,23 @@ makes step number `n` fail. It is there only in this crate's own unit tests, nev
 not in `tests/it/`, so a test that uses it sits beside the code it tests. A job that deletes or
 moves files with `disk::delete` and `disk::rename_patiently` has those steps counted.
 
+### Killing the app at every step
+
+A step that fails still gives the job an error, and the job tidies up after itself. A crash or Task
+Manager does not. So turning a password on or off is also killed at each of its steps: the test runs the job
+in a process of its own (`disk::Killable`), which ends at step number `n` with nothing tidied.
+Then the test starts again on what is left, once for each of the two things the user may do next:
+
+| Job | What the user does next | In |
+|---|---|---|
+| Turning a password on or off | finishes the change, or undoes it | `src/password/protect.rs` |
+
+Right after the kill every copy of a file must open and hold what it held, the password must open
+the backup. After the next job the change must be whole, with nothing left over.
+
+This plays out an app that dies, not a power cut that loses what Windows had not yet written to the
+drive.
+
 ## The fake phone
 
 `tests/it/common/fake_phone.rs` holds `FakePhone`, a phone made of files in memory. It

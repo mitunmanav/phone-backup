@@ -452,7 +452,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::backup::{CHECKSUMS, update_sums, verify};
-    use crate::disk::{After, cut_off};
+    use crate::disk::{After, Killable, cut_off, is_staging, remove_stale_staging};
     use crate::library::file_as_of;
     use crate::password::lock::{forget, has_password, set_password, set_scope, unlock};
     use crate::store::read_text;
@@ -1054,46 +1054,245 @@ mod tests {
 
     #[test]
     fn two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails() {
-        // A stopped change, then a backup: the plain copy is older than the sealed one.
-        let made = || {
-            let b = Backup::new();
-            let root = b.path();
-            run(root, "r1", &[("files/db.crypt14", "monday")]);
-            set_password(root, "pw", Scope::All).unwrap();
-            set_pending(root, Some(Pending::Protect)).unwrap();
-            set_time(&root.join("files/db.crypt14"), 1_000);
-            let sealed = root.join("files/db.crypt14.pbenc");
-            let newer = crate::store::stored_bytes(Some(&key(root).unwrap()), b"tuesday");
-            fs::write(&sealed, newer).unwrap();
-            set_time(&sealed, 2_000);
-            b
-        };
-        fn held(root: &Path) -> Vec<String> {
-            let mut all: Vec<String> = saved(root)
-                .iter()
-                .map(|f| read_text(f).unwrap().to_string())
-                .collect();
-            all.sort();
-            all.dedup();
-            all
-        }
-
-        let steps = at_every_step(made, lock_all, |root, at| {
+        let steps = at_every_step(two_copies, lock_all, |root, at| {
             start_again(root, at);
             assert_eq!(held(root), ["monday", "tuesday"], "{at}");
 
             lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
 
-            assert_eq!(held(root), ["monday", "tuesday"], "{at}");
-            let read = |version| {
-                let found = file_as_of(root, version, "files/db.crypt14").unwrap();
-                read_text(&found.unwrap()).unwrap().to_string()
-            };
-            assert_eq!(read(None), "tuesday", "{at}");
-            assert_eq!(read(Some("r1")), "monday", "{at}");
-            assert!(!root.join("files/db.crypt14").exists(), "{at}");
+            assert_both_copies(root, true, at);
         });
 
         assert!(steps > 10, "only {steps} steps were cut");
+    }
+
+    /// A backup whose password was being turned on when it stopped, and that was then backed up
+    /// again: the plain copy of its file is older than the sealed one.
+    fn two_copies() -> Backup {
+        let b = Backup::new();
+        let root = b.path();
+        run(root, "r1", &[("files/db.crypt14", "monday")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        set_pending(root, Some(Pending::Protect)).unwrap();
+        set_time(&root.join("files/db.crypt14"), 1_000);
+        let sealed = root.join("files/db.crypt14.pbenc");
+        let newer = crate::store::stored_bytes(Some(&key(root).unwrap()), b"tuesday");
+        fs::write(&sealed, newer).unwrap();
+        set_time(&sealed, 2_000);
+        b
+    }
+
+    /// What the copies in the backup hold, each text once.
+    fn held(root: &Path) -> Vec<String> {
+        let mut all: Vec<String> = saved(root)
+            .iter()
+            .map(|f| read_text(f).unwrap().to_string())
+            .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The change to [`two_copies`] is finished: the newer copy is the latest and the older one
+    /// the older version, both sealed or not as `sealed` says.
+    fn assert_both_copies(root: &Path, sealed: bool, at: &str) {
+        assert_eq!(held(root), ["monday", "tuesday"], "{at}");
+        let read = |version| {
+            let found = file_as_of(root, version, "files/db.crypt14").unwrap();
+            read_text(&found.unwrap()).unwrap().to_string()
+        };
+        assert_eq!(read(None), "tuesday", "{at}");
+        assert_eq!(read(Some("r1")), "monday", "{at}");
+        let files = saved(root);
+        assert_eq!(files.len(), 2, "{at}: {files:?}");
+        assert!(
+            files.iter().all(|f| is_sealed(f) == sealed),
+            "{at}: {files:?}"
+        );
+    }
+
+    /// Has `app` do its job on a copy of the backup `made` makes, killed at each of its steps in
+    /// turn. After each, the app starts again and the user does one of the two things they can do
+    /// then: `finish` the change or `undo` it. Each gets the backup as the killed app left it
+    /// and words for where that was. Returns how many steps the job has.
+    fn killed_at_every_step(
+        app: &Killable,
+        made: fn() -> Backup,
+        finish: fn(&Path, &str),
+        undo: fn(&Path, &str),
+    ) -> usize {
+        let sweep = |choice: &str, next: fn(&Path, &str)| {
+            let base = made();
+            let steps = (0..).find(|&n| {
+                let b = base.copy();
+                let killed = app.run(n, b.path());
+                let at = format!("killed at step {n}, then {choice}");
+                start_again(b.path(), &at);
+                next(b.path(), &at);
+                assert_tidied(b.path(), &at);
+                !killed
+            });
+            steps.unwrap()
+        };
+        std::thread::scope(|s| {
+            let undone = s.spawn(|| sweep("undone", undo));
+            let steps = sweep("finished", finish);
+            assert_eq!(undone.join().unwrap(), steps);
+            steps
+        })
+    }
+
+    /// What the killed app left half written is gone once the next backup or restore has begun.
+    fn assert_tidied(root: &Path, at: &str) {
+        fn names(dir: &Path, into: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                into.push(e.file_name().to_string_lossy().into_owned());
+                if e.file_type().unwrap().is_dir() {
+                    names(&e.path(), into);
+                }
+            }
+        }
+        assert!(remove_stale_staging(root).is_empty(), "{at}");
+        let mut left = Vec::new();
+        names(root, &mut left);
+        left.retain(|name| is_staging(name));
+        assert!(left.is_empty(), "{at}: {left:?}");
+    }
+
+    /// Every copy of a file of [`FILES`] in the backup, under either of its names, reads as it
+    /// was: a file there both plain and sealed is the same file twice.
+    fn assert_every_copy_whole(root: &Path, at: &str) {
+        assert_all_read(root, at);
+        for f in saved(root) {
+            let name = rel(root, &plain_path(&f));
+            // The only older version was replaced by the second run, so is in its history.
+            let (version, path) = match name.strip_prefix("history/r2/") {
+                Some(path) => (Some("r1"), path),
+                None => (None, name.as_str()),
+            };
+            let text = FILES.iter().find(|f| (f.0, f.1) == (version, path));
+            let read = read_text(&f).unwrap_or_else(|| panic!("{at}: cannot read {f:?}"));
+            assert_eq!(Some(read.as_str()), text.map(|f| f.2), "{at}: {f:?}");
+        }
+    }
+
+    /// When some files are sealed and some are not, the password file says a change is unfinished,
+    /// so the app offers to finish it.
+    fn assert_half_done_is_marked(root: &Path, at: &str) {
+        let files = saved(root);
+        let sealed = files.iter().filter(|f| is_sealed(f)).count();
+        if sealed > 0 && sealed < files.len() {
+            let pending = lock_of(root).unwrap().and_then(|l| l.pending);
+            assert!(pending.is_some(), "{at}: {files:?}");
+        }
+    }
+
+    /// Takes the password off, when it is on.
+    fn unlock_all(root: &Path, at: &str) {
+        if has_password(root) {
+            unprotect(root, &|_| {}).unwrap_or_else(|e| panic!("{at}: {e}"));
+        }
+    }
+
+    /// Makes one file read-only, as some programs save theirs: Windows may then want it made
+    /// writable before it is deleted, which is one more place to be killed at.
+    fn make_read_only(path: &Path) {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn a_password_turned_on_and_killed_at_any_step_can_be_finished_or_undone() {
+        let app = Killable::new(
+            "password::protect::tests::a_password_turned_on_and_killed_at_any_step_can_be_finished_or_undone",
+            |root| {
+                make_read_only(&root.join("files/DCIM/a.jpg"));
+                lock_all(root).unwrap();
+            },
+        );
+        let steps = killed_at_every_step(
+            &app,
+            with_older_versions,
+            |root, at| {
+                assert_every_copy_whole(root, at);
+                assert_half_done_is_marked(root, at);
+                lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
+                start_again(root, at);
+                assert_finished(root, true, at);
+            },
+            |root, at| {
+                assert_every_copy_whole(root, at);
+                assert_half_done_is_marked(root, at);
+                unlock_all(root, at);
+                start_again(root, at);
+                assert_finished(root, false, at);
+            },
+        );
+
+        assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
+    }
+
+    #[test]
+    fn a_password_turned_off_and_killed_at_any_step_can_be_finished_or_undone() {
+        let app = Killable::new(
+            "password::protect::tests::a_password_turned_off_and_killed_at_any_step_can_be_finished_or_undone",
+            |root| {
+                make_read_only(&root.join("files/DCIM/a.jpg.pbenc"));
+                start_again(root, "the app to kill");
+                unprotect(root, &|_| {}).unwrap();
+            },
+        );
+        let steps = killed_at_every_step(
+            &app,
+            || {
+                let b = with_older_versions();
+                lock_all(b.path()).unwrap();
+                b
+            },
+            |root, at| {
+                assert_every_copy_whole(root, at);
+                assert_half_done_is_marked(root, at);
+                unlock_all(root, at);
+                start_again(root, at);
+                assert_finished(root, false, at);
+            },
+            |root, at| {
+                assert_every_copy_whole(root, at);
+                assert_half_done_is_marked(root, at);
+                lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
+                start_again(root, at);
+                assert_finished(root, true, at);
+            },
+        );
+
+        assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
+    }
+
+    #[test]
+    fn two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step() {
+        let app = Killable::new(
+            "password::protect::tests::two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step",
+            |root| {
+                start_again(root, "the app to kill");
+                lock_all(root).unwrap();
+            },
+        );
+        let steps = killed_at_every_step(
+            &app,
+            two_copies,
+            |root, at| {
+                assert_eq!(held(root), ["monday", "tuesday"], "{at}");
+                lock_all(root).unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_both_copies(root, true, at);
+            },
+            |root, at| {
+                assert_eq!(held(root), ["monday", "tuesday"], "{at}");
+                unlock_all(root, at);
+                assert_both_copies(root, false, at);
+            },
+        );
+
+        assert!(steps > 10, "only {steps} steps were tried");
     }
 }
