@@ -465,6 +465,13 @@ async fn walk(
                     .filter(|o| o.is_folder())
                     .map(|o| o.filename.as_str()),
             );
+            for file in objects.iter().filter(|o| !o.is_folder()) {
+                let own = match rel.as_str() {
+                    "" => format!("{top}/{}", file.filename),
+                    rel => format!("{top}/{rel}/{}", file.filename),
+                };
+                if n == main { &mut *names } else { &mut *cards }.hold_own(&own);
+            }
             for obj in objects {
                 let path = if rel.is_empty() {
                     obj.filename.clone()

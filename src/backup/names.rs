@@ -78,6 +78,8 @@ pub(crate) struct Names {
     /// Folders in the backup, in folded case: those of the files in it and of the paths handed
     /// out or held with [`Names::hold_folders`]. A file never gets a folder's path.
     folders: HashSet<String>,
+    /// Files in the backup held for the phone file with exactly their name.
+    held: HashSet<String>,
     /// This run's choices: phone path to (path in the backup, the phone's own name as a path).
     chosen: BTreeMap<String, (String, String)>,
 }
@@ -113,6 +115,7 @@ impl Names {
             before,
             taken: HashSet::new(),
             folders,
+            held: HashSet::new(),
             chosen: BTreeMap::new(),
         }
     }
@@ -122,6 +125,15 @@ impl Names {
     /// listing holds every folder before it claims any file.
     pub(crate) fn hold_folders(&mut self, natural: &str) {
         add_folders(&mut self.folders, &fold_case(natural));
+    }
+
+    /// Holds a file already in the backup under `own`, the name of a phone file that
+    /// [`claim`](Names::claim) will be given, for that phone file: one listed before it whose
+    /// name differs only in letter case does not take it.
+    pub(crate) fn hold_own(&mut self, own: &str) {
+        if self.on_disk.get(&fold_case(own)).is_some_and(|p| p == own) {
+            self.held.insert(own.to_string());
+        }
     }
 
     /// The path in the backup for the phone file `remote`. `own` is the phone's name as a path
@@ -144,8 +156,10 @@ impl Names {
                 .on_disk
                 .get(&key)
                 .filter(|_| !self.reserved.contains_key(&key));
-            // Only the phone file with exactly this name may take a file renamed.txt does not list.
-            let its_own = n == 1 && natural == own;
+            // Only the phone file with exactly this name may take a file renamed.txt does not
+            // list, or one with this name in other letter case when the phone has no such file.
+            let its_own = candidate == own
+                && unlisted_file.is_none_or(|had| had == own || !self.held.contains(had));
             if self.taken.contains(&key)
                 || self.folders.contains(&key)
                 || reserved_for_other
@@ -388,6 +402,36 @@ mod tests {
         );
         // The real name goes back to the phone on a restore.
         assert_eq!(n.renamed()["files/DCIM/IMG.JPG"], "/sdcard/DCIM/img.jpg");
+    }
+
+    #[test]
+    fn a_new_file_never_takes_the_copy_of_one_whose_name_differs_only_in_case() {
+        // img.jpg was backed up before; IMG.jpg is new beside it, and sorts first.
+        let mut n = names(&[], &["files/img.jpg"]);
+        for own in ["files/IMG.jpg", "files/img.jpg"] {
+            n.hold_own(own);
+        }
+
+        let got = run(&mut n, &["/sdcard/IMG.jpg", "/sdcard/img.jpg"]);
+
+        assert_eq!(got, ["files/IMG (2).jpg", "files/img.jpg"]);
+    }
+
+    #[test]
+    fn a_long_name_numbered_back_to_itself_keeps_its_path() {
+        // Cut to what Windows can hold, the second name is the first one, and with a number
+        // for the clash it is itself again.
+        let long = "a".repeat(240);
+        let (one, two) = (format!("/sdcard/{long}"), format!("/sdcard/{long} (2)"));
+        let files = [one.as_str(), two.as_str()];
+        let mut first = names(&[], &[]);
+        let got = run(&mut first, &files);
+        assert_eq!(got[1], format!("files/{long} (2)"));
+        assert!(first.renamed().is_empty());
+
+        let mut next = names(&[], &[&got[0], &got[1]]);
+
+        assert_eq!(run(&mut next, &files), got);
     }
 
     #[test]
