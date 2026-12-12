@@ -404,7 +404,7 @@ fn state_file() -> String {
 }
 
 /// Why the helper did not answer, asked of the phone: the helper's own note that another app
-/// holds its port, or the helper no longer running. The plain "did not answer" otherwise.
+/// holds its port or that Android stopped it for the day, or the helper no longer running. The plain "did not answer" otherwise.
 fn silent_why(serial: &str) -> String {
     let ask = format!(
         "cat {} 2>/dev/null; echo; pidof {PACKAGE} >/dev/null; echo __pb_end=$?",
@@ -420,6 +420,10 @@ fn silent_why(serial: &str) -> String {
 fn silent_words(said: &str) -> &'static str {
     if said.contains("port_in_use") {
         "Another app on the phone is using the connection Phone Backup Helper needs. Restart the phone, then try again."
+    } else if said.contains("time_limit") {
+        // Android 15 and later give the helper's kind of work 6 hours a day, counted again once
+        // the app is opened.
+        "Android paused Phone Backup Helper after hours of work today. Open Phone Backup Helper on the phone once, then try again."
     } else if said.lines().any(|l| l.trim() == "__pb_end=1") {
         // pidof found no helper running (exit 1); a phone without pidof says 127.
         "The phone closed Phone Backup Helper before it could answer. Turn off battery saver, keep the phone unlocked, then try again."
@@ -1376,6 +1380,7 @@ mod tests {
     #[test]
     fn a_silent_helper_says_why_when_the_phone_knows() {
         assert!(silent_words("port_in_use\n__pb_end=0\n").starts_with("Another app"));
+        assert!(silent_words("time_limit\n__pb_end=1\n").contains("Open Phone Backup Helper"));
         assert!(silent_words("\n__pb_end=1\n").contains("battery saver"));
         // A phone without pidof, or one that did not answer, keeps the plain words.
         assert_eq!(silent_words("\n__pb_end=127\n"), SILENT);

@@ -42,6 +42,8 @@ private const val HELLO_MS = 10 * 1000
 private const val MAX_LINE_CHARS = 64 * 1024
 /** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
 private const val PENDING = "phonebackup-pending"
+/** The note the PC reads when Android stopped the helper for its daily time limit. */
+private const val TIME_LIMIT = "time_limit"
 
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
@@ -53,16 +55,46 @@ class BridgeService : Service() {
     private var serving = false
     /** A start came while serve() was running and no connection has come since: serve again if it ends. */
     private var startedAgain = false
+    /** The listening socket and the PC's connection, closed when Android says time is up. */
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var client: Socket? = null
+    /** Set once Android's time limit for this kind of service has passed: no more serving. */
+    @Volatile private var timedOut = false
 
     override fun onBind(intent: Intent?) = null
 
+    /**
+     * Android 15 and later give a data-sync service 6 hours a day. When they pass, the service
+     * must stop at once, or Android ends the helper with an error. The PC sees its connection
+     * close and says so.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        timedOut = true
+        synchronized(lock) { startedAgain = false }
+        try {
+            client?.close()
+            server?.close()
+        } catch (_: IOException) {
+        }
+        note(TIME_LIMIT)
+        stopSelf()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(1, notification())
+        try {
+            startForeground(1, notification())
+        } catch (_: IllegalStateException) {
+            // Android 12 and later refuse after the day's time is used up, until the helper is
+            // opened on the phone. Said to the PC through the note, not by ending the helper.
+            note(TIME_LIMIT)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         token = intent?.getStringExtra("token")
         proof = intent?.getStringExtra("proof")
         // Made by the app, so the PC's `adb push` of message attachments lands in a folder it can read.
         getExternalFilesDir("in")
-        if (token.isNullOrEmpty()) {
+        if (token.isNullOrEmpty() || timedOut) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -96,31 +128,39 @@ class BridgeService : Service() {
     /** Where the PC reads why the helper is not listening; it asks only when hello gets no answer. */
     private fun stateFile() = getExternalFilesDir(null)?.let { File(it, "state") }
 
+    private fun note(why: String) {
+        try {
+            stateFile()?.writeText("$why\n")
+        } catch (_: IOException) {
+        }
+    }
+
     private fun serve() {
         // A note from an earlier start must not explain this one.
         stateFile()?.delete()
         try {
-            ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { listening ->
+                server = listening
                 // Nothing else stops the service if the PC disappears.
-                server.soTimeout = IDLE_MS
-                var open = true
-                while (open) open = server.accept().use {
+                listening.soTimeout = IDLE_MS
+                var open = !timedOut
+                while (open) open = listening.accept().use {
+                    client = it
                     synchronized(lock) { startedAgain = false }
                     handle(it)
                 }
             }
         } catch (_: BindException) {
             // Another app holds the port. Without this note the PC could only say "unlock the phone".
-            try {
-                stateFile()?.writeText("port_in_use\n")
-            } catch (_: IOException) {
-            }
+            note("port_in_use")
         } catch (_: IOException) {
             // A timeout or a dropped connection: the PC starts the service again if it still needs it.
         } finally {
             // A start that came while this was ending is a PC about to connect: it must find a listener.
+            server = null
+            client = null
             synchronized(lock) {
-                if (startedAgain) {
+                if (startedAgain && !timedOut) {
                     startedAgain = false
                     thread { serve() }
                 } else {
