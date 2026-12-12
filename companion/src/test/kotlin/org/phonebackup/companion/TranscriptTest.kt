@@ -79,9 +79,24 @@ class TranscriptTest {
         for ((i, pair) in expected.withIndex()) {
             val (n, want) = pair
             val got = said.getOrNull(i) ?: throw AssertionError("${file.name} line $n: no answer, wanted $want")
-            assertTrue("${file.name} line $n: wanted $want, got $got", want.similar(got))
+            assertTrue("${file.name} line $n: wanted $want, got $got", sameJson(want, got))
         }
         assertEquals("${file.name}: answers past the transcript", expected.size, said.size)
+    }
+
+    /**
+     * True when two JSON values hold the same: objects with the same keys and values, arrays
+     * with the same items in order, numbers of the same value. Android's own org.json, which
+     * tests compile against, has no `similar`.
+     */
+    private fun sameJson(a: Any?, b: Any?): Boolean = when {
+        a is JSONObject && b is JSONObject ->
+            a.length() == b.length() && a.keys().asSequence().all { b.has(it) && sameJson(a.get(it), b.get(it)) }
+        a is JSONArray && b is JSONArray ->
+            a.length() == b.length() && (0 until a.length()).all { sameJson(a.get(it), b.get(it)) }
+        a is Number && b is Number ->
+            java.math.BigDecimal(a.toString()).compareTo(java.math.BigDecimal(b.toString())) == 0
+        else -> a == b
     }
 
     /** The PC's lines. At their end the PC waits, unless the transcript says the helper closes. */
