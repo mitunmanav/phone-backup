@@ -699,7 +699,8 @@ impl App {
         }
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
-            self.measured().map(|(apps, t)| (apps, t.kinds, t.total))
+            self.measured()
+                .map(|(apps, t)| (apps, t.kinds.map(u64::from), t.total.into()))
         } else {
             None
         };
@@ -1124,9 +1125,14 @@ impl App {
         if let Some(name) = &mtp {
             self.read_mtp_folders(name);
         }
-        let tally = self
-            .measured()
-            .map(|(_, t)| (t.folders.clone(), t.kinds, t.total, t.count));
+        let tally = self.measured().map(|(_, t)| {
+            (
+                t.folders.clone(),
+                t.kinds.map(u64::from),
+                u64::from(t.total),
+                t.count,
+            )
+        });
         let mtp_list = self
             .mtp_folders
             .as_ref()
@@ -1138,7 +1144,7 @@ impl App {
         let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
             match (&tally, mtp_list) {
                 (Some((sizes, ..)), _) => {
-                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(*b))).collect())
+                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(b.0))).collect())
                 }
                 (None, Some(Some(Ok(names)))) => {
                     Some(names.iter().map(|n| (n.clone(), None)).collect())

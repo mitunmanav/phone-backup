@@ -1,6 +1,17 @@
 //! Copies an Android phone to this computer over ADB (USB or Wi-Fi) or MTP.
 //! Everything runs locally; nothing is sent to any server.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 mod adb;
 mod checksums;
 mod data;
@@ -36,6 +47,7 @@ pub use {
     checksums::fuzz_sums,
 };
 
+use crate::disk::Bytes;
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -132,7 +144,14 @@ impl Pick {
         if !self.only.is_empty() {
             return self.only.contains(rel);
         }
-        self.kinds[kind(rel)] && self.max_size.is_none_or(|m| size <= m) && self.in_folders(rel)
+        self.wants_kind(kind(rel))
+            && self.max_size.is_none_or(|m| size <= m)
+            && self.in_folders(rel)
+    }
+
+    /// True when files of type `k` (see [`kind`]) are chosen.
+    fn wants_kind(&self, k: usize) -> bool {
+        self.kinds.get(k).copied().unwrap_or(false)
     }
 
     /// The folder, type and size choices in words, or "" when they copy everything.
@@ -164,9 +183,12 @@ impl Pick {
             said.push(format!("Only {}.", and(names)));
         }
         if self.kinds != [true; 5] {
-            let kinds: Vec<_> = (0..5)
-                .filter(|&k| self.kinds[k])
-                .map(|k| KINDS[k].to_lowercase())
+            let kinds: Vec<_> = self
+                .kinds
+                .iter()
+                .zip(KINDS)
+                .filter(|(chosen, _)| **chosen)
+                .map(|(_, name)| name.to_lowercase())
                 .collect();
             said.push(if kinds.is_empty() {
                 "No files.".into()
@@ -215,17 +237,17 @@ pub(crate) fn kind(path: &str) -> usize {
 /// Sizes of each choice, for the files on the phone: (path inside its storage, size).
 /// A folder's size counts the chosen types; a type's size counts the chosen folders.
 pub struct Tally {
-    pub folders: BTreeMap<String, u64>,
-    pub kinds: [u64; 5],
-    pub total: u64,
+    pub folders: BTreeMap<String, Bytes>,
+    pub kinds: [Bytes; 5],
+    pub total: Bytes,
     pub count: usize,
 }
 
 pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
     let mut t = Tally {
         folders: BTreeMap::new(),
-        kinds: [0; 5],
-        total: 0,
+        kinds: [Bytes(0); 5],
+        total: Bytes(0),
         count: 0,
     };
     for (rel, size) in files {
@@ -233,15 +255,18 @@ pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
         let fits = pick.max_size.is_none_or(|m| *size <= m);
         let top = rel.split_once('/').map_or("", |(top, _)| top);
         let folder = t.folders.entry(top.to_string()).or_default();
-        if fits && pick.kinds[k] {
-            *folder += size;
+        if fits && pick.wants_kind(k) {
+            *folder += *size;
         }
-        if fits && pick.in_folders(rel) {
-            t.kinds[k] += size;
+        if fits
+            && pick.in_folders(rel)
+            && let Some(of_kind) = t.kinds.get_mut(k)
+        {
+            *of_kind += *size;
         }
         if pick.wants(rel, *size) {
-            t.total += size;
-            t.count += 1;
+            t.total += *size;
+            t.count = t.count.saturating_add(1);
         }
     }
     t
@@ -326,7 +351,7 @@ mod tests {
         .collect();
         let mut pick = Pick::default();
         assert_eq!(pick.limits(), "");
-        assert_eq!(tally(&files, &pick).total, 2045);
+        assert_eq!(tally(&files, &pick).total, Bytes(2045));
         pick.folders = BTreeSet::from(["DCIM".to_string(), String::new()]);
         pick.kinds[1] = false;
         pick.max_size = Some(1000);
@@ -335,10 +360,10 @@ mod tests {
         assert!(pick.wants("notes.txt", 1));
         let t = tally(&files, &pick);
         // Unchosen folders still show their size, so the user sees what ticking them adds.
-        assert_eq!(t.folders["Music"], 30);
-        assert_eq!(t.folders["DCIM"], 10);
-        assert_eq!(t.kinds, [10, 0, 0, 5, 0]);
-        assert_eq!((t.total, t.count), (15, 2));
+        assert_eq!(t.folders["Music"], Bytes(30));
+        assert_eq!(t.folders["DCIM"], Bytes(10));
+        assert_eq!(t.kinds.map(u64::from), [10, 0, 0, 5, 0]);
+        assert_eq!((t.total, t.count), (Bytes(15), 2));
         assert_eq!(
             pick.limits(),
             "Only DCIM and files not in a folder. Only photos, music, documents and other files. Skips files over 1 KB."

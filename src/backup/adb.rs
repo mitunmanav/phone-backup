@@ -100,14 +100,26 @@ fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
     longest_first.sort_by_key(|n| std::cmp::Reverse(n.len()));
     for name in longest_first {
         // Its line is `<size> <time> <name>`, with the name's line breaks in it.
+        let spaced = format!(" {name}");
         let mut from = 0;
-        while let Some(at) = listed[from..].find(&format!(" {name}")).map(|i| i + from) {
-            let end = at + 1 + name.len();
-            let start = listed[..at].rfind('\n').map_or(0, |i| i + 1);
-            let numbers = listed[start..at]
-                .split_once(' ')
+        while let Some(at) = listed
+            .get(from..)
+            .and_then(|rest| rest.find(&spaced))
+            .map(|i| i.saturating_add(from))
+        {
+            let end = at.saturating_add(spaced.len());
+            let start = listed
+                .get(..at)
+                .and_then(|before| before.rfind('\n'))
+                .map_or(0, |i| i.saturating_add(1));
+            let numbers = listed
+                .get(start..at)
+                .and_then(|head| head.split_once(' '))
                 .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<i64>().is_ok());
-            let whole = matches!(listed[end..].chars().next(), None | Some('\n' | '\r'));
+            let whole = matches!(
+                listed.get(end..).map(|rest| rest.chars().next()),
+                Some(None | Some('\n' | '\r'))
+            );
             if numbers && whole {
                 listed.replace_range(start..end, "");
                 break;
@@ -170,7 +182,7 @@ pub(crate) fn app_folder_denied(line: &str) -> bool {
         .collect();
     parts
         .windows(2)
-        .any(|w| w[0] == "android" && (w[1] == "data" || w[1] == "obb"))
+        .any(|w| matches!(w, [a, b] if a == "android" && (b == "data" || b == "obb")))
 }
 
 /// The path inside the storage `remote_root` of `path`, as the listing gave it; None for a path
@@ -444,6 +456,14 @@ fn mark(root: &Path, id: &str) -> std::io::Result<()> {
     }
     fs::create_dir_all(root)?;
     write_whole(&path, format!("{id}\n").as_bytes())
+}
+
+/// Adds `size` bytes to tile `k` of `tiles` (photos, videos, music, documents, other files,
+/// apps). A size too large to add leaves the tile at the largest number.
+fn add_to_tile(tiles: &mut [u64; 6], k: usize, size: u64) {
+    if let Some(tile) = tiles.get_mut(k) {
+        *tile = tile.saturating_add(size);
+    }
 }
 
 pub fn adb_backup(
@@ -1037,7 +1057,7 @@ fn copy_files(
     };
     let mut total = [0; 6];
     for j in &jobs {
-        total[tile(j)] += j.size;
+        add_to_tile(&mut total, tile(j), j.size);
     }
     report(Msg::Tiles([0; 6], total));
     let copied = std::cell::Cell::new([0; 6]);
@@ -1045,7 +1065,7 @@ fn copy_files(
     let each = |arrived: &[Job]| {
         let mut done = copied.get();
         for j in arrived {
-            done[tile(j)] += j.size;
+            add_to_tile(&mut done, tile(j), j.size);
             // Hashed now, while the file is fresh in memory.
             hasher.add(j.local.clone());
         }

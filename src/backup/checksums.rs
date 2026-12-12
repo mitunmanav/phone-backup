@@ -45,7 +45,7 @@ pub(crate) fn load_names_counted(
                 map.insert(local.to_string(), remote.to_string());
             }
             _ if l.is_empty() => {}
-            _ => bad += 1,
+            _ => bad = usize::saturating_add(bad, 1),
         }
     }
     Ok((map, bad))
@@ -139,7 +139,7 @@ pub(crate) struct SumFile {
 impl SumFile {
     /// The problem note for a checksum file with lines that could not be used, or None.
     pub(crate) fn damage_note(&self) -> Option<String> {
-        let n = self.bad_lines + self.twice;
+        let n = self.bad_lines.saturating_add(self.twice);
         (n > 0).then(|| {
             format!(
                 "{} of the checksum file could not be used, so the files {} named have new checksums from their copies in the backup. The old file is kept as {DAMAGED_SUMS}.",
@@ -183,7 +183,7 @@ fn parse_sums(text: &str) -> SumFile {
                 .then(|| (path.to_string(), sum.to_ascii_lowercase()))
         });
         let Some((path, sum)) = read else {
-            out.bad_lines += 1;
+            out.bad_lines = out.bad_lines.saturating_add(1);
             continue;
         };
         match out.sums.get(&path) {
@@ -218,8 +218,9 @@ fn to_hex(sum: [u8; 32]) -> io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
     for b in sum {
-        hex.push(HEX[usize::from(b >> 4)] as char);
-        hex.push(HEX[usize::from(b & 15)] as char);
+        for half in [b >> 4, b & 15] {
+            hex.extend(HEX.get(usize::from(half)).map(|&h| char::from(h)));
+        }
     }
     Ok(hex)
 }
@@ -238,7 +239,10 @@ fn sha256_of(mut file: fs::File) -> io::Result<[u8; 32]> {
     loop {
         match file.read(&mut buf)? {
             0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(&buf[..n]),
+            n => hasher.update(
+                buf.get(..n)
+                    .ok_or_else(|| io::Error::other("read past the buffer"))?,
+            ),
         }
     }
 }
@@ -282,7 +286,7 @@ fn update_sums_by(
 ) -> io::Result<usize> {
     let file = load_sum_file(root)?;
     // A file with lines that could not be used is written again, its old self kept aside.
-    let damaged = file.bad_lines + file.twice > 0;
+    let damaged = file.bad_lines.saturating_add(file.twice) > 0;
     let old = file.sums;
     let mut sums = old.clone();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
@@ -339,7 +343,7 @@ fn update_sums_by(
             Some(Ok(sum)) => {
                 sums.insert(rel(root, p), sum);
             }
-            Some(Err(_)) => unread += 1,
+            Some(Err(_)) => unread = usize::saturating_add(unread, 1),
             None => {}
         }
     }
@@ -369,7 +373,7 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()
     let path = root.join(CHECKSUMS);
     if let Ok(old) = fs::read(&path) {
         let read = parse_sums(&String::from_utf8_lossy(&old));
-        if read.bad_lines + read.twice > 0 {
+        if read.bad_lines.saturating_add(read.twice) > 0 {
             write_whole(&root.join(DAMAGED_SUMS), &old)?;
         }
     }
@@ -478,7 +482,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     } = load_sum_file(root).map_err(|e| {
         format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
     })?;
-    if sums.is_empty() && bad_lines + twice == 0 {
+    if sums.is_empty() && bad_lines.saturating_add(twice) == 0 {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
     let list: Vec<(&String, &String)> = sums.iter().collect();
@@ -511,8 +515,8 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     let mut bad: [Vec<&str>; 3] = Default::default();
     for ((path, _), what) in list.iter().zip(found) {
-        if let Some(what) = what {
-            bad[what].push(path.as_str());
+        if let Some(list) = what.and_then(|what| bad.get_mut(what)) {
+            list.push(path.as_str());
         }
     }
     let Unlisted {

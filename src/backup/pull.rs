@@ -89,7 +89,7 @@ pub(crate) fn pull(
             total,
             now: unit.now.clone(),
         });
-        done += unit.jobs.len();
+        done = usize::saturating_add(done, unit.jobs.len());
         let pulled = match fresh_stage(&tmp).and_then(|()| fetch(phone, &unit.jobs, &tmp)) {
             Ok(pulled) => pulled,
             Err(e) => {
@@ -215,9 +215,9 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     }
     let mut units = Vec::new();
     for (dir, jobs) in batches {
-        for range in split(&jobs) {
+        for batch in split(&jobs) {
             units.push(Unit {
-                jobs: jobs[range].to_vec(),
+                jobs: batch.to_vec(),
                 together: false,
                 now: shown(&dir),
             });
@@ -240,21 +240,26 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     units
 }
 
-/// `jobs` cut into ranges of at most `BATCH` files and `BATCH_CHARS` characters of paths.
-fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<std::ops::Range<usize>> {
+/// `jobs` cut into batches of at most `BATCH` files and `BATCH_CHARS` characters of paths. A
+/// batch holds at least one file, however long its path.
+fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<&[J]> {
     let mut out = Vec::new();
-    let mut start = 0;
-    while start < jobs.len() {
-        let (mut end, mut len) = (start, 0);
-        while end < jobs.len()
-            && end - start < BATCH
-            && (end == start || len + jobs[end].borrow().remote.len() < BATCH_CHARS)
-        {
-            len += jobs[end].borrow().remote.len() + 3;
-            end += 1;
+    let mut rest = jobs;
+    while !rest.is_empty() {
+        let (mut take, mut len) = (0, 0usize);
+        for job in rest.iter().take(BATCH) {
+            let path = job.borrow().remote.len();
+            if take > 0 && len.saturating_add(path) >= BATCH_CHARS {
+                break;
+            }
+            len = len.saturating_add(path).saturating_add(3);
+            take = usize::saturating_add(take, 1);
         }
-        out.push(start..end);
-        start = end;
+        let Some((batch, next)) = rest.split_at_checked(take) else {
+            break;
+        };
+        out.push(batch);
+        rest = next;
     }
     out
 }
@@ -282,8 +287,8 @@ fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf
     let in_batch = together.len() > 1;
     if in_batch {
         fs::create_dir_all(&batch)?;
-        for range in split(&together) {
-            let remotes: Vec<&str> = together[range].iter().map(|j| j.remote.as_str()).collect();
+        for part in split(&together) {
+            let remotes: Vec<&str> = part.iter().map(|j| j.remote.as_str()).collect();
             phone.pull(&remotes, &batch);
         }
     }

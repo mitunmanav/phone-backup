@@ -13,3 +13,6 @@ disallowed-methods = [
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Adding these never overflows: a sum stops at the largest number (see src/disk/bytes.rs).
+arithmetic-side-effects-allowed = ["disk::bytes::Bytes"]

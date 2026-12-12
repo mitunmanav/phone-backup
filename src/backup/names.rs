@@ -210,10 +210,10 @@ pub(crate) fn unclashed(seen: &mut HashSet<String>, path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut n = 1;
+    let mut n: usize = 1;
     let mut local = path.to_path_buf();
     while !seen.insert(local.to_string_lossy().to_lowercase()) {
-        n += 1;
+        n = n.saturating_add(1);
         local = path.with_file_name(numbered(&name, n));
     }
     local

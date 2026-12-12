@@ -4,10 +4,12 @@
     reason = "src/disk is where the plain file writes live, wrapped so the rest of the app cannot leave a half file"
 )]
 
+mod bytes;
 mod package;
 mod staging;
 mod walk;
 
+pub use bytes::Bytes;
 pub use package::{is_packaged, tool_dirs, tools_dir};
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,

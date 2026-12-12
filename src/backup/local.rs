@@ -159,7 +159,9 @@ pub(crate) fn stamp(meta: &fs::Metadata) -> Stamp {
 fn unix_seconds(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+        Err(e) => i64::try_from(e.duration().as_secs())
+            .unwrap_or(i64::MAX)
+            .saturating_neg(),
     }
 }
 
@@ -220,8 +222,8 @@ pub(crate) fn times_differ(phone: i64, copy: i64, fat: bool) -> bool {
     if !fat {
         return copy.abs_diff(phone) > 2;
     }
-    let gap = (copy.max(FAT_EARLIEST) - phone.max(FAT_EARLIEST)).abs();
-    gap > 2 && (gap - 3600).abs() > 2
+    let gap = copy.max(FAT_EARLIEST).abs_diff(phone.max(FAT_EARLIEST));
+    gap > 2 && gap.abs_diff(3600) > 2
 }
 
 #[cfg(test)]

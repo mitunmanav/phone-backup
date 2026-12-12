@@ -3,7 +3,7 @@
 use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
 use crate::backup::{Kept, Summary};
-use crate::disk::write_whole;
+use crate::disk::{Bytes, write_whole};
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
@@ -66,14 +66,12 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
     // The last line ends in total, used, free, percent, mount; a long disk name can take its own
     // line before it.
     let storage = df.lines().last().and_then(|l| {
-        let words: Vec<&str> = l.split_whitespace().collect();
-        let kb = |word: &str| word.parse::<u64>().ok().map(|n| size(n * 1024));
-        let at = words.len().checked_sub(4)?;
-        Some(format!(
-            "{} used, {} free",
-            kb(words[at])?,
-            kb(words[at + 1])?
-        ))
+        let kb = |word: &str| word.parse().ok().map(|n| size(Bytes::kib(n).into()));
+        // From the end: mount, percent, free, then used.
+        let mut back = l.split_whitespace().rev().skip(2);
+        let free = kb(back.next()?)?;
+        let used = kb(back.next()?)?;
+        Some(format!("{used} used, {free} free"))
     });
     // The numbers are Android's BatteryManager.BATTERY_HEALTH_* values; 1 means unknown.
     let condition = reading("health").and_then(|h| match h {

@@ -508,7 +508,7 @@ async fn walk(
                 if seal.is_some() {
                     local = crypt::sealed_path(&local);
                 }
-                w.files += 1;
+                w.files = w.files.saturating_add(1);
                 w.listed.push(local.clone());
                 let had = disk.stamp(&local);
                 let phone_time = local_phone_time_seconds(obj.modified.as_ref());
@@ -526,7 +526,7 @@ async fn walk(
                     if let Some((_, mtime)) = same
                         && !redate(&local, phone_time, mtime, disk.fat)
                     {
-                        w.undated += 1;
+                        w.undated = w.undated.saturating_add(1);
                     }
                     w.kept.push(local);
                 };
@@ -724,7 +724,7 @@ async fn download(
 /// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
 /// A phone that sends more than it listed is stopped before the extra is written.
 fn counted(got: u64, chunk: usize, size: u64) -> Result<u64, Fail> {
-    let got = got + chunk as u64;
+    let got = got.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
     if got > size {
         return Err(Fail::Other(format!(
             "sent more than the {size} bytes the phone listed"
@@ -853,8 +853,8 @@ fn phone_moment(
 /// this computer's offset from UTC in minutes at a moment. The offset is the one at the moment
 /// itself: the one at `local` read as UTC can be the other side of a clock change, an hour off.
 fn utc_of_local(local: i64, offset_at: impl Fn(i64) -> Option<i16>) -> Option<i64> {
-    let near = local.checked_sub(i64::from(offset_at(local)?) * 60)?;
-    local.checked_sub(i64::from(offset_at(near)?) * 60)
+    let near = local.checked_sub(i64::from(offset_at(local)?).checked_mul(60)?)?;
+    local.checked_sub(i64::from(offset_at(near)?).checked_mul(60)?)
 }
 
 #[cfg(windows)]
@@ -870,8 +870,8 @@ fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
     )
     .ok()?;
     let file_time = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
+        dwLowDateTime: u32::try_from(ticks & u64::from(u32::MAX)).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
     };
     // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
     let local = unsafe {
