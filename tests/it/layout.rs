@@ -1042,3 +1042,51 @@ fn a_reason_told_by_its_words_is_found() {
         ["src/a.rs:1", "src/a.rs:1", "src/a.rs:1", "src/a.rs:1"]
     );
 }
+
+/// The only places in `src` that may catch a panic: the job's own edge, which turns a panic into
+/// a line for the window, and the picture decoder, a library that may panic on a broken file.
+/// Anything else that must happen after a panic, such as giving a phone setting back, is a
+/// guard whose `Drop` does it, so no one has to remember to.
+const MAY_CATCH_PANICS: [&str; 2] = ["src/app/jobs.rs", "src/tools/heic.rs"];
+
+/// Places in `files` that catch a panic outside `MAY_CATCH_PANICS`.
+fn panics_caught(files: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (rel, text) in files {
+        if MAY_CATCH_PANICS.contains(&rel.as_str()) {
+            continue;
+        }
+        for (n, line) in text.lines().enumerate() {
+            if line.contains(concat!("catch", "_unwind")) {
+                found.push(format!("{rel}:{}", n + 1));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn only_the_jobs_edge_and_the_decoder_catch_a_panic() {
+    let files: Vec<(String, String)> = rust_files("src")
+        .into_iter()
+        .map(|(rel, path)| (rel, fs::read_to_string(path).unwrap()))
+        .collect();
+
+    let found = panics_caught(&files);
+
+    assert!(
+        found.is_empty(),
+        "{found:?} catch a panic. Put what must happen after one in a guard's Drop instead."
+    );
+}
+
+#[test]
+fn a_panic_caught_elsewhere_is_found() {
+    let caught = format!("let r = std::panic::{}(f);\n", concat!("catch", "_unwind"));
+    let files = [
+        ("src/app/jobs.rs".to_string(), caught.clone()),
+        ("src/restore/personal.rs".to_string(), format!("\n{caught}")),
+    ];
+
+    assert_eq!(panics_caught(&files), ["src/restore/personal.rs:2"]);
+}

@@ -17,7 +17,6 @@ use crate::store::{is_sealed, plain_path, root_of};
 use crate::words::{count, were};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -221,7 +220,7 @@ pub(crate) fn restore_personal(
         return Ok((said.join("\n"), failed_all));
     }
     let say = |s: &str| report(Msg::Status(s.into()));
-    let mut helper = match device.helper(&say) {
+    let helper = match device.helper(&say) {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
         Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),
@@ -294,82 +293,75 @@ pub(crate) fn restore_personal(
 
     let total: usize = todo.iter().map(|(.., new, _)| new.len()).sum();
     let mut done = 0;
-    // The messages app before the helper was asked to take over, once it was asked.
-    let mut previous: Option<Previous> = None;
+    let mut loan = SmsRoleLoan {
+        helper,
+        phone,
+        report,
+        previous: None,
+    };
     let mut result = Ok(());
-    // A panic still gives the messages app back below, then goes on.
-    let adding_all = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        for (kind, name, saved, new, lost) in &todo {
-            if new.is_empty() {
-                said.push(line(name, *saved, *lost, 0, *lost, Said::Done));
-                if *kind == "contacts" {
-                    said.extend(fewer_details(fewer, false));
-                }
-                failed_all += lost;
-                continue;
-            }
-            if matches!(*kind, "sms" | "mms")
-                && previous.is_none()
-                && let Err(e) = take_sms_role(&helper, phone, report, &mut previous)
-            {
-                result = Err(e);
-                break;
-            }
-            report(Msg::Status(format!("Adding {}…", name.to_lowercase())));
-            let mut adding = Adding {
-                device,
-                folder,
-                version,
-                helper: &helper,
-                kind,
-                name,
-                report,
-                total,
-                done: &mut done,
-            };
-            let all_saved = items.iter().find(|(k, ..)| *k == *kind);
-            let all_saved = all_saved.map_or(&[][..], |(.., list)| list.as_slice());
-            let (added, failed, confirmed, end) = adding.all(new, all_saved, new.len() + lost);
-            failed_all += failed + lost;
-            said.push(line(
-                name,
-                *saved,
-                new.len() + lost,
-                added,
-                failed + lost,
-                if confirmed {
-                    Said::Done
-                } else {
-                    Said::Unconfirmed
-                },
-            ));
+    for (kind, name, saved, new, lost) in &todo {
+        if new.is_empty() {
+            said.push(line(name, *saved, *lost, 0, *lost, Said::Done));
             if *kind == "contacts" {
                 said.extend(fewer_details(fewer, false));
             }
-            match end {
-                Some(Ok(note)) => said.push(note),
-                Some(Err(e)) => {
-                    result = Err(e);
-                    break;
-                }
-                None => {}
-            }
+            failed_all += lost;
+            continue;
         }
-    }));
+        if matches!(*kind, "sms" | "mms")
+            && let Err(e) = loan.take()
+        {
+            result = Err(e);
+            break;
+        }
+        report(Msg::Status(format!("Adding {}…", name.to_lowercase())));
+        let mut adding = Adding {
+            device,
+            folder,
+            version,
+            helper: &loan.helper,
+            kind,
+            name,
+            report,
+            total,
+            done: &mut done,
+        };
+        let all_saved = items.iter().find(|(k, ..)| *k == *kind);
+        let all_saved = all_saved.map_or(&[][..], |(.., list)| list.as_slice());
+        let (added, failed, confirmed, end) = adding.all(new, all_saved, new.len() + lost);
+        failed_all += failed + lost;
+        said.push(line(
+            name,
+            *saved,
+            new.len() + lost,
+            added,
+            failed + lost,
+            if confirmed {
+                Said::Done
+            } else {
+                Said::Unconfirmed
+            },
+        ));
+        if *kind == "contacts" {
+            said.extend(fewer_details(fewer, false));
+        }
+        match end {
+            Some(Ok(note)) => said.push(note),
+            Some(Err(e)) => {
+                result = Err(e);
+                break;
+            }
+            None => {}
+        }
+    }
     report(Msg::Progress {
         done,
         total,
         now: String::new(),
     });
     // Also after a Stop or a failed switch: the user may have said yes on the phone anyway.
-    if let Some(previous) = previous
-        && let Some(note) = give_back_sms_role(&mut helper, phone, &previous, report)
-    {
-        said.push(note);
-    }
-    if let Err(panic) = adding_all {
-        std::panic::resume_unwind(panic);
-    }
+    said.extend(loan.give_back());
     match result {
         Ok(()) => Ok((said.join("\n"), failed_all)),
         Err(e) => Err(said.into_iter().chain([e]).collect::<Vec<_>>().join("\n")),
@@ -647,6 +639,47 @@ enum Previous {
     None,
     /// The app with this name.
     App(String),
+}
+
+/// The phone's messages app, lent to the helper for one restore: Android lets only the messages
+/// app add messages. The loan is taken when the first messages are about to be added and given
+/// back when the restore ends, however it ends. A Stop, a failed switch and an unplug end the
+/// restore through [`SmsRoleLoan::give_back`]; a panic drops the loan, which gives it back too.
+struct SmsRoleLoan<'a> {
+    helper: Helper,
+    phone: &'a str,
+    report: &'a dyn Fn(Msg),
+    /// The messages app before the helper was asked to take over, once it was asked.
+    previous: Option<Previous>,
+}
+
+impl SmsRoleLoan<'_> {
+    /// Makes the helper the messages app, asking the user once per restore.
+    fn take(&mut self) -> Result<(), String> {
+        if self.previous.is_some() {
+            return Ok(());
+        }
+        take_sms_role(&self.helper, self.phone, self.report, &mut self.previous)
+    }
+
+    /// Gives the messages app back now. The note says so when the helper had to stay.
+    fn give_back(mut self) -> Option<String> {
+        self.hand_back()
+    }
+
+    /// Gives the messages app back, if it was asked for and not given back yet.
+    fn hand_back(&mut self) -> Option<String> {
+        let previous = self.previous.take()?;
+        give_back_sms_role(&mut self.helper, self.phone, &previous, self.report)
+    }
+}
+
+impl Drop for SmsRoleLoan<'_> {
+    fn drop(&mut self) {
+        // Only a panic gets here with the role still lent. Its note is lost with the restore's
+        // words, but `HOLDS_MESSAGES_ROLE` stays set, so closing the window still says it.
+        self.hand_back();
+    }
 }
 
 /// Makes the helper the phone's messages app, which Android requires to add messages. Sets
