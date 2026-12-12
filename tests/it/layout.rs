@@ -1007,6 +1007,11 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
         "ci.yml: the Linux job must put a line-coverage figure on the page of each run."
     );
     assert!(
+        step.iter()
+            .any(|l| l.contains("--ignore-filename-regex '/src/(app/|")),
+        "ci.yml: the figure is for the library; cargo builds the window program beside the scenario tests, so src/app/ must be left out."
+    );
+    assert!(
         step.contains(&"continue-on-error: true") && !ci.contains("--fail-under"),
         "ci.yml: coverage is a report; it must not fail a run."
     );
