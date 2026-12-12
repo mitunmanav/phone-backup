@@ -1,0 +1,39 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 30, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "zone": "Asia/Kolkata"}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 30, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "insert-0", "op": "insert", "kind": "calllog", "items": [{"number": "+15550100", "date": "1700000000000", "duration": "60", "type": "3", "new": "1", "is_read": "0", "presentation": "1"}, "not an object"]}}
+{"get": {"id": "insert-0", "ok": true, "inserted": 1, "failed": 1}}
+{"send": {"id": "list-calllog", "op": "list", "kind": "calllog"}}
+{"get": {"id": "list-calllog", "item": {"number": "+15550100", "date": "1700000000000", "duration": "60", "type": "3", "presentation": "1", "new": "0", "is_read": "1"}}}
+{"get": {"id": "list-calllog", "end": true, "count": 1}}
+{"send": {"id": "insert-1", "op": "insert", "kind": "sms", "items": [{"address": "+15550101", "date": "1700000000000", "type": "4", "body": "sent later"}, {"address": "+15550102", "date": "1700000001000", "type": "1", "body": "read it", "read": "0", "seen": "0", "thread_id": "7"}]}}
+{"get": {"id": "insert-1", "ok": true, "inserted": 2, "failed": 0}}
+{"send": {"id": "list-sms", "op": "list", "kind": "sms"}}
+{"get": {"id": "list-sms", "item": {"address": "+15550101", "date": "1700000000000", "type": "5", "body": "sent later", "read": "1", "seen": "1"}}}
+{"get": {"id": "list-sms", "item": {"address": "+15550102", "date": "1700000001000", "type": "1", "body": "read it", "read": "0", "seen": "0"}}}
+{"get": {"id": "list-sms", "end": true, "count": 2}}
+{"send": {"id": "insert-2", "op": "insert", "kind": "calendar", "items": [{"title": "Dentist", "dtstart": "1700000000000", "dtend": "1700001800000"}, {"title": "Holiday", "dtstart": "1700006400000", "allDay": "1", "eventTimezone": "Europe/Paris"}, {"title": "Standup", "dtstart": "1700000000000", "dtend": "1700000900000", "rrule": "FREQ=DAILY", "duration": "PT15M"}, {"title": "Gym", "dtstart": "1700000000000", "dtend": "1700005400000", "rrule": "FREQ=WEEKLY"}, {"title": "Birthday", "dtstart": "1700006400000", "allDay": "1", "rrule": "FREQ=YEARLY", "duration": "soon"}, {"title": "Broken"}, {"title": "Trip", "dtstart": "1700000000000", "duration": "P1DT2H", "hasAlarm": "1"}]}}
+{"get": {"id": "insert-2", "ok": true, "inserted": 6, "failed": 1}}
+{"send": {"id": "list-calendar", "op": "list", "kind": "calendar"}}
+{"get": {"id": "list-calendar", "item": {"title": "Dentist", "dtstart": "1700000000000", "dtend": "1700001800000", "eventTimezone": "Asia/Kolkata", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "item": {"title": "Holiday", "dtstart": "1700006400000", "dtend": "1700092800000", "allDay": "1", "eventTimezone": "UTC", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "item": {"title": "Standup", "dtstart": "1700000000000", "rrule": "FREQ=DAILY", "duration": "PT15M", "eventTimezone": "Asia/Kolkata", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "item": {"title": "Gym", "dtstart": "1700000000000", "rrule": "FREQ=WEEKLY", "duration": "P5400S", "eventTimezone": "Asia/Kolkata", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "item": {"title": "Birthday", "dtstart": "1700006400000", "allDay": "1", "rrule": "FREQ=YEARLY", "duration": "P1D", "eventTimezone": "UTC", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "item": {"title": "Trip", "dtstart": "1700000000000", "dtend": "1700093600000", "eventTimezone": "Asia/Kolkata", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
+{"get": {"id": "list-calendar", "end": true, "count": 6}}
+{"send": {"id": "insert-3", "op": "insert", "kind": "contacts", "items": [{"rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data_extra": "x", "is_primary": "1"}, {"mimetype": "vnd.android.cursor.item/phone_v2", "data1": "+15550100", "data2": "2", "raw_contact_id": "99"}, "skip"]}, {"name": "no rows"}]}}
+{"get": {"id": "insert-3", "ok": true, "inserted": 1, "failed": 1}}
+{"send": {"id": "list-contacts", "op": "list", "kind": "contacts"}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace", "mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "is_primary": "1"}}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace", "mimetype": "vnd.android.cursor.item/phone_v2", "data1": "+15550100", "data2": "2"}}}
+{"get": {"id": "list-contacts", "end": true, "count": 2}}
+{"send": {"id": "insert-4", "op": "insert", "kind": "notes", "items": [{"text": "x"}]}}
+{"get": {"id": "insert-4", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": "insert-5", "op": "insert", "kind": "sms"}}
+{"get": {"id": "insert-5", "ok": true, "inserted": 0, "failed": 0}}
+{"send": {"id": "role-1", "op": "sms_role"}}
+{"get": {"id": "role-1", "ok": true, "default": true, "package": "org.phonebackup.companion", "name": "Phone Backup Helper", "request": ""}}
+{"send": {"id": "bye-1", "op": "bye"}}
+{"get": {"id": "bye-1", "ok": true}}
+{"closed": true}

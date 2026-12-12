@@ -4,6 +4,9 @@
 //! phone's personal data in memory. Unless a test says otherwise it is already the phone's
 //! messages app, so a messages restore never waits for a tap; `Role` plays the user who answers
 //! the phone's messages-app screens.
+//!
+//! The transcripts in tests/it/data/helper-protocol hold it to what the helper says: this file
+//! replays them in `tests/it/phone.rs`, and the helper's own JVM tests replay the same files.
 
 use phone_backup::phone::SMS_APP;
 use serde_json::{Map, Value, json};
@@ -83,6 +86,11 @@ pub struct Personal {
     pub sms: Vec<Value>,
     pub mms: Vec<Mms>,
     next_contact: u64,
+    /// What hello says besides the proof: `app`, `sdk` and `perms`. A recent phone that has
+    /// granted every permission, unless set.
+    pub about: Option<Value>,
+    /// The phone's time zone, given to an added event that names none. UTC unless set.
+    pub zone: Option<String>,
     /// The helper adds the next batch, then hangs up without answering, as when the wait for
     /// its answer runs out.
     pub hang_up_after_insert: bool,
@@ -159,41 +167,100 @@ impl Role {
 
     fn answer(&self, id: &Value) -> Value {
         if self.quiet {
-            return json!({"id": id, "ok": false, "error": "busy"});
+            return with_id(id, json!({"ok": false, "error": "busy"}));
         }
         let helper = self.holder.is_empty();
-        json!({
-            "id": id,
-            "ok": true,
-            "default": helper,
-            "package": if helper { "org.phonebackup.companion" } else { "" },
-            "name": if helper { "Phone Backup Helper" } else { self.holder.as_str() },
-            "request": self.answer,
-        })
+        // Android has no name for an app it cannot find; the helper then gives its package.
+        with_id(
+            id,
+            json!({
+                "ok": true,
+                "default": helper,
+                "package": if helper { "org.phonebackup.companion" } else { self.holder.as_str() },
+                "name": if helper { "Phone Backup Helper" } else { self.holder.as_str() },
+                "request": self.answer,
+            }),
+        )
     }
 }
 
 impl Personal {
+    /// The phone a transcript starts with: its `phone` line (see the README beside the
+    /// transcripts). Gives the token and proof hello checks and says.
+    pub fn from_transcript(phone: &Value) -> (Self, String, String) {
+        let items = |kind: &str| phone[kind].as_array().cloned().unwrap_or_default();
+        let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+        let mms = items("mms")
+            .iter()
+            .map(|m| Mms {
+                date: s(m, "date"),
+                msg_box: s(m, "msg_box"),
+                sub: s(m, "sub"),
+                addresses: m["addresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| (s(a, "address"), s(a, "type")))
+                    .collect(),
+                parts: m["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| Part {
+                        ct: s(p, "ct"),
+                        cl: s(p, "cl"),
+                        text: s(p, "text"),
+                        bytes: Vec::new(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let holder = match phone["sms_app"].as_str() {
+            None | Some("org.phonebackup.companion") => String::new(),
+            Some(app) => app.to_string(),
+        };
+        let personal = Personal {
+            contacts: items("contacts"),
+            calls: items("calllog"),
+            events: items("calendar"),
+            sms: items("sms"),
+            mms,
+            about: Some(json!({"app": phone["app"], "sdk": phone["sdk"], "perms": phone["perms"]})),
+            zone: phone["zone"].as_str().map(str::to_string),
+            role: Role {
+                holder,
+                answer: s(phone, "sms_role_request"),
+                ..Role::default()
+            },
+            ..Personal::default()
+        };
+        (personal, s(phone, "token"), s(phone, "proof"))
+    }
+
     /// Adds a contact made of `rows` (`{"mimetype", "data1"...}`) as one new contact, its name
-    /// taken from its name row, else its first detail, as Android shows it.
+    /// taken from its name row, else its first detail, as Android shows it. Only the columns the
+    /// helper writes are kept, and a row that is not an object is left out, as the helper does.
     pub fn add_contact(&mut self, rows: &[Value]) {
         self.next_contact += 1;
         let id = self.next_contact.to_string();
+        let rows: Vec<&Map<String, Value>> = rows.iter().filter_map(Value::as_object).collect();
         let name = rows
             .iter()
-            .find(|r| r["mimetype"] == "vnd.android.cursor.item/name")
+            .find(|r| {
+                r.get("mimetype").and_then(Value::as_str) == Some("vnd.android.cursor.item/name")
+            })
             .or(rows.first())
-            .and_then(|r| r["data1"].as_str())
-            .unwrap_or("")
-            .to_string();
+            .and_then(|r| r.get("data1"))
+            .map(text)
+            .unwrap_or_default();
         for row in rows {
             let mut data = Map::new();
             data.insert("contact_id".into(), id.clone().into());
             data.insert("raw_contact_id".into(), id.clone().into());
             data.insert("display_name".into(), name.clone().into());
-            for (key, value) in row.as_object().into_iter().flatten() {
-                if key == "mimetype" || key.starts_with("data") || key.starts_with("is_") {
-                    data.insert(key.clone(), value.clone());
+            for (key, value) in row {
+                if contact_column(key) && !value.is_null() {
+                    data.insert(key.clone(), text(value).into());
                 }
             }
             self.contacts.push(Value::Object(data));
@@ -280,6 +347,9 @@ impl Personal {
         item: &Value,
         inbox: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) -> bool {
+        if !item.is_object() {
+            return false;
+        }
         match kind {
             "contacts" => match item["rows"].as_array() {
                 Some(rows) => {
@@ -295,7 +365,7 @@ impl Personal {
                 self.calls.push(Value::Object(call));
                 true
             }
-            "calendar" => match event(item) {
+            "calendar" => match event(item, self.zone.as_deref().unwrap_or("UTC")) {
                 Some(e) => {
                     self.events.push(e);
                     true
@@ -308,8 +378,9 @@ impl Personal {
                     sms.entry(key).or_insert_with(|| "1".into());
                 }
                 // Outbox and queued texts come back as failed, so no messages app sends them again.
-                if matches!(item["type"].as_str(), Some("4" | "6")) {
-                    sms.insert("type".into(), "5".into());
+                if let Ok(kind) = field(item, "type").parse::<i32>() {
+                    let kind = if matches!(kind, 4 | 6) { 5 } else { kind };
+                    sms.insert("type".into(), kind.to_string().into());
                 }
                 self.sms.push(Value::Object(sms));
                 true
@@ -343,41 +414,128 @@ fn or_null(text: &str) -> &str {
     if text.is_empty() { "NULL" } else { text }
 }
 
+/// A value as the helper reads it with `optString`: text as it is, anything else written out.
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The `key` of `item` as text, or "" when it has none.
+fn field(item: &Value, key: &str) -> String {
+    item.get(key)
+        .filter(|v| !v.is_null())
+        .map(text)
+        .unwrap_or_default()
+}
+
 /// The `keys` of `item` that it has, as text.
 fn fields(item: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
-        .filter_map(|k| Some((k.to_string(), item[*k].as_str()?.into())))
+        .filter_map(|k| {
+            let value = item.get(*k).filter(|v| !v.is_null())?;
+            Some((k.to_string(), text(value).into()))
+        })
         .collect()
 }
 
+/// A column of a contact's detail row the helper writes: `data1` to `data99`, `mimetype`,
+/// `is_primary` and `is_super_primary`.
+fn contact_column(key: &str) -> bool {
+    let data = key
+        .strip_prefix("data")
+        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+    data || matches!(key, "mimetype" | "is_primary" | "is_super_primary")
+}
+
+const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+
 /// An event as Android keeps it: a single one with an end, a repeating one with a duration.
-fn event(item: &Value) -> Option<Value> {
+/// Older backups lack one or the other, so each is worked out from what is there: an hour, or a
+/// day for an all-day event, when neither is. `zone` is the phone's, for an event naming none.
+fn event(item: &Value, zone: &str) -> Option<Value> {
     let mut e = fields(item, &EVENTS);
-    let start: i64 = item["dtstart"].as_str()?.parse().ok()?;
-    let all_day = item["allDay"] == "1";
-    let end: Option<i64> = item["dtend"].as_str().and_then(|t| t.parse().ok());
+    e.insert("hasAlarm".into(), "0".into());
+    let all_day = field(item, "allDay") == "1";
+    // Android keeps all-day events in UTC.
+    if all_day {
+        e.insert("eventTimezone".into(), "UTC".into());
+    }
+    e.entry("eventTimezone").or_insert_with(|| zone.into());
+    let start: i64 = field(item, "dtstart").parse().ok()?;
+    let duration = field(item, "duration");
+    let end: Option<i64> = field(item, "dtend").parse().ok();
     let length = end
         .filter(|end| *end >= start)
-        .map_or(if all_day { 86_400_000 } else { 3_600_000 }, |end| {
-            end - start
-        });
+        .map(|end| end.wrapping_sub(start))
+        .or_else(|| duration_millis(&duration))
+        .unwrap_or(if all_day { DAY_MS } else { HOUR_MS });
     let repeating = ["rrule", "rdate"]
         .iter()
-        .any(|k| item[*k].as_str().is_some_and(|t| !t.is_empty()));
+        .any(|k| !field(item, k).is_empty());
     e.remove("dtend");
-    if repeating {
-        e.entry("duration")
-            .or_insert_with(|| format!("P{}S", length / 1000).into());
+    e.remove("duration");
+    if !repeating {
+        e.insert(
+            "dtend".into(),
+            start.wrapping_add(length).to_string().into(),
+        );
+    } else if !duration.is_empty() && duration_millis(&duration).is_some() {
+        e.insert("duration".into(), duration.into());
+    } else if all_day {
+        e.insert(
+            "duration".into(),
+            format!("P{}D", (length / DAY_MS).max(1)).into(),
+        );
     } else {
-        e.remove("duration");
-        e.insert("dtend".into(), (start + length).to_string().into());
+        e.insert("duration".into(), format!("P{}S", length / 1000).into());
     }
     e.insert(
         "calendar_displayName".into(),
         "Restored by Phone Backup".into(),
     );
-    e.insert("hasAlarm".into(), "0".into());
     Some(Value::Object(e))
+}
+
+/// An RFC 2445 duration such as P1D, PT1H or P3600S in milliseconds; None if it is not one.
+/// Weeks, days, hours, minutes and seconds, each at most once and in that order, with an
+/// optional `T` before the hours, as the helper reads it.
+fn duration_millis(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let mut rest = text.strip_prefix('+').unwrap_or(text).strip_prefix('P')?;
+    let units = ['W', 'D', 'H', 'M', 'S'];
+    let mut amounts = [None::<i64>; 5];
+    let (mut next, mut timed) = (0, false);
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('T') {
+            if timed || next > 2 {
+                return None;
+            }
+            (timed, next, rest) = (true, 2, after);
+            continue;
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let unit = rest[digits..].chars().next()?;
+        let at = units
+            .iter()
+            .position(|u| *u == unit)
+            .filter(|at| *at >= next)?;
+        if digits == 0 {
+            return None;
+        }
+        amounts[at] = Some(rest[..digits].parse().unwrap_or(0));
+        (next, rest) = (at + 1, &rest[digits + 1..]);
+    }
+    if amounts.iter().all(Option::is_none) {
+        return None;
+    }
+    let [w, d, h, m, s] = amounts.map(|a| a.unwrap_or(0));
+    let days = w.wrapping_mul(7).wrapping_add(d);
+    let hours = days.wrapping_mul(24).wrapping_add(h);
+    let minutes = hours.wrapping_mul(60).wrapping_add(m);
+    Some(minutes.wrapping_mul(60).wrapping_add(s).wrapping_mul(1000))
 }
 
 /// A picture message from an insert item, its files read from the inbox; None when one is
@@ -451,57 +609,103 @@ pub fn serve(personal: Arc<Mutex<Personal>>, inbox: Inbox, token: &str, proof: &
         let mut lines = BufReader::new(socket.try_clone().expect("a socket"));
         let mut out = socket;
         let mut line = String::new();
+        let mut greeted = false;
         while lines.read_line(&mut line).unwrap_or(0) > 0 {
-            let request: Value = serde_json::from_str(&line).unwrap_or_default();
+            // A line that is not JSON ends the connection, before hello as after it.
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                return;
+            };
             line.clear();
-            let said: String = answers(&request, &mut lock(&personal), &*inbox, &token, &proof)
-                .iter()
-                .map(|answer| format!("{answer}\n"))
-                .collect();
+            let said: Vec<Value> = if greeted {
+                answers(&request, &mut lock(&personal), &*inbox)
+            } else {
+                vec![hello(&request, &lock(&personal), &token, &proof)]
+            };
+            // Anything but a hello with the token first, and a bye, end the connection.
+            let ends = if greeted {
+                request["op"] == "bye"
+            } else {
+                said[0]["ok"] != true
+            };
+            let said: String = said.iter().map(|answer| format!("{answer}\n")).collect();
             if request["op"] == "insert" && lock(&personal).hang_up_after_insert {
                 return;
             }
             if out.write_all(said.as_bytes()).is_err() {
                 return;
             }
+            if ends {
+                return;
+            }
+            greeted = true;
         }
     });
     port
+}
+
+/// The answer to the first line: hello with the token, or `bad_token` for anything else.
+fn hello(request: &Value, personal: &Personal, token: &str, proof: &str) -> Value {
+    let id = &request["id"];
+    if request["op"] != "hello" || request["token"] != token {
+        return with_id(id, json!({"ok": false, "error": "bad_token"}));
+    }
+    let mut answer = json!({"ok": true, "proto": 1, "proof": proof});
+    let about = personal.about.clone().unwrap_or_else(|| {
+        json!({
+            "app": "0.1",
+            "sdk": 34,
+            "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true},
+        })
+    });
+    for (key, value) in about.as_object().into_iter().flatten() {
+        answer[key] = value.clone();
+    }
+    with_id(id, answer)
+}
+
+/// `answer` with the request's id, which the helper leaves out when the request has none.
+fn with_id(id: &Value, mut answer: Value) -> Value {
+    if !id.is_null() {
+        answer["id"] = id.clone();
+    }
+    answer
 }
 
 fn lock(personal: &Mutex<Personal>) -> MutexGuard<'_, Personal> {
     personal.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The lines the helper sends back for one request.
+/// The lines the helper sends back for one request after hello.
 fn answers(
     request: &Value,
     personal: &mut Personal,
     inbox: &dyn Fn(&str) -> Option<Vec<u8>>,
-    token: &str,
-    proof: &str,
 ) -> Vec<Value> {
     let id = &request["id"];
-    let error = |code: &str| vec![json!({"id": id, "ok": false, "error": code})];
+    let error = |code: &str| vec![with_id(id, json!({"ok": false, "error": code}))];
     match request["op"].as_str().unwrap_or("") {
-        "hello" if request["token"] == token => {
-            vec![json!({"id": id, "ok": true, "proto": 1, "proof": proof})]
-        }
-        "hello" => error("bad_token"),
+        "bye" => vec![with_id(id, json!({"ok": true}))],
         "list" => match personal.list(request["kind"].as_str().unwrap_or("")) {
             Some(items) => {
                 let count = items.len();
                 let mut lines: Vec<Value> = items
                     .into_iter()
-                    .map(|item| json!({"id": id, "item": item}))
+                    .map(|item| with_id(id, json!({"item": item})))
                     .collect();
-                lines.push(json!({"id": id, "end": true, "count": count}));
+                lines.push(with_id(id, json!({"end": true, "count": count})));
                 lines
             }
             None => error("unknown_kind"),
         },
         "insert" => {
             let kind = request["kind"].as_str().unwrap_or("");
+            // Android drops messages from any app but the messages app while saying they were added.
+            if matches!(kind, "sms" | "mms") && !personal.role.holder.is_empty() {
+                return error("not_default_sms");
+            }
+            if !matches!(kind, "contacts" | "calllog" | "calendar" | "sms" | "mms") {
+                return error("unknown_kind");
+            }
             let items = request["items"].as_array().cloned().unwrap_or_default();
             let inserted = items
                 .iter()
@@ -509,7 +713,10 @@ fn answers(
                 .count();
             let failed = items.len() - inserted;
             personal.role.quiet |= personal.role.quiet_after_adding;
-            vec![json!({"id": id, "ok": true, "inserted": inserted, "failed": failed})]
+            vec![with_id(
+                id,
+                json!({"ok": true, "inserted": inserted, "failed": failed}),
+            )]
         }
         "sms_role" => vec![personal.role.answer(id)],
         _ => error("unknown_op"),

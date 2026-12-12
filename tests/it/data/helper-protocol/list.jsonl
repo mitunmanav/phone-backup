@@ -1,0 +1,28 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "contacts": [{"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}], "calllog": [{"number": "+15550100", "date": "1700000000000", "duration": "60", "type": "1", "new": "0", "is_read": "1"}], "calendar": [{"title": "Dentist", "dtstart": "1700000000000", "dtend": "1700003600000", "eventTimezone": "UTC", "calendar_displayName": "Personal", "deleted": "0"}], "sms": [{"address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "read": "1", "seen": "1"}], "mms": [{"date": "1700000000", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": [{"ct": "text/plain", "cl": "text_0.txt", "text": "hello"}]}]}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "list-contacts", "op": "list", "kind": "contacts"}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-contacts", "end": true, "count": 1}}
+{"send": {"id": "list-calllog", "op": "list", "kind": "calllog"}}
+{"get": {"id": "list-calllog", "item": {"number": "+15550100", "date": "1700000000000", "duration": "60", "type": "1", "new": "0", "is_read": "1"}}}
+{"get": {"id": "list-calllog", "end": true, "count": 1}}
+{"send": {"id": "list-calendar", "op": "list", "kind": "calendar"}}
+{"get": {"id": "list-calendar", "item": {"title": "Dentist", "dtstart": "1700000000000", "dtend": "1700003600000", "eventTimezone": "UTC", "calendar_displayName": "Personal", "deleted": "0"}}}
+{"get": {"id": "list-calendar", "end": true, "count": 1}}
+{"send": {"id": "list-sms", "op": "list", "kind": "sms"}}
+{"get": {"id": "list-sms", "item": {"address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "read": "1", "seen": "1"}}}
+{"get": {"id": "list-sms", "end": true, "count": 1}}
+{"send": {"id": "list-mms", "op": "list", "kind": "mms"}}
+{"get": {"id": "list-mms", "item": {"date": "1700000000", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": [{"ct": "text/plain", "cl": "text_0.txt", "text": "hello"}]}}}
+{"get": {"id": "list-mms", "end": true, "count": 1}}
+{"send": {"id": "list-photos", "op": "list", "kind": "photos"}}
+{"get": {"id": "list-photos", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": 9, "op": "delete", "kind": "sms"}}
+{"get": {"id": 9, "ok": false, "error": "unknown_op"}}
+{"send": {"op": "list"}}
+{"get": {"ok": false, "error": "unknown_kind"}}
+{"send": {"op": "nothing"}}
+{"get": {"ok": false, "error": "unknown_op"}}
+{"send": "not json"}
+{"closed": true}

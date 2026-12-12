@@ -96,8 +96,13 @@ rules for what an insert keeps), and picture-message parts are read with `conten
 a phone. Add personal data with `add_contact`, `add_call`, `add_event`, `add_text` and
 `add_picture_message`; read it back with `contacts()`, `calls()`, `events()`, `texts()` and
 `picture_messages()`. A plain `FakePhone::new()` has no helper, so scenarios without personal
-data pick `common::files_only()`. When the helper's answers change in `companion/`, change the
-fake in the same commit.
+data pick `common::files_only()`.
+
+The transcripts in `tests/it/data/helper-protocol/` hold the fake and the helper to the same
+protocol: `helper_protocol` in `tests/it/phone.rs` replays each one against the fake, and the
+helper's JVM test `TranscriptTest` replays the same files against its `Protocol.kt`. A change to
+what the helper says fails one of them until the transcripts, the fake and `companion/` agree,
+so change all three in the same commit (see the README beside the transcripts).
 
 Unit tests inside `src/` cannot reach `tests/it/`; a file that needs a phone there keeps a tiny
 stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
