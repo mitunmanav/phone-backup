@@ -367,7 +367,8 @@ pub struct Opened {
 
 /// What the archive's entries say before anything is unpacked.
 struct Survey {
-    names: Vec<String>,
+    /// Each entry's place in the backup, in the archive's order.
+    names: Vec<BackupRel>,
     /// Some entry has a password.
     encrypted: bool,
     /// Bytes once unpacked.
@@ -378,16 +379,10 @@ struct Survey {
 /// names that fits in memory.
 const MAX_ENTRIES: usize = 2_000_000;
 
-/// True when Windows cannot keep `name` (a path inside the archive) as it is: a part with a
-/// character Windows refuses, a trailing dot or space, or a device name such as CON.
-fn unfit_for_windows(name: &str) -> bool {
-    name.split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .any(|part| {
-            part.chars().any(disk::refused)
-                || part.ends_with(['.', ' '])
-                || disk::is_device_name(part)
-        })
+/// `name` (a path inside the archive, `/` or `\\` between its parts, a folder's ending in one)
+/// as a place in the backup; None when a backup cannot hold it.
+fn entry_rel(name: &str) -> Option<BackupRel> {
+    BackupRel::new(name.replace('\\', "/").trim_end_matches('/'))
 }
 
 /// Looks over every entry first: an archive mixing files with and without a password, or
@@ -417,17 +412,22 @@ fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, Stri
         // library also turns down names Windows cannot keep, so those are told apart first.
         let climbs = name.split(['/', '\\']).any(|part| part == "..");
         let outside = f.enclosed_name().is_none();
-        if outside && (climbs || !unfit_for_windows(&name)) {
+        let Some(rel) = entry_rel(&name) else {
+            // On Windows the zip library also turns down names Windows cannot keep.
+            let fit = name
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .all(disk::fit_part);
+            let why = if climbs || (outside && fit) {
+                "would land outside its folder"
+            } else {
+                "Windows cannot keep"
+            };
             return Err(format!(
-                "This archive holds a file named {name} that would land outside its folder, so it was not opened."
+                "This archive holds a file named {name} that {why}, so it was not opened."
             ));
-        }
-        if unfit_for_windows(&name) {
-            return Err(format!(
-                "This archive holds a file named {name} that Windows cannot keep, so it was not opened."
-            ));
-        }
-        names.push(name.clone());
+        };
+        names.push(rel);
         let key = name.replace('\\', "/").to_lowercase();
         let parts: Vec<&str> = key.split('/').filter(|p| !p.is_empty()).collect();
         for n in 1..parts.len() {
@@ -754,19 +754,20 @@ fn unpack<R: Read + io::Seek>(
             a.by_index(i)
         }
         .map_err(|_| "That password does not open this archive.".to_string())?;
-        // The survey refused names that climb out of the folder.
-        let name = f
-            .enclosed_name()
+        // The survey read every entry's name as a place in the backup, in the same order.
+        let name = survey
+            .names
+            .get(i)
             .ok_or_else(|| "This archive is damaged.".to_string())?;
         if f.is_dir() {
             continue;
         }
-        let name_s = name.to_string_lossy().replace('\\', "/");
+        let name_s = name.as_str();
         // A password file is never taken from an archive: the backup gets its own.
-        if is_named(&name_s, &[LOCK, LOCK_COPY]) {
+        if is_named(name_s, &[LOCK, LOCK_COPY]) {
             continue;
         }
-        if is_named(&name_s, &[MARK]) {
+        if is_named(name_s, &[MARK]) {
             // A few hundred bytes when this app wrote it: a damaged archive must not make it
             // fill this computer's memory.
             let mut text = String::new();
@@ -788,7 +789,7 @@ fn unpack<R: Read + io::Seek>(
             count(i + 1),
             count(survey.names.len())
         ));
-        let to = folder.join(&name);
+        let to = folder.at(name);
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         }
@@ -1230,10 +1231,8 @@ mod tests {
                 .unwrap();
             assert!(err.contains("Windows cannot keep"), "{bad}: {err}");
         }
-        assert!(!unfit_for_windows("sdcard_1234-AB/DCIM/IMG_1.jpg"));
-        assert!(!unfit_for_windows(
-            "history/2026-12-08_101010/files/a.txt.pbenc"
-        ));
+        assert!(entry_rel("sdcard_1234-AB/DCIM/IMG_1.jpg").is_some());
+        assert!(entry_rel("history/2026-12-08_101010/files/a.txt.pbenc").is_some());
     }
 
     #[test]
