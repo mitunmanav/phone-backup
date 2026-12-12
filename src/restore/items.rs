@@ -1,6 +1,17 @@
 //! The contacts, calls, events and messages a backup holds, in the shape the helper adds them,
 //! and which of them a phone already has. Nothing here talks to a phone.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use crate::backup::{SavedFile, saved_attachments};
 use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
@@ -108,8 +119,9 @@ fn starts_with_rows_sealed(at: &Path) -> bool {
     struct First(Vec<u8>);
     impl std::io::Write for First {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            let room = 4 - self.0.len();
-            self.0.extend_from_slice(&b[..room.min(b.len())]);
+            let room = 4usize.saturating_sub(self.0.len());
+            let (head, _) = b.split_at(room.min(b.len()));
+            self.0.extend_from_slice(head);
             if self.0.len() == 4 {
                 return Err(std::io::ErrorKind::WriteZero.into());
             }
@@ -257,7 +269,7 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                 .filter(|a| !a[1].is_empty())
                 .map(|a| json!({"address": a[1], "type": a[2].trim()}))
                 .collect();
-            let (mut media, mut kept_media) = (0, 0);
+            let (mut media, mut kept_media) = (0usize, 0usize);
             let mut unsaved = Vec::new();
             let parts: Vec<Value> = parts_of
                 .get(m[0].as_str())
@@ -267,7 +279,7 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                 .filter_map(|p| {
                     let mut part = json!({"ct": p[2], "cl": p[3], "text": p[4]});
                     if !["text/plain", "application/smil"].contains(&p[2].as_str()) {
-                        media += 1;
+                        media = media.saturating_add(1);
                         let name = saved
                             .get(&p[0])
                             .filter(|a| a.fits(&p[0], &p[1], &m[1], &p[3]))
@@ -276,18 +288,18 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                             unsaved.push(json!({"ct": p[2], "cl": p[3]}));
                             return None;
                         };
-                        part["file"] = name.to_string_lossy().into_owned().into();
-                        kept_media += 1;
+                        put(&mut part, "file", name.to_string_lossy().into_owned().into());
+                        kept_media = kept_media.saturating_add(1);
                     }
                     Some(part)
                 })
                 .collect();
             let mut item = json!({"date": m[1], "msg_box": m[2], "sub": m[3], "addresses": addresses, "parts": parts});
             if media > 0 && kept_media == 0 {
-                item["lost"] = true.into();
+                put(&mut item, "lost", true.into());
             }
             if !unsaved.is_empty() {
-                item["unsaved"] = unsaved.into();
+                put(&mut item, "unsaved", unsaved.into());
             }
             item
         })
@@ -326,8 +338,7 @@ fn event_length(item: &Value) -> Option<String> {
     let ms = str_of(item, "dtend")
         .parse::<i64>()
         .ok()
-        .filter(|end| *end >= start)
-        .map(|end| end - start)
+        .and_then(|end| end.checked_sub(start).filter(|ms| *ms >= 0))
         .or_else(|| duration_ms(str_of(item, "duration")))?;
     Some(if str_of(item, "allDay") == "1" {
         format!("{}d", (ms / 86_400_000).max(1))
@@ -357,9 +368,16 @@ pub(super) fn unsendable(kind: &str, item: &Value) -> Value {
     if kind == "sms" && matches!(str_of(&item, key), "4" | "6")
         || kind == "mms" && str_of(&item, key) == "4"
     {
-        item[key] = "5".into();
+        put(&mut item, key, "5".into());
     }
     item
+}
+
+/// Sets `key` in an item; an item that is not a list of fields stays as it is.
+fn put(item: &mut Value, key: &str, value: Value) {
+    if let Some(fields) = item.as_object_mut() {
+        fields.insert(key.to_string(), value);
+    }
 }
 
 /// What tells contacts apart: the name, and the numbers, emails and other details, each
@@ -616,7 +634,10 @@ pub(super) fn missing<'a>(
     let mut take = |key: &str| {
         let list = free.get_mut(key)?;
         while let Some(i) = list.pop() {
-            if !std::mem::replace(&mut taken[i], true) {
+            if taken
+                .get_mut(i)
+                .is_some_and(|t| !std::mem::replace(t, true))
+            {
                 return Some(i);
             }
         }
@@ -626,9 +647,9 @@ pub(super) fn missing<'a>(
     let mut found = vec![false; saved.len()];
     // Exact keys first, so a looser one never takes the phone item an exact one needs.
     for loose in [false, true] {
-        for (i, (keys, is_loose)) in keys.iter().enumerate() {
+        for ((keys, is_loose), found) in keys.iter().zip(found.iter_mut()) {
             if *is_loose == loose {
-                found[i] = keys.iter().any(|key| take(key).is_some());
+                *found = keys.iter().any(|key| take(key).is_some());
             }
         }
     }
