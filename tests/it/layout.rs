@@ -645,3 +645,104 @@ fn a_step_number_used_twice_is_found() {
 
     assert_eq!(repeated_steps(text), [2]);
 }
+
+/// The lints that keep the app writing through src/disk and reporting problems in place of
+/// panics (clippy.toml, Cargo.toml).
+const GUARDED: [&str; 4] = ["disallowed_methods", "unwrap_used", "expect_used", "panic"];
+
+/// How many times the app sets a guarded lint aside today. Lower it when an exception goes;
+/// raising it needs the owner's yes.
+const EXCEPTIONS: usize = 27;
+
+/// Where tests may set the guarded lints aside: test builds write their made-up files plainly.
+const TEST_ALLOWS: [&str; 3] = ["src/lib.rs", "src/app/main.rs", "tests/it/main.rs"];
+
+/// An `expect` of guarded lints: its line, the lints, and whether it gives a reason.
+type Exception = (usize, Vec<&'static str>, bool);
+
+/// The guarded lints each `expect` attribute in `text` sets aside, and whether it gives a
+/// reason; and the line of every `allow` of a guarded lint.
+fn lint_exceptions(text: &str) -> (Vec<Exception>, Vec<usize>) {
+    let lines: Vec<&str> = text.lines().collect();
+    let (mut expects, mut allows) = (Vec::new(), Vec::new());
+    for (n, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        let opens = |word: &str| {
+            t.starts_with(&format!("#[{word}(")) || t.starts_with(&format!("#![{word}("))
+        };
+        let attr = || {
+            let end = lines[n..]
+                .iter()
+                .position(|l| l.trim_end().ends_with(")]"))
+                .unwrap_or(0);
+            lines[n..=n + end].join(" ")
+        };
+        let named = |attr: &str| -> Vec<&'static str> {
+            let words: Vec<&str> = attr
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .collect();
+            GUARDED
+                .into_iter()
+                .filter(|lint| words.contains(&format!("clippy::{lint}").as_str()))
+                .collect()
+        };
+        if opens("expect") {
+            let attr = attr();
+            let lints = named(&attr);
+            if !lints.is_empty() {
+                expects.push((n + 1, lints, attr.contains("reason = \"")));
+            }
+        } else if (opens("allow") || t.contains("allow(clippy::")) && !named(&attr()).is_empty() {
+            allows.push(n + 1);
+        }
+    }
+    (expects, allows)
+}
+
+#[test]
+fn the_app_sets_its_guarded_lints_aside_no_more_than_before() {
+    let mut files = rust_files("src");
+    files.push(("build.rs".into(), repo().join("build.rs")));
+    files.push(("tests/it/main.rs".into(), repo().join("tests/it/main.rs")));
+    let mut count = 0;
+    for (rel, path) in files {
+        let (expects, allows) = lint_exceptions(&fs::read_to_string(&path).unwrap());
+        for (line, lints, reason) in expects {
+            assert!(
+                reason,
+                "{rel}:{line}: an #[expect] of {lints:?} gives no reason. Say why this place may do it."
+            );
+            count += lints.len();
+        }
+        for line in allows {
+            assert!(
+                TEST_ALLOWS.contains(&rel.as_str()),
+                "{rel}:{line}: a guarded lint is turned off with `allow`. Use #[expect(..., reason = \"...\")] on the one statement, so it is counted and fails once it is not needed."
+            );
+        }
+    }
+    assert!(
+        count <= EXCEPTIONS,
+        "The app now sets a guarded lint aside {count} times, more than the {EXCEPTIONS} allowed. Use src/disk's writers and return errors in place of new exceptions."
+    );
+    assert!(
+        count == EXCEPTIONS,
+        "Exceptions went down to {count}. Lower EXCEPTIONS in tests/it/layout.rs to {count}, so they cannot come back."
+    );
+}
+
+#[test]
+fn guarded_lint_exceptions_are_counted_and_need_a_reason() {
+    let text = "#[expect(clippy::unwrap_used, clippy::panic, reason = \"x\")]\nfn a() {}\n#[expect(\n    clippy::expect_used,\n)]\nfn b() {}\n#[expect(clippy::too_many_lines, reason = \"x\")]\nfn c() {}\n#[allow(clippy::disallowed_methods)]\nfn d() {}\n#[allow(clippy::needless_return)]\nfn e() {}\n";
+
+    let (expects, allows) = lint_exceptions(text);
+
+    assert_eq!(
+        expects,
+        [
+            (1, vec!["unwrap_used", "panic"], true),
+            (3, vec!["expect_used"], false)
+        ]
+    );
+    assert_eq!(allows, [9]);
+}
