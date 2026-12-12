@@ -392,3 +392,256 @@ fn a_push_trigger_is_read_up_to_the_next_trigger() {
         ["branches-ignore: [\"x\"]", "paths:", "- a"]
     );
 }
+
+/// The modules around line `n`, innermost first: every less-indented line above it that opens
+/// a `mod`.
+fn mods_around<'a>(lines: &[&'a str], n: usize) -> Vec<&'a str> {
+    let mut depth = indent(lines[n]);
+    let mut out = Vec::new();
+    for line in lines[..n].iter().rev() {
+        if line.trim().is_empty() || indent(line) >= depth {
+            continue;
+        }
+        depth = indent(line);
+        if let Some(name) = enclosing_mod(&[line], depth + 1) {
+            out.push(name);
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// The name of the function line `n` sits in, the innermost one.
+fn fn_around<'a>(lines: &[&'a str], n: usize) -> &'a str {
+    let depth = indent(lines[n]);
+    lines[..n]
+        .iter()
+        .rev()
+        .filter(|l| indent(l) < depth)
+        .find_map(|l| {
+            let rest = l.trim().split("fn ").nth(1)?;
+            rest.split(['(', '<']).next()
+        })
+        .unwrap_or("")
+}
+
+/// Test code: all of a file under `tests/`, and the test modules of one under `src/`. Gives
+/// each line's number, its text and the modules around it.
+fn test_lines<'a>(rel: &str, text: &'a str) -> Vec<(usize, &'a str, Vec<&'a str>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    (0..lines.len())
+        .filter_map(|n| {
+            let mods = mods_around(&lines, n);
+            let test = rel.starts_with("tests/")
+                || mods.iter().any(|m| ["tests", "speed", "big"].contains(m));
+            test.then(|| (n, lines[n], mods))
+        })
+        .collect()
+}
+
+/// Modules whose tests are slow or need a phone on purpose; `cargo medium` skips them.
+const SLOW: [&str; 3] = ["on_phone", "speed", "big"];
+
+/// Tests that wait on a real timer, and why nothing else will do.
+const MAY_SLEEP: [(&str, &str, &str); 2] = [
+    (
+        "src/disk/staging.rs",
+        "commit_waits_for_a_file_held_open_for_a_moment",
+        "it stands in for antivirus holding a file for a moment: the retry under test runs on real time",
+    ),
+    (
+        "src/app/sound.rs",
+        "a_new_sound_cuts_off_the_last",
+        "someone listens: each sound must play long enough to be heard",
+    ),
+];
+
+/// Where test code sleeps, outside the slow modules and `MAY_SLEEP`.
+fn test_sleeps(rel: &str, text: &str) -> Vec<String> {
+    let all: Vec<&str> = text.lines().collect();
+    let sleep = concat!("thread::", "sleep");
+    test_lines(rel, text)
+        .into_iter()
+        .filter(|(_, line, mods)| line.contains(sleep) && !mods.iter().any(|m| SLOW.contains(m)))
+        .filter(|(n, ..)| {
+            let name = fn_around(&all, *n);
+            !MAY_SLEEP.iter().any(|(f, t, _)| *f == rel && *t == name)
+        })
+        .map(|(n, ..)| format!("{rel}:{}", n + 1))
+        .collect()
+}
+
+#[test]
+fn tests_do_not_wait_on_a_timer() {
+    // A test that sleeps is slow, and flaky on a busy machine: wait on a count, a channel or
+    // `job::Clock::Test` instead.
+    for dir in ["src", "tests"] {
+        for (rel, path) in rust_files(dir) {
+            let found = test_sleeps(&rel, &fs::read_to_string(&path).unwrap());
+            assert!(
+                found.is_empty(),
+                "{found:?}: a test sleeps. Wait on what it is waiting for (a count, a channel, job::Clock::Test), or move it to `mod on_phone`, `mod speed` or `mod big`."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sleep_in_a_test_is_found_but_not_in_slow_tests_or_the_app() {
+    let sleep = concat!("thread::", "sleep");
+    let text = format!(
+        "fn app() {{\n    std::{sleep}(D);\n}}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn quick() {{\n        std::{sleep}(D);\n    }}\n    mod on_phone {{\n        fn slow() {{\n            std::{sleep}(D);\n        }}\n    }}\n}}\n"
+    );
+
+    assert_eq!(test_sleeps("src/a.rs", &text), ["src/a.rs:8"]);
+    assert_eq!(
+        test_sleeps(
+            "tests/it/a.rs",
+            &format!("fn helper() {{\n    std::{sleep}(D);\n}}\n")
+        ),
+        ["tests/it/a.rs:2"]
+    );
+}
+
+#[test]
+fn every_timer_a_test_may_wait_on_is_still_there() {
+    for (rel, name, why) in MAY_SLEEP {
+        assert!(!why.is_empty());
+        assert!(
+            read(rel).contains(&format!("fn {name}(")),
+            "{rel} has no test `{name}` any more: take it out of MAY_SLEEP."
+        );
+    }
+}
+
+/// Where test code outside `on_phone` presses the app's Stop or Pause button, which every job
+/// running in the same test run sees.
+fn button_presses(rel: &str, text: &str) -> Vec<String> {
+    test_lines(rel, text)
+        .into_iter()
+        .filter(|(_, line, mods)| {
+            let store = concat!(".st", "ore(");
+            (line.contains(&format!("STOP{store}")) || line.contains(&format!("PAUSE{store}")))
+                && !mods.contains(&"on_phone")
+        })
+        .map(|(n, ..)| format!("{rel}:{}", n + 1))
+        .collect()
+}
+
+#[test]
+fn tests_do_not_press_the_shared_stop_or_pause() {
+    for dir in ["src", "tests"] {
+        for (rel, path) in rust_files(dir) {
+            let found = button_presses(&rel, &fs::read_to_string(&path).unwrap());
+            assert!(
+                found.is_empty(),
+                "{found:?}: a test presses the app-wide Stop or Pause, so other tests' jobs stop or pause too. Give the code under test its own stop or pause (see protect_paused), and press that."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_shared_button_pressed_in_a_test_is_found_but_not_on_a_phone_or_in_the_app() {
+    let text = "fn app() {\n    STOP.@(true, R);\n}\n#[cfg(test)]\nmod tests {\n    fn t() {\n        job::PAUSE.@(true, R);\n    }\n    mod on_phone {\n        fn p() {\n            STOP.@(true, R);\n        }\n    }\n}\n"
+        .replace('@', concat!("st", "ore"));
+
+    assert_eq!(button_presses("src/a.rs", &text), ["src/a.rs:7"]);
+}
+
+/// Each `on_phone` test in `text`, with whether it is ignored until a phone is set.
+fn phone_tests(text: &str) -> Vec<(String, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        if line.trim() != "#[test]" || !mods_around(&lines, n).contains(&"on_phone") {
+            continue;
+        }
+        let rest = &lines[n + 1..];
+        let Some(at) = rest.iter().position(|l| l.trim_start().starts_with("fn ")) else {
+            continue;
+        };
+        let name = rest[at]
+            .trim()
+            .trim_start_matches("fn ")
+            .split('(')
+            .next()
+            .unwrap_or("");
+        let ignored = rest[..at]
+            .iter()
+            .any(|l| l.trim().starts_with("#[ignore = \"needs a phone"));
+        out.push((name.to_string(), ignored));
+    }
+    out
+}
+
+#[test]
+fn every_phone_test_waits_for_a_phone_and_has_a_checklist_step() {
+    let checklist = read("docs/PHONE-CHECKLIST.md");
+    let mut count = 0;
+    for (rel, path) in rust_files("src") {
+        for (name, ignored) in phone_tests(&fs::read_to_string(&path).unwrap()) {
+            count += 1;
+            assert!(
+                ignored,
+                "{rel}: `{name}` sits in `mod on_phone` but runs without a phone. Add #[ignore = \"needs a phone or emulator: set PB_E2E_SERIAL\"]."
+            );
+            assert!(
+                checklist.contains(&format!("`{name}`")),
+                "{rel}: `{name}` is not named in docs/PHONE-CHECKLIST.md. Name it in the step it checks, or in the table under step 4."
+            );
+        }
+    }
+    assert!(
+        count > 0,
+        "no phone tests found: the check reads the wrong files"
+    );
+}
+
+#[test]
+fn a_phone_test_is_read_with_its_ignore() {
+    let text = "mod tests {\n    mod on_phone {\n        #[test]\n        #[ignore = \"needs a phone or emulator\"]\n        fn waits() {}\n\n        #[test]\n        fn runs_anyway() {}\n    }\n    #[test]\n    fn quick() {}\n}\n";
+
+    assert_eq!(
+        phone_tests(text),
+        [
+            ("waits".to_string(), true),
+            ("runs_anyway".to_string(), false)
+        ]
+    );
+}
+
+/// Step numbers that appear more than once in a checklist.
+fn repeated_steps(text: &str) -> Vec<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut twice = Vec::new();
+    for line in text.lines() {
+        let Some((number, _)) = line.split_once(". ") else {
+            continue;
+        };
+        if let Ok(n) = number.parse::<u32>()
+            && !seen.insert(n)
+        {
+            twice.push(n);
+        }
+    }
+    twice
+}
+
+#[test]
+fn every_checklist_step_has_its_own_number() {
+    let twice = repeated_steps(&read("docs/PHONE-CHECKLIST.md"));
+    assert!(
+        twice.is_empty(),
+        "docs/PHONE-CHECKLIST.md numbers steps {twice:?} more than once. Number new steps after the last one."
+    );
+}
+
+#[test]
+fn a_step_number_used_twice_is_found() {
+    let text = "1. One\n2. Two\n   3. not a step, indented\n2. Again\n";
+
+    assert_eq!(repeated_steps(text), [2]);
+}
