@@ -731,6 +731,57 @@ fn the_app_sets_its_guarded_lints_aside_no_more_than_before() {
     );
 }
 
+/// The files outside src/disk whose `expect` attributes set the write ban aside.
+fn plain_writes_outside_disk(files: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (rel, text) in files {
+        if rel.starts_with("src/disk/") || TEST_ALLOWS.contains(&rel.as_str()) {
+            continue;
+        }
+        let (expects, _) = lint_exceptions(text);
+        for (line, lints, _) in expects {
+            if lints.contains(&"disallowed_methods") {
+                found.push(format!("{rel}:{line}"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn only_src_disk_writes_files_plainly() {
+    let files: Vec<(String, String)> = rust_files("src")
+        .into_iter()
+        .map(|(rel, path)| (rel, fs::read_to_string(path).unwrap()))
+        .collect();
+
+    let found = plain_writes_outside_disk(&files);
+
+    assert!(
+        found.is_empty(),
+        "{found:?} write, copy, move or link files plainly. Use disk::write_whole, disk::Staged, disk::copy_whole, disk::rename_patiently or disk::link, so a crash never leaves a half file."
+    );
+}
+
+#[test]
+fn a_plain_write_outside_src_disk_is_found() {
+    let ban = "#[expect(clippy::disallowed_methods, reason = \"x\")]\nfs::write(a, b);\n";
+    let files = [
+        ("src/disk/staging.rs".to_string(), ban.to_string()),
+        (
+            "src/phone/awake.rs".to_string(),
+            format!("fn a() {{}}\n{ban}"),
+        ),
+        ("src/lib.rs".to_string(), ban.to_string()),
+        (
+            "src/store.rs".to_string(),
+            "#[expect(clippy::unwrap_used, reason = \"x\")]\n".to_string(),
+        ),
+    ];
+
+    assert_eq!(plain_writes_outside_disk(&files), ["src/phone/awake.rs:2"]);
+}
+
 #[test]
 fn guarded_lint_exceptions_are_counted_and_need_a_reason() {
     let text = "#[expect(clippy::unwrap_used, clippy::panic, reason = \"x\")]\nfn a() {}\n#[expect(\n    clippy::expect_used,\n)]\nfn b() {}\n#[expect(clippy::too_many_lines, reason = \"x\")]\nfn c() {}\n#[allow(clippy::disallowed_methods)]\nfn d() {}\n#[allow(clippy::needless_return)]\nfn e() {}\n";
