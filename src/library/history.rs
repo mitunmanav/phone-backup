@@ -361,7 +361,7 @@ fn plain_rel(path: &str) -> &str {
 /// The backup as it was right after one run: the latest folder, with `swap` files taken from
 /// a later run's history instead, and `skip` files left out because they came later. Both
 /// are keyed by the file's own name, without `.pbenc`.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq)]
 pub struct AsOf {
     pub swap: HashMap<String, PathBuf>,
     pub skip: HashSet<String>,
@@ -400,11 +400,13 @@ impl AsOf {
 /// The backup as it was right after run `name`. Err when no run of that name is kept: a later
 /// backup removed it, and the latest files must never stand in for it.
 pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
-    let runs = try_runs(root)?;
+    as_of_in(root, &try_runs(root)?, name).ok_or_else(|| no_longer_kept(name))
+}
+
+/// [`as_of`] among the kept `runs`, oldest first; None when no run is named `name`.
+fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     let mut v = AsOf::default();
-    let Some(at) = runs.iter().position(|r| r.name == name) else {
-        return Err(no_longer_kept(name));
-    };
+    let at = runs.iter().position(|r| r.name == name)?;
     // The first later run to touch a file decides: it replaced the copy this version had, or
     // added a file this version did not have.
     let mut decided = HashSet::new();
@@ -429,7 +431,7 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
             }
         }
     }
-    Ok(v)
+    Some(v)
 }
 
 /// What a restore or the Read page says when the version picked is not kept any more.
@@ -1016,7 +1018,7 @@ fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
 /// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
 /// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
 /// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
-/// ages read from it would be too.
+/// ages read from it would be too. Fewer go when a damaged record would change places.
 pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1031,33 +1033,59 @@ fn prune_at(
     now: i64,
 ) -> Result<usize, String> {
     let runs = try_runs(root)?;
-    let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
-    let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
-    let by_age = months.filter(|_| now >= newest);
     let mut gone = 0;
-    // Runs go by age oldest first, only up to the first one that is not old: a middle run that
-    // only looks old (the clock was wrong when it ran) stays, or an older version would show a
-    // later copy.
-    let mut all_old = true;
-    for (i, run) in runs.iter().enumerate() {
-        let is_newest = i + 1 == runs.len();
-        all_old = all_old
-            && !is_newest
-            && by_age.is_some_and(|m| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400);
-        if i < too_many || all_old {
-            let Some(dir) = run_dir(root, &run.name) else {
-                continue;
-            };
-            remove_run_folder(&dir)
-                .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
-            gone += 1;
-        }
+    for run in &runs[..to_prune(&runs, keep, months, now)] {
+        let Some(dir) = run_dir(root, &run.name) else {
+            continue;
+        };
+        remove_run_folder(&dir).map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
+        gone += 1;
     }
     let history = root.at(&BackupRel::fixed(HISTORY));
     if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&history);
     }
     Ok(gone)
+}
+
+/// How many of `runs`, oldest first, [`prune`] removes.
+fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, now: i64) -> usize {
+    let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
+    let by_age = months.filter(|_| now >= newest);
+    // Runs go by age oldest first, only up to the first one that is not old: a middle run that
+    // only looks old (the clock was wrong when it ran) stays, or an older version would show a
+    // later copy.
+    let old = by_age.map_or(0, |m| {
+        runs[..runs.len().saturating_sub(1)]
+            .iter()
+            .take_while(|run| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400)
+            .count()
+    });
+    let most = too_many.max(old);
+    if !runs.iter().any(|r| r.damaged) {
+        return most;
+    }
+    // A run with a damaged record is placed by the clock alone. Where that clock was once wrong,
+    // taking an earlier run away can move it past a run it stood before, and its version would
+    // then show other files. Fewer runs go in that case: one kept too long does no harm.
+    let order_stays = |gone: &usize| {
+        let mut left: Vec<Run> = runs[*gone..]
+            .iter()
+            .map(|r| Run {
+                name: r.name.clone(),
+                when: r.when,
+                seq: r.seq,
+                damaged: r.damaged,
+                ..Run::default()
+            })
+            .collect();
+        in_order(&mut left);
+        left.iter()
+            .map(|r| &r.name)
+            .eq(runs[*gone..].iter().map(|r| &r.name))
+    };
+    (0..=most).rev().find(order_stays).unwrap_or(0)
 }
 
 /// The log line of a copy kept in history.
@@ -1777,6 +1805,29 @@ mod tests {
         in_order(&mut runs);
         let names: Vec<_> = runs.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["old-1", "old-2", "new"]);
+    }
+
+    #[test]
+    fn pruning_never_moves_a_run_with_a_damaged_record_past_another() {
+        // The clock was set back after r1, and r3's record is damaged: the clock alone places
+        // it, between r1 and r2 as they now stand, and without r1 it would come after r2.
+        let run = |name: &str, when, seq, damaged| Run {
+            name: name.into(),
+            when,
+            seq,
+            damaged,
+            ..Run::default()
+        };
+        let mut runs = [
+            run("r1", 10, 1, false),
+            run("r2", 1, 2, false),
+            run("r3", 5, 0, true),
+        ];
+        in_order(&mut runs);
+        assert_eq!(runs.each_ref().map(|r| r.name.as_str()), ["r1", "r3", "r2"]);
+
+        assert_eq!(to_prune(&runs, Some(2), None, 20), 0);
+        assert_eq!(to_prune(&runs, Some(1), None, 20), 2);
     }
 
     #[test]
