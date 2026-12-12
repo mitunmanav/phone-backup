@@ -1090,3 +1090,64 @@ fn a_panic_caught_elsewhere_is_found() {
 
     assert_eq!(panics_caught(&files), ["src/restore/personal.rs:2"]);
 }
+
+/// Code that reads what a phone or a backup holds, where any number can be too big and any
+/// place can be missing. Each refuses unchecked arithmetic, indexing and narrowing casts.
+const PARSERS: [&str; 6] = [
+    "src/backup/mod.rs",
+    "src/disk/bytes.rs",
+    "src/export/mod.rs",
+    "src/password/crypt.rs",
+    "src/phone/helper.rs",
+    "src/restore/items.rs",
+];
+
+const CHECKED: [&str; 3] = [
+    "clippy::arithmetic_side_effects",
+    "clippy::indexing_slicing",
+    "clippy::cast_possible_truncation",
+];
+
+/// The checks in `CHECKED` that a module's own lint attribute, the `#![...]` before its first
+/// item, leaves out.
+fn unchecked(text: &str) -> Vec<&'static str> {
+    let head: String = text
+        .lines()
+        .take_while(|l| !l.starts_with("use ") && !l.starts_with("pub ") && !l.starts_with("mod "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let attr = head.split_once("#![").map_or("", |(_, a)| a);
+    CHECKED
+        .into_iter()
+        .filter(|lint| !attr.contains(lint))
+        .collect()
+}
+
+#[test]
+fn code_that_reads_phones_and_backups_refuses_unchecked_numbers() {
+    for rel in PARSERS {
+        let missing = unchecked(&read(rel));
+        assert!(
+            missing.is_empty(),
+            "{rel} no longer refuses {missing:?}. Use checked or saturating arithmetic and get() instead of turning the lint off."
+        );
+    }
+}
+
+#[test]
+fn a_module_without_the_number_checks_is_found() {
+    let checked = "//! Doc.\n\n#![cfg_attr(not(test), warn(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation))]\n\nuse std::fs;\n";
+    let half =
+        "//! Doc.\n\n#![cfg_attr(not(test), warn(clippy::indexing_slicing))]\n\nuse std::fs;\n";
+    let later = "//! Doc.\n\nuse std::fs;\n\n#![warn(clippy::arithmetic_side_effects)]\n";
+
+    assert!(unchecked(checked).is_empty());
+    assert_eq!(
+        unchecked(half),
+        [
+            "clippy::arithmetic_side_effects",
+            "clippy::cast_possible_truncation"
+        ]
+    );
+    assert_eq!(unchecked(later), CHECKED);
+}
