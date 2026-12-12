@@ -1646,6 +1646,63 @@ fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
 }
 
 #[test]
+fn a_restore_unplugged_at_any_push_replaces_and_doubles_nothing() {
+    const MINE: &str = "/sdcard/Documents/b.bin";
+    let dest = folder();
+    let old = FakePhone::new();
+    for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
+        for name in ["a", "b"] {
+            old.put(
+                &format!("/sdcard/{dir}/{name}.bin"),
+                format!("{dir} {name}"),
+            );
+        }
+    }
+    let root = back_up(&old, dest.path());
+    let cut_restore = |n: usize| -> bool {
+        let new = FakePhone::new();
+        // The new phone has its own file under a backed-up name.
+        new.put(MINE, "made on the new phone");
+        let whole = |path: &str| match path {
+            MINE => Some(b"made on the new phone".to_vec()),
+            _ => old.file(path),
+        };
+        new.unplug_after_pushes(n);
+
+        let cut = restore_files(&new, &root, None, None, false, &quiet).is_err();
+
+        for path in old.paths() {
+            let now = new.file(&path);
+            assert!(
+                now.is_none() || now == whole(&path),
+                "push {n}: {path}: {now:?}"
+            );
+        }
+        assert_eq!(new.file(MINE), whole(MINE), "push {n}");
+
+        new.plug_in();
+        let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+        // Every file once, whole and dated as it was, and no temporary folder.
+        assert_eq!(new.paths(), old.paths(), "push {n}: {said}");
+        for path in old.paths() {
+            assert_eq!(new.file(&path), whole(&path), "push {n}: {path}");
+            assert_eq!(new.time(&path), old.time(&path), "push {n}: {path}");
+        }
+        let folders = new.folders();
+        assert!(
+            folders.iter().all(|f| !f.contains(".phone-backup-")),
+            "push {n}: {folders:?}"
+        );
+        cut
+    };
+
+    let pushes = (0..).find(|&n| !cut_restore(n)).unwrap();
+
+    assert!(pushes >= 4, "only {pushes} pushes were cut");
+}
+
+#[test]
 fn an_unplugged_phone_stops_the_restore_at_the_next_batch() {
     let dest = folder();
     let old = FakePhone::new();

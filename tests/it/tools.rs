@@ -204,6 +204,85 @@ fn free_up_space_names_a_changed_file_kept_under_another_name() {
     );
 }
 
+/// Chooses and deletes three backed-up photos, after `upset` made something go wrong for the
+/// phone. Then checks that every photo the phone lost is whole in the backup, and that one saved
+/// on the phone meanwhile, `saved` (path, contents), is still there. Returns whether all went well.
+fn free_up_upset(upset: impl Fn(&FakePhone), saved: Option<(&str, &str)>, at: &str) -> bool {
+    let dest = folder();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let shown = phone.paths();
+    upset(&phone);
+
+    let said = match_on_phone(&phone, &root, &wanted)
+        .and_then(|(matched, _)| delete_from_phone(&phone, &root, &matched));
+
+    // What the phone holds, also under the private name a file has while it is checked.
+    let on_phone: Vec<Vec<u8>> = phone.paths().iter().filter_map(|p| phone.file(p)).collect();
+    for path in shown {
+        let name = path.rsplit('/').next().unwrap();
+        let kept = std::fs::read(root.join("files/DCIM").join(name)).unwrap();
+        let photo = format!("photo {}", name.trim_end_matches(".jpg")).into_bytes();
+        assert_eq!(kept, photo, "{at}: the backup's copy of {name} changed");
+        if said.is_ok() && saved.is_none_or(|(p, _)| p != path) {
+            assert!(
+                !on_phone.contains(&photo),
+                "{at}: {name} is still on the phone"
+            );
+        }
+    }
+    if let Some((path, text)) = saved {
+        assert!(
+            on_phone.iter().any(|b| b == text.as_bytes()),
+            "{at}: {path}, saved by another app, is gone: {said:?}"
+        );
+    }
+    said.is_ok()
+}
+
+#[test]
+fn free_up_space_unplugged_at_any_shell_line_deletes_only_what_is_backed_up() {
+    let lines = (0..)
+        .find(|&n| free_up_upset(|p| p.unplug_after_lines(n), None, &format!("line {n}")))
+        .unwrap();
+
+    assert!(lines >= 4, "only {lines} lines were cut");
+}
+
+#[test]
+fn free_up_space_on_a_phone_that_switches_off_mid_delete_loses_no_photo() {
+    let commands = (0..)
+        .find(|&n| {
+            let off = |p: &FakePhone| p.switch_off_after_delete_commands(n);
+            free_up_upset(off, None, &format!("command {n}"))
+        })
+        .unwrap();
+
+    // Three commands for each of the three photos.
+    assert_eq!(commands, 9);
+}
+
+#[test]
+fn free_up_space_never_deletes_a_photo_changed_before_any_shell_line() {
+    // As long as the photo it replaces, so only its contents tell them apart.
+    let (path, text) = ("/sdcard/DCIM/b.jpg", "PHOTO b");
+    let dest = folder();
+    let (phone, root, wanted) = backed_up(dest.path());
+    let before = phone.shell_lines().len();
+    let (matched, _) = match_on_phone(&phone, &root, &wanted).unwrap();
+    delete_from_phone(&phone, &root, &matched).unwrap();
+    let lines = phone.shell_lines().len() - before;
+    assert!(lines >= 4, "only {lines} lines");
+
+    for n in 0..lines {
+        let edit = |p: &FakePhone| p.save_after_lines(n, path, text);
+        assert!(free_up_upset(
+            edit,
+            Some((path, text)),
+            &format!("line {n}")
+        ));
+    }
+}
+
 /// A backup of one photo with a sealed copy too short to be one beside it, so its size cannot
 /// be read.
 fn with_an_unreadable_copy(dest: &Path) -> PathBuf {

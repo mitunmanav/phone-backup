@@ -6,7 +6,7 @@ use phone_backup::backup::{
     CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup, load_sums,
     update_sums, verify,
 };
-use phone_backup::disk::walk;
+use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::JobError;
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
@@ -215,6 +215,136 @@ fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+}
+
+/// Backs up a phone whose every file changed since its first backup, with one new file, and cuts
+/// it with `cut` at each pull in turn. After each cut no file is half there, and the next backup
+/// finishes with every older copy kept.
+fn cut_at_every_pull(cut: fn(&FakePhone, usize), why: JobError) {
+    const OLD: [&str; 5] = [
+        "files/A/a.txt",
+        "files/A/b.txt",
+        "files/B/c.txt",
+        "files/C/d.txt",
+        "apps/com.example/base.apk",
+    ];
+    const NEW: &str = "files/D/new.txt";
+    let on_phone = |rel: &str| match rel.strip_prefix("files/") {
+        Some(rest) => format!("/sdcard/{rest}"),
+        None => "/data/app/com.example/base.apk".to_string(),
+    };
+    let pick = || Pick {
+        data: false,
+        ..Pick::default()
+    };
+    let cut_run = |n: usize| -> bool {
+        let phone = FakePhone::new();
+        phone.add_app("com.example", &[]);
+        for rel in OLD {
+            phone.put(&on_phone(rel), format!("first {rel}"));
+        }
+        let dest = folder();
+        let root = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet)
+            .unwrap()
+            .root;
+        let first = runs(&root)[0].name.clone();
+        for rel in OLD.into_iter().chain([NEW]) {
+            phone.put_at(&on_phone(rel), format!("second, longer {rel}"), TIME + 60);
+        }
+        cut(&phone, n);
+
+        let r = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet);
+
+        let was_cut = r.is_err();
+        if was_cut {
+            assert_eq!(r.err(), Some(why.to_string()), "pull {n}");
+        }
+        let read = |version: Option<&str>, rel: &str| {
+            let found = file_as_of(&root, version, rel).unwrap()?;
+            Some(fs::read_to_string(found).unwrap())
+        };
+        let mut arrived = 0;
+        for rel in OLD.into_iter().chain([NEW]) {
+            let now = read(None, rel);
+            if now == Some(format!("second, longer {rel}")) {
+                arrived += 1;
+            } else {
+                let old = (rel != NEW).then(|| format!("first {rel}"));
+                assert_eq!(now, old, "pull {n}");
+            }
+        }
+        assert_eq!(arrived == 6, !was_cut, "pull {n}: {arrived} arrived");
+        let said = verify(&root, &quiet);
+        assert!(
+            said.as_ref().is_ok_and(|s| s.starts_with("All ")),
+            "pull {n}: {said:?}"
+        );
+        let left = unfinished(&root);
+        assert!(left.is_empty(), "pull {n}: {left:?}");
+
+        phone.plug_in();
+        phone.clear_stop();
+        let s = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet).unwrap();
+
+        assert!(
+            s.errors.is_empty() && s.problems.is_empty(),
+            "pull {n}: {:?} {:?}",
+            s.errors,
+            s.problems
+        );
+        assert_eq!(s.copied, 6 - arrived, "pull {n}");
+        for rel in OLD {
+            assert_eq!(
+                read(None, rel),
+                Some(format!("second, longer {rel}")),
+                "pull {n}"
+            );
+            assert_eq!(
+                read(Some(&first), rel),
+                Some(format!("first {rel}")),
+                "pull {n}"
+            );
+        }
+        assert_eq!(
+            read(None, NEW),
+            Some(format!("second, longer {NEW}")),
+            "pull {n}"
+        );
+        assert_eq!(read(Some(&first), NEW), None, "pull {n}");
+        let said = verify(&root, &quiet);
+        assert!(
+            said.as_ref().is_ok_and(|s| s.starts_with("All ")),
+            "pull {n}: {said:?}"
+        );
+        was_cut
+    };
+
+    // A pull for each of the four folders and one for the app.
+    assert_eq!((0..).find(|&n| !cut_run(n)), Some(5));
+}
+
+/// The unfinished copies anywhere under `dir`, which walks pass over.
+fn unfinished(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if is_staging(&path.file_name().unwrap().to_string_lossy()) {
+            found.push(path);
+        } else if path.is_dir() {
+            found.extend(unfinished(&path));
+        }
+    }
+    found
+}
+
+#[test]
+fn a_backup_unplugged_at_any_pull_keeps_whole_files_and_finishes_next_time() {
+    cut_at_every_pull(FakePhone::unplug_after_pulls, JobError::Disconnected);
+}
+
+#[test]
+fn a_backup_stopped_at_any_pull_keeps_whole_files_and_finishes_next_time() {
+    cut_at_every_pull(FakePhone::stop_after_pulls, JobError::Stopped);
 }
 
 #[test]

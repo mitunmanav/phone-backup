@@ -86,6 +86,27 @@ When one fails, it prints the smallest input that breaks the rule and saves its 
 input as a named test of its own beside the property: a seed means something else once the way
 inputs are made changes.
 
+## Cutting a job off at every step
+
+Four jobs that must never lose a file are run once for each step they have, each time with that
+step going wrong, so no step is left out because nobody thought of it:
+
+| Job | What goes wrong | In |
+|---|---|---|
+| Backup | the cable is pulled, or Stop is pressed, at each pull | `tests/it/backup.rs` |
+| Restore | the cable is pulled at each push | `tests/it/restore.rs` |
+| Turning a password on or off, and recording older versions | each write, sync, move or delete on this computer fails, alone or with all after it | `src/password/protect.rs`, `src/library/history.rs` |
+| Free up space | the cable is pulled, or another app saves a photo, before each shell line; the phone switches off after each command of a delete | `tests/it/tools.rs` |
+
+After each cut the test checks that nothing is lost or half there, then runs the job again and
+checks that it finishes. The loop ends at the first run that was not cut, so a step added to a
+job later is tried too.
+
+Steps on this computer are counted in `src/disk/staging.rs`: `disk::cut_off(n, after, || job())`
+makes step number `n` fail. It is there only in this crate's own unit tests, never in the app and
+not in `tests/it/`, so a test that uses it sits beside the code it tests. A job that deletes or
+moves files with `disk::delete` and `disk::rename_patiently` has those steps counted.
+
 ## The fake phone
 
 `tests/it/common/fake_phone.rs` holds `FakePhone`, a phone made of files in memory. It
@@ -99,6 +120,10 @@ phone.put_at("/sdcard/DCIM/a.jpg", "edited", TIME + 60);  // changed later
 phone.add_app("com.example", &[("base.apk", "installer")]);
 phone.unplug_after_pulls(1);   // or stop_after_pulls(1), or unplug() now
 phone.unplug_after_pushes(1);  // the next push but one copies half; plug_in() reconnects
+phone.stop_after_pulls(1); phone.clear_stop();  // Stop, then the user starts the next job
+phone.unplug_after_lines(2);   // gone before the third shell line from now
+phone.save_after_lines(2, "/sdcard/DCIM/a.jpg", "new");  // another app saves before that line
+phone.switch_off_after_delete_commands(4);  // off midway through Free up space's deletes
 phone.save_during_push("/sdcard/DCIM/a.jpg", "new");  // another app saves while a push runs
 phone.break_pushes();          // pushes copy half; stick(path): rm cannot remove it; mend()
 phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, until mend()

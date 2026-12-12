@@ -101,6 +101,12 @@ struct State {
     stay_on: Option<u8>,
     /// Stop is pressed on these buttons once a shell line holding this text has run.
     stop_after_line: Option<(String, Cancel)>,
+    /// After this many shell lines, the phone is gone before it runs the next.
+    line_cut: Option<usize>,
+    /// Before the shell line with this number (from 0), another app saves the file.
+    before_line: Option<(usize, String, Vec<u8>)>,
+    /// Commands Free up space's delete lines may still run before the phone switches off.
+    delete_commands: Option<usize>,
 }
 
 pub struct FakePhone {
@@ -487,6 +493,38 @@ impl FakePhone {
         s.gone = false;
         s.cut = None;
         s.push_cut = None;
+        s.line_cut = None;
+        s.delete_commands = None;
+    }
+
+    /// Every folder `mkdir` made that is still there, sorted.
+    pub fn folders(&self) -> Vec<String> {
+        self.state().dirs.iter().cloned().collect()
+    }
+
+    /// Stop no longer counts as pressed, as when the user starts the next job.
+    pub fn clear_stop(&self) {
+        let mut s = self.state();
+        s.stopped = false;
+        s.cut = None;
+    }
+
+    /// After `n` more shell lines, the phone is gone before it runs the next.
+    pub fn unplug_after_lines(&self, n: usize) {
+        let mut s = self.state();
+        s.line_cut = Some(s.lines.len() + n);
+    }
+
+    /// After `n` more shell lines, another app saves `bytes` at `path` before the next runs.
+    pub fn save_after_lines(&self, n: usize, path: &str, bytes: impl AsRef<[u8]>) {
+        let mut s = self.state();
+        s.before_line = Some((s.lines.len() + n, path.into(), bytes.as_ref().to_vec()));
+    }
+
+    /// The phone switches off once Free up space's delete lines ran `n` more commands: each file
+    /// takes three, moving it aside, reading it and deleting it or moving it back.
+    pub fn switch_off_after_delete_commands(&self, n: usize) {
+        self.state().delete_commands = Some(n);
     }
 
     /// After `n` more whole pulls, the next one copies half of each file and Stop counts as
@@ -635,8 +673,15 @@ impl FakePhone {
 
     fn run(&self, line: &str) -> Result<String, String> {
         let mut s = self.state();
+        if s.line_cut.is_some_and(|n| s.lines.len() >= n) {
+            s.gone = true;
+        }
         if s.gone {
             return Err("the phone is gone".into());
+        }
+        let number = s.lines.len();
+        if let Some((_, path, bytes)) = s.before_line.take_if(|(n, ..)| *n == number) {
+            s.files.insert(path, (bytes, TIME));
         }
         s.lines.push(line.into());
         // Phone Backup's ID file is read, or saved and read back, in one line.
@@ -700,6 +745,10 @@ impl FakePhone {
             Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
             None => answer(&mut s, &self.id, line),
         };
+        // Switched off in the middle of the line: what it said is lost.
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
         Ok(
             match s.cut_answers.iter().any(|c| line.starts_with(c.as_str())) {
                 true => without_last_line(&said),
@@ -1204,9 +1253,17 @@ fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     let (sum, _) = after.split_once('\'')?;
     let (_, n) = step.split_once("echo DEL:")?;
     let i: usize = n.split_whitespace().next()?.parse().ok()?;
+    if !s.files.contains_key(&path) || !runs_on(s) {
+        return None;
+    }
     let file = s.files.remove(&path)?;
     if let Some(bytes) = s.on_move.remove(&path) {
         s.files.insert(path.clone(), (bytes, TIME));
+    }
+    // Off before the file was read, or before it was deleted or put back: it stays aside.
+    if !runs_on(s) || !runs_on(s) {
+        s.files.insert(aside, file);
+        return None;
     }
     if sha256_hex(&file.0) == sum {
         return Some(format!("DEL:{i}\n"));
@@ -1217,6 +1274,16 @@ fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     }
     s.files.insert(path, file);
     None
+}
+
+/// Counts one command of a delete line; false once the phone has switched off.
+fn runs_on(s: &mut State) -> bool {
+    match &mut s.delete_commands {
+        None => {}
+        Some(0) => s.gone = true,
+        Some(n) => *n -= 1,
+    }
+    !s.gone
 }
 
 /// The words of a shell line, with single quotes and backslashes taken off as the shell does.
