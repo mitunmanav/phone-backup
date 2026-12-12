@@ -4,7 +4,7 @@
 //! running it again carries on where it ended.
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
-use crate::disk::{BackupRel, BackupRoot, delete, walk};
+use crate::disk::{BackupRel, BackupRoot, delete, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{Cancel, JobError, Msg, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
@@ -100,6 +100,8 @@ struct Converted {
     fresh: HashMap<PathBuf, String>,
     /// Older copies moved into a history run because both names held different files.
     moved: usize,
+    /// Half-written copies of an earlier run that could not be removed.
+    stale: Vec<PathBuf>,
 }
 
 /// Seals or opens each file so that exactly the files `scope` covers are sealed (None: none
@@ -115,7 +117,11 @@ fn convert(
 ) -> Result<Converted, String> {
     let stopped = || stopped() || stop();
     let key = key(root).ok_or(JobError::Locked)?;
-    let mut out = Converted::default();
+    // A copy an earlier run left half written can be of a protected file, open to anyone.
+    let mut out = Converted {
+        stale: remove_stale_staging(root),
+        ..Converted::default()
+    };
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
         // Read each time: the run that moved a copy into history lists its sum.
@@ -371,6 +377,11 @@ fn moved_note(moved: usize) -> String {
     }
 }
 
+/// Words for half-written copies of an earlier run that could not be removed.
+fn stale_note(stale: &[PathBuf]) -> String {
+    stale_staging_note(stale).map_or_else(String::new, |note| format!(" {note}"))
+}
+
 /// Seals the backup's files for its password's scope: on a new password, after the scope
 /// changed, or to finish a change that was stopped.
 pub fn protect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
@@ -411,10 +422,11 @@ fn protect_paused(
         Scope::All => "Everything copied from the phone is",
     };
     Ok(format!(
-        "{what} protected by the password. {} changed.{}{}",
+        "{what} protected by the password. {} changed.{}{}{}",
         files(done.done),
         damaged_note(&done.damaged),
-        moved_note(done.moved)
+        moved_note(done.moved),
+        stale_note(&done.stale)
     ))
 }
 
@@ -440,11 +452,12 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     drop_password(root)?;
     Ok(format!(
-        "The password is removed. {} {} opened; the backup is ordinary files again.{}{}",
+        "The password is removed. {} {} opened; the backup is ordinary files again.{}{}{}",
         files(done.done),
         were(done.done),
         damaged_note(&done.damaged),
-        moved_note(done.moved)
+        moved_note(done.moved),
+        stale_note(&done.stale)
     ))
 }
 
@@ -452,7 +465,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::backup::{CHECKSUMS, update_sums, verify};
-    use crate::disk::{After, Killable, cut_off, is_staging, remove_stale_staging};
+    use crate::disk::{After, Killable, cut_off, is_staging};
     use crate::library::file_as_of;
     use crate::password::lock::{forget, has_password, set_password, set_scope, unlock};
     use crate::store::read_text;
@@ -956,9 +969,11 @@ mod tests {
     }
 
     /// The change is finished: every file has one name, sealed or not as `sealed` says, and
-    /// matches the checksum listed for it.
+    /// matches the checksum listed for it. With a password, no half-written copy is left beside
+    /// them either: one made while the password was removed would be open to anyone.
     fn assert_finished(root: &Path, sealed: bool, at: &str) {
         assert_all_read(root, at);
+        assert!(!sealed || half_copies(root).is_empty(), "{at}");
         let files = saved(root);
         assert!(
             files.iter().all(|f| is_sealed(f) == sealed),
@@ -1144,19 +1159,47 @@ mod tests {
 
     /// What the killed app left half written is gone once the next backup or restore has begun.
     fn assert_tidied(root: &Path, at: &str) {
-        fn names(dir: &Path, into: &mut Vec<String>) {
-            for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
-                into.push(e.file_name().to_string_lossy().into_owned());
-                if e.file_type().unwrap().is_dir() {
-                    names(&e.path(), into);
-                }
+        assert!(remove_stale_staging(root).is_empty(), "{at}");
+        assert_eq!(half_copies(root), Vec::<PathBuf>::new(), "{at}");
+    }
+
+    /// The copies left half written anywhere in the backup.
+    fn half_copies(dir: &Path) -> Vec<PathBuf> {
+        let mut left = Vec::new();
+        for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            if e.file_type().unwrap().is_dir() {
+                left.extend(half_copies(&e.path()));
+            } else if is_staging(&e.file_name().to_string_lossy()) {
+                left.push(e.path());
             }
         }
-        assert!(remove_stale_staging(root).is_empty(), "{at}");
-        let mut left = Vec::new();
-        names(root, &mut left);
-        left.retain(|name| is_staging(name));
-        assert!(left.is_empty(), "{at}: {left:?}");
+        left
+    }
+
+    /// A copy a killed app left, open to anyone, held by another program: it cannot go, so the
+    /// message names it and the backup is not taken for wholly protected.
+    #[cfg(windows)]
+    #[test]
+    fn a_half_copy_that_cannot_be_removed_is_named_when_the_files_are_sealed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let b = with_older_versions();
+        let root = b.path();
+        let left = root.join("files/DCIM/.phone-backup-999999-0.part");
+        fs::write(&left, "photo, ed").unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&left)
+            .unwrap();
+
+        let said = lock_all(root).unwrap();
+        assert!(said.contains("could not be removed"), "{said}");
+        assert!(said.contains(".phone-backup-999999-0.part"), "{said}");
+
+        drop(held);
+        let said = lock_all(root).unwrap();
+        assert!(!said.contains("could not be removed"), "{said}");
+        assert!(!left.exists());
     }
 
     /// Every copy of a file of [`FILES`] in the backup, under either of its names, reads as it
