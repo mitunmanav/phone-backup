@@ -869,6 +869,39 @@ fn secs_of(s: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + se).ok()
 }
 
+/// For the fuzz targets in fuzz/: opens any bytes as an archive, as [`open_archive`] does until
+/// it seals the files again. Each file must get a place of its own, inside the folder.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_zip(data: &[u8]) {
+    let Ok(mut a) = zip::ZipArchive::new(io::Cursor::new(data)) else {
+        return;
+    };
+    let Ok(found) = survey(&mut a) else {
+        return;
+    };
+    let Ok(folder) = reserve_unpack_folder(&std::env::temp_dir()) else {
+        return;
+    };
+    let made = unpack(&mut a, &found, &folder, b"password", &|_| {}, &|| false);
+    if let Ok((n, fresh, _)) = made {
+        let places: std::collections::HashSet<String> = fresh
+            .keys()
+            .map(|at| disk::fold_case(&at.to_string_lossy()))
+            .collect();
+        assert_eq!(places.len(), n, "two files in one place");
+        for at in fresh.keys() {
+            let inside = at.strip_prefix(&folder).is_ok_and(|rel| {
+                let mut parts = rel.components().peekable();
+                parts.peek().is_some()
+                    && parts.all(|p| matches!(p, std::path::Component::Normal(_)))
+            });
+            assert!(inside, "{} is outside its folder", at.display());
+        }
+        let _ = list_unpacked(&folder, fresh);
+    }
+    let _ = fs::remove_dir_all(&folder);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

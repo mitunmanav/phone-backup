@@ -246,6 +246,15 @@ impl Lock {
     }
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a password file. What is read must come
+/// back the same once it is saved.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_lock(text: &str) {
+    if let Ok(lock) = Lock::from_json(text) {
+        assert_eq!(Lock::from_json(&lock.to_json()), Ok(lock));
+    }
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }

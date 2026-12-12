@@ -232,6 +232,12 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
     phones
 }
 
+/// For the fuzz targets in fuzz/: reads any text as adb's list of phones.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_devices(text: &str) {
+    let _ = parse_adb_devices(text);
+}
+
 /// The form in `phone_state`'s answer, from its marked line; a phone when that line is missing.
 fn form_in(state: &str) -> Form {
     state

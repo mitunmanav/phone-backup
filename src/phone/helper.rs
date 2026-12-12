@@ -1005,6 +1005,36 @@ pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
     out
 }
 
+/// For the fuzz targets in fuzz/: reads any text as what `content query` gave for a data file,
+/// the line `@HELPER`, then all the helper sent when asked for the same (`@ID` stands for the
+/// request's own id), over a real connection, and puts the two together as a backup does.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_helper(text: &str) {
+    let _ = read_sms_app(Some(text));
+    let (old, sent) = text.split_once("\n@HELPER\n").unwrap_or(("", text));
+    // One input at a time, so the list asked for below gets the id after this one.
+    let last: u64 = next_id("").trim_start_matches('-').parse().unwrap_or(0);
+    let sent = sent.replace("@ID", &format!("list-{}", last.saturating_add(1)));
+    let connected = || -> std::io::Result<(Conn, TcpStream)> {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let ours = TcpStream::connect(server.local_addr()?)?;
+        let (mut phone, _) = server.accept()?;
+        phone.write_all(sent.as_bytes())?;
+        phone.shutdown(std::net::Shutdown::Write)?;
+        Ok((Conn::new(ours)?, phone))
+    };
+    // The phone's end stays open until the list is read, as closing it could lose some.
+    let Ok((mut conn, _phone)) = connected() else {
+        return;
+    };
+    let items = list_all(&mut conn, "contacts").ok();
+    for file in ["contacts.txt", "sms.txt", "call_log.txt", "calendar.txt"] {
+        if let Some((_, keys)) = kind_of(file) {
+            let _ = fuller(old.to_string(), keys, items.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

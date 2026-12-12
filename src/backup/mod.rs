@@ -46,7 +46,7 @@ pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[doc(hidden)]
 pub use {
     adb::{fuzz_apps, fuzz_listing},
-    checksums::fuzz_sums,
+    checksums::{fuzz_renamed, fuzz_sums},
 };
 
 use crate::disk::Bytes;

@@ -185,6 +185,17 @@ impl Run {
     }
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a run's record. What is read must come back
+/// the same once it is saved.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_run(text: &str) {
+    if let Some(mut run) = Run::from_json("2026-11-10_143205", text) {
+        let saved = run.to_json();
+        run.bad_paths = 0;
+        assert_eq!(Run::from_json(&run.name, &saved).as_ref(), Some(&run));
+    }
+}
+
 /// Every run kept in a backup's history, oldest first. A run folder whose `run.json` is
 /// missing (the app was closed mid-run) counts every file in it as replaced.
 pub fn runs(root: &Path) -> Vec<Run> {

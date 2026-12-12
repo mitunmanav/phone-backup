@@ -1,8 +1,9 @@
 name: Fuzz
 
 # Weekly and by hand: feeds random input to the parsers that read what a phone answers (file listing,
-# app list, the helper's items) or what a backup holds (checksum file, data rows, sealed files),
-# and fails if any of them crashes or hangs. The targets are in fuzz/.
+# app list, adb's list of phones, the helper's items and answers) or what a backup holds (checksum
+# file, list of renamed files, run records, password file, data rows, contacts, sealed files, zip
+# archives), and fails if any of them crashes or hangs. The targets are in fuzz/.
 on:
   schedule:
     # Mondays at 03:00 UTC.
@@ -25,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [listing, apps, sums, sealed, rows, items]
+        target: [listing, apps, sums, sealed, rows, items, zip, lock, run, helper, renamed, vcards, devices]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -60,3 +60,52 @@ path = "fuzz_targets/items.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock"
+path = "fuzz_targets/lock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "run"
+path = "fuzz_targets/run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper"
+path = "fuzz_targets/helper.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "renamed"
+path = "fuzz_targets/renamed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vcards"
+path = "fuzz_targets/vcards.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "devices"
+path = "fuzz_targets/devices.rs"
+test = false
+doc = false
+bench = false

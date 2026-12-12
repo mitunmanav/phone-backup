@@ -18,9 +18,15 @@ pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
 pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use devices::fuzz_devices;
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;
 pub use devices::{TWO_MTP, detect};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use helper::fuzz_helper;
 pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice, SMS_APP};
 pub use setup::{check_update, explorer, get_adb, windows_tool};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};

@@ -194,6 +194,13 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
     (out, cards.len(), groups.len())
 }
 
+/// For the fuzz targets in fuzz/: merges the cards in any text. There are never more after.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_vcards(text: &str) {
+    let (_, before, after) = merge_vcards(text);
+    assert!(after <= before, "{before} cards became {after}");
+}
+
 /// The property lines of each card in a vCard file, unfolded, without BEGIN, END and VERSION.
 fn cards(text: &str) -> Vec<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();

@@ -8,7 +8,13 @@ mod archive;
 mod history;
 mod manage;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use archive::fuzz_zip;
 pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use history::fuzz_run;
 pub use history::{
     AsOf, HISTORY, HistoryCheck, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from,
     prune, rename_in_runs, runs, verify_history,

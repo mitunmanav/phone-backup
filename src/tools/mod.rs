@@ -6,6 +6,9 @@ mod dupes;
 mod free;
 mod heic;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use contacts::fuzz_vcards;
 pub use contacts::{MERGED, merge_contacts, unmerge_contacts};
 pub use dupes::{delete_copies, duplicates};
 pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, match_on_phone};
