@@ -1,7 +1,7 @@
 //! Where each phone file goes in the backup. A phone file keeps the same path in the backup on
 //! every run, whatever was picked, so its older copies and its entry in `renamed.txt` stay its own.
 
-use crate::disk::{is_staging, safe_name};
+use crate::disk::{BackupRel, is_staging, safe_name};
 use crate::password::crypt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -85,9 +85,13 @@ pub(crate) struct Names {
 impl Names {
     /// `before` is `renamed.txt`; `on_disk` the files now in the backup, without `.pbenc`.
     pub(crate) fn new<'a>(
-        before: BTreeMap<String, String>,
+        before: BTreeMap<BackupRel, String>,
         on_disk: impl IntoIterator<Item = &'a str>,
     ) -> Self {
+        let before: BTreeMap<String, String> = before
+            .into_iter()
+            .map(|(local, remote)| (local.to_string(), remote))
+            .collect();
         let on_disk: HashMap<String, String> = on_disk
             .into_iter()
             .map(|p| (p.to_lowercase(), p.to_string()))
@@ -226,7 +230,7 @@ mod tests {
     fn names(before: &[(&str, &str)], on_disk: &[&str]) -> Names {
         let before = before
             .iter()
-            .map(|(l, r)| (l.to_string(), r.to_string()))
+            .map(|(l, r)| (BackupRel::new(l).unwrap(), r.to_string()))
             .collect();
         Names::new(before, on_disk.iter().copied())
     }

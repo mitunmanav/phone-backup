@@ -6,7 +6,8 @@
 
 use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
 use crate::disk::{
-    self, STAGING_PREFIX, Staged, free_on, is_staging, process_alive, safe_name, walk,
+    self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
+    safe_name, walk,
 };
 use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
@@ -263,7 +264,7 @@ pub fn save_archive(
         }
         added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
-        if let Some(old) = listed.get(&rel(root, f)) {
+        if let Some(old) = listed.get(rel(root, f).as_str()) {
             // A plain file that rotted since its backup keeps its old sum, so the damage
             // still shows. A sealed file that opened is whole since it was sealed (its seal
             // is checked), and is listed by its sealed bytes; it is listed by any other sum
@@ -383,7 +384,7 @@ fn unfit_for_windows(name: &str) -> bool {
     name.split(['/', '\\'])
         .filter(|part| !part.is_empty())
         .any(|part| {
-            part.chars().any(|c| c < ' ' || r#"<>:"|?*"#.contains(c))
+            part.chars().any(disk::refused)
                 || part.ends_with(['.', ' '])
                 || disk::is_device_name(part)
         })
@@ -848,7 +849,7 @@ fn list_unpacked(
     mut fresh: HashMap<PathBuf, String>,
 ) -> Result<(usize, usize), String> {
     let listed = load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
-    let kept: BTreeMap<String, String> = listed
+    let kept: BTreeMap<BackupRel, String> = listed
         .iter()
         .filter(|(path, _)| path.contains('/') && !path.starts_with("history/"))
         .map(|(p, s)| (p.clone(), s.clone()))
@@ -858,7 +859,7 @@ fn list_unpacked(
     }
     let (mut mismatched, mut missing) = (0, 0);
     for (path, sum) in &kept {
-        let at = folder.join(path);
+        let at = folder.at(path);
         match fresh.get(&at) {
             None => missing += 1,
             Some(s) if s != sum => {

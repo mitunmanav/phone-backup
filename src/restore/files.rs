@@ -4,7 +4,9 @@ use crate::backup::{
     CHECKSUMS, Job, Pick, RESTORE_REPORT, app_folder_denied, load_renamed, load_sums, phone_sums,
     rel, report_lost, save_report, sha256, tag,
 };
-use crate::disk::{no_link_below, remove_stale_staging, stale_staging_note, walk};
+use crate::disk::{
+    BackupRel, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
+};
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of};
 use crate::password::locked;
@@ -48,7 +50,7 @@ struct Scan {
     /// Each folder of the backup that goes back to the phone, as (folder, phone path).
     roots: Vec<(String, String)>,
     /// `renamed.txt`: path inside the backup to the phone path.
-    renamed: BTreeMap<String, String>,
+    renamed: BTreeMap<BackupRel, String>,
 }
 
 /// The backup folder for `folder`: the `files` folder itself works as well as its parent.
@@ -228,47 +230,22 @@ pub fn saved_files(
 /// The phone path of the file at `plain_rel` (without `.pbenc`) inside the backup folder `top`,
 /// which goes back to `remote_root`: its real name from `renamed.txt`, or the same path there.
 fn remote_for(
-    renamed: &BTreeMap<String, String>,
+    renamed: &BTreeMap<BackupRel, String>,
     top: &str,
     remote_root: &str,
     plain_rel: &str,
 ) -> String {
     renamed
-        .get(&format!("{top}/{plain_rel}"))
+        .get(format!("{top}/{plain_rel}").as_str())
         .cloned()
         .unwrap_or_else(|| format!("{remote_root}/{plain_rel}"))
 }
 
-/// Imported rename mappings must stay inside the selected shared-storage root. The error
-/// names the path and says nothing of what the caller then does, as listings, restores and
-/// the Tools all use it.
-// See Android shared storage: https://developer.android.com/training/data-storage/shared
+/// Imported rename mappings must stay inside the selected shared-storage root, by the phone's
+/// one rule for that ([`PhonePath::new`]). The error names the path and says nothing of what
+/// the caller then does, as listings, restores and the Tools all use it.
 fn validate_restore_destination(root: &str, remote: &str) -> Result<(), String> {
-    // Not SD cards but other names for the phone's own storage, where the app folders sit
-    // deeper and the check below would miss them.
-    let own = matches!(root, "/storage/emulated" | "/storage/self");
-    let relative = remote.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
-    let valid = !own
-        && relative.is_some_and(|p| {
-            !p.contains('\\')
-                && !p.chars().any(char::is_control)
-                && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
-                && !matches!(
-                    p.to_ascii_lowercase()
-                        .split('/')
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .as_slice(),
-                    ["android", "data" | "obb"]
-                )
-        });
-    if valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "The backup names a phone path that is not safe to write to: {remote}"
-        ))
-    }
+    PhonePath::new(root, remote).map(|_| ())
 }
 
 /// `scan` as the backup was right after an older version, found with [`as_of`]; None for the
@@ -526,7 +503,7 @@ fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
 
 /// The checksums of the backup `root`, or None for a backup from before checksums. Err when the
 /// file is there but cannot be read: every file would then look cut off.
-pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<String, String>>, String> {
+pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, String>>, String> {
     if !root.join(CHECKSUMS).exists() {
         return Ok(None);
     }
@@ -547,7 +524,7 @@ fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
     Ok(jobs
         .iter()
         .map(|j| &j.local)
-        .filter(|p| !p.starts_with(&history) && !sums.contains_key(&rel(root, p)))
+        .filter(|p| !p.starts_with(&history) && !sums.contains_key(rel(root, p).as_str()))
         .cloned()
         .collect())
 }
@@ -570,7 +547,7 @@ fn expected_sums(
             let sum = if j.local.starts_with(&history) {
                 version?.sum_of(&j.local)?.to_string()
             } else {
-                sums.get(&rel(root, &j.local))?.clone()
+                sums.get(rel(root, &j.local).as_str())?.clone()
             };
             Some((j.local.clone(), sum))
         })

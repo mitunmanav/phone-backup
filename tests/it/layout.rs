@@ -1093,9 +1093,10 @@ fn a_panic_caught_elsewhere_is_found() {
 
 /// Code that reads what a phone or a backup holds, where any number can be too big and any
 /// place can be missing. Each refuses unchecked arithmetic, indexing and narrowing casts.
-const PARSERS: [&str; 6] = [
+const PARSERS: [&str; 7] = [
     "src/backup/mod.rs",
     "src/disk/bytes.rs",
+    "src/disk/path.rs",
     "src/export/mod.rs",
     "src/password/crypt.rs",
     "src/phone/helper.rs",
@@ -1150,4 +1151,58 @@ fn a_module_without_the_number_checks_is_found() {
         ]
     );
     assert_eq!(unchecked(later), CHECKED);
+}
+
+/// The names written in the code as `BackupRel::fixed("...")`, with where each is.
+fn fixed_names(files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (rel, text) in files {
+        for (n, line) in text.lines().enumerate() {
+            let mut rest = line;
+            while let Some((_, after)) = rest.split_once("BackupRel::fixed(\"") {
+                let Some((name, more)) = after.split_once('"') else {
+                    break;
+                };
+                out.push((format!("{rel}:{}", n + 1), name.to_string()));
+                rest = more;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn every_fixed_name_is_a_backup_path() {
+    let files: Vec<(String, String)> = rust_files("src")
+        .into_iter()
+        .map(|(rel, path)| (rel, fs::read_to_string(path).unwrap()))
+        .collect();
+    let names = fixed_names(&files);
+    assert!(
+        !names.is_empty(),
+        "no fixed names found: the search is broken"
+    );
+    for (at, name) in names {
+        assert!(
+            phone_backup::disk::BackupRel::new(&name).is_some(),
+            "{at}: \"{name}\" is not a name a backup can hold"
+        );
+    }
+}
+
+#[test]
+fn a_fixed_name_no_backup_can_hold_is_found() {
+    let files = [(
+        "src/x.rs".to_string(),
+        "let a = BackupRel::fixed(\"files/a\"); let b = BackupRel::fixed(\"../b\");".to_string(),
+    )];
+    let names = fixed_names(&files);
+    assert_eq!(
+        names,
+        [
+            ("src/x.rs:1".to_string(), "files/a".to_string()),
+            ("src/x.rs:1".to_string(), "../b".to_string()),
+        ]
+    );
+    assert!(phone_backup::disk::BackupRel::new(&names[1].1).is_none());
 }

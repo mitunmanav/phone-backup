@@ -259,10 +259,10 @@ impl App {
                     let run = |name: &str, how: &str, added: usize, replaced: usize| library::Run {
                         name: name.into(),
                         how: how.into(),
-                        added: vec![(String::new(), 0); added],
+                        added: vec![(disk::BackupRel::fixed("files/a.jpg"), 0); added],
                         replaced: vec![
                             library::Replaced {
-                                path: String::new(),
+                                path: disk::BackupRel::fixed("files/a.jpg"),
                                 size: 0,
                                 sum: None,
                             };

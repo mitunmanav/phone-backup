@@ -6,11 +6,13 @@
 
 mod bytes;
 mod package;
+mod path;
 mod staging;
 mod walk;
 
 pub use bytes::Bytes;
 pub use package::{is_packaged, tool_dirs, tools_dir};
+pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, refused};
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,
     rename_patiently, reserve, stale_staging_note, write_streamed, write_whole,
@@ -114,18 +116,13 @@ pub fn free_on(path: &Path) -> Option<u64> {
 /// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
 const NAME_MOST: usize = 240;
 
-/// Makes a phone file name legal on Windows: no <>:"/\|?*, no trailing dot or space, no device
-/// names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can create it.
+/// Makes a phone file name legal on Windows: no character in [`FORBIDDEN`], no trailing dot or
+/// space, no device names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can
+/// create it.
 pub fn safe_name(name: &str) -> String {
     let s: String = name
         .chars()
-        .map(|c| {
-            if c < ' ' || r#"<>:"/\|?*"#.contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if refused(c) { '_' } else { c })
         .collect();
     let mut s = shortened(s);
     if s.ends_with(['.', ' ']) {

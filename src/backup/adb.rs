@@ -13,7 +13,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
 use crate::disk::{
-    fits, free_on, remove_stale_staging, safe_name, stale_staging_note, write_whole,
+    BackupRel, fits, free_on, remove_stale_staging, safe_name, stale_staging_note, write_whole,
 };
 use crate::job::{JobError, Msg, stopped};
 use crate::library::{Recorder, gone_from};
@@ -1031,7 +1031,7 @@ fn copy_files(
     phone: &dyn Device,
     root: &Path,
     jobs: Vec<Job>,
-    before: &BTreeMap<String, String>,
+    before: &BTreeMap<BackupRel, String>,
     existed: &dyn Fn(&Path) -> bool,
     rec: &Recorder,
     seal: Option<&crypt::Key>,
@@ -1041,7 +1041,7 @@ fn copy_files(
     let mut sums = before.clone();
     let dropped = tried
         .iter()
-        .filter(|p| sums.remove(&rel(root, p)).is_some())
+        .filter(|p| sums.remove(rel(root, p).as_str()).is_some())
         .count();
     if dropped > 0 {
         write_sums(root, &sums).map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
@@ -1098,7 +1098,7 @@ fn copy_files(
     let arrived: HashSet<&PathBuf> = pulled.arrived.iter().map(|j| &j.local).collect();
     let mut ready = hasher.finish();
     for p in tried.iter().filter(|p| !arrived.contains(p)) {
-        if let Some(sum) = before.get(&rel(root, p)) {
+        if let Some(sum) = before.get(rel(root, p).as_str()) {
             ready.insert(p.clone(), sum.clone());
         }
     }
@@ -1932,7 +1932,7 @@ mod tests {
             let path = at(dir.path(), rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, body).unwrap();
-            sums.insert(rel.to_string(), sha256(&path).unwrap());
+            sums.insert(BackupRel::new(rel).unwrap(), sha256(&path).unwrap());
         }
         write_sums(dir.path(), &sums).unwrap();
         dir
@@ -1992,7 +1992,7 @@ mod tests {
         let runs = crate::library::runs(root);
         assert_eq!(runs[0].replaced.len(), 1);
         assert_eq!(runs[0].replaced[0].path, "files/A/a.txt");
-        assert_eq!(runs[0].added, [("files/A/b.txt".to_string(), 2)]);
+        assert_eq!(runs[0].added, [(BackupRel::fixed("files/A/b.txt"), 2)]);
     }
 
     #[test]

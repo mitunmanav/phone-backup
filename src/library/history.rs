@@ -3,7 +3,8 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
-use crate::backup::{inside, load_sums, rel, sha256};
+use crate::backup::{backup_rel, load_sums, rel, sha256};
+use crate::disk::{BackupRel, BackupRoot};
 use crate::disk::{Staged, copy_whole, link, no_link_below, rename_patiently, walk, write_whole};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
@@ -34,7 +35,7 @@ const DAMAGED_RUN: &str = "run.json.damaged";
 /// that was replaced, which now lives in the run's history folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Replaced {
-    pub path: String,
+    pub path: BackupRel,
     pub size: u64,
     pub sum: Option<String>,
 }
@@ -53,10 +54,10 @@ pub struct Run {
     /// How the phone was read: "USB or Wi-Fi" or "MTP".
     pub how: String,
     /// Files new in the backup, with their size.
-    pub added: Vec<(String, u64)>,
+    pub added: Vec<(BackupRel, u64)>,
     pub replaced: Vec<Replaced>,
     /// Files the phone no longer had. They stay in the backup.
-    pub gone: Vec<String>,
+    pub gone: Vec<BackupRel>,
     /// False when the run was stopped or failed part way.
     pub finished: bool,
     /// True when, after this run, every copy of a phone file in the backup carries the phone's
@@ -110,12 +111,14 @@ impl Run {
         let replaced: Vec<_> = self
             .replaced
             .iter()
-            .map(|r| serde_json::json!({ "path": r.path, "size": r.size, "sha256": r.sum }))
+            .map(
+                |r| serde_json::json!({ "path": r.path.as_str(), "size": r.size, "sha256": r.sum }),
+            )
             .collect();
         let added: Vec<_> = self
             .added
             .iter()
-            .map(|(p, s)| serde_json::json!({ "path": p, "size": s }))
+            .map(|(p, s)| serde_json::json!({ "path": p.as_str(), "size": s }))
             .collect();
         let v = serde_json::json!({
             "version": 1,
@@ -126,7 +129,7 @@ impl Run {
             "phone_times": self.phone_times,
             "added": added,
             "replaced": replaced,
-            "gone": self.gone,
+            "gone": self.gone.iter().map(BackupRel::as_str).collect::<Vec<_>>(),
         });
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
@@ -139,9 +142,9 @@ impl Run {
             return None;
         }
         let bad = Cell::new(0);
-        let safe = |p: Option<&str>| match p {
-            Some(p) if inside(p) => Some(p.to_string()),
-            _ => {
+        let safe = |p: Option<&str>| match p.and_then(BackupRel::new) {
+            Some(p) => Some(p),
+            None => {
                 bad.set(bad.get() + 1);
                 None
             }
@@ -270,8 +273,8 @@ fn add_logged(run: &mut Run, dir: &Path) {
     let Ok(text) = fs::read_to_string(dir.join(LOG)) else {
         return;
     };
-    let mut added: HashSet<String> = run.added.iter().map(|(p, _)| p.clone()).collect();
-    let mut replaced: HashSet<String> = run.replaced.iter().map(|r| r.path.clone()).collect();
+    let mut added: HashSet<BackupRel> = run.added.iter().map(|(p, _)| p.clone()).collect();
+    let mut replaced: HashSet<BackupRel> = run.replaced.iter().map(|r| r.path.clone()).collect();
     // A line cut short by a power cut does not read, and is left out.
     for v in text
         .lines()
@@ -285,15 +288,14 @@ fn add_logged(run: &mut Run, dir: &Path) {
             run.when = v["when"].as_i64().unwrap_or(run.when);
             continue;
         }
-        let path =
-            |e: &serde_json::Value| e["path"].as_str().filter(|p| inside(p)).map(String::from);
+        let path = |e: &serde_json::Value| e["path"].as_str().and_then(BackupRel::new);
         if let Some(path) = path(&v["added"]) {
             if added.insert(path.clone()) {
                 run.added
                     .push((path, v["added"]["size"].as_u64().unwrap_or(0)));
             }
         } else if let Some(path) = path(&v["replaced"])
-            && fs::symlink_metadata(dir.join(&path)).is_ok()
+            && fs::symlink_metadata(dir.at(&path)).is_ok()
             && replaced.insert(path.clone())
         {
             let e = &v["replaced"];
@@ -328,12 +330,12 @@ fn in_order(runs: &mut [Run]) {
 }
 
 /// Every file under a run's folder but its record, as (path inside it with `/`, size).
-fn kept_in(dir: &Path) -> Vec<(String, u64)> {
+fn kept_in(dir: &Path) -> Vec<(BackupRel, u64)> {
     walk(dir, |_| false)
         .files
         .into_iter()
         .filter(|f| ![RUN, LOG, DAMAGED_RUN].contains(&f.rel.as_str()))
-        .map(|f| (f.rel, f.len))
+        .filter_map(|f| Some((BackupRel::new(&f.rel)?, f.len)))
         .collect()
 }
 
@@ -399,7 +401,7 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
             if decided.insert(plain.to_string()) {
-                let copy = plain_path(&dir.join(&r.path));
+                let copy = plain_path(&dir.at(&r.path));
                 if let Some(sum) = &r.sum {
                     v.sums.insert(copy.clone(), sum.clone());
                 }
@@ -468,12 +470,14 @@ pub fn rename_in_runs(
     for mut run in try_runs(root)? {
         let dir = root.join(HISTORY).join(&run.name);
         let before = run.clone();
+        // A name that is not one a backup can hold stays as it was: the app never makes one.
+        let renamed = |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or(p.clone());
         for (p, _) in &mut run.added {
-            *p = name(root, p);
+            *p = renamed(root, p);
         }
         for r in &mut run.replaced {
-            let new = name(&dir, &r.path);
-            let at = dir.join(&new);
+            let new = renamed(&dir, &r.path);
+            let at = dir.at(&new);
             // A copy with no sum stays without one: a fresh hash cannot prove its old content.
             if r.sum.is_some() {
                 if let Some(sum) = fresh.get(&at) {
@@ -526,7 +530,7 @@ pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
     /// The backup's checksums from before the run, for the sums of replaced copies.
-    sums: BTreeMap<String, String>,
+    sums: BTreeMap<BackupRel, String>,
     run: RefCell<Run>,
     /// The backup's key and what it protects, when it has a password.
     seal: Option<(crypt::Key, Scope)>,
@@ -540,7 +544,7 @@ pub struct Recorder {
     ended: Cell<bool>,
     /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
     /// (true for a kept copy, false for a new file; its path inside the backup).
-    logged: RefCell<HashSet<(bool, String)>>,
+    logged: RefCell<HashSet<(bool, BackupRel)>>,
 }
 
 impl Recorder {
@@ -653,7 +657,9 @@ impl Recorder {
     /// when what was to take its place could not: the latest folder holds it again, and the
     /// run no longer lists it. Nothing to do when this run kept no copy of `path`.
     pub(crate) fn put_back(&self, path: &Path) -> std::io::Result<()> {
-        let key = rel(&self.root, path);
+        let Some(key) = backup_rel(&self.root, path) else {
+            return Ok(());
+        };
         if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
             return Ok(());
         }
@@ -661,7 +667,7 @@ impl Recorder {
         // renaming one name of a file over another does nothing on Linux and macOS, so both
         // would stay. With `path` gone first, the kept copy moves back on every system.
         let _ = fs::remove_file(path);
-        rename_patiently(&self.dir.join(&key), path)?;
+        rename_patiently(&self.dir.at(&key), path)?;
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
         // Saved now, so a record saved earlier never names a copy that is no longer there.
@@ -681,8 +687,8 @@ impl Recorder {
         let Some(meta) = existing(path)? else {
             return Ok(None);
         };
-        let key = rel(&self.root, path);
-        let to = self.dir.join(&key);
+        let key = self.key(path)?;
+        let to = self.dir.at(&key);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -695,6 +701,17 @@ impl Recorder {
             size: meta.len(),
         };
         Ok(Some((kept, to, meta)))
+    }
+
+    /// `path`'s place inside the backup. Err for a name no backup can hold: its copy is not
+    /// kept, and it is not replaced either.
+    fn key(&self, path: &Path) -> std::io::Result<BackupRel> {
+        backup_rel(&self.root, path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has a name a backup cannot keep", path.display()),
+            )
+        })
     }
 
     fn note_replaced(&self, kept: Replaced) {
@@ -721,8 +738,7 @@ impl Recorder {
         let mut lines = Vec::new();
         let mut keys = Vec::new();
         for (path, size, new) in files {
-            if *new {
-                let key = rel(&self.root, path);
+            if *new && let Some(key) = backup_rel(&self.root, path) {
                 lines.push(added_line(&key, *size));
                 keys.push((false, key));
             }
@@ -736,9 +752,11 @@ impl Recorder {
                 let Ok(meta) = fs::metadata(old) else {
                     continue;
                 };
-                let key = rel(&self.root, old);
+                let Some(key) = backup_rel(&self.root, old) else {
+                    continue;
+                };
                 // Kept earlier in this run: the copy from before the run stays.
-                if self.dir.join(&key).exists() {
+                if self.dir.at(&key).exists() {
                     continue;
                 }
                 let kept = Replaced {
@@ -763,7 +781,10 @@ impl Recorder {
 
     /// Notes a file that is new in the backup, once it is there.
     pub(crate) fn added(&self, path: &Path, size: u64) {
-        let path = rel(&self.root, path);
+        // A name no backup can hold was never written there by the app.
+        let Some(path) = backup_rel(&self.root, path) else {
+            return;
+        };
         if !self.logged.borrow().contains(&(false, path.clone())) {
             self.log_all(&[added_line(&path, size)]);
         }
@@ -773,8 +794,9 @@ impl Recorder {
 
     /// Notes files the phone no longer has (paths inside the backup). Ones an earlier run
     /// already noted are left out, so each run lists only what went since.
-    pub(crate) fn gone(&self, mut paths: Vec<String>) {
-        let before: HashSet<String> = runs(&self.root).into_iter().flat_map(|r| r.gone).collect();
+    pub(crate) fn gone(&self, mut paths: Vec<BackupRel>) {
+        let before: HashSet<BackupRel> =
+            runs(&self.root).into_iter().flat_map(|r| r.gone).collect();
         paths.retain(|p| !before.contains(p));
         self.run.borrow_mut().gone = paths;
     }
@@ -914,20 +936,20 @@ fn copy_with_time(from: &Path, to: &Path, meta: &fs::Metadata) -> std::io::Resul
 /// renamed from `IMG.JPG` to `img.jpg` is not gone.
 pub fn gone_from(
     root: &Path,
-    sums: &BTreeMap<String, String>,
+    sums: &BTreeMap<BackupRel, String>,
     tops: &[String],
     listed: &HashSet<PathBuf>,
-) -> Vec<String> {
+) -> Vec<BackupRel> {
     gone_from_with(root, sums, tops, listed, cfg!(windows))
 }
 
 fn gone_from_with(
     root: &Path,
-    sums: &BTreeMap<String, String>,
+    sums: &BTreeMap<BackupRel, String>,
     tops: &[String],
     listed: &HashSet<PathBuf>,
     any_case: bool,
-) -> Vec<String> {
+) -> Vec<BackupRel> {
     let fold = |s: String| if any_case { s.to_lowercase() } else { s };
     let listed: HashSet<String> = listed.iter().map(|p| fold(rel(root, p))).collect();
     sums.keys()
@@ -1010,13 +1032,13 @@ fn prune_at(
 /// The log line of a copy kept in history.
 fn replaced_line(kept: &Replaced) -> serde_json::Value {
     serde_json::json!({
-        "replaced": { "path": kept.path, "size": kept.size, "sha256": kept.sum }
+        "replaced": { "path": kept.path.as_str(), "size": kept.size, "sha256": kept.sum }
     })
 }
 
 /// The log line of a file new in the backup.
-fn added_line(path: &str, size: u64) -> serde_json::Value {
-    serde_json::json!({ "added": { "path": path, "size": size } })
+fn added_line(path: &BackupRel, size: u64) -> serde_json::Value {
+    serde_json::json!({ "added": { "path": path.as_str(), "size": size } })
 }
 
 /// What re-hashing the copies kept in history found.
@@ -1065,7 +1087,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
                 now: format!("{HISTORY}/{}/{}", run.name, r.path),
             });
             done += 1;
-            let at = dir.join(&r.path);
+            let at = dir.at(&r.path);
             if !no_link_below(root, &at) {
                 unread.push(r.path.as_str());
                 continue;
@@ -1427,7 +1449,7 @@ mod tests {
         let order: Vec<_> = runs.iter().map(|r| (r.name.as_str(), r.seq)).collect();
         assert_eq!(order, [("r1", 1), ("r2", 2)]);
         assert_eq!(runs[1].when, 1_700_000_100);
-        assert_eq!(runs[1].added, [("files/new.txt".to_string(), 3)]);
+        assert_eq!(runs[1].added, [(BackupRel::fixed("files/new.txt"), 3)]);
     }
 
     fn set_folder_time(dir: &Path, time: std::time::SystemTime) {
@@ -1872,7 +1894,7 @@ mod tests {
 
         let run = Run::from_json("r1", text).unwrap();
 
-        assert_eq!(run.added, [("files/a.txt".to_string(), 0)]);
+        assert_eq!(run.added, [(BackupRel::fixed("files/a.txt"), 0)]);
         assert_eq!(run.replaced.len(), 1);
         assert_eq!(run.gone, ["files/c.txt"]);
         assert_eq!(run.bad_paths, 5);
@@ -2020,7 +2042,7 @@ mod tests {
     #[test]
     fn lists_files_gone_from_the_phone() {
         let root = PathBuf::from("root");
-        let sums: BTreeMap<String, String> = [
+        let sums: BTreeMap<BackupRel, String> = [
             "files/a",
             "files/b",
             "apps/x/base.apk",
@@ -2028,7 +2050,7 @@ mod tests {
             "filesy/c",
         ]
         .iter()
-        .map(|p| (p.to_string(), String::new()))
+        .map(|p| (BackupRel::new(p).unwrap(), String::new()))
         .collect();
         let listed: HashSet<PathBuf> = [root.join("files").join("a")].into();
         assert_eq!(
@@ -2040,7 +2062,8 @@ mod tests {
     #[test]
     fn a_name_changed_only_in_case_is_not_gone_where_case_does_not_count() {
         let root = PathBuf::from("root");
-        let sums: BTreeMap<String, String> = [("files/IMG.JPG".to_string(), String::new())].into();
+        let sums: BTreeMap<BackupRel, String> =
+            [(BackupRel::fixed("files/IMG.JPG"), String::new())].into();
         let listed: HashSet<PathBuf> = [root.join("files").join("img.jpg")].into();
         let tops = ["files".to_string()];
         assert!(gone_from_with(&root, &sums, &tops, &listed, true).is_empty());

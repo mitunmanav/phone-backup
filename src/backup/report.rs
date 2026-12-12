@@ -3,7 +3,7 @@
 use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
 use crate::backup::{Kept, Summary};
-use crate::disk::{Bytes, write_whole};
+use crate::disk::{BackupRel, Bytes, write_whole};
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
@@ -105,7 +105,7 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
 /// How many phone files and app installers the backup holds, from its checksums: every run's
 /// files, not only this run's choice. Personal data is told apart in the report, and the list
 /// of each app's pieces is the app's own note, not a file from the phone.
-pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
+pub(crate) fn held_files(sums: &BTreeMap<BackupRel, String>) -> usize {
     sums.keys()
         .filter(|k| holds_phone_files(k) && !k.starts_with("data/") && !is_piece_list(k))
         .count()
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn counts_held_files_from_every_run_without_personal_data() {
-        let sums: BTreeMap<String, String> = [
+        let sums: BTreeMap<BackupRel, String> = [
             "files/DCIM/a.jpg",
             "sdcard_1234/b.mp4",
             "storage_1/c.txt",
@@ -414,7 +414,7 @@ mod tests {
             "report.txt",
         ]
         .into_iter()
-        .map(|k| (k.to_string(), "0".repeat(64)))
+        .map(|k| (BackupRel::new(k).unwrap(), "0".repeat(64)))
         .collect();
         assert_eq!(held_files(&sums), 4);
     }

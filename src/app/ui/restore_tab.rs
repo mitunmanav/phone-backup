@@ -2061,7 +2061,7 @@ mod tests {
             finished,
             replaced: vec![
                 library::Replaced {
-                    path: "DCIM/a.jpg".into(),
+                    path: disk::BackupRel::fixed("DCIM/a.jpg"),
                     size: 1,
                     sum: None,
                 };

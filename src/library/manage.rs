@@ -5,7 +5,7 @@ use crate::backup::{
     load_names_counted, load_renamed, load_sum_file, load_sums, rel, save_names, sha256, sums_lost,
     unhashed, update_sums,
 };
-use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
+use crate::disk::{BackupRel, Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, runs};
 use crate::library::{is_ours, saved};
@@ -89,13 +89,13 @@ const OWN_FILES: [&str; 10] = [
 /// One of the two backups being merged, with the sums it lists.
 struct Side<'a> {
     root: &'a Path,
-    sums: BTreeMap<String, String>,
+    sums: BTreeMap<BackupRel, String>,
 }
 
 impl Side<'_> {
     /// The listed SHA-256 of the file stored at `at`.
     fn sum(&self, at: &Path) -> Option<&String> {
-        self.sums.get(&rel(self.root, at))
+        self.sums.get(rel(self.root, at).as_str())
     }
 }
 
@@ -268,10 +268,11 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     // Copied files get sums, and their real phone names, whichever way the merge ends. Files
     // that kept their name keep their real phone name too; " (2)" copies restore as named.
     let end = |targets: &[PathBuf], kept_names: &[String]| {
-        let carried = |into_map: &BTreeMap<String, String>, from_map: &BTreeMap<String, String>| {
+        let carried = |into_map: &BTreeMap<BackupRel, String>,
+                       from_map: &BTreeMap<BackupRel, String>| {
             let mut map = into_map.clone();
             for (local, remote) in from_map {
-                if kept_names.contains(local) {
+                if kept_names.iter().any(|k| k == local.as_str()) {
                     map.entry(local.clone()).or_insert_with(|| remote.clone());
                 }
             }

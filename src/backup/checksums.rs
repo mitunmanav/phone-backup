@@ -1,11 +1,12 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{self, is_device_name, walk, write_whole};
+use crate::disk::{self, BackupRel, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -20,13 +21,15 @@ pub const CARD_NAMES: &str = "card-names.txt";
 
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
 /// the list could not be read. A backup without one has none renamed.
-pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
+pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<BackupRel, String>> {
     load_renamed_counted(root).map(|(map, _)| map)
 }
 
 /// [`load_renamed`], with how many lines could not be read: blank lines aside, those that are
 /// not a path inside the backup, a tab and a phone path.
-pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, String>, usize)> {
+pub(crate) fn load_renamed_counted(
+    root: &Path,
+) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
     load_names_counted(root, RENAMED)
 }
 
@@ -34,15 +37,15 @@ pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, 
 pub(crate) fn load_names_counted(
     root: &Path,
     list: &str,
-) -> io::Result<(BTreeMap<String, String>, usize)> {
+) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
     let text = read_or_empty(&root.join(list))?;
     let mut map = BTreeMap::new();
     let mut bad = 0;
     for l in text.lines().map(|l| l.trim_end_matches('\r')) {
         // safe_name turns tabs into `_`, so the first tab always ends the local path.
         match l.split_once('\t') {
-            Some((local, remote)) if inside(local) => {
-                map.insert(local.to_string(), remote.to_string());
+            Some((local, remote)) if let Some(local) = BackupRel::new(local) => {
+                map.insert(local, remote.to_string());
             }
             _ if l.is_empty() => {}
             _ => bad = usize::saturating_add(bad, 1),
@@ -72,20 +75,12 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
     }
 }
 
-/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`, and no
-/// part Windows takes for a device, such as `CON`.
-pub(crate) fn inside(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains(['\\', ':'])
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != ".." && !is_device_name(part))
-}
-
 /// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
 /// put the real names back.
-pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
+pub(crate) fn save_renamed(
+    root: &Path,
+    map: &BTreeMap<impl Display + Ord, String>,
+) -> io::Result<()> {
     save_names(root, RENAMED, map)
 }
 
@@ -94,7 +89,7 @@ pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::R
 pub(crate) fn save_names(
     root: &Path,
     list: &str,
-    map: &BTreeMap<String, String>,
+    map: &BTreeMap<impl Display + Ord, String>,
 ) -> io::Result<()> {
     let text: String = map
         .iter()
@@ -114,12 +109,12 @@ pub const CHECKSUMS: &str = "checksums.sha256";
 /// The sums of a backup folder: path inside it (with `/`) to the hex SHA-256. A file that cannot
 /// be read counts as empty, so this is only for what is shown or noted, never for a list that
 /// is written back or a check: those read them with [`load_sums`].
-pub fn read_sums(root: &Path) -> BTreeMap<String, String> {
+pub fn read_sums(root: &Path) -> BTreeMap<BackupRel, String> {
     load_sums(root).unwrap_or_default()
 }
 
 /// [`read_sums`], or why the file could not be read. A backup without one has no sums yet.
-pub fn load_sums(root: &Path) -> io::Result<BTreeMap<String, String>> {
+pub fn load_sums(root: &Path) -> io::Result<BTreeMap<BackupRel, String>> {
     Ok(load_sum_file(root)?.sums)
 }
 
@@ -129,7 +124,7 @@ pub const DAMAGED_SUMS: &str = "checksums.sha256.damaged";
 /// A backup's checksum file as read: the sums, and what in it could not be used.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SumFile {
-    pub(crate) sums: BTreeMap<String, String>,
+    pub(crate) sums: BTreeMap<BackupRel, String>,
     /// Lines that are not a sum and a path inside the backup.
     pub(crate) bad_lines: usize,
     /// Paths listed twice with different sums. They get no sum: neither can be trusted.
@@ -179,8 +174,10 @@ fn parse_sums(text: &str) -> SumFile {
             let path = path
                 .strip_prefix("  ")
                 .or_else(|| path.strip_prefix(" *"))?;
-            (sum.bytes().all(|b| b.is_ascii_hexdigit()) && inside(path))
-                .then(|| (path.to_string(), sum.to_ascii_lowercase()))
+            let path = BackupRel::new(path)?;
+            sum.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| (path, sum.to_ascii_lowercase()))
         });
         let Some((path, sum)) = read else {
             out.bad_lines = out.bad_lines.saturating_add(1);
@@ -203,6 +200,11 @@ fn parse_sums(text: &str) -> SumFile {
 }
 
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
+/// [`rel`] as a place inside the backup; None for a name that cannot be one.
+pub fn backup_rel(root: &Path, path: &Path) -> Option<BackupRel> {
+    BackupRel::new(&rel(root, path))
+}
+
 pub fn rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -298,13 +300,16 @@ fn update_sums_by(
     let present = |key: &str| there.contains(key) || (!disk.complete && root.join(key).is_file());
     sums.retain(|path, _| present(path));
     for p in fresh {
-        sums.remove(&rel(root, p));
+        sums.remove(rel(root, p).as_str());
     }
     let mut todo: Vec<&PathBuf> = Vec::new();
     // A file can be known twice, such as a list both copied and kept; it is read once.
     let mut queued = std::collections::HashSet::new();
     for p in known {
-        let key = rel(root, p);
+        // A name that is not a backup path never gets a sum: nothing could read it back.
+        let Some(key) = backup_rel(root, p) else {
+            continue;
+        };
         // A file that failed to copy may be gone; it gets its sum when it is there again.
         if sums.contains_key(&key) || !present(&key) || queued.contains(&key) {
             continue;
@@ -341,7 +346,9 @@ fn update_sums_by(
     for (p, sum) in todo.iter().zip(hashed) {
         match sum {
             Some(Ok(sum)) => {
-                sums.insert(rel(root, p), sum);
+                if let Some(key) = backup_rel(root, p) {
+                    sums.insert(key, sum);
+                }
             }
             Some(Err(_)) => unread = usize::saturating_add(unread, 1),
             None => {}
@@ -369,7 +376,7 @@ pub fn unhashed(n: usize) -> String {
 /// Saves the backup's checksums whole: a failed write leaves the old file as it was. An old
 /// file with lines that could not be used is first kept as [`DAMAGED_SUMS`], so what it held
 /// is not lost; when that fails, nothing is written.
-pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()> {
+pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
     let path = root.join(CHECKSUMS);
     if let Ok(old) = fs::read(&path) {
         let read = parse_sums(&String::from_utf8_lossy(&old));
@@ -456,7 +463,7 @@ struct Unlisted {
 }
 
 /// Looks through the backup, history aside, for what Verify cannot check by the sums.
-fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
+fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
     let found = walk(root, |rel| rel == HISTORY);
     // A phone folder that is itself a link counts too: "files" holds phone files.
     let in_phone_folder = |p: &PathBuf| holds_phone_files(&format!("{}/", rel(root, p)));
@@ -466,7 +473,7 @@ fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
         unsummed: found
             .files
             .into_iter()
-            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))
+            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(f.rel.as_str()))
             .map(|f| f.rel)
             .collect(),
     }
@@ -485,7 +492,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if sums.is_empty() && bad_lines.saturating_add(twice) == 0 {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
-    let list: Vec<(&String, &String)> = sums.iter().collect();
+    let list: Vec<(&BackupRel, &String)> = sums.iter().collect();
     let mut shown = usize::MAX;
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
@@ -873,10 +880,10 @@ mod tests {
     #[test]
     fn saves_the_rename_list_only_when_it_changed() {
         let dir = backup(&[]);
-        let map = BTreeMap::from([("files/_CON".to_string(), "/sdcard/CON".to_string())]);
+        let map = BTreeMap::from([(BackupRel::fixed("files/_CON"), "/sdcard/CON".to_string())]);
         save_renamed(dir.path(), &map).unwrap();
         assert_eq!(load_renamed(dir.path()).unwrap(), map);
-        save_renamed(dir.path(), &BTreeMap::new()).unwrap();
+        save_renamed(dir.path(), &BTreeMap::<BackupRel, String>::new()).unwrap();
         assert!(load_renamed(dir.path()).unwrap().is_empty());
     }
 
@@ -927,7 +934,7 @@ mod tests {
         let dir = backup(&[]);
         let outside = backup(&[("a.jpg", "abc")]);
         std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
-        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
 
         let err = verify(dir.path(), &quiet).unwrap_err();
@@ -952,7 +959,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
 
         let err = verify(dir.path(), &quiet).unwrap_err();
@@ -1052,7 +1059,7 @@ mod tests {
         // The file already in the backup waits for the next run, so Stop ends soon.
         assert_eq!(
             read_sums(dir.path()).into_iter().collect::<Vec<_>>(),
-            [("files/new.jpg".to_string(), ABC.to_string())]
+            [(BackupRel::fixed("files/new.jpg"), ABC.to_string())]
         );
     }
 
@@ -1123,7 +1130,7 @@ mod tests {
     #[test]
     fn a_name_that_changed_only_in_letter_case_keeps_one_line() {
         let dir = backup(&[("files/img.jpg", "abc")]);
-        let sums = BTreeMap::from([("files/IMG.JPG".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/IMG.JPG"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
         update_sums(dir.path(), &[], &[dir.path().join("files/img.jpg")], &quiet).unwrap();
         assert_eq!(

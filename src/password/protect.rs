@@ -4,7 +4,7 @@
 //! running it again carries on where it ended.
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
-use crate::disk::walk;
+use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{Cancel, JobError, Msg, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
@@ -75,6 +75,7 @@ fn listed_sums(root: &Path) -> Result<HashMap<String, String>, String> {
     let mut sums: HashMap<String, String> = load_sums(root)
         .map_err(|e| format!("Cannot read {e}"))?
         .into_iter()
+        .map(|(path, sum)| (path.to_string(), sum))
         .collect();
     for run in runs(root) {
         for r in run.replaced {
@@ -257,7 +258,7 @@ fn sum_to_list(
     let first_listed = same
         .into_iter()
         .chain([kept])
-        .find_map(|p| Some((p, listed.get(&rel(root, p))?)));
+        .find_map(|p| Some((p, listed.get(rel(root, p).as_str())?)));
     if let Some((p, was)) = first_listed
         && *was != sha256(p)?
     {
@@ -293,15 +294,16 @@ fn rename_lists(
     let mut sums = BTreeMap::new();
     let mut damaged = Vec::new();
     for (path, sum) in &old {
-        let now = now_named(root, path);
-        let at = root.join(&now);
+        // A name that is not one a backup can hold stays as it was: the app never makes one.
+        let now = BackupRel::new(&now_named(root, path)).unwrap_or_else(|| path.clone());
+        let at = root.at(&now);
         let new_sum = match fresh.get(&at) {
             Some(s) => s.clone(),
             None if now == *path => sum.clone(),
             // Sealed by an earlier, stopped change: what it holds must still be the file its
             // plain sum describes. Opening a sealed file checks it, so the other way is safe.
             None if is_sealed(&at) && plain_sha256(&at).is_ok_and(|p| hex(&p) != *sum) => {
-                damaged.push(path.clone());
+                damaged.push(path.to_string());
                 sum.clone()
             }
             // Renamed by an earlier, stopped change: its bytes are read again.

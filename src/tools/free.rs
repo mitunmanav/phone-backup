@@ -31,7 +31,7 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
             if store::is_sealed(&j.local) {
                 store::plain_sha256(&j.local).map_or_else(|_| String::new(), |h| hex(&h))
             } else {
-                sums.get(&backup::rel(folder, &j.local))
+                sums.get(backup::rel(folder, &j.local).as_str())
                     .cloned()
                     .unwrap_or_default()
             }
