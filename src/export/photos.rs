@@ -396,6 +396,16 @@ fn heif_exif_at(head: &[u8]) -> Option<(u64, u64)> {
     let sizes = number(iloc, &mut at, 2)? as usize;
     let (off_size, len_size) = (sizes >> 12, (sizes >> 8) & 15);
     let (base_size, index_size) = ((sizes >> 4) & 15, if v == 0 { 0 } else { sizes & 15 });
+    // HEIF allows field sizes 0, 4 and 8 only. A length of 0 bytes would let each extent read
+    // nothing, and a damaged file spin through millions of them.
+    let allowed = |n: usize| matches!(n, 0 | 4 | 8);
+    if ![off_size, len_size, base_size, index_size]
+        .into_iter()
+        .all(allowed)
+        || len_size == 0
+    {
+        return None;
+    }
     let items = number(iloc, &mut at, if v < 2 { 2 } else { 4 })?;
     for _ in 0..items {
         let item = number(iloc, &mut at, if v < 2 { 2 } else { 4 })?;
@@ -572,6 +582,36 @@ mod tests {
     #[test]
     fn a_heic_with_an_empty_item_list_has_no_date_and_no_crash() {
         let file = heic_meta(&[mp4_box(b"iinf", &[])]);
+
+        assert_eq!(heif_exif_at(&file), None);
+    }
+
+    #[test]
+    fn a_heic_whose_item_places_take_no_bytes_is_refused_at_once() {
+        // Item 1 is the Exif one; iloc gives every field 0 bytes and 65,535 items, each with
+        // 65,535 extents that would read nothing.
+        let infe = mp4_box(
+            b"infe",
+            &[2, 0, 0, 0, 0, 1, 0, 0, b'E', b'x', b'i', b'f', 0],
+        );
+        let mut iinf_body = vec![0, 0, 0, 0, 0, 1];
+        iinf_body.extend(&infe);
+        let mut iloc_body = vec![1, 0, 0, 0, 0x00, 0x00, 0xff, 0xff];
+        for _ in 0..1000 {
+            iloc_body.extend([0, 2, 0, 0, 0, 0, 0xff, 0xff]);
+        }
+        let file = heic_meta(&[mp4_box(b"iinf", &iinf_body), mp4_box(b"iloc", &iloc_body)]);
+
+        assert_eq!(heif_exif_at(&file), None);
+    }
+
+    #[test]
+    fn a_heic_field_size_heif_does_not_allow_is_refused() {
+        let mut file = heic_with_exif_after(0, "2021:06:01 10:00:00");
+        // The iloc sizes byte, 0x44 (4-byte offsets and lengths), made 0x94: 9-byte offsets.
+        let at = file.windows(4).position(|w| w == b"iloc").unwrap() + 8;
+        assert_eq!(file[at], 0x44);
+        file[at] = 0x94;
 
         assert_eq!(heif_exif_at(&file), None);
     }
