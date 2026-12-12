@@ -561,7 +561,7 @@ impl Attachments {
 
     /// Pushes the attachments of `batch` (picture messages) to `inbox`, where the helper reads
     /// them, opening sealed ones first. Returns the phone paths sent, to remove once added. A
-    /// file that does not arrive makes the helper count its message failed.
+    /// file that does not arrive whole is removed, so the helper counts its message failed.
     fn push(&mut self, device: &dyn Device, inbox: &str, batch: &[&Value]) -> Vec<String> {
         let names: Vec<&str> = batch
             .iter()
@@ -601,13 +601,18 @@ impl Attachments {
                 Some((path, size.parse().ok()?))
             })
             .collect();
-        self.unsent += sending
+        let short: Vec<&str> = sending
             .iter()
             .zip(&paths)
             .filter(|((_, file), at)| {
                 arrived.get(**at).copied() != std::fs::metadata(file).ok().map(|m| m.len())
             })
-            .count();
+            .map(|(_, at)| *at)
+            .collect();
+        self.unsent += short.len();
+        // A part that arrived cut short goes before the helper reads it: the helper then counts
+        // its message failed instead of adding it with half a picture.
+        device.shell_each("rm -f", &short);
         // The plain copies are on the phone now: gone before the next batch's are made.
         if let Some(dir) = into {
             let _ = std::fs::remove_dir_all(dir);

@@ -1131,6 +1131,30 @@ fn a_picture_whose_copy_never_reached_the_phone_is_named_as_the_reason() {
 }
 
 #[test]
+fn a_picture_cut_short_on_its_way_keeps_its_message_off_the_phone() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    // Half of each file arrives, as when the cable is pulled during a push.
+    new.break_pushes();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("Picture messages: added 0 of 1."), "{said}");
+    assert!(new.picture_messages().is_empty(), "{said}");
+    assert!(
+        said.contains("1 picture message attachment could not be copied to the phone"),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_damaged_full_copy_of_contacts_is_named_when_the_plain_one_is_used() {
     let dest = folder();
     let (old, root) = personal_backed_up(dest.path());
