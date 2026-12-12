@@ -941,6 +941,50 @@ fn nothing_is_published_until_every_release_check_passed() {
     );
 }
 
+/// The names in fuzz.yml's list of targets, `target: [a, b]`.
+fn fuzzed_weekly(text: &str) -> Vec<String> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("target: [")?.strip_suffix(']'))
+        .into_iter()
+        .flat_map(|names| names.split(','))
+        .map(|name| name.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn every_fuzz_target_is_built_on_every_push_and_run_weekly() {
+    let files: Vec<String> = rust_files("fuzz/fuzz_targets")
+        .iter()
+        .map(|(_, path)| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let mut built: Vec<String> = read("fuzz/Cargo.toml")
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("path = \"fuzz_targets/")?
+                .strip_suffix(".rs\"")
+        })
+        .map(String::from)
+        .collect();
+    built.sort();
+    let mut weekly = fuzzed_weekly(&read(".github/workflows/fuzz.yml"));
+    weekly.sort();
+
+    assert_eq!(
+        built, files,
+        "fuzz/Cargo.toml needs one [[bin]] for each file in fuzz/fuzz_targets/; a file without one is never built."
+    );
+    assert_eq!(
+        weekly, files,
+        "fuzz.yml's `target: [...]` must name each file in fuzz/fuzz_targets/; one left out is never run."
+    );
+    assert!(
+        job(&read(".github/workflows/ci.yml"), "fuzz-build")
+            .iter()
+            .any(|l| l.trim() == "run: cargo check --manifest-path fuzz/Cargo.toml --bins"),
+        "ci.yml needs a `fuzz-build` job that builds every fuzz target."
+    );
+}
+
 #[test]
 fn the_store_app_check_passes_only_on_an_explicit_pass() {
     let wack = read("packaging/msix/wack.ps1");
