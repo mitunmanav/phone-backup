@@ -5,7 +5,7 @@
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::walk;
-use crate::job::{LOCKED, Msg, hold, stopped};
+use crate::job::{LOCKED, Msg, PAUSE, hold_while, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// The other name of a backup file: `X` for `X.pbenc`, `X.pbenc` for `X`.
 fn other_name(rel: &str) -> String {
@@ -103,12 +104,14 @@ struct Converted {
 
 /// Seals or opens each file so that exactly the files `scope` covers are sealed (None: none
 /// are), then renames them in the checksums and the history. Needs the backup unlocked. Ends
-/// early on the job's Stop or when `stop` says so.
+/// early on the job's Stop or when `stop` says so; waits before each file while `paused` says
+/// so (the Pause button, for the app).
 fn convert(
     root: &Path,
     scope: Option<Scope>,
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
+    paused: &dyn Fn() -> bool,
 ) -> Result<Converted, String> {
     let stopped = || stopped() || stop();
     let key = key(root).ok_or(LOCKED)?;
@@ -128,7 +131,7 @@ fn convert(
         let moved_before = out.moved;
         let mut history: Option<Recorder> = None;
         for f in &todo {
-            if hold() || stop() {
+            if hold_while(paused) || stop() {
                 break;
             }
             report(Msg::Progress {
@@ -379,13 +382,28 @@ pub fn protect_until(
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    protect_paused(root, report, stop, &paused_by_button)
+}
+
+/// Whether the Pause button is down.
+fn paused_by_button() -> bool {
+    PAUSE.load(Ordering::Relaxed)
+}
+
+/// `protect_until` that waits while `paused` says so.
+fn protect_paused(
+    root: &Path,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+    paused: &dyn Fn() -> bool,
+) -> Result<String, String> {
     if locked(root) {
         report(Msg::Locked(root.to_path_buf()));
         return Err(LOCKED.into());
     }
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
     set_pending(root, Some(Pending::Protect))?;
-    let done = convert(root, Some(lock.scope), report, stop)?;
+    let done = convert(root, Some(lock.scope), report, stop, paused)?;
     set_pending(root, None)?;
     let what = match lock.scope {
         Scope::Data => "Contacts, calls, messages and calendar are",
@@ -407,7 +425,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         return Err(LOCKED.into());
     }
     set_pending(root, Some(Pending::Remove))?;
-    let done = convert(root, None, report, &|| false)?;
+    let done = convert(root, None, report, &|| false, &paused_by_button)?;
     let left = backup_files_all(root)?
         .into_iter()
         .filter(|f| is_sealed(f))
@@ -510,39 +528,34 @@ mod tests {
 
     #[test]
     fn pause_holds_a_lock_until_it_is_cleared() {
-        use crate::job::PAUSE;
-        use std::sync::atomic::Ordering;
-        use std::sync::{Arc, Mutex};
         let b = Backup::new();
         let root = b.path();
         run(root, "r1", &[("data/a.txt", "a"), ("data/b.txt", "b")]);
         set_password(root, "pw", Scope::Data).unwrap();
-        // When Pause was cleared, and when the second file began.
-        let cleared = Arc::new(Mutex::new(None));
-        let second = std::cell::Cell::new(None);
-        let seen = std::cell::Cell::new(0);
-        let report = |m: Msg| {
-            if !matches!(m, Msg::Progress { .. }) {
-                return;
+        let begun = std::cell::Cell::new(0);
+        let looks = std::cell::Cell::new(0);
+        // How many times Pause had been looked at when the second file began.
+        let looks_at_second = std::cell::Cell::new(None);
+        // Pressed once the first file began, cleared on its third look.
+        let paused = || {
+            if begun.get() == 0 {
+                return false;
             }
-            seen.set(seen.get() + 1);
-            if seen.get() == 1 {
-                PAUSE.store(true, Ordering::Relaxed);
-                let cleared = cleared.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(300));
-                    *cleared.lock().unwrap() = Some(std::time::Instant::now());
-                    PAUSE.store(false, Ordering::Relaxed);
-                });
-            } else if seen.get() == 2 {
-                second.set(Some(std::time::Instant::now()));
+            looks.set(looks.get() + 1);
+            looks.get() <= 2
+        };
+        let report = |m: Msg| {
+            if matches!(m, Msg::Progress { .. }) {
+                begun.set(begun.get() + 1);
+                if begun.get() == 2 {
+                    looks_at_second.set(Some(looks.get()));
+                }
             }
         };
 
-        protect(root, &report).unwrap();
+        protect_paused(root, &report, &|| false, &paused).unwrap();
 
-        let cleared = cleared.lock().unwrap().expect("Pause was cleared");
-        assert!(second.get().expect("a second file") >= cleared);
+        assert_eq!(looks_at_second.get(), Some(3));
     }
 
     #[test]

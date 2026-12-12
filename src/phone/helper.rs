@@ -1101,17 +1101,15 @@ mod tests {
         (conn, server)
     }
 
-    static STOP_SOON: AtomicBool = AtomicBool::new(false);
+    /// How many times the silent helper's test has looked at Stop.
+    static STOP_LOOKS: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn stop_ends_the_wait_for_a_silent_helper() {
         let (mut conn, _server) = silent();
         conn.timeout(600);
-        conn.stopped = || STOP_SOON.load(Ordering::Relaxed);
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            STOP_SOON.store(true, Ordering::Relaxed);
-        });
+        // Pressed after the request went out and the helper stayed silent for two looks.
+        conn.stopped = || STOP_LOOKS.fetch_add(1, Ordering::Relaxed) >= 3;
         let asked = Instant::now();
 
         let answer = conn.reply(r#"{"id":"insert-1","op":"insert"}"#, "insert-1", true);

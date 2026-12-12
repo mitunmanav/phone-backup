@@ -19,7 +19,13 @@ pub static PAUSE: AtomicBool = AtomicBool::new(false);
 
 /// Waits while paused; true when the job was stopped, before or during the wait.
 pub fn hold() -> bool {
-    while PAUSE.load(Ordering::Relaxed) && !stopped() {
+    hold_while(&|| PAUSE.load(Ordering::Relaxed))
+}
+
+/// [`hold`] for a pause that `paused` tells of, so a test can pause one job without the
+/// Pause button every other test's job also sees.
+pub fn hold_while(paused: &dyn Fn() -> bool) -> bool {
+    while paused() && !stopped() {
         std::thread::sleep(Duration::from_millis(200));
     }
     stopped()
