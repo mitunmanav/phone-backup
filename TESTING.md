@@ -102,6 +102,16 @@ To add a target: a `#[cfg(feature = "fuzzing")]` function beside the code it tri
 `fuzz/fuzz_targets/`, a `[[bin]]` in `fuzz/Cargo.toml` and its name in `fuzz.yml`. The layout
 check fails when one is missing. A crash it finds gets its own named test beside the code.
 
+## Line coverage
+
+Each CI run shows how many of the library's lines the tests reach: open the run on GitHub, and it is
+under "Linux tests" on the Summary page, with the files that have the most lines no test reaches. It
+is there to show where tests are missing. It is a report only: no run fails because of it.
+
+It comes from the Linux job, so the window program (`src/app/`) and code only Windows compiles are
+not in it, and lines that only a phone test reaches count as not reached. The tests' own lines are
+left out (`.github/coverage.awk`), as nearly all of them run and would raise the figure.
+
 ## Cutting a job off at every step
 
 Four jobs that must never lose a file are run once for each step they have, each time with that

@@ -985,6 +985,33 @@ fn every_fuzz_target_is_built_on_every_push_and_run_weekly() {
     );
 }
 
+/// Coverage is there to read. Making it stop anything is the owner's choice.
+#[test]
+fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
+    let ci = read(".github/workflows/ci.yml");
+    let linux = job(&ci, "linux-tests");
+    let has = |want: &str| linux.iter().any(|l| l.trim() == want);
+    assert!(
+        has("run: cargo test --locked --no-fail-fast --lib --test it"),
+        "ci.yml: the Linux tests must also run without coverage, so a problem with the coverage tool never hides a failed test."
+    );
+
+    let step: Vec<&str> = linux
+        .iter()
+        .skip_while(|l| l.trim() != "- name: Report line coverage")
+        .map(|l| l.trim())
+        .collect();
+    assert!(
+        step.iter().any(|l| l.starts_with("cargo llvm-cov "))
+            && step.iter().any(|l| l.contains("GITHUB_STEP_SUMMARY")),
+        "ci.yml: the Linux job must put a line-coverage figure on the page of each run."
+    );
+    assert!(
+        step.contains(&"continue-on-error: true") && !ci.contains("--fail-under"),
+        "ci.yml: coverage is a report; it must not fail a run."
+    );
+}
+
 #[test]
 fn the_store_app_check_passes_only_on_an_explicit_pass() {
     let wack = read("packaging/msix/wack.ps1");
