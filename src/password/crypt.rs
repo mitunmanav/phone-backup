@@ -134,27 +134,33 @@ pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
 /// tag (61 bytes).
 pub fn wrap(with: &Key, key: &Key) -> Vec<u8> {
     let nonce: [u8; 12] = random();
-    #[expect(clippy::expect_used, reason = "sealing 32 bytes in memory cannot fail")]
-    let sealed = Aes256Gcm::new(with.bytes().into())
-        .encrypt(
-            &Nonce::<Aes256Gcm>::from(nonce),
-            Payload {
-                msg: key.bytes().as_slice(),
-                aad: SIGNED,
-            },
-        )
-        .expect("a 32-byte key always seals");
-    [[SEALED_V2].as_slice(), nonce.as_slice(), &sealed].concat()
+    [
+        [SEALED_V2].as_slice(),
+        nonce.as_slice(),
+        &seal_key(with, key, &nonce, SIGNED),
+    ]
+    .concat()
 }
 
 /// A key sealed the way versions before 2.1.1 did: nonce, key and tag, with nothing bound in.
-#[cfg(test)]
+/// Only for a password file that still holds another key sealed so, and so stays unsigned.
 pub(crate) fn wrap_old(with: &Key, key: &Key) -> Vec<u8> {
     let nonce: [u8; 12] = random();
-    let sealed = Aes256Gcm::new(with.bytes().into())
-        .encrypt(&Nonce::<Aes256Gcm>::from(nonce), key.bytes().as_slice())
-        .expect("a 32-byte key always seals");
-    [nonce.as_slice(), &sealed].concat()
+    [nonce.as_slice(), &seal_key(with, key, &nonce, b"")].concat()
+}
+
+/// `key` sealed with `with` under `nonce`, with `aad` bound in: the sealed key and its tag.
+fn seal_key(with: &Key, key: &Key, nonce: &[u8; 12], aad: &[u8]) -> Vec<u8> {
+    #[expect(clippy::expect_used, reason = "sealing 32 bytes in memory cannot fail")]
+    Aes256Gcm::new(with.bytes().into())
+        .encrypt(
+            &Nonce::<Aes256Gcm>::from(*nonce),
+            Payload {
+                msg: key.bytes().as_slice(),
+                aad,
+            },
+        )
+        .expect("a 32-byte key always seals")
 }
 
 /// What [`unwrap`] found in a sealed key.

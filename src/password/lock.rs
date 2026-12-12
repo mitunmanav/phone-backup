@@ -131,6 +131,27 @@ impl Lock {
                 .is_some_and(|r| r.len() == crypt::WRAPPED)
     }
 
+    /// True when a key in it is still sealed the way versions before 2.1.1 sealed keys. Such a
+    /// key opens a file with no signature, so signing a file that holds one would protect
+    /// nothing: whoever takes the signature off and the other key out has an old file again.
+    fn holds_old(&self) -> bool {
+        self.wrapped.len() == crypt::WRAPPED_OLD
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|r| r.len() == crypt::WRAPPED_OLD)
+    }
+
+    /// Seals the data key with `with`, the new way unless this unsigned file keeps another key
+    /// sealed the old way: then it stays a file from before 2.1.1, all of a kind.
+    fn seal(&self, with: &Key, data: &Key, other: Option<&Vec<u8>>) -> Vec<u8> {
+        if self.sig.is_none() && other.is_some_and(|k| k.len() == crypt::WRAPPED_OLD) {
+            crypt::wrap_old(with, data)
+        } else {
+            crypt::wrap(with, data)
+        }
+    }
+
     /// True when `data` may open what this file protects: its signature matches, or it is a
     /// file from before 2.1.1 that has none and was never seen signed (`was_signed`).
     fn holds(&self, data: &Key, was_signed: bool) -> bool {
@@ -387,17 +408,24 @@ fn update<T>(
     let Some(data) = key_of(&lock) else {
         return Err("Unlock the backup first.".into());
     };
+    let was_signed = lock.sig.is_some();
     let out = change(&mut lock)?;
-    lock.sign(&data);
+    // A file from before 2.1.1 that still holds a key sealed the old way is left unsigned.
+    let signed = was_signed || !lock.holds_old();
+    if signed {
+        lock.sign(&data);
+    }
     save(root, &lock)?;
-    keys().insert(lock.id, (data, true));
+    keys().insert(lock.id, (data, signed));
     Ok(out)
 }
 
 /// Seals the key `with` opened the way 2.1.1 and later do, when it was sealed the old way, and
-/// signs the file. `wrapped` picks the sealed key: the password's or the recovery key's. Nothing
-/// is saved when the file changed since it was read, and a drive that cannot be written leaves
-/// it as it was: it still opens. True when the file is signed after this.
+/// signs the file. `wrapped` picks the sealed key: the password's or the recovery key's. A file
+/// whose other key is still sealed the old way is left as it is: that key cannot be sealed anew
+/// without its own secret, and a signature beside it would protect nothing. Nothing is saved
+/// when the file changed since it was read, and a drive that cannot be written leaves it as it
+/// was: it still opens. True when the file is signed after this.
 fn sign_old(
     root: &Path,
     opened: &Lock,
@@ -417,6 +445,9 @@ fn sign_old(
         Some(w) if w.len() == crypt::WRAPPED_OLD => *w = crypt::wrap(with, data),
         _ if was_signed => return true,
         _ => {}
+    }
+    if !was_signed && lock.holds_old() {
+        return false;
     }
     lock.sign(data);
     save(root, &lock).is_ok() || was_signed
@@ -566,7 +597,7 @@ pub fn make_recovery(root: &Path) -> Result<String, String> {
     update(root, |lock| {
         let data = key_of(lock).ok_or("Unlock the backup first.")?;
         let bytes = Zeroizing::new(crypt::random::<20>());
-        lock.recovery = Some(crypt::wrap(&recovery_key(&*bytes), &data));
+        lock.recovery = Some(lock.seal(&recovery_key(&*bytes), &data, Some(&lock.wrapped)));
         Ok(recovery_text(&bytes))
     })
 }
@@ -605,7 +636,7 @@ pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
     let with = crypt::from_password(password, &salt, m, t, p)?;
     update(root, |lock| {
         let data = key_of(lock).ok_or("Unlock the backup first.")?;
-        lock.wrapped = crypt::wrap(&with, &data);
+        lock.wrapped = lock.seal(&with, &data, lock.recovery.as_ref());
         (lock.salt, lock.m, lock.t, lock.p) = (salt.to_vec(), m, t, p);
         Ok(())
     })
@@ -825,26 +856,66 @@ mod tests {
     }
 
     #[test]
-    fn an_old_file_opened_with_its_recovery_key_is_signed_too() {
+    fn an_old_file_with_a_recovery_key_is_not_half_signed() {
         let root = Folder::new();
         let root = root.path();
         let bytes = [5u8; 20];
         let data = save_old(root, "pw", Some(&bytes));
+        let before = fs::read(root.join(LOCK)).unwrap();
 
+        // Each key opens it, but the other one, never typed, cannot be sealed anew: a signature
+        // beside it would come off with that key, so the file is left as it was.
         unlock_with_recovery(root, &recovery_text(&bytes)).unwrap();
-
-        let lock = lock_of(root).unwrap().unwrap();
-        assert!(lock.sig.is_some());
-        assert_eq!(lock.recovery.as_ref().map(Vec::len), Some(crypt::WRAPPED));
-        // The password was not typed, so its key stays sealed the old way and still opens.
-        assert_eq!(lock.wrapped.len(), crypt::WRAPPED_OLD);
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        assert_eq!(fs::read(root.join(LOCK)).unwrap(), before);
         forget(root);
         unlock(root, "pw").unwrap();
         assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        assert_eq!(fs::read(root.join(LOCK)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_new_password_for_an_old_file_with_a_recovery_key_keeps_it_all_of_a_kind() {
+        let root = Folder::new();
+        let root = root.path();
+        let bytes = [5u8; 20];
+        let data = save_old(root, "pw", Some(&bytes));
+        unlock(root, "pw").unwrap();
+
+        change_password(root, "new pw").unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_none());
+        assert_eq!(lock.wrapped.len(), crypt::WRAPPED_OLD);
+        forget(root);
+        unlock(root, "new pw").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        forget(root);
+        unlock_with_recovery(root, &recovery_text(&bytes)).unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn a_new_recovery_key_for_an_old_file_keeps_it_all_of_a_kind() {
+        let root = Folder::new();
+        let root = root.path();
+        let data = save_old(root, "pw", Some(&[5u8; 20]));
+        unlock_with_recovery(root, &recovery_text(&[5u8; 20])).unwrap();
+
+        let text = make_recovery(root).unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_none());
         assert_eq!(
-            lock_of(root).unwrap().unwrap().wrapped.len(),
-            crypt::WRAPPED
+            lock.recovery.as_ref().map(Vec::len),
+            Some(crypt::WRAPPED_OLD)
         );
+        forget(root);
+        unlock_with_recovery(root, &text).unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        forget(root);
+        unlock(root, "pw").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
     }
 
     #[test]
