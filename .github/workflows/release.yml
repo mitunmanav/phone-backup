@@ -80,8 +80,8 @@ jobs:
           # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
           cache: gradle
 
-      # Before cargo: build.rs embeds the APK in the app.
-      - name: Build signed companion app
+      # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
+      - name: Test and build signed companion app
         if: steps.version.outputs.new == 'true'
         shell: pwsh
         env:
@@ -96,7 +96,7 @@ jobs:
           $env:COMPANION_KEYSTORE = "$env:RUNNER_TEMP\companion.p12"
           try {
             [IO.File]::WriteAllBytes($env:COMPANION_KEYSTORE, [Convert]::FromBase64String($env:COMPANION_KEYSTORE_BASE64))
-            companion\gradlew.bat -p companion assembleRelease
+            companion\gradlew.bat -p companion test assembleRelease
             if ($LASTEXITCODE -ne 0) { throw "Gradle failed (exit code $LASTEXITCODE)." }
           } finally {
             # Gone whether or not the build worked.
@@ -195,6 +195,30 @@ jobs:
       - name: Check dependencies for advisories
         run: cargo audit
 
+  # The emulator tests (Android 6 and 14) on the commit being published, not only on the push.
+  phone:
+    name: Phone tests
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/phone.yml
+
+  # The fuzz targets still build against this version of the parsers. Not --locked: the app's own
+  # version in fuzz/Cargo.lock moves with every release; cargo keeps every other locked version.
+  fuzz-build:
+    name: Build fuzz targets
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - name: Build every fuzz target
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
   # The very package that goes to the Store, with its phone helper: installed, started, and put
   # through Microsoft's own app checks, the ones the Store runs on an upload. CI checks a package
   # built without the helper. A pre-release has no package.
@@ -235,13 +259,14 @@ jobs:
 
   publish:
     name: Publish release
-    # Nothing is published until the build, the Linux tests, the advisory check and, for a
-    # plain version, the Store package checks have all passed.
-    needs: [release, linux-tests, audit, store-check]
+    # Nothing is published until the build, the Linux tests, the advisory check, the emulator
+    # tests, the fuzz build and, for a plain version, the Store package checks have all passed.
+    needs: [release, linux-tests, audit, phone, fuzz-build, store-check]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       needs.release.result == 'success' && needs.release.outputs.new == 'true' &&
       needs.linux-tests.result == 'success' && needs.audit.result == 'success' &&
+      needs.phone.result == 'success' && needs.fuzz-build.result == 'success' &&
       (needs.store-check.result == 'success' ||
       (needs.store-check.result == 'skipped' && contains(needs.release.outputs.version, '-')))
     runs-on: ubuntu-latest

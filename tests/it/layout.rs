@@ -746,3 +746,118 @@ fn guarded_lint_exceptions_are_counted_and_need_a_reason() {
     );
     assert_eq!(allows, [9]);
 }
+
+/// The lines of the `name:` job in a workflow, up to the next job.
+fn job<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines
+        .iter()
+        .position(|l| l.trim_end() == format!("  {name}:"))
+    else {
+        return Vec::new();
+    };
+    lines[start + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || indent(l) > 2 || l.trim_start().starts_with('#'))
+        .copied()
+        .collect()
+}
+
+/// The jobs a job waits for (`needs: [a, b]`), and the text of its `if:`.
+fn needs_and_if(job: &[&str]) -> (Vec<String>, String) {
+    let needs = job
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("needs:"))
+        .map(|n| {
+            n.trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cond = match job.iter().position(|l| l.trim().starts_with("if:")) {
+        Some(at) => job[at..]
+            .iter()
+            .take_while(|l| *l == &job[at] || indent(l) > indent(job[at]))
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => String::new(),
+    };
+    (needs, cond)
+}
+
+/// What a release must pass before anything is published. Taking one away needs the owner's yes.
+const RELEASE_GATES: [&str; 5] = ["release", "linux-tests", "audit", "phone", "fuzz-build"];
+
+#[test]
+fn nothing_is_published_until_every_release_check_passed() {
+    let release = read(".github/workflows/release.yml");
+    let (needs, cond) = needs_and_if(&job(&release, "publish"));
+    for gate in RELEASE_GATES {
+        assert!(
+            job(&release, gate)
+                .iter()
+                .any(|l| l.trim().starts_with("runs-on:") || l.trim().starts_with("uses:")),
+            "release.yml has no `{gate}` job, which a release must pass."
+        );
+        assert!(
+            needs.iter().any(|n| n == gate),
+            "release.yml: publish does not wait for `{gate}`. Every release check must be in its `needs:`."
+        );
+        assert!(
+            cond.contains(&format!("needs.{gate}.result == 'success'")),
+            "release.yml: publish's `if:` does not require `{gate}` to succeed. It runs with always(), so a failed check would not stop it."
+        );
+    }
+    assert!(
+        needs.iter().any(|n| n == "store-check")
+            && cond.contains("needs.store-check.result == 'success'"),
+        "release.yml: publish must wait for the Store package checks."
+    );
+    assert!(
+        job(&release, "phone")
+            .iter()
+            .any(|l| l.trim() == "uses: ./.github/workflows/phone.yml"),
+        "release.yml: the `phone` job must run the emulator tests in phone.yml."
+    );
+    assert!(
+        read(".github/workflows/phone.yml")
+            .lines()
+            .any(|l| l.trim_end() == "  workflow_call:"),
+        "phone.yml must be callable (`workflow_call:`) so Release can run it."
+    );
+    assert!(
+        job(&release, "release")
+            .iter()
+            .any(|l| l.contains("gradlew.bat -p companion test ")),
+        "release.yml must run the phone helper's tests before it builds the helper."
+    );
+}
+
+#[test]
+fn the_store_app_check_passes_only_on_an_explicit_pass() {
+    let wack = read("packaging/msix/wack.ps1");
+    assert!(
+        wack.contains("if ($overall -ne 'PASS')"),
+        "packaging/msix/wack.ps1 must fail unless the overall result is PASS, so a cancelled or broken run fails too."
+    );
+    assert!(
+        !wack.contains("$overall -eq 'FAIL'"),
+        "packaging/msix/wack.ps1 still fails only on FAIL."
+    );
+}
+
+#[test]
+fn a_jobs_needs_and_if_are_read_whole() {
+    let text = "jobs:\n  build:\n    runs-on: x\n  publish:\n    needs: [build, test]\n    if: >-\n      always() &&\n      needs.build.result == 'success'\n    runs-on: y\n  later:\n    runs-on: z\n";
+
+    let (needs, cond) = needs_and_if(&job(text, "publish"));
+
+    assert_eq!(needs, ["build", "test"]);
+    assert_eq!(cond, "if: >- always() && needs.build.result == 'success'");
+    assert!(job(text, "missing").is_empty());
+    assert_eq!(job(text, "later"), ["    runs-on: z"]);
+}

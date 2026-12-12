@@ -37,4 +37,8 @@ foreach ($test in $failed) {
     Write-Host "::${level}::Failed: $($test.NAME)"
     foreach ($m in $test.SelectNodes('MESSAGES/MESSAGE')) { Write-Host "  $($m.TEXT)" }
 }
-if ($overall -eq 'FAIL') { exit 1 }
+# Only an explicit PASS passes: a run that was cancelled, aborted or wrote no result proves nothing.
+if ($overall -ne 'PASS') {
+    Write-Host "::error::The app checks did not pass (overall result: '$overall')."
+    exit 1
+}
