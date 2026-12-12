@@ -4,7 +4,7 @@
 //! every shell line, push and install. `FakePhone::with_helper` also runs a stand-in for the
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
-use super::fake_helper::{Mms, Part, Personal, serve};
+use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 use phone_backup::job::STOPPED;
 use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
 use serde_json::{Value, json};
@@ -400,6 +400,36 @@ impl FakePhone {
         self.personal().hang_up_after_insert = true;
     }
 
+    /// Makes `app` the phone's messages app in place of the helper.
+    pub fn messages_app(&self, app: &str) {
+        self.personal().role.holder = app.into();
+    }
+
+    /// What the user does when the helper asks to become the messages app.
+    pub fn user_when_asked(&self, asked: Asked) {
+        self.personal().role.asked = asked;
+    }
+
+    /// The user picks the old messages app again when the phone shows its default apps.
+    pub fn user_switches_back(&self) {
+        self.personal().role.switches_back = true;
+    }
+
+    /// The phone's messages app now; "Phone Backup Helper" while the helper is.
+    pub fn messages_app_now(&self) -> String {
+        let role = &self.personal().role;
+        if role.holder.is_empty() {
+            "Phone Backup Helper".into()
+        } else {
+            role.holder.clone()
+        }
+    }
+
+    /// Each messages-app screen the phone opened, in order: "ask" or "default apps".
+    pub fn role_screens(&self) -> Vec<String> {
+        self.personal().role.screens.clone()
+    }
+
     /// Installs an app in the phone's work profile only.
     pub fn add_work_app(&self, package: &str) {
         self.state().work_apps.insert(package.into());
@@ -704,7 +734,12 @@ impl Device for FakePhone {
         };
         let (token, proof) = ("fake-token", "fake-proof");
         let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
-        Helper::connect(port, token, proof)
+        let personal = Arc::clone(&self.personal);
+        let screen = move |line: &str| {
+            let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
+            p.role.open(line);
+        };
+        Ok(Helper::connect(port, token, proof)?.on_made_up_phone(Box::new(screen)))
     }
 
     /// The real notice needs the helper installed on a phone; a restore goes on without it.

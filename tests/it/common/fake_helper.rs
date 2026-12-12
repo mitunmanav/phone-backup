@@ -1,8 +1,9 @@
 //! A stand-in for Phone Backup Helper, the Android app that reads and adds contacts, calls,
 //! calendar events and messages. It answers the helper's line protocol (docs/android-design.md
 //! section 3) on this computer, the way `companion/.../BridgeService.kt` does, and keeps the
-//! phone's personal data in memory. It is already the phone's messages app, so a messages restore
-//! never waits for a tap.
+//! phone's personal data in memory. Unless a test says otherwise it is already the phone's
+//! messages app, so a messages restore never waits for a tap; `Role` plays the user who answers
+//! the phone's messages-app screens.
 
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -84,6 +85,68 @@ pub struct Personal {
     /// The helper adds the next batch, then hangs up without answering, as when the wait for
     /// its answer runs out.
     pub hang_up_after_insert: bool,
+    pub role: Role,
+}
+
+/// What the user does when the helper asks to become the messages app.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// Picks the helper.
+    #[default]
+    Picks,
+    /// Says no, or Android says no for them.
+    Refuses,
+    /// Leaves the phone alone.
+    Ignores,
+}
+
+/// The phone's messages app and the user who answers the screens about it.
+#[derive(Clone, Default)]
+pub struct Role {
+    /// The app that holds the role; empty while the helper does.
+    pub holder: String,
+    /// What the user does on the helper's "be the messages app" screen.
+    pub asked: Asked,
+    /// Whether the user picks the old app again on the default apps screen.
+    pub switches_back: bool,
+    /// The app the helper took the role from, for the user to pick again.
+    before: String,
+    /// The answer to the last ask, as the helper keeps it: "<ask id>:denied" after a no.
+    answer: String,
+    /// Each screen the phone was asked to open: "ask" or "default apps".
+    pub screens: Vec<String>,
+}
+
+impl Role {
+    /// The phone opens the screen named by an `am start` line, and the user answers it.
+    pub fn open(&mut self, line: &str) {
+        if line.contains("--ez sms_role true") {
+            self.screens.push("ask".into());
+            let ask = line.split("--es ask ").nth(1).unwrap_or("").trim();
+            match self.asked {
+                Asked::Picks => self.before = std::mem::take(&mut self.holder),
+                Asked::Refuses => self.answer = format!("{ask}:denied"),
+                Asked::Ignores => {}
+            }
+        } else if line.contains("MANAGE_DEFAULT_APPS_SETTINGS") {
+            self.screens.push("default apps".into());
+            if self.switches_back && self.holder.is_empty() {
+                self.holder = std::mem::take(&mut self.before);
+            }
+        }
+    }
+
+    fn answer(&self, id: &Value) -> Value {
+        let helper = self.holder.is_empty();
+        json!({
+            "id": id,
+            "ok": true,
+            "default": helper,
+            "package": if helper { "org.phonebackup.companion" } else { "" },
+            "name": if helper { "Phone Backup Helper" } else { self.holder.as_str() },
+            "request": self.answer,
+        })
+    }
 }
 
 impl Personal {
@@ -423,14 +486,7 @@ fn answers(
             let failed = items.len() - inserted;
             vec![json!({"id": id, "ok": true, "inserted": inserted, "failed": failed})]
         }
-        "sms_role" => vec![json!({
-            "id": id,
-            "ok": true,
-            "default": true,
-            "package": "org.phonebackup.companion",
-            "name": "Phone Backup Helper",
-            "request": "",
-        })],
+        "sms_role" => vec![personal.role.answer(id)],
         _ => error("unknown_op"),
     }
 }

@@ -2,7 +2,7 @@
 //! goes to a phone: protected backups, unfinished copies and links together.
 
 use crate::common::{
-    FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
+    Asked, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
 };
 use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
@@ -1189,6 +1189,138 @@ fn a_second_personal_restore_adds_nothing() {
         before
     );
     assert_eq!(new.picture_messages().len(), 1);
+}
+
+/// The messages part of a backup.
+fn messages_only() -> Pick {
+    Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    }
+}
+
+/// A wait the made-up user leaves to run out would take three minutes on a real clock.
+const NO_REAL_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[test]
+fn messages_come_back_and_the_user_picks_their_messages_app_again() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_switches_back();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Messages: added 2 of 2."), "{said}");
+    assert!(!said.contains("still the messages app"), "{said}");
+    assert_eq!(new.texts(), old.texts());
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
+#[test]
+fn a_user_who_never_switches_back_is_told_the_helper_stays() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    let began = std::time::Instant::now();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(began.elapsed() < NO_REAL_WAIT, "{:?}", began.elapsed());
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.texts(), old.texts());
+    assert!(
+        said.contains("Phone Backup Helper is still the messages app on Pixel, so it stays there. In Settings, under Default apps, choose Messages again"),
+        "{said}"
+    );
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Phone Backup Helper");
+}
+
+#[test]
+fn a_user_who_refuses_the_helper_gets_no_messages_and_keeps_their_app() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_when_asked(Asked::Refuses);
+
+    let err = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap_err();
+
+    assert!(
+        err.contains("Phone Backup Helper was not chosen as the messages app"),
+        "{err}"
+    );
+    assert!(new.texts().is_empty());
+    assert!(new.picture_messages().is_empty());
+    // Nothing to hand back: the user's app never left.
+    assert_eq!(new.role_screens(), ["ask"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
+#[test]
+fn a_user_who_never_answers_the_helper_gets_no_messages_after_the_wait() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_when_asked(Asked::Ignores);
+    let began = std::time::Instant::now();
+
+    let err = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap_err();
+
+    assert!(began.elapsed() < NO_REAL_WAIT, "{:?}", began.elapsed());
+    assert!(
+        err.contains("the phone did not make Phone Backup Helper its messages app"),
+        "{err}"
+    );
+    assert!(new.texts().is_empty());
+    assert_eq!(new.role_screens(), ["ask"]);
+    assert_eq!(new.messages_app_now(), "Messages");
 }
 
 #[test]
