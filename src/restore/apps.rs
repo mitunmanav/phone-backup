@@ -5,10 +5,9 @@ use super::scratch::Scratch;
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold};
-use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
-use crate::store::{is_sealed, plain_path, plain_size, read_text, root_of, stored};
+use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -199,10 +198,7 @@ pub fn restore_apps(
             return Ok((String::new(), 0));
         }
     }
-    if let Some(sealed) = packages.iter().flat_map(|p| &p.1).find(|a| is_sealed(a))
-        && let Some(root) = root_of(sealed)
-        && locked(&root)
-    {
+    if let Some(root) = first_locked(packages.iter().flat_map(|p| &p.1).map(PathBuf::as_path)) {
         report(Msg::Locked(root));
         return Err(JobError::Locked.into());
     }

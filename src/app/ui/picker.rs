@@ -463,6 +463,8 @@ pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
 /// A video tile's picture: the one Windows makes, as File Explorer shows it, 128 px square.
 /// None for a protected video, which Windows cannot read, and for anything but a video.
 fn video_picture(path: &Path) -> Option<egui::ColorImage> {
+    // Sealed or not, asked here and not in store: Windows makes the picture from the file on
+    // disk itself, so it has none for a sealed one.
     if store::is_sealed(path) || media(path) != Some(Media::Video) {
         return None;
     }
@@ -624,10 +626,8 @@ fn picture(
     path: &Path,
     shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
 ) -> Option<egui::ColorImage> {
-    if !store::is_sealed(path) {
-        return small(image::ImageReader::open(path).ok()?, shape);
-    }
-    // Only pictures are opened: a sealed video would be read whole for nothing.
+    // Only pictures are opened: a video would be read whole for nothing. A picture is read
+    // whole, opened when sealed, so one past 64 MiB has no preview.
     let picture = store::plain_path(path).extension().is_some_and(|e| {
         ["jpg", "jpeg", "png", "webp", "gif"]
             .iter()
@@ -829,18 +829,19 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }
-    let sealed = store::is_sealed(path);
-    if sealed && let Some(why) = no_room(fs::metadata(path).map_or(0, |m| m.len())) {
-        return Err(why);
-    }
-    let plain = store::open_copy(path).map_err(|e| format!("It could not be opened: {e}"))?;
+    let room = |len| match no_room(len) {
+        Some(why) => Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why)),
+        None => Ok(()),
+    };
+    let opened = store::open_copy(path, room).map_err(|e| match e.kind() {
+        std::io::ErrorKind::StorageFull => e.to_string(),
+        _ => format!("It could not be opened: {e}"),
+    })?;
     phone::explorer()
-        .arg(&plain)
+        .arg(&opened.path)
         .spawn()
         .map_err(|e| format!("It could not be opened: {e}"))?;
-    Ok(sealed
-        .then(|| plain.parent().map(Path::to_path_buf))
-        .flatten())
+    Ok(opened.folder)
 }
 
 /// The order the picker shows its files in.

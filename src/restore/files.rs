@@ -9,13 +9,12 @@ use crate::disk::{
 };
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of};
-use crate::password::locked;
 use crate::phone::{Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
-use crate::store::{is_sealed, plain_path, plain_size, root_of};
+use crate::store::{first_locked, own_listed_sum, plain_path, plain_size};
 use crate::words::{count, files, or_list, size, were};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -542,14 +541,14 @@ fn expected_sums(
     let history = root.at(&BackupRel::fixed(HISTORY));
     Ok(jobs
         .iter()
-        .filter(|j| !is_sealed(&j.local))
         .filter_map(|j| {
-            let sum = if j.local.starts_with(&history) {
-                version?.sum_of(&j.local)?.to_string()
+            let listed = if j.local.starts_with(&history) {
+                version?.sum_of(&j.local)
             } else {
-                sums.get(rel(root, &j.local).as_str())?.clone()
+                sums.get(rel(root, &j.local).as_str()).map(String::as_str)
             };
-            Some((j.local.clone(), sum))
+            let sum = own_listed_sum(&j.local, listed)?;
+            Some((j.local.clone(), sum.to_string()))
         })
         .collect())
 }
@@ -742,7 +741,7 @@ fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
     let mut out: Vec<Vec<&Job>> = Vec::new();
     let mut copies = 0;
     for job in many {
-        let copy = if is_sealed(&job.local) || crate::backup::too_long(&job.local) {
+        let copy = if super::scratch::needs_copy(&job.local) {
             job.size
         } else {
             0
@@ -821,10 +820,7 @@ fn restore_files_as(
         scan.case_twins.clear();
         (scan.unreadable, scan.links) = (0, 0);
     }
-    if let Some(sealed) = jobs.iter().find(|j| is_sealed(&j.local))
-        && let Some(root) = root_of(&sealed.local)
-        && locked(&root)
-    {
+    if let Some(root) = first_locked(jobs.iter().map(|j| j.local.as_path())) {
         report(Msg::Locked(root));
         return Err(JobError::Locked.into());
     }

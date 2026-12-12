@@ -20,7 +20,6 @@ use crate::phone::helper::text_rows;
 use crate::store::{plain_path, read_text, stored};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The text keys of each data file, as the backup's `.txt` holds them.
@@ -104,45 +103,13 @@ pub(super) fn has_rows(root: &Path, name: &str) -> bool {
     else {
         return false;
     };
-    if crate::store::is_sealed(&at) {
-        return match crate::store::root_of(&at) {
-            Some(r) if crate::password::locked(&r) => true,
-            _ => starts_with_rows_sealed(&at),
-        };
+    if crate::store::first_locked([at.as_path()]).is_some() {
+        return true;
     }
     let mut start = [0u8; 4];
-    fs::File::open(&at)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+    crate::store::open(&at)
+        .and_then(|mut r| std::io::Read::read_exact(&mut r, &mut start))
         .is_ok_and(|()| &start == b"Row:")
-}
-
-/// The start of a sealed text file, opened with its unlocked backup's key, is "Row:". Only
-/// the first chunk is opened: a writer that refuses more bytes ends the decrypting.
-fn starts_with_rows_sealed(at: &Path) -> bool {
-    struct First(Vec<u8>);
-    impl std::io::Write for First {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            let room = 4usize.saturating_sub(self.0.len());
-            let (head, _) = b.split_at(room.min(b.len()));
-            self.0.extend_from_slice(head);
-            if self.0.len() == 4 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let Some(key) = crate::store::root_of(at).and_then(|r| crate::password::key(&r)) else {
-        return false;
-    };
-    let Ok(file) = fs::File::open(at) else {
-        return false;
-    };
-    let mut first = First(Vec::new());
-    let _ = crate::password::crypt::decrypt(&key, &mut std::io::BufReader::new(file), &mut first);
-    first.0 == b"Row:"
 }
 
 /// The attachments saved in data/mms as of run `version`, by part id (see `saved_attachments`).
@@ -681,6 +648,7 @@ pub fn fuzz_items(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const PHONE: &str = "vnd.android.cursor.item/phone_v2";
     const EMAIL: &str = "vnd.android.cursor.item/email_v2";

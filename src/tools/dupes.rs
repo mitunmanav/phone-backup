@@ -1,6 +1,7 @@
 //! Finding identical files in a backup and deleting the extra copies.
 
 use super::Dupes;
+use crate::store::StoredFile;
 use crate::words::{files, size};
 use crate::{backup, disk, job, restore, store, words};
 use std::collections::HashMap;
@@ -200,7 +201,9 @@ fn delete_one(
         return Deleted::Failed;
     }
     between(path, keep);
-    if same_contents(&at, store::is_sealed(path), keep) {
+    // The copy set aside is the same file as `path`, under a reserved name.
+    let aside = StoredFile::at(path).moved_to(at.clone());
+    if store::same_contents(&aside, &StoredFile::at(keep)) {
         if fs::remove_file(&at).is_ok() {
             return Deleted::Gone;
         }
@@ -228,10 +231,7 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
             1 => "kept by duplicate finder".to_string(),
             n => format!("kept by duplicate finder {n}"),
         };
-        let mut to = plain.with_file_name(format!("{stem} ({tag}){ext}"));
-        if store::is_sealed(path) {
-            to = crate::password::crypt::sealed_path(&to);
-        }
+        let to = StoredFile::at(path).named(&plain.with_file_name(format!("{stem} ({tag}){ext}")));
         match put_back(at, &to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -249,23 +249,6 @@ fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(_) if path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(_) => disk::rename_patiently(at, path),
-    }
-}
-
-/// True when the backup file at `a` (sealed when `a_sealed`, whatever its name) holds the same
-/// contents as `b`. A sealed file is compared by the file inside it, since sealing the same
-/// file twice never gives the same bytes.
-fn same_contents(a: &Path, a_sealed: bool, b: &Path) -> bool {
-    if !a_sealed && !store::is_sealed(b) {
-        return disk::same_file(a, b);
-    }
-    let a = match a_sealed {
-        true => store::sealed_sha256(a),
-        false => store::plain_sha256(a),
-    };
-    match (a, store::plain_sha256(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
     }
 }
 

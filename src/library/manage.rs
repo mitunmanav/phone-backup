@@ -5,13 +5,14 @@ use crate::backup::{
     load_names_counted, load_renamed, load_sum_file, load_sums, rel, save_names, sha256, sums_lost,
     unhashed, update_sums,
 };
-use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, same_file, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, runs};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
 use crate::store::{
-    copy_plain, is_scratch_folder, is_sealed, plain_path, plain_sha256, plain_size, seal_in, stored,
+    StoredFile, copy_plain, is_scratch_folder, own_listed_sum, plain_path, plain_size,
+    same_contents, seal_in, stored,
 };
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,25 +119,25 @@ fn same_content(from: &Side, src: &Path, into: &Side, there: &Path) -> Same {
         (Some(a), Some(b)) if a != b => return Same::No,
         _ => {}
     }
-    let both_plain = !is_sealed(src) && !is_sealed(there);
-    match (from.sum(src), into.sum(there)) {
-        (Some(a), Some(b)) if a == b => {
-            // Only the target is read: if it matches its sum it is right, whatever `src` holds.
-            return match sha256(there) {
-                Ok(now) if now == *b => Same::Yes,
-                _ => Same::TargetDamaged,
-            };
-        }
-        // Sealed copies of one file differ byte for byte, so only plain sums can tell apart.
-        (Some(_), Some(_)) if both_plain => return Same::No,
-        _ => {}
+    let (a, b) = (from.sum(src), into.sum(there));
+    if let (Some(a), Some(b)) = (a, b)
+        && a == b
+    {
+        // Only the target is read: if it matches its sum it is right, whatever `src` holds.
+        return match sha256(there) {
+            Ok(now) if now == *b => Same::Yes,
+            _ => Same::TargetDamaged,
+        };
     }
-    let same = if both_plain {
-        same_file(src, there)
-    } else {
-        matches!((plain_sha256(src), plain_sha256(there)), (Ok(a), Ok(b)) if a == b)
-    };
-    if same { Same::Yes } else { Same::No }
+    // Sums of the files' own bytes that differ tell them apart without reading them.
+    let own = |p, sum: Option<&String>| own_listed_sum(p, sum.map(String::as_str)).is_some();
+    if own(src, a) && own(there, b) {
+        return Same::No;
+    }
+    match same_contents(&StoredFile::at(src), &StoredFile::at(there)) {
+        true => Same::Yes,
+        false => Same::No,
+    }
 }
 
 /// `apps/<package>` for a path inside the backup that is in an app's folder.

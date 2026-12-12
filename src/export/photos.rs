@@ -2,13 +2,13 @@
 
 use super::time::local;
 use crate::disk::Staged;
-use crate::job::{JobError, Msg};
-use crate::password::{self, crypt};
+use crate::job::Msg;
+use crate::store::StoredFile;
 use crate::words::{count, files};
 use crate::{restore, store};
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -210,34 +210,10 @@ fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
 /// True when `existing` holds exactly the backup file `src`, opened if sealed. Reading stops
 /// at the first difference.
 fn same_photo(src: &Path, existing: &Path) -> bool {
-    if !store::is_sealed(src) {
-        return crate::disk::same_file(src, existing);
-    }
-    let (Ok(from), Ok(there), Ok(key)) = (File::open(src), File::open(existing), key_for(src))
-    else {
-        return false;
-    };
-    let mut same = Same(BufReader::new(there), Vec::new());
-    crypt::decrypt(&key, &mut BufReader::new(from), &mut same).is_ok()
-        && same.0.read(&mut [0]).is_ok_and(|n| n == 0)
-}
-
-/// A writer that checks each byte written against the next byte of a file, and refuses the
-/// first one that differs.
-struct Same<R>(R, Vec<u8>);
-
-impl<R: Read> Write for Same<R> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.1.resize(b.len(), 0);
-        self.0.read_exact(&mut self.1)?;
-        if self.1 != b {
-            return Err(io::Error::other("not the same"));
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    store::same_contents(
+        &StoredFile::at(src),
+        &StoredFile::Plain(existing.to_path_buf()),
+    )
 }
 
 /// Copies a backup file, opened if sealed, to `dest` under a side name first, with the file
@@ -245,27 +221,14 @@ impl<R: Read> Write for Same<R> {
 fn copy_out(src: &Path, dest: &Path, time: Option<SystemTime>) -> io::Result<()> {
     let mut staged = Staged::new(dest)?;
     {
-        let file = staged.file()?;
-        let mut from = File::open(src)?;
-        if store::is_sealed(src) {
-            let mut w = BufWriter::new(file);
-            crypt::decrypt(&key_for(src)?, &mut BufReader::new(from), &mut w)?;
-            w.flush()?;
-        } else {
-            io::copy(&mut from, file)?;
-        }
+        let mut w = BufWriter::new(staged.file()?);
+        io::copy(&mut StoredFile::at(src).open()?, &mut w)?;
+        w.flush()?;
     }
     if let Some(time) = time {
         staged.file()?.set_modified(time)?;
     }
     staged.commit()
-}
-
-/// The key that opens a sealed file of a backup, when the backup was unlocked this session.
-fn key_for(sealed: &Path) -> io::Result<crypt::Key> {
-    store::root_of(sealed)
-        .and_then(|root| password::key(&root))
-        .ok_or_else(|| JobError::Locked.into_io(io::ErrorKind::PermissionDenied))
 }
 
 /// The most of a HEIC's Exif item that is read: far more than a date needs.
@@ -274,65 +237,15 @@ const EXIF_ITEM_MAX: u64 = 1 << 20;
 /// Year and month a photo was taken, from its Exif. A HEIC can keep its Exif anywhere in the
 /// file, so when its first bytes do not hold it, it is read from where the file says it is.
 fn photo_month(path: &Path) -> Option<(u16, u16)> {
-    let head = part(path, 0, HEAD)?;
+    let head = store::read_part(path, 0, HEAD)?;
     exif_month(&head).or_else(|| {
         let (at, len) = heif_exif_at(&head)?;
-        exif_month(heif_tiff(&part(path, at, len.min(EXIF_ITEM_MAX))?))
+        exif_month(heif_tiff(&store::read_part(
+            path,
+            at,
+            len.min(EXIF_ITEM_MAX),
+        )?))
     })
-}
-
-/// `len` bytes of a backup file from byte `at`, opened if sealed. Fewer at the file's end.
-fn part(path: &Path, at: u64, len: u64) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut file = File::open(path).ok()?;
-    if store::is_sealed(path) {
-        // Opening stops with an error once the part is full; what was opened is kept.
-        let mut w = Part {
-            skip: at,
-            room: len,
-            out: &mut out,
-        };
-        let _ = crypt::decrypt(&key_for(path).ok()?, &mut BufReader::new(file), &mut w);
-    } else {
-        use std::io::Seek;
-        file.seek(io::SeekFrom::Start(at)).ok()?;
-        file.take(len).read_to_end(&mut out).ok()?;
-    }
-    Some(out)
-}
-
-/// A writer that passes over the first `skip` bytes, keeps the next `room`, then refuses more.
-struct Part<'a> {
-    skip: u64,
-    room: u64,
-    out: &'a mut Vec<u8>,
-}
-
-impl Write for Part<'_> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
-        if self.skip >= len {
-            self.skip = self.skip.saturating_sub(len);
-            return Ok(b.len());
-        }
-        if self.room == 0 {
-            return Err(io::Error::other("enough read"));
-        }
-        // Less than this write is skipped, so it is a place in it.
-        let from = usize::try_from(self.skip).map_err(io::Error::other)?;
-        let rest = b.get(from..).unwrap_or_default();
-        let room = usize::try_from(self.room).unwrap_or(usize::MAX);
-        let (kept, _) = rest.split_at(rest.len().min(room));
-        self.out.extend_from_slice(kept);
-        self.skip = 0;
-        self.room = self
-            .room
-            .saturating_sub(u64::try_from(kept.len()).unwrap_or(u64::MAX));
-        Ok(from.saturating_add(kept.len()))
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// The boxes of an ISO media file (HEIC, MP4) in `b`: each one's type and contents. A box cut
@@ -511,6 +424,7 @@ pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::password;
 
     fn never() -> bool {
         false

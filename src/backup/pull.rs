@@ -380,6 +380,8 @@ fn take_place(
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    // Sealed or not, asked here and not in store: the job's name says whether the backup seals
+    // this file, as `store::seal_in` decided when the job was made.
     if crate::store::is_sealed(&job.local) {
         let key = seal.ok_or("the backup's password is not entered")?;
         let staged = seal_into(pulled, &job.local, key, job.mtime).map_err(|e| e.to_string());
@@ -429,14 +431,7 @@ pub(crate) fn seal_into(
     key: &crypt::Key,
     mtime: i64,
 ) -> io::Result<Staged> {
-    let mut staged = Staged::new(sealed)?;
-    {
-        let file = staged.file()?;
-        let mut r = io::BufReader::new(fs::File::open(plain)?);
-        let mut w = io::BufWriter::new(&mut *file);
-        crypt::encrypt(key, &mut r, &mut w)?;
-        w.into_inner().map_err(|e| e.into_error())?;
-    }
+    let mut staged = crate::store::seal_staged(plain, sealed, key)?;
     if let Some(t) = system_time(mtime) {
         staged.file()?.set_modified(t)?;
     }
@@ -602,7 +597,7 @@ pub(crate) mod tests {
             fs::metadata(&sealed).unwrap().modified().unwrap(),
             system_time(1_700_000_000).unwrap()
         );
-        let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
+        let bytes = crate::store::open_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");
     }
 
@@ -816,7 +811,7 @@ pub(crate) mod tests {
         assert_eq!(got.arrived.len(), 1, "{:?}", got.errors);
         let sealed = fs::read(root.join("files/a.txt.pbenc")).unwrap();
         assert_eq!(
-            crypt::decrypt_bytes(&key, &sealed).unwrap().as_slice(),
+            crate::store::open_bytes(&key, &sealed).unwrap().as_slice(),
             b"secret"
         );
         let meta = fs::metadata(root.join("files/a.txt.pbenc")).unwrap();

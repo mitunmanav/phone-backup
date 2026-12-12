@@ -9,6 +9,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// True when the file at `local` goes to the phone through a plain copy in a scratch folder:
+/// adb.exe sends a file as it is on disk, so it cannot send a sealed one, nor one whose path is
+/// too long for it.
+pub(super) fn needs_copy(local: &Path) -> bool {
+    // Sealed or not, asked here and not in store: what adb.exe can read is this module's rule.
+    is_sealed(local) || too_long(local)
+}
+
 /// Start of every scratch folder's name in the temp folder.
 const PREFIX: &str = "phone-backup-push-";
 
@@ -62,18 +70,14 @@ impl Scratch {
         mtime: i64,
         into: Option<&Path>,
     ) -> std::io::Result<(PathBuf, Option<String>)> {
-        if !is_sealed(local) && !too_long(local) {
+        if !needs_copy(local) {
             return Ok((local.to_path_buf(), None));
         }
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
-        if is_sealed(local) {
-            copy_plain(local, &copy, None)?;
-        } else {
-            // A new file, written whole: it never takes the original's read-only mark, so it can
-            // take its time below.
-            crate::disk::copy_whole(local, &copy)?;
-        }
+        // A new file, written whole and opened if sealed: it never takes the original's
+        // read-only mark, so it can take its time below.
+        copy_plain(local, &copy, None)?;
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
             fs::File::options()

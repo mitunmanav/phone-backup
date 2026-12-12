@@ -306,8 +306,10 @@ fn reads_and_exports_a_protected_backup() {
         .find_map(|f| f.1.clone())
         .unwrap();
     assert!(store::is_sealed(&file));
-    let copy = store::open_copy(&file).unwrap();
+    let opened = store::open_copy(&file, |_| Ok(())).unwrap();
+    let copy = opened.path;
     assert!(!copy.starts_with(root));
+    assert_eq!(opened.folder.as_deref(), copy.parent());
     assert_eq!(fs::read(&copy).unwrap(), b"jpeg bytes");
     assert_eq!(copy.file_name().unwrap(), "9_pic.jpg");
 

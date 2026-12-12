@@ -5,7 +5,6 @@
 
 use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
-use crate::password::locked;
 use crate::phone::Device;
 use crate::phone::helper::{self, Failure, Helper};
 use crate::restore::items::{
@@ -13,7 +12,7 @@ use crate::restore::items::{
     unsendable,
 };
 use crate::restore::scratch::Scratch;
-use crate::store::{is_sealed, plain_path, root_of};
+use crate::store::{first_locked, plain_path};
 use crate::words::{count, were};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -185,14 +184,12 @@ pub(crate) fn restore_personal(
         return Ok((String::new(), 0));
     }
     // Sealed copies need the backup's password before anything else.
-    let sealed = KINDS
+    let saved: Vec<PathBuf> = KINDS
         .iter()
         .filter(|(.., k)| which[*k])
         .filter_map(|(kind, ..)| data_path(folder, version, data_file(kind)))
-        .find(|p| is_sealed(p));
-    if let Some(root) = sealed.as_deref().and_then(root_of)
-        && locked(&root)
-    {
+        .collect();
+    if let Some(root) = first_locked(saved.iter().map(PathBuf::as_path)) {
         report(Msg::Locked(root));
         return Err(JobError::Locked.into());
     }

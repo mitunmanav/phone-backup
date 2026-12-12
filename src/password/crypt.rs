@@ -21,6 +21,7 @@
     )
 )]
 
+use crate::store::Sealing;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use std::io::{self, Read, Write};
@@ -295,7 +296,7 @@ fn damaged() -> io::Error {
 }
 
 /// Seals everything `r` gives into `w`. Returns the number of plain bytes.
-pub fn encrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+fn encrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
     encrypt_with_id(key, &random(), r, w)
 }
 
@@ -343,7 +344,7 @@ fn encrypt_with_id(
 
 /// Opens a sealed stream from `r` into `w`. Fails, having maybe written part, when the key is
 /// wrong or the file was changed or cut short. Returns the number of plain bytes.
-pub fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
     let mut opener = Opener::new(key, r)?;
     let mut total: u64 = 0;
     while opener.open_next()? {
@@ -373,7 +374,7 @@ pub struct Opener<R: Read> {
 
 impl<R: Read> Opener<R> {
     /// Reads the head of the sealed stream. Fails when it is not a sealed file.
-    pub fn new(key: &Key, mut r: R) -> io::Result<Self> {
+    fn new(key: &Key, mut r: R) -> io::Result<Self> {
         let mut head = [0; MAGIC.len() + ID];
         if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
             return Err(damaged());
@@ -456,7 +457,7 @@ impl<R: Read> std::fmt::Debug for Opener<R> {
 }
 
 /// Seals bytes in memory.
-pub fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
+fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
     let size = usize::try_from(sealed_len(plain.len() as u64)).unwrap_or(0);
     let mut out = Vec::with_capacity(size);
     #[expect(
@@ -468,10 +469,39 @@ pub fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
 }
 
 /// Opens bytes sealed by `encrypt_bytes` or `encrypt`.
-pub fn decrypt_bytes(key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+fn decrypt_bytes(key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::new());
     decrypt(key, &mut &sealed[..], &mut *out)?;
     Ok(out)
+}
+
+// Sealing and opening, for `store` alone. Each takes the leave `store::Sealing`, which only
+// `store` can make, so the compiler refuses a crypto call anywhere else: a feature reads and
+// writes a backup's files through `store`, never deciding for itself whether they are sealed.
+
+/// [`encrypt`], for `store`.
+pub fn seal(_: &Sealing, key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+    encrypt(key, r, w)
+}
+
+/// [`decrypt`], for `store`.
+pub fn open(_: &Sealing, key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+    decrypt(key, r, w)
+}
+
+/// [`Opener::new`], for `store`.
+pub fn opener<R: Read>(_: &Sealing, key: &Key, r: R) -> io::Result<Opener<R>> {
+    Opener::new(key, r)
+}
+
+/// [`encrypt_bytes`], for `store`.
+pub fn seal_bytes(_: &Sealing, key: &Key, plain: &[u8]) -> Vec<u8> {
+    encrypt_bytes(key, plain)
+}
+
+/// [`decrypt_bytes`], for `store`.
+pub fn open_bytes(_: &Sealing, key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    decrypt_bytes(key, sealed)
 }
 
 /// The size of a sealed file holding `plain` bytes.

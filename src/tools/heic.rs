@@ -196,6 +196,8 @@ fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, Strin
     if !same_time(src, &at) {
         return Ok(false);
     }
+    // Sealed or not, asked here and not in store: a sealed JPG is whole, as its seal checks
+    // every chunk, while a plain one may be cut short and may still need sealing.
     if store::is_sealed(&at) {
         return Ok(true);
     }

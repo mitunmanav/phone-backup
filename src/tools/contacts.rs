@@ -26,24 +26,11 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     };
     let (merged, before, after) = merge_vcards(&text);
     let out = folder.join("data").join(MERGED);
-    let at = store::write_file(folder, &out, merged.as_bytes())
+    // Writing it also removes a copy of the other kind, left from before the backup's password
+    // changed, so the file just written is the only one: a plain copy left in a protected
+    // backup would be a leak.
+    store::write_file(folder, &out, merged.as_bytes())
         .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
-    // A copy of the other kind, left from before the backup's password changed, goes, so the
-    // file just written is the only one. A plain copy left in a protected backup is a leak.
-    let other = if store::is_sealed(&at) {
-        out.clone()
-    } else {
-        password::crypt::sealed_path(&out)
-    };
-    match fs::remove_file(&other) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(format!(
-                "Saved {MERGED}, but cannot remove an older copy, {}: {e}",
-                other.display()
-            ));
-        }
-        _ => {}
-    }
     Ok(if before == after {
         format!(
             "No duplicates among {} contacts. {MERGED} is a plain copy.",

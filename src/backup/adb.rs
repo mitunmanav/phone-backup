@@ -2026,7 +2026,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = crypt::Key::random();
         let photo = dir.path().join("a.jpg.pbenc");
-        fs::write(&photo, crypt::encrypt_bytes(&key, b"photo bytes")).unwrap();
+        fs::write(
+            &photo,
+            crate::store::stored_bytes(Some(&key), b"photo bytes"),
+        )
+        .unwrap();
         let meta = fs::metadata(&photo).unwrap();
         let mtime = crate::backup::local::stamp(&meta).1;
         let job = |size| Job {

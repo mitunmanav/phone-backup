@@ -414,7 +414,6 @@ fn attachment(
         return;
     };
     let mut clicked = false;
-    let sealed = store::is_sealed(path);
     let hint = "Show in folder";
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
@@ -437,7 +436,7 @@ fn attachment(
     // A sealed file means nothing in Explorer, so a plain copy is made and shown instead, never
     // opened: opening a file named "photo.bat" would run it.
     // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
-    if clicked && sealed {
+    if clicked {
         static OPENING: AtomicBool = AtomicBool::new(false);
         if !OPENING.swap(true, Ordering::Relaxed) {
             let path = path.to_path_buf();
@@ -458,11 +457,6 @@ fn attachment(
                 ctx.request_repaint();
             });
         }
-    } else if clicked {
-        let shown = show_in_folder(path).map_err(|e| not_shown(&e));
-        if let Ok(mut n) = NOT_SHOWN.lock() {
-            *n = shown.err().map(|why| (path.to_path_buf(), why));
-        }
     }
 }
 
@@ -470,10 +464,10 @@ fn attachment(
 /// any attachment works.
 static NOT_SHOWN: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 
-/// Makes a plain copy of the sealed file `path` and shows it in its folder.
+/// Shows the file at `path` in its folder: a plain copy of it when it is sealed.
 fn show_copy(path: &Path) -> Result<(), String> {
-    let copy = store::open_copy(path).map_err(|e| not_shown(&e))?;
-    show_in_folder(&copy).map_err(|e| not_shown(&e))
+    let copy = store::open_copy(path, |_| Ok(())).map_err(|e| not_shown(&e))?;
+    show_in_folder(&copy.path).map_err(|e| not_shown(&e))
 }
 
 /// Why an attachment could not be shown, in the words under it.

@@ -705,7 +705,7 @@ mod tests {
         set_time(&root.join("files/db.crypt14"), 1_000);
         fs::write(
             root.join("files/db.crypt14.pbenc"),
-            crypt::encrypt_bytes(&key(root).unwrap(), b"tuesday"),
+            crate::store::stored_bytes(Some(&key(root).unwrap()), b"tuesday"),
         )
         .unwrap();
         set_time(&root.join("files/db.crypt14.pbenc"), 2_000);
@@ -729,7 +729,7 @@ mod tests {
         set_password(root, "pw", Scope::Data).unwrap();
         fs::write(
             root.join("data/sms.txt.pbenc"),
-            crypt::encrypt_bytes(&key(root).unwrap(), b"old"),
+            crate::store::stored_bytes(Some(&key(root).unwrap()), b"old"),
         )
         .unwrap();
         set_time(&root.join("data/sms.txt.pbenc"), 1_000);
@@ -772,7 +772,7 @@ mod tests {
         fs::write(root.join("data/sms.txt"), "hellp").unwrap();
         fs::write(
             root.join("data/sms.txt.pbenc"),
-            crypt::encrypt_bytes(&key(root).unwrap(), b"hellp"),
+            crate::store::stored_bytes(Some(&key(root).unwrap()), b"hellp"),
         )
         .unwrap();
         set_pending(root, Some(Pending::Protect)).unwrap();
@@ -794,7 +794,7 @@ mod tests {
         // before the checksums were renamed.
         fs::write(
             root.join("data/sms.txt.pbenc"),
-            crypt::encrypt_bytes(&key(root).unwrap(), b"hellp"),
+            crate::store::stored_bytes(Some(&key(root).unwrap()), b"hellp"),
         )
         .unwrap();
         fs::remove_file(root.join("data/sms.txt")).unwrap();
@@ -861,7 +861,7 @@ mod tests {
         // Unreadable to this backup's key: it cannot be opened, so it stays sealed.
         fs::write(
             root.join("data/other.txt.pbenc"),
-            crypt::encrypt_bytes(&crypt::Key::random(), b"x"),
+            crate::store::stored_bytes(Some(&crypt::Key::random()), b"x"),
         )
         .unwrap();
 

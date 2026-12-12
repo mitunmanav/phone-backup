@@ -15,9 +15,11 @@ use crate::password::{
     LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect_until, relist,
     set_password,
 };
-use crate::store::{is_scratch_folder, is_sealed, plain_path, plain_size};
+use crate::store::{
+    StoredFile, is_scratch_folder, listed_sum, one_form_each, plain_path, plain_size,
+};
 use crate::words::{changed_since_backup, count, files, size, were};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -124,26 +126,9 @@ fn archive_files(root: &Path, sealed: bool) -> Result<Vec<PathBuf>, String> {
         .filter(|f| f.rel != CHECKSUMS && !is_named(&f.rel, &[LOCK, LOCK_COPY]))
         .map(|f| f.path)
         .collect();
-    // A file kept both plain and sealed (`x` and `x.pbenc`, left by a stop part way through
-    // a password change) would go in the zip twice under one name. Only the form the backup
-    // uses now is added: the sealed one in a backup with a password, else the plain one.
-    let names: HashSet<&PathBuf> = all.iter().collect();
-    let pair = |f: &PathBuf| {
-        if is_sealed(f) {
-            names.contains(&plain_path(f))
-        } else {
-            names.contains(&crypt::sealed_path(f))
-        }
-    };
-    let keep: Vec<bool> = all
-        .iter()
-        .map(|f| !pair(f) || is_sealed(f) == sealed)
-        .collect();
-    Ok(all
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(f, k)| k.then_some(f))
-        .collect())
+    // A file kept both plain and sealed would go in the zip twice under one name. Only the
+    // form the backup uses now is added: the sealed one in a backup with a password.
+    Ok(one_form_each(all, sealed))
 }
 
 /// Unix seconds as a zip time (local time is not known here, so UTC).
@@ -214,10 +199,10 @@ pub fn save_archive(
     if lock.is_some() && password.is_none_or(str::is_empty) {
         return Err("This backup has a password, so its archive needs one too.".into());
     }
-    let key = match &lock {
-        Some(_) => Some(key(root).ok_or(JobError::Locked)?),
-        None => None,
-    };
+    // Sealed files are opened with the backup's key as they are added.
+    if lock.is_some() && key(root).is_none() {
+        return Err(JobError::Locked);
+    }
     let list = archive_files(root, lock.is_some())?;
     // Only files the backup lists are listed in the archive: its own reports and history
     // change on the next backup, and must not read as damage then.
@@ -251,14 +236,9 @@ pub fn save_archive(
         zip.start_file(name.as_str(), entry_options(&name, when, size, password)?)
             .map_err(|e| format!("Cannot add {name}: {e}"))?;
         let mut w = Hashing::new(&mut zip);
-        let r = BufReader::new(fs::File::open(f).map_err(|e| format!("Cannot read {name}: {e}"))?);
-        let added = match (is_sealed(f), &key) {
-            (true, Some(k)) => {
-                crypt::Opener::new(k, r).and_then(|o| copy_until_stopped(o, &mut w, stop))
-            }
-            (true, None) => Err(JobError::Locked.into_io(io::ErrorKind::PermissionDenied)),
-            (false, _) => copy_until_stopped(r, &mut w, stop),
-        };
+        let added = StoredFile::at(f)
+            .open()
+            .and_then(|r| copy_until_stopped(r, &mut w, stop));
         if stop() {
             return Err(STOPPED_SAVE.into());
         }
@@ -269,13 +249,8 @@ pub fn save_archive(
             // still shows. A sealed file that opened is whole since it was sealed (its seal
             // is checked), and is listed by its sealed bytes; it is listed by any other sum
             // only when it had rotted before it was sealed, and then that old sum is kept too.
-            let damaged = if is_sealed(f) {
-                let sealed = crate::backup::sha256_bytes(f)
-                    .map_err(|e| format!("Cannot read {name}: {e}"))?;
-                *old != hex(&sealed)
-            } else {
-                *old != sum
-            };
+            let damaged =
+                *old != listed_sum(f, &sum).map_err(|e| format!("Cannot read {name}: {e}"))?;
             let kept = if damaged {
                 changed += 1;
                 old

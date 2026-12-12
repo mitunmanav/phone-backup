@@ -8,7 +8,7 @@ use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
-use crate::store::{plain_size, read_text};
+use crate::store::{self, plain_size, read_text};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
@@ -33,19 +33,10 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // A copy there that cannot be read is still replaced, not added.
     let existed = target.exists();
     let old = fs::read(&target).ok();
-    // A sealed copy differs on every write, so the bytes inside it are compared.
-    let same = match (key, &old) {
-        (_, None) => false,
-        (None, Some(old)) => old == plain,
-        (Some(k), Some(old)) => crypt::decrypt_bytes(k, old).is_ok_and(|o| o.as_slice() == plain),
-    };
-    if same {
+    if old.is_some_and(|old| store::holds(key, &old, plain)) {
         return Ok((target, false));
     }
-    let bytes = match key {
-        Some(k) => crypt::encrypt_bytes(k, plain),
-        None => plain.to_vec(),
-    };
+    let bytes = store::stored_bytes(key, plain);
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }

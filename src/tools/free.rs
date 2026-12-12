@@ -28,13 +28,8 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
     let sums = job::par_map(
         &jobs,
         |j| {
-            if store::is_sealed(&j.local) {
-                store::plain_sha256(&j.local).map_or_else(|_| String::new(), |h| hex(&h))
-            } else {
-                sums.get(backup::rel(folder, &j.local).as_str())
-                    .cloned()
-                    .unwrap_or_default()
-            }
+            let listed = sums.get(backup::rel(folder, &j.local).as_str());
+            store::own_sum(&j.local, listed.map(String::as_str)).unwrap_or_default()
         },
         &mut |_| {},
     );
