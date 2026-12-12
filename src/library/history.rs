@@ -5,8 +5,8 @@
 
 use crate::backup::{backup_rel, load_sums, rel, sha256};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, copy_whole, fold_case, link, no_link_below, rename_patiently,
-    walk, write_whole,
+    BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
+    no_link_below, rename_patiently, walk, write_whole,
 };
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
@@ -15,7 +15,6 @@ use crate::words::{count, files};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -523,7 +522,7 @@ pub fn rename_in_runs(
             write_whole(&dir.at(&BackupRel::fixed(RUN)), run.to_json().as_bytes())
                 .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
             // Its lines are in run.json now, under the new names.
-            let _ = fs::remove_file(dir.at(&BackupRel::fixed(LOG)));
+            let _ = delete(&dir.at(&BackupRel::fixed(LOG)));
         }
     }
     Ok(())
@@ -669,7 +668,7 @@ impl Recorder {
         let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
             return match existing(path)? {
-                Some(_) => fs::remove_file(path),
+                Some(_) => delete(path),
                 None => Ok(()),
             };
         };
@@ -693,7 +692,7 @@ impl Recorder {
         // The copy kept by `keep_old` can be a second name of the very file still at `path`;
         // renaming one name of a file over another does nothing on Linux and macOS, so both
         // would stay. With `path` gone first, the kept copy moves back on every system.
-        let _ = fs::remove_file(path);
+        let _ = delete(path);
         rename_patiently(&self.dir.at(&key), path)?;
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
@@ -873,8 +872,7 @@ impl Recorder {
                     ),
                 );
             }
-            file.write_all(text.as_bytes())?;
-            file.sync_data()
+            append_synced(file, &text)
         })();
         drop(log);
         match written {
@@ -923,7 +921,7 @@ impl Recorder {
             Ok(()) => {
                 // Closed first: Windows does not delete a file that is open.
                 self.log.borrow_mut().take();
-                let _ = fs::remove_file(self.dir.at(&BackupRel::fixed(LOG)));
+                let _ = delete(&self.dir.at(&BackupRel::fixed(LOG)));
             }
             Err(e) => self.failed_with(&e),
         }
@@ -1246,6 +1244,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::backup::{keep_data, update_sums};
+    use crate::disk::{After, cut_off};
     use crate::password::{forget, key, set_password};
     use crate::store::read_text;
     use proptest::prelude::*;
@@ -2449,5 +2448,94 @@ mod tests {
                 "one"
             );
         }
+    }
+    /// A backup run that replaces a.txt, adds c.txt and moves b.txt out of the latest folder,
+    /// each new copy put in place only once the old one is kept. Returns the run's problem note.
+    fn busy_run(root: &Path) -> Option<String> {
+        let [a, b, c] = ["files/a.txt", "files/b.txt", "files/c.txt"].map(|p| root.join(p));
+        let rec = Recorder::named(root, "r2", 2);
+        rec.expect(&[(&a, 3, false), (&c, 3, true)]);
+        if rec.keep_old(&a).is_ok() && write_whole(&a, b"two").is_err() {
+            let _ = rec.put_back(&a);
+        }
+        if write_whole(&c, b"sea").is_ok() {
+            rec.added(&c, 3);
+        }
+        let _ = rec.move_old(&b);
+        rec.finish()
+    }
+
+    #[test]
+    fn a_run_with_any_write_failing_keeps_every_older_copy_whole() {
+        let run_cut_at = |n: usize, after: After| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            backup(
+                root,
+                "r1",
+                1,
+                &[("files/a.txt", "one"), ("files/b.txt", "bee")],
+            );
+            let at = format!("step {n}, {after:?}");
+            let text = |version: Option<&str>, path: &str| {
+                let found = file_as_of(root, version, path).unwrap()?;
+                Some(fs::read_to_string(found).unwrap())
+            };
+
+            let (problem, cut) = cut_off(n, after, || busy_run(root));
+
+            // Each file is whole under its name or in history, and no unfinished copy is left.
+            let files = walk(root, |_| false).files;
+            let held = |name: &str| -> Vec<String> {
+                files
+                    .iter()
+                    .filter(|f| f.path.ends_with(name))
+                    .map(|f| fs::read_to_string(&f.path).unwrap())
+                    .collect()
+            };
+            let (a, b, c) = (held("a.txt"), held("b.txt"), held("c.txt"));
+            assert!(a.contains(&"one".into()), "{at}: {a:?}");
+            assert!(a.iter().all(|t| t == "one" || t == "two"), "{at}: {a:?}");
+            assert_eq!(b, ["bee"], "{at}");
+            assert!(c.is_empty() || c == ["sea"], "{at}: {c:?}");
+            // Read from the folder itself, as a walk passes over unfinished copies.
+            for folder in ["files", "history/r2/files"] {
+                for entry in fs::read_dir(root.join(folder)).into_iter().flatten() {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    assert!(!crate::disk::is_staging(&name), "{at}: {folder}/{name}");
+                }
+            }
+            // A run that says nothing went wrong gives every version exactly.
+            if problem.is_none() {
+                assert_eq!(
+                    text(Some("r1"), "files/a.txt").as_deref(),
+                    Some("one"),
+                    "{at}"
+                );
+                assert_eq!(
+                    text(Some("r1"), "files/b.txt").as_deref(),
+                    Some("bee"),
+                    "{at}"
+                );
+                assert_eq!(text(Some("r1"), "files/c.txt"), None, "{at}");
+            }
+
+            // The next run carries on from whatever this one left.
+            let latest = text(None, "files/a.txt");
+            backup(root, "r3", 3, &[("files/a.txt", "three")]);
+            assert_eq!(text(None, "files/a.txt").as_deref(), Some("three"), "{at}");
+            assert_eq!(names(root).last().unwrap(), "r3", "{at}");
+            if problem.is_none() && names(root).contains(&"r2".into()) {
+                assert_eq!(text(Some("r2"), "files/a.txt"), latest, "{at}");
+            }
+
+            assert!(cut || problem.is_none(), "{at}: {problem:?}");
+            cut
+        };
+
+        let steps = (0..).find(|&n| !run_cut_at(n, After::Works)).unwrap();
+        let _ = (0..).find(|&n| !run_cut_at(n, After::Fails));
+
+        assert!(steps > 15, "only {steps} steps were cut");
     }
 }
