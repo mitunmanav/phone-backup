@@ -1176,15 +1176,37 @@ mod tests {
         }
     }
 
-    /// When some files are sealed and some are not, the password file says a change is unfinished,
-    /// so the app offers to finish it.
+    /// While any file is not as the password file says, sealed or not, that file also says a change
+    /// is unfinished, so the app offers to finish it.
     fn assert_half_done_is_marked(root: &Path, at: &str) {
-        let files = saved(root);
-        let sealed = files.iter().filter(|f| is_sealed(f)).count();
-        if sealed > 0 && sealed < files.len() {
-            let pending = lock_of(root).unwrap().and_then(|l| l.pending);
-            assert!(pending.is_some(), "{at}: {files:?}");
-        }
+        let Some(lock) = lock_of(root).unwrap() else {
+            return;
+        };
+        let wants = |f: &Path| protects(lock.scope, &rel(root, &plain_path(f)));
+        let mut wrong = saved(root);
+        wrong.retain(|f| is_sealed(f) != wants(f));
+        assert!(
+            wrong.is_empty() || lock.pending.is_some(),
+            "{at}: {wrong:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_password_or_scope_is_unfinished_until_the_files_are_sealed() {
+        let b = with_older_versions();
+        let root = b.path();
+        let pending = || lock_of(root).unwrap().unwrap().pending;
+
+        set_password(root, "pw", Scope::Data).unwrap();
+        assert_eq!(pending(), None, "nothing in data/ to seal");
+        set_scope(root, Scope::All).unwrap();
+        assert_eq!(pending(), Some(Pending::Protect));
+        protect(root, &|_| {}).unwrap();
+        assert_eq!(pending(), None);
+
+        unprotect(root, &|_| {}).unwrap();
+        set_password(root, "pw", Scope::All).unwrap();
+        assert_eq!(pending(), Some(Pending::Protect));
     }
 
     /// Takes the password off, when it is on.

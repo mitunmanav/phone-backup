@@ -1290,6 +1290,7 @@ mod tests {
         let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         backup(root.path());
         set_password(root.path(), "pw", Scope::Data).unwrap();
+        protect(root.path(), &|_| {}).unwrap();
         // A change that was stopped part way, as its password file records it.
         for name in [LOCK, LOCK_COPY] {
             let path = root.path().join(name);

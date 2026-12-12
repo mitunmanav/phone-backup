@@ -10,6 +10,7 @@
 
 use crate::disk::{delete, write_whole};
 use crate::password::crypt::{self, Key};
+use crate::store::protects;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -479,13 +480,16 @@ fn no_sealed_files(walk: &crate::disk::Walk) -> Result<(), String> {
 
 /// Gives the backup a password: a new data key, wrapped by the password, saved in
 /// `encryption.json` and unlocked for this session. Files already in the backup are not
-/// changed here.
+/// changed here: when it protects any, it is saved as a change not finished, so an app that
+/// closes before they are sealed offers to finish it and never takes them for protected.
 pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), String> {
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if has_password(root) {
         return Err("This backup already has a password.".into());
     }
-    no_sealed_files(&crate::disk::walk(root, |_| false))?;
+    let found = crate::disk::walk(root, |_| false);
+    no_sealed_files(&found)?;
+    let to_seal = found.files.iter().any(|f| protects(scope, &f.rel));
     fs::create_dir_all(root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
     let (m, t, p) = settings();
     let salt: [u8; 16] = crypt::random();
@@ -499,7 +503,7 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
         wrapped: crypt::wrap(&crypt::from_password(password, &salt, m, t, p)?, &data),
         scope,
         recovery: None,
-        pending: None,
+        pending: to_seal.then_some(Pending::Protect),
         sig: None,
     };
     lock.sign(&data);
@@ -642,10 +646,12 @@ pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
     })
 }
 
-/// Sets what the password protects. Callers convert the files to match.
+/// Sets what the password protects. Callers convert the files to match; until then it is a change
+/// not finished.
 pub fn set_scope(root: &Path, scope: Scope) -> Result<(), String> {
     update(root, |lock| {
         lock.scope = scope;
+        lock.pending = Some(Pending::Protect);
         Ok(())
     })
 }
