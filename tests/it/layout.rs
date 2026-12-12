@@ -349,3 +349,46 @@ fn a_release_publishes_the_version_its_source_says() {
     assert!(release.contains("which is already released"));
     assert!(release.contains("Run cargo build and commit Cargo.lock."));
 }
+
+/// The lines under `on:` → `push:` in a workflow, indented below `push:`.
+fn push_trigger(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = lines.iter().position(|l| l.trim_end() == "  push:") else {
+        return Vec::new();
+    };
+    lines[start + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || indent(l) > 2)
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn every_branch_push_runs_the_checks() {
+    // A workflow tied to one branch name stops checking the day the work moves to another branch,
+    // with nothing to say so. Only Release is tied to main, on purpose.
+    for entry in fs::read_dir(repo().join(".github/workflows")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if name == "release.yml" {
+            continue;
+        }
+        for line in push_trigger(&fs::read_to_string(&path).unwrap()) {
+            assert!(
+                !line.starts_with("branches:"),
+                ".github/workflows/{name}: `push:` lists the branches it runs on. Leave them out (or use `branches-ignore:`) so every branch is checked."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_push_trigger_is_read_up_to_the_next_trigger() {
+    let text =
+        "on:\n  push:\n    branches-ignore: [\"x\"]\n    paths:\n      - a\n  workflow_dispatch:\n";
+
+    assert_eq!(
+        push_trigger(text),
+        ["branches-ignore: [\"x\"]", "paths:", "- a"]
+    );
+}

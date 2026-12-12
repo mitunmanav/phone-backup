@@ -1,11 +1,12 @@
 name: CI
 
-# Every push to version-2, pull requests, and by hand. Release runs the Linux tests and the
+# Every push to any branch (Dependabot's own branches aside: their pull requests run it), pull
+# requests, and by hand. Release runs the Linux tests and the
 # security check again before it publishes, and Microsoft's app checks on the very package it
 # publishes.
 on:
   push:
-    branches: [version-2]
+    branches-ignore: ["dependabot/**"]
   pull_request:
   workflow_dispatch:
 

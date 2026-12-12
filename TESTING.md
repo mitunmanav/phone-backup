@@ -11,7 +11,7 @@ defined in `.cargo/config.toml`.
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand |
 | `cargo speed` | timing runs, printed | best with `--release` | when a change may be slow |
 
-GitHub runs `cargo phone` too, on every push to `version-2`, every Monday and by hand: the
+GitHub runs `cargo phone` too, on every push to any branch, every Monday and by hand: the
 "Phone tests" workflow (`.github/workflows/phone.yml`) on Android emulators with API 34 and
 API 23 (Android 6), each with a small SD card. It seeds them with `docs/e2e-seed.sh` and skips
 the MTP test, since an emulator has no USB file transfer, and the pending picture message test,

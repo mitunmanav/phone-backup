@@ -2,12 +2,12 @@ name: Phone tests
 
 # The `cargo phone` tests against Android emulators: a new Android (API 34) and the oldest the
 # app supports (API 23, Android 6, where command lines are shorter). On every push to
-# version-2, so nothing reaches main without them, plus once a week and by hand. Emulators are
+# any branch, so nothing reaches main without them, plus once a week and by hand. Emulators are
 # slow and now and then flaky: a red run is read before it is believed. USB, MTP and Windows
 # stay on docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
 on:
   push:
-    branches: [version-2]
+    branches-ignore: ["dependabot/**"]
   workflow_dispatch:
   schedule:
     - cron: "0 4 * * 1"

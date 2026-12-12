@@ -8,7 +8,7 @@ name: Site check
 # Lighthouse's reports, with a picture of each page, are an artifact to look over.
 on:
   push:
-    branches: [version-2]
+    branches-ignore: ["dependabot/**"]
     paths:
       - "docs/**"
       - ".github/site/**"
