@@ -1,0 +1,4 @@
+Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/name, display_name=Ann, data1=Ann
+@HELPER
+{"id":"@ID","item":{"contact_id":"1","mimetype":"vnd.android.cursor.item/name","display_name":"Ann","data1":"Ann","data2":"x"}}
+{"id":"@ID","end":true,"count":1}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "started": 1762785123,
+  "seq": 3,
+  "how": "USB or Wi-Fi",
+  "finished": true,
+  "phone_times": true,
+  "added": [
+    {
+      "path": "files/DCIM/a.jpg",
+      "size": 5
+    }
+  ],
+  "replaced": [
+    {
+      "path": "data/sms.txt",
+      "size": 18,
+      "sha256": "052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80"
+    },
+    {
+      "path": "files/b",
+      "size": 0,
+      "sha256": null
+    }
+  ],
+  "gone": [
+    "files/DCIM/old.jpg",
+    "../outside"
+  ]
+}

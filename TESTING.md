@@ -86,6 +86,22 @@ When one fails, it prints the smallest input that breaks the rule and saves its 
 input as a named test of its own beside the property: a seed means something else once the way
 inputs are made changes.
 
+## Fuzzing
+
+Thirteen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
+phone answers or what a backup holds. None may crash or hang, whatever comes in. CI builds them
+all on every push; the "Fuzz" workflow runs each for five minutes every Monday, and by hand for
+as long as asked. They need Linux and nightly Rust to run; `cargo check --manifest-path
+fuzz/Cargo.toml --bins` checks them on any computer.
+
+A run starts from the inputs earlier runs kept (the `fuzz-corpus-<target>` file of the last run,
+for 90 days) and from `fuzz/seeds/<target>/`, small real files for formats random input would
+hardly ever hit on. The archives there have the password `password`.
+
+To add a target: a `#[cfg(feature = "fuzzing")]` function beside the code it tries, a file in
+`fuzz/fuzz_targets/`, a `[[bin]]` in `fuzz/Cargo.toml` and its name in `fuzz.yml`. The layout
+check fails when one is missing. A crash it finds gets its own named test beside the code.
+
 ## Cutting a job off at every step
 
 Four jobs that must never lose a file are run once for each step they have, each time with that

@@ -16,6 +16,8 @@ on:
 
 permissions:
   contents: read
+  # To fetch the inputs an earlier run kept.
+  actions: read
 
 jobs:
   fuzz:
@@ -40,11 +42,39 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
 
+      # Each run starts from every input the last one found useful, so weeks add up. Kept as an
+      # artifact: a cache is dropped after a week unused, which is how far apart the runs are.
+      - name: Fetch the inputs found so far
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus-$TARGET&per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .workflow_run.id // empty')"
+          if [ -n "$run" ]; then
+            gh run download "$run" --name "fuzz-corpus-$TARGET" --dir "fuzz/corpus/$TARGET"
+          fi
+          mkdir -p "fuzz/corpus/$TARGET"
+          if [ -d "fuzz/seeds/$TARGET" ]; then
+            cp "fuzz/seeds/$TARGET"/* "fuzz/corpus/$TARGET/"
+          fi
+          echo "Starting from $(ls "fuzz/corpus/$TARGET" | wc -l) inputs."
+
       - name: Fuzz
         env:
+          # Archives are unpacked here: in memory, so many more are tried.
+          TMPDIR: /dev/shm
           # A weekly run has no inputs.
           SECONDS_EACH: ${{ inputs.seconds || '300' }}
         run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS_EACH"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}/
+          retention-days: 90
 
       # The input that crashed it, to replay with `cargo fuzz run <target> <file>`.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

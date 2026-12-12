@@ -1,0 +1,7 @@
+List of devices attached
+emulator-5554  device product:sdk model:Pixel_8 device:emu transport_id:1
+adb-R58M-x._adb-tls-connect._tcp device product:p model:SM_G991B transport_id:2
+192.168.1.5:5555  offline
+R58M  unauthorized usb:1-1 transport_id:3
+ZX1  offline
+* daemon started successfully
