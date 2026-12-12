@@ -4,16 +4,14 @@
     reason = "src/disk is where the plain file writes live, wrapped so the rest of the app cannot leave a half file"
 )]
 
-mod atomic_write;
 mod package;
 mod staging;
 mod walk;
 
-pub use atomic_write::{write_streamed, write_whole};
 pub use package::{is_packaged, tool_dirs, tools_dir};
 pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, is_staging, remove_stale_staging, rename_patiently, reserve,
-    stale_staging_note,
+    PREFIX as STAGING_PREFIX, Staged, copy_whole, is_staging, remove_stale_staging,
+    rename_patiently, reserve, stale_staging_note, write_streamed, write_whole,
 };
 pub use walk::{Found, Walk, walk};
 

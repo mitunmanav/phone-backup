@@ -4,9 +4,11 @@
 //!
 //! Every staging name starts with [`PREFIX`] and ends with [`SUFFIX`]; [`is_staging`] tells
 //! them apart from a phone's own files, including a phone file that happens to end in `.part`.
+//! [`Staged`] is the only writer that makes them: [`write_whole`] and [`write_streamed`] are
+//! short ways to use it, so every half-written copy has the same name scheme.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,8 +27,9 @@ pub fn is_staging(name: &str) -> bool {
 }
 
 /// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
-/// `.phone-backup-<pid>-<n>.part`, or the name `write_whole` gives it,
-/// `.phone-backup-write-<pid>-<n>.part`. None for any other name.
+/// `.phone-backup-<pid>-<n>.part`, or the name versions up to 2.1 gave a whole-file write,
+/// `.phone-backup-write-<pid>-<n>.part`, so copies those versions left behind are still
+/// cleaned up. None for any other name.
 fn staged_by(name: &str) -> Option<u32> {
     let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
     let middle = middle.strip_prefix("write-").unwrap_or(middle);
@@ -35,8 +38,8 @@ fn staged_by(name: &str) -> Option<u32> {
     (digits(pid) && digits(n)).then(|| pid.parse().ok())?
 }
 
-/// Removes the copies other runs left half written under `root`: files named as [`Staged`] or
-/// `write_whole` name them, by another process that is no longer running, so it was killed or
+/// Removes the copies other runs left half written under `root`: files named as [`Staged`]
+/// names them (or as older versions did), by another process that is no longer running, so it was killed or
 /// crashed. A copy of a process still running is left alone. Links are never followed, and
 /// other staging folders (a pull or an unpack under way) are left alone. Returns the files that
 /// could not be removed.
@@ -119,6 +122,7 @@ impl Staged {
     /// Reserves a new, empty staging file in `dest`'s folder. The name is unique for this
     /// process and is never one that already exists, so another writer's file is never reused.
     pub fn new(dest: &Path) -> io::Result<Self> {
+        reach(Step::Reserve)?;
         let (part, file) = reserve_beside(dest)?;
         Ok(Self {
             part,
@@ -144,8 +148,9 @@ impl Staged {
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.
     /// On error the destination is unchanged and the staging file is removed.
     pub fn commit(mut self) -> io::Result<()> {
-        let result = self
-            .sync()
+        let result = reach(Step::Sync)
+            .and_then(|()| self.sync())
+            .and_then(|()| reach(Step::Rename))
             .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
@@ -167,6 +172,75 @@ impl Staged {
                 .sync_all(),
         }
     }
+}
+
+/// Writes `bytes` to `path` whole: through a [`Staged`] copy that is synced, then renamed over
+/// it. When anything fails, the old file (or no file) stays and the copy is removed. A crash
+/// may leave the copy behind under its staging name, which walks skip and
+/// [`remove_stale_staging`] removes later.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_streamed(path, |file| {
+        // In two halves, so a test can cut the write off in the middle.
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        file.write_all(first)?;
+        reach(Step::Write)?;
+        file.write_all(rest)
+    })
+}
+
+/// Like [`write_whole`] for a payload written in parts: `write` gets the staging file.
+pub fn write_streamed(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut staged = Staged::new(path)?;
+    write(staged.file()?)?;
+    staged.commit()
+}
+
+/// Copies the file at `from` to `to` whole, as [`write_whole`] writes: `to` is either as it
+/// was or the full copy, never half of it.
+pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    write_streamed(to, |file| io::copy(&mut source, file).map(drop))
+}
+
+/// The steps of a write through [`Staged`], in order. Tests make one of them fail to show that
+/// a write cut off anywhere leaves the old file or the whole new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Making the staging file.
+    Reserve,
+    /// Writing the new contents ([`write_whole`] fails half way through).
+    Write,
+    /// Flushing the staging file to the disk.
+    Sync,
+    /// Renaming the staging file over the destination.
+    Rename,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The step a test wants the next write on this thread to fail at.
+    static FAIL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes the next writes on this thread fail at `step` until it is called with None. Tests only.
+#[cfg(test)]
+pub(crate) fn fail_at(step: Option<Step>) {
+    FAIL_AT.with(|f| f.set(step));
+}
+
+/// Ok, except in a test that asked for a failure at `step`.
+fn reach(step: Step) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(std::cell::Cell::get) == Some(step) {
+        return Err(io::Error::other(format!(
+            "a test cut the write off at {step:?}"
+        )));
+    }
+    let _ = step;
+    Ok(())
 }
 
 /// Renames `from` over `to`, trying again for about a second while another program holds
@@ -405,6 +479,107 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&dest).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Every step of a write is cut off in turn, and a crash right after each one is played
+    /// out too: the destination always holds the old file or the whole new one.
+    #[test]
+    fn a_write_cut_off_at_any_step_leaves_the_old_file_or_the_whole_new_one() {
+        let new = b"the whole new mark, long enough to be cut in half".as_slice();
+        for step in [Step::Reserve, Step::Write, Step::Sync, Step::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("mark");
+            fs::write(&dest, "old").unwrap();
+
+            fail_at(Some(step));
+            let failed = write_whole(&dest, new);
+            fail_at(None);
+
+            assert!(failed.is_err(), "{step:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"old", "{step:?}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{step:?}");
+
+            write_whole(&dest, new).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), new, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_rename_leaves_the_old_file_and_a_copy_cleanup_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mark");
+        fs::write(&dest, "old").unwrap();
+        let mut staged = Staged::new(&dest).unwrap();
+        staged.file().unwrap().write_all(b"half").unwrap();
+        let part = staged.path().to_path_buf();
+        // The app ends here: nothing removes the copy or renames it.
+        std::mem::forget(staged);
+
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let name = part.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_staging(&name), "{name}");
+        assert_eq!(staged_by(&name), Some(std::process::id()));
+    }
+
+    #[test]
+    fn a_whole_copy_replaces_the_file_or_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("run.json"),
+            dir.path().join("run.damaged.json"),
+        );
+        fs::write(&from, "the list").unwrap();
+        fs::write(&to, "older").unwrap();
+
+        fail_at(Some(Step::Sync));
+        let failed = copy_whole(&from, &to);
+        fail_at(None);
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "older");
+
+        copy_whole(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "the list");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(copy_whole(&dir.path().join("missing"), &to).is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "the list");
+    }
+
+    #[test]
+    fn partial_write_preserves_previous_payload_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dest = root.join("payload");
+        let unrelated = root.join("payload.part");
+        fs::write(&dest, b"good").unwrap();
+        fs::write(&unrelated, b"untouched").unwrap();
+
+        let error = write_streamed(&dest, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"good");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+
+        write_whole(&dest, b"new").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_commit_preserves_destination_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dest = root.join("existing-directory");
+        fs::create_dir(&dest).unwrap();
+        let sentinel = dest.join("keep");
+        fs::write(&sentinel, b"untouched").unwrap();
+
+        assert!(write_whole(&dest, b"new payload").is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
     #[test]
