@@ -130,8 +130,12 @@ fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         read => read?,
     };
-    Ok(text
-        .lines()
+    Ok(pending_in(&text))
+}
+
+/// Reads the text of a pending list, as [`pending_lines`] gives it.
+fn pending_in(text: &str) -> Vec<(String, String)> {
+    text.lines()
         .filter_map(|l| {
             let (id, dir) = l.split_once('\t')?;
             // Only folders a restore names so, on the storage a restore writes to, in case the
@@ -141,17 +145,17 @@ fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
             (on_storage
                 && name.starts_with(TEMP)
                 && name.ends_with(".part")
-                && !dir.contains("..")
+                && dir.split('/').all(|part| part != "..")
                 && !dir.chars().any(char::is_control))
             .then(|| (id.to_string(), dir.to_string()))
         })
-        .collect())
+        .collect()
 }
 
-/// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines.
-/// A list that cannot be read is left as it is, so no other phone's line is lost.
-fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
-    let mut text: String = pending_lines(root)?
+/// The pending list as it is saved: the lines `had`, with `folders` in place of those of phone
+/// `id`.
+fn pending_text(had: Vec<(String, String)>, id: &str, folders: &[String]) -> String {
+    let mut text: String = had
         .into_iter()
         .filter(|(other, _)| other != id)
         .map(|(other, dir)| format!("{other}\t{dir}\n"))
@@ -159,6 +163,13 @@ fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()
     for dir in folders {
         text += &format!("{id}\t{dir}\n");
     }
+    text
+}
+
+/// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines.
+/// A list that cannot be read is left as it is, so no other phone's line is lost.
+fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
+    let text = pending_text(pending_lines(root)?, id, folders);
     if text.is_empty() {
         return match fs::remove_file(pending_list(root)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -374,6 +385,19 @@ mod tests {
         .unwrap();
 
         assert!(pending_lines(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_two_dots_in_its_name_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = temp_folders(&["/sdcard/Trip 1..5"]);
+
+        save_pending(dir.path(), "P", &folders).unwrap();
+
+        assert_eq!(
+            pending_lines(dir.path()).unwrap(),
+            [("P".to_string(), folders[0].clone())]
+        );
     }
 
     #[test]
