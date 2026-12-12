@@ -3,7 +3,7 @@
 use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
 use crate::backup::{Kept, Summary};
-use crate::disk::{BackupRel, Bytes, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Bytes, write_whole};
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
@@ -159,7 +159,7 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
             .collect(),
     );
     if let Err(e) = save_report(
-        &s.root.join(REPORT),
+        &s.root.at(&BackupRel::fixed(REPORT)),
         &format!("Backup of {}", s.name),
         &body,
     ) {

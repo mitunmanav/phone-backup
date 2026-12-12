@@ -13,7 +13,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, is_junk, kind, tag};
 use crate::disk::{
-    BackupRel, fits, free_on, remove_stale_staging, safe_name, stale_staging_note, write_whole,
+    BackupRel, BackupRoot, fits, free_on, remove_stale_staging, safe_name, stale_staging_note,
+    write_whole,
 };
 use crate::job::{JobError, Msg, stopped};
 use crate::library::{Recorder, gone_from};
@@ -423,11 +424,11 @@ fn pull_from_first(
     Err(NOT_PULLED.into())
 }
 
-/// `path` (with `/`) inside `root`, built part by part so it is spelled the way a folder
-/// listing spells it on every system.
-fn at(root: &Path, path: &str) -> PathBuf {
-    path.split('/')
-        .fold(root.to_path_buf(), |p, part| p.join(part))
+/// The note for a phone file whose name on this computer is not one a backup can hold. The
+/// names given out make that impossible; the note is there so such a file is never lost
+/// without a word.
+pub(crate) fn not_saved_here(name: &str) -> String {
+    format!("{name} was not backed up because its name cannot be saved on this computer.")
 }
 
 const UNREADABLE: &str = "The phone's files could not be read. Unlock the phone and keep it unlocked, then press Try again.";
@@ -450,7 +451,7 @@ pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, S
 
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
 fn mark(root: &Path, id: &str) -> std::io::Result<()> {
-    let path = root.join(PHONE_ID);
+    let path = root.at(&BackupRel::fixed(PHONE_ID));
     if path.exists() {
         return Ok(());
     }
@@ -528,7 +529,8 @@ pub fn adb_backup_run(
         )
     };
     // A folder no phone has marked yet: new, or from before phones were marked.
-    let unmarked = !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists();
+    let unmarked = !root.at(&BackupRel::fixed(PHONE_TAG)).exists()
+        && !root.at(&BackupRel::fixed(PHONE_ID)).exists();
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
@@ -543,7 +545,7 @@ pub fn adb_backup_run(
     let rec = Recorder::start(&root, "USB or Wi-Fi")
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
-    if unmarked && root != dest.join(&name) {
+    if unmarked && BackupRel::new(&name).is_none_or(|own| root != dest.at(&own)) {
         notes.push(tag::another_phone(&name, &root));
     }
     if let Some(id) = &android_id {
@@ -629,7 +631,9 @@ pub fn adb_backup_run(
             j.local = crypt::sealed_path(&j.local);
         }
     }
-    let seal = rec.seal_for(&root.join("files").join("x")).cloned();
+    let seal = rec
+        .seal_for(&root.at(&BackupRel::fixed("files/x")))
+        .cloned();
     let pieces = app_pieces(&jobs, &apps);
     let files = jobs.len();
     // Every file this run looked at, copied or already there.
@@ -681,7 +685,7 @@ pub fn adb_backup_run(
     let kept_lists: Vec<PathBuf> = pieces
         .keys()
         .filter(|dir| failed.iter().any(|f| f.parent() == Some(dir.as_path())))
-        .map(|dir| dir.join(PIECES))
+        .map(|dir| dir.at(&BackupRel::fixed(PIECES)))
         .collect();
     let mut lists = Vec::new();
     for (path, text) in piece_lists(&pieces, &failed) {
@@ -849,9 +853,13 @@ fn plan_storage(
             continue;
         };
         let local = names.claim(&path, &format!("{top}/{rel}"), &natural(top, rel));
+        let Some(local) = BackupRel::new(&local) else {
+            plan.problems.push(not_saved_here(&path));
+            continue;
+        };
         if pick.wants(rel, size) {
             plan.jobs.push(Job {
-                local: at(root, &local),
+                local: root.at(&local),
                 remote: path,
                 size,
                 mtime,
@@ -868,8 +876,15 @@ fn plan_apps(root: &Path, (mut apks, failed): (Vec<Apk>, BTreeSet<String>), plan
     let mut seen = HashSet::new();
     for (size, mtime, pkg, path) in apks {
         let name = path.rsplit('/').next().unwrap_or(&path);
-        let dir = root.join("apps").join(safe_name(&pkg));
-        let local = unclashed(&mut seen, &dir.join(file_name(name)));
+        let (Some(folder), Some(file)) = (
+            BackupRel::new(&safe_name(&pkg)),
+            BackupRel::new(&file_name(name)),
+        ) else {
+            plan.problems.push(not_saved_here(&path));
+            continue;
+        };
+        let dir = root.at(&BackupRel::fixed("apps").child(&folder));
+        let local = unclashed(&mut seen, &dir.at(&file));
         if let Some(n) = local.file_name() {
             plan.apps
                 .entry(dir)
@@ -981,7 +996,7 @@ fn piece_lists(
                 .iter()
                 .map(|(n, size)| format!("{n}\t{size}\n"))
                 .collect();
-            (dir.join(PIECES), text)
+            (dir.at(&BackupRel::fixed(PIECES)), text)
         })
         .collect()
 }
@@ -1047,7 +1062,7 @@ fn copy_files(
         write_sums(root, &sums).map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
     }
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
-    let apps_dir = root.join("apps");
+    let apps_dir = root.at(&BackupRel::fixed("apps"));
     let tile = |j: &Job| {
         if j.local.starts_with(&apps_dir) {
             5
@@ -1210,7 +1225,7 @@ fn save_personal(
         Err(why) => (None, Some(why)),
     };
     status("Saving contacts, calls, messages and calendar…");
-    let dir = root.join("data");
+    let dir = root.at(&BackupRel::fixed("data"));
     let mut out = Personal::default();
     for (label, file, query) in QUERIES {
         if let Some(e) = phone.interrupted() {
@@ -1245,7 +1260,7 @@ fn save_personal(
         let mut kept = if ok { Kept::Saved } else { Kept::Refused };
         if ok {
             if file == "mms.txt" {
-                let att = mms_attachments(phone, &dir.join("mms"), rec, &text);
+                let att = mms_attachments(phone, &dir.at(&BackupRel::fixed("mms")), rec, &text);
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }
@@ -1284,16 +1299,22 @@ fn write_kind(
     json: Option<&str>,
     written: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
+    let path = dir.at(&BackupRel::new(file).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{file} is not a name a backup can hold"),
+        )
+    })?);
     if let Some(json) = json {
+        written.push(keep_data(rec, &path.with_extension("json"), json)?);
+    }
+    written.push(keep_data(rec, &path, text)?);
+    if file == "contacts.txt" {
         written.push(keep_data(
             rec,
-            &dir.join(file).with_extension("json"),
-            json,
+            &dir.at(&BackupRel::fixed("contacts.vcf")),
+            &vcard(text),
         )?);
-    }
-    written.push(keep_data(rec, &dir.join(file), text)?);
-    if file == "contacts.txt" {
-        written.push(keep_data(rec, &dir.join("contacts.vcf"), &vcard(text))?);
     }
     Ok(())
 }
@@ -1307,6 +1328,11 @@ pub fn too_long(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `path` (with `/`) inside `root`.
+    fn at(root: &Path, path: &str) -> PathBuf {
+        root.at(&BackupRel::new(path).unwrap())
+    }
     use crate::backup::checksums::sha256;
     use crate::backup::pull::tests::{FakePhone, job};
 
@@ -1919,7 +1945,7 @@ mod tests {
     #[test]
     fn builds_paths_the_way_a_folder_listing_spells_them() {
         assert_eq!(
-            at(Path::new("root"), "files/a/b.jpg"),
+            Path::new("root").at(&BackupRel::fixed("files/a/b.jpg")),
             Path::new("root").join("files").join("a").join("b.jpg")
         );
     }

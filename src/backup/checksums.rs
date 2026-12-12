@@ -1,7 +1,7 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{self, BackupRel, walk, write_whole};
+use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
@@ -38,7 +38,7 @@ pub(crate) fn load_names_counted(
     root: &Path,
     list: &str,
 ) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
-    let text = read_or_empty(&root.join(list))?;
+    let text = read_or_empty(&list_at(root, list)?)?;
     let mut map = BTreeMap::new();
     let mut bad = 0;
     for l in text.lines().map(|l| l.trim_end_matches('\r')) {
@@ -68,6 +68,17 @@ pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
 
 /// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
 /// list that is there but cannot be read is never taken for an empty one and written over.
+/// Where the list named `list` ([`RENAMED`] or [`CARD_NAMES`]) is in the backup `root`.
+fn list_at(root: &Path, list: &str) -> io::Result<PathBuf> {
+    let name = BackupRel::new(list).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{list} is not a name a backup can hold"),
+        )
+    })?;
+    Ok(root.at(&name))
+}
+
 fn read_or_empty(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -95,7 +106,7 @@ pub(crate) fn save_names(
         .iter()
         .map(|(local, remote)| format!("{local}\t{remote}\n"))
         .collect();
-    let path = root.join(list);
+    let path = list_at(root, list)?;
     if read_or_empty(&path).is_ok_and(|old| old == text) {
         return Ok(());
     }
@@ -156,7 +167,9 @@ pub fn fuzz_sums(text: &str) {
 
 /// The backup's checksum file, or why it could not be read.
 pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
-    Ok(parse_sums(&read_or_empty(&root.join(CHECKSUMS))?))
+    Ok(parse_sums(&read_or_empty(
+        &root.at(&BackupRel::fixed(CHECKSUMS)),
+    )?))
 }
 
 /// Reads `sha256sum` lines, `<hex>  <path>` or `<hex> *<path>`, with LF or CRLF endings. A line
@@ -297,7 +310,9 @@ fn update_sums_by(
     let disk = Disk::read(root);
     let there: std::collections::HashSet<String> =
         disk.files.keys().map(|p| rel(root, p)).collect();
-    let present = |key: &str| there.contains(key) || (!disk.complete && root.join(key).is_file());
+    let present = |key: &BackupRel| {
+        there.contains(key.as_str()) || (!disk.complete && root.at(key).is_file())
+    };
     sums.retain(|path, _| present(path));
     for p in fresh {
         sums.remove(rel(root, p).as_str());
@@ -377,11 +392,11 @@ pub fn unhashed(n: usize) -> String {
 /// file with lines that could not be used is first kept as [`DAMAGED_SUMS`], so what it held
 /// is not lost; when that fails, nothing is written.
 pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
-    let path = root.join(CHECKSUMS);
+    let path = root.at(&BackupRel::fixed(CHECKSUMS));
     if let Ok(old) = fs::read(&path) {
         let read = parse_sums(&String::from_utf8_lossy(&old));
         if read.bad_lines.saturating_add(read.twice) > 0 {
-            write_whole(&root.join(DAMAGED_SUMS), &old)?;
+            write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
         }
     }
     let text: String = sums
@@ -645,8 +660,8 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 
 /// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
 /// it could lead anywhere on this computer, so the file counts as one that could not be read.
-fn read_inside(root: &Path, path: &str) -> io::Result<String> {
-    to_hex(sha256_of(disk::open_inside(root, &root.join(path))?)?)
+fn read_inside(root: &Path, path: &BackupRel) -> io::Result<String> {
+    to_hex(sha256_of(disk::open_inside(root, &root.at(path))?)?)
 }
 
 /// "for example a, b, c": the first three paths.

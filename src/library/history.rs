@@ -4,8 +4,10 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use crate::backup::{backup_rel, load_sums, rel, sha256};
-use crate::disk::{BackupRel, BackupRoot};
-use crate::disk::{Staged, copy_whole, link, no_link_below, rename_patiently, walk, write_whole};
+use crate::disk::{
+    BackupRel, BackupRoot, Staged, copy_whole, link, no_link_below, rename_patiently, walk,
+    write_whole,
+};
 use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
 use crate::store::{plain_path, protects, stored};
@@ -187,12 +189,15 @@ impl Run {
 /// Every run kept in a backup's history, oldest first. A run folder whose `run.json` is
 /// missing (the app was closed mid-run) counts every file in it as replaced.
 pub fn runs(root: &Path) -> Vec<Run> {
-    let mut runs: Vec<Run> = fs::read_dir(root.join(HISTORY))
+    let mut runs: Vec<Run> = fs::read_dir(root.at(&BackupRel::fixed(HISTORY)))
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| read_run(e.file_name().to_string_lossy().into_owned(), &e.path()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        // The app names a run's folder after its start time; no other name is a run.
+        .filter(|(name, _)| BackupRel::new(name).is_some())
+        .map(|(name, dir)| read_run(name, &dir))
         .collect();
     in_order(&mut runs);
     runs
@@ -210,22 +215,29 @@ pub(crate) fn try_runs(root: &Path) -> Result<Vec<Run>, String> {
 
 /// [`try_runs`], with the error as the drive gave it.
 fn read_runs(root: &Path) -> std::io::Result<Vec<Run>> {
-    let entries = match fs::read_dir(root.join(HISTORY)) {
+    let entries = match fs::read_dir(root.at(&BackupRel::fixed(HISTORY))) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         found => found?,
     };
     let mut runs = Vec::new();
     for e in entries {
         let e = e?;
-        if e.file_type()?.is_dir() {
-            runs.push(read_run(
-                e.file_name().to_string_lossy().into_owned(),
-                &e.path(),
-            ));
+        let name = e.file_name().to_string_lossy().into_owned();
+        if e.file_type()?.is_dir() && BackupRel::new(&name).is_some() {
+            runs.push(read_run(name, &e.path()));
         }
     }
     in_order(&mut runs);
     Ok(runs)
+}
+
+/// The folder of the run named `name` in `root`'s history; None for a name no run's folder
+/// has (see [`runs`]).
+pub(crate) fn run_dir(root: &Path, name: &str) -> Option<PathBuf> {
+    Some(
+        root.at(&BackupRel::fixed(HISTORY))
+            .at(&BackupRel::new(name)?),
+    )
 }
 
 /// One run from its folder: `run.json`, with what its `run.log` adds, and every copy in the
@@ -244,7 +256,7 @@ fn read_run(name: String, dir: &Path) -> Run {
     };
     // Only a run that never saved its record is rebuilt quietly; one whose record is there but
     // does not read is marked, so it is never written over unseen.
-    let mut run = match fs::read_to_string(dir.join(RUN)) {
+    let mut run = match fs::read_to_string(dir.at(&BackupRel::fixed(RUN))) {
         Ok(text) => Run::from_json(&name, &text).unwrap_or_else(|| rebuilt(true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => rebuilt(false),
         Err(_) => rebuilt(true),
@@ -270,7 +282,7 @@ fn read_run(name: String, dir: &Path) -> Run {
 /// Adds the lines of the run's `run.log` that `run` does not list. A copy the log names but
 /// that is not in the folder was never made: the run ended before it.
 fn add_logged(run: &mut Run, dir: &Path) {
-    let Ok(text) = fs::read_to_string(dir.join(LOG)) else {
+    let Ok(text) = fs::read_to_string(dir.at(&BackupRel::fixed(LOG))) else {
         return;
     };
     let mut added: HashSet<BackupRel> = run.added.iter().map(|(p, _)| p.clone()).collect();
@@ -378,10 +390,10 @@ impl AsOf {
         if self.skip.contains(plain) {
             return None;
         }
-        Some(match self.swap.get(plain) {
-            Some(old) => stored(old).unwrap_or_else(|| old.clone()),
-            None => root.join(path),
-        })
+        match self.swap.get(plain) {
+            Some(old) => Some(stored(old).unwrap_or_else(|| old.clone())),
+            None => Some(root.at(&BackupRel::new(path)?)),
+        }
     }
 }
 
@@ -397,7 +409,9 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
     // added a file this version did not have.
     let mut decided = HashSet::new();
     for later in &runs[at + 1..] {
-        let dir = root.join(HISTORY).join(&later.name);
+        let Some(dir) = run_dir(root, &later.name) else {
+            continue;
+        };
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
             if decided.insert(plain.to_string()) {
@@ -446,7 +460,7 @@ pub fn file_as_of(
 /// reads many files reads the history once.
 pub fn file_in(root: &Path, version: Option<&AsOf>, path: &str) -> Option<PathBuf> {
     match version {
-        None => inside_copy(root, &root.join(path)),
+        None => inside_copy(root, &root.at(&BackupRel::new(path)?)),
         Some(v) => v.stored(root, path),
     }
 }
@@ -468,7 +482,9 @@ pub fn rename_in_runs(
 ) -> Result<(), String> {
     // A history that cannot be read would keep its old names unseen, and lose its copies.
     for mut run in try_runs(root)? {
-        let dir = root.join(HISTORY).join(&run.name);
+        let Some(dir) = run_dir(root, &run.name) else {
+            continue;
+        };
         let before = run.clone();
         // A name that is not one a backup can hold stays as it was: the app never makes one.
         let renamed = |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or(p.clone());
@@ -491,17 +507,21 @@ pub fn rename_in_runs(
         }
         if run != before {
             if run.damaged {
-                copy_whole(&dir.join(RUN), &dir.join(DAMAGED_RUN)).map_err(|e| {
+                copy_whole(
+                    &dir.at(&BackupRel::fixed(RUN)),
+                    &dir.at(&BackupRel::fixed(DAMAGED_RUN)),
+                )
+                .map_err(|e| {
                     format!(
                         "Cannot keep {HISTORY}/{}/{RUN} aside before saving it again: {e}",
                         run.name
                     )
                 })?;
             }
-            write_whole(&dir.join(RUN), run.to_json().as_bytes())
+            write_whole(&dir.at(&BackupRel::fixed(RUN)), run.to_json().as_bytes())
                 .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
             // Its lines are in run.json now, under the new names.
-            let _ = fs::remove_file(dir.join(LOG));
+            let _ = fs::remove_file(dir.at(&BackupRel::fixed(LOG)));
         }
     }
     Ok(())
@@ -557,10 +577,10 @@ impl Recorder {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let base = stamp_now();
-        let history = root.join(HISTORY);
+        let history = root.at(&BackupRel::fixed(HISTORY));
         let mut name = base.clone();
         let mut n = 1;
-        while history.join(&name).exists() {
+        while BackupRel::new(&name).is_some_and(|n| history.at(&n).exists()) {
             n += 1;
             name = format!("{base}_{n}");
         }
@@ -585,7 +605,12 @@ impl Recorder {
         let lock = lock_of(root).map_err(std::io::Error::other)?;
         Ok(Recorder {
             root: root.to_path_buf(),
-            dir: root.join(HISTORY).join(&name),
+            dir: run_dir(root, &name).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{name} cannot be the name of a version's folder"),
+                )
+            })?,
             sums: load_sums(root)?,
             seal: lock.and_then(|l| Some((key_of(&l)?, l.scope))),
             run: RefCell::new(Run {
@@ -827,7 +852,7 @@ impl Recorder {
                     fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(self.dir.join(LOG))?,
+                        .open(self.dir.at(&BackupRel::fixed(LOG)))?,
                 );
             }
             let Some(file) = log.as_mut() else {
@@ -872,7 +897,10 @@ impl Recorder {
 
     fn save(&self, run: &Run) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        write_whole(&self.dir.join(RUN), run.to_json().as_bytes())
+        write_whole(
+            &self.dir.at(&BackupRel::fixed(RUN)),
+            run.to_json().as_bytes(),
+        )
     }
 
     /// The last save of the run's record, once: then its log is no longer needed.
@@ -893,7 +921,7 @@ impl Recorder {
             Ok(()) => {
                 // Closed first: Windows does not delete a file that is open.
                 self.log.borrow_mut().take();
-                let _ = fs::remove_file(self.dir.join(LOG));
+                let _ = fs::remove_file(self.dir.at(&BackupRel::fixed(LOG)));
             }
             Err(e) => self.failed_with(&e),
         }
@@ -904,9 +932,10 @@ impl Recorder {
         if failed.is_none() {
             *failed = Some(format!(
                 "The record of this backup's changes could not be saved in {} ({e}), so restoring an earlier version may give some newer files.",
-                Path::new(HISTORY)
-                    .join(self.dir.file_name().unwrap_or_default())
-                    .display()
+                format_args!(
+                    "{HISTORY}/{}",
+                    self.dir.file_name().unwrap_or_default().to_string_lossy()
+                )
             ));
         }
     }
@@ -1016,13 +1045,15 @@ fn prune_at(
             && !is_newest
             && by_age.is_some_and(|m| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400);
         if i < too_many || all_old {
-            let dir = root.join(HISTORY).join(&run.name);
+            let Some(dir) = run_dir(root, &run.name) else {
+                continue;
+            };
             remove_run_folder(&dir)
                 .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
             gone += 1;
         }
     }
-    let history = root.join(HISTORY);
+    let history = root.at(&BackupRel::fixed(HISTORY));
     if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&history);
     }
@@ -1075,7 +1106,9 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
                 run.name
             ));
         }
-        let dir = root.join(HISTORY).join(&run.name);
+        let Some(dir) = run_dir(root, &run.name) else {
+            continue;
+        };
         let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
         for r in &run.replaced {
             if stopped() {

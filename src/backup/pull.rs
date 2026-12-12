@@ -5,7 +5,7 @@
 use crate::backup::Job;
 use crate::backup::adb::parse_stat;
 use crate::backup::local::{pulling, system_time};
-use crate::disk::Staged;
+use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
 use crate::phone::Device;
@@ -199,7 +199,7 @@ struct Unit {
 /// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
 /// Windows alone, and the pieces of each app all in one step.
 fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
-    let apps_dir = root.join("apps");
+    let apps_dir = root.at(&BackupRel::fixed("apps"));
     let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
     let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
@@ -283,7 +283,7 @@ fn fresh_stage(tmp: &Path) -> io::Result<()> {
 /// came): files adb names right in one pull, each other file alone.
 fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf>> {
     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
-    let batch = tmp.join("batch");
+    let batch = tmp.at(&BackupRel::fixed("batch"));
     let in_batch = together.len() > 1;
     if in_batch {
         fs::create_dir_all(&batch)?;
@@ -294,10 +294,15 @@ fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf
     }
     let mut at = Vec::with_capacity(jobs.len());
     for (i, job) in jobs.iter().enumerate() {
-        if in_batch && same_name(job) {
-            at.push(batch.join(phone_name(&job.remote)));
+        // A name that is not one a backup can hold is never in the batch, as only files keeping
+        // their phone's name are, and those names were checked when they were given out.
+        let in_this = (in_batch && same_name(job))
+            .then(|| BackupRel::new(phone_name(&job.remote)))
+            .flatten();
+        if let Some(name) = in_this {
+            at.push(batch.at(&name));
         } else {
-            let one = tmp.join(format!("one-{i}"));
+            let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
             phone.pull(&[job.remote.as_str()], &one);
             at.push(one);
         }

@@ -1,7 +1,7 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::adb::PHONE_ID;
-use crate::backup::adb::not_backed_up;
+use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
     CARD_NAMES, CHECKSUMS, RENAMED, load_names_counted, load_renamed_counted, load_sum_file,
     load_sums, read_sums, renamed_damage_note, save_names, save_renamed, sha256, unhashed,
@@ -14,7 +14,10 @@ use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
+use crate::disk::{
+    BackupRel, BackupRoot, Staged, fits, free_on, remove_stale_staging, safe_name,
+    stale_staging_note,
+};
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
@@ -114,7 +117,9 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
             root.display()
         )
     };
-    if !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists() && root != dest.join(&folder)
+    if !root.at(&BackupRel::fixed(PHONE_TAG)).exists()
+        && !root.at(&BackupRel::fixed(PHONE_ID)).exists()
+        && BackupRel::new(&folder).is_none_or(|own| root != dest.at(&own))
     {
         notes.push(tag::another_phone(&folder, &root));
     }
@@ -500,9 +505,11 @@ async fn walk(
                 if !pick.wants(&path, obj.size) {
                     continue;
                 }
-                let mut local = local
-                    .split('/')
-                    .fold(root.to_path_buf(), |p, part| p.join(part));
+                let Some(local) = BackupRel::new(&local) else {
+                    w.errors.push(not_saved_here(&on_phone));
+                    continue;
+                };
+                let mut local = root.at(&local);
                 // With scope "all", the file is kept sealed as X.pbenc.
                 let seal = rec.seal_for(&local);
                 if seal.is_some() {

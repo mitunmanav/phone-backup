@@ -67,6 +67,14 @@ impl BackupRel {
         Self(Cow::Borrowed(name))
     }
 
+    /// This path with `-n` added to its last part (`_n` when `sep` is `_`), such as `one-2` or
+    /// `Pixel_7_ABC_2`. Always a backup path: a dash or underscore and digits after a part that
+    /// a backup can hold leave no trailing dot or space, no device name and no temporary name.
+    pub fn numbered(&self, sep: char, n: usize) -> BackupRel {
+        let sep = if sep == '_' { '_' } else { '-' };
+        Self(Cow::Owned(format!("{}{sep}{n}", self.0)))
+    }
+
     /// The text, with `/` between parts.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -247,6 +255,19 @@ mod tests {
         assert_eq!(rel.name(), "a.jpg");
         let dir = BackupRel::fixed("files");
         assert_eq!(dir.child(&BackupRel::fixed("a")).as_str(), "files/a");
+    }
+
+    #[test]
+    fn a_numbered_path_is_still_a_backup_path() {
+        for name in ["one", "CO", "LPT", "Pixel 7_ABC", "files/a.b"] {
+            for sep in ['-', '_', '/', '.'] {
+                let n = BackupRel::new(name).unwrap().numbered(sep, 2);
+                assert_eq!(BackupRel::new(n.as_str()).as_ref(), Some(&n), "{n}");
+            }
+        }
+        assert_eq!(BackupRel::fixed("one").numbered('-', 0), "one-0");
+        assert_eq!(BackupRel::fixed("p").numbered('_', 3), "p_3");
+        assert_eq!(BackupRel::fixed("p").numbered('/', 3), "p-3");
     }
 
     #[test]

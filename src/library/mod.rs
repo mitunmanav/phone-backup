@@ -1,5 +1,9 @@
 //! Saved backups on this computer: finding, renaming, deleting, merging, history and archives.
 
+// A path inside a backup is made from a checked BackupRel, never by joining text: see
+// clippy/backup-paths, which CI runs on this module.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod archive;
 mod history;
 mod manage;
@@ -12,7 +16,7 @@ pub use history::{
 pub use manage::{delete_backup, merge_backups, rename_backup};
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
-use crate::disk::{self, is_staging};
+use crate::disk::{self, BackupRel, BackupRoot, is_staging};
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
 use std::fs;
@@ -67,15 +71,16 @@ pub(crate) fn is_ours(path: &Path) -> bool {
     if !disk::is_plain_dir(path) {
         return false;
     }
-    own.iter().any(|name| disk::is_plain_file(&path.join(name)))
-        || (disk::is_plain_dir(&path.join(HISTORY))
-            && fs::read_dir(path.join(HISTORY))
+    own.iter()
+        .any(|name| BackupRel::new(name).is_some_and(|name| disk::is_plain_file(&path.at(&name))))
+        || (disk::is_plain_dir(&path.at(&BackupRel::fixed(HISTORY)))
+            && fs::read_dir(path.at(&BackupRel::fixed(HISTORY)))
                 .into_iter()
                 .flatten()
                 .flatten()
                 .any(|run| {
                     disk::is_plain_dir(&run.path())
-                        && disk::is_plain_file(&run.path().join(history::RUN))
+                        && disk::is_plain_file(&run.path().at(&BackupRel::fixed(history::RUN)))
                 }))
 }
 
@@ -104,8 +109,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         return None;
     }
     // Backups made before reports existed have errors.log instead.
-    let stamp = fs::metadata(path.join(REPORT))
-        .or_else(|_| fs::metadata(path.join("errors.log")))
+    let stamp = fs::metadata(path.at(&BackupRel::fixed(REPORT)))
+        .or_else(|_| fs::metadata(path.at(&BackupRel::fixed("errors.log"))))
         .or_else(|_| fs::metadata(path))
         .and_then(|m| m.modified())
         .ok();
@@ -114,7 +119,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         path: path.to_path_buf(),
         name: model_of(
             &folder,
-            path.join(PHONE_ID).is_file() || path.join(PHONE_TAG).is_file(),
+            path.at(&BackupRel::fixed(PHONE_ID)).is_file()
+                || path.at(&BackupRel::fixed(PHONE_TAG)).is_file(),
         ),
         files,
         apps,

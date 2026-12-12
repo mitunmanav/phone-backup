@@ -13,6 +13,7 @@
 )]
 
 use crate::backup::{SavedFile, saved_attachments};
+use crate::disk::{BackupRel, BackupRoot};
 use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
@@ -98,7 +99,9 @@ pub(super) fn saved_items(
 /// True when the saved text of data file `name` has rows. Reads only the start of the file; a
 /// sealed copy whose backup is still locked counts, since its password opens it.
 pub(super) fn has_rows(root: &Path, name: &str) -> bool {
-    let Some(at) = stored(&root.join("data").join(name)) else {
+    let Some(at) = BackupRel::new(name)
+        .and_then(|name| stored(&root.at(&BackupRel::fixed("data").child(&name))))
+    else {
         return false;
     };
     if crate::store::is_sealed(&at) {

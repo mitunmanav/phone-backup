@@ -19,6 +19,17 @@ pub const SUFFIX: &str = ".part";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The staging file or folder `.phone-backup-<what>.part` in `dir`, for work that must not show as a
+/// file of the backup until it is done. Only ASCII letters, digits and `-` of `what` are kept,
+/// so the name stays one part of a path whatever is passed.
+pub fn staging_path(dir: &Path, what: &str) -> PathBuf {
+    let what: String = what
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    dir.join(format!("{PREFIX}{what}{SUFFIX}"))
+}
+
 /// True for a name this app gives its own unfinished copies. Walks skip these; a phone file
 /// named `photo.jpg.part` is not one.
 pub fn is_staging(name: &str) -> bool {
@@ -287,6 +298,25 @@ impl Drop for Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staging_path_is_one_staging_name() {
+        let dir = Path::new("d");
+        assert_eq!(
+            staging_path(dir, "pulling-12"),
+            dir.join(".phone-backup-pulling-12.part")
+        );
+        for what in ["../x", "a/b", "c:\\d", "e f.", ""] {
+            let path = staging_path(dir, what);
+            assert_eq!(path.parent(), Some(dir), "{what}");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(is_staging(name), "{what}: {name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c))
+            );
+        }
+    }
     use std::io::Write;
 
     /// On Windows, a sharing violation (error 32) is what a scanner holding the file gives.

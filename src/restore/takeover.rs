@@ -9,6 +9,7 @@
 //! again however the job ends. A mark kept on this computer until then lets the next connect of
 //! the phone turn it off when the job could not, such as after an unplug.
 
+use crate::disk::{BackupRel, BackupRoot};
 use crate::job::Msg;
 use crate::phone::changed::put_back_left;
 use crate::phone::{Changed, Device, is_wifi, mark_of};
@@ -26,8 +27,8 @@ pub fn marks_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("Phone Backup")
-        .join("airplane")
+        .at(&BackupRel::fixed("Phone Backup"))
+        .at(&BackupRel::fixed("airplane"))
 }
 
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.

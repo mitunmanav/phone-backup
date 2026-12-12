@@ -3,6 +3,7 @@
 //! crash or a killed app are deleted by a later restore once they are a day old.
 
 use crate::backup::{sha256, too_long};
+use crate::disk::{BackupRel, BackupRoot};
 use crate::store::{copy_plain, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,8 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = temp.join(format!("{PREFIX}{}-{stamp}", std::process::id()));
+        let name = format!("{PREFIX}{}-{stamp}", std::process::id());
+        let dir = temp.at(&BackupRel::new(&name).ok_or(std::io::ErrorKind::InvalidInput)?);
         fs::create_dir_all(&dir)?;
         Ok(Self { dir, next: 0 })
     }
@@ -42,7 +44,9 @@ impl Scratch {
     /// A new empty sub-folder, for one batch of files that must keep their own names.
     pub(super) fn batch(&mut self) -> std::io::Result<PathBuf> {
         self.next += 1;
-        let dir = self.dir.join(self.next.to_string());
+        let dir = self
+            .dir
+            .at(&BackupRel::fixed("batch").numbered('-', self.next));
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -62,7 +66,7 @@ impl Scratch {
             return Ok((local.to_path_buf(), None));
         }
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
-        let copy = into.join(name);
+        let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
         if is_sealed(local) {
             copy_plain(local, &copy, None)?;
         } else {

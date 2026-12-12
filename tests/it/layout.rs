@@ -2,6 +2,7 @@
 //! scenario file in `tests/it/`, a line in each list, a row in the code map. Each check says
 //! what to fix when a feature was added or removed only halfway.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1153,18 +1154,64 @@ fn a_module_without_the_number_checks_is_found() {
     assert_eq!(unchecked(later), CHECKED);
 }
 
-/// The names written in the code as `BackupRel::fixed("...")`, with where each is.
-fn fixed_names(files: &[(String, String)]) -> Vec<(String, String)> {
+/// Every `const NAME: &str = "...";` in the code, by name. A name given to more than one
+/// constant keeps every value, so each is checked.
+fn text_consts(files: &[(String, String)]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, text) in files {
+        for line in text.lines() {
+            let Some((_, after)) = line.split_once("const ") else {
+                continue;
+            };
+            let Some((name, value)) = after.split_once(": &str = \"") else {
+                continue;
+            };
+            let Some((value, _)) = value.split_once('"') else {
+                continue;
+            };
+            out.entry(name.trim().to_string())
+                .or_default()
+                .push(value.to_string());
+        }
+    }
+    out
+}
+
+/// The names given to `BackupRel::fixed`, with where each is. An argument is either text in
+/// quotes or a `&str` constant, which is looked up; anything else, or a constant not found, is
+/// an error, as a name that cannot be read here cannot be checked.
+fn fixed_names(files: &[(String, String)]) -> Vec<(String, Result<String, String>)> {
+    let consts = text_consts(files);
     let mut out = Vec::new();
     for (rel, text) in files {
         for (n, line) in text.lines().enumerate() {
+            let at = format!("{rel}:{}", n + 1);
             let mut rest = line;
-            while let Some((_, after)) = rest.split_once("BackupRel::fixed(\"") {
-                let Some((name, more)) = after.split_once('"') else {
-                    break;
-                };
-                out.push((format!("{rel}:{}", n + 1), name.to_string()));
-                rest = more;
+            while let Some((_, after)) = rest.split_once("BackupRel::fixed(") {
+                rest = after;
+                if let Some(quoted) = after.strip_prefix('"') {
+                    let Some((name, more)) = quoted.split_once('"') else {
+                        out.push((at.clone(), Err("text not closed on its line".into())));
+                        break;
+                    };
+                    out.push((at.clone(), Ok(name.to_string())));
+                    rest = more;
+                    continue;
+                }
+                let arg = after.split_once(')').map_or(after, |(arg, _)| arg).trim();
+                let name = arg.rsplit("::").next().unwrap_or(arg);
+                let found = (!name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .then(|| consts.get(name))
+                .flatten();
+                match found {
+                    Some(values) => {
+                        out.extend(values.iter().map(|v| (at.clone(), Ok(v.clone()))));
+                    }
+                    None => out.push((at.clone(), Err(format!("cannot read `{arg}`")))),
+                }
             }
         }
     }
@@ -1179,10 +1226,12 @@ fn every_fixed_name_is_a_backup_path() {
         .collect();
     let names = fixed_names(&files);
     assert!(
-        !names.is_empty(),
-        "no fixed names found: the search is broken"
+        names.len() > 20,
+        "only {} fixed names found: the search is broken",
+        names.len()
     );
     for (at, name) in names {
+        let name = name.unwrap_or_else(|why| panic!("{at}: {why}"));
         assert!(
             phone_backup::disk::BackupRel::new(&name).is_some(),
             "{at}: \"{name}\" is not a name a backup can hold"
@@ -1192,17 +1241,34 @@ fn every_fixed_name_is_a_backup_path() {
 
 #[test]
 fn a_fixed_name_no_backup_can_hold_is_found() {
-    let files = [(
-        "src/x.rs".to_string(),
-        "let a = BackupRel::fixed(\"files/a\"); let b = BackupRel::fixed(\"../b\");".to_string(),
-    )];
+    let files = [
+        (
+            "src/x.rs".to_string(),
+            "let a = BackupRel::fixed(\"files/a\"); let b = BackupRel::fixed(\"../b\");\n\
+             let c = BackupRel::fixed(LOG); let d = BackupRel::fixed(other::NAME);\n\
+             let e = BackupRel::fixed(name);"
+                .to_string(),
+        ),
+        (
+            "src/y.rs".to_string(),
+            "pub(crate) const LOG: &str = \"errors.log\";\nconst NAME: &str = \"a/../b\";"
+                .to_string(),
+        ),
+    ];
     let names = fixed_names(&files);
     assert_eq!(
         names,
         [
-            ("src/x.rs:1".to_string(), "files/a".to_string()),
-            ("src/x.rs:1".to_string(), "../b".to_string()),
+            ("src/x.rs:1".to_string(), Ok("files/a".to_string())),
+            ("src/x.rs:1".to_string(), Ok("../b".to_string())),
+            ("src/x.rs:2".to_string(), Ok("errors.log".to_string())),
+            ("src/x.rs:2".to_string(), Ok("a/../b".to_string())),
+            (
+                "src/x.rs:3".to_string(),
+                Err("cannot read `name`".to_string())
+            ),
         ]
     );
-    assert!(phone_backup::disk::BackupRel::new(&names[1].1).is_none());
+    assert!(phone_backup::disk::BackupRel::new("../b").is_none());
+    assert!(phone_backup::disk::BackupRel::new("a/../b").is_none());
 }

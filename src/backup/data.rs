@@ -2,7 +2,7 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
@@ -195,7 +195,9 @@ pub(crate) fn saved_attachments(
             .collect();
         return (files, true);
     }
-    let dir = root.join("data").join("mms");
+    let dir = root
+        .at(&BackupRel::fixed("data"))
+        .at(&BackupRel::fixed("mms"));
     let files = crate::disk::walk(&dir, |_| true)
         .files
         .into_iter()
@@ -269,7 +271,7 @@ fn save_attachments(
         .into_iter()
         .flatten()
         .collect();
-    let list_path = dir.join(PARTS);
+    let list_path = dir.at(&BackupRel::fixed(PARTS));
     let mut list = read_text(&list_path)
         .map(|t| parts_list(&t))
         .unwrap_or_default();
@@ -290,7 +292,11 @@ fn save_attachments(
                 continue;
             }
         };
-        let plain = dir.join(file_name(&format!("{id}_{name}")));
+        let Some(part) = BackupRel::new(&file_name(&format!("{id}_{name}"))) else {
+            out.all_saved = false;
+            continue;
+        };
+        let plain = dir.at(&part);
         let sealed = crypt::sealed_path(&plain);
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);

@@ -1,5 +1,9 @@
 //! Putting a backup back on a phone: files, apps, personal data and phone-to-phone transfer.
 
+// A path inside a backup is made from a checked BackupRel, never by joining text: see
+// clippy/backup-paths, which CI runs on this module.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod apps;
 mod files;
 mod items;

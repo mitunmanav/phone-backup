@@ -1,6 +1,9 @@
 //! Copies an Android phone to this computer over ADB (USB or Wi-Fi) or MTP.
 //! Everything runs locally; nothing is sent to any server.
 
+// A path inside a backup is made from a checked BackupRel, never by joining text: see
+// clippy/backup-paths, which CI runs on this module.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 // Numbers and places in this module come from a phone or a backup, which can hold anything:
 // arithmetic that could overflow and indexing that could panic are refused here.
 #![cfg_attr(

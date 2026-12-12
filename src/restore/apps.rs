@@ -3,7 +3,7 @@
 use super::files::backup_sums;
 use super::scratch::Scratch;
 use crate::backup::{PIECES, rel, sha256};
-use crate::disk::walk;
+use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold};
 use crate::password::locked;
 use crate::phone::Device;
@@ -20,7 +20,7 @@ pub(super) const NO_APPS: &str = "This folder has no saved apps.";
 /// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
 /// Links and junctions are left alone: an installer is only ever taken from the backup itself.
 pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
-    let inner = folder.join("apps");
+    let inner = folder.at(&BackupRel::fixed("apps"));
     let apps = match fs::symlink_metadata(&inner) {
         Ok(m) if m.is_dir() => inner,
         _ => folder.to_path_buf(),
@@ -80,7 +80,7 @@ fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
     };
-    let list = dir.join(PIECES);
+    let list = dir.at(&BackupRel::fixed(PIECES));
     if stored(&list).is_none() {
         let base = apks
             .iter()
@@ -106,7 +106,7 @@ const STOPPED_APPS: &str = "You stopped the restore. Apps installed so far stay 
 /// The backup folder that holds the apps of `folder`, which may be the backup or its `apps`
 /// folder: where its checksums are.
 fn apps_root(folder: &Path) -> PathBuf {
-    match fs::symlink_metadata(folder.join("apps")) {
+    match fs::symlink_metadata(folder.at(&BackupRel::fixed("apps"))) {
         Ok(m) if m.is_dir() => folder.to_path_buf(),
         _ => folder.parent().unwrap_or(folder).to_path_buf(),
     }

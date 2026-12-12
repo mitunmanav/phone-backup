@@ -5,7 +5,7 @@ use crate::backup::{
     load_names_counted, load_renamed, load_sum_file, load_sums, rel, save_names, sha256, sums_lost,
     unhashed, update_sums,
 };
-use crate::disk::{BackupRel, Found, recycle, safe_name, same_file, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, runs};
 use crate::library::{is_ours, saved};
@@ -168,7 +168,13 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
     }
     let mut differ = BTreeSet::new();
     for (app, theirs) in by_app {
-        let ours = walk(&into.root.join(app), |_| false).files;
+        // A folder name no backup can hold is not compared: it counts as differing, so nothing
+        // of it is written over.
+        let Some(app_rel) = BackupRel::new(app) else {
+            differ.insert(app.to_string());
+            continue;
+        };
+        let ours = walk(&into.root.at(&app_rel), |_| false).files;
         if ours.is_empty() {
             continue;
         }
@@ -176,7 +182,11 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
             == plain_rels(ours.iter().map(|f| f.rel.as_str()), 0);
         let same = same_names
             && theirs.iter().all(|f| {
-                let target = into.root.join(plain_path(Path::new(&f.rel)));
+                let plain = plain_path(Path::new(&f.rel));
+                let Some(rel) = BackupRel::new(&plain.to_string_lossy().replace('\\', "/")) else {
+                    return false;
+                };
+                let target = into.root.at(&rel);
                 stored(&target)
                     .is_some_and(|there| same_content(from, &f.path, into, &there) == Same::Yes)
             });
@@ -279,7 +289,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             map
         };
         let names = write_whole(
-            &into.join(RENAMED),
+            &into.at(&BackupRel::fixed(RENAMED)),
             carried(&map, &from_names)
                 .iter()
                 .map(|(l, r)| format!("{l}\t{r}\n"))
@@ -309,7 +319,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if app_folder(&plain_rel).is_some_and(|app| kept_apps.contains(app)) {
             continue;
         }
-        let first = into.join(&plain_rel);
+        let Some(rel) = BackupRel::new(&plain_rel) else {
+            let _ = end(&targets, &kept_names);
+            return Err(format!(
+                "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
+                files(copied + renamed_n)
+            ));
+        };
+        let first = into.at(&rel);
         let mut target = first.clone();
         let mut k = 1;
         let free = loop {

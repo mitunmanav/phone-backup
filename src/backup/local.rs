@@ -1,7 +1,7 @@
 //! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
 
 use crate::backup::Job;
-use crate::disk::{is_fat, is_staging};
+use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_staging};
 use crate::store::{plain_path, plain_sha256, plain_size};
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
-/// The pull folder as named before each program had its own; removed when a backup starts.
+/// The pull folder as named before each program had its own; removed when a backup starts
+/// (made there with `staging_path(root, "pulling")`).
+#[cfg(test)]
 pub(crate) const PULLING: &str = ".phone-backup-pulling.part";
 /// The same folder as named by test builds before version 2; removed when a backup starts.
 pub(crate) const OLD_PULLING: &str = ".pulling";
@@ -21,15 +23,18 @@ const PULLING_OF: &str = ".phone-backup-pulling-";
 /// ends. The process id in the name keeps apart two programs backing up into one folder, as two
 /// people signed in to Windows can. A staging name, so every walk of the backup leaves it out.
 pub(crate) fn pulling(root: &Path) -> PathBuf {
-    root.join(format!("{PULLING_OF}{}.part", std::process::id()))
+    disk::staging_path(root, &format!("pulling-{}", std::process::id()))
 }
 
 /// Removes the pull folders of `root` that backups left when they crashed: those of programs no
 /// longer running, and the ones older builds made, which have no owner in their name. Another
 /// program's folder is left alone while it runs.
 pub(crate) fn remove_stale_pulling(root: &Path) {
-    for left in [PULLING, OLD_PULLING] {
-        let _ = fs::remove_dir_all(root.join(left));
+    for left in [
+        disk::staging_path(root, "pulling"),
+        root.at(&BackupRel::fixed(OLD_PULLING)),
+    ] {
+        let _ = fs::remove_dir_all(left);
     }
     let me = std::process::id();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
@@ -67,7 +72,7 @@ impl Disk {
             complete: true,
             fat: is_fat(root),
         };
-        let history = root.join(HISTORY);
+        let history = root.at(&BackupRel::fixed(HISTORY));
         let mut todo = vec![root.to_path_buf()];
         while let Some(dir) = todo.pop() {
             // Stop ends a long walk; the files not yet seen are then asked about one by one.
@@ -250,6 +255,18 @@ mod tests {
     }
 
     /// As when two people signed in to Windows back up into one shared folder.
+    #[test]
+    fn pull_folders_are_named_as_older_versions_named_them() {
+        let root = Path::new("root");
+        assert_eq!(disk::staging_path(root, "pulling"), root.join(PULLING));
+        let mine = pulling(root);
+        let name = mine.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            name.strip_prefix(PULLING_OF),
+            Some(format!("{}.part", std::process::id()).as_str())
+        );
+    }
+
     #[test]
     fn a_pull_folder_of_a_program_still_running_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();

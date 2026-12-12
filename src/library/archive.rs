@@ -690,10 +690,7 @@ fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dest)?;
     for _ in 0..16 {
         let id = hex(&crypt::random::<8>());
-        let at = dest.join(format!(
-            "{STAGING_PREFIX}{}{UNPACKING}{id}.part",
-            std::process::id()
-        ));
+        let at = disk::staging_path(dest, &format!("{}{UNPACKING}{id}", std::process::id()));
         match fs::create_dir(&at) {
             Ok(()) => return Ok(at),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -708,11 +705,19 @@ fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
 
 /// Renames the whole unpack to `stem`, or "stem (2)" and so on when that name is taken.
 fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBuf> {
+    let named = |name: &str| {
+        BackupRel::new(name).map(|n| dest.at(&n)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} cannot be the name of a backup folder"),
+            )
+        })
+    };
     for k in 1..1000 {
         let folder = if k == 1 {
-            dest.join(stem)
+            named(stem)?
         } else {
-            dest.join(format!("{stem} ({k})"))
+            named(&format!("{stem} ({k})"))?
         };
         if fs::symlink_metadata(&folder).is_ok() {
             continue;

@@ -5,7 +5,7 @@ use crate::backup::{
     rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{
-    BackupRel, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
+    BackupRel, BackupRoot, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of};
@@ -504,7 +504,7 @@ fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
 /// The checksums of the backup `root`, or None for a backup from before checksums. Err when the
 /// file is there but cannot be read: every file would then look cut off.
 pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, String>>, String> {
-    if !root.join(CHECKSUMS).exists() {
+    if !root.at(&BackupRel::fixed(CHECKSUMS)).exists() {
         return Ok(None);
     }
     load_sums(root)
@@ -520,7 +520,7 @@ fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
     let Some(sums) = backup_sums(root)? else {
         return Ok(HashSet::new());
     };
-    let history = root.join(HISTORY);
+    let history = root.at(&BackupRel::fixed(HISTORY));
     Ok(jobs
         .iter()
         .map(|j| &j.local)
@@ -539,7 +539,7 @@ fn expected_sums(
     version: Option<&AsOf>,
 ) -> Result<HashMap<PathBuf, String>, String> {
     let sums = backup_sums(root)?.unwrap_or_default();
-    let history = root.join(HISTORY);
+    let history = root.at(&BackupRel::fixed(HISTORY));
     Ok(jobs
         .iter()
         .filter(|j| !is_sealed(&j.local))
@@ -1564,7 +1564,7 @@ pub(crate) fn restore_in(
     if !check {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if let Err(e) = save_report(
-            &root.join(RESTORE_REPORT),
+            &root.at(&BackupRel::fixed(RESTORE_REPORT)),
             &format!("Restore to {phone}"),
             text,
         ) {

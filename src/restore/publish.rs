@@ -8,7 +8,7 @@
 //! file saved in the same microsecond as the move can still be replaced; nothing closer is
 //! possible without root.
 
-use crate::disk::write_whole;
+use crate::disk::{self, write_whole};
 use crate::phone::{Device, sh_quote, step_lines};
 use std::collections::HashSet;
 use std::fs;
@@ -20,7 +20,14 @@ const TEMP: &str = ".phone-backup-restore-";
 
 /// The phone folders a restore made and may not have removed, as `<phone id>\t<phone path>`
 /// lines, in the backup folder: the next restore to that phone removes them, and nothing else.
-pub(super) const PENDING: &str = ".phone-backup-restoring.part";
+/// Named as a staging file, so nothing that lists the backup takes it for a file of it.
+fn pending_list(root: &Path) -> std::path::PathBuf {
+    disk::staging_path(root, "restoring")
+}
+
+/// The list's name, as every version so far has written it.
+#[cfg(test)]
+const PENDING: &str = ".phone-backup-restoring.part";
 
 /// The last line of every publish or clean-up line: without it the answer was cut short.
 const DONE: &str = "phone-backup-done";
@@ -119,7 +126,7 @@ fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
 /// The lines of the pending list in `root`, as (phone id, phone folder); none when there is no
 /// list. Err when the list is there but cannot be read.
 fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
-    let text = match fs::read_to_string(root.join(PENDING)) {
+    let text = match fs::read_to_string(pending_list(root)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         read => read?,
     };
@@ -153,12 +160,12 @@ fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()
         text += &format!("{id}\t{dir}\n");
     }
     if text.is_empty() {
-        return match fs::remove_file(root.join(PENDING)) {
+        return match fs::remove_file(pending_list(root)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     }
-    write_whole(&root.join(PENDING), text.as_bytes())
+    write_whole(&pending_list(root), text.as_bytes())
 }
 
 /// This restore's folders on one phone, listed in the backup folder before anything is pushed
@@ -205,6 +212,13 @@ impl Temps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_of_phone_folders_keeps_its_name() {
+        let root = Path::new("backup");
+        assert_eq!(pending_list(root), root.join(PENDING));
+        assert!(disk::is_staging(PENDING));
+    }
 
     #[cfg(unix)]
     fn run(step: &str, dir: &Path) -> String {

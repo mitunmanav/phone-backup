@@ -68,6 +68,14 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
+      # and src/library turn the ban into an error for themselves: a path inside a backup is
+      # made only from a checked BackupRel. Elsewhere the ban is switched off.
+      - name: Check paths inside backups
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+
       - name: Run tests
         run: cargo test --locked --no-fail-fast
 
