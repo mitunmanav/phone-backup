@@ -306,13 +306,17 @@ pub fn process_alive(pid: u32) -> bool {
     !proc.join("self").exists() || proc.join(pid.to_string()).exists()
 }
 
-/// Total bytes of the files in a folder and the folders inside it.
+/// Total bytes of the files in a folder and the folders inside it. Stop ends the walk early,
+/// with the bytes counted so far.
 pub fn folder_size(path: &Path) -> u64 {
     // A list of folders still to read rather than a call per level, so a very deep folder tree
     // cannot use up the stack.
     let mut folders = vec![path.to_path_buf()];
     let mut total: u64 = 0;
     while let Some(folder) = folders.pop() {
+        if crate::job::stopped() {
+            break;
+        }
         for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
             // DirEntry metadata does not follow links, so a link cannot loop the walk.
             match e.metadata() {
@@ -486,6 +490,17 @@ mod tests {
         fs::write(dir.path().join("a/b/y"), "45").unwrap();
         assert_eq!(folder_size(dir.path()), 5);
         assert_eq!(folder_size(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn stop_ends_adding_up_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("x"), "123").unwrap();
+        let cancel = crate::job::Cancel::new();
+        cancel.stop();
+        let _job = cancel.enter();
+
+        assert_eq!(folder_size(dir.path()), 0);
     }
 
     #[cfg(unix)]

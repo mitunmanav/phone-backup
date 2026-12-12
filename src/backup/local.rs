@@ -70,6 +70,11 @@ impl Disk {
         let history = root.join(HISTORY);
         let mut todo = vec![root.to_path_buf()];
         while let Some(dir) = todo.pop() {
+            // Stop ends a long walk; the files not yet seen are then asked about one by one.
+            if crate::job::stopped() {
+                disk.complete = false;
+                break;
+            }
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 // A backup that does not exist yet holds nothing; any other error hides files.
@@ -441,6 +446,24 @@ mod tests {
             "no backup sum is copied"
         );
         assert!(check(&format!("\\{other}  /sdcard/a\\nb.txt\n")));
+    }
+
+    #[test]
+    fn stop_ends_the_walk_and_leaves_it_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), "photo").unwrap();
+        let cancel = crate::job::Cancel::new();
+        cancel.stop();
+        let _job = cancel.enter();
+
+        let disk = Disk::read(dir.path());
+
+        assert!(disk.files.is_empty() && !disk.complete);
+        let file = dir.path().join("a.jpg");
+        assert!(
+            disk.stamp(&file).is_some(),
+            "an unseen file is still found by asking"
+        );
     }
 
     #[test]
