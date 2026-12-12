@@ -333,3 +333,18 @@ fn scripts_find_the_windows_sdk_where_it_was_installed() {
         }
     }
 }
+
+#[test]
+fn a_release_publishes_the_version_its_source_says() {
+    // The tag points at the commit merged, so rewriting the number on the build machine would
+    // ship files whose tagged source says another version.
+    let release = read(".github/workflows/release.yml");
+    for file in ["Cargo.toml", "Cargo.lock"] {
+        assert!(
+            !release.contains(&format!("Set-Content {file}")),
+            "release.yml writes {file}. Each release must use the version committed there."
+        );
+    }
+    assert!(release.contains("which is already released"));
+    assert!(release.contains("Run cargo build and commit Cargo.lock."));
+}
