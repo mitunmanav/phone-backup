@@ -1915,11 +1915,7 @@ fn recovery_dialog(
                     .add_filter("Web page", &["html"])
                     .save_file()
             {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "waits for the crash-safe writer (plan P6): a cut-off save is reported and can be saved again"
-                )]
-                match fs::write(&file, recovery_page(name, key)) {
+                match disk::write_whole(&file, recovery_page(name, key).as_bytes()) {
                     Ok(()) => {
                         ui.data_mut(|d| d.remove::<String>(failed));
                         let _ = phone::explorer().arg(&file).spawn();

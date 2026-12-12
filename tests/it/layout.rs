@@ -652,7 +652,7 @@ const GUARDED: [&str; 4] = ["disallowed_methods", "unwrap_used", "expect_used", 
 
 /// How many times the app sets a guarded lint aside today. Lower it when an exception goes;
 /// raising it needs the owner's yes.
-const EXCEPTIONS: usize = 25;
+const EXCEPTIONS: usize = 22;
 
 /// Where tests may set the guarded lints aside: test builds write their made-up files plainly.
 const TEST_ALLOWS: [&str; 3] = ["src/lib.rs", "src/app/main.rs", "tests/it/main.rs"];

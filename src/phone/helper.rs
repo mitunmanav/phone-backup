@@ -291,11 +291,8 @@ fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     }
     // A name of its own: the job's token must not show up in the temp folder.
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a temp file with a name of its own, handed to adb install, which refuses a cut-off APK"
-    )]
-    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
+    crate::disk::write_whole(&file, APK)
+        .map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
     say(INSTALLING);
     // No time limit: the phone may wait for the user to confirm the install, or run a Play
     // Protect check first. Stop or an unplug still end it.
