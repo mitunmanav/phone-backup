@@ -1,0 +1,169 @@
+package org.phonebackup.companion
+
+import java.io.File
+import java.io.Reader
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * Replays tests/it/data/helper-protocol against [Protocol], the helper's side of the line
+ * protocol. The PC's stand-in for the helper replays the same files (tests/it/phone.rs),
+ * so the two cannot drift apart. The phone is kept in memory, as that stand-in keeps it.
+ */
+class TranscriptTest {
+    private val folder = File(System.getProperty("transcripts") ?: "../tests/it/data/helper-protocol")
+
+    @Test
+    fun everyTranscriptIsAnsweredAsWritten() {
+        val files = folder.listFiles { f -> f.name.endsWith(".jsonl") }?.sortedBy { it.name }.orEmpty()
+        assertTrue("no transcripts in $folder", files.size >= 5)
+        for (file in files) replay(file)
+    }
+
+    @Test
+    fun aDifferentAnswerIsCaught() {
+        val transcript = """
+            {"phone": {"token": "t", "proof": "p", "app": "0.1", "sdk": 34, "perms": {}}}
+            {"send": {"id": 1, "op": "hello", "token": "t"}}
+            {"get": {"id": 1, "ok": true, "app": "0.1", "proto": 2, "proof": "p", "sdk": 34, "perms": {}}}
+        """.trimIndent()
+        val file = File.createTempFile("changed", ".jsonl").apply { writeText(transcript) }
+        try {
+            replay(file)
+            fail("a changed answer was not caught")
+        } catch (e: AssertionError) {
+            assertTrue(e.message.orEmpty(), e.message.orEmpty().contains("line 3"))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun aLineTooLongEndsTheConnection() {
+        val phone = MemoryPhone(JSONObject().put("token", "t"))
+        val said = mutableListOf<JSONObject>()
+        val protocol = Protocol(phone, "t", "p") { message, _ -> said += message }
+        val long = "{\"id\": 1, \"op\": \"hello\", \"token\": \"t\", \"pad\": \"${"x".repeat(MAX_LINE_CHARS)}\"}\n"
+        assertTrue(protocol.connection(long.reader()))
+        assertEquals(emptyList<JSONObject>(), said)
+    }
+
+    private fun replay(file: File) {
+        val lines = file.readLines().withIndex().filter { it.value.isNotBlank() }.map { (n, text) -> n + 1 to JSONObject(text) }
+        val header = lines.firstOrNull()?.second?.optJSONObject("phone") ?: throw AssertionError("${file.name}: no phone first")
+        val phone = MemoryPhone(header)
+        val said = mutableListOf<JSONObject>()
+        val protocol = Protocol(phone, phone.state.optString("token"), phone.state.optString("proof")) { message, _ -> said += message }
+
+        // What the PC sends, in order; the expected answers, with the line each is on.
+        val sent = StringBuilder()
+        val expected = mutableListOf<Pair<Int, JSONObject>>()
+        var closes = false
+        for ((n, line) in lines.drop(1)) {
+            assertFalse("${file.name} line $n: nothing may follow closed", closes)
+            when {
+                line.has("send") -> sent.append(line.get("send").let { if (it is String) it else it.toString() }).append('\n')
+                line.has("get") -> expected += n to line.getJSONObject("get")
+                line.has("closed") -> closes = true
+                else -> throw AssertionError("${file.name} line $n: not a transcript line")
+            }
+        }
+        // A helper that should close must not read on: the PC would still be waiting for it.
+        val reader = PcLines(sent.toString(), endsWithClose = closes, name = file.name)
+        protocol.connection(reader)
+        for ((i, pair) in expected.withIndex()) {
+            val (n, want) = pair
+            val got = said.getOrNull(i) ?: throw AssertionError("${file.name} line $n: no answer, wanted $want")
+            assertTrue("${file.name} line $n: wanted $want, got $got", want.similar(got))
+        }
+        assertEquals("${file.name}: answers past the transcript", expected.size, said.size)
+    }
+
+    /** The PC's lines. At their end the PC waits, unless the transcript says the helper closes. */
+    private class PcLines(text: String, private val endsWithClose: Boolean, private val name: String) : Reader() {
+        private val inner = text.reader()
+
+        override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+            val n = inner.read(buffer, offset, length)
+            if (n < 0 && endsWithClose) throw AssertionError("$name: the helper read on where it should have closed")
+            return n
+        }
+
+        override fun close() = inner.close()
+    }
+
+    /** A phone kept in memory, adding items as the helper shapes them and as Android shows them. */
+    private class MemoryPhone(val state: JSONObject) : Phone {
+        private val kept = mutableMapOf<String, MutableList<JSONObject>>()
+        private var contacts = 0
+
+        init {
+            for (kind in listOf("contacts", "calllog", "calendar", "sms", "mms")) {
+                val items = state.optJSONArray(kind) ?: JSONArray()
+                kept[kind] = (0 until items.length()).map { items.getJSONObject(it) }.toMutableList()
+            }
+        }
+
+        private val smsApp = state.optString("sms_app").ifEmpty { "org.phonebackup.companion" }
+
+        override fun about(): JSONObject = JSONObject()
+            .put("app", state.get("app"))
+            .put("sdk", state.get("sdk"))
+            .put("perms", state.get("perms"))
+
+        override fun list(kind: String, each: (JSONObject) -> Unit): Boolean {
+            val items = kept[kind] ?: return false
+            items.forEach(each)
+            return true
+        }
+
+        override fun isMessagesApp() = smsApp == "org.phonebackup.companion"
+
+        override fun dropHalfAddedMms() {}
+
+        override fun add(kind: String, item: JSONObject): Boolean {
+            val row = when (kind) {
+                "contacts" -> return addContact(item)
+                "calllog" -> callRow(item)
+                "sms" -> smsRow(item)
+                // Android names the calendar the helper made.
+                "calendar" -> (eventRow(item, state.optString("zone").ifEmpty { "UTC" }) ?: return false) +
+                    ("calendar_displayName" to "Restored by Phone Backup")
+                else -> throw UnsupportedOperationException("no $kind in transcripts")
+            }
+            kept.getValue(kind) += text(row)
+            return true
+        }
+
+        /** As Android keeps a new contact: one data row a detail, with the contact's ids and name. */
+        private fun addContact(item: JSONObject): Boolean {
+            val rows = contactRows(item) ?: return false
+            contacts++
+            val name = (rows.firstOrNull { it["mimetype"] == "vnd.android.cursor.item/name" } ?: rows.firstOrNull())?.get("data1") ?: ""
+            for (row in rows) {
+                val ids = mapOf("contact_id" to "$contacts", "raw_contact_id" to "$contacts", "display_name" to name)
+                kept.getValue("contacts") += text(ids + row)
+            }
+            return true
+        }
+
+        override fun messagesApp(): JSONObject {
+            val helper = isMessagesApp()
+            return JSONObject()
+                .put("default", helper)
+                .put("package", smsApp)
+                .put("name", if (helper) "Phone Backup Helper" else smsApp)
+                .put("request", state.optString("sms_role_request"))
+        }
+
+        /** Every value as text, as a provider's query gives it. */
+        private fun text(row: Map<String, Any?>) = JSONObject().apply {
+            for ((key, value) in row) if (value != null) put(key, value.toString())
+        }
+    }
+}

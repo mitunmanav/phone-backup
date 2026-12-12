@@ -2,6 +2,9 @@ plugins {
     id("com.android.application") version "9.3.1"
 }
 
+// The helper's protocol transcripts, which the PC's tests replay too (tests/it/phone.rs).
+val transcripts = file("../tests/it/data/helper-protocol")
+
 // Set only by the Release workflow. Every other build signs with the debug key.
 val keystore: String? = System.getenv("COMPANION_KEYSTORE")
 
@@ -36,6 +39,15 @@ android {
         checkReleaseBuilds = true
     }
 
+    // The JVM tests replay the same transcripts as the PC's stand-in for this app, so a change to
+    // the protocol on one side alone fails a build. Declared as inputs, so editing one reruns them.
+    testOptions {
+        unitTests.all {
+            it.systemProperty("transcripts", transcripts.path)
+            it.inputs.dir(transcripts).withPropertyName("transcripts")
+        }
+    }
+
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
@@ -45,4 +57,6 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // Android's own org.json is only a stub in JVM tests; this library stands in for it there.
+    testImplementation("org.json:json:20260814")
 }
