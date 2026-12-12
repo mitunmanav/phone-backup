@@ -306,18 +306,29 @@ fn encrypt_with_id(
     r: &mut impl Read,
     w: &mut impl Write,
 ) -> io::Result<u64> {
+    encrypt_chunks(key, id, CHUNK, r, w)
+}
+
+/// Seals `r` in chunks of `chunk` bytes: [`CHUNK`], but for a test that wants many.
+fn encrypt_chunks(
+    key: &Key,
+    id: &[u8; ID],
+    chunk: usize,
+    r: &mut impl Read,
+    w: &mut impl Write,
+) -> io::Result<u64> {
     let cipher = file_cipher(key, id);
     w.write_all(MAGIC)?;
     w.write_all(id)?;
     let (mut cur, mut next) = (
-        Zeroizing::new(vec![0; CHUNK]),
-        Zeroizing::new(vec![0; CHUNK]),
+        Zeroizing::new(vec![0; chunk]),
+        Zeroizing::new(vec![0; chunk]),
     );
     let mut n = read_full(r, &mut cur)?;
     let (mut i, mut total) = (0u32, 0u64);
     loop {
         // Only a short chunk, or a full one with nothing after it, is the last.
-        let m = if n == CHUNK {
+        let m = if n == chunk {
             read_full(r, &mut next)?
         } else {
             0
@@ -374,7 +385,13 @@ pub struct Opener<R: Read> {
 
 impl<R: Read> Opener<R> {
     /// Reads the head of the sealed stream. Fails when it is not a sealed file.
-    fn new(key: &Key, mut r: R) -> io::Result<Self> {
+    fn new(key: &Key, r: R) -> io::Result<Self> {
+        Opener::with_chunk(key, CHUNK, r)
+    }
+
+    /// [`Opener::new`] for a stream sealed in chunks of `chunk` bytes.
+    fn with_chunk(key: &Key, chunk: usize, mut r: R) -> io::Result<Self> {
+        let sealed_chunk = chunk.saturating_add(TAG);
         let mut head = [0; MAGIC.len() + ID];
         if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
             return Err(damaged());
@@ -384,13 +401,13 @@ impl<R: Read> Opener<R> {
             reason = "the head read above is exactly the magic and the id"
         )]
         let id: [u8; ID] = head[4..].try_into().expect("HEAD is magic and id");
-        let mut cur = vec![0; CHUNK + TAG];
+        let mut cur = vec![0; sealed_chunk];
         let n = read_full(&mut r, &mut cur)?;
         Ok(Opener {
             r,
             cipher: file_cipher(key, &id),
             cur,
-            next: vec![0; CHUNK + TAG],
+            next: vec![0; sealed_chunk],
             n: Some(n),
             i: 0,
             open: Zeroizing::new(Vec::new()),
@@ -536,6 +553,88 @@ pub fn fuzz_sealed(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// One thing done to a sealed file: a byte changed, a byte taken out, or the end cut off.
+    #[derive(Clone, Copy, Debug)]
+    enum Harm {
+        Change(prop::sample::Index, u8),
+        Drop(prop::sample::Index),
+        Cut(prop::sample::Index),
+    }
+
+    fn harm() -> impl Strategy<Value = Harm> {
+        let at = any::<prop::sample::Index>;
+        prop_oneof![
+            (at(), 1u8..).prop_map(|(at, by)| Harm::Change(at, by)),
+            at().prop_map(Harm::Drop),
+            at().prop_map(Harm::Cut),
+        ]
+    }
+
+    /// What is sealed, in chunks of `chunk` bytes, opens as it was, and not at all with any one
+    /// harm done to it: what a reader got before the bad chunk is the start of the real file.
+    fn only_the_whole_file_opens(
+        plain: &[u8],
+        chunk: usize,
+        harm: Harm,
+    ) -> Result<(), TestCaseError> {
+        let key = Key::from_bytes([7; 32]);
+        let mut sealed = Vec::new();
+        encrypt_chunks(&key, &[3; ID], chunk, &mut &plain[..], &mut sealed).unwrap();
+        let open = |sealed: &[u8]| {
+            let mut got = Vec::new();
+            let said = Opener::with_chunk(&key, chunk, sealed)
+                .and_then(|mut opener| opener.read_to_end(&mut got));
+            (got, said.is_ok())
+        };
+        prop_assert_eq!(open(&sealed), (plain.to_vec(), true));
+
+        let len = sealed.len();
+        match harm {
+            Harm::Change(at, by) => sealed[at.index(len)] ^= by,
+            Harm::Drop(at) => drop(sealed.remove(at.index(len))),
+            Harm::Cut(at) => sealed.truncate(at.index(len)),
+        }
+        let (got, whole) = open(&sealed);
+        prop_assert!(!whole);
+        prop_assert!(plain.starts_with(&got));
+        Ok(())
+    }
+
+    /// Contents of none to many chunks, whole and cut short.
+    fn contents() -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(any::<u8>(), 0..200)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn a_sealed_file_opens_as_it_was_and_not_at_all_once_harmed(
+            plain in contents(),
+            chunk in 1usize..50,
+            harm in harm(),
+        ) {
+            only_the_whole_file_opens(&plain, chunk, harm)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn a_sealed_file_opens_as_it_was_and_not_at_all_once_harmed(
+                plain in contents(),
+                chunk in 1usize..50,
+                harm in harm(),
+            ) {
+                only_the_whole_file_opens(&plain, chunk, harm)?;
+            }
+        }
+    }
 
     fn key(b: u8) -> Key {
         Key::from_bytes([b; 32])

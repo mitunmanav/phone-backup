@@ -687,6 +687,85 @@ fn for_example(paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::backup::report::REPORT;
+    use crate::disk::odd;
+    use proptest::prelude::*;
+
+    /// A line that may be in a checksum file: a sum and a path, right or wrong in any part.
+    fn any_line() -> impl Strategy<Value = String> {
+        let sum = prop_oneof![8 => "[0-9a-fA-F]{64}", 1 => "[0-9a-g]{60,66}"];
+        let gap = proptest::sample::select(["  ", " *", " ", "\t"].as_slice());
+        prop_oneof![
+            8 => (sum, gap, odd::any_path()).prop_map(|(sum, gap, path)| format!("{sum}{gap}{path}")),
+            1 => any::<String>(),
+        ]
+    }
+
+    /// The sums `listed` are read back as they were saved, with or without Windows line ends,
+    /// and whatever `lines` stand around them never add a path outside the backup.
+    fn sums_read_back(
+        listed: &BTreeMap<String, String>,
+        lines: &[String],
+        crlf: bool,
+    ) -> Result<(), TestCaseError> {
+        let sums: BTreeMap<BackupRel, String> = listed
+            .iter()
+            .filter_map(|(path, sum)| Some((BackupRel::new(path)?, sum.clone())))
+            .collect();
+        let mut saved = sums_text(&sums);
+        if crlf {
+            saved = saved.replace('\n', "\r\n");
+        }
+        let read = parse_sums(&saved);
+        prop_assert_eq!(&read.sums, &sums);
+        prop_assert_eq!((read.bad_lines, read.twice), (0, 0));
+
+        let read = parse_sums(&format!("{saved}{}", lines.join("\n")));
+        let root = Path::new(if cfg!(windows) { r"C:\b" } else { "/b" });
+        for (path, sum) in &read.sums {
+            let at = std::path::absolute(root.join(path.as_str())).unwrap();
+            prop_assert!(at.starts_with(root) && at != root, "{path:?}");
+            prop_assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        // A saved sum is there still, unless another line gives the same path another one.
+        for (path, sum) in &sums {
+            match read.sums.get(path) {
+                Some(got) => prop_assert_eq!(got, sum),
+                None => prop_assert!(read.twice > 0, "{path:?} was lost"),
+            }
+        }
+        Ok(())
+    }
+
+    type Sums = (BTreeMap<String, String>, Vec<String>, bool);
+
+    fn any_sums() -> impl Strategy<Value = Sums> {
+        (
+            proptest::collection::btree_map(odd::path(), "[0-9a-f]{64}", 0..6),
+            proptest::collection::vec(any_line(), 0..6),
+            any::<bool>(),
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn saved_sums_read_back_and_no_line_leads_outside((listed, lines, crlf) in any_sums()) {
+            sums_read_back(&listed, &lines, crlf)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn saved_sums_read_back_and_no_line_leads_outside((listed, lines, crlf) in any_sums()) {
+                sums_read_back(&listed, &lines, crlf)?;
+            }
+        }
+    }
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 

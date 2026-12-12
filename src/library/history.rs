@@ -1248,6 +1248,127 @@ mod tests {
     use crate::backup::{keep_data, update_sums};
     use crate::password::{forget, key, set_password};
     use crate::store::read_text;
+    use proptest::prelude::*;
+
+    const DAY: i64 = 86_400;
+
+    /// A start time on a clock that was right, wrong by days or months, or damaged.
+    fn clock() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            20 => (0i64..400).prop_map(|day| day * DAY),
+            1 => any::<i64>(),
+        ]
+    }
+
+    /// The runs of one backup as read from its folder: each added and replaced some of a few
+    /// files, some have no number (versions before runs were numbered) or a damaged record.
+    fn any_runs() -> impl Strategy<Value = Vec<Run>> {
+        let touched = proptest::collection::vec((0usize..4, any::<bool>()), 0..4);
+        let run = (clock(), 0u8..10, touched);
+        proptest::collection::vec(run, 0..8).prop_map(|all| {
+            let unnumbered = all.iter().take_while(|(_, kind, _)| *kind == 0).count();
+            all.into_iter()
+                .enumerate()
+                .map(|(i, (when, kind, touched))| {
+                    let mut run = Run {
+                        name: format!("run-{i}"),
+                        when,
+                        // A run is numbered after those before it; versions that did not number
+                        // theirs came first. A damaged record has lost its number.
+                        seq: if i < unnumbered || kind == 1 {
+                            0
+                        } else {
+                            i as u64 + 1
+                        },
+                        damaged: i >= unnumbered && kind == 1,
+                        ..Run::default()
+                    };
+                    for (file, new) in touched {
+                        let path = BackupRel::new(&format!("files/{file}")).unwrap();
+                        if new {
+                            run.added.push((path, 1));
+                        } else {
+                            run.replaced.push(Replaced {
+                                path,
+                                size: 1,
+                                sum: None,
+                            });
+                        }
+                    }
+                    run
+                })
+                .collect()
+        })
+    }
+
+    /// Pruning takes the oldest runs and no others, as many as asked, and every version still
+    /// kept is made of the same files as before.
+    fn pruning_changes_no_kept_version(
+        mut runs: Vec<Run>,
+        keep: Option<usize>,
+        months: Option<u32>,
+        now: i64,
+    ) -> Result<(), TestCaseError> {
+        let root = Path::new("backup");
+        in_order(&mut runs);
+
+        let gone = to_prune(&runs, keep, months, now);
+        // The runs left, as the next look at the folder reads them.
+        let mut left = runs[gone..].to_vec();
+        in_order(&mut left);
+
+        for run in &runs[gone..] {
+            prop_assert_eq!(
+                as_of_in(root, &left, &run.name),
+                as_of_in(root, &runs, &run.name)
+            );
+        }
+        if let Some(k) = keep {
+            prop_assert!(left.len() <= k || runs.iter().any(|r| r.damaged));
+        }
+        let over = keep.map_or(0, |k| runs.len().saturating_sub(k));
+        let age = |run: &Run| i128::from(now) - i128::from(run.when);
+        let most = i128::from(months.unwrap_or(0)) * 30 * i128::from(DAY);
+        for run in &runs[over..gone.max(over)] {
+            prop_assert!(months.is_some() && age(run) > most, "{run:?} is not old");
+        }
+        if gone > over {
+            prop_assert!(!left.is_empty(), "age took the newest run");
+            prop_assert!(runs.iter().all(|r| age(r) >= 0), "the clock is behind");
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn pruning_takes_only_the_oldest_and_changes_no_kept_version(
+            runs in any_runs(),
+            keep in proptest::option::of(0usize..9),
+            months in proptest::option::of(prop_oneof![9 => 0u32..14, 1 => any::<u32>()]),
+            now in clock(),
+        ) {
+            pruning_changes_no_kept_version(runs, keep, months, now)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn pruning_takes_only_the_oldest_and_changes_no_kept_version(
+                runs in any_runs(),
+                keep in proptest::option::of(0usize..9),
+                months in proptest::option::of(prop_oneof![9 => 0u32..14, 1 => any::<u32>()]),
+                now in clock(),
+            ) {
+                pruning_changes_no_kept_version(runs, keep, months, now)?;
+            }
+        }
+    }
 
     /// One run: writes `files` (path, text) into the latest folder, keeping replaced copies.
     fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {

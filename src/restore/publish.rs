@@ -223,6 +223,141 @@ impl Temps {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{PhonePath, odd};
+    use proptest::prelude::*;
+
+    /// The folders of one restore, each beside a file it may write: on the phone or its SD card.
+    fn restore_folders() -> impl Strategy<Value = Vec<String>> {
+        let place = (any::<bool>(), odd::path()).prop_map(|(card, rel)| {
+            let root = if card {
+                "/storage/1A2B-3C4D"
+            } else {
+                "/sdcard"
+            };
+            // A restore never writes to a name with one of these.
+            let rel = rel.replace(|c: char| c == '\\' || c.is_control(), "_");
+            let file = PhonePath::new(root, &format!("{root}/{rel}/a.jpg")).unwrap();
+            file.rsplit_once('/').unwrap().0.to_string()
+        });
+        proptest::collection::vec(place, 0..4)
+            .prop_map(|dirs| temp_folders(&dirs.iter().map(String::as_str).collect::<Vec<_>>()))
+    }
+
+    /// Whatever the list held, the folders saved for one phone are all read back, every other
+    /// phone's line stays, and nothing but a restore's own folder is ever named.
+    fn the_list_holds(old: &str, mine: &[String], theirs: &[String]) -> Result<(), TestCaseError> {
+        let before = pending_in(&pending_text(pending_in(old), "THEIRS", theirs));
+        let after = pending_in(&pending_text(before.clone(), "MINE", mine));
+
+        for (_, dir) in &after {
+            let (place, name) = dir.rsplit_once('/').unwrap();
+            prop_assert!(name.starts_with(TEMP) && name.ends_with(".part"));
+            prop_assert!(place.starts_with("/sdcard") || place.starts_with("/storage/"));
+            prop_assert!(place.split('/').all(|part| part != ".."));
+        }
+        let of = |list: &[(String, String)], id: &str| -> Vec<String> {
+            list.iter()
+                .filter(|(i, _)| i == id)
+                .map(|(_, dir)| dir.clone())
+                .collect()
+        };
+        prop_assert_eq!(of(&after, "MINE"), mine);
+        prop_assert_eq!(of(&after, "THEIRS"), theirs);
+        let others = |list: Vec<(String, String)>| -> Vec<(String, String)> {
+            list.into_iter().filter(|(id, _)| id != "MINE").collect()
+        };
+        prop_assert_eq!(others(after), others(before));
+        Ok(())
+    }
+
+    /// What the phone answers to steps that moved (Some(true)), found a file there (Some(false))
+    /// or did nothing, cut short at any place, is never read as more than was done.
+    fn an_answer_is_never_overread(
+        done: &[Option<bool>],
+        first: usize,
+        cut: prop::sample::Index,
+    ) -> Result<(), TestCaseError> {
+        let steps = first..first + done.len();
+        let said: String = steps
+            .clone()
+            .zip(done)
+            .filter_map(|(i, what)| {
+                what.map(|moved| format!("{}:{i}\n", if moved { "OK" } else { "HAD" }))
+            })
+            .collect::<String>()
+            + DONE
+            + "\n";
+        let got = |text: &str| {
+            let mut got = Published::default();
+            published(text, steps.clone(), &mut got);
+            got
+        };
+        let which = |want: bool| -> HashSet<usize> {
+            let all = steps.clone().zip(done);
+            all.filter(|(_, d)| **d == Some(want))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let whole = got(&said);
+        prop_assert_eq!(&whole.moved, &which(true));
+        prop_assert_eq!(&whole.had, &which(false));
+        prop_assert!(whole.unanswered.is_empty());
+
+        let cut = got(&said[..cut.index(said.len())]);
+        // Only the last line break may be missing; with less, nothing is taken as done.
+        prop_assert!(cut == whole || cut.unanswered == steps.clone().collect());
+        prop_assert!(cut == whole || (cut.moved.is_empty() && cut.had.is_empty()));
+        Ok(())
+    }
+
+    /// A line of the list as a damaged or edited one may hold it.
+    fn old_list() -> impl Strategy<Value = String> {
+        let line = prop_oneof![
+            4 => (odd::any_path(), any::<bool>()).prop_map(|(path, ours)| {
+                let name = if ours { ".phone-backup-restore-1-2-0.part" } else { "DCIM" };
+                format!("OTHER\t/sdcard/{path}/{name}")
+            }),
+            1 => any::<String>(),
+        ];
+        proptest::collection::vec(line, 0..5).prop_map(|lines| lines.join("\n"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn a_restores_own_folders_are_all_remembered_and_no_others(
+            old in old_list(),
+            mine in restore_folders(),
+            theirs in restore_folders(),
+            done in proptest::collection::vec(any::<Option<bool>>(), 0..8),
+            first in 0usize..500,
+            cut in any::<prop::sample::Index>(),
+        ) {
+            the_list_holds(&old, &mine, &theirs)?;
+            an_answer_is_never_overread(&done, first, cut)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn a_restores_own_folders_are_all_remembered_and_no_others(
+                old in old_list(),
+                mine in restore_folders(),
+                theirs in restore_folders(),
+                done in proptest::collection::vec(any::<Option<bool>>(), 0..8),
+                first in 0usize..500,
+                cut in any::<prop::sample::Index>(),
+            ) {
+                the_list_holds(&old, &mine, &theirs)?;
+                an_answer_is_never_overread(&done, first, cut)?;
+            }
+        }
+    }
 
     #[test]
     fn the_list_of_phone_folders_keeps_its_name() {

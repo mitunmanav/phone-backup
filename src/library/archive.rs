@@ -872,6 +872,109 @@ fn secs_of(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{odd, same_on_windows};
+    use proptest::prelude::*;
+
+    /// A zip in memory with an empty file, or a folder, at each name as it is given.
+    fn zip_of(names: &[(String, bool)]) -> zip::ZipArchive<io::Cursor<Vec<u8>>> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let plain = zip::write::SimpleFileOptions::default();
+        for (name, folder) in names {
+            // The very same name twice is refused by the zip library already.
+            let _ = if *folder {
+                zip.add_directory(name.as_str(), plain)
+            } else {
+                zip.start_file(name.as_str(), plain)
+            };
+        }
+        zip.finish_into_readable().unwrap()
+    }
+
+    /// What an archive holds is turned down, or lands strictly inside the folder it is opened
+    /// into, with no two files in one place and none where another needs a folder.
+    fn an_accepted_archive_lands_inside(names: &[(String, bool)]) -> Result<(), TestCaseError> {
+        let mut zip = zip_of(names);
+        let Ok(found) = survey(&mut zip) else {
+            return Ok(());
+        };
+        let root = Path::new(if cfg!(windows) { r"C:\b" } else { "/b" });
+        let mut places = Vec::new();
+        for (i, rel) in found.names.iter().enumerate() {
+            let at = root.at(rel);
+            prop_assert_eq!(&std::path::absolute(&at).unwrap(), &at);
+            prop_assert!(at.starts_with(root) && at != root, "{rel:?}");
+            places.push((rel.as_str(), zip.by_index_raw(i).unwrap().is_dir()));
+        }
+        prop_assert_eq!(places.len(), zip.len());
+        for (n, (a, a_folder)) in places.iter().enumerate() {
+            for (m, (b, b_folder)) in places.iter().enumerate().filter(|(m, _)| *m != n) {
+                let same = same_on_windows(a, b);
+                prop_assert!(!same || (*a_folder && *b_folder), "{a:?} {n} and {b:?} {m}");
+                let holds = b
+                    .match_indices('/')
+                    .any(|(at, _)| same_on_windows(&b[..at], a));
+                prop_assert!(!holds || *a_folder, "{a:?} is a file and {b:?} is in it");
+            }
+        }
+        Ok(())
+    }
+
+    /// An archive of files with names this app gives is never turned down, so the rule above
+    /// is not kept by refusing everything.
+    fn a_clean_archive_is_accepted(files: &[String]) -> Result<(), TestCaseError> {
+        let names: Vec<(String, bool)> = files
+            .iter()
+            .enumerate()
+            .map(|(n, name)| (format!("files/{n}/{}", safe_name(name)), false))
+            .filter(|(name, _)| !is_staging(name.rsplit('/').next().unwrap()))
+            .collect();
+        let found = survey(&mut zip_of(&names)).map_err(TestCaseError::fail)?;
+        prop_assert_eq!(found.names.len(), names.len());
+        Ok(())
+    }
+
+    /// Entries of an archive: odd names and folders, with parts shared often enough to clash.
+    fn entries() -> impl Strategy<Value = Vec<(String, bool)>> {
+        let part = prop_oneof![
+            6 => proptest::sample::select(["a", "A", "b", "é", "É", "σ", "Σ", "ς"].as_slice())
+                .prop_map(String::from),
+            1 => odd::name(),
+        ];
+        let name = prop_oneof![
+            6 => proptest::collection::vec(part, 1..4).prop_map(|parts| parts.join("/")),
+            1 => odd::any_path(),
+        ];
+        proptest::collection::vec((name, proptest::bool::weighted(0.2)), 1..6)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn an_archive_opens_strictly_inside_its_folder_or_not_at_all(
+            entries in entries(),
+            files in proptest::collection::vec(odd::name(), 0..4),
+        ) {
+            an_accepted_archive_lands_inside(&entries)?;
+            a_clean_archive_is_accepted(&files)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn an_archive_opens_strictly_inside_its_folder_or_not_at_all(
+                entries in entries(),
+                files in proptest::collection::vec(odd::name(), 0..4),
+            ) {
+                an_accepted_archive_lands_inside(&entries)?;
+                a_clean_archive_is_accepted(&files)?;
+            }
+        }
+    }
     use crate::backup::{REPORT, update_sums, verify};
     use crate::password::{forget, protect, unlock};
     use crate::store::read_text;
