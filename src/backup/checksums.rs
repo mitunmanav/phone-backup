@@ -38,7 +38,11 @@ pub(crate) fn load_names_counted(
     root: &Path,
     list: &str,
 ) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
-    let text = read_or_empty(&list_at(root, list)?)?;
+    Ok(names_in(&read_or_empty(&list_at(root, list)?)?))
+}
+
+/// Reads the text of a list of renamed files, with how many lines could not be read.
+pub(super) fn names_in(text: &str) -> (BTreeMap<BackupRel, String>, usize) {
     let mut map = BTreeMap::new();
     let mut bad = 0;
     for l in text.lines().map(|l| l.trim_end_matches('\r')) {
@@ -51,7 +55,14 @@ pub(crate) fn load_names_counted(
             _ => bad = usize::saturating_add(bad, 1),
         }
     }
-    Ok((map, bad))
+    (map, bad)
+}
+
+/// A list of renamed files as it is saved; [`names_in`] reads it back.
+pub(super) fn names_text(map: &BTreeMap<impl Display + Ord, String>) -> String {
+    map.iter()
+        .map(|(local, remote)| format!("{local}\t{remote}\n"))
+        .collect()
 }
 
 /// The problem note for `bad` lines of the list of renamed files that could not be read, or
@@ -102,10 +113,7 @@ pub(crate) fn save_names(
     list: &str,
     map: &BTreeMap<impl Display + Ord, String>,
 ) -> io::Result<()> {
-    let text: String = map
-        .iter()
-        .map(|(local, remote)| format!("{local}\t{remote}\n"))
-        .collect();
+    let text = names_text(map);
     let path = list_at(root, list)?;
     if read_or_empty(&path).is_ok_and(|old| old == text) {
         return Ok(());
@@ -399,11 +407,14 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
             write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
         }
     }
-    let text: String = sums
-        .iter()
+    write_whole(&path, sums_text(sums).as_bytes())
+}
+
+/// The checksum file as it is saved; [`parse_sums`] reads it back.
+fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
+    sums.iter()
         .map(|(path, sum)| format!("{sum}  {path}\n"))
-        .collect();
-    write_whole(&path, text.as_bytes())
+        .collect()
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while

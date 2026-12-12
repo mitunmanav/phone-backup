@@ -240,6 +240,167 @@ pub(crate) fn unclashed(seen: &mut HashSet<String>, path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::checksums::{names_in, names_text};
+    use crate::disk::{odd, same_on_windows};
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    /// What one phone file is called by a backup run, and what the backup holds after it.
+    struct Ran {
+        paths: BTreeMap<String, String>,
+        list: String,
+        on_disk: BTreeSet<String>,
+    }
+
+    /// One backup of the phone files `rels`, after the run `before`: names them as a listing
+    /// does, and reads and saves the list of renamed files as a backup does.
+    fn next_run(before: &Ran, rels: &BTreeSet<String>) -> Ran {
+        let (renamed, bad) = names_in(&before.list);
+        assert_eq!(bad, 0, "{:?}", before.list);
+        let mut names = Names::new(renamed, before.on_disk.iter().map(String::as_str));
+        for rel in rels {
+            names.hold_folders(&natural("files", rel));
+            names.hold_own(&format!("files/{rel}"));
+        }
+        let paths: BTreeMap<String, String> = rels
+            .iter()
+            .map(|rel| {
+                let own = format!("files/{rel}");
+                let local = names.claim(&format!("/sdcard/{rel}"), &own, &natural("files", rel));
+                (rel.clone(), local)
+            })
+            .collect();
+        let mut on_disk = before.on_disk.clone();
+        on_disk.extend(paths.values().cloned());
+        Ran {
+            paths,
+            list: names_text(&names.renamed()),
+            on_disk,
+        }
+    }
+
+    /// True when `path` is one of the folders of `file`, as Windows reads both.
+    fn is_folder_of(path: &str, file: &str) -> bool {
+        file.match_indices('/')
+            .any(|(at, _)| same_on_windows(&file[..at], path))
+    }
+
+    /// The rules every run keeps: each name is one Windows can create, no two are one file to
+    /// Windows, none is another's folder, and the list gives each file its phone name back.
+    fn check_names(ran: &Ran) -> Result<(), TestCaseError> {
+        let (renamed, _) = names_in(&ran.list);
+        let all: Vec<(&String, &String)> = ran.paths.iter().collect();
+        for (n, (rel, local)) in all.iter().enumerate() {
+            prop_assert!(BackupRel::new(local).is_some(), "{rel:?} went to {local:?}");
+            for part in local.split('/') {
+                prop_assert!(part.encode_utf16().count() <= 255, "{part:?} is too long");
+            }
+            prop_assert!(!local.to_lowercase().ends_with(".pbenc"));
+            for (other_rel, other) in &all[n + 1..] {
+                prop_assert!(
+                    !same_on_windows(local, other)
+                        && !is_folder_of(local, other)
+                        && !is_folder_of(other, local),
+                    "{rel:?} and {other_rel:?} went to {local:?} and {other:?}"
+                );
+            }
+            let real = match renamed.get(local.as_str()) {
+                Some(remote) => remote.clone(),
+                None => local.replacen("files/", "/sdcard/", 1),
+            };
+            prop_assert_eq!(real, format!("/sdcard/{rel}"));
+        }
+        Ok(())
+    }
+
+    /// `path`, or another that could end up in its place: in capitals, in small letters, as
+    /// Windows keeps it, or named as the next one after a clash.
+    fn twin(path: &str, kind: usize) -> String {
+        match kind {
+            0 => path.chars().flat_map(char::to_uppercase).collect(),
+            1 => path.chars().flat_map(char::to_lowercase).collect(),
+            2 => natural("", path).split_off(1),
+            3 => numbered(path, 2),
+            _ => path.to_string(),
+        }
+    }
+
+    /// Files on a phone, some with a twin: a name is a file or a folder, never both.
+    fn phone_files() -> impl Strategy<Value = BTreeSet<String>> {
+        proptest::collection::vec((odd::path(), 0usize..6), 1..6).prop_map(|made| {
+            let rels: BTreeSet<String> = made
+                .iter()
+                .flat_map(|(path, kind)| [path.clone(), twin(path, *kind)])
+                .collect();
+            rels.iter()
+                .filter(|rel| !rels.iter().any(|r| r.starts_with(&format!("{rel}/"))))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The first backup of some of the files, then one of them all, then some, then all again.
+    fn names_hold(rels: &BTreeSet<String>, some: &[bool]) -> Result<(), TestCaseError> {
+        let part: BTreeSet<String> = rels
+            .iter()
+            .zip(some.iter().cycle())
+            .filter(|(_, pick)| **pick)
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        let empty = Ran {
+            paths: BTreeMap::new(),
+            list: String::new(),
+            on_disk: BTreeSet::new(),
+        };
+        let first = next_run(&empty, &part);
+        check_names(&first)?;
+        let all = next_run(&first, rels);
+        check_names(&all)?;
+        for (rel, local) in &first.paths {
+            // Only a folder new on the phone takes a file's path: folders are never numbered.
+            // The app may take two letters for one that Windows tells apart (ß and ẞ), never
+            // the other way round.
+            let (local_folded, folded) = (fold_case(local), |r| fold_case(&natural("files", r)));
+            if !rels.iter().any(|r| is_folder_of(&local_folded, &folded(r))) {
+                prop_assert_eq!(&all.paths[rel], local);
+            }
+        }
+        let fewer = next_run(&all, &part);
+        check_names(&fewer)?;
+        for (rel, local) in &fewer.paths {
+            prop_assert_eq!(&all.paths[rel], local);
+        }
+        let again = next_run(&fewer, rels);
+        prop_assert_eq!(&again.paths, &all.paths);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn every_phone_file_gets_its_own_windows_name_and_keeps_it(
+            rels in phone_files(),
+            some in proptest::collection::vec(any::<bool>(), 1..10),
+        ) {
+            names_hold(&rels, &some)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn every_phone_file_gets_its_own_windows_name_and_keeps_it(
+                rels in phone_files(),
+                some in proptest::collection::vec(any::<bool>(), 1..10),
+            ) {
+                names_hold(&rels, &some)?;
+            }
+        }
+    }
 
     fn names(before: &[(&str, &str)], on_disk: &[&str]) -> Names {
         let before = before

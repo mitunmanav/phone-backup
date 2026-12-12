@@ -49,6 +49,7 @@ Add `--nocapture` after `--` to see what the test prints.
 | Needs the internet | `mod online` inside `mod tests` | `#[ignore = "needs internet"]` |
 | Big files (over 4 GB) | `mod big` inside `mod tests` | `#[ignore = "big files: run with cargo full"]` |
 | Timing run | `mod speed` | `#[ignore = "timing run"]` |
+| Property (a rule tried on made-up inputs) | `proptest!` in the file's `mod tests`, 1,000 cases; the same test in `mod many`, 100,000 | nothing; `#[ignore = "100,000 cases: run with cargo full"]` in `mod many` |
 | Windows only | in the normal `mod tests` | `#[cfg(windows)]`; runs in quick on Windows |
 
 The Windows-only tests today: `library::manage::tests::deletes_only_the_chosen_backup`,
@@ -59,6 +60,31 @@ Windows CI runs them.
 The layout check (`tests/it/layout.rs`, part of medium) fails when a feature has no scenario
 file, an ignored test gives no reason, or a phone test is outside `on_phone`. Its message says
 what to fix.
+
+## Property tests
+
+Seven rules every backup rests on are tried on thousands of made-up inputs each
+([proptest](https://docs.rs/proptest)), because hand-picked examples kept missing names and
+checksums that went wrong:
+
+| Rule | In |
+|---|---|
+| A path accepted from a backup stays inside it and keeps its name on Windows | `src/disk/path.rs` |
+| Every phone file gets its own Windows name and keeps it at the next backup | `src/backup/names.rs` |
+| Saved checksums read back, and no line leads outside the backup | `src/backup/checksums.rs` |
+| A sealed file opens as it was, and not at all with one byte changed or missing | `src/password/crypt.rs` |
+| A restore remembers all its own temporary folders and names no others | `src/restore/publish.rs` |
+| Pruning takes only the oldest versions and changes none it keeps | `src/library/history.rs` |
+| An archive opens strictly inside its folder or not at all | `src/library/archive.rs` |
+
+`src/disk/odd.rs` makes the names: letters that differ only in case, device names, this app's
+own endings, marks Windows refuses. On Windows, two names are one file when Windows' own table
+of capital letters says so.
+
+When one fails, it prints the smallest input that breaks the rule and saves its seed in
+`proptest-regressions/`, which every later run tries first. Commit that file, and also write the
+input as a named test of its own beside the property: a seed means something else once the way
+inputs are made changes.
 
 ## The fake phone
 

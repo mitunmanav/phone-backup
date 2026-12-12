@@ -243,6 +243,78 @@ impl Deref for PhonePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::odd;
+    use proptest::prelude::*;
+
+    /// Any text at all read as a place in a backup: what is accepted lies below the backup,
+    /// part for part as it is written, and is a name Windows keeps as it is.
+    fn accepted_paths_stay_inside(text: &str, n: usize) -> Result<(), TestCaseError> {
+        let Some(rel) = BackupRel::new(text) else {
+            return Ok(());
+        };
+        let root = Path::new(if cfg!(windows) { r"C:\b" } else { "/b" });
+        for rel in [rel.clone(), rel.numbered('-', n), rel.child(&rel)] {
+            let at = root.at(&rel);
+            let below: Vec<String> = at
+                .strip_prefix(root)
+                .unwrap()
+                .components()
+                .map(|part| match part {
+                    std::path::Component::Normal(name) => name.to_str().unwrap().to_string(),
+                    other => panic!("{other:?} in {rel}"),
+                })
+                .collect();
+            prop_assert_eq!(below.join("/"), rel.as_str());
+            prop_assert!(!below.is_empty());
+            // Windows' own reading of the path: it drops trailing dots and spaces, and takes
+            // device names out of the folder.
+            prop_assert_eq!(&std::path::absolute(&at).unwrap(), &at);
+            prop_assert_eq!(BackupRel::new(&rel), Some(rel));
+        }
+        Ok(())
+    }
+
+    /// Any text read as a place on the phone: what is accepted lies below the storage root and
+    /// outside the folders each app keeps to itself.
+    fn accepted_phone_paths_stay_in_storage(text: &str) -> Result<(), TestCaseError> {
+        let remote = format!("/sdcard/{text}");
+        let Ok(path) = PhonePath::new("/sdcard", &remote) else {
+            return Ok(());
+        };
+        let parts: Vec<&str> = path.split('/').skip(2).collect();
+        prop_assert!(!parts.is_empty());
+        prop_assert!(parts.iter().all(|p| !["", ".", ".."].contains(p)));
+        prop_assert!(
+            !(parts[0].eq_ignore_ascii_case("Android")
+                && parts
+                    .get(1)
+                    .is_some_and(|p| ["data", "obb"].contains(&&*p.to_ascii_lowercase())))
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn any_accepted_path_stays_inside_and_keeps_its_name(text in odd::any_path(), n in 0usize..1000) {
+            accepted_paths_stay_inside(&text, n)?;
+            accepted_phone_paths_stay_in_storage(&text)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn any_accepted_path_stays_inside_and_keeps_its_name(text in odd::any_path(), n in 0usize..1000) {
+                accepted_paths_stay_inside(&text, n)?;
+                accepted_phone_paths_stay_in_storage(&text)?;
+            }
+        }
+    }
 
     #[test]
     fn names_windows_takes_for_one_fold_to_one() {
