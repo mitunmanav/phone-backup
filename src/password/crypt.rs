@@ -10,6 +10,17 @@
 //!
 //! Files are read and written a chunk at a time, so videos never sit whole in memory.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use std::io::{self, Read, Write};
@@ -125,7 +136,7 @@ const SIGNED: &[u8] = b"phone-backup signed settings v1";
 /// True when Argon2id settings read from a file are safe to run: within the limits above.
 pub fn sane_settings(m: u32, t: u32, p: u32, salt_len: usize) -> bool {
     (1..=MAX_ARGON_P).contains(&p)
-        && (8 * p..=MAX_ARGON_M).contains(&m)
+        && (p.saturating_mul(8)..=MAX_ARGON_M).contains(&m)
         && (1..=MAX_ARGON_T).contains(&t)
         && salt_len >= MIN_SALT
 }
@@ -255,13 +266,18 @@ fn chunk_nonce(i: u32, last: bool) -> Nonce<Aes256Gcm> {
     Nonce::<Aes256Gcm>::from(n)
 }
 
+/// A chunk said to be longer than its buffer, which never happens.
+fn chunk_too_long() -> io::Error {
+    io::Error::other("a chunk is longer than its buffer")
+}
+
 /// Reads until `buf` is full or the input ends. Returns how much was read.
 fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
+    while let Some(rest) = buf.get_mut(n..).filter(|rest| !rest.is_empty()) {
+        match r.read(rest) {
             Ok(0) => break,
-            Ok(k) => n += k,
+            Ok(k) => n = n.saturating_add(k),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -307,10 +323,13 @@ fn encrypt_with_id(
         };
         let last = m == 0;
         let sealed = cipher
-            .encrypt(&chunk_nonce(i, last), &cur[..n])
+            .encrypt(
+                &chunk_nonce(i, last),
+                cur.get(..n).ok_or_else(chunk_too_long)?,
+            )
             .map_err(|_| io::Error::other("could not seal a chunk"))?;
         w.write_all(&sealed)?;
-        total += n as u64;
+        total = total.saturating_add(n as u64);
         if last {
             return Ok(total);
         }
@@ -326,10 +345,10 @@ fn encrypt_with_id(
 /// wrong or the file was changed or cut short. Returns the number of plain bytes.
 pub fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
     let mut opener = Opener::new(key, r)?;
-    let mut total = 0;
+    let mut total: u64 = 0;
     while opener.open_next()? {
         w.write_all(&opener.open)?;
-        total += opener.open.len() as u64;
+        total = total.saturating_add(opener.open.len() as u64);
     }
     Ok(total)
 }
@@ -355,7 +374,7 @@ pub struct Opener<R: Read> {
 impl<R: Read> Opener<R> {
     /// Reads the head of the sealed stream. Fails when it is not a sealed file.
     pub fn new(key: &Key, mut r: R) -> io::Result<Self> {
-        let mut head = [0; HEAD as usize];
+        let mut head = [0; MAGIC.len() + ID];
         if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
             return Err(damaged());
         }
@@ -395,7 +414,10 @@ impl<R: Read> Opener<R> {
         }
         self.open = Zeroizing::new(
             self.cipher
-                .decrypt(&chunk_nonce(self.i, last), &self.cur[..n])
+                .decrypt(
+                    &chunk_nonce(self.i, last),
+                    self.cur.get(..n).ok_or_else(chunk_too_long)?,
+                )
                 .map_err(|_| damaged())?,
         );
         self.at = 0;
@@ -417,9 +439,12 @@ impl<R: Read> Read for Opener<R> {
                 return Ok(0);
             }
         }
-        let k = buf.len().min(self.open.len() - self.at);
-        buf[..k].copy_from_slice(&self.open[self.at..self.at + k]);
-        self.at += k;
+        let open = self.open.get(self.at..).unwrap_or_default();
+        let k = buf.len().min(open.len());
+        let (from, _) = open.split_at(k);
+        let (to, _) = buf.split_at_mut(k);
+        to.copy_from_slice(from);
+        self.at = self.at.saturating_add(k);
         Ok(k)
     }
 }
@@ -432,7 +457,8 @@ impl<R: Read> std::fmt::Debug for Opener<R> {
 
 /// Seals bytes in memory.
 pub fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(sealed_len(plain.len() as u64) as usize);
+    let size = usize::try_from(sealed_len(plain.len() as u64)).unwrap_or(0);
+    let mut out = Vec::with_capacity(size);
     #[expect(
         clippy::expect_used,
         reason = "sealing into memory has nothing that can fail"
@@ -451,7 +477,8 @@ pub fn decrypt_bytes(key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>>
 /// The size of a sealed file holding `plain` bytes.
 pub fn sealed_len(plain: u64) -> u64 {
     let chunks = plain.div_ceil(CHUNK as u64).max(1);
-    HEAD + plain + chunks * TAG as u64
+    HEAD.saturating_add(plain)
+        .saturating_add(chunks.saturating_mul(TAG as u64))
 }
 
 /// The plain size of a sealed file of `sealed` bytes, without opening it. None when no sealed
@@ -459,7 +486,7 @@ pub fn sealed_len(plain: u64) -> u64 {
 pub fn plain_len(sealed: u64) -> Option<u64> {
     let body = sealed.checked_sub(HEAD)?;
     let chunks = body.div_ceil((CHUNK + TAG) as u64).max(1);
-    let plain = body.checked_sub(chunks * TAG as u64)?;
+    let plain = body.checked_sub(chunks.checked_mul(TAG as u64)?)?;
     (sealed_len(plain) == sealed).then_some(plain)
 }
 
