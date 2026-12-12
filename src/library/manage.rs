@@ -1,8 +1,9 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
-    load_sum_file, load_sums, rel, sha256, sums_lost, unhashed, update_sums,
+    CARD_NAMES, CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT,
+    load_names_counted, load_renamed, load_sum_file, load_sums, rel, save_names, sha256, sums_lost,
+    unhashed, update_sums,
 };
 use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
 use crate::job::{LOCKED, Msg, stopped};
@@ -71,10 +72,11 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 9] = [
+const OWN_FILES: [&str; 10] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
+    CARD_NAMES,
     CHECKSUMS,
     DAMAGED_SUMS,
     LOCK,
@@ -255,6 +257,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         load_renamed(from).map_err(read)?,
         load_renamed(into).map_err(read)?,
     );
+    let cards = |b: &Path| load_names_counted(b, CARD_NAMES).map(|(m, _)| m);
+    let (from_cards, card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
@@ -263,19 +267,24 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     // Copied files get sums, and their real phone names, whichever way the merge ends. Files
     // that kept their name keep their real phone name too; " (2)" copies restore as named.
     let end = |targets: &[PathBuf], kept_names: &[String]| {
-        let mut map = map.clone();
-        for (local, remote) in &from_names {
-            if kept_names.contains(local) {
-                map.entry(local.clone()).or_insert_with(|| remote.clone());
+        let carried = |into_map: &BTreeMap<String, String>, from_map: &BTreeMap<String, String>| {
+            let mut map = into_map.clone();
+            for (local, remote) in from_map {
+                if kept_names.contains(local) {
+                    map.entry(local.clone()).or_insert_with(|| remote.clone());
+                }
             }
-        }
+            map
+        };
         let names = write_whole(
             &into.join(RENAMED),
-            map.iter()
+            carried(&map, &from_names)
+                .iter()
                 .map(|(l, r)| format!("{l}\t{r}\n"))
                 .collect::<String>()
                 .as_bytes(),
-        );
+        )
+        .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
         (names, update_sums(into, &[], targets, report))
     };
     for (n, f) in todo.iter().enumerate() {
@@ -555,6 +564,37 @@ mod tests {
                 .map(String::as_str),
             Some("/sdcard/DCIM/a:b.jpg")
         );
+    }
+
+    #[test]
+    fn a_merge_carries_the_sd_card_names_of_the_files_it_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/a.txt", "phone file"),
+                ("storage_SD/_CON.txt", "card file"),
+                (CARD_NAMES, "storage_SD/_CON.txt\tstorage_SD/CON.txt\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/b.txt", "phone file"),
+                ("storage_SD/_AUX.txt", "its own"),
+                (CARD_NAMES, "storage_SD/_AUX.txt\tstorage_SD/AUX.txt\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join(CARD_NAMES)).unwrap(),
+            "storage_SD/_AUX.txt\tstorage_SD/AUX.txt\nstorage_SD/_CON.txt\tstorage_SD/CON.txt\n"
+        );
+        // The list describes its own backup, so it is never copied over as a file.
+        assert!(!b.join("card-names (2).txt").exists());
     }
 
     #[test]

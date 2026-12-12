@@ -3,8 +3,9 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::not_backed_up;
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums,
-    renamed_damage_note, save_renamed, sha256, unhashed, update_sums,
+    CARD_NAMES, CHECKSUMS, RENAMED, load_names_counted, load_renamed_counted, load_sum_file,
+    load_sums, read_sums, renamed_damage_note, save_names, save_renamed, sha256, unhashed,
+    update_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -19,13 +20,13 @@ use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size};
-use crate::words::size;
+use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Serial numbers that more than one phone gives. File transfer mode has no other way to tell
@@ -133,9 +134,11 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     if held {
         tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
-    // Both lists are rewritten by this run; one that cannot be read must not be replaced.
+    // These lists are rewritten by this run; one that cannot be read must not be replaced.
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (cards_before, cards_bad) =
+        load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
     let stale = stale_staging_note(&remove_stale_staging(&root));
@@ -146,22 +149,37 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+    // SD cards have no path on the phone that MTP tells, so their renamed files go in a list of
+    // their own, which keeps their names the same from run to run.
+    let mut cards = Names::new(cards_before, saved.iter().map(String::as_str));
 
     let mut w = Walked::default();
     let walked = walk(
-        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
+        &device,
+        &root,
+        pick,
+        &disk,
+        exact,
+        &rec,
+        (&mut names, &mut cards),
+        &mut w,
+        report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
     let mut problems: Vec<String> = damaged
         .into_iter()
         .chain(renamed_damage_note(renamed_bad))
+        .chain(card_names_damage_note(cards_bad))
         .chain(stale)
         .collect();
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
         ));
+    }
+    if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {
+        problems.push(card_names_lost(&e));
     }
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
@@ -376,16 +394,10 @@ async fn walk(
     disk: &Disk,
     exact: bool,
     rec: &Recorder,
-    names: &mut Names,
+    (names, cards): (&mut Names, &mut Names),
     w: &mut Walked,
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
-    // SD cards have no path on the phone that MTP tells, so their renamed files cannot be put
-    // in renamed.txt; their names are still kept the same from run to run.
-    let mut cards = Names::new(
-        BTreeMap::new(),
-        disk.plain_rels(root).iter().map(String::as_str),
-    );
     let mut seen = HashSet::new();
     let storages = device.storages().await.map_err(|e| {
         if lost(&e) {
@@ -440,7 +452,7 @@ async fn walk(
             // Sorted, so the same file gets the same " (2)" name on every run.
             objects.sort_by(|a, b| a.filename.cmp(&b.filename));
             hold_listed_folders(
-                if n == main { names } else { &mut cards },
+                if n == main { &mut *names } else { &mut *cards },
                 &top,
                 &rel,
                 objects
@@ -572,6 +584,28 @@ fn broken_name(on_phone: &str) -> Option<String> {
     on_phone
         .contains(['\n', '\r'])
         .then(|| not_backed_up(on_phone))
+}
+
+/// The problem note for `bad` lines of the list of SD card names that could not be read, or None.
+fn card_names_damage_note(bad: usize) -> Option<String> {
+    (bad > 0).then(|| {
+        format!(
+            "{} of the list of SD card names could not be read and {} left out, so {} may be copied again under a new name.",
+            match bad {
+                1 => "1 line".to_string(),
+                n => format!("{} lines", count(n)),
+            },
+            if bad == 1 { "was" } else { "were" },
+            if bad == 1 { "the file it named" } else { "the files they named" },
+        )
+    })
+}
+
+/// The problem note when the list of SD card names could not be saved.
+fn card_names_lost(e: &io::Error) -> String {
+    format!(
+        "The list of SD card names could not be saved ({e}), so the SD card files whose names had to change may be copied again under a new name next time."
+    )
 }
 
 /// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
@@ -1144,6 +1178,67 @@ mod tests {
 
         assert_eq!(file, "files/Docs/a_b (2)");
         assert_eq!(inside, "files/Docs/a_b/x.txt");
+    }
+
+    /// One run's naming of `CON.txt` on an SD card, the way a backup reads and saves the card
+    /// list, with `on_disk` the files the backup holds before it.
+    fn name_card_file(root: &Path, on_disk: &[&str]) -> String {
+        let (before, bad) = load_names_counted(root, CARD_NAMES).unwrap();
+        assert_eq!(bad, 0);
+        let mut cards = Names::new(before, on_disk.iter().copied());
+        let own = "storage_SD/Docs/CON.txt";
+        let local = cards.claim(own, own, &natural("storage_SD", "Docs/CON.txt"));
+        save_names(root, CARD_NAMES, &cards.renamed()).unwrap();
+        local
+    }
+
+    #[test]
+    fn a_renamed_sd_card_file_keeps_its_name_from_run_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let first = name_card_file(dir.path(), &[]);
+        let second = name_card_file(dir.path(), &[&first]);
+        let third = name_card_file(dir.path(), &[&first]);
+
+        assert_eq!(first, "storage_SD/Docs/_CON.txt");
+        assert_eq!(
+            (second.as_str(), third.as_str()),
+            (first.as_str(), first.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(CARD_NAMES)).unwrap(),
+            "storage_SD/Docs/_CON.txt\tstorage_SD/Docs/CON.txt\n"
+        );
+        // Restore puts phone files back from the other list; the card's never goes in it.
+        assert!(!dir.path().join(RENAMED).exists());
+    }
+
+    #[test]
+    fn a_card_without_renamed_files_writes_no_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cards = Names::new(Default::default(), []);
+        let own = "storage_SD/Docs/plain.txt";
+        cards.claim(own, own, &natural("storage_SD", "Docs/plain.txt"));
+
+        save_names(dir.path(), CARD_NAMES, &cards.renamed()).unwrap();
+
+        assert!(!dir.path().join(CARD_NAMES).exists());
+    }
+
+    #[test]
+    fn card_list_notes_say_what_happens_to_the_files() {
+        assert_eq!(card_names_damage_note(0), None);
+        assert_eq!(
+            card_names_damage_note(1).as_deref(),
+            Some(
+                "1 line of the list of SD card names could not be read and was left out, so the file it named may be copied again under a new name."
+            )
+        );
+        assert!(
+            card_names_damage_note(3)
+                .unwrap()
+                .starts_with("3 lines of the list")
+        );
     }
 
     #[test]

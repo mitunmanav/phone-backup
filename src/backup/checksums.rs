@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 /// Lists files whose name was changed to be legal on Windows: "files/Docs/_CON.txt<TAB>/sdcard/Docs/CON.txt".
 pub const RENAMED: &str = "renamed.txt";
 
+/// The same for files on an SD card or USB drive read over File transfer, whose path on the phone
+/// is not known: "storage_SD/Docs/_CON.txt<TAB>storage_SD/Docs/CON.txt". It only keeps their
+/// names the same from run to run; restore never reads it.
+pub const CARD_NAMES: &str = "card-names.txt";
+
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
 /// the list could not be read. A backup without one has none renamed.
 pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -22,7 +27,15 @@ pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
 /// [`load_renamed`], with how many lines could not be read: blank lines aside, those that are
 /// not a path inside the backup, a tab and a phone path.
 pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, String>, usize)> {
-    let text = read_or_empty(&root.join(RENAMED))?;
+    load_names_counted(root, RENAMED)
+}
+
+/// A list of renamed files, [`RENAMED`] or [`CARD_NAMES`], with how many lines could not be read.
+pub(crate) fn load_names_counted(
+    root: &Path,
+    list: &str,
+) -> io::Result<(BTreeMap<String, String>, usize)> {
+    let text = read_or_empty(&root.join(list))?;
     let mut map = BTreeMap::new();
     let mut bad = 0;
     for l in text.lines().map(|l| l.trim_end_matches('\r')) {
@@ -73,11 +86,21 @@ pub(crate) fn inside(path: &str) -> bool {
 /// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
 /// put the real names back.
 pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
+    save_names(root, RENAMED, map)
+}
+
+/// Saves a list of renamed files, [`RENAMED`] or [`CARD_NAMES`], whole when it changed. An empty
+/// list that was never written is not written either.
+pub(crate) fn save_names(
+    root: &Path,
+    list: &str,
+    map: &BTreeMap<String, String>,
+) -> io::Result<()> {
     let text: String = map
         .iter()
         .map(|(local, remote)| format!("{local}\t{remote}\n"))
         .collect();
-    let path = root.join(RENAMED);
+    let path = root.join(list);
     if read_or_empty(&path).is_ok_and(|old| old == text) {
         return Ok(());
     }
