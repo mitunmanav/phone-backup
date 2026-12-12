@@ -111,9 +111,9 @@ pub(crate) fn contacts_html(contacts: &[Person]) -> String {
 
 pub(crate) const CALL_HEAD: [&str; 5] = ["Date", "Number", "Name", "Type", "Duration"];
 
-pub(crate) fn call_rows(calls: &[Vec<String>]) -> impl Iterator<Item = Vec<String>> {
-    calls.iter().map(|c| {
-        let kind = match c[4].as_str() {
+pub(crate) fn call_rows(calls: &[[String; 5]]) -> impl Iterator<Item = Vec<String>> {
+    calls.iter().map(|[number, name, date, duration, kind]| {
+        let kind = match kind.as_str() {
             "1" => "Incoming",
             "2" => "Outgoing",
             "3" => "Missed",
@@ -122,22 +122,22 @@ pub(crate) fn call_rows(calls: &[Vec<String>]) -> impl Iterator<Item = Vec<Strin
             "6" => "Blocked",
             other => other,
         };
-        let secs: u64 = c[3].parse().unwrap_or(0);
+        let secs: u64 = duration.parse().unwrap_or(0);
         vec![
-            when(&c[2]),
-            c[0].clone(),
-            c[1].clone(),
+            when(date),
+            number.clone(),
+            name.clone(),
             kind.to_string(),
             format!("{}:{:02}", secs / 60, secs % 60),
         ]
     })
 }
 
-pub(crate) fn calls_csv(calls: &[Vec<String>]) -> String {
+pub(crate) fn calls_csv(calls: &[[String; 5]]) -> String {
     csv(&CALL_HEAD, call_rows(calls))
 }
 
-pub(crate) fn calls_html(calls: &[Vec<String>]) -> String {
+pub(crate) fn calls_html(calls: &[[String; 5]]) -> String {
     page("Call history", &table(&CALL_HEAD, call_rows(calls)))
 }
 

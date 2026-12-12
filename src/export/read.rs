@@ -147,11 +147,11 @@ pub(crate) fn picture_messages(
     let (saved, listed) = crate::backup::saved_attachments(root, version);
 
     // Parts and addresses by message, so each message finds its own at once.
-    let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut parts_of: HashMap<&str, Vec<&[String; 5]>> = HashMap::new();
     for p in &part_rows {
         parts_of.entry(p[1].as_str()).or_default().push(p);
     }
-    let mut people_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut people_of: HashMap<&str, Vec<&[String; 3]>> = HashMap::new();
     for a in &address_rows {
         if !a[1].is_empty() && a[1] != "insert-address-token" {
             people_of.entry(a[0].as_str()).or_default().push(a);

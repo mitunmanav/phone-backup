@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// mms.txt as its three lists: messages (_id, date, msg_box, sub), parts (_id, mid, ct, cl,
 /// text; _id is "" in backups from before it was saved) and addresses (msg_id, address, type).
-pub(crate) type MmsTables = (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<String>>);
+pub(crate) type MmsTables = (Vec<[String; 4]>, Vec<[String; 5]>, Vec<[String; 3]>);
 
 /// mms.txt cut where the parts list starts. A subject can hold a line "Parts:" too, so the cut
 /// is at the first "Parts:" line that the parts list follows: its first row, the phone's "No
@@ -34,13 +34,13 @@ pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
     let (parts, addresses) = rest.rsplit_once("\nAddresses:\n")?;
     let mut part_rows = rows(parts.trim_end(), &["_id", "mid", "ct", "cl", "text"]);
     if part_rows.is_empty() {
-        part_rows = rows(parts.trim_end(), &["mid", "ct", "cl", "text"]);
-        part_rows
-            .iter_mut()
-            .for_each(|p| p.insert(0, String::new()));
+        part_rows = rows(parts.trim_end(), &["mid", "ct", "cl", "text"])
+            .into_iter()
+            .map(|[mid, ct, cl, text]| [String::new(), mid, ct, cl, text])
+            .collect();
     }
     // One query for each message, each numbering its rows from 0.
-    let address_rows: Vec<Vec<String>> = queries(addresses)
+    let address_rows: Vec<[String; 3]> = queries(addresses)
         .into_iter()
         .flat_map(|q| rows(q, &["msg_id", "address", "type"]))
         .collect();
@@ -55,8 +55,23 @@ pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
 /// with keys a, b gives ["1", "x, y"]. The last value may run over several lines. NULL is "".
 /// Rows are numbered 0, 1, 2...: a message whose text has a line like "Row: 1 a=..." in it is
 /// still one message, not a second, made-up one. The phone writes each row after the text of
-/// the one before, so when two lines could start the same row, the later one does.
-pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
+/// the one before, so when two lines could start the same row, the later one does. Each row
+/// holds exactly one value per key, so reading a column that is not there does not compile:
+///
+/// ```compile_fail
+/// for [number, name, date] in phone_backup::export::rows("", &["number", "name"]) {}
+/// ```
+pub fn rows<const N: usize>(text: &str, keys: &[&str; N]) -> Vec<[String; N]> {
+    records(text, keys)
+        .into_iter()
+        .filter_map(|row| row.try_into().ok())
+        .collect()
+}
+
+/// [`rows`] for keys known only when the program runs, such as a data file's. Each row holds
+/// one value per key, but nothing checks it at compile time, so only code that pairs each value
+/// with its key uses this; code that reads a column by its place uses [`rows`].
+pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     let Some(first) = keys.first() else {
         return Vec::new();
     };
@@ -175,10 +190,8 @@ pub type Person = (String, Vec<(&'static str, String)>);
 /// Contacts from contacts.txt.
 pub fn people(text: &str) -> Vec<Person> {
     let mut by_id: BTreeMap<u64, Person> = BTreeMap::new();
-    for row in rows(text, &["contact_id", "mimetype", "display_name", "data1"]) {
-        let [id, mime, name, value] = &row[..] else {
-            continue;
-        };
+    for [id, mime, name, value] in rows(text, &["contact_id", "mimetype", "display_name", "data1"])
+    {
         let kind = match mime.as_str() {
             "vnd.android.cursor.item/phone_v2" => "TEL",
             "vnd.android.cursor.item/email_v2" => "EMAIL",
@@ -232,10 +245,10 @@ pub(crate) fn names(contacts: &[Person]) -> BTreeMap<String, String> {
 }
 
 /// Calls from call_log.txt: number, name (from contacts if the phone gave none), date, duration, type.
-pub(crate) fn calls(text: &str, names: &BTreeMap<String, String>) -> Vec<Vec<String>> {
+pub(crate) fn calls(text: &str, names: &BTreeMap<String, String>) -> Vec<[String; 5]> {
     let mut calls = rows(text, &["number", "name", "date", "duration", "type"]);
-    for c in calls.iter_mut().filter(|c| c[1].is_empty()) {
-        c[1] = names.get(&number_key(&c[0])).cloned().unwrap_or_default();
+    for [number, name, ..] in calls.iter_mut().filter(|[_, name, ..]| name.is_empty()) {
+        *name = names.get(&number_key(number)).cloned().unwrap_or_default();
     }
     calls
 }
@@ -257,16 +270,13 @@ pub(crate) type Message = (i64, String, String, bool, String);
 pub(crate) fn messages(text: &str, names: &BTreeMap<String, String>) -> Vec<Message> {
     rows(text, &["address", "date", "type", "body"])
         .into_iter()
-        .map(|r| {
-            let name = names.get(&number_key(&r[0])).cloned().unwrap_or_default();
+        .map(|[address, date, kind, body]| {
+            let name = names
+                .get(&number_key(&address))
+                .cloned()
+                .unwrap_or_default();
             // type 1 is received; 2 sent, 3 draft, 4 outbox, 5 failed, 6 queued are all from the owner.
-            (
-                r[1].parse().unwrap_or(0),
-                r[0].clone(),
-                name,
-                r[2] != "1",
-                r[3].clone(),
-            )
+            (date.parse().unwrap_or(0), address, name, kind != "1", body)
         })
         .collect()
 }

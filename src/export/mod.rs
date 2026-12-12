@@ -15,7 +15,7 @@ pub use text::{Person, people, rows};
 pub(crate) use calendar::duration_ms;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
-pub(crate) use text::{EVENT_KEYS, mms_tables, number_key};
+pub(crate) use text::{EVENT_KEYS, mms_tables, number_key, records};
 
 use crate::job::{JobError, Msg};
 use crate::words::files;

@@ -2,7 +2,7 @@
 //! and which of them a phone already has. Nothing here talks to a phone.
 
 use crate::backup::{SavedFile, saved_attachments};
-use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, rows};
+use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
 use crate::store::{plain_path, read_text, stored};
@@ -54,12 +54,12 @@ pub(super) fn saved_items(
     // the text of a run that wrote a JSON is that JSON's own rows.
     let mut json_unused = false;
     let mut items = |keys: &[&str]| -> Vec<Value> {
-        let text_rows_now = rows(&text, keys);
+        let text_rows_now = records(&text, keys);
         let json_name = data_file(kind).replace(".txt", ".json");
         let json = read(&json_name);
         if let Some(Some(json)) = &json
             && let Ok(items) = serde_json::from_str::<Vec<Value>>(json)
-            && rows(&text_rows(&items, keys), keys) == text_rows_now
+            && records(&text_rows(&items, keys), keys) == text_rows_now
         {
             return items;
         }
@@ -240,11 +240,11 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
         return Vec::new();
     };
     // Each message's parts and people at once, not a scan of every row per message.
-    let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut parts_of: HashMap<&str, Vec<&[String; 5]>> = HashMap::new();
     for p in &parts {
         parts_of.entry(p[1].as_str()).or_default().push(p);
     }
-    let mut people_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut people_of: HashMap<&str, Vec<&[String; 3]>> = HashMap::new();
     for a in &addresses {
         people_of.entry(a[0].as_str()).or_default().push(a);
     }

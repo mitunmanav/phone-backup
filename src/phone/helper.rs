@@ -846,8 +846,8 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             plain: 0,
         };
     };
-    let old_rows = crate::export::rows(&old, keys);
-    let helper_rows = crate::export::rows(&text_rows(&items, keys), keys);
+    let old_rows = crate::export::records(&old, keys);
+    let helper_rows = crate::export::records(&text_rows(&items, keys), keys);
     // A message or call that came in while the backup ran is newer than all `old` gave.
     let date_at = keys.iter().position(|k| *k == "date");
     let date = |row: &Vec<String>| date_at.and_then(|i| row.get(i)?.parse::<i64>().ok());
