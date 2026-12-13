@@ -53,7 +53,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
 | Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |
 | Saving and opening a backup as one zip | `src/library/archive.rs`, the look over its entries before opening in `src/library/survey.rs` |
-| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs` |
+| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs`, `src/password/recovery.rs` |
 | Turning a password on or off for files already saved | `src/password/protect.rs` |
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
 | Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`) |
