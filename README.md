@@ -91,7 +91,7 @@ The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both
 
 Work after 1.0 is split into small groups. The plan for every group is in [docs/plans](docs/plans/README.md). How to build, test and check a change is in [AGENTS.md](AGENTS.md).
 
-Not planned: scheduled or cloud backups, app private data (Android blocks it without root), and anything that needs an account. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
+Not planned: scheduled or cloud backups, app private data (Android blocks it without root), moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this), and anything that needs an account. Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
 
 ## Help and contributing
 
