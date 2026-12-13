@@ -115,6 +115,60 @@ pub(crate) fn local(ms: i64) -> Option<Parts> {
     utc(ms)
 }
 
+/// The moment of the clock time `local` (written as if it were UTC), with `offset_at` giving
+/// this computer's offset from UTC in minutes at a moment. The offset is the one at the moment
+/// itself: the one at `local` read as UTC can be the other side of a clock change, an hour off.
+pub(crate) fn utc_of_local(local: i64, offset_at: impl Fn(i64) -> Option<i16>) -> Option<i64> {
+    let near = local.checked_sub(i64::from(offset_at(local)?).checked_mul(60)?)?;
+    local.checked_sub(i64::from(offset_at(near)?).checked_mul(60)?)
+}
+
+#[cfg(windows)]
+pub(crate) fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
+    use mtp_rs::mtp::{DateTime, UtcOffset};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    let ticks = u64::try_from(
+        utc_seconds
+            .checked_add(11_644_473_600)?
+            .checked_mul(10_000_000)?,
+    )
+    .ok()?;
+    let file_time = FILETIME {
+        dwLowDateTime: u32::try_from(ticks & u64::from(u32::MAX)).ok()?,
+        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
+    };
+    // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
+    let local = unsafe {
+        let mut utc = std::mem::zeroed();
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0 {
+            return None;
+        }
+        let mut local = utc;
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+        local
+    };
+    let local_as_utc = DateTime::new(
+        local.wYear,
+        u8::try_from(local.wMonth).ok()?,
+        u8::try_from(local.wDay).ok()?,
+        u8::try_from(local.wHour).ok()?,
+        u8::try_from(local.wMinute).ok()?,
+        u8::try_from(local.wSecond).ok()?,
+    )?
+    .to_unix_seconds_with_fallback(UtcOffset::UTC)?;
+    let offset_seconds = local_as_utc.checked_sub(utc_seconds)?;
+    i16::try_from(offset_seconds / 60).ok()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

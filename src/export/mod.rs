@@ -18,7 +18,7 @@ mod format;
 mod photos;
 mod read;
 mod text;
-mod time;
+pub(crate) mod time;
 
 pub use read::{Book, Said, Thread, book_as_of};
 pub use text::{Person, people, rows};
