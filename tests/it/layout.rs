@@ -1566,11 +1566,12 @@ fn a_question_about_sealing_is_found_but_not_in_tests() {
     assert_eq!(sealed_questions("src/a.rs", &text), ["src/a.rs:app"]);
 }
 
-/// The bullets under `## Rules` in `text` that name, in backticks, none of `checks`.
-fn rules_without_a_check(text: &str, checks: &[String]) -> Vec<String> {
-    text.lines()
-        .skip_while(|l| l.trim() != "## Rules")
-        .skip(1)
+/// The bullets under `## Rules` in `text` that name, in backticks, none of `checks`; None when
+/// `text` has no `## Rules` section.
+fn rules_without_a_check(text: &str, checks: &[String]) -> Option<Vec<String>> {
+    let mut lines = text.lines().skip_while(|l| l.trim() != "## Rules");
+    lines.next()?;
+    let rules = lines
         .take_while(|l| !l.starts_with("## "))
         .filter_map(|l| l.strip_prefix("- "))
         .filter(|rule| {
@@ -1581,7 +1582,8 @@ fn rules_without_a_check(text: &str, checks: &[String]) -> Vec<String> {
                 .any(|name| checks.iter().any(|c| c == name))
         })
         .map(String::from)
-        .collect()
+        .collect();
+    Some(rules)
 }
 
 #[test]
@@ -1610,11 +1612,8 @@ fn every_rule_in_agents_md_names_the_check_that_enforces_it() {
             Some(name.trim_matches('"').to_string())
         }));
     }
-    assert!(
-        agents.contains("## Rules\n"),
-        "AGENTS.md has no `## Rules` section"
-    );
-    let unchecked = rules_without_a_check(&agents, &checks);
+    let unchecked =
+        rules_without_a_check(&agents, &checks).expect("AGENTS.md has no `## Rules` section");
     assert!(
         unchecked.is_empty(),
         "AGENTS.md rules {unchecked:?} name no check. Name the test or workflow step that enforces each, in backticks, or remove the rule."
@@ -1626,5 +1625,12 @@ fn a_rule_naming_no_check_is_found() {
     let text = "# A\n- `a` outside the rules\n## Rules\n- Do x: `a`.\n- Do y: `b`, `c`.\n- Do z.\n## Later\n- `z`\n";
     let checks = ["a".to_string(), "c".to_string()];
 
-    assert_eq!(rules_without_a_check(text, &checks), ["Do z."]);
+    let z = Some(vec!["Do z.".to_string()]);
+    assert_eq!(rules_without_a_check(text, &checks), z);
+    // Windows CI checks files out with \r\n line endings.
+    assert_eq!(
+        rules_without_a_check(&text.replace('\n', "\r\n"), &checks),
+        z
+    );
+    assert_eq!(rules_without_a_check("# A\n- Do z.\n", &checks), None);
 }
