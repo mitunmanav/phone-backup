@@ -1059,5 +1059,67 @@ mod tests {
                 ["/sdcard/E2E/free/-dash.txt", "/sdcard/E2E/free/edited.txt"]
             );
         }
+
+        /// Checklist steps 43 and 44: hundreds of files with long names are deleted in lines the
+        /// phone accepts, and one changed on the phone after the check stays, as the result says.
+        /// A phone without sha256sum deletes nothing and says why.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn free_up_space_sends_long_lists_and_keeps_a_file_changed_after_the_check() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let dir = tempfile::tempdir().unwrap();
+            let free = dir.path().join("files").join("E2E").join("free-long");
+            fs::create_dir_all(&free).unwrap();
+            let long = "a fairly long name ".repeat(5);
+            for i in 0..300 {
+                fs::write(
+                    free.join(format!("{i:03} {}.txt", long.trim_end())),
+                    "same\n",
+                )
+                .unwrap();
+            }
+            fs::write(free.join("edited.txt"), "same\n").unwrap();
+            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free-long"]);
+            let pushed = phone::adb()
+                .args(["-s", &serial, "push"])
+                .arg(&free)
+                .arg("/sdcard/E2E/")
+                .output()
+                .unwrap();
+            assert!(pushed.status.success(), "{pushed:?}");
+            let chosen: HashSet<PathBuf> = restore::backup_files(dir.path(), None)
+                .unwrap()
+                .into_iter()
+                .map(|(p, ..)| p)
+                .collect();
+            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
+            backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
+            let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
+            let device = phone::AdbDevice::new(&serial);
+            let on_phone =
+                || phone::shell_each(&serial, "find", &["/sdcard/E2E/free-long", "-type", "f"]);
+            if !device.can_hash() {
+                let e = match_on_phone(&device, dir.path(), &wanted).unwrap_err();
+                let left = on_phone();
+                phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free-long"]);
+                assert_eq!(e, NO_CHECKSUMS);
+                assert_eq!(left.lines().count(), 301, "{left}");
+                return;
+            }
+            let (matched, left) = match_on_phone(&device, dir.path(), &wanted).unwrap();
+            assert_eq!((matched.len(), left), (301, 0));
+            phone::shell(&serial, "echo more >> /sdcard/E2E/free-long/edited.txt");
+
+            let msg = delete_from_phone(&device, dir.path(), &matched).unwrap();
+
+            let left = on_phone();
+            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free-long"]);
+            assert!(msg.starts_with("Deleted 300 files"), "{msg}");
+            assert!(
+                msg.contains("1 file stayed on the phone because it changed there"),
+                "{msg}"
+            );
+            assert_eq!(left.trim(), "/sdcard/E2E/free-long/edited.txt");
+        }
     }
 }
