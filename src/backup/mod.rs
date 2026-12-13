@@ -18,6 +18,7 @@
 mod adb;
 mod checksums;
 mod data;
+mod listing;
 mod local;
 mod mtp;
 mod names;
@@ -45,8 +46,9 @@ pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use {
-    adb::{fuzz_apps, fuzz_listing},
+    adb::fuzz_apps,
     checksums::{fuzz_renamed, fuzz_sums},
+    listing::fuzz_listing,
 };
 
 use crate::disk::Bytes;

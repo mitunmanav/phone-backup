@@ -3,7 +3,7 @@
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
-use crate::backup::adb::parse_stat;
+use crate::backup::listing::parse_stat;
 use crate::backup::local::{pulling, system_time};
 use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
