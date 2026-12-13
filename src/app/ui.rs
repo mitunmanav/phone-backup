@@ -4,6 +4,7 @@ mod device;
 mod docs;
 mod picker;
 mod read_page;
+mod recovery_key;
 mod restore_tab;
 mod settings;
 mod shell;
