@@ -51,3 +51,7 @@ What each level runs and where each kind of test goes: [TESTING.md](TESTING.md).
 - A release raises the version first: `Check the version`.
 - Dependencies have no known security advisory: `Check dependencies for advisories`.
 
+## Pushing back
+
+When a request looks wrong, risky or against these rules, say so with the reason and suggest a
+better way. Don't agree just to agree. The owner decides.
