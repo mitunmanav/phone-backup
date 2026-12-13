@@ -1082,5 +1082,111 @@ mod tests {
             assert_eq!(left.matches("Row:").count(), 1, "{said}\n{left}");
             assert!(!left.contains("phonebackup-pending"), "{left}");
         }
+
+        /// A backup holding only the calendar event `row` (a line of `content query`), in `dir`.
+        fn calendar_backup(dir: &Path, row: &str) {
+            let data = dir.join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("calendar.txt"), format!("Row: 0 {row}\n")).unwrap();
+        }
+
+        /// How many events titled `title` the phone's calendar holds.
+        fn events_titled(device: &AdbDevice, title: &str) -> usize {
+            device
+                .shell(&format!(
+                    "content query --uri content://com.android.calendar/events --projection _id --where \"title='{title}'\""
+                ))
+                .unwrap()
+                .matches("Row:")
+                .count()
+        }
+
+        const CALENDAR: [bool; 4] = [false, false, true, false];
+
+        /// Checklist step 28.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_calendar_event_with_no_end_is_added_once() {
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let stamp = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let title = format!("E2E no end {stamp}");
+            let dir = tempfile::tempdir().unwrap();
+            calendar_backup(
+                dir.path(),
+                &format!(
+                    "title={title}, dtstart={stamp}, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL"
+                ),
+            );
+            let phone = (&device as &dyn Device, "E2E phone");
+
+            let (first, _) =
+                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+            let (second, failed) =
+                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+
+            assert!(first.contains("added 1 of 1"), "{first}");
+            assert_eq!(
+                (second.matches("added 0 of 1").count(), failed),
+                (1, 0),
+                "{second}"
+            );
+            assert_eq!(events_titled(&device, &title), 1);
+        }
+
+        /// Turns the phone's calendar back on when dropped, even when the test fails.
+        struct CalendarOn<'a>(&'a AdbDevice);
+
+        impl Drop for CalendarOn<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.shell("pm enable com.android.providers.calendar");
+                // The calendar answers again only once it has started.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        }
+
+        /// Checklist step 29: with Calendar Storage turned off, the calendar is left out and
+        /// nothing is added; turned on again, a restore adds the event once.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_turned_off_calendar_is_left_out_then_added_once() {
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let stamp = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let title = format!("E2E off {stamp}");
+            let dir = tempfile::tempdir().unwrap();
+            calendar_backup(
+                dir.path(),
+                &format!(
+                    "title={title}, dtstart={stamp}, dtend={}, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL",
+                    stamp + 3_600_000
+                ),
+            );
+            let phone = (&device as &dyn Device, "E2E phone");
+            let on = CalendarOn(&device);
+            device
+                .shell("pm disable-user --user 0 com.android.providers.calendar")
+                .unwrap();
+
+            let (off, _) =
+                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+            drop(on);
+            let (first, _) =
+                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+            let (second, _) =
+                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+
+            assert!(
+                off.contains("Calendar:") && off.contains("left out"),
+                "{off}"
+            );
+            assert!(first.contains("added 1 of 1"), "{first}");
+            assert!(second.contains("added 0 of 1"), "{second}");
+            assert_eq!(events_titled(&device, &title), 1);
+        }
     }
 }
