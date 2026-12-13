@@ -1,8 +1,8 @@
 # Safety fixes: engineering specification
 
 Status: implementation in progress; NOT release approved.
-Baseline: b56c2277c1155f9603040a0044c0e18132cf7033 (v1.0.4).
-Scope: preserve native Windows UI, plain-folder format and existing Android support. Built on the `version-2` branch; nothing merges into `main` or is released until the release gate below passes.
+Baseline: b56c2277c1155f9603040a0044c0e18132cf7033 (v1.0.4, the release this work started from).
+Scope: preserve native Windows UI, plain-folder format and existing Android support. Nothing merges into `main` or is released until the release gate below passes.
 
 ## Invariants
 - A failed copy must not replace a verified copy; cancellation leaves recoverable state.

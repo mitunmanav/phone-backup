@@ -24,7 +24,7 @@ next release. A feature group bumps the minor version (1.1.0, 1.2.0, ...).
 
 | # | Group | Branch | Depends on | Size |
 |---|---|---|---|---|
-| 00 | [Safety fixes](00-safety-fixes.md) | `version-2` | none | Medium |
+| 00 | [Safety fixes](00-safety-fixes.md) | — | none | Medium |
 | 01 | [Personal data restore](01-personal-data-restore.md) | `plan/01-personal-data-restore` | none | Large |
 | 02 | [Complete phone move](02-complete-phone-move.md) | `plan/02-complete-phone-move` | 01 | Medium |
 | 03 | [Backup history](03-backup-history.md) | `plan/03-backup-history` | none | Medium |
@@ -42,7 +42,7 @@ next release. A feature group bumps the minor version (1.1.0, 1.2.0, ...).
 | 15 | [Accessibility and languages](15-accessibility-and-languages.md) | `plan/15-accessibility-and-languages` | none | Medium |
 | 16 | [Mac and Linux](16-mac-and-linux.md) | `plan/16-mac-and-linux` | 14 for signing | Large |
 
-All work in progress is gathered on the `version-2` branch; see [../VERSION-2.md](../VERSION-2.md).
+How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 
 Suggested working order: **00 → 01 → 02 → 03 → 04 → 07 → 05 → 06 → 09 → 08 → 10 → 11 → 12 →
 15 → 14 → 13 → 16.** 01 and 02 close the biggest gap against every paid suite. 03 must

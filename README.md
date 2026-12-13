@@ -89,7 +89,7 @@ The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both
 
 ## Roadmap
 
-Work after 1.0 is split into small groups. The `version-2` branch gathers the work in progress; what it holds and how far each part is are in [docs/VERSION-2.md](docs/VERSION-2.md). The plan for every group is in [docs/plans](docs/plans/README.md).
+Work after 1.0 is split into small groups. The plan for every group is in [docs/plans](docs/plans/README.md). How to build, test and check a change is in [AGENTS.md](AGENTS.md).
 
 Not planned: scheduled or cloud backups, app private data (Android blocks it without root), and anything that needs an account. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
 
