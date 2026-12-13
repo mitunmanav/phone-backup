@@ -17,8 +17,8 @@ next release. A feature group bumps the minor version (1.1.0, 1.2.0, ...).
 - **Small steps inside a group.** Each plan ends with numbered steps. Each step is one
   commit that builds, passes `cargo fmt`, `cargo clippy -D warnings` and `cargo test`, and
   leaves the app usable.
-- **Respect PLAN.md.** Nothing here overrides its "Out of scope" and "Never" lists. Where a
-  group touches one of those lines it says so.
+- **Respect the Not planned list.** Nothing here overrides the "Not planned" and "Never" lists in
+  [README](../../README.md#roadmap). Where a group touches one of those lines it says so.
 
 ## Order and dependencies
 
@@ -56,13 +56,13 @@ in parallel without touching the same files much.
 
 | From the catalog | Why not |
 |---|---|
-| Scheduled and automatic backups | PLAN.md: out of scope for a PC app; would need a resident phone app. |
+| Scheduled and automatic backups | Out of scope for a PC app; would need a resident phone app. |
 | Cloud destinations (Drive, Dropbox, WebDAV, SFTP) | Breaks "no cloud"; users can point the backup folder at a synced or network drive. |
-| App private data | Android blocks it without root (PLAN.md: out of scope). |
-| WhatsApp between Android and iPhone | WhatsApp has its own official transfer (PLAN.md: out of scope). |
+| App private data | Android blocks it without root. |
+| WhatsApp between Android and iPhone | WhatsApp has its own official transfer. |
 | Phone-to-phone without a PC | Every phone maker already ships this; ours is a PC app. |
 | Live link: notifications, clipboard, calls, remote camera, find phone | A different product (Phone Link, KDE Connect, AirDroid). scrcpy already covers screen control. |
 | Deleted-data recovery | Needs root to work and over-promises without it. |
 | Screen-lock or FRP removal, fake GPS, password readers | Never: clashes with the trust promise. |
 | Media downloader, storage-saver recompression | Legal risk; we keep originals. |
-| Reminder pop-ups, accounts, telemetry, ads | Never (PLAN.md). |
+| Reminder pop-ups, accounts, telemetry, ads | Never (README's Not planned list). |

@@ -7,8 +7,8 @@
 Every paid suite ships a signed installer; Phone Backup ships an unsigned exe and the
 README has to explain Windows' "More info → Run anyway" warning. For an app that asks
 people to plug in their phone with all their messages on it, that first screen costs
-trust. PLAN.md's *Trust* group lists "signed releases and an installer, where free
-options allow", and *Comfort* lists "a plain list of what the app never does".
+trust. The 1.0 plan's *Trust* group listed "signed releases and an installer, where free
+options allow", and *Comfort* listed "a plain list of what the app never does".
 
 ## Features in this group
 

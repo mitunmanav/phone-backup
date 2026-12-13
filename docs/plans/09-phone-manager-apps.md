@@ -6,7 +6,7 @@
 
 Dr.Fone, MobiKin, AnyDroid, Syncios, AirDroid and MyPhoneExplorer list apps and install,
 uninstall or export them from the PC; Titanium Backup, Neo Backup and Swift Backup also
-freeze apps. PLAN.md's *Phone manager* includes "list, install, save, uninstall or turn
+freeze apps. The 1.0 plan's *Phone manager* included "list, install, save, uninstall or turn
 off apps". Phone Backup already lists packages, pulls APKs and installs split APKs, so
 this is mostly a screen on top of existing code.
 

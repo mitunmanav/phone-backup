@@ -5,9 +5,9 @@
 ## Why
 
 MobileTrans, Dr.Fone, Coolmuster, MobiKin and Syncios ship in many languages; most of
-the world's Android users do not read English first. PLAN.md's *Comfort* group lists
+the world's Android users do not read English first. The 1.0 plan's *Comfort* group listed
 keyboard shortcuts, screen-reader labels, large text and dropping a backup folder on the
-window, and its ideas list "other languages". None of the competitors talk about
+window, and its ideas listed "other languages". None of the competitors talk about
 accessibility, so doing it well is a way to stand out.
 
 ## Features in this group

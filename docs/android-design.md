@@ -173,7 +173,7 @@ Only the user's own files and public formats:
 
 ## 9. Build order
 
-The order is in [PLAN.md](PLAN.md). Each step gets its own branch and pull request.
+The order of the work after 1.0 is in [plans/README.md](plans/README.md).
 
 ## 10. Testing
 

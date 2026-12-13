@@ -8,7 +8,7 @@ Apeaksoft, Smart Switch, HiSuite, Swift Backup, Neo Backup, Seedvault, SMS Backu
 Restore and WhatsApp all offer password-protected backups. Phone Backup tells users
 "Backups are not encrypted, so keep them on a drive only you use", which is honest but
 leaves a stolen laptop or a shared family PC exposed: messages and contacts are plain
-text. PLAN.md lists this under *Comfort* with AES-256-GCM and Argon2id.
+text. The 1.0 plan listed this under *Comfort* with AES-256-GCM and Argon2id.
 
 Compression is the second half: Neo Backup (zstd), Titanium and SMS Backup & Restore
 (zip) offer it. Photos and videos are already compressed, so the value is in a **single

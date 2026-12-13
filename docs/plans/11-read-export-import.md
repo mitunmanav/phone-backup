@@ -8,8 +8,8 @@ Phone Backup already reads messages, contacts, calls and calendar in the app and
 CSV, HTML, text, vCard and `.ics`, which is more than MobileTrans does. The gaps are
 smaller but visible: Dr.Fone, AnyDroid, Syncios and Google Photos let you browse photos in
 the app; nobody searches across backups well; and no tool imports other apps' exports so
-a user who used SMS Backup & Restore or Google Takeout can bring that history in. PLAN.md
-lists "a photo gallery", "search across backups" and "importing public export formats" as
+a user who used SMS Backup & Restore or Google Takeout can bring that history in. The 1.0 plan
+listed "a photo gallery", "search across backups" and "importing public export formats" as
 ideas.
 
 ## Features in this group

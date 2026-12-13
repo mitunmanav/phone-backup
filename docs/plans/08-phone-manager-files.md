@@ -7,7 +7,7 @@
 Dr.Fone Phone Manager, MobiKin, AnyDroid, Syncios, MyPhoneExplorer, AirDroid, Droid
 Transfer and OpenMTP/MacDroid all let the user browse the phone and copy files both ways.
 Windows Explorer can do this over MTP, but it is slow, hangs on big folders, cannot copy
-from the phone with progress you trust, and shows nothing over Wi-Fi. PLAN.md lists
+from the phone with progress you trust, and shows nothing over Wi-Fi. The 1.0 plan listed
 *Phone manager* after 1.0. Phone Backup already has the hard parts: adb and MTP
 listing, long-path handling, name-clash rules, Wi-Fi connection and a picker with
 thumbnails.
