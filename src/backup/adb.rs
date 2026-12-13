@@ -2214,6 +2214,12 @@ mod tests {
         /// The files under files/E2E that the backup's report lists as copied by its latest run,
         /// with `/` between folders.
         fn copied_in_e2e(root: &Path) -> Vec<String> {
+            copied_under(root, "E2E")
+        }
+
+        /// The files under files/`top` that the backup's report lists as copied by its latest
+        /// run, with `/` between folders.
+        fn copied_under(root: &Path, top: &str) -> Vec<String> {
             let report = fs::read_to_string(root.join(REPORT)).unwrap();
             let Some((_, list)) = report.split_once("\nCopied (") else {
                 return Vec::new();
@@ -2222,7 +2228,7 @@ mod tests {
                 .skip(1)
                 .take_while(|l| !l.trim().is_empty())
                 .map(|l| l.replace('\\', "/"))
-                .filter(|l| l.starts_with("files/E2E/"))
+                .filter(|l| l.starts_with(&format!("files/{top}/")))
                 .collect()
         }
 
@@ -2723,6 +2729,434 @@ mod tests {
             let r = adb_backup(&phone(), "E2E", dest, pick, &stop_when_saving);
             assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
             assert_eq!(fs::read_to_string(&sms).unwrap(), before);
+        }
+
+        /// A top folder of the phone's storage for one test: made empty at the start, and
+        /// removed when the test ends, passed or failed, so the other tests never see it.
+        struct Scratch(String);
+
+        impl Scratch {
+            fn new(name: &str) -> Scratch {
+                let path = format!("/sdcard/{name}");
+                shell(
+                    &serial(),
+                    &format!("rm -rf {p}; mkdir -p {p}", p = sh_quote(&path)),
+                );
+                Scratch(path)
+            }
+
+            /// Writes `body` and a line end to the file `name` inside the folder.
+            fn put(&self, name: &str, body: &str) {
+                let path = format!("{}/{name}", self.0);
+                let dir = path.rsplit_once('/').unwrap().0;
+                shell(
+                    &serial(),
+                    &format!(
+                        "mkdir -p {} && echo {} > {}",
+                        sh_quote(dir),
+                        sh_quote(body),
+                        sh_quote(&path)
+                    ),
+                );
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                shell(&serial(), &format!("rm -rf {}", sh_quote(&self.0)));
+            }
+        }
+
+        /// Only the files of the phone's top folder `top`.
+        fn only(top: &str) -> Pick {
+            Pick {
+                apps: false,
+                data: false,
+                folders: [top.to_string()].into(),
+                ..Pick::default()
+            }
+        }
+
+        /// Every file and folder under `dir`, at any depth.
+        fn everything_in(dir: &Path) -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            let mut todo = vec![dir.to_path_buf()];
+            while let Some(dir) = todo.pop() {
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    if entry.file_type().unwrap().is_dir() {
+                        todo.push(entry.path());
+                    }
+                    out.push(entry.path());
+                }
+            }
+            out
+        }
+
+        /// The one backup folder in `dest`.
+        fn only_folder(dest: &Path) -> PathBuf {
+            let folders: Vec<PathBuf> = fs::read_dir(dest)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            assert_eq!(folders.len(), 1, "{folders:?}");
+            folders[0].clone()
+        }
+
+        /// Checklist step 5.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_finished_backup_leaves_no_part_files() {
+            let tmp = tempfile::tempdir().unwrap();
+
+            let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E"), &quiet).unwrap();
+
+            assert!(
+                done.errors.is_empty() && done.copied > 0,
+                "{:?}",
+                done.errors
+            );
+            let left: Vec<PathBuf> = everything_in(tmp.path())
+                .into_iter()
+                .filter(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy();
+                    name.contains(".part") || name.contains(".pulling")
+                })
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+
+        /// Checklist step 6. Needs the same emulator on USB (PB_E2E_SERIAL) and on TCP
+        /// (`adb connect 127.0.0.1:5555`), which is how a phone on Wi-Fi is reached.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn usb_and_wifi_backups_go_into_one_folder() {
+            let dir = Scratch::new("E2E-both");
+            dir.put("a.txt", "a");
+            let tmp = tempfile::tempdir().unwrap();
+
+            let usb = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-both"), &quiet).unwrap();
+            let wifi = adb_backup(
+                &AdbDevice::new("127.0.0.1:5555"),
+                "E2E",
+                tmp.path(),
+                only("E2E-both"),
+                &quiet,
+            )
+            .unwrap();
+
+            assert_eq!(wifi.root, usb.root);
+            assert_eq!(only_folder(tmp.path()), usb.root);
+            let id = fs::read_to_string(usb.root.join(PHONE_ID)).unwrap();
+            assert!(
+                id.lines().count() == 1
+                    && !id.trim().is_empty()
+                    && id.trim().chars().all(|c| c.is_ascii_alphanumeric()),
+                "{id:?}"
+            );
+        }
+
+        /// Checklist step 7: Android 11 and later keep `Android/data` and `Android/obb` shut to
+        /// the shell. A backup of the `Android` folder still counts as whole and saves what the
+        /// phone lets it read.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn folders_android_keeps_shut_leave_a_backup_whole() {
+            let dir = Scratch::new("Android/media/E2E-step7");
+            dir.put("a.txt", "a");
+            let tmp = tempfile::tempdir().unwrap();
+
+            let done = adb_backup(&phone(), "E2E", tmp.path(), only("Android"), &quiet).unwrap();
+
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert!(done.problems.is_empty(), "{:?}", done.problems);
+            let saved = done.root.join("files/Android/media/E2E-step7/a.txt");
+            assert_eq!(fs::read_to_string(saved).unwrap(), "a\n");
+        }
+
+        /// Checklist step 19.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_name_with_a_line_break_is_named_and_the_rest_saved() {
+            let dir = Scratch::new("E2E-break");
+            dir.put("ok.txt", "ok");
+            shell(
+                &serial(),
+                "f=$(printf '/sdcard/E2E-break/two\\nlines.txt'); echo x > \"$f\"",
+            );
+            let tmp = tempfile::tempdir().unwrap();
+
+            let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-break"), &quiet).unwrap();
+
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert_eq!(done.problems.len(), 1, "{:?}", done.problems);
+            assert!(
+                done.problems[0].contains(
+                    "E2E-break/two⏎lines.txt was not backed up because its name has a line break"
+                ),
+                "{:?}",
+                done.problems
+            );
+            let folder = done.root.join("files/E2E-break");
+            assert_eq!(fs::read_to_string(folder.join("ok.txt")).unwrap(), "ok\n");
+            assert_eq!(everything_in(&folder), [folder.join("ok.txt")]);
+        }
+
+        /// Checklist step 69: photos sent from WhatsApp and photos in the phone's trash are saved;
+        /// thumbnails and caches are not.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn sent_and_trashed_photos_are_kept_and_caches_left_out() {
+            let dir = Scratch::new("E2E-keep");
+            let sent = "WhatsApp/Media/WhatsApp Images/Sent/IMG-s.jpg";
+            let trashed = ".trashed-1700000000-IMG.jpg";
+            for name in [sent, trashed, ".thumbnails/t.jpg", ".cache/c.bin"] {
+                dir.put(name, "x");
+            }
+            let tmp = tempfile::tempdir().unwrap();
+
+            let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-keep"), &quiet).unwrap();
+
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            let folder = done.root.join("files/E2E-keep");
+            assert!(folder.join(sent).exists() && folder.join(trashed).exists());
+            assert!(!folder.join(".thumbnails").exists() && !folder.join(".cache").exists());
+        }
+
+        /// Checklist step 96: Stop leaves a checksum for every file it copied.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn stop_keeps_the_checksums_of_what_was_copied() {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = {
+                let cancel = Cancel::new();
+                let _job = cancel.enter();
+                let seen = std::cell::Cell::new(0);
+                let stop_after_first_folder = |m: Msg| {
+                    if matches!(m, Msg::Progress { .. }) {
+                        seen.set(seen.get() + 1);
+                        if seen.get() == 2 {
+                            cancel.stop();
+                        }
+                    }
+                };
+                adb_backup(
+                    &phone(),
+                    "E2E",
+                    tmp.path(),
+                    only("E2E"),
+                    &stop_after_first_folder,
+                )
+            };
+            assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
+            let root = only_folder(tmp.path());
+            let held = everything_in(&root.join("files"))
+                .iter()
+                .filter(|p| p.is_file())
+                .count();
+            assert!(held > 0);
+
+            let msg = verify(&root, &quiet).unwrap();
+
+            assert!(msg.starts_with("All "), "{msg}");
+        }
+
+        /// Checklist step 97.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_usb_backup_saves_the_phones_id_once() {
+            let serial = serial();
+            let dir = Scratch::new("E2E-id");
+            dir.put("a.txt", "a");
+            shell(&serial, &format!("rm -f /sdcard/{}", tag::ON_PHONE));
+            let tmp = tempfile::tempdir().unwrap();
+
+            let first = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-id"), &quiet).unwrap();
+            let again = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-id"), &quiet).unwrap();
+
+            assert!(
+                first.notes.iter().any(|n| n == tag::SAVED_ON_PHONE),
+                "{:?}",
+                first.notes
+            );
+            let on_phone = shell(&serial, tag::READ);
+            assert!(on_phone.contains("__pb_tag=1"), "{on_phone}");
+            assert!(first.root.join(PHONE_TAG).exists());
+            assert_eq!(again.root, first.root);
+            assert!(
+                !again
+                    .notes
+                    .iter()
+                    .any(|n| n == tag::SAVED_ON_PHONE || n == tag::NOT_ON_PHONE),
+                "{:?}",
+                again.notes
+            );
+        }
+
+        /// Checklist step 99: after a factory reset the phone has lost its ID file; restoring
+        /// its backup puts it back, so its backups go on in the same folder.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_restore_puts_the_id_back_and_backups_go_on_in_its_folder() {
+            let serial = serial();
+            let dir = Scratch::new("E2E-reset");
+            dir.put("a.txt", "a");
+            let tmp = tempfile::tempdir().unwrap();
+            let first = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-reset"), &quiet).unwrap();
+            let id = shell(&serial, tag::READ);
+            assert!(id.contains("__pb_tag=1"), "{id}");
+            shell(
+                &serial,
+                &format!("rm -f /sdcard/{} /sdcard/E2E-reset/a.txt", tag::ON_PHONE),
+            );
+            let files_only = Pick {
+                apps: false,
+                ..Pick::default()
+            };
+
+            let (said, failed) = restore_version(
+                &phone(),
+                "E2E",
+                &first.root,
+                files_only,
+                None,
+                None,
+                false,
+                &quiet,
+            )
+            .unwrap();
+            let again = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-reset"), &quiet).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.contains(tag::ID_PUT_BACK), "{said}");
+            assert_eq!(shell(&serial, tag::READ), id);
+            assert_eq!(again.root, first.root);
+        }
+
+        /// Checklist step 67: a file changed in place, with the same size and time, is copied
+        /// only when Check file contents is on.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn check_file_contents_finds_a_file_changed_in_place() {
+            let serial = serial();
+            let dir = Scratch::new("E2E-contents");
+            dir.put("a.txt", "c2");
+            dir.put("b.txt", "same");
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = only("E2E-contents");
+            let first = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
+            shell(
+                &serial,
+                "cd /sdcard/E2E-contents && touch -r a.txt ref && echo X2 > a.txt && touch -r ref a.txt && rm ref",
+            );
+
+            let off = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
+            let on = Pick {
+                check_contents: true,
+                ..pick
+            };
+            let on = adb_backup(&phone(), "E2E", tmp.path(), on, &quiet).unwrap();
+
+            assert_eq!(
+                copied_under(&off.root, "E2E-contents"),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                copied_under(&on.root, "E2E-contents"),
+                ["files/E2E-contents/a.txt"]
+            );
+            let path = "files/E2E-contents/a.txt";
+            assert_eq!(fs::read_to_string(first.root.join(path)).unwrap(), "X2\n");
+            let runs = runs(&first.root);
+            let old = file_as_of(&first.root, Some(&runs[0].name), path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read_to_string(old).unwrap(), "c2\n");
+        }
+
+        /// Checklist step 15: a backup started while adb's server is still starting waits for
+        /// it. Plugs the emulator back in over TCP afterwards, for the tests that use it.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_backup_waits_for_adb_to_start() {
+            let serial = serial();
+            let dir = Scratch::new("E2E-adb");
+            dir.put("a.txt", "a");
+            let tmp = tempfile::tempdir().unwrap();
+            let _ = adb().arg("kill-server").output();
+
+            let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-adb"), &quiet);
+
+            let _ = adb().args(["-s", &serial, "wait-for-device"]).output();
+            let _ = adb().args(["connect", "127.0.0.1:5555"]).output();
+            let done = done.unwrap();
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert!(done.root.join("files/E2E-adb/a.txt").exists());
+        }
+
+        /// Checklist step 94: a text that arrives while the backup saves messages is not saved
+        /// half, and the next backup has it. `adb emu` sends the text, so on a real phone it
+        /// checks nothing.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_text_arriving_during_the_backup_is_saved_next_time() {
+            let serial = serial();
+            // A real phone cannot be sent a text from here.
+            if !serial.starts_with("emulator-") {
+                return;
+            }
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let text = format!("E2E during {secs}");
+            let tmp = tempfile::tempdir().unwrap();
+            let pick = Pick {
+                files: false,
+                apps: false,
+                data: true,
+                ..Pick::default()
+            };
+            let sent = std::cell::Cell::new(false);
+            let send_while_saving = |m: Msg| {
+                if !sent.get() && matches!(&m, Msg::Status(s) if s.starts_with("Saving contacts")) {
+                    sent.set(true);
+                    let _ = adb()
+                        .args(["-s", &serial, "emu", "sms", "send", "5550123", &text])
+                        .output();
+                }
+            };
+
+            let first = adb_backup(
+                &phone(),
+                "E2E",
+                tmp.path(),
+                pick.clone(),
+                &send_while_saving,
+            )
+            .unwrap();
+            let query = format!(
+                "content query --uri content://sms --projection _id --where \"body='{text}'\""
+            );
+            for _ in 0..30 {
+                if shell(&serial, &query).contains("Row:") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let next = adb_backup(&phone(), "E2E", tmp.path(), pick, &quiet).unwrap();
+
+            assert!(sent.get());
+            let report = fs::read_to_string(first.root.join(REPORT)).unwrap();
+            assert!(
+                !report
+                    .lines()
+                    .any(|l| l.contains("Messages:") && l.contains("basic details")),
+                "{report}"
+            );
+            let sms = fs::read_to_string(next.root.join("data").join("sms.txt")).unwrap();
+            assert!(sms.contains(&text), "{sms}");
         }
     }
 }
