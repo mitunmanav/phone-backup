@@ -122,10 +122,13 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 17. [manual] Pair over Wi-Fi with the QR code. Look for: the phone appears and backs up.
 18. [manual] Lock the phone before the sizes are read. Look for: the app says why the sizes could not be
     read.
-19. [auto: `a_name_with_a_line_break_is_named_and_the_rest_saved`] Make a file whose name has a line break:
+19. [manual] Make a file whose name has a line break:
     `adb shell 'f=$(printf "/sdcard/E2E/two\nlines.txt"); touch "$f"'`, then back up. Look
     for: the result names `/sdcard/E2E/two⏎lines.txt` as not backed up because of the line
-    break, no copy error names a part of it, and every other file is saved.
+    break, no copy error names a part of it, and every other file is saved. `cargo phone`
+    checks this too (`a_name_with_a_line_break_is_named_and_the_rest_saved`), but the emulator run
+    leaves it out: on Android 6 the backup does not find such a name and tries to copy part of
+    it, and Android 14 will not make one.
 20. [manual] Update an app that comes in several pieces (split installers) on the phone, back it up,
     and unplug the phone while its pieces are being copied. Back up again with the phone
     plugged in, then restore that app to a phone without it. Look for: after the unplugged run
@@ -271,12 +274,15 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 
 ## File checks (version 2, batch 11)
 
-67. [auto: `check_file_contents_finds_a_file_changed_in_place`, `every_setting_survives_a_save_and_load`] Back up the seeded phone, then change one file in place without changing its size or date:
+67. [manual] Back up the seeded phone, then change one file in place without changing its size or date:
     `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
     (it turns `c2` into `X2`). Back up again with Check file
     contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
     copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
     off again and close and reopen the app: the setting stays off.
+    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`; the
+    emulator run leaves it out, as there the plain backup also copied files that did not change,
+    for a reason not yet found.
 68. [manual] Do step 67 again in File transfer mode (USB debugging off). Look for: with Check file
     contents on, the backup takes about as long as reading every file, copies only the changed
     file, and the history gets no copies of unchanged files.
