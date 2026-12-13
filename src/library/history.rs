@@ -8,10 +8,9 @@ use crate::disk::{
     BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
     no_link_below, rename_patiently, walk, write_whole,
 };
-use crate::job::{Msg, stopped};
 use crate::password::{Scope, crypt, key_of, lock_of};
 use crate::store::{plain_path, protects, stored};
-use crate::words::{count, files};
+use crate::words::count;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1109,102 +1108,6 @@ fn added_line(path: &BackupRel, size: u64) -> serde_json::Value {
     serde_json::json!({ "added": { "path": path.as_str(), "size": size } })
 }
 
-/// What re-hashing the copies kept in history found.
-#[derive(Debug, Default, PartialEq)]
-pub struct HistoryCheck {
-    /// Copies checked against a recorded sum.
-    pub checked: usize,
-    /// Copies that are there but have no recorded sum, so nothing proves they are unchanged.
-    pub no_sum: usize,
-    /// Problems in words, one line per version that has any.
-    pub lines: Vec<String>,
-}
-
-/// Re-hashes every replaced copy kept in history. A copy with no recorded sum (from a run that
-/// crashed before saving its record) is only checked to be there, and counted as not checked:
-/// a fresh hash cannot prove its old content. A copy reached through a link or junction is not
-/// read: it could be anywhere on this computer.
-pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
-    let mut found = HistoryCheck::default();
-    let runs = match try_runs(root) {
-        Ok(runs) => runs,
-        Err(e) => {
-            found.lines.push(e);
-            return found;
-        }
-    };
-    let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
-    let mut done = 0;
-    for run in &runs {
-        if run.damaged {
-            found.lines.push(format!(
-                "Version {}: its record ({HISTORY}/{}/{RUN}) is damaged, so its list of older copies was made again from the files in its folder, without their checksums.",
-                run.title(),
-                run.name
-            ));
-        }
-        let Some(dir) = run_dir(root, &run.name) else {
-            continue;
-        };
-        let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
-        for r in &run.replaced {
-            if stopped() {
-                return found;
-            }
-            report(Msg::Progress {
-                done,
-                total,
-                now: format!("{HISTORY}/{}/{}", run.name, r.path),
-            });
-            done += 1;
-            let at = dir.at(&r.path);
-            if !no_link_below(root, &at) {
-                unread.push(r.path.as_str());
-                continue;
-            }
-            match &r.sum {
-                Some(want) => match sha256(&at) {
-                    Err(_) => missing.push(r.path.as_str()),
-                    Ok(s) => {
-                        found.checked += 1;
-                        if s != *want {
-                            changed.push(r.path.as_str());
-                        }
-                    }
-                },
-                None if !at.is_file() => missing.push(r.path.as_str()),
-                None => found.no_sum += 1,
-            }
-        }
-        for (list, what) in [
-            (&changed, "changed"),
-            (&missing, "missing"),
-            (&unread, "could not be read"),
-        ] {
-            if !list.is_empty() {
-                found.lines.push(format!(
-                    "Version {}: {} {what}, for example {}.",
-                    run.title(),
-                    files(list.len()),
-                    list.iter().take(3).copied().collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
-        if run.bad_paths > 0 {
-            found.lines.push(format!(
-                "Version {}: its record lists {} that would lead outside the backup, so {} left out.",
-                run.title(),
-                match run.bad_paths {
-                    1 => "1 file".to_string(),
-                    n => format!("{} files", count(n)),
-                },
-                if run.bad_paths == 1 { "it was" } else { "they were" }
-            ));
-        }
-    }
-    found
-}
-
 /// The local date and time as a folder name: "2026-11-10_143205".
 #[cfg(windows)]
 fn stamp_now() -> String {
@@ -1256,6 +1159,7 @@ mod tests {
     use super::*;
     use crate::backup::{keep_data, update_sums};
     use crate::disk::{After, cut_off};
+    use crate::library::{HistoryCheck, verify_history};
     use crate::password::{forget, key, set_password};
     use crate::store::read_text;
     use proptest::prelude::*;
