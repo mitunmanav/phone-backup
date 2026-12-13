@@ -105,8 +105,9 @@ jobs:
           api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: ${{ matrix.arch }}
-          # For the test that restores photos to an SD card.
-          sdcard-path-or-size: 100M
+          # For the tests that restore to an SD card. A restore leaves 200 MB free, so the card
+          # must be bigger than that.
+          sdcard-path-or-size: 512M
           script: |
             adb -s emulator-5554 wait-for-device
             for try in 1 2 3; do adb -s emulator-5554 wait-for-device; adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh; adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh | tee seed.txt; grep -q '^Seeded:' seed.txt && break; echo "Seeding was cut short; trying again."; sleep 20; done; grep -q '^Seeded:' seed.txt
