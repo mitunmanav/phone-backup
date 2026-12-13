@@ -6,7 +6,7 @@ defined in `.cargo/config.toml`.
 | Command | Runs | Needs | When |
 |---|---|---|---|
 | `cargo quick` | unit tests inside `src/` (library and window program) | nothing; seconds | after every change |
-| `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone, well under a minute | before every commit |
+| `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone; about 40 seconds on a Windows PC after a change | before every commit |
 | `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::` and `speed::` | internet for the `online` tests | before a release |
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand; Release runs them on emulators too and publishes nothing if one fails |
 | `cargo speed` | timing runs, printed | best with `--release` | when a change may be slow |
@@ -50,12 +50,7 @@ Add `--nocapture` after `--` to see what the test prints.
 | Big files (over 4 GB) | `mod big` inside `mod tests` | `#[ignore = "big files: run with cargo full"]` |
 | Timing run | `mod speed` | `#[ignore = "timing run"]` |
 | Property (a rule tried on made-up inputs) | `proptest!` in the file's `mod tests`, 1,000 cases; the same test in `mod many`, 100,000 | nothing; `#[ignore = "100,000 cases: run with cargo full"]` in `mod many` |
-| Windows only | in the normal `mod tests` | `#[cfg(windows)]`; runs in quick on Windows |
-
-The Windows-only tests today: `library::manage::tests::deletes_only_the_chosen_backup`,
-`disk::tests::reads_free_space`, `phone::setup::tests::installs_adb_only_when_the_download_is_whole`,
-`backup::checksums::tests::a_junction_inside_the_backup_is_not_followed_by_verify`.
-Windows CI runs them.
+| Windows only | in the normal `mod tests` | `#[cfg(windows)]`; runs in quick on Windows, and in Windows CI |
 
 The layout check (`tests/it/layout.rs`, part of medium) fails when a feature has no scenario
 file, an ignored test gives no reason, or a phone test is outside `on_phone`. Its message says

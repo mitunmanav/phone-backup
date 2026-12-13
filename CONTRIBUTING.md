@@ -2,6 +2,8 @@
 
 Bug reports and focused improvements are welcome. Open an issue before starting a large change so its scope can be discussed.
 
+The commands, where the checks are and the rules they enforce are in [AGENTS.md](AGENTS.md).
+
 ## Development setup
 
 Build and run checks on Windows with the stable Rust toolchain installed through [rustup](https://rustup.rs/).
