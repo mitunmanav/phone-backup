@@ -30,8 +30,8 @@ jobs:
           # Nothing here pushes, so the token is not left on disk for build scripts to read.
           persist-credentials: false
 
-      # A tag can be moved to other code; a full commit SHA cannot. Dependabot still proposes
-      # bumps for this form; copy them by hand.
+      # A tag can be moved to other code; a full commit SHA cannot. Dependabot proposes its bumps
+      # in this form too.
       - name: Check that every action is pinned to a commit
         shell: bash
         run: |
@@ -244,8 +244,10 @@ jobs:
       - name: Build every fuzz target
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
 
-  # Every commit is the owner's own: authored by them, with no co-author or tool line. Checks
-  # the commits this push or pull request adds; main's older history is left as it is.
+  # Every commit is the owner's own: authored by them, with no co-author or tool line, or
+  # Dependabot's, changing nothing but dependency versions. Checks the commits this push or pull
+  # request adds; main's older history is left as it is. Branch names follow the branch system
+  # in CONTRIBUTING.md.
   commits:
     name: Commit authors
     runs-on: ubuntu-latest
@@ -255,6 +257,16 @@ jobs:
           persist-credentials: false
           # The whole history, so the commits before this push can be found.
           fetch-depth: 0
+
+      - name: Test the commit and branch checks
+        run: bash .github/check-scripts-test.sh
+
+      # On push only: a pull request from someone else's copy of the repo may use any name.
+      - name: Check the branch name
+        if: github.event_name == 'push'
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: bash .github/check-branch.sh "$BRANCH"
 
       - name: Check each new commit's author and message
         env:
@@ -273,20 +285,7 @@ jobs:
             # A new branch, or a push that replaced history: everything not on main.
             range="origin/main..$AFTER"
           fi
-          bad=0
-          for c in $(git rev-list "$range"); do
-            author="$(git log -1 --format='%an <%ae>' "$c")"
-            if [ "$author" != "$OWNER" ]; then
-              echo "::error::Commit $c is by $author, not $OWNER."
-              bad=1
-            fi
-            if git log -1 --format=%B "$c" | grep -iqE '^co-authored-by:|noreply@anthropic\.com|generated (with|by) .*claude'; then
-              echo "::error::Commit $c names a co-author or a tool in its message."
-              bad=1
-            fi
-          done
-          echo "Checked $(git rev-list --count "$range") commits in $range."
-          exit "$bad"
+          bash .github/check-commits.sh "$range"
 
   # Fails when a crate in Cargo.lock has a published security advisory (RustSec database). An
   # exception goes in .cargo/audit.toml, with the reason beside it.

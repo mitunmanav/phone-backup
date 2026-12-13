@@ -23,7 +23,7 @@ What each level runs and where each kind of test goes: [TESTING.md](TESTING.md).
 - `tests/it/layout.rs`: the layout and test rules, part of `cargo medium`.
 - `clippy.toml` and `clippy/backup-paths/`: lints, run by `cargo clippy` and by CI.
 - `.github/workflows/ci.yml`: on every push to any branch, Windows and Linux tests, commit
-  authors, line coverage, fuzz targets built, the Store package and Microsoft's app check.
+  authors and branch names, line coverage, fuzz targets built, the Store package and Microsoft's app check.
 - `.github/workflows/phone.yml`: the phone tests on Android 6 and 14 emulators.
 - `.github/workflows/release.yml`: `main` is the released app; a merge there that changes the
   app publishes it, only after every check passes again.
@@ -42,10 +42,12 @@ What each level runs and where each kind of test goes: [TESTING.md](TESTING.md).
 - Tests do not wait on a timer: `tests_do_not_wait_on_a_timer`.
 - A test that needs a phone sits in `on_phone` and is named in the checklist: `phone_tests_sit_in_on_phone`, `every_phone_test_waits_for_a_phone_and_has_a_checklist_step`.
 - Each checklist step is marked auto or manual: `every_checklist_step_is_marked_auto_or_manual`.
-- Commits are by the owner and name no co-author or tool: `Check each new commit's author and message`.
+- Commits are by the owner and name no co-author or tool; Dependabot's only change dependency versions: `Check each new commit's author and message`.
+- Branches are `main`, `dev/X.Y.Z`, `claude/...` or `dependabot/...` ([CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases)): `Check the branch name`.
 - Workflow actions are pinned to a commit: `Check that every action is pinned to a commit`.
 - Workflow scripts take step values from `env`: `workflow_scripts_take_step_values_from_env_not_their_text`.
 - Every branch is checked; only Release is tied to `main`: `every_branch_push_runs_the_checks`.
 - Nothing is published until every release check passed: `nothing_is_published_until_every_release_check_passed`.
 - A release raises the version first: `Check the version`.
 - Dependencies have no known security advisory: `Check dependencies for advisories`.
+
