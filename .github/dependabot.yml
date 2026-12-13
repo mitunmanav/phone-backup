@@ -1,33 +1,58 @@
 version: 2
+# Updates go to the work branch, not main, and ship with the next release: a merge to main
+# publishes the app. At each release, point every target-branch below at the next work branch
+# (Branches and releases in CONTRIBUTING.md). Until that branch exists, Dependabot opens nothing.
+# Each entry opens one grouped pull request at a time, not one per dependency. Security updates
+# are not grouped, and GitHub opens them against main.
 updates:
   - package-ecosystem: cargo
     directory: "/"
+    target-branch: "dev/2.1.1"
     schedule:
       interval: weekly
+    groups:
+      app-crates:
+        patterns: ["*"]
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: "/"
+    target-branch: "dev/2.1.1"
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
     open-pull-requests-limit: 5
 
   # Monthly, to keep the number of update requests down: these do not ship in the app.
   - package-ecosystem: cargo
     directory: "/fuzz"
+    target-branch: "dev/2.1.1"
     schedule:
       interval: monthly
+    groups:
+      fuzz-crates:
+        patterns: ["*"]
     open-pull-requests-limit: 2
 
   - package-ecosystem: npm
     directory: "/.github/site"
+    target-branch: "dev/2.1.1"
     schedule:
       interval: monthly
+    groups:
+      site-checks:
+        patterns: ["*"]
     open-pull-requests-limit: 2
 
   # The phone helper does ship, inside the app: weekly, like the app's own crates.
   - package-ecosystem: gradle
     directory: "/companion"
+    target-branch: "dev/2.1.1"
     schedule:
       interval: weekly
+    groups:
+      helper:
+        patterns: ["*"]
     open-pull-requests-limit: 5
