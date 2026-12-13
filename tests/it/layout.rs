@@ -1565,3 +1565,66 @@ fn a_question_about_sealing_is_found_but_not_in_tests() {
 
     assert_eq!(sealed_questions("src/a.rs", &text), ["src/a.rs:app"]);
 }
+
+/// The bullets under `## Rules` in `text` that name, in backticks, none of `checks`.
+fn rules_without_a_check(text: &str, checks: &[String]) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| l.trim() != "## Rules")
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .filter_map(|l| l.strip_prefix("- "))
+        .filter(|rule| {
+            !rule
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .any(|name| checks.iter().any(|c| c == name))
+        })
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn every_rule_in_agents_md_names_the_check_that_enforces_it() {
+    // A rule nothing checks is followed by whoever remembers it; the check's failure is what
+    // teaches the next person or AI.
+    let agents = read("AGENTS.md");
+    assert!(
+        agents.lines().count() <= 60,
+        "AGENTS.md is over 60 lines. Keep it to the commands and where the checks are."
+    );
+    let mut checks = Vec::new();
+    for dir in ["src", "tests"] {
+        for (_, path) in rust_files(dir) {
+            let text = fs::read_to_string(&path).unwrap();
+            checks.extend(text.lines().filter_map(|l| {
+                let name = l.trim().strip_prefix("fn ")?.strip_suffix("() {")?;
+                Some(name.to_string())
+            }));
+        }
+    }
+    for entry in fs::read_dir(repo().join(".github/workflows")).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        checks.extend(text.lines().filter_map(|l| {
+            let name = l.trim().trim_start_matches("- ").strip_prefix("name: ")?;
+            Some(name.trim_matches('"').to_string())
+        }));
+    }
+    assert!(
+        agents.contains("## Rules\n"),
+        "AGENTS.md has no `## Rules` section"
+    );
+    let unchecked = rules_without_a_check(&agents, &checks);
+    assert!(
+        unchecked.is_empty(),
+        "AGENTS.md rules {unchecked:?} name no check. Name the test or workflow step that enforces each, in backticks, or remove the rule."
+    );
+}
+
+#[test]
+fn a_rule_naming_no_check_is_found() {
+    let text = "# A\n- `a` outside the rules\n## Rules\n- Do x: `a`.\n- Do y: `b`, `c`.\n- Do z.\n## Later\n- `z`\n";
+    let checks = ["a".to_string(), "c".to_string()];
+
+    assert_eq!(rules_without_a_check(text, &checks), ["Do z."]);
+}
