@@ -2349,9 +2349,11 @@ mod tests {
         assert!(!e.contains("restore"), "{e}");
     }
 
-    /// Against a real phone or emulator; they touch only `/data/local/tmp`.
+    /// Against a real phone or emulator; they touch only `/data/local/tmp`, `/sdcard/E2E` and
+    /// folders of their own, which they remove.
     mod on_phone {
         use super::*;
+        use crate::password::{Scope, protect, set_password};
         use crate::phone::{AdbDevice, shell};
 
         fn serial() -> String {
@@ -2463,6 +2465,293 @@ mod tests {
                 true => assert!(on_phone.starts_with(&sum), "{on_phone}"),
                 false => assert_eq!(on_phone.trim(), bytes.len().to_string()),
             }
+        }
+
+        /// Folders on the phone removed when the test ends, passed or failed.
+        struct Gone(Vec<String>);
+
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let device = AdbDevice::new(serial());
+                for folder in &self.0 {
+                    let _ = device.shell(&format!("rm -rf {}", sh_quote(folder)));
+                }
+            }
+        }
+
+        /// Makes a backup under `root` of `files`: (path inside the backup, bytes, seconds since
+        /// 1970 for its date), with a checksum for each.
+        fn saved(root: &Path, files: &[(String, Vec<u8>, u64)]) {
+            let mut sums = String::new();
+            for (rel, bytes, secs) in files {
+                let path = root.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, bytes).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(*secs))
+                    .unwrap();
+                sums += &format!("{}  {rel}\n", sha256(&path).unwrap());
+            }
+            fs::write(root.join(CHECKSUMS), sums).unwrap();
+        }
+
+        /// `count` small files in the backup folder `folder` under `files`, a minute apart from
+        /// 1 January 2020.
+        fn many(
+            folder: &str,
+            count: usize,
+            name: impl Fn(usize) -> String,
+        ) -> Vec<(String, Vec<u8>, u64)> {
+            (0..count)
+                .map(|i| {
+                    (
+                        format!("files/{folder}/{}", name(i)),
+                        format!("{i}\n").into_bytes(),
+                        1_577_836_800 + 60 * i as u64,
+                    )
+                })
+                .collect()
+        }
+
+        /// What `ls -a` shows in the phone folder `dir`, without `.` and `..`.
+        fn listed(device: &AdbDevice, dir: &str) -> BTreeSet<String> {
+            device
+                .shell(&format!("ls -a {}", sh_quote(dir)))
+                .unwrap()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !["", ".", ".."].contains(&l.as_str()))
+                .collect()
+        }
+
+        /// A restore's temporary folders left in `dir` or beside it.
+        fn left_over(device: &AdbDevice, dir: &str) -> String {
+            let parent = dir.rsplit_once('/').unwrap().0;
+            device
+                .shell(&format!(
+                    "find {d} -name '{TEMP_NAME}*'; ls -a {p} | grep -F {TEMP_NAME}; true",
+                    d = sh_quote(dir),
+                    p = sh_quote(parent),
+                ))
+                .unwrap()
+        }
+
+        const TEMP_NAME: &str = ".phone-backup-restore-";
+
+        /// The phone's date of each file in `dir`, by name.
+        fn dates(device: &AdbDevice, dir: &str) -> BTreeMap<String, u64> {
+            device
+                .shell(&format!("cd {} && stat -c '%Y %n' *", sh_quote(dir)))
+                .unwrap()
+                .lines()
+                .filter_map(|l| {
+                    let (secs, name) = l.trim().split_once(' ')?;
+                    Some((name.to_string(), secs.parse().ok()?))
+                })
+                .collect()
+        }
+
+        /// The date each file of `files` should have on the phone, by name.
+        fn wanted(files: &[(String, Vec<u8>, u64)]) -> BTreeMap<String, u64> {
+            files
+                .iter()
+                .map(|(rel, _, secs)| (rel.rsplit('/').next().unwrap().to_string(), *secs))
+                .collect()
+        }
+
+        /// Checklist step 30: more files than one batch takes, from a backup locked for
+        /// everything, go back with their dates.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_protected_backup_restores_in_batches_with_its_dates() {
+            let device = AdbDevice::new(serial());
+            let phone_dir = "/sdcard/E2E-dates";
+            let _gone = Gone(vec![phone_dir.into()]);
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let files = many("E2E-dates", BATCH_FILES + 20, |i| format!("f{i}.txt"));
+            saved(root, &files);
+            set_password(root, "e2e password", Scope::All).unwrap();
+            protect(root, &|_| {}).unwrap();
+
+            let (said, failed) = restore_files(&device, root, None, None, false, &|_| {}).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            assert_eq!(dates(&device, phone_dir), wanted(&files));
+        }
+
+        /// Checklist step 35. Needs the emulator on TCP too (`adb connect 127.0.0.1:5555`): the
+        /// first restore goes that way and is cut by disconnecting it.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_restore_cut_by_an_unplug_finishes_next_time() {
+            let tcp = "127.0.0.1:5555";
+            let device = AdbDevice::new(serial());
+            let phone_dir = "/sdcard/E2E-cut";
+            let _gone = Gone(vec![phone_dir.into()]);
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let files = many("E2E-cut", BATCH_FILES + 50, |i| format!("f{i}.txt"));
+            saved(dir.path(), &files);
+            let unplugged = std::cell::Cell::new(false);
+            let unplug_in_the_second_batch = |m: Msg| {
+                if let Msg::Progress { done, .. } = m
+                    && done > 0
+                    && !unplugged.get()
+                {
+                    unplugged.set(true);
+                    let _ = crate::phone::adb().args(["disconnect", tcp]).output();
+                }
+            };
+
+            let cut = restore_files(
+                &AdbDevice::new(tcp),
+                dir.path(),
+                None,
+                None,
+                false,
+                &unplug_in_the_second_batch,
+            );
+            let _ = crate::phone::adb().args(["connect", tcp]).output();
+            let (said, failed) =
+                restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+
+            assert!(unplugged.get());
+            assert!(
+                cut.as_ref().map_or(true, |(_, failed)| *failed > 0),
+                "{cut:?}"
+            );
+            assert_eq!(failed, 0, "{said}");
+            let names: BTreeSet<String> = wanted(&files).into_keys().collect();
+            assert_eq!(listed(&device, phone_dir), names);
+            assert_eq!(left_over(&device, phone_dir).trim(), "");
+        }
+
+        /// Checklist step 36: files go back to the phone's own storage and to its SD card, each
+        /// to its own folder with its own date. The Android 6 emulator stands for the older
+        /// phones; from Android 10 the emulator must have an SD card.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn files_go_back_to_the_phone_and_its_sd_card_with_their_dates() {
+            let device = AdbDevice::new(serial());
+            let sdk = device.shell("getprop ro.build.version.sdk").unwrap();
+            let names = storage_names(&device.shell(STORAGES).unwrap()).unwrap();
+            let card = names
+                .into_iter()
+                .find(|n| !["emulated", "self"].contains(&n.as_str()));
+            if sdk.trim().parse::<u32>().is_ok_and(|sdk| sdk >= 29) {
+                assert!(card.is_some(), "an emulator with an SD card");
+            }
+            let mut places = vec![("files".to_string(), "/sdcard/E2E-home".to_string())];
+            if let Some(card) = &card {
+                places.push((
+                    format!("sdcard_{card}"),
+                    format!("/storage/{card}/E2E-card"),
+                ));
+            }
+            let _gone = Gone(places.iter().map(|p| p.1.clone()).collect());
+            let dir = tempfile::tempdir().unwrap();
+            let mut files = Vec::new();
+            for (n, (saved_in, on_phone)) in places.iter().enumerate() {
+                device.shell(&format!("rm -rf {on_phone}")).unwrap();
+                let folder = on_phone.rsplit('/').next().unwrap();
+                files.push((
+                    format!("{saved_in}/{folder}/sub/f{n}.txt"),
+                    b"x\n".to_vec(),
+                    1_577_836_800 + n as u64 * 86_400,
+                ));
+            }
+            saved(dir.path(), &files);
+
+            let (said, failed) =
+                restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            for ((_, on_phone), file) in places.iter().zip(&files) {
+                let sub = format!("{on_phone}/sub");
+                assert_eq!(dates(&device, &sub), wanted(std::slice::from_ref(file)));
+                assert_eq!(left_over(&device, &sub).trim(), "", "{on_phone}");
+                assert_eq!(left_over(&device, on_phone).trim(), "", "{on_phone}");
+            }
+        }
+
+        /// Checklist step 37: names over 80 characters make long command lines, which Android 6
+        /// cuts shorter than newer phones.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_folder_of_long_names_restores_whole() {
+            let device = AdbDevice::new(serial());
+            let phone_dir = "/sdcard/E2E-long";
+            let _gone = Gone(vec![phone_dir.into()]);
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let files = many("E2E-long", 150, |i| {
+                format!("{i:03} {}.txt", "a fairly long name ".repeat(5).trim_end())
+            });
+            assert!(
+                files
+                    .iter()
+                    .all(|f| f.0.rsplit('/').next().unwrap().len() > 80)
+            );
+            saved(dir.path(), &files);
+
+            let (said, failed) =
+                restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.starts_with("Copied 150 files back"), "{said}");
+            let names: BTreeSet<String> = wanted(&files).into_keys().collect();
+            assert_eq!(listed(&device, phone_dir), names);
+        }
+
+        /// Checklist step 70: a file whose copy on this computer changed since the backup stays
+        /// back, and the result says so; with Check files off it goes back.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_file_changed_on_this_computer_stays_back_until_checks_are_off() {
+            let device = AdbDevice::new(serial());
+            let phone_dir = "/sdcard/E2E-changed";
+            let _gone = Gone(vec![phone_dir.into()]);
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let files = vec![
+                (
+                    "files/E2E-changed/a.jpg".to_string(),
+                    b"AAAA".to_vec(),
+                    1_577_836_800,
+                ),
+                (
+                    "files/E2E-changed/b.jpg".to_string(),
+                    b"BBBB".to_vec(),
+                    1_577_836_800,
+                ),
+            ];
+            saved(dir.path(), &files);
+            // One byte changed, same size, as a hex editor would.
+            fs::write(dir.path().join("files/E2E-changed/a.jpg"), b"AAAB").unwrap();
+
+            let (said, _) = restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+            let first = listed(&device, phone_dir);
+            let unchecked = Pick {
+                check_before_restore: false,
+                ..Pick::default()
+            };
+            let (again, failed) =
+                restore_files_as(&device, dir.path(), None, None, false, &unchecked, &|_| {})
+                    .unwrap();
+
+            assert!(
+                said.contains("1 file changed on this computer since the backup"),
+                "{said}"
+            );
+            assert_eq!(first, BTreeSet::from(["b.jpg".to_string()]));
+            assert_eq!(failed, 0, "{again}");
+            let a = device.shell(&format!("cat {phone_dir}/a.jpg")).unwrap();
+            assert_eq!(a, "AAAB");
         }
     }
 }
