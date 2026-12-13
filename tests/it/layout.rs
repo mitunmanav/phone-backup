@@ -1634,3 +1634,65 @@ fn a_rule_naming_no_check_is_found() {
     );
     assert_eq!(rules_without_a_check("# A\n- Do z.\n", &checks), None);
 }
+
+/// Every Markdown file in the repo, with its path from the repo root. Build output and
+/// downloaded packages are left out.
+fn markdown_files() -> Vec<(String, PathBuf)> {
+    const SKIP: [&str; 6] = [".git", "target", "node_modules", "dist", "build", ".gradle"];
+    let mut out = Vec::new();
+    let mut todo = vec![repo().to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !SKIP.contains(&name.as_str()) {
+                    todo.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "md") {
+                let rel = path.strip_prefix(repo()).unwrap();
+                out.push((rel.to_string_lossy().replace('\\', "/"), path));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The links in Markdown `text` to files in the repo, with any `#part` cut off. Web and mail
+/// links and links to a place on the same page are left out.
+fn repo_links(text: &str) -> Vec<&str> {
+    text.split("](")
+        .skip(1)
+        .filter_map(|rest| {
+            let target = rest.split([')', ' ']).next()?;
+            let target = target.split('#').next()?;
+            (!target.is_empty() && !target.contains(':')).then_some(target)
+        })
+        .collect()
+}
+
+#[test]
+fn every_markdown_link_points_at_a_file_that_exists() {
+    let mut dead = Vec::new();
+    for (rel, path) in markdown_files() {
+        let text = fs::read_to_string(&path).unwrap();
+        let folder = path.parent().unwrap();
+        for link in repo_links(&text) {
+            if !folder.join(link).exists() {
+                dead.push(format!("{rel}: {link}"));
+            }
+        }
+    }
+    assert!(
+        dead.is_empty(),
+        "These links point at files that are not in the repo: {dead:?}. Point each at the page that now holds what it named, or remove it."
+    );
+}
+
+#[test]
+fn links_to_files_are_found_but_not_web_or_same_page_links() {
+    let text = "See [a](a.md), [b](../b.md#part \"title\"), [web](https://x.org/y.md), \
+                [mail](mailto:me@x.org), [here](#top) and [c](docs/c).";
+    assert_eq!(repo_links(text), ["a.md", "../b.md", "docs/c"]);
+}
