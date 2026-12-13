@@ -10,6 +10,7 @@ mod restore_tab;
 mod settings;
 mod shell;
 mod theme;
+mod thumbs;
 mod tools_page;
 mod transfer_tab;
 mod widgets;
@@ -19,6 +20,7 @@ pub(crate) use picker::*;
 pub(crate) use progress::problems;
 pub(crate) use read_page::*;
 pub(crate) use theme::*;
+pub(crate) use thumbs::{forget_thumbs, thumbnail};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use tools_page::TOOL_COUNT;
 pub(crate) use widgets::*;

@@ -1477,7 +1477,7 @@ fn a_fixed_name_no_backup_can_hold_is_found() {
 /// decides alone.
 const ASK_IF_SEALED: [(&str, &str, &str); 4] = [
     (
-        "src/app/ui/picker.rs",
+        "src/app/ui/thumbs.rs",
         "video_picture",
         "Windows makes a video's picture from the file on disk, and has none for a sealed one",
     ),
