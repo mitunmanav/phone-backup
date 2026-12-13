@@ -97,6 +97,10 @@ Not planned: scheduled or cloud backups, app private data (Android blocks it wit
 
 Found a bug or stuck? [Open an issue](https://github.com/mitunmanav/phone-backup/issues). To build from source or send a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md).
 
+## Branches
+
+`main` is the released app, with a tag for each release. Work for the next version happens on `dev/X.Y.Z` (now `dev/2.1.1`) and merges to `main` when it is released, about every two weeks. Details: [Branches and releases](CONTRIBUTING.md#branches-and-releases).
+
 ## License
 
 [GPL-3.0-or-later](LICENSE). Use, share and change it freely; shared copies and changed versions must stay under the same license.

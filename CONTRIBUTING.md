@@ -73,6 +73,17 @@ To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a
 - `PB_FIXTURE="<screen and options>"` opens a debug build on test data with no phone. The options are listed in `src/app/main.rs`.
 - The Screenshots workflow (Actions, Run workflow) uses it to take the app's pictures for the website and the Microsoft Store, in light and dark, and offers them as a download.
 
+## Branches and releases
+
+- `main` holds only released code, each release tagged `vX.Y.Z`. A merge to `main` that changes the app publishes it.
+- Work for the next version goes on one branch, `dev/X.Y.Z`: `dev/2.1.1` now, then `dev/2.2.0`. At release it merges to `main` and is deleted.
+- Cloud work lands on a temporary `claude/...` branch. The owner moves the `dev` branch onto it, then deletes it.
+- Dependabot opens its pull requests from `dependabot/...` branches against the `dev` branch, one grouped request per kind of dependency. Its commits may change only dependency versions; anything else is redone as the owner's commit.
+- Any other branch name fails `Check the branch name`.
+- Work is planned each week and released every two weeks: whatever is finished and green ships, library updates with it. A patch release in between is only for a security fix that affects users.
+- At each release: merge the `dev` branch into `main`, check that Release published it, start the next `dev` branch from `main`, point every `target-branch` in `.github/dependabot.yml` at it, and delete the old one.
+- Dependabot security updates open against `main`. Change the pull request's base to the `dev` branch, unless it is that security patch release.
+
 ## Pull requests
 
 - Keep each change focused and explain the user-visible behavior it changes.
