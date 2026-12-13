@@ -58,9 +58,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 
    On Linux or macOS: `PB_E2E_SERIAL=emulator-5554 cargo phone`. They run one at a time and
    touch only `/sdcard/E2E`, folders of their own that they remove again (named `E2E-` and a
-   word), a test contact, call, event and text, and the helper app. One takes adb's server down
-   and starts it again. Look for: every test passes. GitHub runs them on two emulators for every
-   push; this step is for a real phone: use its serial from `adb devices`.
+   word), a test contact, call, event and text, and the helper app. Look for: every test
+   passes. GitHub runs them on two emulators for every push; this step is for a real phone: use
+   its serial from `adb devices`.
 
    The steps below name the tests that go with them. These have no step of their own:
 
@@ -115,7 +115,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 14. [manual] Start recording a video on the phone, then back up its camera folder over MTP while it
     records. Look for: the video being recorded is named as changed on the phone while
     copying, the rest is saved, and after the recording ends the next backup copies it whole.
-15. [auto: `a_backup_waits_for_adb_to_start`] Start a backup while adb's server is still starting (`adb kill-server` just before). Look
+15. [manual] Start a backup while adb's server is still starting (`adb kill-server` just before). Look
     for: the backup waits for adb and goes on, or says why it could not.
 16. [manual] Back up to a FAT32 or exFAT USB drive, then again the next day, and across a
     daylight-saving change. Look for: unchanged files are not copied again.

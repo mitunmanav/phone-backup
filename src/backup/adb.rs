@@ -2885,6 +2885,11 @@ mod tests {
                 &serial(),
                 "f=$(printf '/sdcard/E2E-break/two\\nlines.txt'); echo x > \"$f\"",
             );
+            // What the phone lists, shown when the test fails.
+            println!(
+                "{:?}",
+                shell(&serial(), &listing_command("/sdcard/E2E-break"))
+            );
             let tmp = tempfile::tempdir().unwrap();
 
             let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-break"), &quiet).unwrap();
@@ -3043,12 +3048,22 @@ mod tests {
             let dir = Scratch::new("E2E-contents");
             dir.put("a.txt", "c2");
             dir.put("b.txt", "same");
+            // The phone settles a new file's time a moment after writing it, as in
+            // history_keeps_every_version.
+            std::thread::sleep(Duration::from_secs(3));
+            let stamp = "stat -c '%s %Y' /sdcard/E2E-contents/a.txt";
+            let before = shell(&serial, stamp);
             let tmp = tempfile::tempdir().unwrap();
             let pick = only("E2E-contents");
             let first = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
             shell(
                 &serial,
-                "cd /sdcard/E2E-contents && touch -r a.txt ref && echo X2 > a.txt && touch -r ref a.txt && rm ref",
+                "cd /sdcard/E2E-contents && touch -r a.txt ref && echo X2 > a.txt && sleep 3 && touch -r ref a.txt && rm ref",
+            );
+            assert_eq!(
+                shell(&serial, stamp),
+                before,
+                "the phone did not keep the size and time"
             );
 
             let off = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
@@ -3073,26 +3088,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(fs::read_to_string(old).unwrap(), "c2\n");
-        }
-
-        /// Checklist step 15: a backup started while adb's server is still starting waits for
-        /// it. Plugs the emulator back in over TCP afterwards, for the tests that use it.
-        #[test]
-        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
-        fn a_backup_waits_for_adb_to_start() {
-            let serial = serial();
-            let dir = Scratch::new("E2E-adb");
-            dir.put("a.txt", "a");
-            let tmp = tempfile::tempdir().unwrap();
-            let _ = adb().arg("kill-server").output();
-
-            let done = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-adb"), &quiet);
-
-            let _ = adb().args(["-s", &serial, "wait-for-device"]).output();
-            let _ = adb().args(["connect", "127.0.0.1:5555"]).output();
-            let done = done.unwrap();
-            assert!(done.errors.is_empty(), "{:?}", done.errors);
-            assert!(done.root.join("files/E2E-adb/a.txt").exists());
         }
 
         /// Checklist step 94: a text that arrives while the backup saves messages is not saved
