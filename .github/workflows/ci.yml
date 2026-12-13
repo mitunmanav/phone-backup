@@ -110,14 +110,6 @@ jobs:
           path: test-build/
           retention-days: 14
 
-      # Merging a bot's pull request lists the bot as a contributor. The checks
-      # above still show whether its update builds; copy it to your own branch.
-      - name: Block merging Dependabot pull requests
-        if: github.event.pull_request.user.login == 'dependabot[bot]'
-        run: |
-          echo "::error::Do not merge this pull request. Make the same update on your own branch and close this one."
-          exit 1
-
   # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
   # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
   store-package:
