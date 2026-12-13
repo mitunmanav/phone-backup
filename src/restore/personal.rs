@@ -6,7 +6,8 @@
 use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
 use crate::phone::Device;
-use crate::phone::helper::{self, Failure, Helper};
+use crate::phone::conn::Failure;
+use crate::phone::helper::{self, Helper};
 use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
     unsendable,

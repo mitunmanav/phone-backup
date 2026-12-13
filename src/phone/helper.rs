@@ -19,6 +19,7 @@
 use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
 use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
+use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -41,156 +42,6 @@ const PORT: u16 = 47621;
 /// handed that back or said it could not. Closing the window meanwhile leaves the helper as the
 /// messages app, so the user is told to choose theirs again.
 pub static HOLDS_MESSAGES_ROLE: AtomicBool = AtomicBool::new(false);
-
-/// The protocol version this app speaks; the helper says its own in its hello answer.
-const PROTO: u64 = 1;
-
-/// Why the helper did not give what was asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    /// Stop was pressed while waiting.
-    Stopped,
-    /// The phone did not let the helper read or write this kind.
-    Denied,
-    /// The helper is no longer the phone's messages app, so Android would drop the messages.
-    NotDefaultSms,
-    /// The helper answered with another error, such as `query_failed`.
-    Failed(String),
-    /// No whole answer: the connection ended, the wait ran out or the answer was cut.
-    Lost,
-}
-
-impl Failure {
-    /// The helper's error code in an answer, as a `Failure`.
-    fn from_code(code: &str) -> Self {
-        match code {
-            "permission_denied" => Self::Denied,
-            "not_default_sms" => Self::NotDefaultSms,
-            other => Self::Failed(other.to_string()),
-        }
-    }
-}
-
-/// One open connection: lines are written to `writer` and read through one `reader` that lives
-/// as long as the connection, so nothing read ahead is ever thrown away.
-struct Conn {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
-    /// The longest answer line taken, in bytes.
-    most: u64,
-    /// How long a request may wait for its own answer, however many other lines come.
-    wait: Duration,
-    /// The start of a line that had not ended when a read paused to look at Stop.
-    partial: Vec<u8>,
-    /// A line ran past `most` or the connection ended: whatever comes next is not a whole line.
-    broken: bool,
-    /// Whether Stop was pressed: `job::stopped`, but a test can give its own.
-    stopped: fn() -> bool,
-}
-
-/// The longest answer line taken from the helper. One item is a few KB; a line that never ends
-/// must not fill this computer's memory.
-const MAX_LINE: u64 = 16 << 20;
-
-/// How often a read that is waiting for the phone looks at Stop.
-const LOOK: Duration = Duration::from_millis(250);
-
-/// The most items one list may hold: far more contacts, messages or events than a phone keeps,
-/// and still a bound on memory if the helper never sends the end line.
-const MAX_ITEMS: usize = 5_000_000;
-
-impl Conn {
-    fn new(socket: TcpStream) -> std::io::Result<Self> {
-        // A helper that stops reading must not hold a request, such as a big insert, forever.
-        socket.set_write_timeout(Some(Duration::from_secs(60)))?;
-        Ok(Self {
-            reader: BufReader::new(socket.try_clone()?),
-            writer: socket,
-            most: MAX_LINE,
-            wait: Duration::from_secs(60),
-            partial: Vec::new(),
-            broken: false,
-            stopped,
-        })
-    }
-
-    fn timeout(&mut self, secs: u64) {
-        self.wait = Duration::from_secs(secs);
-    }
-
-    fn send(&mut self, line: &str) -> Result<(), Failure> {
-        writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
-    }
-
-    /// The next answer line, read by `until`. Lost at the end of the connection, when the time
-    /// runs out, on a cut line or one longer than `most`. With `heed_stop`, Stopped as soon as
-    /// Stop is pressed, even while the phone is silent; what was read of a line so far is kept
-    /// for the next call.
-    fn next(&mut self, until: Instant, heed_stop: bool) -> Result<Value, Failure> {
-        if self.broken {
-            return Err(Failure::Lost);
-        }
-        loop {
-            if heed_stop && (self.stopped)() {
-                return Err(Failure::Stopped);
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Failure::Lost);
-            }
-            // On the socket that reads: on Windows a cloned socket may not share it.
-            let _ = self.reader.get_ref().set_read_timeout(Some(left.min(LOOK)));
-            let room = self
-                .most
-                .saturating_add(1)
-                .saturating_sub(self.partial.len() as u64);
-            let read = (&mut self.reader)
-                .take(room)
-                .read_until(b'\n', &mut self.partial);
-            match read {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Ok(_)
-                    if self.partial.last() == Some(&b'\n')
-                        && self.partial.len() as u64 <= self.most =>
-                {
-                    let line = std::mem::take(&mut self.partial);
-                    return serde_json::from_slice(&line).map_err(|_| Failure::Lost);
-                }
-                // Too long (its rest would read as the next line), cut, closed or failed.
-                _ => {
-                    self.broken = true;
-                    self.partial.clear();
-                    return Err(Failure::Lost);
-                }
-            }
-        }
-    }
-
-    /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
-    /// that came too late are skipped, for no longer than `wait` in all. An error answer becomes
-    /// its `Failure`. With `heed_stop`, nothing is sent once Stop is pressed, and the wait ends
-    /// as soon as it is.
-    fn reply(&mut self, request: &str, id: &str, heed_stop: bool) -> Result<Value, Failure> {
-        if heed_stop && (self.stopped)() {
-            return Err(Failure::Stopped);
-        }
-        self.send(request)?;
-        let until = deadline(self.wait);
-        loop {
-            let answer = self.next(until, heed_stop)?;
-            if field(&answer, "id") != id {
-                continue;
-            }
-            if field(&answer, "ok") == false {
-                return Err(Failure::from_code(
-                    field(&answer, "error").as_str().unwrap_or(""),
-                ));
-            }
-            return Ok(answer);
-        }
-    }
-}
 
 /// An open connection to the helper. Dropping it removes the helper from the phone.
 pub struct Helper {
@@ -402,13 +253,13 @@ fn start_verb(sdk: &str) -> &'static str {
 
 /// The field `key` of a helper answer. A field the answer leaves out reads as null, as indexing
 /// a JSON value does, without indexing.
-fn field<'a>(answer: &'a Value, key: &str) -> &'a Value {
+pub(super) fn field<'a>(answer: &'a Value, key: &str) -> &'a Value {
     static NULL: Value = Value::Null;
     answer.get(key).unwrap_or(&NULL)
 }
 
 /// The moment `wait` from now. A wait too long for the clock is a year, which no job waits.
-fn deadline(wait: Duration) -> Instant {
+pub(super) fn deadline(wait: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(wait)
         .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))

@@ -3,6 +3,7 @@
 mod adb;
 mod awake;
 pub(crate) mod changed;
+pub(crate) mod conn;
 mod device;
 mod devices;
 pub(crate) mod helper;
