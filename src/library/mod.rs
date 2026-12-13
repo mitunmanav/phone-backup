@@ -8,6 +8,7 @@ mod archive;
 mod history;
 mod history_check;
 mod manage;
+mod prune;
 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -17,11 +18,12 @@ pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpac
 #[doc(hidden)]
 pub use history::fuzz_run;
 pub use history::{
-    AsOf, HISTORY, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from, prune,
-    rename_in_runs, runs,
+    AsOf, HISTORY, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from, rename_in_runs,
+    runs,
 };
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, merge_backups, rename_backup};
+pub use prune::prune;
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
 use crate::disk::{self, BackupRel, BackupRoot, is_staging};

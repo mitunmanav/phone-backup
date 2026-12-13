@@ -1,0 +1,100 @@
+//! Pruning a backup's history: deleting its oldest versions by count or by age.
+
+use crate::disk::{BackupRel, BackupRoot, walk};
+use crate::library::history::{HISTORY, Run, in_order, run_dir, try_runs};
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+/// Deletes a run's folder. Windows refuses to delete read-only files, so on failure their
+/// read-only mark is cleared and it tries once more.
+fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
+    let first = fs::remove_dir_all(dir);
+    if first.is_err() && cfg!(windows) {
+        for f in walk(dir, |_| false).files {
+            if let Ok(meta) = fs::metadata(&f.path) {
+                let mut perms = meta.permissions();
+                // Windows only: this clears the read-only mark, it opens nothing to others.
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&f.path, perms);
+            }
+        }
+        return fs::remove_dir_all(dir);
+    }
+    first
+}
+
+/// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
+/// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
+/// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
+/// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
+/// ages read from it would be too. Fewer go when a damaged record would change places.
+pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    prune_at(root, keep, months, now)
+}
+
+pub(super) fn prune_at(
+    root: &Path,
+    keep: Option<usize>,
+    months: Option<u32>,
+    now: i64,
+) -> Result<usize, String> {
+    let runs = try_runs(root)?;
+    let mut gone = 0;
+    for run in &runs[..to_prune(&runs, keep, months, now)] {
+        let Some(dir) = run_dir(root, &run.name) else {
+            continue;
+        };
+        remove_run_folder(&dir).map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
+        gone += 1;
+    }
+    let history = root.at(&BackupRel::fixed(HISTORY));
+    if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
+        let _ = fs::remove_dir(&history);
+    }
+    Ok(gone)
+}
+
+/// How many of `runs`, oldest first, [`prune`] removes.
+pub(super) fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, now: i64) -> usize {
+    let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
+    let by_age = months.filter(|_| now >= newest);
+    // Runs go by age oldest first, only up to the first one that is not old: a middle run that
+    // only looks old (the clock was wrong when it ran) stays, or an older version would show a
+    // later copy.
+    let old = by_age.map_or(0, |m| {
+        runs[..runs.len().saturating_sub(1)]
+            .iter()
+            .take_while(|run| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400)
+            .count()
+    });
+    let most = too_many.max(old);
+    if !runs.iter().any(|r| r.damaged) {
+        return most;
+    }
+    // A run with a damaged record is placed by the clock alone. Where that clock was once wrong,
+    // taking an earlier run away can move it past a run it stood before, and its version would
+    // then show other files. Fewer runs go in that case: one kept too long does no harm.
+    let order_stays = |gone: &usize| {
+        let mut left: Vec<Run> = runs[*gone..]
+            .iter()
+            .map(|r| Run {
+                name: r.name.clone(),
+                when: r.when,
+                seq: r.seq,
+                damaged: r.damaged,
+                ..Run::default()
+            })
+            .collect();
+        in_order(&mut left);
+        left.iter()
+            .map(|r| &r.name)
+            .eq(runs[*gone..].iter().map(|r| &r.name))
+    };
+    (0..=most).rev().find(order_stays).unwrap_or(0)
+}
