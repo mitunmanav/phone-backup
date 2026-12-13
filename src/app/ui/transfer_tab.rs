@@ -1,4 +1,5 @@
-use super::backup_tab::{Cord, Phase, finished_with};
+use super::backup_tab::{Cord, Phase};
+use super::progress::finished_with;
 use super::restore_tab::restore_done_note;
 use crate::*;
 use egui::Pos2;

@@ -1,4 +1,5 @@
-use super::backup_tab::{Cord, Phase, finished_with, running_words};
+use super::backup_tab::{Cord, Phase};
+use super::progress::{finished_with, running_words};
 use super::recovery_key::recovery_dialog;
 
 /// The line under a finished restore's or transfer's title: where its `problems` are said. A
