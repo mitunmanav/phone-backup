@@ -45,7 +45,8 @@ A feature is registered in three places:
 5. If it has a screen: add `src/app/ui/<screen>.rs`, a `mod <screen>;` line in `src/app/ui.rs`
    and a branch where `src/app/ui/shell.rs` picks the page.
 6. If a test needs a real phone: put it in `mod on_phone` and add a numbered step to
-   `docs/PHONE-CHECKLIST.md` saying what to look for.
+   `docs/PHONE-CHECKLIST.md` saying what to look for, marked ``[auto: `test_name`]`` when the
+   test checks all of it and `[manual]` when a person must.
 7. Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo medium`.
 
 ## Removing a feature

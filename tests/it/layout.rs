@@ -699,6 +699,129 @@ fn a_step_number_used_twice_is_found() {
     assert_eq!(repeated_steps(text), [2]);
 }
 
+/// A step number and the tests its `[auto: ...]` mark names, or None for `[manual]`.
+type Mark = (u32, Option<Vec<String>>);
+
+/// Each checklist step's mark: None for `[manual]`, or the tests named by `[auto: `a`, `b`]`.
+/// Steps with no mark, or a mark that names no test, come back in the second list.
+fn step_marks(text: &str) -> (Vec<Mark>, Vec<u32>) {
+    let (mut marked, mut unmarked) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let Some((number, rest)) = line.split_once(". ") else {
+            continue;
+        };
+        let Ok(n) = number.parse::<u32>() else {
+            continue;
+        };
+        if rest.starts_with("[manual] ") {
+            marked.push((n, None));
+            continue;
+        }
+        let names = rest
+            .strip_prefix("[auto: ")
+            .and_then(|r| r.split_once("] "))
+            .map(|(inside, _)| {
+                inside
+                    .split(", ")
+                    .map(|n| n.strip_prefix('`')?.strip_suffix('`').map(String::from))
+                    .collect::<Option<Vec<String>>>()
+            });
+        match names {
+            Some(Some(names)) if names.iter().all(|n| !n.is_empty() && !n.contains('`')) => {
+                marked.push((n, Some(names)));
+            }
+            _ => unmarked.push(n),
+        }
+    }
+    (marked, unmarked)
+}
+
+/// What `.github/workflows/phone.yml` leaves out of the emulator run: test names, and modules
+/// as the file that holds them (`backup::mtp::` is src/backup/mtp.rs).
+fn skipped_on_emulators(workflow: &str) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut files) = (Vec::new(), Vec::new());
+    let mut words = workflow.split_whitespace();
+    while let Some(word) = words.next() {
+        if word != "--skip" {
+            continue;
+        }
+        let Some(skip) = words.next() else { break };
+        match skip.strip_suffix("::") {
+            Some(module) => files.push(format!("src/{}.rs", module.replace("::", "/"))),
+            None => names.push(skip.to_string()),
+        }
+    }
+    (names, files)
+}
+
+#[test]
+fn every_checklist_step_is_marked_auto_or_manual() {
+    let checklist = read("docs/PHONE-CHECKLIST.md");
+    let (marked, unmarked) = step_marks(&checklist);
+    assert!(
+        unmarked.is_empty(),
+        "docs/PHONE-CHECKLIST.md steps {unmarked:?} have no mark. Start each step with `[manual] ` or with `[auto: `test_name`] ` naming the tests that check all of it."
+    );
+    assert!(marked.len() > 100, "the check reads the wrong file");
+    let (skip_names, skip_files) = skipped_on_emulators(&read(".github/workflows/phone.yml"));
+    let mut tests = BTreeMap::new();
+    for dir in ["src", "tests"] {
+        for (rel, path) in rust_files(dir) {
+            let text = fs::read_to_string(&path).unwrap();
+            let phone: Vec<String> = phone_tests(&text).into_iter().map(|t| t.0).collect();
+            for line in text.lines() {
+                let Some(name) = line
+                    .trim()
+                    .strip_prefix("fn ")
+                    .and_then(|l| l.strip_suffix("() {"))
+                else {
+                    continue;
+                };
+                let on_emulator = !phone.iter().any(|p| p == name)
+                    || !(skip_files.contains(&rel) || skip_names.iter().any(|s| s == name));
+                tests.insert(name.to_string(), (rel.clone(), on_emulator));
+            }
+        }
+    }
+    for (step, names) in marked {
+        for name in names.into_iter().flatten() {
+            let Some((rel, on_emulator)) = tests.get(&name) else {
+                panic!("docs/PHONE-CHECKLIST.md step {step} names `{name}`, which is not a test.");
+            };
+            assert!(
+                on_emulator,
+                "docs/PHONE-CHECKLIST.md step {step} is marked auto with `{name}` ({rel}), but .github/workflows/phone.yml skips it. Mark the step [manual]."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_step_without_a_mark_is_found() {
+    let text = "1. [manual] One\n2. [auto: `a`, `b`] Two\n3. Three\n4. [auto: ] Four\n5. [auto: a] Five\n   6. not a step\n";
+
+    let (marked, unmarked) = step_marks(text);
+
+    assert_eq!(
+        marked,
+        [(1, None), (2, Some(vec!["a".to_string(), "b".to_string()]))]
+    );
+    assert_eq!(unmarked, [3, 4, 5]);
+}
+
+#[test]
+fn tests_the_emulator_run_skips_are_read() {
+    let text = "cargo test -- --ignored on_phone:: --skip backup::mtp:: --skip a_message_left_pending || x";
+
+    assert_eq!(
+        skipped_on_emulators(text),
+        (
+            vec!["a_message_left_pending".to_string()],
+            vec!["src/backup/mtp.rs".to_string()]
+        )
+    );
+}
+
 /// The lints that keep the app writing through src/disk and reporting problems in place of
 /// panics (clippy.toml, Cargo.toml).
 const GUARDED: [&str; 4] = ["disallowed_methods", "unwrap_used", "expect_used", "panic"];
