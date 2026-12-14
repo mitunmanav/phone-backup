@@ -88,3 +88,8 @@ opt-level = 2
 # Password keys take a moment even when optimised; unoptimised they take many seconds.
 [profile.dev.package.argon2]
 opt-level = 3
+
+# zune-heic with a fix the published crate does not have yet; vendor/README.md says what
+# changed and when to go back to the published one.
+[patch.crates-io]
+zune-heic = { path = "vendor/zune-heic" }

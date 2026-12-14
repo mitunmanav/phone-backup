@@ -1776,8 +1776,8 @@ fn a_rule_naming_no_check_is_found() {
     assert_eq!(rules_without_a_check("# A\n- Do z.\n", &checks), None);
 }
 
-/// Every Markdown file in the repo, with its path from the repo root. Build output and
-/// downloaded packages are left out.
+/// Every Markdown file in the repo, with its path from the repo root. Build output, downloaded
+/// packages and the crates copied into vendor/ (kept as published) are left out.
 fn markdown_files() -> Vec<(String, PathBuf)> {
     const SKIP: [&str; 6] = [".git", "target", "node_modules", "dist", "build", ".gradle"];
     let mut out = Vec::new();
@@ -1787,7 +1787,7 @@ fn markdown_files() -> Vec<(String, PathBuf)> {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                if !SKIP.contains(&name.as_str()) {
+                if !SKIP.contains(&name.as_str()) && dir != repo().join("vendor") {
                     todo.push(path);
                 }
             } else if path.extension().is_some_and(|e| e == "md") {

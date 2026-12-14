@@ -19,6 +19,10 @@ phone-backup = { path = "..", features = ["fuzzing"] }
 [workspace]
 members = ["."]
 
+# The same zune-heic as the app: see vendor/README.md.
+[patch.crates-io]
+zune-heic = { path = "../vendor/zune-heic" }
+
 [[bin]]
 name = "listing"
 path = "fuzz_targets/listing.rs"
