@@ -1062,6 +1062,25 @@ fn nothing_is_published_until_every_release_check_passed() {
             .any(|l| l.contains("gradlew.bat -p companion test ")),
         "release.yml must run the phone helper's tests before it builds the helper."
     );
+    let build = job(&release, "release");
+    let built = build
+        .iter()
+        .position(|l| l.trim() == "cargo build --locked --release");
+    let checked = build
+        .iter()
+        .position(|l| l.contains("PB_FIXTURE: unknown word"));
+    assert!(
+        matches!((built, checked), (Some(b), Some(c)) if c > b),
+        "release.yml must check, after `cargo build --release`, that the exe holds no test data, as ci.yml does."
+    );
+    let store = job(&release, "store-check");
+    assert!(
+        store.iter().any(|l| l.contains("'resources.pri'"))
+            && store
+                .iter()
+                .any(|l| l.contains("Assets/Square44x44Logo.targetsize-")),
+        "release.yml: store-check must check that the package has resources.pri and its taskbar icons, as ci.yml does."
+    );
 }
 
 /// The names in fuzz.yml's list of targets, `target: [a, b]`.

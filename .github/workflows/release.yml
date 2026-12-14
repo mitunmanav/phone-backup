@@ -114,6 +114,14 @@ jobs:
           cargo test --locked
           cargo build --locked --release
 
+      # The made-up phones and backups for layout checks are built into test builds only.
+      - name: Check the release has no test data
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
+          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
+
       # For the Microsoft Store upload only, kept on this run's page. Not in the release or
       # SHA256SUMS: it is unsigned, so nobody can install it from there. The Store signs it.
       # A pre-release version is skipped: the Store takes only plain versions.
@@ -239,6 +247,16 @@ jobs:
         with:
           name: store-package
           path: dist
+
+      - name: Check the package has its taskbar icons
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("$PWD\dist\PhoneBackup-$env:VERSION-x64.msix")
+          try { $names = $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }
+          $want = @('resources.pri') + (16, 24, 32, 48, 256 | ForEach-Object { "Assets/Square44x44Logo.targetsize-${_}_altform-unplated.png" })
+          $missing = $want | Where-Object { $names -notcontains $_ }
+          if ($missing) { throw "The package is missing: $($missing -join ', ')" }
 
       # Runners are administrators, which both scripts need.
       - name: Install and start the package
