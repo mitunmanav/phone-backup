@@ -4,7 +4,7 @@ use super::calendar::{self, Event, events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
-use super::time::{utc, when};
+use super::time::{hold_zone, utc, when, when_ms};
 use crate::job::JobError;
 use crate::library;
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +45,7 @@ pub struct Book {
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
 pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> {
     let version = version.map(|name| library::as_of(root, name)).transpose()?;
+    let _zone = hold_zone();
     let read = |name: &str| -> Result<String, JobError> {
         let Some(path) = library::file_in(root, version.as_ref(), &format!("data/{name}")) else {
             return Ok(String::new());
@@ -75,7 +76,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
             let messages = chat
                 .iter()
                 .map(|(_, (ms, _, _, me, text), files)| Said {
-                    when: when(&ms.to_string()),
+                    when: when_ms(*ms),
                     me: *me,
                     text: text.clone(),
                     files: files.clone(),

@@ -8,12 +8,72 @@ pub(crate) type Parts = [u16; 6];
 
 /// Phone time in ms as "2026-10-31 14:05" in this computer's time zone; the raw text if it is not a time.
 pub(crate) fn when(ms: &str) -> String {
-    ms.parse()
-        .ok()
-        .and_then(local)
-        .map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
-            format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
-        })
+    ms.parse().map_or(ms.to_string(), when_ms)
+}
+
+/// [`when`] for a time already read as a number; the number itself if it is not a date.
+pub(crate) fn when_ms(ms: i64) -> String {
+    local(ms).map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
+        format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
+    })
+}
+
+/// This computer's time zone as Windows gives it, None when it could not be read.
+#[cfg(windows)]
+type Zone = Option<windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>;
+
+#[cfg(windows)]
+thread_local! {
+    /// The zone [`hold_zone`] read for this thread, while it is held.
+    static HELD: std::cell::RefCell<Option<Zone>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static ZONE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the time zone read by [`hold_zone`] until it is dropped.
+#[must_use]
+pub(crate) struct ZoneHeld {
+    #[cfg(windows)]
+    before: Option<Zone>,
+}
+
+/// Reads this computer's time zone once for every local time this thread works out until the
+/// answer is dropped, so a long list of times does not ask Windows for each one.
+pub(crate) fn hold_zone() -> ZoneHeld {
+    #[cfg(windows)]
+    {
+        let zone = read_zone();
+        ZoneHeld {
+            before: HELD.with(|h| h.borrow_mut().replace(zone)),
+        }
+    }
+    #[cfg(not(windows))]
+    ZoneHeld {}
+}
+
+#[cfg(windows)]
+impl Drop for ZoneHeld {
+    fn drop(&mut self) {
+        HELD.with(|h| *h.borrow_mut() = self.before.take());
+    }
+}
+
+/// The zone with its rules for every year: an old time gets the daylight saving rules of its
+/// own year, not this year's, which could put it an hour off.
+#[cfg(windows)]
+fn read_zone() -> Zone {
+    use windows_sys::Win32::System::Time::GetDynamicTimeZoneInformation;
+    #[cfg(test)]
+    ZONE_READS.with(|n| n.set(n.get().saturating_add(1)));
+    // SAFETY: the call only fills the struct it is given.
+    unsafe {
+        let mut zone = std::mem::zeroed();
+        let answer = GetDynamicTimeZoneInformation(&mut zone);
+        zone_found(answer, &zone).copied()
+    }
 }
 
 /// Phone time in ms as "20260131T140500Z"; None for a year outside 1 to 9999.
@@ -82,8 +142,7 @@ fn civil(days: i64) -> Option<(i64, u16, u16)> {
 pub(crate) fn local(ms: i64) -> Option<Parts> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTime,
-        SystemTimeToTzSpecificLocalTimeEx,
+        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx,
     };
     // FILETIME counts 100 ns steps from 1601.
     let t = u64::try_from(ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?).ok()?;
@@ -97,12 +156,9 @@ pub(crate) fn local(ms: i64) -> Option<Parts> {
         if FileTimeToSystemTime(&ft, &mut utc) == 0 {
             return None;
         }
-        // The zone with its rules for every year: an old time gets the daylight saving rules of
-        // its own year, not this year's, which could put it an hour off.
-        let mut zone = std::mem::zeroed();
-        let answer = GetDynamicTimeZoneInformation(&mut zone);
+        let zone = HELD.with(|h| *h.borrow()).unwrap_or_else(read_zone);
         let mut s = utc;
-        let done = match zone_found(answer, &zone) {
+        let done = match &zone {
             Some(zone) => SystemTimeToTzSpecificLocalTimeEx(zone, &utc, &mut s),
             // The zone could not be read: the current zone as Windows keeps it, not UTC.
             None => SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s),
@@ -209,6 +265,48 @@ mod tests {
         for answer in [0, 1, 2] {
             assert_eq!(zone_found(answer, &zone), Some(&zone));
         }
+    }
+
+    #[test]
+    fn a_time_in_ms_reads_as_its_text_does() {
+        for ms in [
+            0,
+            -1,
+            1_767_225_600_000,
+            951_782_400_000,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            assert_eq!(when_ms(ms), when(&ms.to_string()));
+        }
+    }
+
+    #[test]
+    fn local_times_are_the_same_while_the_zone_is_held() {
+        let times = [0, 631_152_000_000, 1_767_225_600_000, 1_782_864_000_000];
+        let free: Vec<_> = times.iter().map(|&ms| local(ms)).collect();
+        let outer = hold_zone();
+        let inner = hold_zone();
+        drop(inner);
+        let held: Vec<_> = times.iter().map(|&ms| local(ms)).collect();
+        drop(outer);
+        assert_eq!(free, held);
+    }
+
+    /// The zone is asked for once while it is held, so an export does not ask for each time.
+    #[cfg(windows)]
+    #[test]
+    fn the_zone_is_read_once_while_it_is_held() {
+        let reads = || ZONE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        let held = hold_zone();
+        for ms in [0, 1_767_225_600_000, 1_782_864_000_000] {
+            assert!(local(ms).is_some());
+        }
+        assert_eq!(reads() - before, 1);
+        drop(held);
+        local(0);
+        assert_eq!(reads() - before, 2);
     }
 
     #[test]

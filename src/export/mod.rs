@@ -86,6 +86,8 @@ fn export_until(
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
 ) -> Result<String, JobError> {
+    // Every time in the export is in one zone, asked for once.
+    let _zone = time::hold_zone();
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
     // Everything is read first: a locked backup stops here, before any file changes.

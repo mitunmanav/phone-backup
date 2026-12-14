@@ -1,7 +1,7 @@
 //! The export files' formats: CSV for spreadsheets, HTML pages and plain text.
 
 use super::text::{Message, Person, number_key};
-use super::time::when;
+use super::time::{when, when_ms};
 
 pub(crate) fn csv_field(s: &str) -> String {
     // A leading ' stops spreadsheets running a phone's text as a formula; Excel hides it.
@@ -157,7 +157,7 @@ pub(crate) fn messages_csv(messages: &[Message]) -> String {
         &["Date", "Number", "Name", "Direction", "Text"],
         messages.iter().map(|(ms, number, name, me, text)| {
             [
-                when(&ms.to_string()),
+                when_ms(*ms),
                 number.clone(),
                 name.clone(),
                 if *me { "Sent" } else { "Received" }.into(),
@@ -197,7 +197,7 @@ pub(crate) fn messages_html(messages: &[Message]) -> String {
         body += &format!(
             "<div class=\"msg{}\"><span class=\"when\">{}</span><div dir=\"auto\">{}</div></div>\n",
             if *me { " me" } else { "" },
-            html_escape(&when(&ms.to_string())),
+            html_escape(&when_ms(*ms)),
             html_escape(text)
         );
     }
@@ -235,7 +235,7 @@ pub(crate) fn messages_txt(messages: &[Message]) -> String {
         // A message may already end its lines with \r\n; each becomes one line break.
         out += &format!(
             "{} {from}: {}\r\n",
-            when(&ms.to_string()),
+            when_ms(*ms),
             text.replace("\r\n", "\n").replace('\n', "\r\n    ")
         );
     }
