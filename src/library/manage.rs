@@ -9,7 +9,7 @@ use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
-use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
+use crate::password::{LOCK, LOCK_COPY, Scope, finished_lock_of, locked};
 use crate::store::{
     StoredFile, copy_hashed, is_scratch_folder, own_listed_sum, plain_path, plain_size,
     same_contents, seal_in, stored,
@@ -231,8 +231,9 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             return Err(JobError::Locked.into());
         }
     }
-    // Protected files must stay protected: the target's password has to cover them too.
-    let scope = |b: &Path| lock_of(b).map(|l| l.map(|l| l.scope));
+    // Protected files must stay protected: the target's password has to cover them too. A
+    // backup half way through a password change holds some files in each form.
+    let scope = |b: &Path| finished_lock_of(b).map(|l| l.map(|l| l.scope));
     let (from_scope, into_scope) = (scope(from)?, scope(into)?);
     let covered = matches!(
         (from_scope, into_scope),
@@ -467,6 +468,8 @@ mod tests {
     use super::*;
     use crate::backup::update_sums;
     use crate::disk::folder_size;
+    #[cfg(windows)]
+    use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
 
@@ -831,6 +834,25 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, JobError::Locked.to_string());
         assert!(asked.get());
+        forget(&b);
+    }
+
+    #[test]
+    fn a_backup_whose_password_change_is_unfinished_is_not_merged() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("data/sms.txt", "from a"), ("files/a.jpg", "a")]);
+        put(&b, &[("data/calls.txt", "from b"), ("files/b.jpg", "b")]);
+        // A password set and its files not yet sealed: Lock was stopped before it finished.
+        set_password(&b, "b", Scope::Data).unwrap();
+
+        for (from, into) in [(&a, &b), (&b, &a)] {
+            let err = merge_backups(from, into, &|_| {}).unwrap_err();
+
+            assert!(err.contains("was not finished"), "{err}");
+        }
+        assert!(!b.join("files/a.jpg").exists());
+        assert!(!a.join("files/b.jpg").exists());
         forget(&b);
     }
 

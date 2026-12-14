@@ -13,8 +13,8 @@ use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
 use crate::library::survey::{Survey, entry_time, survey};
 use crate::password::{
-    LOCK, LOCK_COPY, Scope, crypt, forget, hex, key, lock_of, make_recovery, protect_until, relist,
-    set_password,
+    LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, make_recovery,
+    protect_until, relist, set_password,
 };
 use crate::store::{
     StoredFile, is_scratch_folder, listed_sum, one_form_each, plain_path, plain_size,
@@ -194,13 +194,7 @@ pub fn save_archive(
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
 ) -> Result<String, JobError> {
-    let lock = lock_of(root)?;
-    if lock.as_ref().is_some_and(|l| l.pending.is_some()) {
-        return Err(
-            "A change to this backup's password was not finished. Choose Lock on the backup to finish it first."
-                .into(),
-        );
-    }
+    let lock = finished_lock_of(root)?;
     if lock.is_some() && password.is_none_or(str::is_empty) {
         return Err("This backup has a password, so its archive needs one too.".into());
     }
@@ -895,7 +889,7 @@ mod tests {
         }
     }
     use crate::backup::{REPORT, update_sums, verify};
-    use crate::password::{forget, protect, unlock};
+    use crate::password::{forget, lock_of, protect, unlock};
     use crate::store::read_text;
 
     fn backup(root: &Path) {

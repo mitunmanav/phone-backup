@@ -325,6 +325,19 @@ pub fn lock_of(root: &Path) -> Result<Option<Lock>, String> {
     read_through(root, true)
 }
 
+/// Said when a change to a backup's password was stopped part way: its files are partly in
+/// the old form and partly in the new, so nothing may copy them until it is finished.
+pub const UNFINISHED: &str = "A change to this backup's password was not finished. Choose Lock on the backup to finish it first.";
+
+/// [`lock_of`], or Err with [`UNFINISHED`] when a change to the password was not finished.
+pub fn finished_lock_of(root: &Path) -> Result<Option<Lock>, String> {
+    let lock = lock_of(root)?;
+    if lock.as_ref().is_some_and(|l| l.pending.is_some()) {
+        return Err(UNFINISHED.into());
+    }
+    Ok(lock)
+}
+
 /// [`lock_of`], from the cache when `cached` and the file's size and time are unchanged. A
 /// change is always read from the drive: another program can save the file with the same size
 /// and, on a FAT drive, within the same 2 seconds, and saving a stale copy would undo it.
