@@ -1151,36 +1151,7 @@ impl App {
             }
             Ask::Archive(path, pw, again, err, must) => {
                 let (name, _) = label_of(path);
-                let must = *must;
-                let ready = !must || (!pw.is_empty() && !again.is_empty());
-                confirm(
-                    ctx,
-                    &format!("Save {name} as one file"),
-                    "Choose where…",
-                    "Cancel",
-                    ready,
-                    |ui| {
-                        ui.label(if must {
-                        "This backup has a password, so the archive gets one too. It can be the same password or another."
-                    } else {
-                        "A password is optional. Without one, anyone with the file can open it."
-                    });
-                        for (label, text) in
-                            [("Password", &mut *pw), ("Type it again", &mut *again)]
-                        {
-                            ui.label(label);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut **text)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        }
-                        if let Some(e) = err {
-                            ui.label(RichText::new(e.as_str()).color(t.error));
-                        }
-                        ui.label(muted("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup."));
-                    },
-                )
+                archive_dialog(ctx, t, &name, (pw, again), err.as_deref(), *must)
             }
             Ask::OpenArchive(_, pw) => {
                 let ready = !pw.is_empty();
@@ -1688,6 +1659,51 @@ pub(crate) fn forget_typing(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
 }
 
+/// Asks for the password of a new archive of the backup `name`: needed when the backup has one
+/// (`must`), optional otherwise. Enter in either box answers as the button does.
+fn archive_dialog(
+    ctx: &egui::Context,
+    t: &Tokens,
+    name: &str,
+    (pw, again): (
+        &mut zeroize::Zeroizing<String>,
+        &mut zeroize::Zeroizing<String>,
+    ),
+    err: Option<&str>,
+    must: bool,
+) -> Option<bool> {
+    let ready = !must || (!pw.is_empty() && !again.is_empty());
+    let mut entered = false;
+    confirm(
+        ctx,
+        &format!("Save {name} as one file"),
+        "Choose where…",
+        "Cancel",
+        ready,
+        |ui| {
+            ui.label(if must {
+                "This backup has a password, so the archive gets one too. It can be the same password or another."
+            } else {
+                "A password is optional. Without one, anyone with the file can open it."
+            });
+            for (label, text) in [("Password", pw), ("Type it again", again)] {
+                ui.label(label);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut **text)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                entered |= typed_in(ui, &r);
+            }
+            if let Some(e) = err {
+                ui.label(RichText::new(e).color(t.error));
+            }
+            ui.label(RichText::new("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup.").color(t.muted));
+        },
+    )
+    .or((entered && ready).then_some(true))
+}
+
 fn password_dialog(
     ctx: &egui::Context,
     t: &Tokens,
@@ -1696,7 +1712,9 @@ fn password_dialog(
     busy: bool,
 ) -> Option<bool> {
     let muted = |s: &str| RichText::new(s).color(t.muted);
-    let typed = |ui: &mut egui::Ui, label: &str, text: &mut String, focus: bool| {
+    // The first field starts with the cursor in it. Enter in a field answers as the button.
+    let entered = std::cell::Cell::new(false);
+    let typed = |ui: &mut egui::Ui, label: &str, text: &mut String| {
         ui.label(label);
         let r = ui.add_enabled(
             !busy,
@@ -1704,11 +1722,11 @@ fn password_dialog(
                 .password(true)
                 .desired_width(f32::INFINITY),
         );
-        // The first field starts with the cursor in it; a click elsewhere is left alone.
-        if focus && ui.memory(|m| m.focused().is_none()) {
-            r.request_focus();
+        if typed_in(ui, &r) {
+            entered.set(true);
         }
     };
+    let enter = |ready: bool| (entered.get() && ready).then_some(true);
     let error = |ui: &mut egui::Ui, err: &Option<String>| {
         if let Some(e) = err {
             ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1725,8 +1743,8 @@ fn password_dialog(
             let ready = *sure && !pw.is_empty() && !again.is_empty() && !busy;
             let title = format!("Protect {name} with a password");
             confirm(ctx, &title, "Protect", "Cancel", ready, |ui| {
-                typed(ui, "Password", pw, true);
-                typed(ui, "Type it again", again, false);
+                typed(ui, "Password", pw);
+                typed(ui, "Type it again", again);
                 error(ui, err);
                 checking(ui, t, busy);
                 ui.add_space(6.0);
@@ -1742,6 +1760,7 @@ fn password_dialog(
                 ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
                 ui.label(muted("To open a protected file in another program, Phone Backup puts an unprotected copy of it in Windows' temporary folder until Phone Backup closes."));
             })
+            .or(enter(ready))
         }
         PwStep::Change { pw, again, err } => {
             let ready = !pw.is_empty() && !again.is_empty() && !busy;
@@ -1752,8 +1771,8 @@ fn password_dialog(
                 "Cancel",
                 ready,
                 |ui| {
-                    typed(ui, "New password", pw, true);
-                    typed(ui, "Type it again", again, false);
+                    typed(ui, "New password", pw);
+                    typed(ui, "Type it again", again);
                     error(ui, err);
                     checking(ui, t, busy);
                     ui.label(muted(
@@ -1764,6 +1783,7 @@ fn password_dialog(
                     ));
                 },
             )
+            .or(enter(ready))
         }
         PwStep::Remove => confirm(
             ctx,
@@ -1910,6 +1930,77 @@ mod tests {
         forget_typing(&ctx);
 
         assert!(egui::text_edit::TextEditState::load(&ctx, id).is_none());
+    }
+
+    /// Frames of a dialog: two to settle, then one in which `keys` are pressed. What the last
+    /// frame answered.
+    fn press(
+        keys: &[egui::Key],
+        mut dialog: impl FnMut(&egui::Context) -> Option<bool>,
+    ) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut answer = None;
+        for keys in [&[][..], &[], keys] {
+            let events = keys
+                .iter()
+                .flat_map(|&key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| answer = dialog(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        answer
+    }
+
+    #[test]
+    fn enter_answers_the_archive_and_password_dialogs_once_they_are_filled_in() {
+        let t = tokens(false);
+        let typed = || zeroize::Zeroizing::new(String::from("hunter22"));
+        let (mut pw, mut again, mut empty) = (typed(), typed(), Default::default());
+        let filled =
+            |ctx: &egui::Context| archive_dialog(ctx, &t, "P", (&mut pw, &mut again), None, true);
+        assert_eq!(press(&[egui::Key::Enter], filled), Some(true));
+        let half =
+            |ctx: &egui::Context| archive_dialog(ctx, &t, "P", (&mut pw, &mut empty), None, true);
+        assert_eq!(press(&[egui::Key::Enter], half), None);
+
+        let mut step = PwStep::New {
+            pw: typed(),
+            again: typed(),
+            all: false,
+            sure: true,
+            err: None,
+        };
+        let new = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], new), Some(true));
+        let mut step = PwStep::Change {
+            pw: typed(),
+            again: typed(),
+            err: None,
+        };
+        let change = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], change), Some(true));
+        // Not sure yet: Enter does nothing.
+        let mut step = PwStep::New {
+            pw: typed(),
+            again: typed(),
+            all: false,
+            sure: false,
+            err: None,
+        };
+        let unsure = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], unsure), None);
     }
 
     fn app() -> App {
