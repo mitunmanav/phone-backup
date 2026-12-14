@@ -67,7 +67,8 @@ jobs:
           TMPDIR: /dev/shm
           # A weekly run has no inputs.
           SECONDS_EACH: ${{ inputs.seconds || '600' }}
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time="$SECONDS_EACH"
+          TARGET: ${{ matrix.target }}
+        run: cargo fuzz run "$TARGET" -- -max_total_time="$SECONDS_EACH"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}

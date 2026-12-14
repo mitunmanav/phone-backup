@@ -258,8 +258,9 @@ fn enclosing_mod<'a>(before: &[&'a str], depth: usize) -> Option<&'a str> {
     opener.strip_prefix("mod ")?.strip_suffix(" {")
 }
 
-/// The lines of every `run:` script in a workflow, each with its line number: the `run:` line's
-/// own text, and for `run: |` the lines indented under it.
+/// The lines of every `run:` script in a workflow, and of every action's `script:`, each with its
+/// line number: the key's own line, and for a block (`|`, `|-`, `>`, `>-` ...) the lines indented
+/// under it.
 fn run_scripts(text: &str) -> Vec<(usize, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
@@ -270,15 +271,19 @@ fn run_scripts(text: &str) -> Vec<(usize, String)> {
             .trim_start()
             .strip_prefix("- ")
             .unwrap_or(line.trim_start());
-        let Some(rest) = key.strip_prefix("run:") else {
+        let Some(rest) = key
+            .strip_prefix("run:")
+            .or_else(|| key.strip_prefix("script:"))
+        else {
             n += 1;
             continue;
         };
         out.push((n + 1, rest.to_string()));
         n += 1;
-        if rest.trim() == "|" {
-            while n < lines.len() && (lines[n].trim().is_empty() || indent(lines[n]) > indent(line))
-            {
+        // The block is what is indented past the key itself, which `- ` moves right.
+        let column = line.len() - key.len();
+        if rest.trim_start().starts_with(['|', '>']) {
+            while n < lines.len() && (lines[n].trim().is_empty() || indent(lines[n]) > column) {
                 out.push((n + 1, lines[n].to_string()));
                 n += 1;
             }
@@ -298,15 +303,18 @@ fn workflow_scripts_take_step_values_from_env_not_their_text() {
     {
         let text = fs::read_to_string(&path).unwrap();
         for (n, line) in run_scripts(&text) {
-            for source in ["steps.", "needs.", "inputs.", "github.event"] {
-                assert!(
-                    !line.contains(&format!("${{{{ {source}")),
-                    "{rel}:{n}: a `run:` script reads `${{{{ {}... }}}}` from its own text. Pass it in through the step's `env:` and read it as an environment variable.",
-                    source.trim_end_matches('.')
-                );
-            }
+            assert!(
+                !pastes_a_value(&line),
+                "{rel}:{n}: a `run:` script reads a `${{{{ }}}}` value from its own text. Pass it in through the step's `env:` and read it as an environment variable."
+            );
         }
     }
+}
+
+/// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
+/// matrix value is no safer: the list can change, and `env:` costs one line.
+fn pastes_a_value(line: &str) -> bool {
+    line.contains("${{")
 }
 
 #[test]
@@ -314,6 +322,26 @@ fn a_run_script_is_read_whole_and_nothing_after_it() {
     let text = "      - run: echo one\n      - name: two\n        run: |\n          echo ${{ steps.a.outputs.b }}\n\n          echo three\n        env:\n          X: ${{ steps.c.outputs.d }}\n";
     let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
     assert_eq!(lines, [1, 3, 4, 5, 6]);
+}
+
+#[test]
+fn every_block_style_of_a_script_is_read() {
+    // `|-`, `>` and `>-` hold a script just as `|` does, and so does an action's `script:`.
+    let text = "      - run: |-\n          a\n      - run: >\n          b\n      - run: >-\n          c\n        with:\n          script: |\n            d\n          other: e\n";
+    let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(lines, [1, 2, 3, 4, 5, 6, 8, 9]);
+}
+
+#[test]
+fn a_value_pasted_into_a_script_is_found_however_it_is_spaced() {
+    for line in [
+        "echo ${{ steps.a.outputs.b }}",
+        "echo ${{steps.a.outputs.b}}",
+        "echo ${{  matrix.target }}",
+    ] {
+        assert!(pastes_a_value(line), "{line}");
+    }
+    assert!(!pastes_a_value("echo \"$TARGET\""));
 }
 
 #[test]
