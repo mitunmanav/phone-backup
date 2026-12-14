@@ -129,9 +129,9 @@ fn local_copies_match(root: &Path, wanted: Vec<OnPhone>) -> Vec<OnPhone> {
 /// For each of `files`, whether its backup copy on this computer still matches, checked a few
 /// at a time. Sealed copies are read again only when `read_sealed`.
 fn copies_match(root: &Path, files: &[&OnPhone], read_sealed: bool) -> Vec<bool> {
-    let check = |f: &&OnPhone| match read_sealed || !store::is_sealed(&f.3) {
-        true => local_copy_matches(root, f),
-        false => local_copy_in_place(root, f),
+    let check = |f: &&OnPhone| match (read_sealed, store::StoredFile::at(&f.3)) {
+        (false, store::StoredFile::Sealed(_)) => local_copy_in_place(root, f),
+        _ => local_copy_matches(root, f),
     };
     job::par_map(files, check, &mut |_| {})
 }
