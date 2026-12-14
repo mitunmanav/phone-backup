@@ -9,7 +9,8 @@ param(
     [string]$Publisher,
     [string]$PublisherDisplay,
     [string]$Out = 'dist',
-    # Only for CI's package checks, which never reach a phone. A Store upload must carry the helper.
+    # Only to try the packaging with an exe built without Android tools. A Store upload must carry
+    # the helper.
     [switch]$AllowNoHelper
 )
 

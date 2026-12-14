@@ -233,7 +233,7 @@ jobs:
 
   # The very package that goes to the Store, with its phone helper: installed, started, and put
   # through Microsoft's own app checks, the ones the Store runs on an upload. CI checks a package
-  # built without the helper. A pre-release has no package.
+  # of its own test build, whose helper is signed with the debug key. A pre-release has no package.
   store-check:
     name: Check Store package
     needs: release

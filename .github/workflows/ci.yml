@@ -121,26 +121,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+      # The release exe the checks job built, with its phone helper, as Release packages it:
+      # building it again here took the longest step of the run.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # No companion app here: build.rs puts in an empty helper, which the package checks do not look at.
-      - name: Build release binary
-        run: cargo build --locked --release
+          name: PhoneBackup-test-build-${{ github.sha }}
+          path: test-build
 
       # The made-up phones and backups for layout checks are built into test builds only.
       - name: Check the release has no test data
         shell: pwsh
         run: |
-          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
+          $exe = [IO.File]::ReadAllText("test-build/PhoneBackup-test-windows-x64.exe", [Text.Encoding]::Latin1)
           if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
 
       - name: Build Store package
         shell: powershell
-        run: packaging\msix\build.ps1 -AllowNoHelper
+        run: packaging\msix\build.ps1 -Exe test-build\PhoneBackup-test-windows-x64.exe
 
       - name: Check the package has its taskbar icons
         shell: powershell

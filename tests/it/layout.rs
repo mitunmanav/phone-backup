@@ -2000,3 +2000,30 @@ fn the_site_check_runs_only_packages_from_its_lock_file() {
         );
     }
 }
+
+#[test]
+fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
+    let ci = read(".github/workflows/ci.yml");
+    let store = job(&ci, "store-package");
+    let has = |want: &str| store.iter().any(|l| l.contains(want));
+    // The release exe takes the longest step of a run to build; the checks job has built it.
+    assert!(
+        !has("cargo build"),
+        "ci.yml: store-package builds the app again. Package the exe the checks job uploaded."
+    );
+    assert!(
+        has("needs: checks") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
+        "ci.yml: store-package must take the exe from the checks job's test build."
+    );
+    for step in [
+        "PB_FIXTURE: unknown word",
+        "'resources.pri'",
+        "packaging\\msix\\test-install.ps1",
+        "packaging\\msix\\wack.ps1",
+    ] {
+        assert!(
+            has(step),
+            "ci.yml: store-package no longer runs the check with `{step}`."
+        );
+    }
+}
