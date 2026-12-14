@@ -6,6 +6,12 @@ const PAGE: usize = 200;
 const ROW: f32 = 48.0;
 /// Past this many previews, those of messages no longer on screen are freed.
 const PREVIEWS_KEPT: usize = 200;
+/// Messages this far above and below the view are drawn and get previews too, so a short
+/// scroll finds them ready.
+const VIEW_MARGIN: f32 = 400.0;
+/// Before a conversation is first drawn, its newest this many messages are taken as on screen:
+/// it opens at the bottom.
+const FIRST_VIEW: usize = 30;
 
 /// Paths to make previews of, each asked under its request's number.
 type PreviewAsk = (u64, Vec<PathBuf>);
@@ -34,8 +40,16 @@ pub(crate) struct Reading {
     /// Previews of the open conversation's attachments on screen, made on a worker. None: not
     /// a picture. Another conversation drops them.
     previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    /// The conversation, messages drawn and search words that previews were asked for.
-    previews_for: Option<(usize, usize, String)>,
+    /// The conversation, messages drawn, search words and messages in view that previews were
+    /// asked for.
+    previews_for: Option<(usize, usize, String, Vec<usize>)>,
+    /// The messages of the open conversation in view (and near it) when it was last drawn.
+    /// None until it is drawn.
+    in_view: Option<Vec<usize>>,
+    /// The height of each message of the open conversation once drawn, for the width it was
+    /// drawn at: only the messages in view are drawn, so the others' places come from these.
+    heights: HashMap<usize, f32>,
+    heights_width: f32,
     /// The newest preview request; a worker making older ones stops, and what it made is dropped.
     preview_gen: Arc<AtomicU64>,
     preview_tx: mpsc::Sender<(u64, PathBuf, Option<egui::ColorImage>)>,
@@ -92,6 +106,9 @@ impl Reading {
             limit: PAGE,
             previews: HashMap::new(),
             previews_for: None,
+            in_view: None,
+            heights: HashMap::new(),
+            heights_width: 0.0,
             preview_gen: Arc::new(AtomicU64::new(0)),
             preview_tx,
             preview_rx,
@@ -147,6 +164,7 @@ impl Reading {
         if self.part == Part::Messages && self.open.is_some_and(|i| !self.shown.contains(&i)) {
             self.open = None;
         }
+        self.in_view = None;
         self.open_shown = self.open.map_or(Vec::new(), |i| match lower {
             None => (0..self.book.threads[i].messages.len()).collect(),
             Some(l) => (0..l.texts[i].len())
@@ -158,6 +176,7 @@ impl Reading {
     fn open(&mut self, thread: usize) {
         self.open = Some(thread);
         self.limit = PAGE;
+        self.heights.clear();
         self.refilter();
     }
 
@@ -185,57 +204,89 @@ impl Reading {
         }
     }
 
-    /// One conversation, newest at the bottom.
+    /// One conversation, newest at the bottom. Only the messages in view are drawn; the
+    /// others take the height they had when last drawn, or a guess until then.
     fn thread(&mut self, ui: &mut egui::Ui, t: &Tokens, index: usize) {
         self.load_previews(ui.ctx(), index);
         let th = &self.book.threads[index];
         ui.add(egui::Label::new(RichText::new(&th.who).font(semibold(14.0))).truncate());
-        // shortcut: draws the newest messages and adds more by the click, because message heights
-        // vary and show_rows needs them equal; measure each height if long chats feel slow.
+        let from = self.open_shown.len().saturating_sub(self.limit);
+        if from > 0
+            && ui
+                .button(format!("Show earlier ({})", count(from)))
+                .clicked()
+        {
+            self.limit += PAGE;
+        }
+        let rows = &self.open_shown[from..];
+        let gap = ui.spacing().item_spacing.y;
+        let (heights, in_view) = (&mut self.heights, &mut self.in_view);
         egui::ScrollArea::vertical()
             .id_salt(("thread", index))
             .auto_shrink(false)
             .stick_to_bottom(true)
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, view| {
                 ui.set_width(ui.available_width());
-                let from = self.open_shown.len().saturating_sub(self.limit);
-                if from > 0
-                    && ui
-                        .button(format!("Show earlier ({})", count(from)))
-                        .clicked()
-                {
-                    self.limit += PAGE;
-                }
                 let width = ui.available_width();
-                for &i in &self.open_shown[from..] {
+                if (self.heights_width - width).abs() > 0.5 {
+                    heights.clear();
+                    self.heights_width = width;
+                }
+                let bubble = (width * 0.8 - 24.0).max(120.0);
+                let tops = row_tops(rows.iter().map(|&i| {
+                    heights
+                        .get(&i)
+                        .copied()
+                        .unwrap_or_else(|| guess_height(&th.messages[i], bubble))
+                        + gap
+                }));
+                ui.set_height(tops.last().copied().unwrap_or(0.0));
+                let near = egui::Rangef::new(view.min.y - VIEW_MARGIN, view.max.y + VIEW_MARGIN);
+                let drawn = rows_in_view(&tops, near);
+                *in_view = Some(rows[drawn.clone()].to_vec());
+                let top = ui.max_rect().top();
+                for at in drawn {
+                    let i = rows[at];
                     let said = &th.messages[i];
+                    let place = egui::Rect::from_min_size(
+                        egui::pos2(ui.max_rect().left(), top + tops[at]),
+                        vec2(width, f32::INFINITY),
+                    );
                     let side = if said.me { Align::Max } else { Align::Min };
                     let fill = if said.me { t.info } else { t.surface };
-                    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(side), |ui| {
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, t.line))
-                            .corner_radius(8)
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                // Stays on its side's layout: the bubble then hugs what is inside.
-                                ui.set_max_width((width * 0.8 - 24.0).max(120.0));
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let from = if said.me { "Me" } else { "Them" };
-                                ui.label(
-                                    RichText::new(format!("{from}, {}", said.when))
-                                        .color(t.muted)
-                                        .size(12.0),
-                                );
-                                if !said.text.is_empty() {
-                                    let text = egui::Label::new(&said.text);
-                                    ui.add(text.wrap().halign(Align::Min));
-                                }
-                                for (name, path) in &said.files {
-                                    attachment(ui, &self.previews, name, path.as_deref());
-                                }
-                            });
-                    });
+                    let drew = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(place)
+                            .layout(Layout::top_down(side))
+                            .id_salt(("message", i)),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0, t.line))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    // Stays on its side's layout: the bubble then hugs what is
+                                    // inside.
+                                    ui.set_max_width(bubble);
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    let from = if said.me { "Me" } else { "Them" };
+                                    ui.label(
+                                        RichText::new(format!("{from}, {}", said.when))
+                                            .color(t.muted)
+                                            .size(12.0),
+                                    );
+                                    if !said.text.is_empty() {
+                                        let text = egui::Label::new(&said.text);
+                                        ui.add(text.wrap().halign(Align::Min));
+                                    }
+                                    for (name, path) in &said.files {
+                                        attachment(ui, &self.previews, name, path.as_deref());
+                                    }
+                                });
+                        },
+                    );
+                    heights.insert(i, drew.response.rect.height());
                 }
             });
     }
@@ -253,20 +304,28 @@ impl Reading {
             });
             self.previews.insert(path, texture);
         }
+        let from = self.open_shown.len().saturating_sub(self.limit);
+        let on_screen: Vec<usize> = match &self.in_view {
+            Some(rows) => rows.clone(),
+            None => {
+                let drawn = &self.open_shown[from..];
+                drawn[drawn.len().saturating_sub(FIRST_VIEW)..].to_vec()
+            }
+        };
         // The search words, not how many messages they find: two searches can find as many.
-        let want = (index, self.limit, self.query.clone());
+        let want = (index, self.limit, self.query.clone(), on_screen);
         if self.previews_for.as_ref() == Some(&want) {
             return;
         }
         if self.previews_for.as_ref().is_none_or(|(i, ..)| *i != index) {
             self.previews.clear();
         }
-        self.previews_for = Some(want);
-        let from = self.open_shown.len().saturating_sub(self.limit);
         let messages = &self.book.threads[index].messages;
-        let on_screen = preview_paths(messages, &self.open_shown[from..], &HashMap::<_, ()>::new());
+        let rows = &want.3;
+        let on_screen = preview_paths(messages, rows, &HashMap::<_, ()>::new());
         forget_thumbs(&mut self.previews, &on_screen, PREVIEWS_KEPT);
-        let paths = preview_paths(messages, &self.open_shown[from..], &self.previews);
+        let paths = preview_paths(messages, rows, &self.previews);
+        self.previews_for = Some(want);
         let asked = self.preview_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let ask = self.preview_ask.get_or_insert_with(|| {
             let (ask, asks) = mpsc::channel();
@@ -383,6 +442,37 @@ fn make_previews(
             ctx.request_repaint();
         }
     }
+}
+
+/// Where each row starts, from the rows' heights, and where the last ends.
+fn row_tops(heights: impl Iterator<Item = f32>) -> Vec<f32> {
+    let mut tops = vec![0.0];
+    let mut y = 0.0;
+    for h in heights {
+        y += h;
+        tops.push(y);
+    }
+    tops
+}
+
+/// The rows that reach into `view`, given where each starts (`tops`, as `row_tops` makes it).
+fn rows_in_view(tops: &[f32], view: egui::Rangef) -> std::ops::Range<usize> {
+    let rows = tops.len().saturating_sub(1);
+    let first = tops[1..].partition_point(|&end| end <= view.min);
+    let last = tops[..rows].partition_point(|&start| start < view.max);
+    first.min(last)..last
+}
+
+/// A message's height before it is first drawn: its lines of text at about 7 points a letter,
+/// and a preview and a name for each attachment.
+fn guess_height(said: &crate::export::Said, width: f32) -> f32 {
+    let per_line = ((width - 24.0) / 7.0).max(10.0) as usize;
+    let lines: usize = said
+        .text
+        .lines()
+        .map(|l| l.chars().count().div_ceil(per_line).max(1))
+        .sum();
+    12.0 + 16.0 + 18.0 * lines as f32 + 104.0 * said.files.len() as f32
 }
 
 fn preview_paths<T>(
@@ -632,6 +722,63 @@ mod tests {
         assert_eq!(asked(&r), 3);
         assert_eq!(r.previews.len(), 1);
         assert!(r.previews.contains_key(Path::new("b.jpg")));
+    }
+
+    #[test]
+    fn a_long_conversation_keeps_previews_only_near_the_view() {
+        let messages = (0..PREVIEWS_KEPT + 100)
+            .map(|n| crate::export::Said {
+                when: String::new(),
+                me: false,
+                text: String::new(),
+                files: vec![("p".into(), Some(PathBuf::from(format!("{n}.jpg"))))],
+            })
+            .collect();
+        let book = Book {
+            threads: vec![Thread {
+                who: "Ann".into(),
+                messages,
+            }],
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut r = Reading::new(String::new(), book);
+        let ctx = egui::Context::default();
+        // The worker's requests come here instead.
+        let (ask, asks) = mpsc::channel();
+        r.preview_ask = Some(ask);
+        r.open(0);
+        r.load_previews(&ctx, 0);
+        // Every message got its preview, then Show earlier was clicked.
+        for n in 0..PREVIEWS_KEPT + 100 {
+            r.previews.insert(PathBuf::from(format!("{n}.jpg")), None);
+        }
+        r.limit = PREVIEWS_KEPT + 100;
+
+        r.load_previews(&ctx, 0);
+        assert!(r.previews.len() <= PREVIEWS_KEPT);
+
+        // Scrolled to the top: those are asked for, not the newest.
+        r.in_view = Some(vec![0, 1, 2]);
+        r.previews.clear();
+        r.load_previews(&ctx, 0);
+        let (_, paths) = asks.try_iter().last().unwrap();
+        assert_eq!(paths, ["2.jpg", "1.jpg", "0.jpg"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn only_the_rows_that_reach_into_the_view_are_drawn() {
+        let tops = row_tops([10.0; 5].into_iter());
+        assert_eq!(tops, [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
+        assert_eq!(rows_in_view(&tops, egui::Rangef::new(25.0, 45.0)), 2..5);
+        assert_eq!(rows_in_view(&tops, egui::Rangef::new(0.0, 10.0)), 0..1);
+        assert_eq!(rows_in_view(&tops, egui::Rangef::new(-400.0, 1000.0)), 0..5);
+        assert_eq!(rows_in_view(&tops, egui::Rangef::new(60.0, 90.0)), 5..5);
+        assert_eq!(
+            rows_in_view(&row_tops([].into_iter()), egui::Rangef::new(0.0, 9.0)),
+            0..0
+        );
     }
 
     #[test]
