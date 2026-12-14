@@ -454,6 +454,9 @@ struct App {
     tool_status: String,
     /// What the last tool said, and in which panel.
     tool_msg: Option<(&'static str, Result<String, String>)>,
+    /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
+    /// is there (None while it is looked for): looked for once, off the window's thread.
+    jpg_seen: Option<(PathBuf, Option<bool>)>,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -779,6 +782,7 @@ impl App {
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             tool_status: String::new(),
             tool_msg: None,
+            jpg_seen: None,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,

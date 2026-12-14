@@ -574,7 +574,7 @@ impl App {
                 .on_disabled_hover_text("Wait for the job to finish.")
                 .clicked()
             {
-                self.show_ask(Ask::History(b.clone(), listed_runs(&b), version));
+                self.ask_version(b.clone(), version);
             }
         }
         ui.add_enabled(
@@ -808,10 +808,7 @@ impl App {
                     self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
                 }
             }
-            Some((_, path)) => {
-                let older = library::versions(&path).saturating_sub(1);
-                self.show_ask(Ask::Delete(path, older));
-            }
+            Some((_, path)) => self.ask_delete(path),
             None => {}
         }
         row
@@ -1488,18 +1485,31 @@ impl App {
                 };
                 self.show_ask(Ask::Password(path, step));
             }
+            // Both read or write the backup's password file: off the window's thread.
             PwStep::Finish => {
-                let remove = password::lock_of(&path)
-                    .is_ok_and(|l| l.is_some_and(|l| l.pending == Some(password::Pending::Remove)));
-                self.protect(path, remove);
+                let root = path.clone();
+                self.later(
+                    move || {
+                        password::lock_of(&root).is_ok_and(|l| {
+                            l.is_some_and(|l| l.pending == Some(password::Pending::Remove))
+                        })
+                    },
+                    move |app, r| app.protect(path, r.unwrap_or(false)),
+                );
             }
-            PwStep::Scope(scope) => match password::set_scope(&path, scope) {
-                Ok(()) => self.protect(path, false),
-                Err(e) => {
-                    self.job = Job::Protect;
-                    self.tidy_msg = Some(Err(e));
-                }
-            },
+            PwStep::Scope(scope) => {
+                let root = path.clone();
+                self.later(
+                    move || password::set_scope(&root, scope),
+                    move |app, r| match r.and_then(|r| r) {
+                        Ok(()) => app.protect(path, false),
+                        Err(e) => {
+                            app.job = Job::Protect;
+                            app.tidy_msg = Some(Err(e));
+                        }
+                    },
+                );
+            }
             PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
             PwStep::Lock => password::forget(&path),
             PwStep::Rekey | PwStep::NewRecovery => {
@@ -1570,6 +1580,36 @@ fn checking(ui: &mut egui::Ui, t: &Tokens, busy: bool) {
             ui.add(egui::Spinner::new().size(16.0));
             ui.label(RichText::new("Checking the password…").color(t.muted));
         });
+    }
+}
+
+impl App {
+    /// Shows the versions of the backup `b` to choose from, `version` ticked. Reading them
+    /// reads every run of the backup: off the window's thread, the dialog opening when done.
+    fn ask_version(&mut self, b: PathBuf, version: Option<String>) {
+        let root = b.clone();
+        self.later(
+            move || listed_runs(&root),
+            move |app, r| {
+                app.show_ask(match r {
+                    Ok(runs) => Ask::History(b, runs, version),
+                    Err(e) => Ask::Note("The versions could not be read".into(), e),
+                })
+            },
+        );
+    }
+
+    /// Asks before the backup at `path` is deleted, saying how many older versions go with
+    /// it: counting them reads its runs, off the window's thread.
+    fn ask_delete(&mut self, path: PathBuf) {
+        let root = path.clone();
+        self.later(
+            move || library::versions(&root).saturating_sub(1),
+            move |app, r| match r {
+                Ok(older) => app.show_ask(Ask::Delete(path, older)),
+                Err(e) => app.show_ask(Ask::Note("The backup could not be read".into(), e)),
+            },
+        );
     }
 }
 
@@ -2001,6 +2041,44 @@ mod tests {
         };
         let unsure = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
         assert_eq!(press(&[egui::Key::Enter], unsure), None);
+    }
+
+    /// Hands the next worker result to the window, as a frame would.
+    fn next_result(app: &mut App) {
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+    }
+
+    #[test]
+    fn the_backups_runs_are_read_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+
+        app.ask_delete(dir.path().to_path_buf());
+        assert!(app.ask.is_none(), "not read yet");
+        next_result(&mut app);
+        assert!(matches!(app.ask, Some(Ask::Delete(_, 0))));
+
+        app.ask = None;
+        app.ask_version(dir.path().to_path_buf(), None);
+        assert!(app.ask.is_none(), "not read yet");
+        next_result(&mut app);
+        assert!(matches!(&app.ask, Some(Ask::History(_, runs, None)) if runs.is_empty()));
+    }
+
+    #[test]
+    fn the_password_files_scope_is_written_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+
+        // No password here: the write fails, and says so when it comes back.
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::Data),
+        );
+        assert!(app.tidy_msg.is_none(), "not written yet");
+        next_result(&mut app);
+        assert!(matches!(app.tidy_msg, Some(Err(_))));
     }
 
     fn app() -> App {

@@ -503,21 +503,16 @@ impl App {
                             .add_filter("Zip archive", &["zip"])
                             .pick_file()
                     {
-                        match library::archive_has_password(&zip) {
-                            Ok(true) => self.show_ask(Ask::OpenArchive(zip, Default::default())),
-                            Ok(false) => self.open_zip(zip, None),
-                            Err(e) => self.tool_msg = Some(("zip", Err(e))),
-                        }
+                        self.open_zip_picked(zip);
                     }
                 }
                 "heic" => {
                     let done = matches!(self.tool_result("heic"), Some(Ok(_)));
                     if done
-                        && let Some(f) = &folder
-                        && f.join("jpg").is_dir()
+                        && let Some(jpg) = folder.as_deref().and_then(|f| self.jpg_folder(f))
                         && primary(ui, t, "Open jpg folder", true)
                     {
-                        let _ = phone::explorer().arg(f.join("jpg")).spawn();
+                        let _ = phone::explorer().arg(jpg).spawn();
                     }
                     let start = if done {
                         quiet(ui, t, "Convert to JPG", can).clicked()
@@ -528,6 +523,7 @@ impl App {
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, true)
                     {
+                        self.jpg_seen = None;
                         self.run_tool("heic", move |say| {
                             tools::Done::Text(tools::heic_to_jpg(&f, say))
                         });
@@ -803,6 +799,44 @@ impl App {
     }
 
     /// Unpacks a zip into the backup folder as a new backup.
+    /// Opens the zip file chosen: first looks, off the window's thread, whether it needs a
+    /// password, which reads the file.
+    fn open_zip_picked(&mut self, zip: PathBuf) {
+        let asked = zip.clone();
+        self.later(
+            move || library::archive_has_password(&asked),
+            move |app, r| match r.and_then(|r| r) {
+                Ok(true) => app.show_ask(Ask::OpenArchive(zip, Default::default())),
+                Ok(false) => app.open_zip(zip, None),
+                Err(e) => app.tool_msg = Some(("zip", Err(e))),
+            },
+        );
+    }
+
+    /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
+    /// once after the tool ended, off the window's thread, not on every frame: the drive may be
+    /// slow. None while it is looked for.
+    fn jpg_folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        let jpg = folder.join("jpg");
+        match &self.jpg_seen {
+            Some((f, seen)) if f == folder => return seen.unwrap_or(false).then_some(jpg),
+            _ => {}
+        }
+        self.jpg_seen = Some((folder.to_path_buf(), None));
+        let (looked, dir) = (folder.to_path_buf(), jpg);
+        self.later(
+            move || dir.is_dir(),
+            move |app, r| {
+                if let Some((f, seen)) = &mut app.jpg_seen
+                    && *f == looked
+                {
+                    *seen = Some(r.unwrap_or(false));
+                }
+            },
+        );
+        None
+    }
+
     pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<zeroize::Zeroizing<String>>) {
         let dest = self.dest.clone();
         self.run_tool("zip", move |say| {
@@ -1028,6 +1062,42 @@ mod tests {
         assert!(during);
         assert!(!app.phone_job.load(Ordering::Relaxed));
         assert!(!app.running());
+    }
+
+    #[test]
+    fn a_chosen_zip_is_read_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        app.open_zip_picked(dir.path().join("gone.zip"));
+        assert!(app.tool_msg.is_none(), "not read yet");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+
+        assert!(matches!(app.tool_msg, Some(("zip", Err(_)))));
+    }
+
+    #[test]
+    fn the_jpg_folder_is_looked_for_once_not_on_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("jpg")).unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        assert_eq!(app.jpg_folder(dir.path()), None, "still looking");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+        assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
+
+        // Known now: the drive is not asked again on the next frames.
+        fs::remove_dir(dir.path().join("jpg")).unwrap();
+        assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
+        assert!(app.rx.try_recv().is_err());
     }
 
     #[test]
