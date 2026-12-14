@@ -349,6 +349,17 @@ fn a_release_publishes_the_version_its_source_says() {
     }
     assert!(release.contains("which is already released"));
     assert!(release.contains("Run cargo build and commit Cargo.lock."));
+    // cargo metadata lists every package of a workspace; the first need not be the app.
+    assert!(
+        !release.contains(".packages[0]")
+            && release.contains("Where-Object name -eq 'phone-backup'"),
+        "release.yml must take the version of the phone-backup package by its name."
+    );
+    // 2.1.1+abc is no Windows or Store version, and the [version] cast would fail on it unclearly.
+    assert!(
+        release.contains("if ($version.Contains('+'))"),
+        "release.yml must refuse a version with build metadata (+...) in plain words."
+    );
 }
 
 /// The lines under `on:` → `push:` in a workflow, indented below `push:`.

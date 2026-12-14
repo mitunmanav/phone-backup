@@ -50,8 +50,12 @@ jobs:
         run: |
           # A rerun on an already released commit publishes nothing.
           if (git tag --points-at HEAD --list "v*") { "new=false" >> $env:GITHUB_OUTPUT; exit 0 }
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'phone-backup').version
+          if (-not $version) { throw "cargo metadata lists no phone-backup package." }
           $raise = "Raise version in Cargo.toml, run cargo build so Cargo.lock follows, commit both and merge again."
+          # Windows and the Store take no build metadata, and the tag would not match the files.
+          if ($version.Contains('+')) { throw "Cargo.toml says $version. A release has no +... part: remove it, run cargo build so Cargo.lock follows, commit both and merge again." }
           if (git tag --list "v$version") { throw "Cargo.toml says $version, which is already released. $raise" }
           $last = git tag --list "v*" | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
             ForEach-Object { [version]$_.Substring(1) } | Sort-Object -Descending | Select-Object -First 1
