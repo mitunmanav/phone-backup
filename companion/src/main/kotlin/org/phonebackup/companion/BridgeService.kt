@@ -241,18 +241,7 @@ class BridgeService : Service() {
 
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
     private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
-        rowsOf(uri, columns).use { rows ->
-            while (rows.moveToNext()) {
-                val item = JSONObject()
-                for (column in 0 until rows.columnCount) {
-                    // shortcut: photos are left out because bytes do not travel in JSON, add them with `adb pull` (section 3.3) when restore needs them.
-                    if (rows.getType(column) !in listOf(Cursor.FIELD_TYPE_NULL, Cursor.FIELD_TYPE_BLOB)) {
-                        item.put(rows.getColumnName(column), rows.getString(column))
-                    }
-                }
-                each(item)
-            }
-        }
+        rowsOf(uri, columns).use { eachRow(it, each) }
     }
 
     /**
