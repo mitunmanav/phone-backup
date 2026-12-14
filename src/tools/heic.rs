@@ -17,11 +17,13 @@ const ICC_MAX: usize = 255 * 65_519;
 /// The biggest HEIC file converted: the whole file is read into memory first.
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 
-/// The most pixels converted: decoding needs about 3 bytes for each, so a picture over this (or
-/// a damaged or made-up size) could use up the computer's memory and close the app.
-const MAX_PIXELS: u64 = 250_000_000;
+/// The most memory a picture's pixels may take while it is converted: the decoder's copy, a
+/// byte for each colour (and alpha) of each pixel, and the RGB copy made of it for the JPG,
+/// three more. A picture over this (or a damaged or made-up size) could use up the computer's
+/// memory and close the app. A 100 megapixel colour photo fits.
+const MAX_PIXEL_BYTES: u64 = 600_000_000;
 
-/// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXELS`].
+/// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXEL_BYTES`].
 const TOO_LARGE: &str = "too large";
 
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
@@ -309,7 +311,8 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
-    header_size_ok(d.width(), d.height())?;
+    let colours = d.colorspace().map(|c| c.num_components());
+    header_size_ok(d.width(), d.height(), colours)?;
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
         return Err("no size".into());
@@ -334,19 +337,28 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     )
 }
 
-/// A picture's size from its header, before any pixels are made: one over [`MAX_PIXELS`], or
-/// with no size to check, is refused, since its pixels could fill the memory.
-fn header_size_ok(w: Option<usize>, h: Option<usize>) -> Result<(), String> {
+/// A picture's size from its header, before any pixels are made: one whose pixels would take
+/// over [`MAX_PIXEL_BYTES`], or with no size to check, is refused, since its pixels could fill
+/// the memory. `colours` is how many values each pixel has (4 when the header does not say).
+fn header_size_ok(
+    w: Option<usize>,
+    h: Option<usize>,
+    colours: Option<usize>,
+) -> Result<(), String> {
     match (w, h) {
-        (Some(w), Some(h)) if too_many_pixels(w, h) => Err(TOO_LARGE.into()),
+        (Some(w), Some(h)) if too_big(w, h, colours.unwrap_or(4)) => Err(TOO_LARGE.into()),
         (Some(_), Some(_)) => Ok(()),
         _ => Err("no size".into()),
     }
 }
 
-/// True when a picture of `w` by `h` pixels is over [`MAX_PIXELS`].
-fn too_many_pixels(w: usize, h: usize) -> bool {
-    (w as u64).saturating_mul(h as u64) > MAX_PIXELS
+/// True when the pixels of a picture of `w` by `h`, with `colours` values each, would take over
+/// [`MAX_PIXEL_BYTES`] while it is converted.
+fn too_big(w: usize, h: usize, colours: usize) -> bool {
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul((colours as u64).saturating_add(3))
+        > MAX_PIXEL_BYTES
 }
 
 /// A picture as a JPG of quality 90 in memory, and whether `exif` is in it: none given, too big
@@ -664,21 +676,34 @@ mod tests {
 
     #[test]
     fn a_photo_whose_header_gives_no_size_is_not_decoded() {
-        assert_eq!(header_size_ok(Some(8_064), Some(6_048)), Ok(()));
+        assert_eq!(header_size_ok(Some(8_064), Some(6_048), Some(3)), Ok(()));
         assert_eq!(
-            header_size_ok(Some(20_000), Some(20_000)),
+            header_size_ok(Some(20_000), Some(20_000), Some(3)),
             Err(TOO_LARGE.into())
         );
-        assert_eq!(header_size_ok(None, Some(10)), Err("no size".into()));
-        assert_eq!(header_size_ok(Some(10), None), Err("no size".into()));
-        assert_eq!(header_size_ok(None, None), Err("no size".into()));
+        assert_eq!(header_size_ok(None, Some(10), None), Err("no size".into()));
+        assert_eq!(header_size_ok(Some(10), None, None), Err("no size".into()));
+        assert_eq!(header_size_ok(None, None, None), Err("no size".into()));
+    }
+
+    #[test]
+    fn a_150_megapixel_photo_is_refused_before_its_pixels_are_made() {
+        assert_eq!(
+            header_size_ok(Some(15_000), Some(10_000), Some(3)),
+            Err(TOO_LARGE.into())
+        );
+        assert_eq!(header_size_ok(Some(12_000), Some(8_000), Some(3)), Ok(()));
+        assert_eq!(
+            header_size_ok(Some(12_000), Some(8_000), None),
+            Err(TOO_LARGE.into())
+        );
     }
 
     #[test]
     fn a_photo_too_large_to_convert_is_skipped_and_named() {
-        assert!(too_many_pixels(20_000, 20_000));
-        assert!(too_many_pixels(usize::MAX, usize::MAX));
-        assert!(!too_many_pixels(8_064, 6_048));
+        assert!(too_big(20_000, 20_000, 3));
+        assert!(too_big(usize::MAX, usize::MAX, usize::MAX));
+        assert!(!too_big(8_064, 6_048, 3));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let big = put(root, "files/DCIM/huge.heic", b"");
