@@ -5,6 +5,7 @@
 )]
 
 mod bytes;
+mod lock;
 #[cfg(test)]
 pub(crate) mod odd;
 mod package;
@@ -13,6 +14,7 @@ mod staging;
 mod walk;
 
 pub use bytes::Bytes;
+pub use lock::{BackupLock, lock_backup};
 pub use package::{is_packaged, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;

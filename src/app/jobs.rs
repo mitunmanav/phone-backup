@@ -65,7 +65,8 @@ impl App {
                 .collect();
             let prune = |s: &mut backup::Summary| {
                 if may_prune(s)
-                    && let Err(e) = library::prune(&s.root, keep, months)
+                    && let Err(e) = disk::lock_backup(&s.root)
+                        .and_then(|_only_run| library::prune(&s.root, keep, months))
                 {
                     s.notes
                         .push(format!("Older versions could not all be removed: {e}"));
@@ -117,6 +118,10 @@ impl App {
         self.forget_transfer_check();
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
+            let _only_run = match disk::lock_backup(&folder) {
+                Ok(lock) => lock,
+                Err(e) => return End::Msg(Msg::Tidied(Err(e))),
+            };
             End::Msg(Msg::Tidied(if remove {
                 password::unprotect(&folder, report)
             } else {
@@ -280,6 +285,10 @@ impl App {
                 check_before_restore,
                 check_after_restore,
                 ..Pick::default()
+            };
+            let _only_run = match disk::lock_backup(&folder) {
+                Ok(lock) => lock,
+                Err(e) => return End::Msg(Msg::Restored(Err(e))),
             };
             let device = phone::AdbDevice::new(serial);
             let _awake = phone::stay_awake(&device, &phone::awake_marks());
@@ -573,8 +582,13 @@ impl App {
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
             let r = match into {
-                Some(into) => library::merge_backups(&from, &into, report),
-                None => library::delete_backup(&from),
+                Some(into) => disk::lock_backup(&from).and_then(|_from| {
+                    let _into = disk::lock_backup(&into)?;
+                    library::merge_backups(&from, &into, report)
+                }),
+                None => {
+                    disk::lock_backup(&from).and_then(|_only_run| library::delete_backup(&from))
+                }
             };
             End::Msg(Msg::Tidied(r))
         });

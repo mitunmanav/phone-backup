@@ -165,6 +165,57 @@ fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history()
     assert_eq!(fs::read_to_string(old).unwrap(), "notes");
 }
 
+/// The lock another computer's run leaves in the backup folder `root`, taken `ago` seconds ago.
+fn locked_elsewhere(root: &Path, ago: u64) -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lock = root.join(".phone-backup-lock.part");
+    fs::write(
+        &lock,
+        format!(
+            "Phone Backup is using this backup folder.\npid 4242\ncomputer OTHER-PC-7\nsince {}\n",
+            now - ago
+        ),
+    )
+    .unwrap();
+    lock
+}
+
+#[test]
+fn a_backup_waits_while_another_computer_backs_up_into_the_same_folder() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    let lock = locked_elsewhere(&root, 60);
+
+    let Err(err) = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet) else {
+        panic!("the backup ran beside the other computer's");
+    };
+
+    assert!(err.contains("OTHER-PC-7"), "{err}");
+    assert!(err.contains("Wait until it has finished"), "{err}");
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes");
+    assert!(lock.exists());
+}
+
+#[test]
+fn a_lock_left_a_day_ago_by_another_computer_is_taken_over() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    let lock = locked_elsewhere(&root, 2 * 24 * 60 * 60);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 1);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes, edited");
+    assert!(!lock.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_backup_never_writes_through_a_linked_folder() {

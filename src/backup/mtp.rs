@@ -15,7 +15,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, fits, free_on, remove_stale_staging, safe_name,
+    BackupRel, BackupRoot, Staged, fits, free_on, lock_backup, remove_stale_staging, safe_name,
     stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
@@ -112,6 +112,9 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         report(Msg::Locked(root.clone()));
         return Err(JobError::Locked.into());
     }
+    // Held to the end of the run, before anything here is cleaned up or written: another
+    // computer's unfinished copies are not this run's to remove.
+    let _only_run = lock_backup(&root)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",

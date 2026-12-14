@@ -14,8 +14,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, fits, free_on, remove_stale_staging, safe_name, stale_staging_note,
-    write_whole,
+    BackupRel, BackupRoot, fits, free_on, lock_backup, remove_stale_staging, safe_name,
+    stale_staging_note, write_whole,
 };
 use crate::job::{JobError, Msg, stopped};
 use crate::library::{Recorder, gone_from};
@@ -385,6 +385,9 @@ pub fn adb_backup_run(
         report(Msg::Locked(root.clone()));
         return Err(JobError::Locked.into());
     }
+    // Held to the end of the run, before anything here is cleaned up or written: another
+    // computer's unfinished copies are not this run's to remove.
+    let _only_run = lock_backup(&root)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",
