@@ -1,9 +1,11 @@
 //! A password on a backup made from a phone: sealing every file and opening them again.
 
-use crate::common::{FakePhone, back_up, folder};
+use crate::common::{FakePhone, back_up, files_only, folder};
 use phone_backup::backup::verify;
 use phone_backup::disk::walk;
-use phone_backup::password::{Scope, forget, protect, set_password, unprotect};
+use phone_backup::library::runs;
+use phone_backup::password::{Scope, forget, protect, set_password, unlock, unprotect};
+use phone_backup::restore::{restore_files, restore_version};
 use phone_backup::store::{is_sealed, plain_path, read_file};
 use std::path::Path;
 
@@ -45,5 +47,117 @@ fn turning_protection_on_and_off_keeps_every_file_readable() {
     assert!(open.iter().all(|f| !is_sealed(&f.path)), "{open:?}");
     assert_eq!(contents(&root), before);
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    forget(&root);
+}
+
+/// A copy of a backup with a password made by Phone Backup 2.1, whose files are sealed in the
+/// older form and whose checksum list has no key check: password `pw`, everything protected,
+/// `files/DCIM/a.jpg` backed up twice. Deleted when the test ends.
+fn backup_sealed_by_2_1() -> (tempfile::TempDir, std::path::PathBuf) {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy(&e.path(), &to.join(e.file_name()));
+            } else {
+                std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let dest = folder();
+    let root = dest.path().join("Pixel_FAKE0001");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/data/sealed-by-2.1"),
+        &root,
+    );
+    (dest, root)
+}
+
+#[test]
+fn a_backup_sealed_by_an_older_version_still_opens_verifies_and_restores() {
+    let (_dest, root) = backup_sealed_by_2_1();
+    unlock(&root, "pw").unwrap();
+
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    assert_eq!(
+        *read_file(&root.join("files/Documents/note.txt")).unwrap(),
+        *b"a note"
+    );
+    let new = FakePhone::new();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/a.jpg").as_deref(),
+        Some(&b"first photo, edited"[..])
+    );
+    let first = runs(&root)[0].name.clone();
+    let older = FakePhone::new();
+    let (said, failed) = restore_version(
+        &older,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        older.file("/sdcard/DCIM/a.jpg").as_deref(),
+        Some(&b"first photo"[..])
+    );
+    forget(&root);
+}
+
+/// A backup of two photos with everything protected, locked again, in which someone without
+/// the password swapped the two sealed files and the two lines of the checksum list that name
+/// them, so each sum still matches the file under its name.
+fn backup_with_two_sealed_files_swapped() -> (tempfile::TempDir, std::path::PathBuf) {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    phone.put("/sdcard/DCIM/b.jpg", "photo b");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    forget(&root);
+
+    let (a, b) = (
+        root.join("files/DCIM/a.jpg.pbenc"),
+        root.join("files/DCIM/b.jpg.pbenc"),
+    );
+    let (bytes_a, bytes_b) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    std::fs::write(&a, &bytes_b).unwrap();
+    std::fs::write(&b, &bytes_a).unwrap();
+    let sums = root.join("checksums.sha256");
+    let text = std::fs::read_to_string(&sums).unwrap();
+    let swapped: String = text
+        .lines()
+        .map(|line| match line.split_once("  ") {
+            Some((sum, "files/DCIM/a.jpg.pbenc")) => format!("{sum}  files/DCIM/b.jpg.pbenc\n"),
+            Some((sum, "files/DCIM/b.jpg.pbenc")) => format!("{sum}  files/DCIM/a.jpg.pbenc\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    assert_ne!(swapped, text);
+    std::fs::write(&sums, swapped).unwrap();
+    (dest, root)
+}
+
+#[test]
+fn two_sealed_files_swapped_while_locked_are_not_restored_as_each_other() {
+    let (_dest, root) = backup_with_two_sealed_files_swapped();
+    unlock(&root, "pw").unwrap();
+
+    let new = FakePhone::new();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 2, "{said}");
+    assert!(new.file("/sdcard/DCIM/a.jpg").is_none(), "{said}");
+    assert!(new.file("/sdcard/DCIM/b.jpg").is_none(), "{said}");
+    assert!(said.contains("could not be copied"), "{said}");
     forget(&root);
 }

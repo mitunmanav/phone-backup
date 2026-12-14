@@ -1249,6 +1249,7 @@ mod tests {
     #[test]
     fn an_mtp_copy_keeps_the_phone_file_time() {
         let dir = tempfile::tempdir().unwrap();
+        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
         let plain = dir.path().join("a.jpg");
         let sealed = dir.path().join("b.jpg.pbenc");
         let key = crypt::Key::random();
@@ -1278,6 +1279,7 @@ mod tests {
     #[test]
     fn the_checksum_made_while_downloading_is_the_one_of_the_copy_kept() {
         let dir = tempfile::tempdir().unwrap();
+        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
         let plain = dir.path().join("a.jpg");
         let sealed = dir.path().join("b.jpg.pbenc");
         let key = crypt::Key::random();

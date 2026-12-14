@@ -33,10 +33,10 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // A copy there that cannot be read is still replaced, not added.
     let existed = target.exists();
     let old = fs::read(&target).ok();
-    if old.is_some_and(|old| store::holds(key, &old, plain)) {
+    if old.is_some_and(|old| store::holds(key, &target, &old, plain)) {
         return Ok((target, false));
     }
-    let bytes = store::stored_bytes(key, plain);
+    let bytes = store::stored_bytes(key, &target, plain)?;
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }

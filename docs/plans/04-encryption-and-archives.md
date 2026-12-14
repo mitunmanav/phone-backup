@@ -96,6 +96,14 @@ than `plan/04-encryption-and-archives`.
   key and the id); the nonce holds the chunk number and a last-chunk flag. A cut, reordered or
   changed file fails to open. Known-answer tests were checked against Python's `cryptography`.
   About 760 MB/s sealing and 620 MB/s opening on one core, far above what USB delivers.
+- Files sealed from 2.2 start with `PBE2` instead, and each chunk is also bound (as
+  authenticated data) to the file's place: `phone-backup place v1`, a line end, and its path in
+  the backup without `.pbenc` and without `history/<run>/`, in small letters. Two sealed files
+  swapped, or one copied to another name, no longer open; a move into history and back keeps
+  the place, so nothing is sealed again for it. A sealed file given a new name (the duplicate
+  finder's "kept" copies, a merge that renames, a copy into another backup) is opened and sealed
+  again for its new place. `PBE1` files from older versions still open anywhere, and stay as
+  they are until they are next sealed.
 - `src/backup/lock.rs`: `encryption.json` holds the settings, salt, wrapped key, scope
   (`data` or `all`), the key wrapped by the recovery key, and an `unfinished` mark. Unlocked
   keys live in memory for the session, by the backup's random id (so a rename keeps them), and

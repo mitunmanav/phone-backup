@@ -2,11 +2,17 @@
 //! password, run through Argon2id, unlocks (unwraps) that key; the password itself is never
 //! stored. Each protected file `X` is saved as `X.pbenc`:
 //!
-//! - 4 bytes `PBE1`, then a random 32-byte file id;
+//! - 4 bytes `PBE2`, then a random 32-byte file id;
 //! - the file in 1 MiB chunks, each sealed with AES-256-GCM (16-byte tag) under a key made for
 //!   this file alone (HKDF-SHA256 of the data key and the file id). Chunk `i` uses the nonce
 //!   `0000000 ‖ i (big-endian u32) ‖ last`, where `last` is 1 only on the final chunk, so a file
-//!   cut short, reordered or with a changed byte fails to open instead of opening wrong.
+//!   cut short, reordered or with a changed byte fails to open instead of opening wrong;
+//! - every chunk also carries, as data checked but not stored, `phone-backup place v1` and a
+//!   line end, then the file's place in its backup: its path there without `.pbenc` and without
+//!   `history/<run>/` in front, in small letters. A sealed file moved to another place, such as
+//!   two files swapped, then fails to open; one moved into history and back still opens.
+//!
+//! Files sealed before 2.2 start with `PBE1` and carry no place. They still open.
 //!
 //! Files are read and written a chunk at a time, so videos never sit whole in memory.
 
@@ -30,7 +36,10 @@ use zeroize::Zeroizing;
 /// The name ending of a protected file.
 pub const EXT: &str = "pbenc";
 
-const MAGIC: &[u8; 4] = b"PBE1";
+const MAGIC: &[u8; 4] = b"PBE2";
+
+/// The start of a file sealed before files were bound to their place: still opened.
+const MAGIC_OLD: &[u8; 4] = b"PBE1";
 
 const ID: usize = 32;
 
@@ -44,6 +53,41 @@ const TAG: usize = 16;
 const FILE_INFO: &[u8] = b"phone-backup file key v1";
 
 const SETTINGS_INFO: &[u8] = b"phone-backup settings key v1";
+
+const PLACE_INFO: &[u8] = b"phone-backup place v1\n";
+
+/// What every chunk of a file is bound to besides its key, id and number.
+#[derive(Clone, Copy, Debug)]
+enum Bound<'a> {
+    /// Its place in the backup (`PBE2`).
+    Place(&'a str),
+    /// Nothing: how files were sealed before 2.2 (`PBE1`). Only tests still write these.
+    #[cfg(test)]
+    Nothing,
+}
+
+impl Bound<'_> {
+    fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Bound::Place(_) => MAGIC,
+            #[cfg(test)]
+            Bound::Nothing => MAGIC_OLD,
+        }
+    }
+
+    fn data(self) -> Option<Vec<u8>> {
+        match self {
+            Bound::Place(place) => Some(place_data(place)),
+            #[cfg(test)]
+            Bound::Nothing => None,
+        }
+    }
+}
+
+/// The data each chunk of a file kept at `place` is bound to.
+fn place_data(place: &str) -> Vec<u8> {
+    [PLACE_INFO, place.as_bytes()].concat()
+}
 
 /// Argon2id settings: 64 MiB of memory, 3 passes, 1 lane.
 pub const ARGON_M: u32 = 64 * 1024;
@@ -295,30 +339,34 @@ fn damaged() -> io::Error {
     )
 }
 
-/// Seals everything `r` gives into `w`. Returns the number of plain bytes.
-fn encrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
-    encrypt_with_id(key, &random(), r, w)
+/// Seals everything `r` gives into `w`, for the file kept at `place`. Returns the number of
+/// plain bytes.
+fn encrypt(key: &Key, place: &str, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+    encrypt_with_id(key, &random(), Bound::Place(place), r, w)
 }
 
 fn encrypt_with_id(
     key: &Key,
     id: &[u8; ID],
+    bound: Bound<'_>,
     r: &mut impl Read,
     w: &mut impl Write,
 ) -> io::Result<u64> {
-    encrypt_chunks(key, id, CHUNK, r, w)
+    encrypt_chunks(key, id, bound, CHUNK, r, w)
 }
 
 /// Seals `r` in chunks of `chunk` bytes: [`CHUNK`], but for a test that wants many.
 fn encrypt_chunks(
     key: &Key,
     id: &[u8; ID],
+    bound: Bound<'_>,
     chunk: usize,
     r: &mut impl Read,
     w: &mut impl Write,
 ) -> io::Result<u64> {
     let cipher = file_cipher(key, id);
-    w.write_all(MAGIC)?;
+    let aad = bound.data();
+    w.write_all(bound.magic())?;
     w.write_all(id)?;
     let (mut cur, mut next) = (
         Zeroizing::new(vec![0; chunk]),
@@ -334,12 +382,13 @@ fn encrypt_chunks(
             0
         };
         let last = m == 0;
-        let sealed = cipher
-            .encrypt(
-                &chunk_nonce(i, last),
-                cur.get(..n).ok_or_else(chunk_too_long)?,
-            )
-            .map_err(|_| io::Error::other("could not seal a chunk"))?;
+        let msg = cur.get(..n).ok_or_else(chunk_too_long)?;
+        let nonce = chunk_nonce(i, last);
+        let sealed = match &aad {
+            Some(aad) => cipher.encrypt(&nonce, Payload { msg, aad }),
+            None => cipher.encrypt(&nonce, msg),
+        }
+        .map_err(|_| io::Error::other("could not seal a chunk"))?;
         w.write_all(&sealed)?;
         total = total.saturating_add(n as u64);
         if last {
@@ -353,10 +402,11 @@ fn encrypt_chunks(
     }
 }
 
-/// Opens a sealed stream from `r` into `w`. Fails, having maybe written part, when the key is
-/// wrong or the file was changed or cut short. Returns the number of plain bytes.
-fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
-    let mut opener = Opener::new(key, r)?;
+/// Opens a sealed stream from `r` into `w`, for the file kept at `place`. Fails, having maybe
+/// written part, when the key is wrong, the file was sealed for another place, or it was
+/// changed or cut short. Returns the number of plain bytes.
+fn decrypt(key: &Key, place: &str, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
+    let mut opener = Opener::new(key, place, r)?;
     let mut total: u64 = 0;
     while opener.open_next()? {
         w.write_all(&opener.open)?;
@@ -372,6 +422,8 @@ fn decrypt(key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> 
 pub struct Opener<R: Read> {
     r: R,
     cipher: Aes256Gcm,
+    /// The data every chunk is bound to: none for a file sealed before 2.2.
+    aad: Option<Vec<u8>>,
     /// The sealed chunk to open next, and the one after it, read ahead to tell the last one.
     cur: Vec<u8>,
     next: Vec<u8>,
@@ -384,18 +436,24 @@ pub struct Opener<R: Read> {
 }
 
 impl<R: Read> Opener<R> {
-    /// Reads the head of the sealed stream. Fails when it is not a sealed file.
-    fn new(key: &Key, r: R) -> io::Result<Self> {
-        Opener::with_chunk(key, CHUNK, r)
+    /// Reads the head of the sealed stream of the file kept at `place`. Fails when it is not
+    /// a sealed file.
+    fn new(key: &Key, place: &str, r: R) -> io::Result<Self> {
+        Opener::with_chunk(key, place, CHUNK, r)
     }
 
     /// [`Opener::new`] for a stream sealed in chunks of `chunk` bytes.
-    fn with_chunk(key: &Key, chunk: usize, mut r: R) -> io::Result<Self> {
+    fn with_chunk(key: &Key, place: &str, chunk: usize, mut r: R) -> io::Result<Self> {
         let sealed_chunk = chunk.saturating_add(TAG);
         let mut head = [0; MAGIC.len() + ID];
-        if read_full(&mut r, &mut head)? < head.len() || &head[..4] != MAGIC {
+        if read_full(&mut r, &mut head)? < head.len() {
             return Err(damaged());
         }
+        let aad = match head.get(..4) {
+            Some(m) if m == MAGIC => Some(place_data(place)),
+            Some(m) if m == MAGIC_OLD => None,
+            _ => return Err(damaged()),
+        };
         #[expect(
             clippy::expect_used,
             reason = "the head read above is exactly the magic and the id"
@@ -406,6 +464,7 @@ impl<R: Read> Opener<R> {
         Ok(Opener {
             r,
             cipher: file_cipher(key, &id),
+            aad,
             cur,
             next: vec![0; sealed_chunk],
             n: Some(n),
@@ -430,14 +489,13 @@ impl<R: Read> Opener<R> {
         if n < TAG {
             return Err(damaged());
         }
-        self.open = Zeroizing::new(
-            self.cipher
-                .decrypt(
-                    &chunk_nonce(self.i, last),
-                    self.cur.get(..n).ok_or_else(chunk_too_long)?,
-                )
-                .map_err(|_| damaged())?,
-        );
+        let msg = self.cur.get(..n).ok_or_else(chunk_too_long)?;
+        let nonce = chunk_nonce(self.i, last);
+        let open = match &self.aad {
+            Some(aad) => self.cipher.decrypt(&nonce, Payload { msg, aad }),
+            None => self.cipher.decrypt(&nonce, msg),
+        };
+        self.open = Zeroizing::new(open.map_err(|_| damaged())?);
         self.at = 0;
         if last {
             self.n = None;
@@ -473,22 +531,22 @@ impl<R: Read> std::fmt::Debug for Opener<R> {
     }
 }
 
-/// Seals bytes in memory.
-fn encrypt_bytes(key: &Key, plain: &[u8]) -> Vec<u8> {
+/// Seals bytes in memory, for the file kept at `place`.
+fn encrypt_bytes(key: &Key, place: &str, plain: &[u8]) -> Vec<u8> {
     let size = usize::try_from(sealed_len(plain.len() as u64)).unwrap_or(0);
     let mut out = Vec::with_capacity(size);
     #[expect(
         clippy::expect_used,
         reason = "sealing into memory has nothing that can fail"
     )]
-    encrypt(key, &mut &plain[..], &mut out).expect("writing to memory does not fail");
+    encrypt(key, place, &mut &plain[..], &mut out).expect("writing to memory does not fail");
     out
 }
 
-/// Opens bytes sealed by `encrypt_bytes` or `encrypt`.
-fn decrypt_bytes(key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+/// Opens bytes sealed by `encrypt_bytes` or `encrypt` for the file kept at `place`.
+fn decrypt_bytes(key: &Key, place: &str, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::new());
-    decrypt(key, &mut &sealed[..], &mut *out)?;
+    decrypt(key, place, &mut &sealed[..], &mut *out)?;
     Ok(out)
 }
 
@@ -497,28 +555,45 @@ fn decrypt_bytes(key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
 // writes a backup's files through `store`, never deciding for itself whether they are sealed.
 
 /// [`encrypt`], for `store`.
-pub fn seal(_: &Sealing, key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
-    encrypt(key, r, w)
+pub fn seal(
+    _: &Sealing,
+    key: &Key,
+    place: &str,
+    r: &mut impl Read,
+    w: &mut impl Write,
+) -> io::Result<u64> {
+    encrypt(key, place, r, w)
 }
 
 /// [`decrypt`], for `store`.
-pub fn open(_: &Sealing, key: &Key, r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
-    decrypt(key, r, w)
+pub fn open(
+    _: &Sealing,
+    key: &Key,
+    place: &str,
+    r: &mut impl Read,
+    w: &mut impl Write,
+) -> io::Result<u64> {
+    decrypt(key, place, r, w)
 }
 
 /// [`Opener::new`], for `store`.
-pub fn opener<R: Read>(_: &Sealing, key: &Key, r: R) -> io::Result<Opener<R>> {
-    Opener::new(key, r)
+pub fn opener<R: Read>(_: &Sealing, key: &Key, place: &str, r: R) -> io::Result<Opener<R>> {
+    Opener::new(key, place, r)
 }
 
 /// [`encrypt_bytes`], for `store`.
-pub fn seal_bytes(_: &Sealing, key: &Key, plain: &[u8]) -> Vec<u8> {
-    encrypt_bytes(key, plain)
+pub fn seal_bytes(_: &Sealing, key: &Key, place: &str, plain: &[u8]) -> Vec<u8> {
+    encrypt_bytes(key, place, plain)
 }
 
 /// [`decrypt_bytes`], for `store`.
-pub fn open_bytes(_: &Sealing, key: &Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    decrypt_bytes(key, sealed)
+pub fn open_bytes(
+    _: &Sealing,
+    key: &Key,
+    place: &str,
+    sealed: &[u8],
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    decrypt_bytes(key, place, sealed)
 }
 
 /// The size of a sealed file holding `plain` bytes.
@@ -542,10 +617,10 @@ pub fn plain_len(sealed: u64) -> Option<u64> {
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_sealed(data: &[u8]) {
     let key = Key::from_bytes([7; 32]);
-    let _ = decrypt_bytes(&key, data);
+    let _ = decrypt_bytes(&key, "files/a.jpg", data);
     let _ = plain_len(data.len() as u64);
     let _ = unwrap(&key, data);
-    if let Ok(mut opened) = Opener::new(&key, data) {
+    if let Ok(mut opened) = Opener::new(&key, "files/a.jpg", data) {
         let _ = io::copy(&mut opened, &mut io::sink());
     }
 }
@@ -554,6 +629,9 @@ pub fn fuzz_sealed(data: &[u8]) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// Where the files these tests seal are kept.
+    const PLACE: &str = "files/a.jpg";
 
     /// One thing done to a sealed file: a byte changed, a byte taken out, or the end cut off.
     #[derive(Clone, Copy, Debug)]
@@ -581,10 +659,18 @@ mod tests {
     ) -> Result<(), TestCaseError> {
         let key = Key::from_bytes([7; 32]);
         let mut sealed = Vec::new();
-        encrypt_chunks(&key, &[3; ID], chunk, &mut &plain[..], &mut sealed).unwrap();
+        encrypt_chunks(
+            &key,
+            &[3; ID],
+            Bound::Place(PLACE),
+            chunk,
+            &mut &plain[..],
+            &mut sealed,
+        )
+        .unwrap();
         let open = |sealed: &[u8]| {
             let mut got = Vec::new();
-            let said = Opener::with_chunk(&key, chunk, sealed)
+            let said = Opener::with_chunk(&key, PLACE, chunk, sealed)
                 .and_then(|mut opener| opener.read_to_end(&mut got));
             (got, said.is_ok())
         };
@@ -617,6 +703,42 @@ mod tests {
         ) {
             only_the_whole_file_opens(&plain, chunk, harm)?;
         }
+
+        #[test]
+        fn a_sealed_file_opens_only_at_the_place_it_was_sealed_for(
+            plain in contents(),
+            chunk in 1usize..50,
+            place in "[a-zé/._ ]{0,12}",
+            other in "[a-zé/._ ]{0,12}",
+        ) {
+            only_its_own_place_opens(&plain, chunk, &place, &other)?;
+        }
+    }
+
+    /// A file sealed for `place` opens there, and at `other` only when it is the same place.
+    /// A file sealed the older way, bound to no place, opens at both.
+    fn only_its_own_place_opens(
+        plain: &[u8],
+        chunk: usize,
+        place: &str,
+        other: &str,
+    ) -> Result<(), TestCaseError> {
+        let key = Key::from_bytes([7; 32]);
+        let open = |sealed: &[u8], at: &str| {
+            let mut got = Vec::new();
+            Opener::with_chunk(&key, at, chunk, sealed)
+                .and_then(|mut opener| opener.read_to_end(&mut got))
+                .map(|_| got)
+                .ok()
+        };
+        for bound in [Bound::Place(place), Bound::Nothing] {
+            let mut sealed = Vec::new();
+            encrypt_chunks(&key, &[3; ID], bound, chunk, &mut &plain[..], &mut sealed).unwrap();
+            prop_assert_eq!(open(&sealed, place), Some(plain.to_vec()));
+            let anywhere = matches!(bound, Bound::Nothing) || place == other;
+            prop_assert_eq!(open(&sealed, other).is_some(), anywhere);
+        }
+        Ok(())
     }
 
     mod many {
@@ -671,10 +793,14 @@ mod tests {
             2 * CHUNK + 5,
         ] {
             let plain = sample(n);
-            let sealed = encrypt_bytes(&k, &plain);
+            let sealed = encrypt_bytes(&k, PLACE, &plain);
             assert_eq!(sealed.len() as u64, sealed_len(n as u64), "size {n}");
             assert_eq!(plain_len(sealed.len() as u64), Some(n as u64), "size {n}");
-            assert_eq!(*decrypt_bytes(&k, &sealed).unwrap(), plain, "size {n}");
+            assert_eq!(
+                *decrypt_bytes(&k, PLACE, &sealed).unwrap(),
+                plain,
+                "size {n}"
+            );
         }
     }
 
@@ -695,13 +821,13 @@ mod tests {
     #[test]
     fn opener_streams_without_reading_far_ahead() {
         let (k, plain) = (key(6), sample(3 * CHUNK + 7));
-        let sealed = encrypt_bytes(&k, &plain);
+        let sealed = encrypt_bytes(&k, PLACE, &plain);
         let taken = std::rc::Rc::new(std::cell::Cell::new(0));
         let source = Counting {
             bytes: &sealed,
             taken: taken.clone(),
         };
-        let mut opener = Opener::new(&k, source).unwrap();
+        let mut opener = Opener::new(&k, PLACE, source).unwrap();
 
         let mut first = [0; 1];
         opener.read_exact(&mut first).unwrap();
@@ -716,8 +842,8 @@ mod tests {
     #[test]
     fn opener_fails_on_a_cut_file() {
         let k = key(6);
-        let sealed = encrypt_bytes(&k, &sample(CHUNK + 3));
-        let mut opener = Opener::new(&k, &sealed[..sealed.len() - 1]).unwrap();
+        let sealed = encrypt_bytes(&k, PLACE, &sample(CHUNK + 3));
+        let mut opener = Opener::new(&k, PLACE, &sealed[..sealed.len() - 1]).unwrap();
         assert!(io::copy(&mut opener, &mut io::sink()).is_err());
     }
 
@@ -744,7 +870,10 @@ mod tests {
     #[test]
     fn same_file_seals_differently_each_time() {
         let k = key(7);
-        assert_ne!(encrypt_bytes(&k, b"same"), encrypt_bytes(&k, b"same"));
+        assert_ne!(
+            encrypt_bytes(&k, PLACE, b"same"),
+            encrypt_bytes(&k, PLACE, b"same")
+        );
     }
 
     #[test]
@@ -753,12 +882,51 @@ mod tests {
         // were checked against Python's `cryptography` (AESGCM, HKDF, Argon2id).
         let mut out = Vec::new();
         let plain = sample(CHUNK + 100);
-        encrypt_with_id(&key(1), &[2; ID], &mut &plain[..], &mut out).unwrap();
+        encrypt_with_id(&key(1), &[2; ID], Bound::Nothing, &mut &plain[..], &mut out).unwrap();
         assert_eq!(&out[..4], b"PBE1");
         assert_eq!(&out[4..36], &[2; ID]);
         assert_eq!(sum(&out), KNOWN);
         let small = from_password("correct horse", b"0123456789abcdef", 8, 1, 1).unwrap();
         assert_eq!(sum(small.bytes()), KNOWN_ARGON);
+        // Such a file still opens, wherever it is kept.
+        assert_eq!(*decrypt_bytes(&key(1), PLACE, &out).unwrap(), plain);
+        assert_eq!(
+            *decrypt_bytes(&key(1), "data/sms.txt", &out).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn known_answer_keeps_the_placed_format_fixed() {
+        // A change here means files saved by this version would no longer open.
+        let mut out = Vec::new();
+        let plain = sample(CHUNK + 100);
+        let bound = Bound::Place("files/dcim/a.jpg");
+        encrypt_with_id(&key(1), &[2; ID], bound, &mut &plain[..], &mut out).unwrap();
+        assert_eq!(&out[..4], b"PBE2");
+        assert_eq!(&out[4..36], &[2; ID]);
+        assert_eq!(sum(&out), KNOWN_PLACED);
+    }
+
+    // Checked against Python's `cryptography` too.
+    const KNOWN_PLACED: &str = "ea1b3de38e4b0f64bd955a970e3ce25501923fbe6e7427a3998318af15318da4";
+
+    #[test]
+    fn a_file_sealed_for_one_place_does_not_open_at_another() {
+        let k = key(1);
+        let sealed = encrypt_bytes(&k, "files/dcim/a.jpg", b"photo a");
+        assert_eq!(
+            *decrypt_bytes(&k, "files/dcim/a.jpg", &sealed).unwrap(),
+            *b"photo a"
+        );
+        for other in ["files/dcim/b.jpg", "files/dcim/a.jpg ", "", "data/sms.txt"] {
+            let err = decrypt_bytes(&k, other, &sealed).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{other:?}");
+        }
+        // Read as a file of the older form, it does not open either.
+        let mut old = sealed.clone();
+        old[..4].copy_from_slice(b"PBE1");
+        assert!(decrypt_bytes(&k, "files/dcim/a.jpg", &old).is_err());
     }
 
     const KNOWN: &str = "83dc082c64582525b4b3f3d34d5269f387258e116c7557d8851069356e7d8f51";
@@ -766,24 +934,27 @@ mod tests {
 
     #[test]
     fn wrong_key_fails_cleanly() {
-        let sealed = encrypt_bytes(&key(1), b"secret messages");
-        let err = decrypt_bytes(&key(2), &sealed).unwrap_err();
+        let sealed = encrypt_bytes(&key(1), PLACE, b"secret messages");
+        let err = decrypt_bytes(&key(2), PLACE, &sealed).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn cut_or_changed_files_fail() {
         let k = key(3);
-        let sealed = encrypt_bytes(&k, &sample(2 * CHUNK + 10));
+        let sealed = encrypt_bytes(&k, PLACE, &sample(2 * CHUNK + 10));
         // Cut at the end, cut exactly after a whole chunk, and cut inside the header.
         let chunk_end = HEAD as usize + CHUNK + TAG;
         for cut in [sealed.len() - 1, chunk_end, 10, 0] {
-            assert!(decrypt_bytes(&k, &sealed[..cut]).is_err(), "cut at {cut}");
+            assert!(
+                decrypt_bytes(&k, PLACE, &sealed[..cut]).is_err(),
+                "cut at {cut}"
+            );
         }
         for at in [0, 5, HEAD as usize, chunk_end + 3, sealed.len() - 1] {
             let mut bad = sealed.clone();
             bad[at] ^= 1;
-            assert!(decrypt_bytes(&k, &bad).is_err(), "changed byte {at}");
+            assert!(decrypt_bytes(&k, PLACE, &bad).is_err(), "changed byte {at}");
         }
         // Two chunks swapped.
         let one = HEAD as usize..chunk_end;
@@ -792,7 +963,7 @@ mod tests {
         swapped.extend_from_slice(&sealed[two]);
         swapped.extend_from_slice(&sealed[one]);
         swapped.extend_from_slice(&sealed[chunk_end + CHUNK + TAG..]);
-        assert!(decrypt_bytes(&k, &swapped).is_err());
+        assert!(decrypt_bytes(&k, PLACE, &swapped).is_err());
     }
 
     fn opened(found: Option<Unwrapped>) -> (&'static str, Option<[u8; 32]>) {
@@ -870,10 +1041,10 @@ mod tests {
         fn seals_and_opens_256_mb() {
             let (k, plain) = (key(9), sample(256 << 20));
             let t = std::time::Instant::now();
-            let sealed = encrypt_bytes(&k, &plain);
+            let sealed = encrypt_bytes(&k, PLACE, &plain);
             let seal = t.elapsed();
             let t = std::time::Instant::now();
-            decrypt_bytes(&k, &sealed).unwrap();
+            decrypt_bytes(&k, PLACE, &sealed).unwrap();
             let open = t.elapsed();
             let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
             println!("seal {:.0} MB/s, open {:.0} MB/s", mbs(seal), mbs(open));

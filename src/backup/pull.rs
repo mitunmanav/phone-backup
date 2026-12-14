@@ -586,9 +586,15 @@ pub(crate) mod tests {
         )
     }
 
+    /// Marks `root` as a backup with a password: a sealed file is bound to its place in one.
+    pub(crate) fn in_a_backup_with_a_password(root: &Path) {
+        fs::write(root.join(crate::password::LOCK), "{}").unwrap();
+    }
+
     #[test]
     fn seal_into_stages_a_sealed_copy_with_the_phone_time() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let k = crypt::Key::random();
         let plain = dir.path().join("pulled");
         fs::write(&plain, "photo").unwrap();
@@ -604,7 +610,7 @@ pub(crate) mod tests {
             fs::metadata(&sealed).unwrap().modified().unwrap(),
             system_time(1_700_000_000).unwrap()
         );
-        let bytes = crate::store::open_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
+        let bytes = crate::store::open_bytes(&k, &sealed, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");
     }
 
@@ -801,6 +807,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_file_is_sealed_with_the_phones_time() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         let key = crypt::Key::random();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
@@ -816,9 +823,12 @@ pub(crate) mod tests {
             &|_| {},
         );
         assert_eq!(got.arrived.len(), 1, "{:?}", got.errors);
-        let sealed = fs::read(root.join("files/a.txt.pbenc")).unwrap();
+        let at = root.join("files/a.txt.pbenc");
+        let sealed = fs::read(&at).unwrap();
         assert_eq!(
-            crate::store::open_bytes(&key, &sealed).unwrap().as_slice(),
+            crate::store::open_bytes(&key, &at, &sealed)
+                .unwrap()
+                .as_slice(),
             b"secret"
         );
         let meta = fs::metadata(root.join("files/a.txt.pbenc")).unwrap();
@@ -829,6 +839,7 @@ pub(crate) mod tests {
     #[test]
     fn a_new_sealed_copy_moves_the_plain_one_aside() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         fs::create_dir_all(root.join("files")).unwrap();
         fs::write(root.join("files/a.txt"), "old plain").unwrap();
@@ -900,6 +911,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_copy_that_cannot_take_its_place_gives_back_every_copy_it_moved() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         let pulled = root.join("pulled");
         fs::write(&pulled, "new").unwrap();
@@ -934,6 +946,7 @@ pub(crate) mod tests {
     #[test]
     fn a_plain_copy_that_cannot_move_aside_gives_the_sealed_one_back() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         let pulled = root.join("pulled");
         fs::write(&pulled, "new").unwrap();

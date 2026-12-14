@@ -1,7 +1,7 @@
 //! Reading and writing files inside a backup, sealed or plain.
 
 use crate::backup::{rel, sha256_bytes};
-use crate::disk::{Staged, same_file, write_whole};
+use crate::disk::{Staged, fold_case, same_file, write_whole};
 use crate::job::JobError;
 use crate::library::HISTORY;
 use crate::password::{
@@ -101,6 +101,12 @@ const LEAVE: Sealing = Sealing(());
 pub enum StoredFile {
     Plain(PathBuf),
     Sealed(PathBuf),
+    /// A sealed file moved for a moment to `at`, a name in its folder that is no file's own:
+    /// still the file sealed for `home`, where it belongs, and opened as that one.
+    SealedAside {
+        at: PathBuf,
+        home: PathBuf,
+    },
 }
 
 /// Where the file at `path` (named plain or sealed) is kept, as a [`StoredFile`]. None when
@@ -122,6 +128,16 @@ impl StoredFile {
     pub fn path(&self) -> &Path {
         match self {
             StoredFile::Plain(p) | StoredFile::Sealed(p) => p,
+            StoredFile::SealedAside { at, .. } => at,
+        }
+    }
+
+    /// For a sealed file: where it is, and where it belongs, whose place it was sealed for.
+    fn sealed_home(&self) -> Option<(&Path, &Path)> {
+        match self {
+            StoredFile::Plain(_) => None,
+            StoredFile::Sealed(p) => Some((p, p)),
+            StoredFile::SealedAside { at, home } => Some((at, home)),
         }
     }
 
@@ -129,7 +145,12 @@ impl StoredFile {
     pub fn moved_to(&self, to: PathBuf) -> StoredFile {
         match self {
             StoredFile::Plain(_) => StoredFile::Plain(to),
-            StoredFile::Sealed(_) => StoredFile::Sealed(to),
+            StoredFile::Sealed(home) | StoredFile::SealedAside { home, .. } => {
+                StoredFile::SealedAside {
+                    at: to,
+                    home: home.clone(),
+                }
+            }
         }
     }
 
@@ -138,7 +159,7 @@ impl StoredFile {
     pub fn named(&self, plain: &Path) -> PathBuf {
         match self {
             StoredFile::Plain(_) => plain.to_path_buf(),
-            StoredFile::Sealed(_) => crypt::sealed_path(plain),
+            _ => crypt::sealed_path(plain),
         }
     }
 
@@ -146,9 +167,12 @@ impl StoredFile {
     /// and a read fails where it was changed or cut short. Err when its backup is locked.
     pub fn open(&self) -> io::Result<Box<dyn Read + Send>> {
         let r = BufReader::with_capacity(1 << 18, fs::File::open(self.path())?);
-        Ok(match self {
-            StoredFile::Plain(_) => Box::new(r),
-            StoredFile::Sealed(at) => Box::new(crypt::opener(&LEAVE, &key_near(at)?, r)?),
+        Ok(match self.sealed_home() {
+            None => Box::new(r),
+            Some((_, home)) => {
+                let (key, place) = key_and_place(home)?;
+                Box::new(crypt::opener(&LEAVE, &key, &place, r)?)
+            }
         })
     }
 
@@ -156,7 +180,7 @@ impl StoredFile {
     /// it was read: a sealed file's sealed bytes are hashed on the way in, so they are not read
     /// a second time for it.
     pub fn open_listed(&self) -> io::Result<(Box<dyn Read + Send>, ListedSum)> {
-        let StoredFile::Sealed(at) = self else {
+        let Some((at, home)) = self.sealed_home() else {
             return Ok((self.open()?, ListedSum(None)));
         };
         let sum = Arc::new(Mutex::new(<sha2::Sha256 as sha2::Digest>::new()));
@@ -165,15 +189,16 @@ impl StoredFile {
             sum: Arc::clone(&sum),
         };
         let r = BufReader::with_capacity(1 << 18, tee);
-        let opened = crypt::opener(&LEAVE, &key_near(at)?, r)?;
+        let (key, place) = key_and_place(home)?;
+        let opened = crypt::opener(&LEAVE, &key, &place, r)?;
         Ok((Box::new(opened), ListedSum(Some(sum))))
     }
 
     /// SHA-256 of the file's own bytes. Read in chunks.
     pub fn hash(&self) -> io::Result<[u8; 32]> {
-        match self {
-            StoredFile::Plain(at) => sha256_bytes(at),
-            StoredFile::Sealed(at) => sealed_sha256(at),
+        match self.sealed_home() {
+            None => sha256_bytes(self.path()),
+            Some((at, home)) => sealed_sha256(at, home),
         }
     }
 
@@ -182,13 +207,28 @@ impl StoredFile {
     pub fn plain_len(&self, stored_len: u64) -> Option<u64> {
         match self {
             StoredFile::Plain(_) => Some(stored_len),
-            StoredFile::Sealed(_) => crypt::plain_len(stored_len),
+            _ => crypt::plain_len(stored_len),
+        }
+    }
+
+    /// Moves the file to `to`, a name in the same backup in the same form (see
+    /// [`StoredFile::named`]), never over a file there: a plain file with `rename`, a sealed
+    /// one sealed again for its new place, since it is bound to the place it was sealed for.
+    /// Err `AlreadyExists` when a file is at `to`.
+    pub fn move_to(
+        &self,
+        to: &Path,
+        rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self.sealed_home() {
+            None => rename(self.path(), to),
+            Some((at, home)) => move_sealed(at, home, to),
         }
     }
 
     /// [`copy_plain`] of this file to `dst`.
     pub fn copy_to(&self, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-        copy_plain(self.path(), dst, seal)
+        copy_with(self, dst, seal, false).map(|c| c.at)
     }
 }
 
@@ -333,27 +373,40 @@ pub fn one_form_each(files: Vec<PathBuf>, sealed: bool) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `plain` as kept on disk: sealed with `seal`, or as it is.
-pub fn stored_bytes(seal: Option<&crypt::Key>, plain: &[u8]) -> Vec<u8> {
+/// `plain` as kept on disk at `at` (named plain or sealed): sealed with `seal` for that place,
+/// or as it is. Err when it is to be sealed and no backup with a password holds `at`.
+pub fn stored_bytes(seal: Option<&crypt::Key>, at: &Path, plain: &[u8]) -> io::Result<Vec<u8>> {
     match seal {
-        Some(k) => crypt::seal_bytes(&LEAVE, k, plain),
-        None => plain.to_vec(),
+        Some(k) => Ok(crypt::seal_bytes(&LEAVE, k, &place_of(at)?, plain)),
+        None => Ok(plain.to_vec()),
     }
 }
 
-/// True when `stored`, kept sealed with `seal` or plain, holds exactly `plain`. A sealed copy
-/// differs on every write, so the bytes inside it are compared.
-pub fn holds(seal: Option<&crypt::Key>, stored: &[u8], plain: &[u8]) -> bool {
+/// True when `stored`, kept at `at` sealed with `seal` or plain, holds exactly `plain`. A sealed
+/// copy differs on every write, so the bytes inside it are compared.
+pub fn holds(seal: Option<&crypt::Key>, at: &Path, stored: &[u8], plain: &[u8]) -> bool {
     match seal {
-        Some(k) => crypt::open_bytes(&LEAVE, k, stored).is_ok_and(|o| o.as_slice() == plain),
+        Some(k) => place_of(at).is_ok_and(|place| {
+            crypt::open_bytes(&LEAVE, k, &place, stored).is_ok_and(|o| o.as_slice() == plain)
+        }),
         None => stored == plain,
     }
 }
 
-/// Opens bytes sealed with `key`, for tests that check what was sealed.
+/// `plain` sealed with `key` for `place`, for tests that need sealed bytes outside a backup.
 #[cfg(test)]
-pub(crate) fn open_bytes(key: &crypt::Key, sealed: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
-    crypt::open_bytes(&LEAVE, key, sealed)
+pub(crate) fn seal_for_test(key: &crypt::Key, place: &str, plain: &[u8]) -> Vec<u8> {
+    crypt::seal_bytes(&LEAVE, key, place, plain)
+}
+
+/// Opens bytes sealed with `key` to be kept at `at`, for tests that check what was sealed.
+#[cfg(test)]
+pub(crate) fn open_bytes(
+    key: &crypt::Key,
+    at: &Path,
+    sealed: &[u8],
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    crypt::open_bytes(&LEAVE, key, &place_of(at)?, sealed)
 }
 
 /// A sealed copy of the plain file at `plain`, staged beside `sealed`, ready to commit. Read and
@@ -387,7 +440,7 @@ fn seal_staged_with(
         let file = staged.file()?;
         let mut r = BufReader::new(fs::File::open(plain)?);
         let mut w = Tee::new(BufWriter::new(&mut *file), hash);
-        crypt::seal(&LEAVE, key, &mut r, &mut w)?;
+        crypt::seal(&LEAVE, key, &place_of(sealed)?, &mut r, &mut w)?;
         w.flush()?;
         let Tee { inner, hash } = w;
         inner.into_inner().map_err(|e| e.into_error())?;
@@ -396,11 +449,27 @@ fn seal_staged_with(
     Ok((staged, sum))
 }
 
-/// The key that opens a sealed file: its backup's, when unlocked in this session.
-fn key_near(sealed: &Path) -> io::Result<crypt::Key> {
-    root_of(sealed)
-        .and_then(|r| key(&r))
-        .ok_or_else(locked_error)
+/// The place in backup `root` that a file sealed at `path` is bound to: its path there,
+/// without `.pbenc` and without `history/<run>/` in front, in small letters. A move into
+/// history and back keeps it, and so does a folder Windows shows in other capitals.
+fn place_in(root: &Path, path: &Path) -> String {
+    fold_case(latest_rel(&rel(root, &plain_path(path))))
+}
+
+/// The place a file sealed at `path` is bound to, in the backup holding it. Err when no backup
+/// with a password holds it.
+fn place_of(path: &Path) -> io::Result<String> {
+    root_of(path)
+        .map(|root| place_in(&root, path))
+        .ok_or_else(|| io::Error::other("no backup with a password holds this file"))
+}
+
+/// The key that opens a file sealed for `home`, its backup's when unlocked in this session,
+/// and the place it was sealed for.
+fn key_and_place(home: &Path) -> io::Result<(crypt::Key, String)> {
+    let root = root_of(home).ok_or_else(locked_error)?;
+    let key = key(&root).ok_or_else(locked_error)?;
+    Ok((key, place_in(&root, home)))
 }
 
 /// Reads a file of a backup. `path` may name the file or its sealed copy; a sealed copy is
@@ -411,11 +480,12 @@ pub fn read_file(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     if !is_sealed(&at) {
         return fs::read(at).map(Zeroizing::new);
     }
-    let k = key_near(&at)?;
+    let (k, place) = key_and_place(&at)?;
     let mut out = Zeroizing::new(Vec::new());
     crypt::open(
         &LEAVE,
         &k,
+        &place,
         &mut BufReader::new(fs::File::open(&at)?),
         &mut *out,
     )?;
@@ -458,13 +528,14 @@ pub fn plain_sha256(path: &Path) -> io::Result<[u8; 32]> {
     locate(path).ok_or(io::ErrorKind::NotFound)?.hash()
 }
 
-/// SHA-256 of the file sealed at `path`, whatever its name, opened with its backup's key.
-pub fn sealed_sha256(path: &Path) -> io::Result<[u8; 32]> {
-    let k = key_near(path)?;
+/// SHA-256 of the file sealed at `path` for `home`, opened with its backup's key.
+fn sealed_sha256(path: &Path, home: &Path) -> io::Result<[u8; 32]> {
+    let (k, place) = key_and_place(home)?;
     let mut h = Hasher(sha2::Digest::new());
     crypt::open(
         &LEAVE,
         &k,
+        &place,
         &mut BufReader::new(fs::File::open(path)?),
         &mut h,
     )?;
@@ -529,38 +600,51 @@ pub(crate) struct Copied {
 /// under the real name, and a phone file named like a side file is never touched. Sealed files
 /// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
 pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-    copy_with(src, dst, seal, false).map(|c| c.at)
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, seal, false).map(|c| c.at)
 }
 
 /// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
 pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
-    copy_with(src, dst, seal, true)
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, seal, true)
 }
 
-fn copy_with(src: &Path, dst: &Path, seal: Option<&crypt::Key>, hash: bool) -> io::Result<Copied> {
-    let at = stored(src).ok_or(io::ErrorKind::NotFound)?;
+/// [`copy_plain`] of the stored file `src`. A sealed copy is sealed for its own place, so a
+/// sealed file is only copied as it is when it goes to the same place with the same key.
+fn copy_with(
+    src: &StoredFile,
+    dst: &Path,
+    seal: Option<&crypt::Key>,
+    hash: bool,
+) -> io::Result<Copied> {
+    let at = src.path();
     let target = match seal {
         Some(_) => crypt::sealed_path(dst),
         None => dst.to_path_buf(),
     };
-    let source = fs::File::open(&at)?;
+    let source = fs::File::open(at)?;
     let when = source.metadata()?.modified().ok();
     let mut staged = Staged::new(&target)?;
     let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash);
     let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash);
-    match (is_sealed(&at), seal) {
-        (false, None) => io::copy(&mut r, &mut w).map(|_| ()),
-        (true, None) => crypt::open(&LEAVE, &key_near(&at)?, &mut r, &mut w).map(|_| ()),
-        (false, Some(k)) => crypt::seal(&LEAVE, k, &mut r, &mut w).map(|_| ()),
-        (true, Some(k)) => {
-            let from = key_near(&at)?;
-            if from.bytes() == k.bytes() {
-                // Same key: the sealed bytes already are what the copy needs.
+    match (src.sealed_home(), seal) {
+        (None, None) => io::copy(&mut r, &mut w).map(|_| ()),
+        (Some((_, home)), None) => {
+            let (from, place) = key_and_place(home)?;
+            crypt::open(&LEAVE, &from, &place, &mut r, &mut w).map(|_| ())
+        }
+        (None, Some(k)) => crypt::seal(&LEAVE, k, &place_of(&target)?, &mut r, &mut w).map(|_| ()),
+        (Some((_, home)), Some(k)) => {
+            let (from, place) = key_and_place(home)?;
+            let to = place_of(&target)?;
+            if from.bytes() == k.bytes() && place == to {
+                // Same key and place: the sealed bytes already are what the copy needs.
                 io::copy(&mut r, &mut w).map(|_| ())
             } else {
                 // Opened and sealed again a chunk at a time.
-                let mut opener = crypt::opener(&LEAVE, &from, &mut r)?;
-                crypt::seal(&LEAVE, k, &mut opener, &mut w).map(|_| ())
+                let mut opener = crypt::opener(&LEAVE, &from, &place, &mut r)?;
+                crypt::seal(&LEAVE, k, &to, &mut opener, &mut w).map(|_| ())
             }
         }
     }?;
@@ -575,6 +659,32 @@ fn copy_with(src: &Path, dst: &Path, seal: Option<&crypt::Key>, hash: bool) -> i
         source_sum: source_sum.unwrap_or_default(),
         sum: sum.unwrap_or_default(),
     })
+}
+
+/// Moves the file at `at`, sealed for `home`, to `to`, a sealed name in the same backup, sealed
+/// again for that place: renamed as it is, it would no longer open there. Written whole beside
+/// `to`; the file where it was is removed once the new one is in place. Err `AlreadyExists`,
+/// with nothing changed, when a file is at `to`.
+fn move_sealed(at: &Path, home: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let (key, place) = key_and_place(home)?;
+    let source = fs::File::open(at)?;
+    let when = source.metadata()?.modified().ok();
+    let mut staged = Staged::new(to)?;
+    {
+        let mut r = BufReader::with_capacity(1 << 18, source);
+        let mut w = BufWriter::with_capacity(1 << 18, staged.file()?);
+        let mut opener = crypt::opener(&LEAVE, &key, &place, &mut r)?;
+        crypt::seal(&LEAVE, &key, &place_of(to)?, &mut opener, &mut w)?;
+        w.into_inner().map_err(|e| e.into_error())?;
+    }
+    if let Some(t) = when {
+        staged.file()?.set_modified(t)?;
+    }
+    staged.commit()?;
+    fs::remove_file(at)
 }
 
 /// The key to seal a file at `path` with, when backup `root`'s password protects that place.
@@ -611,7 +721,10 @@ pub fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<PathBuf>
     let sealed = crypt::sealed_path(path);
     let (at, other) = match seal_in(root, path)? {
         Some(k) => {
-            write_whole(&sealed, &crypt::seal_bytes(&LEAVE, &k, bytes))?;
+            write_whole(
+                &sealed,
+                &crypt::seal_bytes(&LEAVE, &k, &place_of(&sealed)?, bytes),
+            )?;
             (sealed, path.to_path_buf())
         }
         None => {
@@ -648,7 +761,7 @@ pub struct Opened {
 /// copy is made only when `room` accepts its size in bytes.
 pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::Result<Opened> {
     let file = locate(path).ok_or(io::ErrorKind::NotFound)?;
-    let StoredFile::Sealed(at) = &file else {
+    let Some((at, _)) = file.sealed_home() else {
         return Ok(Opened {
             path: file.path().to_path_buf(),
             folder: None,
@@ -875,33 +988,39 @@ mod tests {
             .unwrap()
             .set_modified(when)
             .unwrap();
-        let out = tempfile::tempdir().unwrap();
+        // Another backup with a password, which has another key.
+        let out = Protected::new(Scope::Data);
 
         let plain = copy_plain(&at, &out.path().join("sms.txt"), None).unwrap();
-        let other = Key::random();
+        let other = key(out.path()).unwrap();
         let resealed = copy_plain(&at, &out.path().join("again.txt"), Some(&other)).unwrap();
 
         assert_eq!(fs::read(&plain).unwrap(), b"hello");
         assert_eq!(resealed, out.path().join("again.txt.pbenc"));
-        let back = crypt::open_bytes(&LEAVE, &other, &fs::read(&resealed).unwrap()).unwrap();
+        let back = open_bytes(&other, &resealed, &fs::read(&resealed).unwrap()).unwrap();
         assert_eq!(back.as_slice(), b"hello");
+        assert_eq!(*read_file(&resealed).unwrap(), *b"hello");
         for copy in [&plain, &resealed] {
             assert_eq!(fs::metadata(copy).unwrap().modified().unwrap(), when);
         }
-        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 2);
     }
 
     #[test]
-    fn a_copy_under_the_same_key_keeps_the_sealed_bytes() {
+    fn a_copy_under_the_same_key_to_the_same_place_keeps_the_sealed_bytes() {
         let root = Protected::new(Scope::Data);
         let sms = root.path().join("data/sms.txt");
         fs::create_dir_all(sms.parent().unwrap()).unwrap();
         let at = write_file(root.path(), &sms, b"hello").unwrap();
+        let before = fs::read(&at).unwrap();
         let k = key(root.path()).unwrap();
 
-        let copy = copy_plain(&at, &root.path().join("data/copy.txt"), Some(&k)).unwrap();
+        let copy = copy_plain(&at, &sms, Some(&k)).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), before);
 
-        assert_eq!(fs::read(copy).unwrap(), fs::read(&at).unwrap());
+        // At another place it is sealed again for that place, so it opens there.
+        let elsewhere = copy_plain(&at, &root.path().join("data/copy.txt"), Some(&k)).unwrap();
+        assert_ne!(fs::read(&elsewhere).unwrap(), before);
+        assert_eq!(*read_file(&elsewhere).unwrap(), *b"hello");
     }
 
     #[test]
@@ -911,12 +1030,14 @@ mod tests {
         fs::create_dir_all(video.parent().unwrap()).unwrap();
         let plain: Vec<u8> = (0..(3 << 20) + 11).map(|i| (i % 253) as u8).collect();
         let at = write_file(root.path(), &video, &plain).unwrap();
-        let (other, out) = (Key::random(), tempfile::tempdir().unwrap());
+        let out = Protected::new(Scope::All);
+        let other = key(out.path()).unwrap();
+        fs::create_dir_all(out.path().join("files")).unwrap();
 
-        let copied = copy_hashed(&at, &out.path().join("v.mp4"), Some(&other)).unwrap();
+        let copied = copy_hashed(&at, &out.path().join("files/v.mp4"), Some(&other)).unwrap();
 
         let sealed = fs::read(&copied.at).unwrap();
-        assert_eq!(*crypt::open_bytes(&LEAVE, &other, &sealed).unwrap(), plain);
+        assert_eq!(*open_bytes(&other, &copied.at, &sealed).unwrap(), plain);
         assert_eq!(copied.sum, hex(&sum_of(&sealed)));
         assert_eq!(copied.source_sum, hex(&sum_of(&fs::read(&at).unwrap())));
     }
@@ -1046,7 +1167,14 @@ mod tests {
         let sealed = StoredFile::at(Path::new("b/a.jpg.pbenc"));
         let aside = sealed.moved_to(PathBuf::from("b/.reserved"));
 
-        assert_eq!(aside, StoredFile::Sealed(PathBuf::from("b/.reserved")));
+        assert_eq!(
+            aside,
+            StoredFile::SealedAside {
+                at: PathBuf::from("b/.reserved"),
+                home: PathBuf::from("b/a.jpg.pbenc")
+            }
+        );
+        assert_eq!(aside.path(), Path::new("b/.reserved"));
         assert_eq!(
             sealed.named(Path::new("b/a (kept).jpg")),
             Path::new("b/a (kept).jpg.pbenc")
@@ -1172,16 +1300,23 @@ mod tests {
 
     #[test]
     fn bytes_kept_sealed_hold_the_bytes_inside_them() {
-        let k = Key::random();
-        let sealed = stored_bytes(Some(&k), b"messages");
+        let root = Protected::new(Scope::Data);
+        let k = key(root.path()).unwrap();
+        let (at, calls) = (
+            root.path().join("data/sms.txt.pbenc"),
+            root.path().join("data/calls.txt"),
+        );
+        let sealed = stored_bytes(Some(&k), &at, b"messages").unwrap();
 
         assert_ne!(sealed, b"messages");
-        assert!(holds(Some(&k), &sealed, b"messages"));
-        assert!(!holds(Some(&k), &sealed, b"message"));
-        assert!(!holds(Some(&Key::random()), &sealed, b"messages"));
-        assert_eq!(stored_bytes(None, b"calls"), b"calls");
-        assert!(holds(None, b"calls", b"calls"));
-        assert!(!holds(None, &sealed, b"messages"));
+        assert!(holds(Some(&k), &at, &sealed, b"messages"));
+        assert!(!holds(Some(&k), &at, &sealed, b"message"));
+        assert!(!holds(Some(&Key::random()), &at, &sealed, b"messages"));
+        // Kept at another place, the same bytes do not open.
+        assert!(!holds(Some(&k), &calls, &sealed, b"messages"));
+        assert_eq!(stored_bytes(None, &calls, b"calls").unwrap(), b"calls");
+        assert!(holds(None, &calls, b"calls", b"calls"));
+        assert!(!holds(None, &at, &sealed, b"messages"));
     }
 
     #[test]

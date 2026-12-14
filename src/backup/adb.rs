@@ -1812,7 +1812,7 @@ mod tests {
         let photo = dir.path().join("a.jpg.pbenc");
         fs::write(
             &photo,
-            crate::store::stored_bytes(Some(&key), b"photo bytes"),
+            crate::store::seal_for_test(&key, "a.jpg", b"photo bytes"),
         )
         .unwrap();
         let meta = fs::metadata(&photo).unwrap();

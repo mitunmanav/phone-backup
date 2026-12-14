@@ -232,7 +232,9 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
             n => format!("kept by duplicate finder {n}"),
         };
         let to = StoredFile::at(path).named(&plain.with_file_name(format!("{stem} ({tag}){ext}")));
-        match put_back(at, &to) {
+        // A sealed copy is bound to its place, so under a new name it is sealed again.
+        let aside = StoredFile::at(path).moved_to(at.to_path_buf());
+        match aside.move_to(&to, put_back) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -448,18 +450,28 @@ mod tests {
     #[test]
     fn a_kept_name_that_is_taken_gets_a_number_and_a_sealed_one_stays_sealed() {
         let dir = tempfile::tempdir().unwrap();
-        let a = put(dir.path(), "files/a.jpg.pbenc", "x");
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let a = store::write_file(root, &root.join("files/a.jpg"), b"x").unwrap();
         put(
-            dir.path(),
+            root,
             "files/a (kept by duplicate finder).jpg.pbenc",
             "taken",
         );
+        let aside = root.join("files/.p.part");
+        crate::disk::rename_patiently(&a, &aside).unwrap();
+
+        let kept = keep_visible(&aside, &a).unwrap();
 
         assert_eq!(
-            keep_visible(&put(dir.path(), "files/.p.part", "y"), &a).unwrap(),
-            dir.path()
-                .join("files/a (kept by duplicate finder 2).jpg.pbenc")
+            kept,
+            root.join("files/a (kept by duplicate finder 2).jpg.pbenc")
         );
+        // Sealed again for its new name, so it still opens there.
+        assert_eq!(*store::read_file(&kept).unwrap(), *b"x");
+        assert!(!aside.exists());
+        password::forget(root);
     }
 
     #[test]

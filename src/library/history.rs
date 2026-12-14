@@ -1360,7 +1360,7 @@ mod tests {
         fs::write(&sms, "old plain").unwrap();
         let open = |p: &Path| {
             String::from_utf8(
-                crate::store::open_bytes(&k, &fs::read(p).unwrap())
+                crate::store::open_bytes(&k, p, &fs::read(p).unwrap())
                     .unwrap()
                     .to_vec(),
             )

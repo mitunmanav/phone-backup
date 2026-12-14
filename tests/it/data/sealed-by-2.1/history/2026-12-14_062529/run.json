@@ -1,0 +1,17 @@
+{
+  "added": [],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {
+      "path": "files/DCIM/a.jpg.pbenc",
+      "sha256": "1a672cd0024f051e39fb23dacbf2f45e3121b15003a722810a4fcc307f56ca29",
+      "size": 63
+    }
+  ],
+  "seq": 2,
+  "started": 1797229529,
+  "version": 1
+}
