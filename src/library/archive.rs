@@ -50,6 +50,10 @@ const STORED: [&str; 24] = [
 /// How the zip crate fails an entry that gives more than its declared size.
 const ZIP_TOO_BIG: &str = "File is larger than its declared uncompressed size";
 
+/// Said when an entry of a zip without a password cannot be read: the password is not to blame.
+const DAMAGED_OR_UNKNOWN: &str =
+    "This archive is damaged or uses a kind of zip this app cannot open.";
+
 /// The words for a stop, in both directions.
 const STOPPED_SAVE: &str = "You stopped it. No archive was saved.";
 const STOPPED_OPEN: &str = "You stopped it. The part unpacked so far was removed.";
@@ -606,7 +610,12 @@ fn unpack<R: Read + io::Seek>(
         } else {
             a.by_index(i)
         }
-        .map_err(|_| "That password does not open this archive.".to_string())?;
+        .map_err(|e| match e {
+            zip::result::ZipError::InvalidPassword if survey.encrypted => {
+                "That password does not open this archive.".to_string()
+            }
+            _ => DAMAGED_OR_UNKNOWN.to_string(),
+        })?;
         // The survey read every entry's name as a place in the backup, in the same order.
         let name = survey
             .names
@@ -627,7 +636,10 @@ fn unpack<R: Read + io::Seek>(
             (&mut f)
                 .take(MAX_MARK + 1)
                 .read_to_string(&mut text)
-                .map_err(|_| "That password does not open this archive, or it is damaged.")?;
+                .map_err(|_| match survey.encrypted {
+                    true => "That password does not open this archive, or it is damaged.",
+                    false => DAMAGED_OR_UNKNOWN,
+                })?;
             if text.len() as u64 > MAX_MARK {
                 return Err("This archive is damaged.".into());
             }
@@ -1665,6 +1677,36 @@ mod tests {
             .unwrap();
 
         assert_eq!(err, "This archive is damaged.");
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_damaged_plain_zip_is_not_called_a_wrong_password() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        let mark = r#"{"version": 1, "scope": null}"#;
+        zip_texts(&zip, &[("files/a.jpg", "photo"), (MARK, mark)]);
+        // Both of the marker's headers now name compression method 6, which this app cannot
+        // unpack.
+        let mut bytes = fs::read(&zip).unwrap();
+        for (sig, method, name) in [([0x50, 0x4b, 3, 4], 8, 30), ([0x50, 0x4b, 1, 2], 10, 46)] {
+            let start = (0..bytes.len() - 4)
+                .find(|&at| {
+                    bytes[at..].starts_with(&sig) && bytes[at + name..].starts_with(MARK.as_bytes())
+                })
+                .unwrap();
+            bytes[start + method..start + method + 2].copy_from_slice(&6u16.to_le_bytes());
+        }
+        fs::write(&zip, bytes).unwrap();
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            err,
+            "This archive is damaged or uses a kind of zip this app cannot open."
+        );
         assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
     }
 
