@@ -914,12 +914,14 @@ impl App {
             .map(|(_, r)| r)
     }
 
-    /// What the last check or restore found.
+    /// What the last check or restore found. Verify and Export are Restore's own: their results
+    /// never show on Transfer.
     pub(crate) fn restore_result(&mut self, ui: &mut egui::Ui, t: &Tokens, plan: Option<&Plan>) {
+        let restore = self.tab == Tab::Restore;
         if let Some((_, r)) = self
             .verified
             .as_ref()
-            .filter(|(folder, _)| Some(folder) == self.chosen.as_ref())
+            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
             .filter(|_| !self.busy.load(Ordering::Relaxed))
         {
             ui.add_space(16.0);
@@ -968,7 +970,7 @@ impl App {
                 ui.label(text.as_str());
             });
         }
-        if let Some((folder, r)) = &self.export_msg {
+        if let Some((folder, r)) = self.export_msg.as_ref().filter(|_| restore) {
             ui.add_space(16.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());

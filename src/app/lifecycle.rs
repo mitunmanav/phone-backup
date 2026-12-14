@@ -316,7 +316,13 @@ impl App {
 
     /// The close question for a job of the command bar: title, what is kept, and the buttons.
     fn job_close_words(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        let transfer = self.tab == Tab::Transfer && self.job == Job::Restore;
+        // In Help or Settings, the words are those of the page the job runs on.
+        let page = if matches!(self.tab, Tab::Help | Tab::Settings) {
+            self.job_page
+        } else {
+            self.tab
+        };
+        let transfer = page == Tab::Transfer && self.job == Job::Restore;
         let stop = "Stop and close";
         match self.job {
             _ if transfer => (
@@ -557,6 +563,23 @@ mod tests {
         app.closing_window(&ctx);
 
         assert!(!app.key_close_ok);
+    }
+
+    #[test]
+    fn closing_from_settings_during_a_transfer_asks_to_stop_the_transfer() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job = Job::Restore;
+        app.tab = Tab::Transfer;
+        app.busy.store(true, Ordering::Relaxed);
+
+        app.go(Tab::Settings);
+
+        assert_eq!(app.job_close_words().0, "Stop the transfer?");
+        app.tab = Tab::Restore;
+        assert_eq!(app.job_close_words().0, "Stop restoring?");
     }
 
     #[test]

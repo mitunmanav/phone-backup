@@ -99,16 +99,17 @@ impl App {
         if tab == Tab::Tools {
             self.scrcpy = tools::scrcpy_path();
         }
-        // These two pages share one result: it must not show up as the other's.
-        // Help in between counts as the page it was opened from.
-        let from = if self.tab == Tab::Help {
-            self.help_from
+        // These two pages share one result: it must not show up as the other's, and a visit to
+        // Help or Settings in between must not lose it.
+        let from = if side_page(self.tab) {
+            self.side_from
         } else {
             self.tab
         };
-        if tab != from && tab != Tab::Help && matches!(from, Tab::Restore | Tab::Transfer) {
+        if tab != from && !side_page(tab) && matches!(from, Tab::Restore | Tab::Transfer) {
             self.restore_msg = None;
         }
+        self.side_from = from;
         self.tab = tab;
         self.tab_at = Instant::now();
     }
@@ -545,6 +546,11 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
 
 /// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help and
 /// Settings (read-only) open, and lead back to the job's page with its Stop.
+/// Help, Settings and the pages opened from Settings: they hold no result of their own.
+fn side_page(tab: Tab) -> bool {
+    matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
+}
+
 fn open_while_running(from: Tab, to: Tab, job_page: Tab) -> bool {
     to == from || matches!(to, Tab::Help | Tab::Settings) || to == job_page
 }
@@ -595,6 +601,27 @@ mod tests {
             .join(".github/ISSUE_TEMPLATE")
             .join(BUG_FORM.rsplit('=').next().unwrap());
         assert!(form.is_file(), "{}", form.display());
+    }
+
+    #[test]
+    fn a_restore_result_stays_after_a_visit_to_settings_and_never_shows_on_transfer() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Restore;
+        app.restore_msg = Some(Ok(("Restored".into(), 0)));
+
+        app.go(Tab::Settings);
+        app.go(Tab::Privacy);
+        app.go(Tab::Settings);
+        app.go(Tab::Help);
+        app.go(Tab::Restore);
+        assert!(app.restore_msg.is_some());
+
+        app.go(Tab::Settings);
+        app.go(Tab::Transfer);
+        assert!(app.restore_msg.is_none());
     }
 
     #[test]

@@ -369,6 +369,9 @@ struct App {
     help_from: Tab,
     /// The page of the running job, which Help and Settings lead back to.
     job_page: Tab,
+    /// The page last left for Help, Settings, Privacy or License: what is shown there counts
+    /// as that page's when coming back.
+    side_from: Tab,
     /// Height of the command bar last frame; its text wraps on narrow windows.
     bar_h: f32,
     /// Asking whether to stop a running backup before closing.
@@ -727,6 +730,7 @@ impl App {
             brand: 0,
             help_from: Tab::Backup,
             job_page: Tab::Backup,
+            side_from: Tab::Backup,
             bar_h: 64.0,
             confirm_close: false,
             confirm_key_close: false,
