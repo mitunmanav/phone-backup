@@ -143,6 +143,19 @@ impl Default for Pick {
 }
 
 impl Pick {
+    /// The top-level folders of the phone's storage that can hold a file to copy, or None when
+    /// any can. "" stands for files that are not in any folder.
+    pub(crate) fn wanted_tops(&self) -> Option<BTreeSet<&str>> {
+        if !self.only.is_empty() {
+            let tops = self
+                .only
+                .iter()
+                .map(|p| p.split_once('/').map_or("", |(top, _)| top));
+            return Some(tops.collect());
+        }
+        (!self.folders.is_empty()).then(|| self.folders.iter().map(String::as_str).collect())
+    }
+
     /// True when the file at `rel` (its path inside the phone's storage) is to be copied.
     pub fn wants(&self, rel: &str, size: u64) -> bool {
         if !self.only.is_empty() {
@@ -293,6 +306,36 @@ pub(crate) fn is_junk(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_file_the_pick_wants_is_in_one_of_its_wanted_top_folders() {
+        let paths = [
+            "a.jpg",
+            "DCIM/a.jpg",
+            "dcim/b.jpg",
+            "Download/x/a.pdf",
+            "Music/a.mp3",
+        ];
+        let folders = |f: &[&str]| f.iter().map(|s| s.to_string()).collect();
+        let mut picks = vec![Pick::default()];
+        for chosen in [&["DCIM"][..], &["", "Download"], &["Music", "dcim"]] {
+            picks.push(Pick {
+                folders: folders(chosen),
+                ..Pick::default()
+            });
+        }
+        picks.push(Pick {
+            only: folders(&["Download/x/a.pdf", "a.jpg"]),
+            ..Pick::default()
+        });
+        for pick in &picks {
+            for path in paths {
+                let top = path.split_once('/').map_or("", |(top, _)| top);
+                let in_wanted = pick.wanted_tops().is_none_or(|t| t.contains(top));
+                assert!(in_wanted || !pick.wants(path, 1), "{path}");
+            }
+        }
+    }
 
     #[test]
     fn limits_say_no_files_when_no_type_is_picked() {

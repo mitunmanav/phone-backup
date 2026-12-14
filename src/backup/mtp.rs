@@ -15,8 +15,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, fits, free_on, lock_backup, remove_stale_staging, safe_name,
-    stale_staging_note,
+    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, remove_stale_staging,
+    safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
@@ -306,6 +306,21 @@ fn junk_folder(path: &str) -> bool {
     is_junk(&format!("/sdcard/{path}/a"))
 }
 
+/// The top-level phone folders a walk for `pick` goes into, by their backup folder's name in
+/// folded case, or None for all. A folder that holds no picked file is still listed when its
+/// files are saved in the same backup folder as a picked one's, such as "dcim" beside "DCIM" or
+/// "Music." beside "Music_": their names decide which of those files gets " (2)", so every file
+/// keeps its name in the backup whatever is picked.
+fn walked_tops(pick: &Pick) -> Option<HashSet<String>> {
+    let tops = pick.wanted_tops()?;
+    Some(tops.into_iter().map(top_in_backup).collect())
+}
+
+/// The backup folder, in folded case, of the top-level phone folder `name`.
+fn top_in_backup(name: &str) -> String {
+    fold_case(&natural("", &format!("{name}/a")))
+}
+
 /// Holds the names of the `folders` listed in the phone folder `rel` of `top`, before any file
 /// next to them is named: a file whose name becomes a folder's on Windows, such as "a:b" beside
 /// a folder "a_b", must not take that folder's place, or nothing inside it could be copied.
@@ -432,6 +447,7 @@ async fn walk(
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
     let mut lists = NameLists::new(names, cards);
+    let tops = walked_tops(pick);
     let storages = device.storages().await.map_err(|e| {
         if lost(&e) {
             JobError::Disconnected.to_string()
@@ -511,6 +527,14 @@ async fn walk(
                     // Its files would all be skipped, and a folder that cannot be read there
                     // must not keep the run from noting what the phone no longer has.
                     if junk_folder(&path) {
+                        continue;
+                    }
+                    // A top folder that holds no picked file is not listed at all.
+                    if rel.is_empty()
+                        && tops
+                            .as_ref()
+                            .is_some_and(|t| !t.contains(&top_in_backup(&obj.filename)))
+                    {
                         continue;
                     }
                     if first_visit(&mut queued, obj.handle) {
@@ -1596,6 +1620,28 @@ mod tests {
         );
 
         assert!(!tops.contains(""), "{tops:?}");
+    }
+
+    #[test]
+    fn only_top_folders_that_can_hold_a_picked_file_are_walked() {
+        let walks = |pick: &Pick, folder: &str| {
+            walked_tops(pick).is_none_or(|t| t.contains(&top_in_backup(folder)))
+        };
+        let mut pick = Pick::default();
+        assert!(walks(&pick, "Android"));
+
+        pick.folders = ["DCIM".to_string(), "Music_".to_string()].into();
+        assert!(walks(&pick, "DCIM"));
+        assert!(!walks(&pick, "Android"));
+        assert!(!walks(&pick, "Pictures"));
+        // Saved in the same backup folder as a picked one, so walked for their names.
+        assert!(walks(&pick, "dcim"));
+        assert!(walks(&pick, "Music."));
+        assert!(walks(&pick, "music:"));
+
+        pick.only = ["Download/a.pdf".to_string(), "b.txt".to_string()].into();
+        assert!(walks(&pick, "Download"));
+        assert!(!walks(&pick, "DCIM"));
     }
 
     #[test]
