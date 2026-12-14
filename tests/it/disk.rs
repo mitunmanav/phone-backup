@@ -26,3 +26,23 @@ fn an_unfinished_copy_is_never_listed_and_the_old_file_survives() {
 fn an_unpackaged_test_run_is_not_the_store_version() {
     assert!(!phone_backup::disk::is_packaged());
 }
+
+#[test]
+fn two_names_of_one_file_have_one_identity_and_a_copy_has_its_own() {
+    let root = folder();
+    put(
+        root.path(),
+        &[("files/a.jpg", "same"), ("files/c.jpg", "same")],
+    );
+    let (a, b, c) = (
+        root.path().join("files/a.jpg"),
+        root.path().join("files/b.jpg"),
+        root.path().join("files/c.jpg"),
+    );
+    phone_backup::disk::link(&a, &b).unwrap();
+
+    let id = phone_backup::disk::file_id;
+    assert_eq!(id(&a).unwrap(), id(&b).unwrap());
+    assert_ne!(id(&a).unwrap(), id(&c).unwrap());
+    assert!(id(&root.path().join("files/gone.jpg")).is_err());
+}

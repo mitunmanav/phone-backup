@@ -267,7 +267,7 @@ fn reopen_same(
     reopen: impl FnOnce() -> io::Result<fs::File>,
 ) -> io::Result<fs::File> {
     let second = reopen()?;
-    if file_id(first)? != file_id(&second)? {
+    if open_file_id(first)? != open_file_id(&second)? {
         return Err(io::Error::other("the file changed while it was opened"));
     }
     Ok(second)
@@ -276,7 +276,7 @@ fn reopen_same(
 /// The volume serial number and the file number of an open file: one pair per file on the
 /// computer.
 #[cfg(windows)]
-fn file_id(file: &fs::File) -> io::Result<(u32, u64)> {
+fn open_file_id(file: &fs::File) -> io::Result<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -456,6 +456,52 @@ pub fn hold(path: &Path) -> io::Result<fs::File> {
         open.share_mode(1);
     }
     open.open(path)
+}
+
+/// What tells one file from another, whatever its names: two hard links to one file give the
+/// same answer, two copies do not. A link at `path` is not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId {
+    drive: u64,
+    file: u64,
+}
+
+/// The [`FileId`] of the file at `path`: device and inode number.
+#[cfg(not(windows))]
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    Ok(FileId {
+        drive: meta.dev(),
+        file: meta.ino(),
+    })
+}
+
+/// The [`FileId`] of the file at `path`: volume serial number and file index.
+#[cfg(windows)]
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+    // Only its details are read, and others may read, write or delete it meanwhile.
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid (plain numbers).
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the whole call and `info` outlives it.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        drive: u64::from(info.dwVolumeSerialNumber),
+        file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
 }
 
 /// True when both files hold the same bytes.

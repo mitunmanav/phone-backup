@@ -4,7 +4,7 @@ use super::Dupes;
 use crate::store::StoredFile;
 use crate::words::{files, size};
 use crate::{backup, disk, job, restore, store, words};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,13 @@ fn duplicates_until(
         if n > 0 {
             by_size.entry(n).or_default().push(path);
         }
+    }
+    // Two names of one file (hard links) are one file, not two copies: only the first name is
+    // compared, so deleting one never deletes what the other name shows.
+    for paths in by_size.values_mut().filter(|p| p.len() > 1) {
+        paths.sort();
+        let mut seen = HashSet::new();
+        paths.retain(|p| disk::file_id(p).map_or(true, |id| seen.insert(id)));
     }
     // Only files that share their size with another can have a twin, so only those are read.
     let same: Vec<(PathBuf, u64)> = by_size
@@ -100,6 +107,8 @@ enum Deleted {
     SetAside(PathBuf),
     /// Outside the backup, or the same file as the copy that stays.
     Outside,
+    /// Another name (hard link) of the copy that stays.
+    SameFile,
     Failed,
 }
 
@@ -112,6 +121,7 @@ fn delete_copies_with(
 ) -> Result<String, String> {
     let inside = fs::canonicalize(folder).ok();
     let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
+    let mut same = 0;
     let mut aside = Vec::new();
     for (path, n, keep) in paths {
         match delete_one(inside.as_deref(), path, keep, between) {
@@ -122,6 +132,7 @@ fn delete_copies_with(
             Deleted::Differs => differ += 1,
             Deleted::SetAside(at) => aside.push(at),
             Deleted::Outside => outside += 1,
+            Deleted::SameFile => same += 1,
             Deleted::Failed => failed += 1,
         }
     }
@@ -165,6 +176,14 @@ fn delete_copies_with(
             if outside == 1 { "it is" } else { "they are" }
         );
     }
+    if same > 0 {
+        msg += &format!(
+            " {} left alone: {} another name of the copy that stays, so deleting {} would free nothing.",
+            copies(same),
+            if same == 1 { "it is" } else { "each is" },
+            if same == 1 { "it" } else { "them" }
+        );
+    }
     if let Err(e) = sums {
         msg += &format!(
             " The checksum file could not be updated ({e}), so Verify may call the deleted copies missing."
@@ -188,6 +207,12 @@ fn delete_one(
     };
     if !real.starts_with(folder) || !twin.starts_with(folder) || real == twin {
         return Deleted::Outside;
+    }
+    // A file is held and compared by what it is, so a hard link of `keep` would match itself.
+    match (disk::file_id(path), disk::file_id(keep)) {
+        (Ok(a), Ok(b)) if a == b => return Deleted::SameFile,
+        (Ok(_), Ok(_)) => {}
+        _ => return Deleted::Failed,
     }
     let Ok(_held) = disk::hold(keep) else {
         return Deleted::Failed;
@@ -303,6 +328,33 @@ mod tests {
             ]]
         );
         assert_eq!(groups[0][0].1, 4);
+    }
+
+    #[test]
+    fn two_names_of_one_file_are_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        disk::link(&a, &dir.path().join("files/b.jpg")).unwrap();
+
+        let (groups, _) = duplicates_until(dir.path(), &|_| {}, &|| false).unwrap();
+
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_is_another_name_of_the_kept_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = dir.path().join("files/b.jpg");
+        disk::link(&a, &b).unwrap();
+
+        let msg = delete_copies(dir.path(), &[(b.clone(), 4, a.clone())]).unwrap();
+
+        assert!(
+            msg.contains("1 copy left alone: it is another name"),
+            "{msg}"
+        );
+        assert!(a.exists() && b.exists());
     }
 
     #[test]
