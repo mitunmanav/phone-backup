@@ -112,12 +112,18 @@ fn safe_to_delete(path: &str) -> bool {
 
 /// The wanted files whose backup copy on this computer still matches, checked a few at a time.
 fn local_copies_match(root: &Path, wanted: Vec<OnPhone>) -> Vec<OnPhone> {
-    let good = job::par_map(&wanted, |f| local_copy_matches(root, f), &mut |_| {});
+    let good = copies_match(root, &wanted.iter().collect::<Vec<_>>());
     wanted
         .into_iter()
         .zip(good)
         .filter_map(|(f, good)| good.then_some(f))
         .collect()
+}
+
+/// For each of `files`, whether its backup copy on this computer still matches, checked a few
+/// at a time.
+fn copies_match(root: &Path, files: &[&OnPhone]) -> Vec<bool> {
+    job::par_map(files, |f| local_copy_matches(root, f), &mut |_| {})
 }
 
 /// Runs one shell line on the phone, to the end even after Stop: a delete that was started
@@ -221,13 +227,6 @@ pub fn delete_from_phone(
         .filter(|(p, ..)| safe_to_delete(p))
         .cloned()
         .collect();
-    // Each copy on this computer is held, so it cannot change or go between the check and the
-    // end of the phone step: it is the only copy once the phone's is deleted.
-    let (safe, _held): (Vec<OnPhone>, Vec<fs::File>) = safe
-        .into_iter()
-        .filter_map(|f| disk::hold(&f.3).ok().map(|h| (f, h)))
-        .unzip();
-    let checked = local_copies_match(root, safe);
     let id = format!(
         "{}-{}",
         std::process::id(),
@@ -235,32 +234,55 @@ pub fn delete_from_phone(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     );
-    let asides: Vec<String> = checked
+    let asides: Vec<String> = safe
         .iter()
         .enumerate()
         .map(|(i, (path, ..))| aside(&id, i, path))
         .collect();
-    let steps: Vec<String> = checked
+    let steps: Vec<String> = safe
         .iter()
         .zip(&asides)
         .enumerate()
         .map(|(i, ((path, _, sum, _), q))| delete_step(i, path, q, sum))
         .collect();
     let mut out = String::new();
-    let mut not_reached = 0;
-    for (range, line) in step_lines(&steps, DELETED) {
-        if job::stopped() {
+    // The files whose step was sent, those whose copy in the backup did not match, and those
+    // never reached.
+    let (mut sent, mut unmatched, mut not_reached) = (Vec::new(), 0, 0);
+    // One line's files at a time: a long list never keeps thousands of files open at once.
+    for (range, _) in step_lines(&steps, DELETED) {
+        if job::stopped() || !phone.connected() {
             not_reached += range.len();
             continue;
         }
-        // A cable pulled mid-line must not stop a file half way, moved aside and not back. Each
-        // step hashes its file again, so a line of big videos can take the phone minutes: it
-        // runs as long as the phone answers, and is never cut off with files deleted unsaid.
-        out += &phone
-            .shell_through(&format!("trap '' HUP PIPE; {line}"))
-            .unwrap_or_default();
+        // Each copy on this computer is held, so it cannot change or go between the check and
+        // the end of the phone step: it is the only copy once the phone's is deleted.
+        let held: Vec<(usize, fs::File)> = range
+            .clone()
+            .filter(|&i| disk::no_link_below(root, &safe[i].3))
+            .filter_map(|i| disk::hold(&safe[i].3).ok().map(|h| (i, h)))
+            .collect();
+        let tried: Vec<&OnPhone> = held.iter().map(|(i, _)| &safe[*i]).collect();
+        let good: Vec<usize> = held
+            .iter()
+            .zip(copies_match(root, &tried))
+            .filter_map(|((i, _), good)| good.then_some(*i))
+            .collect();
+        unmatched += range.len() - good.len();
+        let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
+        for (_, line) in step_lines(&these, DELETED) {
+            // A cable pulled mid-line must not stop a file half way, moved aside and not back.
+            // Each step hashes its file again, so a line of big videos can take the phone
+            // minutes: it runs as long as the phone answers, and is never cut off with files
+            // deleted unsaid.
+            out += &phone
+                .shell_through(&format!("trap '' HUP PIPE; {line}"))
+                .unwrap_or_default();
+        }
+        sent.extend(good);
+        drop(held);
     }
-    let (gone, kept) = deleted(&out, checked.len());
+    let (gone, kept) = deleted(&out, safe.len());
     // A phone unplugged midway answers nothing; files may be gone that it did not report.
     if !phone.connected() {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
@@ -269,10 +291,10 @@ pub fn delete_from_phone(
     // is scanned again.
     let storages: BTreeSet<String> = gone
         .iter()
-        .map(|&i| restore::storage_of(&checked[i].0))
+        .map(|&i| restore::storage_of(&safe[i].0))
         .collect();
     let rescanned = restore::rescan(phone, &storages);
-    let bytes: u64 = gone.iter().map(|&i| checked[i].1).sum();
+    let bytes: u64 = gone.iter().map(|&i| safe[i].1).sum();
     let mut msg = format!(
         "Deleted {} from the phone, freeing {}.",
         files(gone.len()),
@@ -285,7 +307,7 @@ pub fn delete_from_phone(
             files(not_reached)
         );
     }
-    let backup_changed = confirmed.len() - checked.len();
+    let backup_changed = confirmed.len() - safe.len() + unmatched;
     if backup_changed > 0 {
         let (its, copy) = if backup_changed == 1 {
             ("its", "copy")
@@ -311,7 +333,7 @@ pub fn delete_from_phone(
             names[0]
         );
     }
-    let phone_kept = (checked.len() - not_reached).saturating_sub(gone.len() + kept.len());
+    let phone_kept = sent.len().saturating_sub(gone.len() + kept.len());
     if phone_kept > 0 {
         let it = if phone_kept == 1 { "it" } else { "they" };
         msg += &format!(
@@ -710,6 +732,76 @@ mod tests {
             e.starts_with("The phone was disconnected while deleting."),
             "{e}"
         );
+    }
+
+    /// Backup copies of `n` photos with long names, enough for several delete lines.
+    fn many_saved(dir: &Path, n: usize) -> Vec<OnPhone> {
+        (0..n)
+            .map(|i| {
+                saved(
+                    dir,
+                    &format!("/sdcard/DCIM/{}{i:03}.jpg", "p".repeat(150)),
+                    "photo",
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_files_of_the_line_the_phone_runs_are_held_open() {
+        let (_dir, dir) = real_dir();
+        let files = many_saved(&dir, 60);
+        // For each delete line: how many steps it has, and how many backup files are open.
+        let lines = std::sync::Mutex::new(Vec::new());
+        let open_here = || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(&dir)))
+                .count()
+        };
+        let phone = ShellOnly {
+            run: |line: &str| {
+                if line.contains("mv ") {
+                    let steps = line.matches("echo DEL:").count();
+                    lines.lock().unwrap().push((steps, open_here()));
+                }
+                Some(String::new())
+            },
+            there: || true,
+        };
+
+        delete_from_phone(&phone, &dir, &files).unwrap();
+
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.len() > 1, "{lines:?}");
+        assert_eq!(lines.iter().map(|(steps, _)| steps).sum::<usize>(), 60);
+        assert!(lines.iter().all(|(steps, open)| steps == open), "{lines:?}");
+    }
+
+    #[test]
+    fn no_delete_line_goes_to_a_phone_unplugged_after_the_first() {
+        let (_dir, dir) = real_dir();
+        let files = many_saved(&dir, 60);
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let phone = ShellOnly {
+            run: |line: &str| {
+                if line.contains("mv ") {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(String::new())
+            },
+            there: || sent.load(std::sync::atomic::Ordering::Relaxed) == 0,
+        };
+
+        let e = delete_from_phone(&phone, &dir, &files).unwrap_err();
+
+        assert!(
+            e.starts_with("The phone was disconnected while deleting."),
+            "{e}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]
