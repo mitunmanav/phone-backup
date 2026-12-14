@@ -62,4 +62,31 @@ class RowsTest {
 
         assertEquals(2, rows.nameAsked)
     }
+
+    @Test
+    fun partsReadInOneQueryComeOutAsEachMessageAlone() {
+        val columns = arrayOf("ct", "cl", "text")
+        fun part(mid: Long, ct: String, cl: String, body: Cell) = listOf(number(mid), text(ct), text(cl), body)
+        val all = listOf(
+            part(4, "application/smil", "smil.xml", text("<smil/>")),
+            part(9, "image/jpeg", "a.jpg", empty),
+            part(4, "text/plain", "text_0.txt", text("Look")),
+            part(4, "image/jpeg", "b.jpg", bytes),
+        )
+        val names = listOf("mid", "ct", "cl", "text")
+
+        val byMessage = tablesByKey(Rows(names, all).cursor, columns)
+
+        assertEquals(setOf("4", "9"), byMessage.keys)
+        for ((mid, rows) in all.groupBy { it[0].text!! }) {
+            val alone = table(Rows(names.drop(1), rows.map { it.drop(1) }).cursor, columns)
+            assertEquals(alone.toString(), byMessage.getValue(mid).toString())
+        }
+        assertEquals(
+            listOf("smil.xml", "text_0.txt", "b.jpg"),
+            (0 until 3).map { byMessage.getValue("4").getJSONObject(it).getString("cl") },
+        )
+        assertEquals("", byMessage.getValue("9").getJSONObject(0).getString("text"))
+        assertEquals(false, byMessage.getValue("4").getJSONObject(2).has("text"))
+    }
 }

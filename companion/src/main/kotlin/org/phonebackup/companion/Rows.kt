@@ -1,6 +1,7 @@
 package org.phonebackup.companion
 
 import android.database.Cursor
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -19,4 +20,31 @@ internal fun eachRow(rows: Cursor, each: (JSONObject) -> Unit) {
         }
         each(item)
     }
+}
+
+/** The text `columns` of a row, which the query asked for from column `first` on; an empty one as "". */
+private fun textRow(rows: Cursor, columns: Array<String>, first: Int): JSONObject {
+    val row = JSONObject()
+    for (i in columns.indices) {
+        if (rows.getType(first + i) != Cursor.FIELD_TYPE_BLOB) row.put(columns[i], rows.getString(first + i) ?: "")
+    }
+    return row
+}
+
+/** Every row of `rows`, asked for with `columns`, as a list of objects of its text columns. */
+internal fun table(rows: Cursor, columns: Array<String>): JSONArray = JSONArray().apply {
+    while (rows.moveToNext()) put(textRow(rows, columns, 0))
+}
+
+/**
+ * The rows of `rows`, asked for with a key column and then `columns`, as one list of objects a
+ * key, each in the order the rows came: every message's parts from one query.
+ */
+internal fun tablesByKey(rows: Cursor, columns: Array<String>): Map<String, JSONArray> {
+    val tables = HashMap<String, JSONArray>()
+    while (rows.moveToNext()) {
+        val key = rows.getString(0) ?: continue
+        tables.getOrPut(key) { JSONArray() }.put(textRow(rows, columns, 1))
+    }
+    return tables
 }

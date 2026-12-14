@@ -34,6 +34,8 @@ import kotlin.concurrent.thread
 
 private const val PORT = 47621
 private const val IDLE_MS = 10 * 60 * 1000
+/** The columns of a picture message's part the helper lists. */
+private val PART_COLUMNS = arrayOf("ct", "cl", "text")
 /** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
 private const val PENDING = "phonebackup-pending"
 /** The note the PC reads when Android stopped the helper for its daily time limit. */
@@ -250,6 +252,13 @@ class BridgeService : Service() {
      * [{"address", "type"}], "parts": [{"ct", "cl", "text"}]}.
      */
     private fun listMms(each: (JSONObject) -> Unit) {
+        // Every message's parts in one query; a phone that refuses it is asked message by message.
+        // Android has no such query for the people, so they are asked message by message.
+        val allParts = try {
+            rowsOf(Uri.parse("content://mms/part"), arrayOf("mid") + PART_COLUMNS).use { tablesByKey(it, PART_COLUMNS) }
+        } catch (_: Exception) {
+            null
+        }
         rowsOf(Telephony.Mms.CONTENT_URI, arrayOf("_id", "date", "msg_box", "sub", "tr_id")).use { rows ->
             while (rows.moveToNext()) {
                 // A half-added one of ours is removed before the next insert, not counted as there.
@@ -260,7 +269,7 @@ class BridgeService : Service() {
                     .put("msg_box", rows.getString(2) ?: "")
                     .put("sub", rows.getString(3) ?: "")
                     .put("addresses", table(Uri.parse("content://mms/$mid/addr"), arrayOf("address", "type")))
-                    .put("parts", table(Uri.parse("content://mms/$mid/part"), arrayOf("ct", "cl", "text")))
+                    .put("parts", allParts?.let { it[mid] ?: JSONArray() } ?: table(Uri.parse("content://mms/$mid/part"), PART_COLUMNS))
                 each(item)
             }
         }
@@ -275,17 +284,7 @@ class BridgeService : Service() {
             ?: throw IllegalStateException("no answer from $uri")
 
     /** The text `columns` of every row at `uri`, as a list of objects. */
-    private fun table(uri: Uri, columns: Array<String>) = JSONArray().apply {
-        rowsOf(uri, columns).use { rows ->
-            while (rows.moveToNext()) {
-                val row = JSONObject()
-                for (column in columns.indices) {
-                    if (rows.getType(column) != Cursor.FIELD_TYPE_BLOB) row.put(columns[column], rows.getString(column) ?: "")
-                }
-                put(row)
-            }
-        }
-    }
+    private fun table(uri: Uri, columns: Array<String>) = rowsOf(uri, columns).use { table(it, columns) }
 
     /** The values as the providers take them. */
     private fun Map<String, Any?>.toValues() = ContentValues().apply {
