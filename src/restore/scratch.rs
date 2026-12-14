@@ -2,9 +2,9 @@
 //! and files whose path is too long for adb.exe. Each is deleted when dropped; folders left by a
 //! crash or a killed app are deleted by a later restore once they are a day old.
 
-use crate::backup::{sha256, too_long};
+use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
-use crate::store::{copy_plain, is_sealed};
+use crate::store::{copy_hashed, copy_plain, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -62,13 +62,14 @@ impl Scratch {
     /// The file to push for `local`: `local` itself, or a plain copy named `name` in `into`
     /// when it is sealed or its path is too long for adb.exe. The copy gets `mtime` (Unix
     /// seconds) as its time, so the phone shows the file's own date, not today's. With a copy
-    /// comes the SHA-256 of its bytes, those the phone gets, when it could be read. Fails when
-    /// a copy is needed and there is no folder for it.
+    /// and `need_sum` comes the SHA-256 of its bytes, those the phone gets, made as they are
+    /// written. Fails when a copy is needed and there is no folder for it.
     pub(super) fn pushable(
         local: &Path,
         name: &str,
         mtime: i64,
         into: Option<&Path>,
+        need_sum: bool,
     ) -> std::io::Result<(PathBuf, Option<String>)> {
         if !needs_copy(local) {
             return Ok((local.to_path_buf(), None));
@@ -77,7 +78,13 @@ impl Scratch {
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
         // A new file, written whole and opened if sealed: it never takes the original's
         // read-only mark, so it can take its time below.
-        copy_plain(local, &copy, None)?;
+        let sum = match need_sum {
+            true => Some(copy_hashed(local, &copy, None)?.sum),
+            false => {
+                copy_plain(local, &copy, None)?;
+                None
+            }
+        };
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
             fs::File::options()
@@ -85,7 +92,6 @@ impl Scratch {
                 .open(&copy)?
                 .set_modified(when)?;
         }
-        let sum = sha256(&copy).ok();
         Ok((copy, sum))
     }
 }
@@ -156,8 +162,29 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("a.jpg");
         fs::write(&file, "x").unwrap();
-        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None).unwrap();
+        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true).unwrap();
         assert_eq!((at, sum), (file, None));
+    }
+
+    #[test]
+    fn a_copy_comes_with_the_sum_of_its_bytes_only_when_it_is_needed() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("d".repeat(240));
+        fs::create_dir(&deep).unwrap();
+        let file = deep.join("a.jpg");
+        fs::write(&file, "x").unwrap();
+        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let (first, second) = (scratch.batch().unwrap(), scratch.batch().unwrap());
+
+        let (_, without) = Scratch::pushable(&file, "a.jpg", 0, Some(&first), false).unwrap();
+        let (copy, with) = Scratch::pushable(&file, "a.jpg", 0, Some(&second), true).unwrap();
+
+        assert_eq!(without, None);
+        assert_eq!(with, Some(crate::backup::sha256(&copy).unwrap()));
+        assert_eq!(
+            with.as_deref(),
+            Some("2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881")
+        );
     }
 
     #[cfg(windows)]
@@ -174,7 +201,7 @@ mod tests {
         let mut scratch = Scratch::new_in(temp.path()).unwrap();
         let into = scratch.batch().unwrap();
 
-        let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into));
+        let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into), true);
 
         let mut perms = fs::metadata(&file).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]

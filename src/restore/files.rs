@@ -1031,7 +1031,8 @@ fn restore_files_as(
         for job in batch {
             let name = plain_path(&job.local);
             let name = name.file_name().unwrap_or_default().to_string_lossy();
-            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref()) {
+            let need_sum = pick.check_after_restore;
+            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref(), need_sum) {
                 Ok((src, copy_sum)) => {
                     // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
                     // just checked against, or else the file's own.

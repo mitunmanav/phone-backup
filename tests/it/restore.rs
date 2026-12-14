@@ -1683,6 +1683,23 @@ fn a_restored_file_from_a_protected_backup_keeps_its_date_on_the_phone() {
 }
 
 #[test]
+fn a_protected_backups_copy_that_the_phone_got_wrong_is_removed_and_counted() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.garble_pushes();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 3, "{said}");
+    assert!(said.contains("3 files could not be copied"), "{said}");
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+}
+
+#[test]
 fn a_protected_backup_restores_each_file_as_it_was() {
     let dest = folder();
     let old = FakePhone::new();

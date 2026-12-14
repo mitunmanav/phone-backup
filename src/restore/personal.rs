@@ -593,7 +593,7 @@ impl Attachments {
             let Some(local) = self.by_name.get(*name) else {
                 continue;
             };
-            match Scratch::pushable(local, name, 0, into.as_deref()) {
+            match Scratch::pushable(local, name, 0, into.as_deref(), false) {
                 Ok((file, _)) => sending.push((name, file)),
                 Err(_) => self.unsent += 1,
             }
