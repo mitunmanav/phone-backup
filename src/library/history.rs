@@ -576,6 +576,8 @@ pub struct Recorder {
     /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
     /// (true for a kept copy, false for a new file; its path inside the backup).
     logged: RefCell<HashSet<(bool, BackupRel)>>,
+    /// Files this run moved out of the latest folder, and did not put back.
+    removed: RefCell<HashSet<BackupRel>>,
 }
 
 impl Recorder {
@@ -636,6 +638,7 @@ impl Recorder {
             failed: RefCell::new(None),
             ended: Cell::new(false),
             logged: RefCell::new(HashSet::new()),
+            removed: RefCell::new(HashSet::new()),
         })
     }
 
@@ -677,16 +680,30 @@ impl Recorder {
     pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
         let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
-            return match existing(path)? {
-                Some(_) => delete(path),
-                None => Ok(()),
-            };
+            if existing(path)?.is_some() {
+                delete(path)?;
+                self.note_removed(path);
+            }
+            return Ok(());
         };
         self.log_replaced(&kept);
         // Inside the same backup folder, where a rename is all or nothing.
         rename_patiently(path, &to)?;
+        self.note_removed(path);
         self.note_replaced(kept);
         Ok(())
+    }
+
+    fn note_removed(&self, path: &Path) {
+        if let Some(key) = backup_rel(&self.root, path) {
+            self.removed.borrow_mut().insert(key);
+        }
+    }
+
+    /// The files this run has moved out of the latest folder so far, by their path inside the
+    /// backup, so the folder need not be read again to know they are gone.
+    pub(crate) fn removed(&self) -> HashSet<BackupRel> {
+        self.removed.borrow().clone()
     }
 
     /// Puts the copy this run kept of `path` back in its place, over whatever is there now,
@@ -704,6 +721,7 @@ impl Recorder {
         // would stay. With `path` gone first, the kept copy moves back on every system.
         let _ = delete(path);
         rename_patiently(&self.dir.at(&key), path)?;
+        self.removed.borrow_mut().remove(&key);
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
         // Saved now, so a record saved earlier never names a copy that is no longer there.
@@ -2253,6 +2271,39 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
         assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
+    }
+
+    #[test]
+    fn the_run_knows_which_files_it_moved_out_until_they_are_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(
+            root,
+            "r1",
+            1,
+            &[
+                ("files/a.txt", "one"),
+                ("files/b.txt", "bee"),
+                ("files/c.txt", "c"),
+            ],
+        );
+        let (a, b, c) = (
+            root.join("files/a.txt"),
+            root.join("files/b.txt"),
+            root.join("files/c.txt"),
+        );
+
+        let rec = Recorder::named(root, "r2", 2);
+        rec.move_old(&a).unwrap();
+        rec.move_old(&b).unwrap();
+        // Kept, not moved: still in the latest folder.
+        rec.keep_old(&c).unwrap();
+        rec.put_back(&b).unwrap();
+
+        assert_eq!(
+            rec.removed(),
+            HashSet::from([BackupRel::fixed("files/a.txt")])
+        );
     }
 
     #[test]

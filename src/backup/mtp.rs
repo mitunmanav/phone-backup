@@ -3,9 +3,9 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
-    CARD_NAMES, CHECKSUMS, RENAMED, backup_rel, load_names_counted, load_renamed_counted,
-    load_sum_file, load_sums, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
-    update_sums_with, write_sums,
+    Before, CARD_NAMES, CHECKSUMS, RENAMED, backup_rel, load_names_counted, load_renamed_counted,
+    load_sum_file, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
+    update_sums_before, write_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -81,6 +81,8 @@ struct Walked {
     tops: Vec<String>,
     /// The checksums of copies made or checked this run, made as they were downloaded.
     sums: HashMap<PathBuf, String>,
+    /// The run has written the checksum file, which then holds no damaged lines any more.
+    sums_written: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -153,6 +155,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
+    let mut sums_damaged = damaged.is_some();
     let mut sums = sum_file.sums;
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
@@ -198,15 +201,23 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
     let ready = std::mem::take(&mut w.sums);
-    let sums_saved = match update_sums_with(&root, &w.copied, &known, ready, report) {
-        Ok(0) => true,
-        Ok(n) => {
+    sums_damaged &= !w.sums_written;
+    // What the run knows of the folder and its sums, so neither is read again to save them.
+    let before = Before {
+        sums,
+        damaged: sums_damaged,
+        disk: &disk,
+        removed: rec.removed(),
+    };
+    let saved_sums = match update_sums_before(&root, &w.copied, &known, ready, before, report) {
+        Ok((0, sums)) => Some(sums),
+        Ok((n, sums)) => {
             problems.push(unhashed(n));
-            true
+            Some(sums)
         }
         Err(e) => {
             problems.push(sums_lost(&e));
-            false
+            None
         }
     };
     walked?;
@@ -214,7 +225,10 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         return Err(JobError::Stopped.into());
     }
     // Only for the run's record: sums that cannot be read note nothing as gone.
-    let sums = read_sums(&root);
+    let sums = match &saved_sums {
+        Some(sums) => sums.clone(),
+        None => read_sums(&root),
+    };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
     let everything = pick.limits().is_empty() && w.errors.is_empty();
@@ -244,11 +258,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         },
         report_saved: true,
     };
-    // Checksums that were not saved or do not read give no true total.
-    let held = sums_saved
-        .then(|| load_sums(&s.root).ok())
-        .flatten()
-        .map(|sums| held_files(&sums));
+    // Checksums that were not saved give no true total.
+    let held = saved_sums.map(|sums| held_files(&sums));
     write_report(&mut s, &w.copied, held);
     Ok(s)
 }
@@ -572,8 +583,11 @@ async fn walk(
             // The sums of the folder's files about to be replaced go first, in one write, so a
             // run cut off after a replace never leaves the old sum beside the new copy.
             let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
-            drop_sums(root, sums, &replacing)
-                .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+            if drop_sums(root, sums, &replacing)
+                .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
+            {
+                w.sums_written = true;
+            }
             // When this fails, the save after the walk tries again and says so.
             if !wanted.is_empty() {
                 let _ = lists.save_new(root, names, cards);
@@ -696,24 +710,29 @@ fn keep(
 
 /// Drops the checksum lines of the files `replacing` (and of a plain copy beside a sealed one)
 /// from `sums` and from the backup's checksum file, in one write. Nothing is written when none
-/// has a line.
+/// has a line; true when the file was written. When the write fails, `sums` stays as the file
+/// still is.
 fn drop_sums(
     root: &Path,
     sums: &mut BTreeMap<BackupRel, String>,
     replacing: &[&Path],
-) -> io::Result<()> {
-    let before = sums.len();
+) -> io::Result<bool> {
+    let mut dropped = Vec::new();
     for path in replacing {
         for p in [path.to_path_buf(), plain_path(path)] {
-            if let Some(key) = backup_rel(root, &p) {
-                sums.remove(&key);
+            if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
+                dropped.push((key, sum));
             }
         }
     }
-    if sums.len() == before {
-        return Ok(());
+    if dropped.is_empty() {
+        return Ok(false);
     }
-    write_sums(root, sums)
+    if let Err(e) = write_sums(root, sums) {
+        sums.extend(dropped);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 /// The problem line for a phone file whose path has a line break, in its own name or a
@@ -1024,7 +1043,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::checksums::{sha256, update_sums};
+    use crate::backup::checksums::{load_sums, sha256, update_sums};
     use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
@@ -1135,6 +1154,19 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn sums_that_cannot_be_written_stay_as_the_checksum_file_still_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("files/a.jpg");
+        let mut sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), "1".repeat(64))]);
+        // A folder where the checksum file goes: nothing can be written there.
+        fs::create_dir_all(root.join(crate::backup::CHECKSUMS).join("x")).unwrap();
+
+        assert!(drop_sums(root, &mut sums, &[&local]).is_err());
+        assert!(sums.contains_key("files/a.jpg"));
     }
 
     #[test]

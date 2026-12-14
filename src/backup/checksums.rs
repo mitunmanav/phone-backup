@@ -5,7 +5,7 @@ use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::words::{count, files, were};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
@@ -299,33 +299,99 @@ pub(crate) fn update_sums_with(
     ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
-    update_sums_by(root, fresh, known, ready, &sha256, &stopped, report)
+    update_sums_by(root, fresh, known, ready, None, &sha256, &stopped, report).map(|(n, _)| n)
 }
 
-/// `update_sums_with`, with `hash` making each new sum. Once `stop` is true, only `fresh` files
-/// are still hashed: they are on this computer already and would have no sum otherwise.
+/// What a backup run already knows of its backup folder, so saving its checksums reads neither
+/// the checksum file nor the whole folder again.
+pub(crate) struct Before<'a> {
+    /// The sums the checksum file holds now.
+    pub(crate) sums: BTreeMap<BackupRel, String>,
+    /// The checksum file has lines that could not be used, so it is written again.
+    pub(crate) damaged: bool,
+    /// The folder as it was at the start of the run.
+    pub(crate) disk: &'a Disk,
+    /// Files the run has moved out of the latest folder since (see `Recorder::removed`).
+    pub(crate) removed: HashSet<BackupRel>,
+}
+
+/// `update_sums_with`, from what the run knows already (`before`), and with the sums as saved,
+/// so the run reads them neither.
+pub(crate) fn update_sums_before(
+    root: &Path,
+    fresh: &[PathBuf],
+    known: &[PathBuf],
+    ready: HashMap<PathBuf, String>,
+    before: Before,
+    report: &dyn Fn(Msg),
+) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+    update_sums_by(
+        root,
+        fresh,
+        known,
+        ready,
+        Some(before),
+        &sha256,
+        &stopped,
+        report,
+    )
+}
+
+/// `update_sums_with`, with `hash` making each new sum, from `before` when the run knows it.
+/// Once `stop` is true, only `fresh` files are still hashed: they are on this computer already
+/// and would have no sum otherwise. Returns, with the files left unread, the sums as saved.
+#[allow(clippy::too_many_arguments)]
 fn update_sums_by(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     mut ready: HashMap<PathBuf, String>,
+    before: Option<Before>,
     hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
     stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
-) -> io::Result<usize> {
-    let file = load_sum_file(root)?;
-    // A file with lines that could not be used is written again, its old self kept aside.
-    let damaged = file.bad_lines.saturating_add(file.twice) > 0;
-    let old = file.sums;
+) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+    let (old, damaged, start, removed) = match before {
+        Some(b) => (b.sums, b.damaged, Some(b.disk), b.removed),
+        None => {
+            let file = load_sum_file(root)?;
+            // A file with lines that could not be used is written again, its old self kept aside.
+            let damaged = file.bad_lines.saturating_add(file.twice) > 0;
+            (file.sums, damaged, None, HashSet::new())
+        }
+    };
     let mut sums = old.clone();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
     // in letter case only loses its old line. A name is asked about alone only when a folder
-    // could not be read.
-    let disk = Disk::read(root);
-    let there: std::collections::HashSet<String> =
-        disk.files.keys().map(|p| rel(root, p)).collect();
+    // could not be read. A run that walked the folder at its start asks only about the files it
+    // moved away since and those that were not there then, unless a file it copied took the
+    // place of one whose name differs in letter case: then the folder is walked again.
+    let names =
+        |disk: &Disk| -> HashSet<String> { disk.files.keys().map(|p| rel(root, p)).collect() };
+    let at_start = start.map(|disk| (disk, names(disk))).filter(|(_, there)| {
+        let folded: HashSet<String> = there.iter().map(|n| disk::fold_case(n)).collect();
+        !fresh
+            .iter()
+            .map(|p| rel(root, p))
+            .any(|n| !there.contains(&n) && folded.contains(&disk::fold_case(&n)))
+    });
+    let walked;
+    let (disk, there, asked) = match at_start {
+        Some((disk, there)) => (disk, there, true),
+        None => {
+            walked = Disk::read(root);
+            let there = names(&walked);
+            (&walked, there, false)
+        }
+    };
     let present = |key: &BackupRel| {
-        there.contains(key.as_str()) || (!disk.complete && root.at(key).is_file())
+        let listed = there.contains(key.as_str());
+        let ask = if asked {
+            !listed || removed.contains(key)
+        } else {
+            !listed && !disk.complete
+        };
+        if ask { root.at(key).is_file() } else { listed }
     };
     sums.retain(|path, _| present(path));
     for p in fresh {
@@ -386,7 +452,7 @@ fn update_sums_by(
     if sums != old || damaged {
         write_sums(root, &sums)?;
     }
-    Ok(unread)
+    Ok((unread, sums))
 }
 
 /// The problem note for `n` files that got no checksum because they could not be read.
@@ -1161,6 +1227,7 @@ mod tests {
             std::slice::from_ref(&new),
             &[new.clone(), old],
             HashMap::new(),
+            None,
             &sha256,
             &|| true,
             &quiet,
@@ -1191,11 +1258,13 @@ mod tests {
             &[],
             &[a, b],
             HashMap::new(),
+            None,
             &locked,
             &|| false,
             &quiet,
         )
-        .unwrap();
+        .unwrap()
+        .0;
 
         assert_eq!(unread, 1);
         assert_eq!(
@@ -1226,11 +1295,13 @@ mod tests {
             &[],
             &known,
             HashMap::new(),
+            None,
             &locked_list,
             &|| false,
             &quiet,
         )
-        .unwrap();
+        .unwrap()
+        .0;
 
         assert_eq!(unread, 1);
         let mut reads = reads.into_inner().unwrap();
@@ -1248,6 +1319,92 @@ mod tests {
             read_sums(dir.path()).keys().collect::<Vec<_>>(),
             ["files/img.jpg"]
         );
+    }
+
+    /// Runs `during` on a backup made of `files` with every file summed, as a run does after it
+    /// looked at the folder, then saves the sums with what the run knows from its start. Returns
+    /// the checksum file then, and the one saved by reading the folder and the file again.
+    fn saved_both_ways(
+        files: &[(&str, &str)],
+        during: impl Fn(&Path, &crate::library::Recorder) -> (Vec<PathBuf>, Vec<PathBuf>),
+    ) -> (String, String) {
+        let save = |from_start: bool| {
+            let dir = backup(files);
+            let root = dir.path();
+            let all: Vec<PathBuf> = files.iter().map(|(rel, _)| root.join(rel)).collect();
+            update_sums(root, &[], &all, &quiet).unwrap();
+            let start = Disk::read(root);
+            let sums = read_sums(root);
+            let rec = crate::library::Recorder::named(root, "r1", 1);
+            let (fresh, known) = during(root, &rec);
+            if from_start {
+                let before = Before {
+                    sums,
+                    damaged: false,
+                    disk: &start,
+                    removed: rec.removed(),
+                };
+                let (unread, saved) =
+                    update_sums_before(root, &fresh, &known, HashMap::new(), before, &quiet)
+                        .unwrap();
+                assert_eq!(unread, 0);
+                assert_eq!(saved, read_sums(root));
+            } else {
+                update_sums(root, &fresh, &known, &quiet).unwrap();
+            }
+            fs::read_to_string(root.join(CHECKSUMS)).unwrap()
+        };
+        (save(true), save(false))
+    }
+
+    #[test]
+    fn sums_saved_from_what_the_run_saw_at_its_start_match_a_fresh_look() {
+        let files = [
+            ("files/a.jpg", "a"),
+            ("files/b.jpg", "b"),
+            ("files/c.jpg", "c"),
+            ("data/sms.txt", "one"),
+        ];
+        let (from_start, fresh_look) = saved_both_ways(&files, |root, rec| {
+            // One file moved into history, one replaced, one new, one left as it was.
+            rec.move_old(&root.join("files/b.jpg")).unwrap();
+            let c = root.join("files/c.jpg");
+            rec.keep_old(&c).unwrap();
+            fs::write(&c, "new c").unwrap();
+            let d = root.join("files/d.jpg");
+            fs::write(&d, "d").unwrap();
+            let a = root.join("files/a.jpg");
+            (vec![c.clone(), d.clone()], vec![a, c, d])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert!(!from_start.contains("files/b.jpg"));
+        assert!(from_start.contains("files/d.jpg"));
+    }
+
+    #[test]
+    fn a_copy_named_like_an_old_file_in_other_letter_case_leaves_one_line_either_way() {
+        let (from_start, fresh_look) = saved_both_ways(&[("files/img.jpg", "abc")], |root, _| {
+            // Taking the place of the old copy under its new name, as on Windows.
+            let new = root.join("files/IMG.JPG");
+            fs::rename(root.join("files/img.jpg"), &new).unwrap();
+            fs::write(&new, "new").unwrap();
+            (vec![new.clone()], vec![new])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert_eq!(from_start.lines().count(), 1);
+        assert!(from_start.ends_with("  files/IMG.JPG\n"));
+    }
+
+    #[test]
+    fn a_file_put_back_from_history_keeps_its_sum() {
+        let (from_start, fresh_look) = saved_both_ways(&[("files/a.jpg", "a")], |root, rec| {
+            let a = root.join("files/a.jpg");
+            rec.move_old(&a).unwrap();
+            rec.put_back(&a).unwrap();
+            (Vec::new(), vec![a])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert!(from_start.contains("files/a.jpg"));
     }
 
     mod big {

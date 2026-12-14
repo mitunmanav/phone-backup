@@ -1,8 +1,8 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    CHECKSUMS, Hasher, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums, rel,
-    renamed_damage_note, save_renamed, unhashed, update_sums_with, write_sums,
+    Before, CHECKSUMS, Hasher, RENAMED, load_renamed_counted, load_sum_file, read_sums, rel,
+    renamed_damage_note, save_renamed, unhashed, update_sums_before, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -402,6 +402,7 @@ pub fn adb_backup_run(
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
+    let sums_damaged = damaged.is_some();
     let sums_before = sum_file.sums;
     // Left by a backup that crashed; only this app writes there.
     remove_stale_pulling(&root);
@@ -528,7 +529,7 @@ pub fn adb_backup_run(
         phone,
         &root,
         jobs,
-        &sums_before,
+        (&sums_before, sums_damaged),
         &existed,
         &rec,
         seal.as_ref(),
@@ -587,15 +588,15 @@ pub fn adb_backup_run(
     let mut known = listed.clone();
     known.extend(data.held.iter().cloned());
     status("Saving checksums…".into());
-    let sums_saved = match copy.save_sums_known(&root, &written, &known, report) {
-        Ok(0) => true,
-        Ok(n) => {
+    let saved_sums = match copy.save_sums_after(&root, &written, &known, &disk, &rec, report) {
+        Ok((0, sums)) => Some(sums),
+        Ok((n, sums)) => {
             problems.push(unhashed(n));
-            true
+            Some(sums)
         }
         Err(e) => {
             problems.push(sums_lost(&e));
-            false
+            None
         }
     };
     if stopped() {
@@ -607,7 +608,10 @@ pub fn adb_backup_run(
         .filter(|top| top == "apps" || pick.limits().is_empty())
         .collect();
     // Only for the run's record: sums that cannot be read note nothing as gone.
-    let sums = read_sums(&root);
+    let sums = match &saved_sums {
+        Some(sums) => sums.clone(),
+        None => read_sums(&root),
+    };
     let everything: HashSet<PathBuf> = listed.into_iter().chain(kept_lists).collect();
     rec.gone(gone_from(&root, &sums, &tops, &everything));
     problems.extend(rec.finish());
@@ -626,11 +630,8 @@ pub fn adb_backup_run(
         pick,
         report_saved: true,
     };
-    // Checksums that were not saved or do not read give no true total.
-    let held = sums_saved
-        .then(|| load_sums(&s.root).ok())
-        .flatten()
-        .map(|sums| held_files(&sums));
+    // Checksums that were not saved give no true total.
+    let held = saved_sums.map(|sums| held_files(&sums));
     write_report(&mut s, &copied, held);
     Ok((s, ran))
 }
@@ -879,6 +880,8 @@ struct Copied {
     /// Sums of arrived files, hashed while copying, and the sums from before the run of files
     /// that needed a copy but did not get one, so were not changed.
     ready: HashMap<PathBuf, String>,
+    /// The checksum file as this step left it, and whether it still has damaged lines.
+    sums: (BTreeMap<BackupRel, String>, bool),
 }
 
 impl Copied {
@@ -896,25 +899,54 @@ impl Copied {
         known: &[PathBuf],
         report: &dyn Fn(Msg),
     ) -> std::io::Result<usize> {
+        let (fresh, known) = self.touched(written, known);
+        update_sums_with(root, &fresh, &known, self.ready.clone(), report)
+    }
+
+    /// `save_sums_known` at the end of a run, from the folder as it was at the start (`start`)
+    /// and the files `rec` moved away since, so neither the folder nor the checksum file is
+    /// read again. Returns the sums as saved too.
+    fn save_sums_after(
+        &self,
+        root: &Path,
+        written: &[PathBuf],
+        known: &[PathBuf],
+        start: &Disk,
+        rec: &Recorder,
+        report: &dyn Fn(Msg),
+    ) -> std::io::Result<(usize, BTreeMap<BackupRel, String>)> {
+        let (fresh, known) = self.touched(written, known);
+        let before = Before {
+            sums: self.sums.0.clone(),
+            damaged: self.sums.1,
+            disk: start,
+            removed: rec.removed(),
+        };
+        update_sums_before(root, &fresh, &known, self.ready.clone(), before, report)
+    }
+
+    /// The files that are new this run (copies and `written`), and every file to give a sum.
+    fn touched(&self, written: &[PathBuf], known: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
         let mut fresh: Vec<PathBuf> = self.arrived.iter().map(|j| j.local.clone()).collect();
         fresh.extend(written.iter().cloned());
         let mut known = known.to_vec();
         known.extend(self.tried.iter().cloned());
         known.extend(written.iter().cloned());
-        update_sums_with(root, &fresh, &known, self.ready.clone(), report)
+        (fresh, known)
     }
 }
 
 /// Copies `jobs` from the phone, with the progress tiles. Before anything is replaced, the
 /// sums of the files to replace leave the checksum file, so a crash never leaves an old sum
 /// beside a new copy; after the copy, those not replaced get theirs back. `before` is the
-/// checksum file from before the run and `existed` says which files the backup had.
+/// checksum file from before the run, with whether it has damaged lines, and `existed` says
+/// which files the backup had.
 #[allow(clippy::too_many_arguments)]
 fn copy_files(
     phone: &dyn Device,
     root: &Path,
     jobs: Vec<Job>,
-    before: &BTreeMap<BackupRel, String>,
+    (before, damaged): (&BTreeMap<BackupRel, String>, bool),
     existed: &dyn Fn(&Path) -> bool,
     rec: &Recorder,
     seal: Option<&crypt::Key>,
@@ -929,6 +961,8 @@ fn copy_files(
     if dropped > 0 {
         write_sums(root, &sums).map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
     }
+    // Written again, the file has no damaged lines left.
+    let damaged = damaged && dropped == 0;
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let tile = |j: &Job| {
@@ -990,6 +1024,7 @@ fn copy_files(
         errors: pulled.errors,
         ready,
         arrived: pulled.arrived,
+        sums: (sums, damaged),
     };
     if let Some(why) = pulled.stop {
         copied.save_sums(root, &[], report);
@@ -1685,7 +1720,16 @@ mod tests {
             })
             .to_vec();
         let rec = Recorder::start(root, "test").unwrap();
-        let got = copy_files(&phone, root, jobs, &before, &|_| true, &rec, None, &|_| {});
+        let got = copy_files(
+            &phone,
+            root,
+            jobs,
+            (&before, false),
+            &|_| true,
+            &rec,
+            None,
+            &|_| {},
+        );
         assert_eq!(got.err(), Some(JobError::Stopped.to_string()));
         let sums = read_sums(root);
         let a = at(root, "files/A/a.txt");
@@ -1707,7 +1751,17 @@ mod tests {
         ];
         let rec = Recorder::start(root, "test").unwrap();
         let existed = |p: &Path| p.ends_with("a.txt");
-        let got = copy_files(&phone, root, jobs, &before, &existed, &rec, None, &|_| {}).unwrap();
+        let got = copy_files(
+            &phone,
+            root,
+            jobs,
+            (&before, false),
+            &existed,
+            &rec,
+            None,
+            &|_| {},
+        )
+        .unwrap();
         assert_eq!(got.arrived.len(), 2);
         rec.finish();
         let runs = crate::library::runs(root);
