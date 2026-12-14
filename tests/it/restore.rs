@@ -1293,6 +1293,26 @@ fn a_picture_cut_short_on_its_way_keeps_its_message_off_the_phone() {
 }
 
 #[test]
+fn a_picture_cut_short_that_the_phone_will_not_remove_keeps_its_message_off_the_phone() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.break_pushes();
+    new.stick("/sdcard/Android/data/org.phonebackup.companion/files/in");
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("Picture messages: added 0 of 1."), "{said}");
+    assert!(new.picture_messages().is_empty(), "{said}");
+}
+
+#[test]
 fn a_damaged_full_copy_of_contacts_is_named_when_the_plain_one_is_used() {
     let dest = folder();
     let (old, root) = personal_backed_up(dest.path());

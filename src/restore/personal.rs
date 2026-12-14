@@ -16,7 +16,7 @@ use crate::restore::scratch::Scratch;
 use crate::store::{first_locked, plain_path};
 use crate::words::{count, were};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -454,7 +454,19 @@ impl Adding<'_> {
                 }
                 None => Vec::new(),
             };
-            let answer = self.helper.insert(kind, &batch);
+            // A picture cut short that the phone would not remove would be added as half a
+            // picture: its message is left out.
+            let whole = batch.len();
+            let batch: Vec<&Value> = match &files {
+                Some(files) => batch.into_iter().filter(|m| !files.cut(m)).collect(),
+                None => batch,
+            };
+            failed += whole - batch.len();
+            *self.done += whole - batch.len();
+            let answer = match batch.is_empty() {
+                true => Ok((0, 0)),
+                false => self.helper.insert(kind, &batch),
+            };
             // The helper has read them; they need not wait on the phone. A batch the phone
             // did not answer leaves its copies in the helper's own folder, which goes when the
             // helper is removed, so nothing is said.
@@ -519,6 +531,8 @@ struct Attachments {
     scratch: Option<Scratch>,
     /// How many attachments could not be opened or did not reach the phone whole.
     unsent: usize,
+    /// Attachments that reached the phone cut short and could not be removed from it.
+    cut_short: HashSet<String>,
 }
 
 impl Attachments {
@@ -537,7 +551,19 @@ impl Attachments {
             by_name,
             scratch: Scratch::new().ok(),
             unsent: 0,
+            cut_short: HashSet::new(),
         }
+    }
+
+    /// True when a part of the picture message `m` reached the phone cut short and is still
+    /// there.
+    fn cut(&self, m: &Value) -> bool {
+        m["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["file"].as_str())
+            .any(|name| self.cut_short.contains(name))
     }
 
     /// Why some picture messages were not added, when an attachment did not reach the phone.
@@ -584,31 +610,45 @@ impl Attachments {
             .collect();
         let paths: Vec<&str> = at.iter().map(String::as_str).collect();
         let said = device.shell_each("stat -c '%s %n'", &paths).out;
-        let arrived: HashMap<&str, u64> = said
-            .lines()
-            .filter_map(|l| {
-                let (size, path) = l.trim_end_matches('\r').split_once(' ')?;
-                Some((path, size.parse().ok()?))
-            })
-            .collect();
-        let short: Vec<&str> = sending
+        let arrived = sizes(&said);
+        let short: Vec<(&str, &str)> = sending
             .iter()
             .zip(&paths)
             .filter(|((_, file), at)| {
                 arrived.get(**at).copied() != std::fs::metadata(file).ok().map(|m| m.len())
             })
-            .map(|(_, at)| *at)
+            .map(|((name, _), at)| (*name, *at))
             .collect();
         self.unsent += short.len();
         // A part that arrived cut short goes before the helper reads it: the helper then counts
         // its message failed instead of adding it with half a picture.
-        device.shell_each("rm -f", &short);
+        let short_at: Vec<&str> = short.iter().map(|(_, at)| *at).collect();
+        device.shell_each("rm -f", &short_at);
+        // Any still there, or not known to be gone, keep their message from the helper.
+        let left = device.shell_each("stat -c '%s %n'", &short_at);
+        let still = sizes(&left.out);
+        self.cut_short.extend(
+            short
+                .iter()
+                .filter(|(_, at)| still.contains_key(at) || left.unanswered.iter().any(|u| u == at))
+                .map(|(name, _)| name.to_string()),
+        );
         // The plain copies are on the phone now: gone before the next batch's are made.
         if let Some(dir) = into {
             let _ = std::fs::remove_dir_all(dir);
         }
         names.iter().map(|n| format!("{inbox}/{n}")).collect()
     }
+}
+
+/// The sizes `stat -c '%s %n'` printed, by path.
+fn sizes(stat: &str) -> HashMap<&str, u64> {
+    stat.lines()
+        .filter_map(|l| {
+            let (size, path) = l.trim_end_matches('\r').split_once(' ')?;
+            Some((path, size.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Waits while the job is paused, keeping the helper's connection alive: it closes one that is
