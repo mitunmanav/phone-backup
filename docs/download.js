@@ -33,13 +33,15 @@
     const file = test => rel.assets.find(a => a && typeof a.name === "string" && test(a.name) && ours(a.browser_download_url));
     const exe = file(name => name.endsWith(".exe"));
     const sums = file(name => name === "SHA256SUMS.txt");
-    $("version").textContent = rel.tag_name.replace(/^v/, "");
-    $("date").textContent = new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+    // A value GitHub left out keeps the page's own text, never "Invalid Date" or "NaN MB".
+    if (typeof rel.tag_name === "string") $("version").textContent = rel.tag_name.replace(/^v/, "");
+    const date = new Date(rel.published_at);
+    if (!isNaN(date)) $("date").textContent = date.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
     $("notes").href = rel.html_url;
     if (sums) $("sums").href = sums.browser_download_url;
     if (exe) {
       $("get").href = exe.browser_download_url;
-      $("size").textContent = (exe.size / 1048576).toFixed(1) + " MB";
+      if (Number.isFinite(exe.size)) $("size").textContent = (exe.size / 1048576).toFixed(1) + " MB";
       $("file").textContent = exe.name;
     }
   } else {

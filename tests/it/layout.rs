@@ -2042,3 +2042,36 @@ fn the_install_test_stops_the_app_before_removing_it_and_names_a_missing_manifes
         "packaging/msix/test-install.ps1 must say so when the package has no AppxManifest.xml."
     );
 }
+
+#[test]
+fn signing_keys_are_never_committed() {
+    // The phone helper's release key is a .p12 (release.yml); Android tools also make .jks and
+    // .keystore files.
+    let ignored = read(".gitignore");
+    for glob in ["*.pfx", "*.p12", "*.jks", "*.keystore"] {
+        assert!(
+            ignored.lines().any(|l| l.trim() == glob),
+            ".gitignore must keep `{glob}` files out of the repository: they hold signing keys."
+        );
+    }
+}
+
+#[test]
+fn the_website_is_only_reached_over_https() {
+    let config = read("docs/vercel.json");
+    assert!(
+        config.contains("\"key\": \"Strict-Transport-Security\"")
+            && config.contains("\"value\": \"max-age=63072000; includeSubDomains\""),
+        "docs/vercel.json must send Strict-Transport-Security, so browsers never ask for the site over plain http."
+    );
+}
+
+#[test]
+fn the_emulator_seed_fails_when_the_phone_does_not_say_its_android_version() {
+    // An empty version read as 0 skipped the picture message quietly, and its tests with it.
+    let seed = read("docs/e2e-seed.sh");
+    assert!(
+        !seed.contains("${SDK:-0}") && seed.contains("[ -n \"$SDK\" ] ||"),
+        "docs/e2e-seed.sh must stop with \"Not seeded\" when getprop gives no Android version."
+    );
+}

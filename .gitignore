@@ -2,4 +2,7 @@
 *.part-download
 /dist
 *.pfx
+*.p12
+*.jks
+*.keystore
 node_modules/
