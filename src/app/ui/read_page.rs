@@ -660,7 +660,10 @@ impl App {
             Part::Messages if r.book.threads.is_empty() => "This backup has no messages.",
             Part::Contacts if r.book.contacts.is_empty() => "This backup has no contacts.",
             Part::Calls if r.book.calls.is_empty() => "This backup has no call history.",
-            Part::Calendar if r.book.events.is_empty() => "This backup has no calendar.",
+            Part::Calendar if r.book.events.is_empty() => match &r.book.note {
+                Some(note) => note.as_str(),
+                None => "This backup has no calendar.",
+            },
             _ if r.shown.is_empty() => "Nothing matches your search.",
             _ => "",
         };
@@ -699,6 +702,7 @@ mod tests {
             contacts: Vec::new(),
             calls: Vec::new(),
             events: Vec::new(),
+            note: None,
         };
         let mut r = Reading::new(String::new(), book);
         let ctx = egui::Context::default();
@@ -745,6 +749,7 @@ mod tests {
             contacts: Vec::new(),
             calls: Vec::new(),
             events: Vec::new(),
+            note: None,
         };
         let mut r = Reading::new(String::new(), book);
         let ctx = egui::Context::default();
@@ -840,6 +845,7 @@ mod tests {
                 contacts: vec![["Ann".into(), "555".into()], ["Bob".into(), "777".into()]],
                 calls: Vec::new(),
                 events: Vec::new(),
+                note: None,
             },
         );
         assert_eq!(r.shown, [0, 1]);

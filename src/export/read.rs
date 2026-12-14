@@ -1,6 +1,6 @@
 //! The Read page's model: a backup's messages, contacts, calls and calendar, ready to show.
 
-use super::calendar::{Event, events};
+use super::calendar::{self, Event, events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
@@ -28,12 +28,17 @@ pub struct Said {
     pub files: Files,
 }
 
+/// Said on the Read page in place of a calendar that cannot be trusted.
+const DAMAGED_CALENDAR: &str = "calendar.json is damaged, so the calendar is not shown.";
+
 /// What the Read page shows. Contacts, calls and events are [title, details] rows.
 pub struct Book {
     pub threads: Vec<Thread>,
     pub contacts: Vec<[String; 2]>,
     pub calls: Vec<[String; 2]>,
     pub events: Vec<[String; 2]>,
+    /// Why a part is left out, such as a damaged calendar.json; None when nothing is.
+    pub note: Option<String>,
 }
 
 /// Reads a backup's messages, contacts, calls and calendar for the Read page, as the backup was
@@ -111,22 +116,32 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
         .collect();
 
     let json = read("calendar.json")?;
-    let mut events = events(
-        &read("calendar.txt")?,
-        Some(json.as_str()).filter(|j| !j.is_empty()),
-    );
+    let text = read("calendar.txt")?;
+    // As in an export: without a calendar.json that fits, deleted and cancelled events cannot
+    // be told apart, so none are shown.
+    let damaged = !json.is_empty() && !calendar::json_fits(&text, &json);
+    let note = damaged.then(|| DAMAGED_CALENDAR.to_string());
+    let mut events = if damaged {
+        Vec::new()
+    } else {
+        events(&text, Some(json.as_str()).filter(|j| !j.is_empty()))
+    };
     events.retain(|e| !e.hidden);
     events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
-        return Err("This backup has no messages, contacts, calls or calendar to read.".into());
+        let why = note.as_deref();
+        let why =
+            why.unwrap_or("This backup has no messages, contacts, calls or calendar to read.");
+        return Err(why.into());
     }
     Ok(Book {
         threads,
         contacts,
         calls,
         events,
+        note,
     })
 }
 

@@ -580,3 +580,44 @@ fn a_photo_that_cannot_be_read_is_reported_by_the_export() {
     assert!(said.contains("b.jpg"), "{said}");
     assert!(root.join(EXPORTS).join("photos").is_dir());
 }
+
+#[test]
+fn the_read_page_leaves_out_the_calendar_and_says_so_when_calendar_json_is_damaged() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[
+            ("data/calendar.txt", row),
+            // Two items for one row: its deleted mark cannot be trusted.
+            (
+                "data/calendar.json",
+                r#"[{"title":"Gym off","deleted":"1"},{"title":"Other"}]"#,
+            ),
+        ],
+    );
+
+    let b = book_as_of(root, None).unwrap();
+
+    assert!(b.events.is_empty());
+    let note = b.note.expect("a note about the calendar");
+    assert!(note.contains("calendar.json is damaged"), "{note}");
+    assert_eq!(b.threads.len(), 1);
+}
+
+#[test]
+fn a_backup_with_only_a_damaged_calendar_says_why_it_shows_nothing() {
+    let root = folder();
+    let root = root.path();
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[("data/calendar.txt", row), ("data/calendar.json", "[]")],
+    );
+
+    let said = book_as_of(root, None).err().unwrap().to_string();
+
+    assert!(said.contains("calendar.json is damaged"), "{said}");
+}
