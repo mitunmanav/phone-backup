@@ -5,7 +5,10 @@ use super::time::when;
 
 pub(crate) fn csv_field(s: &str) -> String {
     // A leading ' stops spreadsheets running a phone's text as a formula; Excel hides it.
-    let s = &if s.starts_with(['=', '+', '-', '@', '|', '%', '\t', '\r']) {
+    // Spaces and line breaks before the formula do not stop a spreadsheet from running it.
+    const FORMULA: [char; 8] = ['=', '+', '-', '@', '|', '%', '\t', '\r'];
+    let s = &if s.starts_with(FORMULA) || s.starts_with('\n') || s.trim_start().starts_with(FORMULA)
+    {
         format!("'{s}")
     } else {
         s.to_string()
@@ -260,6 +263,25 @@ mod tests {
         // Older spreadsheets also start a command or a formula with these.
         assert_eq!(csv_field("|cmd"), "'|cmd");
         assert_eq!(csv_field("%x"), "'%x");
+    }
+
+    #[test]
+    fn a_formula_after_a_leading_space_or_line_break_is_escaped_too() {
+        assert_eq!(csv_field(" =1+1"), "' =1+1");
+        assert_eq!(csv_field("\n=1+1"), "\"'\n=1+1\"");
+        assert_eq!(csv_field("  +cmd"), "'  +cmd");
+        assert_eq!(csv_field(" plain"), " plain");
+    }
+
+    #[test]
+    fn no_field_starts_a_formula_unescaped_whatever_space_comes_first() {
+        for space in ["", " ", "  ", "\t", "\r", "\n", " \r\n "] {
+            for start in ["=", "+", "-", "@", "|", "%"] {
+                let field = csv_field(&format!("{space}{start}A1"));
+                let field = field.strip_prefix('"').unwrap_or(&field);
+                assert!(field.starts_with('\''), "{field:?}");
+            }
+        }
     }
 
     #[test]
