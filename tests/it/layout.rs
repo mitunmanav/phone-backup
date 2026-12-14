@@ -2027,3 +2027,18 @@ fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
         );
     }
 }
+
+#[test]
+fn the_install_test_stops_the_app_before_removing_it_and_names_a_missing_manifest() {
+    let script = read("packaging/msix/test-install.ps1");
+    // A failed step after the start leaves the app running, and a running app cannot be removed.
+    let cleanup = script.split("} finally {").last().unwrap_or_default();
+    assert!(
+        script.contains("} finally {") && cleanup.contains("Stop-Process"),
+        "packaging/msix/test-install.ps1 must stop the app in its `finally`, before it removes the package."
+    );
+    assert!(
+        script.contains("if (-not $entry) { throw 'No AppxManifest.xml in the package.' }"),
+        "packaging/msix/test-install.ps1 must say so when the package has no AppxManifest.xml."
+    );
+}

@@ -42,7 +42,9 @@ if (-not $signTool) { throw "SignTool.exe was not found in $kits. Install the Wi
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($Msix)
 try {
-    $reader = New-Object IO.StreamReader ($zip.GetEntry('AppxManifest.xml').Open())
+    $entry = $zip.GetEntry('AppxManifest.xml')
+    if (-not $entry) { throw 'No AppxManifest.xml in the package.' }
+    $reader = New-Object IO.StreamReader ($entry.Open())
     [xml]$manifest = $reader.ReadToEnd()
     $reader.Dispose()
 } finally {
@@ -102,15 +104,17 @@ try {
         Write-Host 'Phone Backup is installed and in the Start menu. Try it now.'
         Read-Host 'Press Enter to close and remove it'
     }
-    Get-Process 'phone-backup' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -like '*\WindowsApps\*' } | Stop-Process -Force
     Write-Host 'PASSED: the package installs and the app runs from it.'
 } catch {
     $failed = $true
     Write-Host "FAILED: $_" -ForegroundColor Red
 } finally {
-    # The certificate first: a PC must not keep trusting it if a later step fails. Each step
-    # runs on its own, so one that fails still lets the others run.
+    # The app from the package, also when a step after its start failed: a running app cannot be
+    # removed.
+    Get-Process 'phone-backup' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -like '*\WindowsApps\*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Then the certificate, before the app: a PC must not keep trusting it if a later step fails.
+    # Each step runs on its own, so one that fails still lets the others run.
     Write-Host 'Removing the certificate and the app...'
     if ($cert) {
         foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\TrustedPeople') {
