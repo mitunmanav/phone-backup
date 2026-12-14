@@ -272,13 +272,18 @@ pub async fn mtp_folders() -> Result<Vec<String>, String> {
 /// walks, and "" when a file there is backed up.
 fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
     for (name, folder) in top {
-        // A folder whose every file the backup skips, such as .cache, is not offered.
-        if folder && !is_junk(&format!("/sdcard/{name}/a")) {
+        if folder && !junk_folder(name) {
             tops.insert(name.to_string());
         } else if !folder && !is_junk(&format!("/sdcard/{name}")) {
             tops.insert(String::new());
         }
     }
+}
+
+/// True for a phone folder, by its path inside its storage, whose every file the backup skips,
+/// such as `.cache`: the walk does not go into it, and the folder choice does not offer it.
+fn junk_folder(path: &str) -> bool {
+    is_junk(&format!("/sdcard/{path}/a"))
 }
 
 /// Holds the names of the `folders` listed in the phone folder `rel` of `top`, before any file
@@ -480,7 +485,9 @@ async fn walk(
                     format!("{rel}/{}", obj.filename)
                 };
                 if obj.is_folder() {
-                    if obj.filename == ".thumbnails" {
+                    // Its files would all be skipped, and a folder that cannot be read there
+                    // must not keep the run from noting what the phone no longer has.
+                    if junk_folder(&path) {
                         continue;
                     }
                     if first_visit(&mut queued, obj.handle) {
@@ -1257,6 +1264,21 @@ mod tests {
         );
 
         assert!(!tops.contains(""), "{tops:?}");
+    }
+
+    #[test]
+    fn the_walk_skips_folders_whose_every_file_is_skipped() {
+        for junk in [
+            ".cache",
+            "DCIM/.thumbnails",
+            "Android/data/com.x/cache",
+            "WhatsApp/Media/WhatsApp Stickers",
+        ] {
+            assert!(junk_folder(junk), "{junk}");
+        }
+        for kept in ["DCIM", "Documents/cache", "Android/data/com.x/files"] {
+            assert!(!junk_folder(kept), "{kept}");
+        }
     }
 
     #[test]
