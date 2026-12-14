@@ -243,6 +243,7 @@ impl App {
     /// Shows a dialog that comes from a worker. An open dialog is never replaced: a recovery
     /// key on screen would be lost for good. The new one waits until that one closes.
     pub(crate) fn offer_ask(&mut self, ask: Ask) {
+        self.new_key_asks_again(&ask);
         if self.ask.is_none() {
             self.ask = Some(ask);
         } else {
@@ -254,10 +255,19 @@ impl App {
     /// is never replaced, even by a click in the frame it arrived: the new dialog waits until
     /// the key dialog closes.
     pub(crate) fn show_ask(&mut self, ask: Ask) {
+        self.new_key_asks_again(&ask);
         if matches!(self.ask, Some(Ask::Recovery(..))) {
             self.asks_waiting.push(ask);
         } else {
             self.ask = Some(ask);
+        }
+    }
+
+    /// "Close anyway" was about the keys on screen then: a new key that comes later is asked
+    /// about again before the window closes.
+    fn new_key_asks_again(&mut self, ask: &Ask) {
+        if matches!(ask, Ask::Recovery(_, _, false)) {
+            self.key_close_ok = false;
         }
     }
 

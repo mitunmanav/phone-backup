@@ -559,6 +559,29 @@ mod tests {
         assert!(!app.key_close_ok);
     }
 
+    #[test]
+    fn a_new_key_that_arrives_after_closing_anyway_is_asked_about_again() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // "Close anyway" was chosen while a password was being set, then "Stop and close" for
+        // the job. A second backup's key arrives before the job ends.
+        app.key_close_ok = true;
+        app.closing = true;
+        app.offer_ask(Ask::Recovery(
+            PathBuf::from("C:/other"),
+            String::from("EFGH").into(),
+            false,
+        ));
+
+        app.closing_window(&ctx);
+
+        assert!(app.confirm_key_close);
+        assert!(!app.force_close);
+    }
+
     /// A process that runs until its input is closed.
     fn waiting_process() -> std::process::Child {
         let mut command = if cfg!(windows) {
