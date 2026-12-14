@@ -279,15 +279,17 @@ fn save_attachments(
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);
         // A saved part is read again unless the list says it is this message's, and its file is
-        // still the size it was saved at. Its file is then read for nothing else.
+        // still the size it was saved at, in the form the backup's password asks for: a plain
+        // copy left from before a password is sealed now. Its file is then read for nothing else.
+        let form = match rec.seal_for(&plain) {
+            Some(_) => &sealed,
+            None => &plain,
+        };
         let held = list
             .get(&id)
             .filter(|p| p.mid == mid && p.date == date && p.file == file)
-            .and_then(|p| {
-                [&plain, &sealed]
-                    .into_iter()
-                    .find(|f| fs::metadata(f).is_ok_and(|m| plain_size(f, m.len()) == Some(p.size)))
-            });
+            .filter(|p| fs::metadata(form).is_ok_and(|m| plain_size(form, m.len()) == Some(p.size)))
+            .map(|_| form);
         if let Some(there) = held {
             out.held.push(there.clone());
             continue;
@@ -522,6 +524,34 @@ mod tests {
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
         assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn a_plain_attachment_is_sealed_once_the_backup_has_a_password() {
+        use crate::password::{Scope, set_password};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data/mms");
+        fs::create_dir_all(&dir).unwrap();
+        saved_before(&dir, "saved before", "4", "100");
+        set_password(root.path(), "pw", Scope::Data).unwrap();
+        let rec = Recorder::start(root.path(), "test").unwrap();
+        let read = |id: u64| match id {
+            1 => Ok(whole(b"saved before")),
+            _ => Ok(whole(format!("part {id}").as_bytes())),
+        };
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        rec.finish();
+
+        assert!(got.all_saved);
+        assert!(dir.join("1_a.jpg.pbenc").exists());
+        assert!(!dir.join("1_a.jpg").exists());
+        let kept = crate::library::runs(root.path())
+            .into_iter()
+            .flat_map(|r| r.replaced)
+            .any(|r| r.path.as_str() == "data/mms/1_a.jpg");
+        assert!(kept, "the plain copy is not in history");
+        crate::password::forget(root.path());
     }
 
     #[test]
