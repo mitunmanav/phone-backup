@@ -4,7 +4,7 @@ use super::files::backup_sums;
 use super::scratch::Scratch;
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
-use crate::job::{JobError, Msg, hold};
+use crate::job::{JobError, Msg, hold, par_map, stopped};
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
 use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
@@ -218,30 +218,53 @@ pub fn restore_apps(
     // installer is sent only when it matches its checksum; a backup without a checksum list
     // installs no app, since nothing shows its installers are whole.
     report(Msg::Status("Checking the saved apps…".into()));
+    if hold() {
+        return Err(STOPPED_APPS.into());
+    }
     let root = apps_root(folder);
     let sums = backup_sums(&root)?;
-    let (mut damaged, mut unchecked) = (Vec::new(), Vec::new());
-    packages = packages
-        .into_iter()
-        .filter_map(|(pkg, apks)| {
-            let Some(set) = whole_set(&apks) else {
-                unfit.push(pkg);
-                return None;
-            };
-            match &sums {
-                None => {
-                    unchecked.push(pkg);
-                    return None;
-                }
-                Some(sums) if !set.iter().all(|a| saved_whole(&root, a, sums)) => {
-                    damaged.push(pkg);
-                    return None;
-                }
-                Some(_) => {}
-            }
-            Some((pkg, set))
-        })
+    let (mut damaged, mut unchecked, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    for (pkg, apks) in packages {
+        match whole_set(&apks) {
+            None => unfit.push(pkg),
+            Some(_) if sums.is_none() => unchecked.push(pkg),
+            Some(set) => sets.push((pkg, set)),
+        }
+    }
+    // Every installer is hashed once, a few at a time; Pause waits before each and Stop ends
+    // the check.
+    let apks: Vec<&Path> = sets
+        .iter()
+        .flat_map(|(_, set)| set)
+        .map(PathBuf::as_path)
         .collect();
+    let whole = match &sums {
+        Some(sums) => par_map(
+            &apks,
+            |apk| !hold() && saved_whole(&root, apk, sums),
+            &mut |done| {
+                report(Msg::Progress {
+                    done,
+                    total: apks.len(),
+                    now: String::new(),
+                })
+            },
+        ),
+        None => Vec::new(),
+    };
+    if stopped() {
+        return Err(STOPPED_APPS.into());
+    }
+    let mut whole = whole.into_iter();
+    packages = Vec::new();
+    for (pkg, set) in sets {
+        // Each app takes as many answers as it has installers; the next app's follow.
+        let answers: Vec<bool> = whole.by_ref().take(set.len()).collect();
+        match answers.len() == set.len() && answers.iter().all(|&w| w) {
+            true => packages.push((pkg, set)),
+            false => damaged.push(pkg),
+        }
+    }
     unfit.sort();
     let unfit_said: Vec<String> = [
         missing_piece_line(&unfit),

@@ -379,6 +379,41 @@ fn stop_during_the_last_app_install_says_stopped_not_refused() {
 }
 
 #[test]
+fn stop_before_the_saved_apps_are_checked_ends_the_restore_and_its_check() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let new = FakePhone::new();
+    let cancel = phone_backup::job::Cancel::new();
+    let _job = cancel.enter();
+    cancel.stop();
+
+    let checked = restore_apps(&new, &root, None, true, &quiet);
+    let done = restore_apps(&new, &root, None, false, &quiet);
+
+    let stopped = "You stopped the restore. Apps installed so far stay on the phone.";
+    assert_eq!(checked.unwrap_err(), stopped);
+    assert_eq!(done.unwrap_err(), stopped);
+    assert!(new.installed().is_empty());
+}
+
+#[test]
+fn checking_the_saved_apps_counts_up_their_installers() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let new = FakePhone::new();
+    let counted = std::cell::RefCell::new(Vec::new());
+    let report = |m: phone_backup::job::Msg| {
+        if let phone_backup::job::Msg::Progress { done, total, .. } = m {
+            counted.borrow_mut().push((done, total));
+        }
+    };
+
+    restore_apps(&new, &root, None, true, &report).unwrap();
+
+    assert_eq!(counted.borrow().last(), Some(&(2, 2)));
+}
+
+#[test]
 fn a_pick_with_no_apps_in_it_says_nothing_about_apps() {
     let dest = folder();
     let root = apps_backed_up(dest.path());
