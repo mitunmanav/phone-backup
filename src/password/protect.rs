@@ -328,8 +328,10 @@ fn rename_lists(
         if dir.join(&now).exists() {
             return now;
         }
+        // Only the one ending the password added: "x.pbenc.pbenc" is the sealed "x.pbenc".
         let plain = rel
-            .trim_end_matches(&format!(".{}", crypt::EXT))
+            .strip_suffix(&format!(".{}", crypt::EXT))
+            .unwrap_or(rel)
             .to_string();
         match scope {
             Some(s) if protects(s, &plain) => format!("{plain}.{}", crypt::EXT),
@@ -659,6 +661,34 @@ mod tests {
 
         assert!(!listed().contains(".pbenc"), "{}", listed());
         assert!(listed().contains("data/old.txt"), "{}", listed());
+    }
+
+    #[test]
+    fn a_name_ending_in_pbenc_loses_only_the_ending_the_password_added() {
+        let b = Backup::new();
+        let root = b.path();
+        run(
+            root,
+            "r1",
+            &[("data/old.txt", "gone"), ("data/sms.txt", "one")],
+        );
+        set_password(root, "pw", Scope::Data).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // A file saved as "old.pbenc" by some other tool, sealed once more and since gone.
+        fs::remove_file(root.join("data/old.txt.pbenc")).unwrap();
+        let run_json = root.join("history/r1/run.json");
+        let text = fs::read_to_string(&run_json).unwrap();
+        fs::write(
+            &run_json,
+            text.replace("data/old.txt.pbenc", "data/old.pbenc.pbenc"),
+        )
+        .unwrap();
+
+        unprotect(root, &|_| {}).unwrap();
+
+        let listed = fs::read_to_string(&run_json).unwrap();
+        assert!(listed.contains("\"data/old.pbenc\""), "{listed}");
+        assert!(!listed.contains("\"data/old\""), "{listed}");
     }
 
     #[test]
