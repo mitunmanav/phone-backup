@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -478,15 +478,18 @@ pub(crate) fn token() -> String {
 /// the helper needs a moment to start listening; until then adb accepts the connection and
 /// closes it.
 fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     let waited = poll_until(
         Clock::Real,
         Duration::from_secs(15),
         Duration::from_millis(200),
         stopped,
         || {
-            let socket = TcpStream::connect(("127.0.0.1", port)).ok()?;
+            let socket = TcpStream::connect_timeout(&address, LOOK).ok()?;
+            // A helper that stops reading must not hold the job here, or past Stop.
+            socket.set_write_timeout(Some(HELLO_WRITE)).ok()?;
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
-            let answer = serde_json::from_str::<Value>(&ask(&socket, &request)).ok()?;
+            let answer = serde_json::from_str::<Value>(&ask(&socket, &request, stopped)).ok()?;
             (field(&answer, "ok") == true).then(|| {
                 if field(&answer, "proof") == proof && field(&answer, "proto") == PROTO {
                     Ok(socket)
@@ -553,9 +556,13 @@ fn next_id(op: &str) -> String {
 /// helper's port must not fill this computer's memory with a line that never ends.
 const MAX_HELLO: u64 = 4096;
 
+/// How long writing hello may take before the try is given up.
+const HELLO_WRITE: Duration = Duration::from_secs(5);
+
 /// Sends one line and returns the one line that answers it within five seconds in all; empty
-/// when the connection ends, the time runs out or the line is longer than `MAX_HELLO`.
-fn ask(mut socket: &TcpStream, request: &str) -> String {
+/// when the connection ends, the time runs out, the line is longer than `MAX_HELLO` or `stopped`
+/// says Stop was pressed, which it is asked at each look.
+fn ask(mut socket: &TcpStream, request: &str, stopped: fn() -> bool) -> String {
     let mut reply = Vec::new();
     if writeln!(socket, "{request}").is_err() {
         return String::new();
@@ -564,7 +571,7 @@ fn ask(mut socket: &TcpStream, request: &str) -> String {
     let mut reader = BufReader::new(socket);
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || stopped() {
             return String::new();
         }
         let _ = socket.set_read_timeout(Some(left.min(LOOK)));
@@ -1173,6 +1180,26 @@ mod tests {
         );
     }
 
+    /// How many times the silent hello's test has looked at Stop.
+    static HELLO_STOP_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn stop_ends_the_wait_for_a_hello_answer() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        // Pressed once hello went out and the helper stayed silent for two looks.
+        let pressed = || HELLO_STOP_LOOKS.fetch_add(1, Ordering::Relaxed) >= 2;
+        let asked = Instant::now();
+
+        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#, pressed), "");
+        assert!(HELLO_STOP_LOOKS.load(Ordering::Relaxed) >= 3);
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
     #[test]
     fn a_hello_answer_that_never_ends_is_not_kept() {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1184,7 +1211,7 @@ mod tests {
         let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let asked = Instant::now();
 
-        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#), "");
+        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#, || false), "");
         assert!(
             asked.elapsed() < Duration::from_secs(5),
             "{:?}",
@@ -1665,7 +1692,7 @@ mod tests {
             };
 
             let wrong = connect();
-            let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#);
+            let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#, || false);
             assert!(refused.contains("bad_token"), "{refused}");
             assert!(!refused.contains(&proof), "{refused}");
             drop(wrong);
@@ -1682,11 +1709,11 @@ mod tests {
 
             // Past the line limit the connection closes and the service stays up.
             let long = connect();
-            assert_eq!(ask(&long, &"x".repeat(70_000)), "");
+            assert_eq!(ask(&long, &"x".repeat(70_000), || false), "");
             drop(long);
 
             let right = hello(port, &token, &proof).unwrap();
-            let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#);
+            let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#, || false);
             assert!(reply.contains("unknown_op"), "{reply}");
 
             // Every contact comes as one line, then a last line with the count.
