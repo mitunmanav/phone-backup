@@ -7,7 +7,7 @@ use crate::backup::{
 };
 use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
-use crate::library::history::{HISTORY, runs};
+use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
 use crate::store::{
@@ -383,7 +383,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         files(same),
         were(same)
     );
-    let older = runs(from).len();
+    let older = run_records(from).len();
     if older > 0 {
         msg += &format!(
             " Its {} older {} stay in {}, since they belong to that backup.",

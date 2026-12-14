@@ -198,6 +198,18 @@ pub fn fuzz_run(text: &str) {
 /// Every run kept in a backup's history, oldest first. A run folder whose `run.json` is
 /// missing (the app was closed mid-run) counts every file in it as replaced.
 pub fn runs(root: &Path) -> Vec<Run> {
+    runs_read(root, read_run)
+}
+
+/// [`runs`] from their records alone (`run.json` and `run.log`): a copy in a run's folder that
+/// neither lists is left out, so no run's folder is walked. For what the records hold, such as
+/// a run's place, start, or files gone from the phone, and for counting runs.
+pub(crate) fn run_records(root: &Path) -> Vec<Run> {
+    runs_read(root, read_record)
+}
+
+/// Every run kept in `root`'s history, each read by `read`, oldest first.
+fn runs_read(root: &Path, read: fn(String, &Path) -> Run) -> Vec<Run> {
     let mut runs: Vec<Run> = fs::read_dir(root.at(&BackupRel::fixed(HISTORY)))
         .into_iter()
         .flatten()
@@ -206,10 +218,24 @@ pub fn runs(root: &Path) -> Vec<Run> {
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         // The app names a run's folder after its start time; no other name is a run.
         .filter(|(name, _)| BackupRel::new(name).is_some())
-        .map(|(name, dir)| read_run(name, &dir))
+        .map(|(name, dir)| read(name, &dir))
         .collect();
     in_order(&mut runs);
     runs
+}
+
+/// How many runs a backup lists as its versions: those that finished, and those stopped part
+/// way that still kept copies of files they replaced. Only a run stopped part way whose records
+/// list no copy has its folder looked into.
+pub fn versions(root: &Path) -> usize {
+    run_records(root)
+        .iter()
+        .filter(|r| {
+            r.finished
+                || !r.replaced.is_empty()
+                || run_dir(root, &r.name).is_some_and(|dir| !kept_in(&dir).is_empty())
+        })
+        .count()
 }
 
 /// As [`runs`], but Err when the backup's history folder is there and cannot be read: then
@@ -224,6 +250,11 @@ pub(crate) fn try_runs(root: &Path) -> Result<Vec<Run>, String> {
 
 /// [`try_runs`], with the error as the drive gave it.
 fn read_runs(root: &Path) -> std::io::Result<Vec<Run>> {
+    read_runs_by(root, read_run)
+}
+
+/// [`read_runs`], each run read by `read`.
+fn read_runs_by(root: &Path, read: fn(String, &Path) -> Run) -> std::io::Result<Vec<Run>> {
     let entries = match fs::read_dir(root.at(&BackupRel::fixed(HISTORY))) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         found => found?,
@@ -233,7 +264,7 @@ fn read_runs(root: &Path) -> std::io::Result<Vec<Run>> {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         if e.file_type()?.is_dir() && BackupRel::new(&name).is_some() {
-            runs.push(read_run(name, &e.path()));
+            runs.push(read(name, &e.path()));
         }
     }
     in_order(&mut runs);
@@ -253,6 +284,26 @@ pub(crate) fn run_dir(root: &Path, name: &str) -> Option<PathBuf> {
 /// folder that neither lists counted as replaced, its checksum unknown. A run stopped by a
 /// crash or a power cut so still links each copy it kept to its version.
 fn read_run(name: String, dir: &Path) -> Run {
+    let mut run = read_record(name, dir);
+    let listed: HashSet<String> = run
+        .replaced
+        .iter()
+        .map(|r| plain_rel(&r.path).to_string())
+        .collect();
+    for (path, size) in kept_in(dir) {
+        if !listed.contains(plain_rel(&path)) {
+            run.replaced.push(Replaced {
+                path,
+                size,
+                sum: None,
+            });
+        }
+    }
+    run
+}
+
+/// One run from its records alone: `run.json`, with what its `run.log` adds.
+fn read_record(name: String, dir: &Path) -> Run {
     let rebuilt = |damaged| Run {
         when: fs::metadata(dir)
             .and_then(|m| m.modified())
@@ -271,20 +322,6 @@ fn read_run(name: String, dir: &Path) -> Run {
         Err(_) => rebuilt(true),
     };
     add_logged(&mut run, dir);
-    let listed: HashSet<String> = run
-        .replaced
-        .iter()
-        .map(|r| plain_rel(&r.path).to_string())
-        .collect();
-    for (path, size) in kept_in(dir) {
-        if !listed.contains(plain_rel(&path)) {
-            run.replaced.push(Replaced {
-                path,
-                size,
-                sum: None,
-            });
-        }
-    }
     run
 }
 
@@ -602,7 +639,7 @@ impl Recorder {
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
         // A damaged record can hold the largest number there is: one more would not fit.
-        let seq = read_runs(root)?
+        let seq = read_runs_by(root, read_record)?
             .iter()
             .map(|r| r.seq)
             .max()
@@ -896,8 +933,10 @@ impl Recorder {
     /// Notes files the phone no longer has (paths inside the backup). Ones an earlier run
     /// already noted are left out, so each run lists only what went since.
     pub(crate) fn gone(&self, mut paths: Vec<BackupRel>) {
-        let before: HashSet<BackupRel> =
-            runs(&self.root).into_iter().flat_map(|r| r.gone).collect();
+        let before: HashSet<BackupRel> = run_records(&self.root)
+            .into_iter()
+            .flat_map(|r| r.gone)
+            .collect();
         paths.retain(|p| !before.contains(p));
         self.run.borrow_mut().gone = paths;
     }
@@ -1494,6 +1533,60 @@ mod tests {
 
         assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
         assert!(!runs(root)[1].finished);
+    }
+
+    /// Three finished runs, one stopped after it kept a copy, one stopped before it kept
+    /// any, one that noted a file gone from the phone, and one whose record was never saved,
+    /// with a copy only its folder holds.
+    fn runs_of_every_kind(root: &Path) {
+        three_runs(root);
+        let rec = Recorder::named(root, "r4", 4);
+        rec.keep_old(&root.join("files/a.txt")).unwrap();
+        replace(&root.join("files/a.txt"), "four");
+        std::mem::forget(rec);
+        let rec = Recorder::named(root, "r5", 5);
+        fs::write(root.join("files/new.txt"), "new").unwrap();
+        rec.added(&root.join("files/new.txt"), 3);
+        std::mem::forget(rec);
+        let rec = Recorder::named(root, "r6", 6);
+        rec.gone(vec![BackupRel::fixed("files/b.txt")]);
+        rec.finish();
+        let dir = root.join(HISTORY).join("r7");
+        fs::create_dir_all(dir.join("files")).unwrap();
+        fs::write(dir.join("files/c.txt"), "sea").unwrap();
+    }
+
+    #[test]
+    fn run_records_agree_with_whole_runs_on_all_but_copies_their_folders_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        runs_of_every_kind(root);
+
+        let whole = runs(root);
+        let records = run_records(root);
+
+        let key = |r: &Run| (r.name.clone(), r.seq, r.when, r.gone.clone(), r.finished);
+        assert_eq!(
+            records.iter().map(key).collect::<Vec<_>>(),
+            whole.iter().map(key).collect::<Vec<_>>()
+        );
+        assert_eq!(whole.len(), 7);
+    }
+
+    #[test]
+    fn versions_counts_the_runs_a_backup_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        runs_of_every_kind(root);
+
+        let listed = runs(root)
+            .iter()
+            .filter(|r| r.finished || !r.replaced.is_empty())
+            .count();
+
+        assert_eq!(versions(root), listed);
+        // All but r5, which kept no copy.
+        assert_eq!(listed, 6);
     }
 
     #[test]

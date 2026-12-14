@@ -809,7 +809,7 @@ impl App {
                 }
             }
             Some((_, path)) => {
-                let older = listed_runs(&path).len().saturating_sub(1);
+                let older = library::versions(&path).saturating_sub(1);
                 self.show_ask(Ask::Delete(path, older));
             }
             None => {}
@@ -1601,7 +1601,7 @@ fn checking(ui: &mut egui::Ui, t: &Tokens, busy: bool) {
 }
 
 /// The runs a backup lists as its versions: those that finished, and those stopped part way
-/// that still kept copies of files they replaced.
+/// that still kept copies of files they replaced (counted alone by `library::versions`).
 fn listed_runs(root: &Path) -> Vec<library::Run> {
     listed(library::runs(root))
 }

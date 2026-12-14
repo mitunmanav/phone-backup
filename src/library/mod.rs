@@ -20,7 +20,7 @@ pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpac
 pub use history::fuzz_run;
 pub use history::{
     AsOf, HISTORY, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from, rename_in_runs,
-    runs,
+    runs, versions,
 };
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, merge_backups, rename_backup};
