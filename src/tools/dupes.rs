@@ -42,6 +42,27 @@ fn duplicates_until(
         .filter(|(_, p)| p.len() > 1)
         .flat_map(|(n, paths)| paths.into_iter().map(move |p| (p, n)))
         .collect();
+    // Big plain files are first compared by their two ends, which is quick; only those that
+    // still have a twin are read whole.
+    let mut said = usize::MAX;
+    let ends = job::par_map(
+        &same,
+        |(path, n)| (!stop()).then(|| ends_sum(path, *n)).flatten(),
+        &mut |done| {
+            if done / 50 != said / 50 {
+                said = done;
+                say(format!(
+                    "Looking at {} of {}…",
+                    words::count(done),
+                    files(same.len())
+                ));
+            }
+        },
+    );
+    if stop() {
+        return Err("You stopped the search. Nothing was changed.".into());
+    }
+    let same = with_twin_ends(same, ends);
     let mut said = usize::MAX;
     let sums = job::par_map(
         &same,
@@ -86,6 +107,58 @@ fn duplicates_until(
     let waste = |g: &Vec<(PathBuf, u64)>| g[0].1 * (g.len() as u64 - 1);
     groups.sort_by(|a, b| waste(b).cmp(&waste(a)).then_with(|| a[0].0.cmp(&b[0].0)));
     Ok((groups, (!unread.is_empty()).then(|| unread.join(" "))))
+}
+
+/// Bytes read at each end of a big file before it is read whole.
+const END_BYTES: u64 = 64 * 1024;
+
+/// SHA-256 of the first and last [`END_BYTES`] of the plain file at `path`, `n` bytes long.
+/// None for a sealed file, whose ends are not its own bytes, for a file small enough to read
+/// whole at once, and for one that cannot be read: those are all read whole.
+fn ends_sum(path: &Path, n: u64) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    if n <= END_BYTES.saturating_mul(2) {
+        return None;
+    }
+    let StoredFile::Plain(at) = store::locate(path)? else {
+        return None;
+    };
+    let mut file = fs::File::open(at).ok()?;
+    let mut buf = vec![0; usize::try_from(END_BYTES).ok()?];
+    let mut h = sha2::Sha256::new();
+    file.read_exact(&mut buf).ok()?;
+    h.update(&buf);
+    file.seek(SeekFrom::Start(n.checked_sub(END_BYTES)?)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    h.update(&buf);
+    Some(h.finalize().into())
+}
+
+/// The files of `same` (path and size) that may still have a twin once `ends` (from
+/// [`ends_sum`], in the same order) are known: a file whose ends match no other file of its
+/// size is left out. A size with a file whose ends are unknown keeps all its files, since that
+/// file is compared whole.
+fn with_twin_ends(same: Vec<(PathBuf, u64)>, ends: Vec<Option<[u8; 32]>>) -> Vec<(PathBuf, u64)> {
+    let mut unknown: HashSet<u64> = HashSet::new();
+    let mut count: HashMap<(u64, [u8; 32]), usize> = HashMap::new();
+    for ((_, n), end) in same.iter().zip(&ends) {
+        match end {
+            Some(end) => *count.entry((*n, *end)).or_default() += 1,
+            None => {
+                unknown.insert(*n);
+            }
+        }
+    }
+    same.into_iter()
+        .zip(ends)
+        .filter(|((_, n), end)| match end {
+            _ if unknown.contains(n) => true,
+            Some(end) => count.get(&(*n, *end)).is_some_and(|&c| c > 1),
+            None => true,
+        })
+        .map(|(file, _)| file)
+        .collect()
 }
 
 /// Deletes the ticked copies from the backup on this computer, and their checksums, so
@@ -355,6 +428,60 @@ mod tests {
             "{msg}"
         );
         assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn big_files_of_one_size_that_differ_at_either_end_are_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = |first: u8, last: u8| {
+            let mut bytes = vec![7u8; 300_000];
+            bytes[0] = first;
+            bytes[299_999] = last;
+            bytes
+        };
+        for (name, bytes) in [
+            ("a.jpg", big(1, 1)),
+            ("b.jpg", big(2, 1)),
+            ("c.jpg", big(1, 2)),
+            ("d.jpg", big(1, 1)),
+        ] {
+            let path = dir.path().join("files").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let said = std::sync::Mutex::new(Vec::new());
+
+        let (groups, _) =
+            duplicates_until(dir.path(), &|s| said.lock().unwrap().push(s), &|| false).unwrap();
+
+        assert_eq!(groups.len(), 1);
+        let names: Vec<_> = groups[0]
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap())
+            .collect();
+        assert_eq!(names, ["a.jpg", "d.jpg"]);
+        // Only the two that match at both ends are read whole.
+        let said = said.into_inner().unwrap();
+        let whole: Vec<_> = said.iter().filter(|s| s.starts_with("Comparing")).collect();
+        assert!(!whole.is_empty(), "{said:?}");
+        assert!(whole.iter().all(|s| s.ends_with("of 2 files…")), "{said:?}");
+    }
+
+    #[test]
+    fn a_plain_file_and_a_sealed_file_of_one_size_are_still_compared_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let bytes = vec![5u8; 300_000];
+        fs::write(root.join("files/a.jpg"), &bytes).unwrap();
+        let b = store::write_file(root, &root.join("files/b.jpg"), &bytes).unwrap();
+        assert!(store::is_sealed(&b));
+
+        let (groups, _) = duplicates_until(root, &|_| {}, &|| false).unwrap();
+        password::forget(root);
+
+        assert_eq!(groups.len(), 1, "{groups:?}");
     }
 
     #[test]
