@@ -1088,6 +1088,42 @@ fn sealing_a_checked_backup_makes_the_transfer_ask_for_a_new_check() {
 }
 
 #[test]
+fn a_file_changed_after_the_check_makes_the_transfer_ask_for_a_new_check() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::new();
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (root, ran) = made.unwrap();
+    for file in &ran {
+        fs::write(file, "edited on this computer since the check").unwrap();
+    }
+
+    let r = transfer_now(
+        (&new, "New"),
+        dest.path(),
+        &root,
+        &ran,
+        files_only(),
+        false,
+        &quiet,
+    );
+
+    assert_eq!(
+        r,
+        Err("The backup changed since the check. Press Check transfer again.".into())
+    );
+    assert!(new.pushed().is_empty());
+}
+
+#[test]
 fn a_transfer_to_an_unplugged_phone_backs_up_nothing() {
     let dest = folder();
     let old = FakePhone::new();
