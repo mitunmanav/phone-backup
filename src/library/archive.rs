@@ -11,7 +11,7 @@ use crate::disk::{
 };
 use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
-use crate::library::survey::{Survey, entry_time, survey};
+use crate::library::survey::{Survey, directory_fits, entry_time, survey};
 use crate::password::{
     LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, key_settings, make_recovery,
     protect_until, relist, set_password, unhex,
@@ -426,8 +426,9 @@ pub fn archive_has_password(zip_file: &Path) -> Result<bool, String> {
 }
 
 fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<BufReader<fs::File>>, String> {
-    let f =
+    let mut f =
         fs::File::open(zip_file).map_err(|e| format!("Cannot open {}: {e}", zip_file.display()))?;
+    directory_fits(&mut f).map_err(|e| format!("Cannot read {}: {e}", zip_file.display()))??;
     zip::ZipArchive::new(BufReader::new(f))
         .map_err(|_| "This file is not a zip archive, or it is damaged.".to_string())
 }
@@ -877,6 +878,9 @@ pub(super) fn secs_of(s: &str) -> Option<u64> {
 /// it seals the files again. Each file must get a place of its own, inside the folder.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_zip(data: &[u8]) {
+    let Ok(Ok(())) = directory_fits(&mut io::Cursor::new(data)) else {
+        return;
+    };
     let Ok(mut a) = zip::ZipArchive::new(io::Cursor::new(data)) else {
         return;
     };
