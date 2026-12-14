@@ -4,9 +4,11 @@
 // Needs its package: npm ci --prefix .github/site
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ignore from "ignore";
 
-export const root = new URL("../../docs/", import.meta.url).pathname;
+// fileURLToPath, not the URL's pathname, which on Windows is "/C:/..." and names no file.
+export const root = fileURLToPath(new URL("../../docs/", import.meta.url));
 const rules = ignore().add(readFileSync(join(root, ".vercelignore"), "utf8"));
 
 // path is relative to docs/, like "guide.html" or "store/README.md".

@@ -52,8 +52,8 @@ jobs:
       - name: Lighthouse on every page
         run: |
           node .github/site/serve.mjs 4173 &
-          for i in $(seq 1 20); do curl -fs -o /dev/null http://localhost:4173/ && break; sleep 1; done
-          CHROME_PATH="$(command -v google-chrome)" node .github/site/lighthouse.mjs http://localhost:4173
+          for i in $(seq 1 20); do curl -fs -o /dev/null http://127.0.0.1:4173/ && break; sleep 1; done
+          CHROME_PATH="$(command -v google-chrome)" node .github/site/lighthouse.mjs http://127.0.0.1:4173
 
       - name: Keep the Lighthouse reports
         if: always()

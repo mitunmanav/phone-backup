@@ -1936,3 +1936,39 @@ fn the_docs_tell_the_release_rule_and_how_to_build_with_the_helper() {
         "docs/PHONE-CHECKLIST.md must say to build with build-helper.ps1, so the app under test has its helper."
     );
 }
+
+/// The website check's scripts, each with its text.
+fn site_scripts() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = fs::read_dir(repo().join(".github/site"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "mjs"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            (
+                format!(".github/site/{name}"),
+                fs::read_to_string(&p).unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn the_site_scripts_work_on_windows_and_serve_only_this_computer() {
+    for (rel, text) in site_scripts() {
+        // A URL's pathname is "/C:/..." on Windows, which no file call finds.
+        assert!(
+            !text.contains("import.meta.url).pathname"),
+            "{rel} takes a file's path from a URL's pathname. Use fileURLToPath from node:url."
+        );
+        for (n, line) in text.lines().enumerate() {
+            assert!(
+                !line.contains(".listen(") || line.contains("\"127.0.0.1\""),
+                "{rel}:{}: the server listens on every network. Give it \"127.0.0.1\", so only this computer reaches it.",
+                n + 1
+            );
+        }
+    }
+}

@@ -7,7 +7,7 @@ import { readFileSync, readdirSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { root } from "./live.mjs";
 
-const base = process.argv[2] ?? "http://localhost:4173";
+const base = process.argv[2] ?? "http://127.0.0.1:4173";
 const LIGHTHOUSE = "lighthouse@13.7.0";
 const BAR = { performance: 95, accessibility: 95, "best-practices": 95, seo: 95 };
 const out = "site-report";
