@@ -625,7 +625,37 @@ pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::R
 /// A new empty folder for one file copied out to be opened in another program, emptied when the
 /// app closes. A folder per file keeps two files of the same name apart.
 pub fn open_slot() -> io::Result<PathBuf> {
-    let dir = open_dir().join(hex(&crypt::random::<4>()));
+    open_slot_in(&open_dir())
+}
+
+/// A new empty folder in `base`, which is made if it is not there. Off Windows `base` sits in a
+/// folder other users share, so both are this user's alone, and a `base` someone else made, or
+/// a link, is refused.
+fn open_slot_in(base: &Path) -> io::Result<PathBuf> {
+    let dir = base.join(hex(&crypt::random::<4>()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let mut private = fs::DirBuilder::new();
+        private.mode(0o700);
+        match private.create(base) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            other => other?,
+        }
+        // A new folder of a random name: made here, so it is this user's.
+        private.create(&dir)?;
+        let (made, there) = (fs::metadata(&dir)?, fs::symlink_metadata(base)?);
+        if !there.is_dir() || there.uid() != made.uid() {
+            let _ = fs::remove_dir(&dir);
+            return Err(io::Error::other(
+                "the folder for opened files is not this user's",
+            ));
+        }
+        if there.mode() & 0o077 != 0 {
+            fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -668,6 +698,25 @@ mod tests {
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
     use std::time::UNIX_EPOCH;
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_copies_go_in_folders_only_this_user_can_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("open");
+        let slot = open_slot_in(&base).unwrap();
+        assert_eq!((mode(&base), mode(&slot)), (0o700, 0o700));
+        // A folder left open to others is closed again.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+        let again = open_slot_in(&base).unwrap();
+        assert_eq!((mode(&base), mode(&again)), (0o700, 0o700));
+        // A link in its place is refused.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert!(open_slot_in(&link).is_err());
+    }
 
     /// A backup folder with a password over `scope`, deleted and forgotten when the test ends.
     struct Protected(tempfile::TempDir);

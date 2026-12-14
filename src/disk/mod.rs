@@ -273,6 +273,43 @@ fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Opens a log file of this app's own at `path` to add to, made if it is not there. Off Windows
+/// it sits in a folder other users share, so it is made readable by this user alone, and a link
+/// or any other file someone else put at `path` is refused rather than written through.
+#[cfg(not(windows))]
+pub fn open_own_log(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let made = fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    let file = match made {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Only a plain file is opened, so a pipe left there cannot hold the app up.
+            if !is_plain_file(path) {
+                return Err(io::Error::other("the log's place holds something else"));
+            }
+            fs::OpenOptions::new().append(true).open(path)?
+        }
+        other => other?,
+    };
+    let (opened, there) = (file.metadata()?, fs::symlink_metadata(path)?);
+    let same = (opened.dev(), opened.ino()) == (there.dev(), there.ino());
+    // One name only, so no other file is reached through a second name, and this user's own.
+    let own = opened.nlink() == 1 && opened.mode() & 0o077 == 0;
+    if there.file_type().is_symlink() || !same || !opened.is_file() || !own {
+        return Err(io::Error::other("the log's place holds something else"));
+    }
+    Ok(file)
+}
+
+/// On Windows the temporary folder is the user's own.
+#[cfg(windows)]
+pub fn open_own_log(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
 /// True when `path` is a file itself, not a link to one.
 pub fn is_plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
@@ -417,6 +454,38 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_is_made_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.log");
+        drop(open_own_log(&log).unwrap());
+        assert_eq!(
+            fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Opened again, it is added to.
+        assert!(open_own_log(&log).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_where_the_log_goes_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, target) = (dir.path().join("a.log"), dir.path().join("other"));
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        assert!(open_own_log(&log).is_err());
+        assert!(!target.exists(), "the link was followed");
+        fs::File::create(&target).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_own_log(&log).is_err());
+        let other = dir.path().join("b.log");
+        fs::hard_link(&target, &other).unwrap();
+        assert!(open_own_log(&other).is_err());
+    }
 
     #[test]
     fn a_copy_fits_only_with_room_to_spare() {

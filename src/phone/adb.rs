@@ -4,7 +4,6 @@ use crate::job::{JobError, stopped};
 use crate::phone::devices::{Kept, kept};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -471,10 +470,8 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
 fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     use std::io::Write;
     if std::env::var_os("PB_LOG").is_some()
-        && let Ok(mut log) = fs::File::options()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("phone-backup-adb.log"))
+        && let Ok(mut log) =
+            crate::disk::open_own_log(&std::env::temp_dir().join("phone-backup-adb.log"))
     {
         let ms = started.elapsed().as_millis();
         let err = err.trim();
@@ -674,6 +671,7 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_command_that_prints_too_much_is_ended() {
