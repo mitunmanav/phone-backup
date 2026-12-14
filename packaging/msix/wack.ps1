@@ -10,6 +10,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $Msix = (Resolve-Path $Msix).Path
 
+# Without administrator rights appcert.exe stops part way and its report proves nothing.
+$me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host '::error::Run this in an administrator PowerShell.'
+    exit 1
+}
+
 # The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
 $kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
     ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
@@ -23,8 +30,9 @@ if (-not (Test-Path $appcert)) {
 $report = Join-Path (Split-Path $Msix) 'wack-report.xml'
 Remove-Item $report -ErrorAction SilentlyContinue
 & $appcert test -appxpackagepath $Msix -reportoutputpath $report | Out-Host
+$appcertExit = $LASTEXITCODE
 if (-not (Test-Path $report)) {
-    Write-Host "::error::appcert.exe wrote no report (exit code $LASTEXITCODE)."
+    Write-Host "::error::appcert.exe wrote no report (exit code $appcertExit)."
     exit 1
 }
 [xml]$xml = Get-Content $report -Raw
@@ -36,6 +44,11 @@ foreach ($test in $failed) {
     $level = if ($test.OPTIONAL -eq 'TRUE') { 'warning' } else { 'error' }
     Write-Host "::${level}::Failed: $($test.NAME)"
     foreach ($m in $test.SelectNodes('MESSAGES/MESSAGE')) { Write-Host "  $($m.TEXT)" }
+}
+# The script's own exit code, not only the runner's: run by hand, a failed appcert.exe must fail too.
+if ($appcertExit -ne 0) {
+    Write-Host "::error::appcert.exe failed (exit code $appcertExit)."
+    exit 1
 }
 # Only an explicit PASS passes: a run that was cancelled, aborted or wrote no result proves nothing.
 if ($overall -ne 'PASS') {

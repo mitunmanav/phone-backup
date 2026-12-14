@@ -1170,6 +1170,14 @@ fn the_store_app_check_passes_only_on_an_explicit_pass() {
         !wack.contains("$overall -eq 'FAIL'"),
         "packaging/msix/wack.ps1 still fails only on FAIL."
     );
+    assert!(
+        wack.contains("WindowsBuiltInRole]::Administrator"),
+        "packaging/msix/wack.ps1 must stop at once when it is not run as an administrator, as appcert.exe needs."
+    );
+    assert!(
+        wack.contains("$appcertExit = $LASTEXITCODE") && wack.contains("if ($appcertExit -ne 0)"),
+        "packaging/msix/wack.ps1 must fail when appcert.exe itself fails, also when run by hand."
+    );
 }
 
 #[test]
