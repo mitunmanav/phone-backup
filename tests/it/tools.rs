@@ -3,6 +3,7 @@
 
 use crate::common::{FakePhone, ID_FILE, back_up, folder, put};
 use phone_backup::job::Cancel;
+use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::restore::backup_files;
 use phone_backup::tools::{
     CHECK_STOPPED, NO_CHECKSUMS, OnPhone, chosen_on_phone, delete_from_phone, duplicates,
@@ -48,6 +49,66 @@ fn free_up_space_deletes_only_files_whose_checksum_matches() {
     assert_eq!(phone.paths(), ["/sdcard/DCIM/c.jpg"]);
     // Phone Backup's ID file is not a backed-up file, so it stays.
     assert!(phone.file(ID_FILE).is_some());
+}
+
+#[test]
+fn free_up_space_reads_a_sealed_copy_once_to_check_it_and_again_before_deleting() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    for name in ["a", "b"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &|_| {}).unwrap();
+    let chosen: HashSet<PathBuf> = backup_files(&root, None)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    let wanted = chosen_on_phone(&root, &chosen).unwrap();
+    // The sealed copy of b is damaged after it was chosen, keeping its size.
+    let b = &wanted.iter().find(|w| w.0.ends_with("b.jpg")).unwrap().3;
+    let mut bytes = std::fs::read(b).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(b, bytes).unwrap();
+
+    let (matched, left) = match_on_phone(&phone, &root, &wanted).unwrap();
+    let said = delete_from_phone(&phone, &root, &matched).unwrap();
+
+    forget(&root);
+    assert_eq!((matched.len(), left), (2, 0));
+    assert!(said.starts_with("Deleted 1 file from the phone"), "{said}");
+    assert!(
+        said.contains("1 file stayed on the phone because its copy in the backup changed"),
+        "{said}"
+    );
+    assert_eq!(phone.paths(), ["/sdcard/DCIM/b.jpg"]);
+}
+
+#[test]
+fn free_up_space_leaves_a_file_whose_sealed_copy_is_not_the_one_listed() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &|_| {}).unwrap();
+    let chosen: HashSet<PathBuf> = backup_files(&root, None)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    // Sealed again with the same password: the same photo inside, other sealed bytes.
+    let photo = phone_backup::store::plain_path(chosen.iter().next().unwrap());
+    phone_backup::store::write_file(&root, &photo, b"photo a").unwrap();
+
+    let wanted = chosen_on_phone(&root, &chosen).unwrap();
+    let (matched, left) = match_on_phone(&phone, &root, &wanted).unwrap();
+
+    forget(&root);
+    assert_eq!((matched.len(), left), (0, 1));
 }
 
 #[test]

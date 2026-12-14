@@ -24,7 +24,8 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
         .into_iter()
         .filter(|j| chosen.contains(&j.local))
         .collect();
-    // The phone holds the file itself, so a sealed copy is opened and hashed again.
+    // The phone holds the file itself, so a sealed copy is opened and hashed, in the same read
+    // that checks it is the copy the list names.
     let sums = job::par_map(
         &jobs,
         |j| {
@@ -84,6 +85,14 @@ fn same_sum(wanted: &[OnPhone], out: &str) -> Vec<OnPhone> {
 /// True when the backup's copy on this computer is a real file inside the backup at `root` (no
 /// link or junction on the way below it) that still holds the recorded size and SHA-256.
 fn local_copy_matches(root: &Path, file: &OnPhone) -> bool {
+    local_copy_in_place(root, file)
+        && store::plain_sha256(&file.3)
+            .is_ok_and(|digest| hex(&digest).eq_ignore_ascii_case(&file.2))
+}
+
+/// [`local_copy_matches`] without reading the copy: a real file inside the backup, of the
+/// recorded size, with a sum to check it by.
+fn local_copy_in_place(root: &Path, file: &OnPhone) -> bool {
     let (_, size, sum, path) = file;
     if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
@@ -94,12 +103,7 @@ fn local_copy_matches(root: &Path, file: &OnPhone) -> bool {
         return false;
     }
     // A copy sealed with the backup's password is checked by the file inside it.
-    if !fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && store::plain_size(path, m.len()) == Some(*size))
-    {
-        return false;
-    }
-    store::plain_sha256(path).is_ok_and(|digest| hex(&digest).eq_ignore_ascii_case(sum))
+    fs::metadata(path).is_ok_and(|m| m.is_file() && store::plain_size(path, m.len()) == Some(*size))
 }
 
 /// Only files in shared storage or an SD card, never a path that climbs out with `..`, and
@@ -111,8 +115,10 @@ fn safe_to_delete(path: &str) -> bool {
 }
 
 /// The wanted files whose backup copy on this computer still matches, checked a few at a time.
+/// A sealed copy is not read again: [`chosen_on_phone`] made its sum in the read that checked
+/// it against the list, moments ago, and the delete reads it once more anyway.
 fn local_copies_match(root: &Path, wanted: Vec<OnPhone>) -> Vec<OnPhone> {
-    let good = copies_match(root, &wanted.iter().collect::<Vec<_>>());
+    let good = copies_match(root, &wanted.iter().collect::<Vec<_>>(), false);
     wanted
         .into_iter()
         .zip(good)
@@ -121,9 +127,13 @@ fn local_copies_match(root: &Path, wanted: Vec<OnPhone>) -> Vec<OnPhone> {
 }
 
 /// For each of `files`, whether its backup copy on this computer still matches, checked a few
-/// at a time.
-fn copies_match(root: &Path, files: &[&OnPhone]) -> Vec<bool> {
-    job::par_map(files, |f| local_copy_matches(root, f), &mut |_| {})
+/// at a time. Sealed copies are read again only when `read_sealed`.
+fn copies_match(root: &Path, files: &[&OnPhone], read_sealed: bool) -> Vec<bool> {
+    let check = |f: &&OnPhone| match read_sealed || !store::is_sealed(&f.3) {
+        true => local_copy_matches(root, f),
+        false => local_copy_in_place(root, f),
+    };
+    job::par_map(files, check, &mut |_| {})
 }
 
 /// Runs one shell line on the phone, to the end even after Stop: a delete that was started
@@ -265,7 +275,7 @@ pub fn delete_from_phone(
         let tried: Vec<&OnPhone> = held.iter().map(|(i, _)| &safe[*i]).collect();
         let good: Vec<usize> = held
             .iter()
-            .zip(copies_match(root, &tried))
+            .zip(copies_match(root, &tried, true))
             .filter_map(|((i, _), good)| good.then_some(*i))
             .collect();
         unmatched += range.len() - good.len();

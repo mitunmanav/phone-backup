@@ -311,14 +311,23 @@ pub fn own_listed_sum<'a>(path: &Path, listed: Option<&'a str>) -> Option<&'a st
     listed.filter(|_| !is_sealed(path))
 }
 
-/// SHA-256 of the own bytes of the file at `path`, in hex: `listed`, its line in
-/// `checksums.sha256`, for a plain file, or a sealed file opened and hashed. None when a plain
-/// file has no line or a sealed one cannot be opened.
+/// SHA-256 of the own bytes of the file at `path`, in hex, when the file is as `listed`, its
+/// line in `checksums.sha256`, says: for a plain file that line itself, nothing read; a sealed
+/// file is opened and hashed in one read that also checks its sealed bytes against the line.
+/// None when there is no line, or a sealed file cannot be opened or is not as listed.
 pub fn own_sum(path: &Path, listed: Option<&str>) -> Option<String> {
-    match StoredFile::at(path) {
-        StoredFile::Plain(_) => listed.map(str::to_string),
-        sealed => sealed.hash().ok().map(|h| hex(&h)),
-    }
+    let listed = listed?;
+    let stored = StoredFile::at(path);
+    let Some((at, home)) = stored.sealed_home() else {
+        return Some(listed.to_string());
+    };
+    let (key, place) = key_and_place(home).ok()?;
+    let mut sealed = Tee::new(BufReader::new(fs::File::open(at).ok()?), true);
+    let mut own = Hasher(sha2::Digest::new());
+    crypt::open(&LEAVE, &key, &place, &mut sealed, &mut own).ok()?;
+    io::copy(&mut sealed, &mut io::sink()).ok()?;
+    let as_listed = sealed.sum()?.eq_ignore_ascii_case(listed);
+    as_listed.then(|| hex_sum(own.0))
 }
 
 /// What `checksums.sha256` lists for a file read through [`StoredFile::open_listed`].
@@ -1280,10 +1289,13 @@ mod tests {
         assert_eq!(own_listed_sum(&sealed, Some("abc")), None);
         assert_eq!(own_sum(&plain, Some("abc")).as_deref(), Some("abc"));
         assert_eq!(own_sum(&plain, None), None);
-        assert_eq!(own_sum(&sealed, Some("abc")), Some(own.clone()));
         assert_eq!(listed_sum_read(&plain, &own), own);
         let stored = hex(&sum_of(&fs::read(&sealed).unwrap()));
         assert_eq!(listed_sum_read(&sealed, &own), stored);
+        assert_eq!(own_sum(&sealed, Some(&stored)), Some(own.clone()));
+        assert_eq!(own_sum(&sealed, Some(&stored.to_uppercase())), Some(own));
+        assert_eq!(own_sum(&sealed, Some("abc")), None);
+        assert_eq!(own_sum(&sealed, None), None);
     }
 
     /// Reads the file at `path` through [`StoredFile::open_listed`] and gives its listed sum.
