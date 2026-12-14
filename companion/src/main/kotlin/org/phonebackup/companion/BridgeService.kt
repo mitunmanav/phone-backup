@@ -42,19 +42,10 @@ private const val TIME_LIMIT = "time_limit"
 
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
-    @Volatile private var token: String? = null
-    /** Said back in hello, so the PC knows it reached this app and not another one on the port. */
-    @Volatile private var proof: String? = null
-    /** Guards `serving` and `startedAgain`: starts come on the main thread, the end of serve() on its own. */
-    private val lock = Any()
-    private var serving = false
-    /** A start came while serve() was running and no connection has come since: serve again if it ends. */
-    private var startedAgain = false
-    /** The listening socket and the PC's connection, closed when Android says time is up. */
+    /** The token, the proof and the connection each start from the PC changes. */
+    private val starts = Starts()
+    /** The listening socket, closed when Android says time is up. */
     @Volatile private var server: ServerSocket? = null
-    @Volatile private var client: Socket? = null
-    /** Set once Android's time limit for this kind of service has passed: no more serving. */
-    @Volatile private var timedOut = false
 
     override fun onBind(intent: Intent?) = null
 
@@ -64,10 +55,8 @@ class BridgeService : Service() {
      * close and says so.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        timedOut = true
-        synchronized(lock) { startedAgain = false }
+        starts.timeUp()
         try {
-            client?.close()
             server?.close()
         } catch (_: IOException) {
         }
@@ -85,21 +74,12 @@ class BridgeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        token = intent?.getStringExtra("token")
-        proof = intent?.getStringExtra("proof")
         // Made by the app, so the PC's `adb push` of message attachments lands in a folder it can read.
         getExternalFilesDir("in")
-        if (token.isNullOrEmpty() || timedOut) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        synchronized(lock) {
-            if (serving) {
-                startedAgain = true
-            } else {
-                serving = true
-                thread { serve() }
-            }
+        when (starts.start(intent?.getStringExtra("token"), intent?.getStringExtra("proof"))) {
+            Starts.Then.SERVE -> thread { serve() }
+            Starts.Then.SERVING -> {}
+            Starts.Then.STOP -> stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -138,11 +118,18 @@ class BridgeService : Service() {
                 server = listening
                 // Nothing else stops the service if the PC disappears.
                 listening.soTimeout = IDLE_MS
-                var open = !timedOut
-                while (open) open = listening.accept().use {
-                    client = it
-                    synchronized(lock) { startedAgain = false }
-                    handle(it)
+                var open = !starts.isTimedOut
+                while (open) open = listening.accept().use { socket ->
+                    starts.connected(socket)
+                    val more = try {
+                        handle(socket)
+                    } catch (e: IOException) {
+                        // A newer start closed it: the PC about to connect needs this listener.
+                        if (!starts.ended(socket)) throw e
+                        true
+                    }
+                    starts.ended(socket)
+                    more
                 }
             }
         } catch (_: BindException) {
@@ -153,16 +140,7 @@ class BridgeService : Service() {
         } finally {
             // A start that came while this was ending is a PC about to connect: it must find a listener.
             server = null
-            client = null
-            synchronized(lock) {
-                if (startedAgain && !timedOut) {
-                    startedAgain = false
-                    thread { serve() }
-                } else {
-                    serving = false
-                    stopSelf()
-                }
-            }
+            if (starts.stoppedListening()) thread { serve() } else stopSelf()
         }
     }
 
@@ -172,7 +150,7 @@ class BridgeService : Service() {
         socket.soTimeout = HELLO_MS
         val reader = socket.getInputStream().bufferedReader()
         val writer = socket.getOutputStream().bufferedWriter()
-        val protocol = Protocol(androidPhone, token, proof) { message, flush -> writer.send(message, flush) }
+        val protocol = Protocol(androidPhone, starts.token, starts.proof) { message, flush -> writer.send(message, flush) }
         return protocol.connection(reader) { socket.soTimeout = IDLE_MS }
     }
 
