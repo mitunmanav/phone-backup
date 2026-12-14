@@ -317,15 +317,41 @@ pub(crate) fn open_bytes(key: &crypt::Key, sealed: &[u8]) -> io::Result<Zeroizin
 /// A sealed copy of the plain file at `plain`, staged beside `sealed`, ready to commit. Read and
 /// sealed a chunk at a time.
 pub(crate) fn seal_staged(plain: &Path, sealed: &Path, key: &crypt::Key) -> io::Result<Staged> {
+    seal_staged_with(plain, sealed, key, false).map(|(staged, _)| staged)
+}
+
+/// [`seal_staged`], with the SHA-256 of the sealed bytes, made as they are written: what
+/// `checksums.sha256` lists for the copy.
+pub(crate) fn seal_staged_hashed(
+    plain: &Path,
+    sealed: &Path,
+    key: &crypt::Key,
+) -> io::Result<(Staged, String)> {
+    let (staged, sum) = seal_staged_with(plain, sealed, key, true)?;
+    Ok((
+        staged,
+        sum.ok_or_else(|| io::Error::other("no sum was made"))?,
+    ))
+}
+
+fn seal_staged_with(
+    plain: &Path,
+    sealed: &Path,
+    key: &crypt::Key,
+    hash: bool,
+) -> io::Result<(Staged, Option<String>)> {
     let mut staged = Staged::new(sealed)?;
-    {
+    let sum = {
         let file = staged.file()?;
         let mut r = BufReader::new(fs::File::open(plain)?);
-        let mut w = BufWriter::new(&mut *file);
+        let mut w = Tee::new(BufWriter::new(&mut *file), hash);
         crypt::seal(&LEAVE, key, &mut r, &mut w)?;
-        w.into_inner().map_err(|e| e.into_error())?;
-    }
-    Ok(staged)
+        w.flush()?;
+        let Tee { inner, hash } = w;
+        inner.into_inner().map_err(|e| e.into_error())?;
+        hash.map(hex_sum)
+    };
+    Ok((staged, sum))
 }
 
 /// The key that opens a sealed file: its backup's, when unlocked in this session.

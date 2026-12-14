@@ -4,13 +4,13 @@ use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
     CARD_NAMES, CHECKSUMS, RENAMED, backup_rel, load_names_counted, load_renamed_counted,
-    load_sum_file, load_sums, read_sums, renamed_damage_note, save_names, save_renamed, sha256,
-    unhashed, update_sums, write_sums,
+    load_sum_file, load_sums, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
+    update_sums_with, write_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
-use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
+use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
@@ -21,14 +21,15 @@ use crate::disk::{
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
-use crate::password::{crypt, locked};
+use crate::password::{crypt, hex, locked};
 use crate::phone::{TWO_MTP, is_phone};
-use crate::store::{plain_path, plain_size};
+use crate::store::{plain_path, plain_size, seal_staged_hashed};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,8 @@ struct Walked {
     errors: Vec<String>,
     /// The backup folders of the phone's storages.
     tops: Vec<String>,
+    /// The checksums of copies made or checked this run, made as they were downloaded.
+    sums: HashMap<PathBuf, String>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -194,7 +197,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     let mut known = w.kept.clone();
     known.extend(w.copied.iter().cloned());
-    let sums_saved = match update_sums(&root, &w.copied, &known, report) {
+    let ready = std::mem::take(&mut w.sums);
+    let sums_saved = match update_sums_with(&root, &w.copied, &known, ready, report) {
         Ok(0) => true,
         Ok(n) => {
             problems.push(unhashed(n));
@@ -604,11 +608,17 @@ async fn walk(
                     rec,
                 );
                 match got.await {
-                    Ok(false) => keep(&f.local, f.same, f.phone_time, disk.fat, w),
-                    Ok(true) => {
+                    Ok(Got::Kept(sum)) => {
+                        if let Some(sum) = sum {
+                            w.sums.insert(f.local.clone(), sum);
+                        }
+                        keep(&f.local, f.same, f.phone_time, disk.fat, w);
+                    }
+                    Ok(Got::Placed(sum)) => {
                         if f.had.is_none() {
                             rec.added(&f.local, f.obj.size);
                         }
+                        w.sums.insert(f.local.clone(), sum);
                         w.copied.push(f.local);
                     }
                     Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
@@ -779,7 +789,7 @@ impl From<mtp_rs::Error> for Fail {
 /// Downloads one file beside its place and, once it is whole, puts it there after the older
 /// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
 /// keeps `phone_time`, the file's time on the phone, when the phone gave one. When the download
-/// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays: Ok(false).
+/// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays.
 /// `new` when the backup has no copy yet.
 #[allow(clippy::too_many_arguments)]
 async fn download(
@@ -792,7 +802,7 @@ async fn download(
     same_as: Option<&str>,
     new: bool,
     rec: &Recorder,
-) -> Result<bool, Fail> {
+) -> Result<Got, Fail> {
     let plain = plain_path(local);
     if let Some(dir) = plain.parent() {
         fs::create_dir_all(dir)?;
@@ -800,6 +810,8 @@ async fn download(
     let mut staged = Staged::new(&plain)?;
     let mut dl = storage.download(handle, ByteRange::Full).await?;
     let mut got = 0;
+    // Hashed as it arrives, so the copy is not read again for its checksum.
+    let mut hasher = sha2::Sha256::new();
     {
         let mut out = std::io::BufWriter::new(staged.file()?);
         while let Some(chunk) = dl.next_chunk().await {
@@ -808,10 +820,12 @@ async fn download(
             }
             let chunk = chunk?;
             got = counted(got, chunk.len(), size)?;
+            hasher.update(&chunk);
             out.write_all(&chunk)?;
         }
         out.flush()?;
     }
+    let plain_sum = hex(&hasher.finalize());
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }
@@ -827,13 +841,23 @@ async fn download(
         return Err(Fail::Other(CHANGED.into()));
     }
     if let Some(sum) = same_as
-        && sha256(staged.path())?.eq_ignore_ascii_case(sum)
+        && plain_sum.eq_ignore_ascii_case(sum)
     {
-        return Ok(false);
+        // The plain copy's checksum is the download's; a sealed copy's is of its sealed bytes.
+        return Ok(Got::Kept(seal.is_none().then_some(plain_sum)));
     }
-    let ready = ready_copy(staged, local, seal, phone_time)?;
+    let (ready, sum) = ready_copy(staged, &plain_sum, local, seal, phone_time)?;
     place(ready, local, seal.is_some(), size, new, rec)?;
-    Ok(true)
+    Ok(Got::Placed(sum))
+}
+
+/// What became of a whole download, with the checksum of the copy the backup keeps, as
+/// `checksums.sha256` lists it, when it is known without reading the copy again.
+enum Got {
+    /// It held what the backup's copy holds, so that copy stays.
+    Kept(Option<String>),
+    /// It took the copy's place.
+    Placed(String),
 }
 
 /// Puts the whole download `ready` in its place at `local`, `size` bytes on the phone, after
@@ -896,12 +920,15 @@ fn unchanged_during_copy(before: (u64, Option<i64>), after: (u64, Option<i64>)) 
 /// The whole download in `staged`, made ready to take its place at `local`: sealed with `seal`
 /// when given, and dated with the phone's time when the phone gave one, as a copy over USB
 /// debugging is. Without a phone time a plain copy keeps its own and a sealed one is dated now.
+/// Also the checksum of the copy as stored: `plain_sum`, the download's, for a plain copy, and
+/// that of the sealed bytes, made as they are written, for a sealed one.
 fn ready_copy(
     mut staged: Staged,
+    plain_sum: &str,
     local: &Path,
     seal: Option<&crypt::Key>,
     phone_time: Option<i64>,
-) -> std::io::Result<Staged> {
+) -> std::io::Result<(Staged, String)> {
     match seal {
         Some(key) => {
             let now = || {
@@ -909,13 +936,17 @@ fn ready_copy(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64)
             };
-            seal_into(staged.path(), local, key, phone_time.unwrap_or_else(now))
+            let (mut sealed, sum) = seal_staged_hashed(staged.path(), local, key)?;
+            if let Some(t) = system_time(phone_time.unwrap_or_else(now)) {
+                sealed.file()?.set_modified(t)?;
+            }
+            Ok((sealed, sum))
         }
         None => {
             if let Some(t) = phone_time.and_then(system_time) {
                 staged.file()?.set_modified(t)?;
             }
-            Ok(staged)
+            Ok((staged, plain_sum.to_string()))
         }
     }
 }
@@ -993,6 +1024,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::checksums::{sha256, update_sums};
     use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
@@ -1165,18 +1197,47 @@ mod tests {
         let sealed = dir.path().join("b.jpg.pbenc");
         let key = crypt::Key::random();
 
-        ready_copy(downloaded(&plain, b"photo"), &plain, None, Some(PHONE_TIME))
-            .unwrap()
-            .commit()
-            .unwrap();
+        ready_copy(
+            downloaded(&plain, b"photo"),
+            "",
+            &plain,
+            None,
+            Some(PHONE_TIME),
+        )
+        .unwrap()
+        .0
+        .commit()
+        .unwrap();
         let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
-        ready_copy(staged, &sealed, Some(&key), Some(PHONE_TIME))
+        ready_copy(staged, "", &sealed, Some(&key), Some(PHONE_TIME))
             .unwrap()
+            .0
             .commit()
             .unwrap();
 
         assert_eq!(Some(time_of(&plain)), system_time(PHONE_TIME));
         assert_eq!(Some(time_of(&sealed)), system_time(PHONE_TIME));
+    }
+
+    #[test]
+    fn the_checksum_made_while_downloading_is_the_one_of_the_copy_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("a.jpg");
+        let sealed = dir.path().join("b.jpg.pbenc");
+        let key = crypt::Key::random();
+        let photo_sum = hex(&sha2::Sha256::digest(b"photo"));
+
+        let (staged, plain_sum) =
+            ready_copy(downloaded(&plain, b"photo"), &photo_sum, &plain, None, None).unwrap();
+        staged.commit().unwrap();
+        let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
+        let (staged, sealed_sum) =
+            ready_copy(staged, &photo_sum, &sealed, Some(&key), None).unwrap();
+        staged.commit().unwrap();
+
+        assert_eq!(plain_sum, sha256(&plain).unwrap());
+        assert_eq!(sealed_sum, sha256(&sealed).unwrap());
+        assert_ne!(sealed_sum, photo_sum);
     }
 
     #[test]
@@ -1186,8 +1247,9 @@ mod tests {
         let staged = downloaded(&local, b"photo");
         let written = time_of(staged.path());
 
-        ready_copy(staged, &local, None, None)
+        ready_copy(staged, "", &local, None, None)
             .unwrap()
+            .0
             .commit()
             .unwrap();
 
