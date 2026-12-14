@@ -22,13 +22,9 @@ const AIRPLANE: &str = "cmd connectivity airplane-mode";
 /// The end of a restore's words when airplane mode could not be turned off again.
 const STILL_ON: &str = "Airplane mode is still on: the phone did not answer when Phone Backup turned it off. Turn it off in the phone's quick settings, or connect the phone again and Phone Backup turns it off.";
 
-/// Where the marks are kept: the app's own folder, or the temporary folder without one.
+/// Where the marks are kept: in the app's state folder, which a restart keeps.
 pub fn marks_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .at(&BackupRel::fixed("Phone Backup"))
-        .at(&BackupRel::fixed("airplane"))
+    crate::disk::state_dir().at(&BackupRel::fixed("airplane"))
 }
 
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.
@@ -110,6 +106,13 @@ pub fn airplane_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn airplane_and_stay_awake_marks_share_the_app_state_folder() {
+        let state = crate::disk::state_dir();
+        assert_eq!(marks_dir().parent(), Some(state.as_path()));
+        assert_eq!(crate::phone::awake_marks().parent(), Some(state.as_path()));
+    }
 
     #[test]
     fn only_a_clear_answer_reads_as_airplane_mode() {

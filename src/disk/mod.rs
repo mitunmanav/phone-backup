@@ -15,7 +15,7 @@ mod walk;
 
 pub use bytes::Bytes;
 pub use lock::{BackupLock, lock_backup};
-pub use package::{is_packaged, tool_dirs, tools_dir};
+pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};

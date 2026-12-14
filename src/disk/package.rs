@@ -1,5 +1,6 @@
 //! Whether this app runs as the Microsoft Store version, and the folder it keeps its tools in.
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +24,30 @@ pub fn is_packaged() -> bool {
 #[cfg(not(windows))]
 pub fn is_packaged() -> bool {
     false
+}
+
+/// The folder this app keeps what it must remember between runs in, such as which phone
+/// settings it changed and has to put back: the app's own folder on Windows. Elsewhere, for
+/// tests and development, the user's state folder, so that a restart of the computer keeps it;
+/// the temporary folder only when no other is known.
+pub fn state_dir() -> PathBuf {
+    pick_state_dir(|key| std::env::var_os(key), &std::env::temp_dir())
+}
+
+fn pick_state_dir(env: impl Fn(&str) -> Option<OsString>, temp: &Path) -> PathBuf {
+    // A relative state or home folder would depend on where the app was started from.
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = env("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| set("XDG_STATE_HOME"))
+        .or_else(|| {
+            set("HOME").map(|home| match cfg!(target_os = "macos") {
+                true => home.join("Library").join("Application Support"),
+                false => home.join(".local").join("state"),
+            })
+        })
+        .unwrap_or_else(|| temp.to_path_buf());
+    base.join("Phone Backup")
 }
 
 /// The folder this app may keep adb and scrcpy in, or None when no folder is known.
@@ -97,6 +122,48 @@ mod tests {
 
     fn local_tools() -> PathBuf {
         Path::new(LOCAL).join("Phone Backup").join("tools")
+    }
+
+    /// The places a lookup of these settings gives, as `std::env::var_os` would.
+    fn env_of<'a>(set: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |key| {
+            set.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn app_state_lives_in_the_local_app_folder_on_windows() {
+        let temp = Path::new("/tmp");
+        let env = env_of(&[("LOCALAPPDATA", LOCAL), ("XDG_STATE_HOME", "/s")]);
+        assert_eq!(
+            pick_state_dir(env, temp),
+            Path::new(LOCAL).join("Phone Backup")
+        );
+    }
+
+    #[test]
+    fn app_state_off_windows_lives_in_the_user_state_folder_not_the_temporary_one() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let (state, home) = (format!("{root}home/ann/state"), format!("{root}home/ann"));
+        let temp = Path::new(root).join("tmp");
+        let both = [("XDG_STATE_HOME", state.as_str()), ("HOME", home.as_str())];
+        let dir = pick_state_dir(env_of(&both), &temp);
+        assert_eq!(dir, Path::new(&state).join("Phone Backup"));
+        let in_home = pick_state_dir(env_of(&[("HOME", &home)]), &temp);
+        let expected = match cfg!(target_os = "macos") {
+            true => Path::new(&home).join("Library").join("Application Support"),
+            false => Path::new(&home).join(".local").join("state"),
+        };
+        assert_eq!(in_home, expected.join("Phone Backup"));
+        // A relative setting is not a place to trust.
+        let relative = [("XDG_STATE_HOME", "state"), ("HOME", home.as_str())];
+        assert_eq!(pick_state_dir(env_of(&relative), &temp), in_home);
+        assert_eq!(
+            pick_state_dir(env_of(&[]), &temp),
+            temp.join("Phone Backup")
+        );
     }
 
     #[test]

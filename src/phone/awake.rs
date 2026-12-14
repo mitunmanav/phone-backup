@@ -17,13 +17,9 @@ const SETTING: &str = "global stay_on_while_plugged_in";
 /// `_USB` and `_WIRELESS`: 1, 2 and 4).
 const EVERY_CHARGER: u8 = 7;
 
-/// Where the marks are kept: the app's own folder, or the temporary folder without one.
+/// Where the marks are kept: in the app's state folder, which a restart keeps.
 pub fn awake_marks() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Phone Backup")
-        .join("awake")
+    crate::disk::state_dir().join("awake")
 }
 
 /// Whether any phone has a mark in `marks`, so a phone may need its setting put back. Asking a
