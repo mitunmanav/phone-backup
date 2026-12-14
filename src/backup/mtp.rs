@@ -568,7 +568,9 @@ async fn walk(
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                if let Some(full) = no_room(&local, obj.size, free_on(root)) {
+                let kept_copy = had.filter(|_| disk.fat).map(|(len, _)| len);
+                let needed = room_needed(obj.size, seal.is_some(), kept_copy);
+                if let Some(full) = no_room(&local, needed, free_on(root)) {
                     return Err(full);
                 }
                 let got = download(
@@ -766,6 +768,15 @@ fn no_room(local: &Path, needed: u64, free: Option<u64>) -> Option<String> {
         size(needed),
         size(free)
     ))
+}
+
+/// The room on this computer a download of `size` bytes takes while it is made: the download
+/// itself, its sealed copy beside it while it is `sealed`, and the `kept_copy` bytes of a full
+/// copy that history keeps of the file it replaces, on a drive without hard links (FAT, exFAT).
+fn room_needed(size: u64, sealed: bool, kept_copy: Option<u64>) -> u64 {
+    let sealed_copy = if sealed { size } else { 0 };
+    size.saturating_add(sealed_copy)
+        .saturating_add(kept_copy.unwrap_or(0))
 }
 
 /// True when a file's size and phone time after its download are those the walk listed. A
@@ -1321,6 +1332,17 @@ mod tests {
         // Room left, or a drive that does not say: the download goes ahead.
         assert_eq!(no_room(file, 5_000, Some(1_000_000_000)), None);
         assert_eq!(no_room(file, 5_000_000_000, None), None);
+    }
+
+    #[test]
+    fn a_download_needs_room_for_every_copy_it_makes_at_once() {
+        assert_eq!(room_needed(100, false, None), 100);
+        // Plain and sealed staging copies side by side.
+        assert_eq!(room_needed(100, true, None), 200);
+        // A drive without hard links keeps a full copy of the file it replaces.
+        assert_eq!(room_needed(100, false, Some(80)), 180);
+        assert_eq!(room_needed(100, true, Some(80)), 280);
+        assert_eq!(room_needed(u64::MAX, true, Some(1)), u64::MAX);
     }
 
     #[test]
