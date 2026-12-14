@@ -1,6 +1,6 @@
 # 09 Phone manager: apps
 
-**Branch:** `plan/09-phone-manager-apps` · **Depends on:** nothing · **Size:** small
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Size:** small
 
 ## Why
 

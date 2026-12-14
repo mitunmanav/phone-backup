@@ -1,6 +1,6 @@
 # 11 Read, export and import
 
-**Branch:** `plan/11-read-export-import` · **Depends on:** 03 for search across versions · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 03 for search across versions · **Size:** medium
 
 ## Why
 

@@ -1,6 +1,6 @@
 # 06 Finer choices and progress
 
-**Branch:** `plan/06-finer-choices-and-progress` · **Depends on:** none (restore parts after 01) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** none (restore parts after 01) · **Size:** medium
 
 ## Why
 

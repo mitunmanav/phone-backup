@@ -2,9 +2,11 @@
 
 [feature-map.md](../feature-map.md) lists about 290 features found in other phone backup
 apps. This page splits what is worth building into groups, each with a plan file here.
-A group's code is built on the branch its plan names and opened as one pull request. It is
-merged into `main` when the group is done and CI passes, and the merge publishes it as the
-next release. A feature group bumps the minor version (1.1.0, 1.2.0, ...).
+A group's code is built on the `dev/X.Y.Z` branch of the release it goes in, or on a
+`claude/...` branch the owner then moves that branch onto ([Branches and
+releases](../../CONTRIBUTING.md#branches-and-releases)). It ships with that release, once the
+group is done and CI passes. A release with a feature group raises the minor version (2.2.0,
+2.3.0, ...).
 
 ## How the groups were cut
 
@@ -22,25 +24,25 @@ next release. A feature group bumps the minor version (1.1.0, 1.2.0, ...).
 
 ## Order and dependencies
 
-| # | Group | Branch | Depends on | Size |
-|---|---|---|---|---|
-| 00 | [Safety fixes](00-safety-fixes.md) | — | none | Medium |
-| 01 | [Personal data restore](01-personal-data-restore.md) | `plan/01-personal-data-restore` | none | Large |
-| 02 | [Complete phone move](02-complete-phone-move.md) | `plan/02-complete-phone-move` | 01 | Medium |
-| 03 | [Backup history](03-backup-history.md) | `plan/03-backup-history` | none | Medium |
-| 04 | [Encryption and archives](04-encryption-and-archives.md) | `plan/04-encryption-and-archives` | 03 | Medium |
-| 05 | [More data types](05-more-data-types.md) | `plan/05-more-data-types` | 01 for restore parts | Medium |
-| 06 | [Finer choices and progress](06-finer-choices-and-progress.md) | `plan/06-finer-choices-and-progress` | none (restore parts after 01) | Medium |
-| 07 | [WhatsApp](07-whatsapp.md) | `plan/07-whatsapp` | none | Medium |
-| 08 | [Phone manager: files](08-phone-manager-files.md) | `plan/08-phone-manager-files` | none | Medium |
-| 09 | [Phone manager: apps](09-phone-manager-apps.md) | `plan/09-phone-manager-apps` | none | Small |
-| 10 | [Contacts and messages from the PC](10-contacts-and-messages-from-pc.md) | `plan/10-contacts-and-messages-from-pc` | 01 | Medium |
-| 11 | [Read, export and import](11-read-export-import.md) | `plan/11-read-export-import` | 03 for search across history | Medium |
-| 12 | [Tools](12-tools.md) | `plan/12-tools` | none | Small |
-| 13 | [iPhone to Android](13-iphone-to-android.md) | `plan/13-iphone-to-android` | 01 | Large |
-| 14 | [Trust and install](14-trust-and-install.md) | `plan/14-trust-and-install` | none | Medium |
-| 15 | [Accessibility and languages](15-accessibility-and-languages.md) | `plan/15-accessibility-and-languages` | none | Medium |
-| 16 | [Mac and Linux](16-mac-and-linux.md) | `plan/16-mac-and-linux` | 14 for signing | Large |
+| # | Group | Depends on | Size |
+|---|---|---|---|
+| 00 | [Safety fixes](00-safety-fixes.md) | none | Medium |
+| 01 | [Personal data restore](01-personal-data-restore.md) | none | Large |
+| 02 | [Complete phone move](02-complete-phone-move.md) | 01 | Medium |
+| 03 | [Backup history](03-backup-history.md) | none | Medium |
+| 04 | [Encryption and archives](04-encryption-and-archives.md) | 03 | Medium |
+| 05 | [More data types](05-more-data-types.md) | 01 for restore parts | Medium |
+| 06 | [Finer choices and progress](06-finer-choices-and-progress.md) | none (restore parts after 01) | Medium |
+| 07 | [WhatsApp](07-whatsapp.md) | none | Medium |
+| 08 | [Phone manager: files](08-phone-manager-files.md) | none | Medium |
+| 09 | [Phone manager: apps](09-phone-manager-apps.md) | none | Small |
+| 10 | [Contacts and messages from the PC](10-contacts-and-messages-from-pc.md) | 01 | Medium |
+| 11 | [Read, export and import](11-read-export-import.md) | 03 for search across history | Medium |
+| 12 | [Tools](12-tools.md) | none | Small |
+| 13 | [iPhone to Android](13-iphone-to-android.md) | 01 | Large |
+| 14 | [Trust and install](14-trust-and-install.md) | none | Medium |
+| 15 | [Accessibility and languages](15-accessibility-and-languages.md) | none | Medium |
+| 16 | [Mac and Linux](16-mac-and-linux.md) | 14 for signing | Large |
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 

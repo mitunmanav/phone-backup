@@ -1,6 +1,6 @@
 # 01 Personal data restore
 
-**Branch:** `plan/01-personal-data-restore` · **Depends on:** nothing · **Unlocks:** 02, 05, 10, 13 · **Size:** large
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Unlocks:** 02, 05, 10, 13 · **Size:** large
 
 ## Why
 

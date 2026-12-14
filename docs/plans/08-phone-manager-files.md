@@ -1,6 +1,6 @@
 # 08 Phone manager: files
 
-**Branch:** `plan/08-phone-manager-files` · **Depends on:** nothing · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Size:** medium
 
 ## Why
 

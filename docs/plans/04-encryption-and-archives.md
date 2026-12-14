@@ -1,6 +1,6 @@
 # 04 Encryption and archives
 
-**Branch:** `plan/04-encryption-and-archives` · **Depends on:** 03 (layout must be settled first) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 03 (layout must be settled first) · **Size:** medium
 
 ## Why
 

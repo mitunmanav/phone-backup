@@ -1,6 +1,6 @@
 # 13 iPhone to Android
 
-**Branch:** `plan/13-iphone-to-android` · **Depends on:** 01 (restore personal data) · **Size:** large
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 (restore personal data) · **Size:** large
 
 ## Why
 

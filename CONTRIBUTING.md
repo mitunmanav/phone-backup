@@ -90,5 +90,5 @@ To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a
 - Include tests for changed backup, restore, parsing, or device-detection behavior.
 - Describe any manual checks, including Windows version and phone connection mode when relevant.
 - Call out changes that could affect existing backups or restore behavior.
-- Version numbers: a bug fix needs nothing; its merge is published as the next patch (1.0.0 to 1.0.1) on its own. A pull request that adds a feature sets `version` in `Cargo.toml` to the next minor (1.1.0); a major change sets the next major (2.0.0). Later fixes count on from there.
+- Version numbers: every release raises `version` in `Cargo.toml` (and `Cargo.lock`, by running `cargo build`), on the `dev/X.Y.Z` branch, to the X.Y.Z it is named for: the next patch (2.1.0 to 2.1.1) when it holds only fixes, the next minor (2.2.0) with a feature, the next major (3.0.0) for a big change. Release refuses a version that is already out, so pull requests to the `dev` branch leave it as it is.
 - Do not include real phone backups, contacts, messages, serial numbers, or unredacted logs in issues or pull requests.

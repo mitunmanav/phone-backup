@@ -1,6 +1,6 @@
 # 16 Mac and Linux
 
-**Branch:** `plan/16-mac-and-linux` · **Depends on:** 14 for signing and release work · **Size:** large
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 14 for signing and release work · **Size:** large
 
 ## Why
 

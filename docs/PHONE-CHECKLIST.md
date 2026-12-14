@@ -1,9 +1,9 @@
 # Real phone checklist
 
 What only a real phone, an emulator or Windows can show. Run it before a release, on a phone
-or emulator whose data you can lose, with the app built from the branch (`cargo build
---release`, or the test build from a CI run). Each step says what to look for; write down any
-step that does not match.
+or emulator whose data you can lose, with the app built from the branch with its phone helper
+(`build-helper.ps1`, or the test build from a CI run; a plain `cargo build` has no helper).
+Each step says what to look for; write down any step that does not match.
 
 Each step starts with a mark. ``[auto: `test_name`]``: the tests named check all of the step, and
 the Phone tests workflow (`.github/workflows/phone.yml`) runs them on Android emulators for every

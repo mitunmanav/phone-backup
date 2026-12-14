@@ -146,8 +146,8 @@
       </div>
       <div>
         <h2><span data-px="wrench"></span>Build it yourself</h2>
-        <p>Install <a href="https://rustup.rs/">Rust</a> and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder.</p>
-        <pre data-title="Terminal"><code>cargo build --release</code></pre>
+        <p>Install <a href="https://rustup.rs/">Rust</a> and <a href="https://developer.android.com/studio">Android Studio</a>, and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder. It builds the phone helper first, then the app with the helper inside. A plain <code>cargo build</code> leaves the helper out, so contacts, calls, messages and calendar do not work.</p>
+        <pre data-title="PowerShell"><code>powershell -ExecutionPolicy Bypass -File build-helper.ps1</code></pre>
       </div>
     </div>
   </section>

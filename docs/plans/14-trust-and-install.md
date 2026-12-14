@@ -1,6 +1,6 @@
 # 14 Trust and install
 
-**Branch:** `plan/14-trust-and-install` · **Depends on:** nothing · **Unlocks:** 16 (signing on other systems) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Unlocks:** 16 (signing on other systems) · **Size:** medium
 
 ## Why
 

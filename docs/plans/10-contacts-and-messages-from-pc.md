@@ -1,6 +1,6 @@
 # 10 Contacts and messages from the PC
 
-**Branch:** `plan/10-contacts-and-messages-from-pc` · **Depends on:** 01 (insert operations, SMS role) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 (insert operations, SMS role) · **Size:** medium
 
 ## Why
 

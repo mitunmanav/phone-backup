@@ -1,6 +1,6 @@
 # 15 Accessibility and languages
 
-**Branch:** `plan/15-accessibility-and-languages` · **Depends on:** nothing · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Size:** medium
 
 ## Why
 

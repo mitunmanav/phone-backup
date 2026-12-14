@@ -1,6 +1,6 @@
 # 07 WhatsApp
 
-**Branch:** `plan/07-whatsapp` · **Depends on:** nothing · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Size:** medium
 
 ## Why
 

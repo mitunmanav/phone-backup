@@ -1837,3 +1837,102 @@ fn links_to_files_are_found_but_not_web_or_same_page_links() {
                 [mail](mailto:me@x.org), [here](#top) and [c](docs/c).";
     assert_eq!(repo_links(text), ["a.md", "../b.md", "docs/c"]);
 }
+
+/// Whether `name` is a branch `.github/check-branch.sh` lets through, with `dev/X.Y.Z` and
+/// `claude/...` read as the patterns they stand for.
+fn allowed_branch(name: &str) -> bool {
+    let numbers = |v: &str| {
+        v == "X.Y.Z" || {
+            let parts: Vec<&str> = v.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        }
+    };
+    name == "main"
+        || name.strip_prefix("dev/").is_some_and(numbers)
+        || name.strip_prefix("claude/").is_some_and(|r| !r.is_empty())
+        || name
+            .strip_prefix("dependabot/")
+            .is_some_and(|r| !r.is_empty())
+}
+
+/// The branches a plan names: the `` `names` `` on its `**Branch:**` line, and in a table with
+/// a Branch column, that column's.
+fn plan_branches(text: &str) -> Vec<String> {
+    let ticked =
+        |s: &str| -> Vec<String> { s.split('`').skip(1).step_by(2).map(String::from).collect() };
+    let mut out = Vec::new();
+    let mut column = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("**Branch:**") {
+            out.extend(ticked(rest.split(" · ").next().unwrap_or(rest)));
+        }
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if !line.starts_with('|') {
+            column = None;
+        } else if let Some(at) = cells.iter().position(|c| *c == "Branch") {
+            column = Some(at);
+        } else if let Some(cell) = column.and_then(|at| cells.get(at)) {
+            out.extend(ticked(cell));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_plans_name_only_branches_the_branch_check_allows() {
+    for entry in fs::read_dir(repo().join("docs/plans")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        for branch in plan_branches(&fs::read_to_string(&path).unwrap()) {
+            assert!(
+                allowed_branch(&branch),
+                "docs/plans/{name} names the branch `{branch}`, which `Check the branch name` refuses. Work goes on `dev/X.Y.Z` or a `claude/...` branch (CONTRIBUTING.md, Branches and releases)."
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plan_branch_outside_the_branch_system_is_found() {
+    let text = "**Branch:** `plan/01-x` · **Depends on:** `y`\n\n| # | Branch | Size |\n|---|---|---|\n| 1 | `dev/2.2.0` | S |\n| 2 | `feature/z` | M |\n\nAfter `not/a-branch`.\n";
+    let found = plan_branches(text);
+    assert_eq!(found, ["plan/01-x", "dev/2.2.0", "feature/z"]);
+    let allowed: Vec<bool> = found.iter().map(|b| allowed_branch(b)).collect();
+    assert_eq!(allowed, [false, true, false]);
+    assert!(
+        allowed_branch("dev/X.Y.Z") && allowed_branch("claude/fix-1") && allowed_branch("main")
+    );
+    assert!(!allowed_branch("dev/2.1") && !allowed_branch("claude/"));
+}
+
+#[test]
+fn the_docs_tell_the_release_rule_and_how_to_build_with_the_helper() {
+    // Release refuses a version that was not raised, so no change ships without it.
+    let contributing = read("CONTRIBUTING.md");
+    assert!(
+        !contributing.contains("a bug fix needs nothing"),
+        "CONTRIBUTING.md says a bug fix needs no version change, but Release refuses a version that was not raised."
+    );
+    // A plain `cargo build` has no phone helper (build.rs), so the page must name the script.
+    let download = read("docs/download.html");
+    let build = download
+        .split("Build it yourself")
+        .nth(1)
+        .and_then(|rest| rest.split("</div>").next())
+        .unwrap_or_default();
+    assert!(
+        build.contains("build-helper.ps1"),
+        "docs/download.html's Build it yourself section must name build-helper.ps1: a plain cargo build has no phone helper."
+    );
+    let checklist = read("docs/PHONE-CHECKLIST.md");
+    assert!(
+        checklist
+            .lines()
+            .take(10)
+            .any(|l| l.contains("build-helper.ps1")),
+        "docs/PHONE-CHECKLIST.md must say to build with build-helper.ps1, so the app under test has its helper."
+    );
+}
