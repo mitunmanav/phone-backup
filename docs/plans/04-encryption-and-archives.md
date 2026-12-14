@@ -127,6 +127,9 @@ than `plan/04-encryption-and-archives`.
   with a fresh `checksums.sha256` and `phone-backup-archive.json`; a backup with a password can
   only be saved with a zip password (WinZip AES-256). A zip made from a protected backup comes
   back protected with the zip's password and the same scope, with a new recovery key.
+  The archive file is signed with a key from the zip password over the scope and the checksum
+  of every entry, so a marker copied in from another archive, or one from an older version,
+  brings the backup back with every file protected.
 - Exports stay ordinary files, and the export result says so. File names, sizes, dates, the
   checksums and the version lists stay visible; the FAQ says so.
 - Tests: round trips, wrong password, cut, changed and reordered files, conversion on, wider,

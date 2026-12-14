@@ -13,8 +13,8 @@ use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
 use crate::library::survey::{Survey, entry_time, survey};
 use crate::password::{
-    LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, make_recovery,
-    protect_until, relist, set_password,
+    LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, key_settings, make_recovery,
+    protect_until, relist, set_password, unhex,
 };
 use crate::store::{
     StoredFile, is_scratch_folder, listed_sum, one_form_each, plain_path, plain_size,
@@ -214,6 +214,8 @@ pub fn save_archive(
         .map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let mut zip = zip::ZipWriter::new(BufWriter::new(file));
     let mut sums = String::new();
+    // What each file holds, by its name in the archive, for the marker's check.
+    let mut contents = BTreeMap::new();
     let (mut total, mut changed) = (0, 0);
     for (n, f) in list.iter().enumerate() {
         if stop() {
@@ -244,6 +246,7 @@ pub fn save_archive(
         }
         added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
+        contents.insert(name.to_string(), sum.clone());
         if let Some(old) = listed.get(rel(root, f).as_str()) {
             // A plain file that rotted since its backup keeps its old sum, so the damage
             // still shows. A sealed file that opened is whole since it was sealed (its seal
@@ -265,14 +268,13 @@ pub fn save_archive(
     if let Some(pw) = password {
         opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
     }
-    let mark = serde_json::json!({
-        "version": 1,
-        "scope": lock.as_ref().map(|l| match l.scope {
-            Scope::Data => "data",
-            Scope::All => "all",
-        }),
-    });
-    for (name, text) in [(CHECKSUMS, sums), (MARK, mark.to_string())] {
+    contents.insert(
+        CHECKSUMS.to_string(),
+        hex(&<sha2::Sha256 as sha2::Digest>::digest(sums.as_bytes())),
+    );
+    let scope = lock.as_ref().map(|l| l.scope);
+    let mark = make_mark(scope, password, &contents)?;
+    for (name, text) in [(CHECKSUMS, sums), (MARK, mark)] {
         zip.start_file(name, opts)
             .and_then(|()| zip.write_all(text.as_bytes()).map_err(Into::into))
             .map_err(|e| format!("Cannot add {name}: {e}"))?;
@@ -310,6 +312,104 @@ pub fn save_archive(
         " Anyone with the file can open it."
     };
     Ok(said)
+}
+
+/// The scope as the marker writes it.
+fn scope_word(scope: Option<Scope>) -> &'static str {
+    match scope {
+        None => "none",
+        Some(Scope::Data) => "data",
+        Some(Scope::All) => "all",
+    }
+}
+
+/// What the marker's check covers: the scope, and every file's name and SHA-256 in the archive.
+fn checked_text(scope: Option<Scope>, contents: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut text = format!(
+        "phone-backup archive mark v2\nscope={}\n",
+        scope_word(scope)
+    );
+    for (name, sum) in contents {
+        text += &format!("{sum}  {name}\n");
+    }
+    text.into_bytes()
+}
+
+/// The archive's marker: what the backup's password protected, and, in a zip with a password,
+/// a check made from that password over the scope and every file the archive holds. Zip names
+/// are not encrypted, so without the check anyone could put in the marker of another archive
+/// with the same password, and the backup would come back less protected.
+fn make_mark(
+    scope: Option<Scope>,
+    password: Option<&str>,
+    contents: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut mark = serde_json::json!({
+        "version": 2,
+        "scope": scope.map(|s| scope_word(Some(s))),
+    });
+    if let Some(pw) = password {
+        let salt: [u8; 16] = crypt::random();
+        let (m, t, p) = key_settings();
+        let key = crypt::from_password(pw, &salt, m, t, p)?;
+        mark["salt"] = hex(&salt).into();
+        mark["m"] = m.into();
+        mark["t"] = t.into();
+        mark["p"] = p.into();
+        mark["check"] = hex(&crypt::sign(&key, &checked_text(scope, contents))).into();
+    }
+    Ok(mark.to_string())
+}
+
+/// How far an archive's marker can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marked {
+    /// Its check matches the password and what the archive holds, or the zip has no password
+    /// to check it with.
+    Trusted,
+    /// No marker at all.
+    Missing,
+    /// Saved by a version that wrote no check.
+    Unchecked,
+    /// A check that does not match: changed, or from another archive.
+    Wrong,
+}
+
+/// Whether `mark`'s check matches `password` and `contents`, what the unpacked archive holds.
+fn check_mark(
+    mark: Option<&serde_json::Value>,
+    password: &str,
+    contents: &BTreeMap<String, String>,
+) -> Marked {
+    let Some(mark) = mark else {
+        return Marked::Missing;
+    };
+    let Some(check) = mark["check"].as_str() else {
+        return Marked::Unchecked;
+    };
+    let scope = match &mark["scope"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s == "data" => Some(Scope::Data),
+        serde_json::Value::String(s) if s == "all" => Some(Scope::All),
+        _ => return Marked::Wrong,
+    };
+    let num = |k: &str| mark[k].as_u64().and_then(|n| u32::try_from(n).ok());
+    let (Some(salt), Some(check), Some(m), Some(t), Some(p)) = (
+        mark["salt"].as_str().and_then(unhex),
+        unhex(check),
+        num("m"),
+        num("t"),
+        num("p"),
+    ) else {
+        return Marked::Wrong;
+    };
+    if !crypt::sane_settings(m, t, p, salt.len()) {
+        return Marked::Wrong;
+    }
+    match crypt::from_password(password, &salt, m, t, p) {
+        Ok(key) if crypt::signed(&key, &checked_text(scope, contents), &check) => Marked::Trusted,
+        _ => Marked::Wrong,
+    }
 }
 
 /// True when the zip file holds files with a password.
@@ -382,11 +482,18 @@ pub fn open_archive(
     let staging = reserve_unpack_folder(dest)
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
     let made = unpack(&mut a, &survey, &staging, pw, say, stop)
-        .and_then(|(n, fresh, mark)| Ok((n, list_unpacked(&staging, fresh)?, mark)))
-        .and_then(|(n, (mismatched, missing), mark)| {
+        .and_then(|(n, fresh, mark)| {
+            let contents = fresh
+                .iter()
+                .map(|(at, sum)| (rel(&staging, at), sum.clone()))
+                .collect();
+            Ok((n, list_unpacked(&staging, fresh)?, mark, contents))
+        })
+        .and_then(|(n, (mismatched, missing), mark, contents)| {
             let sealed = seal_again(
                 &staging,
                 mark.as_ref(),
+                &contents,
                 survey.encrypted,
                 password,
                 say,
@@ -425,11 +532,14 @@ pub fn open_archive(
             if missing == 1 { "it" } else { "them" }
         );
     }
-    let recovery = sealed.and_then(|(made, assumed)| {
+    let recovery = sealed.and_then(|(made, marked)| {
         let key = password_note(made, &mut said);
-        if assumed {
-            said += " Its password settings were missing from the archive, so every file was protected. If you did not change the archive, someone else may have.";
-        }
+        said += match marked {
+            Marked::Trusted => "",
+            Marked::Missing => " Its password settings were missing from the archive, so every file was protected. If you did not change the archive, someone else may have.",
+            Marked::Unchecked => " The archive was saved by an older version of Phone Backup, so how much its password protected could not be checked, and every file was protected.",
+            Marked::Wrong => " Its password settings do not match the archive, so every file was protected. If you did not change the archive, someone else may have.",
+        };
         key
     });
     Ok(Opened {
@@ -458,29 +568,43 @@ fn password_note(made: Recovery, said: &mut String) -> Option<Zeroizing<String>>
 }
 
 /// Gives the unpacked backup in `staging` the archive's password again and seals what it
-/// protected, when the backup it came from had one (its `mark` says how much). Some with its
-/// recovery key, and true when the mark did not say and everything was protected; None when it
-/// had no password.
+/// protected, when the backup it came from had one (its `mark` says how much, and its check
+/// over `contents`, what was unpacked, says the mark belongs to this archive). Some with its
+/// recovery key and how far the mark was trusted; None when it had no password.
 fn seal_again(
     staging: &Path,
     mark: Option<&serde_json::Value>,
+    contents: &BTreeMap<String, String>,
     encrypted: bool,
     password: Option<&str>,
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
-) -> Result<Option<(Recovery, bool)>, String> {
-    let (scope, assumed) = match mark.map(|m| &m["scope"]) {
-        Some(serde_json::Value::String(s)) if s == "data" => (Scope::Data, false),
-        Some(serde_json::Value::String(s)) if s == "all" => (Scope::All, false),
-        // Saved from a backup with no password, perhaps into a zip with one.
-        Some(serde_json::Value::Null) => return Ok(None),
-        // A password zip whose mark is gone or does not say: anyone can take the mark out of a
-        // zip without its password. Leaving the backup open would undo its password quietly.
-        _ if encrypted => (Scope::All, true),
-        _ => return Ok(None),
-    };
+) -> Result<Option<(Recovery, Marked)>, String> {
     let Some(pw) = password.filter(|p| !p.is_empty()) else {
         return Ok(None);
+    };
+    let said = match mark.map(|m| &m["scope"]) {
+        Some(serde_json::Value::String(s)) if s == "data" => Some(Scope::Data),
+        Some(serde_json::Value::String(s)) if s == "all" => Some(Scope::All),
+        _ => None,
+    };
+    let (scope, marked) = if encrypted {
+        match (check_mark(mark, pw, contents), said) {
+            (Marked::Trusted, Some(scope)) => (scope, Marked::Trusted),
+            // Saved from a backup with no password into a zip with one.
+            (Marked::Trusted, None) => return Ok(None),
+            // Anyone can take the mark out of a zip without its password, or put in the mark
+            // of another: leaving the backup open, or less protected, would undo its password
+            // quietly.
+            (marked, _) => (Scope::All, marked),
+        }
+    } else {
+        // A zip without a password has no password to check its mark with: the mark says how
+        // much the password typed protects.
+        match said {
+            Some(scope) => (scope, Marked::Trusted),
+            None => return Ok(None),
+        }
     };
     set_password(staging, pw, scope)?;
     let sealed = protect_until(
@@ -501,7 +625,7 @@ fn seal_again(
         return Err(STOPPED_OPEN.into());
     }
     sealed?;
-    Ok(Some((make_recovery(staging), assumed)))
+    Ok(Some((make_recovery(staging), marked)))
 }
 
 /// Removes unpacks that a crash or a power cut cut short in the backups folder `dest`: staging
@@ -1618,6 +1742,81 @@ mod tests {
         );
         forget(&opened.folder);
         forget(root);
+    }
+
+    /// `zip` again, with its entry `name` taken from the zip `from`, still encrypted.
+    fn with_entry_from(zip: &Path, from: &Path, name: &str) {
+        let copy = zip.with_extension("copy");
+        let (mut a, mut other) = (open_zip(zip).unwrap(), open_zip(from).unwrap());
+        let mut w = zip::ZipWriter::new(fs::File::create(&copy).unwrap());
+        for i in 0..a.len() {
+            let f = a.by_index_raw(i).unwrap();
+            if f.name().unwrap() != name {
+                w.raw_copy_file(f).unwrap();
+            }
+        }
+        w.raw_copy_file(other.by_name_raw(name.as_bytes()).unwrap())
+            .unwrap();
+        w.finish().unwrap();
+        drop((a, other));
+        fs::rename(&copy, zip).unwrap();
+    }
+
+    #[test]
+    fn a_marker_from_another_archive_with_the_same_password_does_not_open_it_unprotected() {
+        let (plain, locked, out) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let (plain, locked, out) = (plain.path(), locked.path(), out.path());
+        backup(plain);
+        backup(locked);
+        fs::write(plain.join("files/DCIM/b.jpg"), "another photo").unwrap();
+        set_password(locked, "backup pw", Scope::All).unwrap();
+        protect(locked, &|_| {}).unwrap();
+        let (open_zip_a, sealed_zip_b) = (out.join("A.zip"), out.join("B.zip"));
+        save_archive(plain, &open_zip_a, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        save_archive(locked, &sealed_zip_b, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        // The marker of A, which says "no password", put into B.
+        with_entry_from(&sealed_zip_b, &open_zip_a, MARK);
+
+        let opened = open_archive(&sealed_zip_b, out, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        let lock = lock_of(&opened.folder).unwrap().unwrap();
+        assert_eq!(lock.scope, Scope::All);
+        assert!(opened.folder.join("files/DCIM/a.jpg.pbenc").exists());
+        assert!(
+            opened.said.contains("do not match the archive"),
+            "{}",
+            opened.said
+        );
+        forget(&opened.folder);
+        forget(locked);
+    }
+
+    #[test]
+    fn an_archive_saved_by_an_older_version_comes_back_with_everything_protected() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Old.zip");
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .with_aes_encryption(zip::AesMode::Aes256, "pw");
+        for (name, text) in [
+            ("files/a.jpg", "photo"),
+            ("data/sms.txt", "Row: 0 body=hello\n"),
+            (MARK, r#"{"version":1,"scope":"data"}"#),
+        ] {
+            w.start_file(name, opts).unwrap();
+            w.write_all(text.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+
+        let opened = open_archive(&zip, out.path(), Some("pw"), &|_| {}, &|| false).unwrap();
+
+        assert_eq!(lock_of(&opened.folder).unwrap().unwrap().scope, Scope::All);
+        assert!(opened.said.contains("older version"), "{}", opened.said);
+        forget(&opened.folder);
     }
 
     #[test]

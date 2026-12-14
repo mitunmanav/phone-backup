@@ -263,7 +263,7 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     s.len()
         .is_multiple_of(2)
         .then(|| {
@@ -276,7 +276,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Argon2id settings for new passwords. Tests use tiny ones so they run fast.
-fn settings() -> (u32, u32, u32) {
+pub(crate) fn settings() -> (u32, u32, u32) {
     if cfg!(test) {
         (8, 1, 1)
     } else {
