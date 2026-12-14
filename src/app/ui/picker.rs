@@ -16,7 +16,10 @@ pub(crate) struct Picker {
     pub(crate) note: Option<String>,
     /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
-    pub(crate) chosen: HashSet<PathBuf>,
+    pub(crate) chosen: Ticked,
+    /// How many ticked files have each of `FLAGS`, and the count of tick changes and of flags
+    /// it was worked out at.
+    pub(crate) flagged: Option<((u64, usize), [usize; 4])>,
     /// None: not a picture this app can show.
     pub(crate) thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// The rows last asked for, so the worker hears only of changes.
@@ -51,6 +54,74 @@ pub(crate) struct Picker {
     pub(crate) paint: Option<bool>,
     /// The order the files are shown in.
     pub(crate) sort: Sort,
+}
+
+/// The files ticked in the picker. Every change is counted, so what is worked out from the
+/// ticks is worked out again only after one.
+#[derive(Default)]
+pub(crate) struct Ticked {
+    set: HashSet<PathBuf>,
+    changes: u64,
+}
+
+impl std::ops::Deref for Ticked {
+    type Target = HashSet<PathBuf>;
+    fn deref(&self) -> &HashSet<PathBuf> {
+        &self.set
+    }
+}
+
+impl From<HashSet<PathBuf>> for Ticked {
+    fn from(set: HashSet<PathBuf>) -> Self {
+        Self { set, changes: 0 }
+    }
+}
+
+impl Ticked {
+    pub(crate) fn insert(&mut self, path: PathBuf) {
+        self.changes += u64::from(self.set.insert(path));
+    }
+
+    pub(crate) fn remove(&mut self, path: &Path) {
+        self.changes += u64::from(self.set.remove(path));
+    }
+
+    pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            self.insert(path);
+        }
+    }
+
+    /// Ticks exactly `set`.
+    pub(crate) fn replace(&mut self, set: HashSet<PathBuf>) {
+        self.set = set;
+        self.changes += 1;
+    }
+
+    pub(crate) fn into_set(self) -> HashSet<PathBuf> {
+        self.set
+    }
+}
+
+/// How many ticked files of `list` have each of `FLAGS`. Worked out again only when the ticks
+/// or the flags change, not on every frame: a list can hold 100,000 files.
+fn flag_counts(p: &mut Picker, list: &[(PathBuf, u64, i64)]) -> [usize; 4] {
+    let now = (p.chosen.changes, p.flags.len());
+    if let Some((at, counts)) = p.flagged
+        && at == now
+    {
+        return counts;
+    }
+    let mut counts = [0; 4];
+    for ((path, ..), f) in list.iter().zip(&p.flags) {
+        if p.chosen.contains(path) {
+            for (n, (bit, _)) in FLAGS.iter().enumerate() {
+                counts[n] += usize::from(f & bit != 0);
+            }
+        }
+    }
+    p.flagged = Some((now, counts));
+    counts
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -269,7 +340,7 @@ enum Act {
 /// Ticks (or with `on` false, unticks) the files from place `from` to place `to` of `rows`,
 /// either way round.
 fn tick_range(
-    chosen: &mut HashSet<PathBuf>,
+    chosen: &mut Ticked,
     rows: &[usize],
     list: &[(PathBuf, u64, i64)],
     (from, to): (usize, usize),
@@ -839,7 +910,8 @@ impl App {
             files: None,
             note: None,
             flags: Vec::new(),
-            chosen: HashSet::new(),
+            chosen: Ticked::default(),
+            flagged: None,
             thumbs: HashMap::new(),
             asked: Vec::new(),
             ask,
@@ -873,7 +945,7 @@ impl App {
         // A path on the phone and on its SD card is one choice, as `Pick::wants` sees it.
         list.sort();
         list.dedup_by(|a, b| a.0 == b.0);
-        let chosen = list
+        let chosen: HashSet<PathBuf> = list
             .iter()
             .map(|(f, ..)| f)
             .filter(|f| {
@@ -889,7 +961,8 @@ impl App {
             folder: PathBuf::new(),
             note: None,
             flags: Vec::new(),
-            chosen,
+            chosen: chosen.into(),
+            flagged: None,
             thumbs: HashMap::new(),
             asked: Vec::new(),
             ask,
@@ -925,7 +998,7 @@ impl App {
                         l.files
                     });
                     if let Ok(list) = &list {
-                        p.chosen = match (&self.only, &self.free_pick) {
+                        p.chosen.replace(match (&self.only, &self.free_pick) {
                             // Nothing is chosen for deleting until the user ticks it.
                             (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
                                 chosen.clone()
@@ -935,7 +1008,7 @@ impl App {
                                 (**chosen).clone()
                             }
                             _ => list.iter().map(|(f, ..)| f.clone()).collect(),
-                        };
+                        });
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs() as i64);
@@ -1039,20 +1112,12 @@ impl App {
                         if let Some(note) = &p.note {
                             ui.add(egui::Label::new(RichText::new(note).color(t.error)).wrap());
                         }
-                        // Files that may not be worth restoring, one button per reason.
+                        // Files that may not be worth restoring, one button per reason. Only
+                        // ticked ones: once unticked, the button goes away.
                         let flagged: Vec<_> = FLAGS
                             .iter()
-                            .map(|&(bit, word)| {
-                                // Only ticked ones: once unticked, the button goes away.
-                                let n = list
-                                    .iter()
-                                    .zip(&p.flags)
-                                    .filter(|((path, ..), f)| {
-                                        *f & bit != 0 && p.chosen.contains(path)
-                                    })
-                                    .count();
-                                (bit, word, n)
-                            })
+                            .zip(flag_counts(p, list))
+                            .map(|(&(bit, word), n)| (bit, word, n))
                             .filter(|f| f.2 > 0)
                             .collect();
                         if !flagged.is_empty() {
@@ -1153,7 +1218,7 @@ impl App {
             && let Some(Ok(list)) = p.files
         {
             if p.delete {
-                self.free_pick = Some((p.folder, p.chosen));
+                self.free_pick = Some((p.folder, p.chosen.into_set()));
                 return;
             }
             // All or none ticked: the backup goes by type, folder and size again.
@@ -1168,8 +1233,8 @@ impl App {
                 };
                 return;
             }
-            self.only =
-                (p.chosen.len() < list.len()).then(|| (p.folder, Arc::new(p.chosen), list.len()));
+            self.only = (p.chosen.len() < list.len())
+                .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
         }
     }
 
@@ -1452,7 +1517,8 @@ mod tests {
             folder: PathBuf::new(),
             note: None,
             flags: vec![0; list.len()],
-            chosen: HashSet::new(),
+            chosen: Ticked::default(),
+            flagged: None,
             thumbs: HashMap::new(),
             asked: Vec::new(),
             ask,
@@ -1472,6 +1538,31 @@ mod tests {
             sort: Sort::Name,
             files: Some(Ok(list)),
         }
+    }
+
+    #[test]
+    fn flagged_files_are_counted_again_only_after_a_tick_changes() {
+        let list: Vec<_> = ["big.mp4", "copy.jpg", "old.jpg", "empty.txt"]
+            .map(|name| (PathBuf::from(name), 1, 0))
+            .into();
+        let mut p = picker_of(list.clone());
+        p.flags = vec![1, 2 | 4, 4, 8];
+        p.chosen.replace(list.iter().map(|f| f.0.clone()).collect());
+
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 2, 1]);
+        // Nothing changed: the counts are the ones kept, not worked out again.
+        p.flagged = Some((p.flagged.unwrap().0, [9; 4]));
+        assert_eq!(flag_counts(&mut p, &list), [9; 4]);
+
+        p.chosen.remove(Path::new("old.jpg"));
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 1, 1]);
+        // Ticking what is already ticked changes nothing.
+        let kept = p.flagged;
+        p.chosen.insert(PathBuf::from("big.mp4"));
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 1, 1]);
+        assert_eq!(p.flagged, kept);
+        p.chosen.replace(HashSet::new());
+        assert_eq!(flag_counts(&mut p, &list), [0; 4]);
     }
 
     #[test]
@@ -1652,7 +1743,7 @@ mod tests {
             v.sort();
             v
         };
-        let mut chosen = HashSet::new();
+        let mut chosen = Ticked::default();
 
         tick_range(&mut chosen, &rows, &list, (1, 3), true);
         assert_eq!(names(&chosen), ["2.jpg", "4.jpg", "5.jpg"]);
