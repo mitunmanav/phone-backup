@@ -459,8 +459,10 @@ impl App {
                 _ => {}
             }
         }
+        // Worked out once a frame, for the list and its buttons.
+        let mut ticked = DupesTicked::default();
         if k.id == "dupes" {
-            self.dupes_list(ui, t, folder.as_deref(), running);
+            ticked = self.dupes_list(ui, t, folder.as_deref(), running);
         }
         ui.add_space(12.0);
 
@@ -488,7 +490,7 @@ impl App {
                         });
                     }
                 }
-                "dupes" => self.dupes_buttons(ui, t, folder.clone(), can),
+                "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
                 "zip" => {
                     if primary(ui, t, "Save as .zip…", can)
                         && let Some(f) = folder.clone()
@@ -609,11 +611,19 @@ impl App {
         });
     }
 
-    /// The copies found, with a tick on each one to delete.
-    fn dupes_list(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<&Path>, running: bool) {
+    /// The copies found, with a tick on each one to delete. What the ticks come to, as they
+    /// stand after this frame.
+    fn dupes_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        folder: Option<&Path>,
+        running: bool,
+    ) -> DupesTicked {
         let Some((groups, rows, unread)) = &self.dupes else {
-            return;
+            return DupesTicked::default();
         };
+        let mut sum = dupes_ticked(groups, &self.ticked);
         let wrapped = |ui: &mut egui::Ui, text: RichText| {
             ui.add(egui::Label::new(text).wrap());
         };
@@ -622,13 +632,8 @@ impl App {
         }
         if groups.is_empty() {
             wrapped(ui, txt("No duplicates found", 18.0, 600.0, t.accent));
-            return;
+            return sum;
         }
-        let (n, bytes) = groups
-            .iter()
-            .flatten()
-            .filter(|(p, _)| self.ticked.contains(p))
-            .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s));
         wrapped(
             ui,
             txt(
@@ -643,8 +648,8 @@ impl App {
             txt(
                 &format!(
                     "{} ticked to delete ({}); one copy of each stays.",
-                    count(n),
-                    size(bytes)
+                    count(sum.n),
+                    size(sum.bytes)
                 ),
                 13.0,
                 400.0,
@@ -654,6 +659,7 @@ impl App {
         // Rows of 22 px with 4 px between; show_rows takes the height without the gap.
         const ROW: f32 = 26.0;
         let height = (rows.len() as f32 * ROW - 4.0).min(320.0);
+        let mut toggled = false;
         egui::ScrollArea::vertical()
             .id_salt("dupes")
             .max_height(height)
@@ -693,16 +699,17 @@ impl App {
                                 } else {
                                     self.ticked.remove(path);
                                 }
+                                toggled = true;
                             }
                         }
                     }
                 }
             });
+        if toggled {
+            sum = dupes_ticked(groups, &self.ticked);
+        }
         // Every copy of a file ticked would delete it from the backup altogether.
-        if groups
-            .iter()
-            .any(|g| g.iter().all(|(p, _)| self.ticked.contains(p)))
-        {
+        if sum.all_gone {
             wrapped(
                 ui,
                 txt(
@@ -713,6 +720,7 @@ impl App {
                 ),
             );
         }
+        sum
     }
 
     /// Each ticked copy with a copy of the same file that stays, checked again before delete.
@@ -729,20 +737,18 @@ impl App {
             .collect()
     }
 
-    fn dupes_buttons(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<PathBuf>, can: bool) {
+    fn dupes_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        folder: Option<PathBuf>,
+        can: bool,
+        ticked: DupesTicked,
+    ) {
         let any = self.dupes.as_ref().is_some_and(|d| !d.0.is_empty());
         let start = if any {
-            let all_gone = self.dupes.iter().any(|(groups, ..)| {
-                groups
-                    .iter()
-                    .any(|g| g.iter().all(|(p, _)| self.ticked.contains(p)))
-            });
-            if primary(
-                ui,
-                t,
-                "Delete ticked copies…",
-                can && !self.ticked.is_empty() && !all_gone,
-            ) && let Some(f) = &folder
+            if primary(ui, t, "Delete ticked copies…", can && ticked.may_delete())
+                && let Some(f) = &folder
             {
                 // The backup they were found in, whatever is chosen when the answer comes.
                 self.confirm = Some(Confirm::Copies(f.clone(), self.ticked_copies()));
@@ -958,6 +964,40 @@ impl App {
     }
 }
 
+/// What the ticks on the duplicate list come to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DupesTicked {
+    /// Copies ticked, and their bytes.
+    n: usize,
+    bytes: u64,
+    /// Every copy of some file is ticked, which would delete it from the backup altogether.
+    all_gone: bool,
+}
+
+impl DupesTicked {
+    fn may_delete(self) -> bool {
+        self.n > 0 && !self.all_gone
+    }
+}
+
+/// Goes through the groups once for all three answers.
+fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
+    let mut sum = DupesTicked::default();
+    for group in groups {
+        let mut all = !group.is_empty();
+        for (path, bytes) in group {
+            if ticked.contains(path) {
+                sum.n += 1;
+                sum.bytes = sum.bytes.saturating_add(*bytes);
+            } else {
+                all = false;
+            }
+        }
+        sum.all_gone |= all;
+    }
+    sum
+}
+
 /// A tool's message as its news, the first sentence without its full stop, and the rest,
 /// which explains.
 fn news(m: &str) -> (&str, &str) {
@@ -1098,6 +1138,25 @@ mod tests {
         fs::remove_dir(dir.path().join("jpg")).unwrap();
         assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
         assert!(app.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_ticked_copies_are_added_up_in_one_go() {
+        let groups: tools::Groups = vec![
+            vec![("a1".into(), 5), ("a2".into(), 5)],
+            vec![("b1".into(), 7), ("b2".into(), 7), ("b3".into(), 7)],
+        ];
+        let ticked = |names: &[&str]| names.iter().map(PathBuf::from).collect();
+
+        let some = dupes_ticked(&groups, &ticked(&["a2", "b2", "b3"]));
+        assert_eq!((some.n, some.bytes, some.all_gone), (3, 19, false));
+        assert!(some.may_delete());
+
+        let every_a = dupes_ticked(&groups, &ticked(&["a1", "a2", "b2"]));
+        assert_eq!((every_a.n, every_a.bytes, every_a.all_gone), (3, 17, true));
+        assert!(!every_a.may_delete());
+
+        assert!(!dupes_ticked(&groups, &ticked(&[])).may_delete());
     }
 
     #[test]
