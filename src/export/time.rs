@@ -82,7 +82,8 @@ fn civil(days: i64) -> Option<(i64, u16, u16)> {
 pub(crate) fn local(ms: i64) -> Option<Parts> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Time::{
-        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx,
+        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTime,
+        SystemTimeToTzSpecificLocalTimeEx,
     };
     // FILETIME counts 100 ns steps from 1601.
     let t = u64::try_from(ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?).ok()?;
@@ -99,14 +100,27 @@ pub(crate) fn local(ms: i64) -> Option<Parts> {
         // The zone with its rules for every year: an old time gets the daylight saving rules of
         // its own year, not this year's, which could put it an hour off.
         let mut zone = std::mem::zeroed();
-        GetDynamicTimeZoneInformation(&mut zone);
+        let answer = GetDynamicTimeZoneInformation(&mut zone);
         let mut s = utc;
-        if SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut s) == 0 {
+        let done = match zone_found(answer, &zone) {
+            Some(zone) => SystemTimeToTzSpecificLocalTimeEx(zone, &utc, &mut s),
+            // The zone could not be read: the current zone as Windows keeps it, not UTC.
+            None => SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s),
+        };
+        if done == 0 {
             return None;
         }
         s
     };
     Some([s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond]).filter(|p| p[0] <= 9999)
+}
+
+/// The zone `GetDynamicTimeZoneInformation` filled in, or None when it answered
+/// TIME_ZONE_ID_INVALID: the zone is then left all zeros, which reads every time as UTC.
+#[cfg(windows)]
+fn zone_found<T>(answer: u32, zone: &T) -> Option<&T> {
+    use windows_sys::Win32::System::Time::TIME_ZONE_ID_INVALID;
+    (answer != TIME_ZONE_ID_INVALID).then_some(zone)
 }
 
 /// A Unix time in ms in this computer's time zone: UTC off Windows, where the app does not run.
@@ -182,6 +196,18 @@ mod tests {
             let [uy, ..] = utc(ms).unwrap();
             assert!(y.abs_diff(uy) <= 1 && (1..=12).contains(&mo) && (1..=31).contains(&d));
             assert!(h < 24 && mi < 60);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_zone_windows_could_not_read_is_not_used() {
+        use windows_sys::Win32::System::Time::TIME_ZONE_ID_INVALID;
+        let zone = [0u8; 4];
+        assert_eq!(zone_found(TIME_ZONE_ID_INVALID, &zone), None);
+        // Unknown, standard time and daylight saving time: the zone was read.
+        for answer in [0, 1, 2] {
+            assert_eq!(zone_found(answer, &zone), Some(&zone));
         }
     }
 
