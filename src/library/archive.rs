@@ -16,9 +16,7 @@ use crate::password::{
     LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, key_settings, make_recovery,
     protect_until, relist, set_password, unhex,
 };
-use crate::store::{
-    StoredFile, is_scratch_folder, listed_sum, one_form_each, plain_path, plain_size,
-};
+use crate::store::{StoredFile, is_scratch_folder, one_form_each, plain_path, plain_size};
 use crate::words::{changed_since_backup, count, files, size, were};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -244,12 +242,12 @@ pub fn save_archive(
             .map_err(|e| format!("Cannot add {name}: {e}"))?;
         let mut w = Hashing::new(&mut zip);
         let added = StoredFile::at(f)
-            .open()
-            .and_then(|r| copy_until_stopped(r, &mut w, stop));
+            .open_listed()
+            .and_then(|(r, listed)| copy_until_stopped(r, &mut w, stop).map(|()| listed));
         if stop() {
             return Err(STOPPED_SAVE.into());
         }
-        added.map_err(|e| format!("Cannot add {name}: {e}"))?;
+        let listed_sum = added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
         contents.insert(name.to_string(), sum.clone());
         if let Some(old) = listed.get(rel(root, f).as_str()) {
@@ -257,8 +255,7 @@ pub fn save_archive(
             // still shows. A sealed file that opened is whole since it was sealed (its seal
             // is checked), and is listed by its sealed bytes; it is listed by any other sum
             // only when it had rotted before it was sealed, and then that old sum is kept too.
-            let damaged =
-                *old != listed_sum(f, &sum).map_err(|e| format!("Cannot read {name}: {e}"))?;
+            let damaged = *old != listed_sum.of(&sum);
             let kept = if damaged {
                 changed += 1;
                 old

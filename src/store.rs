@@ -10,6 +10,7 @@ use crate::password::{
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -151,6 +152,23 @@ impl StoredFile {
         })
     }
 
+    /// [`StoredFile::open`], with what `checksums.sha256` lists for the file, known once all of
+    /// it was read: a sealed file's sealed bytes are hashed on the way in, so they are not read
+    /// a second time for it.
+    pub fn open_listed(&self) -> io::Result<(Box<dyn Read + Send>, ListedSum)> {
+        let StoredFile::Sealed(at) = self else {
+            return Ok((self.open()?, ListedSum(None)));
+        };
+        let sum = Arc::new(Mutex::new(<sha2::Sha256 as sha2::Digest>::new()));
+        let tee = SharedTee {
+            r: fs::File::open(at)?,
+            sum: Arc::clone(&sum),
+        };
+        let r = BufReader::with_capacity(1 << 18, tee);
+        let opened = crypt::opener(&LEAVE, &key_near(at)?, r)?;
+        Ok((Box::new(opened), ListedSum(Some(sum))))
+    }
+
     /// SHA-256 of the file's own bytes. Read in chunks.
     pub fn hash(&self) -> io::Result<[u8; 32]> {
         match self {
@@ -252,13 +270,37 @@ pub fn own_sum(path: &Path, listed: Option<&str>) -> Option<String> {
     }
 }
 
-/// What `checksums.sha256` lists for the file at `path`, whose own bytes were just read with the
-/// SHA-256 `own` (hex): that same sum for a plain file; for a sealed one, the sum of its sealed
-/// bytes, read again.
-pub fn listed_sum(path: &Path, own: &str) -> io::Result<String> {
-    match StoredFile::at(path) {
-        StoredFile::Plain(_) => Ok(own.to_string()),
-        StoredFile::Sealed(at) => sha256_bytes(&at).map(|h| hex(&h)),
+/// What `checksums.sha256` lists for a file read through [`StoredFile::open_listed`].
+pub struct ListedSum(Option<Arc<Mutex<sha2::Sha256>>>);
+
+impl ListedSum {
+    /// The listed sum of the file, once all of it was read, given `own`, the SHA-256 (hex) of
+    /// its own bytes as they were read: that same sum for a plain file; for a sealed one, the
+    /// sum of its sealed bytes.
+    pub fn of(self, own: &str) -> String {
+        match self.0 {
+            None => own.to_string(),
+            Some(sum) => {
+                let sum = sum.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                hex(&sha2::Digest::finalize(sum))
+            }
+        }
+    }
+}
+
+/// A reader that hashes every byte it hands on into a sum it shares, so the sum can be read
+/// after the reader was handed to another one.
+struct SharedTee<R: Read> {
+    r: R,
+    sum: Arc<Mutex<sha2::Sha256>>,
+}
+
+impl<R: Read> Read for SharedTee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(buf)?;
+        let mut sum = self.sum.lock().unwrap_or_else(PoisonError::into_inner);
+        sha2::Digest::update(&mut *sum, buf.get(..n).unwrap_or_default());
+        Ok(n)
     }
 }
 
@@ -1075,9 +1117,28 @@ mod tests {
         assert_eq!(own_sum(&plain, Some("abc")).as_deref(), Some("abc"));
         assert_eq!(own_sum(&plain, None), None);
         assert_eq!(own_sum(&sealed, Some("abc")), Some(own.clone()));
-        assert_eq!(listed_sum(&plain, &own).unwrap(), own);
+        assert_eq!(listed_sum_read(&plain, &own), own);
         let stored = hex(&sum_of(&fs::read(&sealed).unwrap()));
-        assert_eq!(listed_sum(&sealed, &own).unwrap(), stored);
+        assert_eq!(listed_sum_read(&sealed, &own), stored);
+    }
+
+    /// Reads the file at `path` through [`StoredFile::open_listed`] and gives its listed sum.
+    fn listed_sum_read(path: &Path, own: &str) -> String {
+        let (mut r, sum) = StoredFile::at(path).open_listed().unwrap();
+        io::copy(&mut r, &mut io::sink()).unwrap();
+        sum.of(own)
+    }
+
+    #[test]
+    fn a_sealed_file_read_once_gives_the_sum_of_its_sealed_bytes() {
+        let root = Protected::new(Scope::All);
+        let plain: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i % 251) as u8).collect();
+        let (sealed, _out) = sealed_and_plain(&root, "files/b.mp4", &plain);
+        let (mut r, sum) = StoredFile::at(&sealed).open_listed().unwrap();
+        let mut read = Vec::new();
+        r.read_to_end(&mut read).unwrap();
+        assert_eq!(read, plain);
+        assert_eq!(sum.of("ignored"), hex(&sum_of(&fs::read(&sealed).unwrap())));
     }
 
     #[test]
