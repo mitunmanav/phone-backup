@@ -40,9 +40,10 @@ pub fn is_staging(name: &str) -> bool {
 /// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
 /// `.phone-backup-<pid>-<n>.part`, or the name versions up to 2.1 gave a whole-file write,
 /// `.phone-backup-write-<pid>-<n>.part`, so copies those versions left behind are still
-/// cleaned up. None for any other name.
+/// cleaned up. Letter case does not count, as for [`is_staging`]. None for any other name.
 fn staged_by(name: &str) -> Option<u32> {
-    let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let lower = name.to_ascii_lowercase();
+    let middle = lower.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
     let middle = middle.strip_prefix("write-").unwrap_or(middle);
     let (pid, n) = middle.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -520,6 +521,33 @@ mod tests {
         assert!(!at("files/DCIM/.phone-backup-999999-0.part").exists());
         assert!(kept.iter().all(|name| at(name).exists()));
         assert!(mine.path().exists());
+    }
+
+    #[test]
+    fn a_half_copy_named_in_capitals_is_removed_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join(".PHONE-BACKUP-999999-2.PART");
+        let mixed = dir.path().join(".Phone-Backup-Write-999999-3.Part");
+        fs::write(&upper, "x").unwrap();
+        fs::write(&mixed, "x").unwrap();
+
+        let left = remove_stale_staging(dir.path());
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!upper.exists());
+        assert!(!mixed.exists());
+    }
+
+    #[test]
+    fn a_staging_name_in_any_case_says_who_wrote_it() {
+        for name in [
+            ".phone-backup-12-0.part",
+            ".PHONE-BACKUP-12-0.PART",
+            ".Phone-Backup-Write-12-0.Part",
+        ] {
+            assert!(is_staging(name), "{name}");
+            assert_eq!(staged_by(name), Some(12), "{name}");
+        }
     }
 
     #[test]
