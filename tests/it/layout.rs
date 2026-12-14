@@ -1126,6 +1126,21 @@ fn nothing_is_published_until_every_release_check_passed() {
     );
 }
 
+#[test]
+fn the_gradle_download_is_checked_against_its_checksum() {
+    // validateDistributionUrl only checks the address. Without the checksum, whatever that address
+    // serves builds the phone helper.
+    let wrapper = read("companion/gradle/wrapper/gradle-wrapper.properties");
+    let sum = wrapper
+        .lines()
+        .find_map(|l| l.strip_prefix("distributionSha256Sum="))
+        .unwrap_or_default();
+    assert!(
+        sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
+        "companion/gradle/wrapper/gradle-wrapper.properties needs `distributionSha256Sum=` with the sha256 that services.gradle.org gives for the distributionUrl's file."
+    );
+}
+
 /// The names in fuzz.yml's list of targets, `target: [a, b]`.
 fn fuzzed_weekly(text: &str) -> Vec<String> {
     text.lines()
