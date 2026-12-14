@@ -316,7 +316,7 @@ impl App {
                     let dir = self.scanned.clone();
                     self.scan(&dir);
                     if let Some(key) = o.recovery {
-                        self.offer_ask(Ask::Recovery(o.folder, key.into(), false));
+                        self.offer_ask(Ask::Recovery(o.folder, key, false));
                     }
                 }
             }

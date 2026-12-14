@@ -1060,7 +1060,11 @@ mod tests {
         let data = key(root).unwrap();
         let text = make_recovery(root).unwrap();
         assert!(has_recovery(root));
-        assert!(!fs::read_to_string(root.join(LOCK)).unwrap().contains(&text));
+        assert!(
+            !fs::read_to_string(root.join(LOCK))
+                .unwrap()
+                .contains(text.as_str())
+        );
         change_password(root, "new password").unwrap();
         forget(root);
 
@@ -1106,7 +1110,7 @@ mod tests {
             assert_eq!(recovery_bytes(&text).as_deref(), Some(&bytes));
         }
         assert_eq!(
-            recovery_text(&[0; 20]),
+            *recovery_text(&[0; 20]),
             "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA"
         );
     }
@@ -1114,7 +1118,7 @@ mod tests {
     #[test]
     fn a_recovery_key_with_a_letter_too_many_or_too_few_is_refused() {
         let text = recovery_text(&[7; 20]);
-        assert!(recovery_bytes(&format!("{text}A")).is_none());
+        assert!(recovery_bytes(&format!("{}A", *text)).is_none());
         assert!(recovery_bytes(&text[..text.len() - 1]).is_none());
     }
 

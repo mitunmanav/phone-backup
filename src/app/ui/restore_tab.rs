@@ -1459,7 +1459,7 @@ impl App {
                             Ok(key) => {
                                 app.protect(path.clone(), false);
                                 app.show_ask(match key {
-                                    Ok(key) => Ask::Recovery(path, key.into(), false),
+                                    Ok(key) => Ask::Recovery(path, key, false),
                                     Err(e) => no_recovery_key(&e),
                                 });
                             }
@@ -1544,7 +1544,7 @@ impl App {
                             app.ask = None;
                         }
                         match r.and_then(|r| r) {
-                            Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
+                            Ok(key) => app.offer_ask(Ask::Recovery(path, key, false)),
                             Err(e) => {
                                 app.job = Job::Protect;
                                 app.tidy_msg = Some(Err(e));

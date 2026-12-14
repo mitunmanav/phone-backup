@@ -25,6 +25,7 @@ use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// Says what the archive was made from, so opening it can protect the backup again.
 const MARK: &str = "phone-backup-archive.json";
@@ -336,7 +337,7 @@ fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<BufReader<fs::File>>, Str
 pub struct Opened {
     pub folder: PathBuf,
     pub said: String,
-    pub recovery: Option<String>,
+    pub recovery: Option<Zeroizing<String>>,
 }
 
 /// Unpacks a Phone Backup zip into a new folder in `dest`, named after the file. A backup that
@@ -439,11 +440,11 @@ pub fn open_archive(
 }
 
 /// A new recovery key, or why none could be made.
-type Recovery = Result<String, String>;
+type Recovery = Result<Zeroizing<String>, String>;
 
 /// Adds to `said` that the opened backup has the archive's password, and that no recovery key
 /// was made when making it failed. Returns the key when it was made.
-fn password_note(made: Recovery, said: &mut String) -> Option<String> {
+fn password_note(made: Recovery, said: &mut String) -> Option<Zeroizing<String>> {
     *said += " It has the archive's password, as the backup it came from had one.";
     match made {
         Ok(key) => Some(key),
@@ -1545,7 +1546,9 @@ mod tests {
 
         let mut said = String::new();
         assert_eq!(
-            password_note(Ok("key".into()), &mut said).as_deref(),
+            password_note(Ok(Zeroizing::new("key".into())), &mut said)
+                .as_deref()
+                .map(String::as_str),
             Some("key")
         );
         assert!(!said.contains("No recovery key"), "{said}");
