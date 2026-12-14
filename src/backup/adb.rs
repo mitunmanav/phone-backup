@@ -72,8 +72,9 @@ fn under<'a>(path: &'a str, remote_root: &str) -> Option<&'a str> {
 
 /// Lists every installed app's installer files as `size mtime package path`, then the end line.
 /// A failed package list says so, as an empty one would also mean "no apps". An app whose
-/// installers could not all be listed is named after `APP_FAILED`.
-const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do paths=$(pm path $p) || { echo __pb_app_failed $p; continue; }; for a in $(echo "$paths" | cut -d: -f2); do stat -c "%s %Y $p %n" $a || echo __pb_app_failed $p; done; done; echo __pb_end=0"#;
+/// installers could not all be listed is named after `APP_FAILED`. Installer paths are read a
+/// line at a time and quoted, so one with a space stays whole.
+const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do paths=$(pm path "$p") || { echo __pb_app_failed $p; continue; }; echo "$paths" | while IFS= read -r l; do a=${l#package:}; [ -n "$a" ] || continue; stat -c "%s %Y $p %n" "$a" || echo __pb_app_failed $p; done; done; echo __pb_end=0"#;
 
 /// The start of the line `APPS` prints for an app whose `pm path` or `stat` failed.
 const APP_FAILED: &str = "__pb_app_failed ";
@@ -1435,6 +1436,48 @@ mod tests {
         assert_eq!(
             parse_apps("__pb_end=0\n"),
             Some((Vec::new(), BTreeSet::new()))
+        );
+    }
+
+    /// Runs `APPS` on this computer's shell, with a stand-in for the phone's `pm` that names an
+    /// app whose installers sit in a folder with a space in its name.
+    #[cfg(unix)]
+    #[test]
+    fn an_installer_whose_path_has_a_space_is_listed_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("my apps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(apps.join("base.apk"), "four").unwrap();
+        fs::write(apps.join("split a.apk"), "").unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let apps = apps.to_str().unwrap();
+        let pm = format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\"list packages\") echo package:com.x ;;\n\"path com.x\") printf 'package:%s\\npackage:%s\\n' '{apps}/base.apk' '{apps}/split a.apk' ;;\n*) exit 1 ;;\nesac\n"
+        );
+        fs::write(bin.join("pm"), pm).unwrap();
+        fs::set_permissions(bin.join("pm"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(APPS)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let (listed, failed) = parse_apps(&String::from_utf8_lossy(&out.stdout)).unwrap();
+
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut listed: Vec<(u64, String, String)> =
+            listed.into_iter().map(|(s, _, p, a)| (s, p, a)).collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                (0, "com.x".into(), format!("{apps}/split a.apk")),
+                (4, "com.x".into(), format!("{apps}/base.apk")),
+            ]
         );
     }
 
