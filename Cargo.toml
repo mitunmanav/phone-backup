@@ -30,6 +30,10 @@ sha2 = "0.11"
 serde_json = "1"
 qrcodegen = "1.8.0"
 zune-heic = "0.5"
+# Time zone rules for the calendar export, so a repeating meeting keeps its hour after a clock
+# change. chrono-tz is written against chrono's types, so both are named.
+chrono = { version = "0.4", default-features = false }
+chrono-tz = "0.10"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 getrandom = "0.4"
