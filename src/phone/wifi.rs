@@ -8,9 +8,13 @@ use std::time::Duration;
 /// Runs `adb pair` or `adb connect` and returns what adb said. A phone that stops answering
 /// mid-pairing gives up after half a minute, so the window is never stuck waiting.
 pub fn wifi(args: &[&str]) -> Result<String, String> {
+    // Checked before adb runs, so the answer is the same whether adb is there or not.
+    let Some(op) = args.first() else {
+        return Err("Say whether to pair or to connect.".into());
+    };
     match logged_for(adb().args(args), Duration::from_secs(30)) {
         Ok(o) => wifi_result(
-            args[0],
+            op,
             &format!(
                 "{}{}",
                 String::from_utf8_lossy(&o.stdout),
@@ -162,6 +166,11 @@ mod tests {
         assert_eq!(start_error(false, &e), NO_ADB);
         let blocked = start_error(true, &e);
         assert!(blocked.contains("could not be started"), "{blocked}");
+    }
+
+    #[test]
+    fn asking_adb_for_nothing_is_an_error_not_a_crash() {
+        assert!(wifi(&[]).is_err());
     }
 
     #[test]
