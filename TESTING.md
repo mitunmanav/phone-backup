@@ -83,7 +83,7 @@ inputs are made changes.
 
 ## Fuzzing
 
-Thirteen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
+Sixteen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
 phone answers or what a backup holds. None may crash or hang, whatever comes in. CI builds them
 all on every push; the "Fuzz" workflow runs each for ten minutes every Monday, and by hand for
 as long as asked. They need Linux and nightly Rust to run; `cargo check --manifest-path
@@ -92,6 +92,9 @@ fuzz/Cargo.toml --bins` checks them on any computer.
 A run starts from the inputs earlier runs kept (the `fuzz-corpus-<target>` file of the last run,
 for 90 days) and from `fuzz/seeds/<target>/`, small real files for formats random input would
 hardly ever hit on. The archives there have the password `password`.
+
+`fuzz/Cargo.lock` keeps the versions of `Cargo.lock`, so the parsers are fuzzed as they ship. The
+layout check fails when the two differ and says how to bring them in step.
 
 To add a target: a `#[cfg(feature = "fuzzing")]` function beside the code it tries, a file in
 `fuzz/fuzz_targets/`, a `[[bin]]` in `fuzz/Cargo.toml` and its name in `fuzz.yml`. The layout

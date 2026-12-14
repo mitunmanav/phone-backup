@@ -92,6 +92,17 @@ fn from_item(item: &Value) -> Event {
     }
 }
 
+/// For the fuzz targets in fuzz/: any text read as calendar.txt, with a calendar.json after a
+/// NUL if there is one, and written as an ICS file.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_calendar(input: &str) {
+    let (text, json) = match input.split_once('\0') {
+        Some((text, json)) => (text, Some(json)),
+        None => (input, None),
+    };
+    let _ = ics(&events(text, json));
+}
+
 /// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
 /// without the "T" the standard asks for, so "M" after either is minutes.
 pub(crate) fn duration_ms(text: &str) -> Option<i64> {

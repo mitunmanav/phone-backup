@@ -24,6 +24,12 @@ pub use read::{Book, Said, Thread, book_as_of};
 pub use text::{Person, people, rows};
 
 pub(crate) use calendar::duration_ms;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use calendar::fuzz_calendar;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use photos::fuzz_heif;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
 pub(crate) use text::{EVENT_KEYS, mms_tables, number_key, records};

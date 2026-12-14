@@ -1185,6 +1185,62 @@ fn every_fuzz_target_is_built_on_every_push_and_run_weekly() {
     );
 }
 
+/// Each crate's versions in a Cargo.lock, by name.
+fn locked(text: &str) -> BTreeMap<&str, Vec<&str>> {
+    let mut out: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for pair in lines.windows(2) {
+        if let (Some(name), Some(version)) = (
+            pair[0].strip_prefix("name = \""),
+            pair[1].strip_prefix("version = \""),
+        ) {
+            let entry = out.entry(name.trim_end_matches('"')).or_default();
+            entry.push(version.trim_end_matches('"'));
+            entry.sort_unstable();
+        }
+    }
+    out
+}
+
+/// Crates both lock files hold at different versions, the app's own aside.
+fn lock_drift(app: &str, fuzz: &str) -> Vec<String> {
+    let (app, fuzz) = (locked(app), locked(fuzz));
+    app.iter()
+        .filter(|(name, _)| **name != "phone-backup")
+        .filter_map(|(name, versions)| {
+            let other = fuzz.get(name)?;
+            (other != versions).then(|| {
+                format!("{name}: {versions:?} in Cargo.lock, {other:?} in fuzz/Cargo.lock")
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn the_fuzz_targets_lock_the_same_crate_versions_as_the_app() {
+    // The fuzz targets try the parsers as they ship. A crate a version behind in fuzz/Cargo.lock
+    // is fuzzed as it no longer ships.
+    let drift = lock_drift(&read("Cargo.lock"), &read("fuzz/Cargo.lock"));
+    assert!(
+        drift.is_empty(),
+        "fuzz/Cargo.lock has other versions than Cargo.lock:\n{}\nCopy Cargo.lock over fuzz/Cargo.lock, run `cargo check --manifest-path fuzz/Cargo.toml --bins` and commit fuzz/Cargo.lock.",
+        drift.join("\n")
+    );
+}
+
+#[test]
+fn a_crate_locked_at_another_version_for_fuzzing_is_found() {
+    let app = "[[package]]\nname = \"phone-backup\"\nversion = \"2.1.1\"\n\n[[package]]\nname = \"zip\"\nversion = \"9.5.1\"\n\n[[package]]\nname = \"syn\"\nversion = \"1.0.109\"\n\n[[package]]\nname = \"syn\"\nversion = \"2.0.1\"\n";
+    let same = "[[package]]\nname = \"phone-backup\"\nversion = \"2.1.0\"\n\n[[package]]\nname = \"syn\"\nversion = \"2.0.1\"\n\n[[package]]\nname = \"syn\"\nversion = \"1.0.109\"\n\n[[package]]\nname = \"zip\"\nversion = \"9.5.1\"\n\n[[package]]\nname = \"libfuzzer-sys\"\nversion = \"0.4.13\"\n";
+    let behind = same.replace("9.5.1", "9.5.0");
+
+    assert!(lock_drift(app, same).is_empty());
+    assert_eq!(
+        lock_drift(app, &behind),
+        ["zip: [\"9.5.1\"] in Cargo.lock, [\"9.5.0\"] in fuzz/Cargo.lock"]
+    );
+}
+
 /// Coverage is there to read. Making it stop anything is the owner's choice.
 #[test]
 fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {

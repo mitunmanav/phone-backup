@@ -277,6 +277,23 @@ fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     unpanicked(|| decoded_to_jpg(data))?
 }
 
+/// For the fuzz targets in fuzz/: converts any bytes as a HEIC photo, and rewrites them as its
+/// Exif. Only pictures of a few million pixels are converted: one as big as the app takes needs
+/// most of a gigabyte, and what is tried here is the reading, not the size.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_heic(data: &[u8]) {
+    use zune_heic::zune_core::bytestream::ZCursor;
+    let pixels = unpanicked(|| {
+        let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+        d.decode_headers().ok()?;
+        d.width()?.checked_mul(d.height()?)
+    });
+    if matches!(pixels, Ok(Some(n)) if n <= 1 << 22) {
+        let _ = to_jpg_bytes(data);
+    }
+    let _ = upright(data.to_vec());
+}
+
 /// Runs `f`, with a panic as an error.
 fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))

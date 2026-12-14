@@ -414,6 +414,19 @@ fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
     text_at(exif.and_then(|e| find(e, 0x9003))).or_else(|| text_at(find(ifd0, 0x0132)))
 }
 
+/// For the fuzz targets in fuzz/: reads any bytes as the start of a photo, as sorting photos by
+/// month does: its Exif date, and for a HEIC the Exif item where the file says it is.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_heif(head: &[u8]) {
+    let _ = exif_month(head);
+    if let Some((at, len)) = heif_exif_at(head) {
+        let start = usize::try_from(at).unwrap_or(usize::MAX);
+        let len = usize::try_from(len.min(EXIF_ITEM_MAX)).unwrap_or(usize::MAX);
+        let item = head.get(start..).unwrap_or_default();
+        let _ = exif_month(heif_tiff(item.get(..len).unwrap_or(item)));
+    }
+}
+
 /// `sort_photos` for tests in other modules.
 #[cfg(test)]
 pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {

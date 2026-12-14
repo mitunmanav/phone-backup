@@ -109,3 +109,24 @@ path = "fuzz_targets/devices.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "heif"
+path = "fuzz_targets/heif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heic"
+path = "fuzz_targets/heic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calendar"
+path = "fuzz_targets/calendar.rs"
+test = false
+doc = false
+bench = false

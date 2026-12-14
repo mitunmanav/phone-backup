@@ -1,0 +1,2 @@
+Row: 0 title=Gym, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=Club; room 2, description=Bring a towel, rrule=FREQ=WEEKLY;BYDAY=MO
+Row: 1 title=Holiday, dtstart=1767312000000, dtend=1767398400000, allDay=1, eventLocation=NULL, description=NULL, rrule=NULL

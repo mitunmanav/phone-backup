@@ -25,12 +25,16 @@ updates:
         patterns: ["*"]
     open-pull-requests-limit: 5
 
-  # Monthly, to keep the number of update requests down: these do not ship in the app.
+  # Monthly, to keep the number of update requests down: these do not ship in the app. Only
+  # the fuzzing library itself: every crate the app shares keeps the version in Cargo.lock, which
+  # a layout check holds fuzz/Cargo.lock to.
   - package-ecosystem: cargo
     directory: "/fuzz"
     target-branch: "dev/2.1.1"
     schedule:
       interval: monthly
+    allow:
+      - dependency-name: "libfuzzer-sys"
     groups:
       fuzz-crates:
         patterns: ["*"]
