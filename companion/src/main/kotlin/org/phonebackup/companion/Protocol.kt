@@ -26,8 +26,8 @@ internal val EVENT_FIELDS = arrayOf(
     "eventTimezone", "eventEndTimezone", "rdate", "exrule", "exdate", "availability", "accessLevel",
 )
 
-/** The columns of a contact's detail row the helper writes; ids are Android's own. */
-private val CONTACT_COLUMN = Regex("data[0-9]{1,2}|mimetype|is_primary|is_super_primary")
+/** The columns of a contact's detail row the helper writes: Android has data1 to data15. Ids are Android's own. */
+private val CONTACT_COLUMN = Regex("data([1-9]|1[0-5])|mimetype|is_primary|is_super_primary")
 
 /**
  * What the protocol needs from the phone. [BridgeService] answers from Android; the JVM tests

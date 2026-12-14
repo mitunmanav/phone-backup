@@ -440,12 +440,14 @@ fn fields(item: &Value, keys: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
-/// A column of a contact's detail row the helper writes: `data1` to `data99`, `mimetype`,
-/// `is_primary` and `is_super_primary`.
+/// A column of a contact's detail row the helper writes: `data1` to `data15` (all Android has),
+/// `mimetype`, `is_primary` and `is_super_primary`.
 fn contact_column(key: &str) -> bool {
-    let data = key
-        .strip_prefix("data")
-        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+    let data = key.strip_prefix("data").is_some_and(|n| {
+        n.bytes().all(|b| b.is_ascii_digit())
+            && !n.starts_with('0')
+            && n.parse::<u8>().is_ok_and(|n| (1..=15).contains(&n))
+    });
     data || matches!(key, "mimetype" | "is_primary" | "is_super_primary")
 }
 

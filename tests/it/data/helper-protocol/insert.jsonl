@@ -22,7 +22,7 @@
 {"get": {"id": "list-calendar", "item": {"title": "Birthday", "dtstart": "1700006400000", "allDay": "1", "rrule": "FREQ=YEARLY", "duration": "P1D", "eventTimezone": "UTC", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
 {"get": {"id": "list-calendar", "item": {"title": "Trip", "dtstart": "1700000000000", "dtend": "1700093600000", "eventTimezone": "Asia/Kolkata", "hasAlarm": "0", "calendar_displayName": "Restored by Phone Backup"}}}
 {"get": {"id": "list-calendar", "end": true, "count": 6}}
-{"send": {"id": "insert-3", "op": "insert", "kind": "contacts", "items": [{"rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data_extra": "x", "is_primary": "1"}, {"mimetype": "vnd.android.cursor.item/phone_v2", "data1": "+15550100", "data2": "2", "raw_contact_id": "99"}, "skip"]}, {"name": "no rows"}]}}
+{"send": {"id": "insert-3", "op": "insert", "kind": "contacts", "items": [{"rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data_extra": "x", "data0": "x", "data16": "x", "data99": "x", "is_primary": "1"}, {"mimetype": "vnd.android.cursor.item/phone_v2", "data1": "+15550100", "data2": "2", "raw_contact_id": "99"}, "skip"]}, {"name": "no rows"}]}}
 {"get": {"id": "insert-3", "ok": true, "inserted": 1, "failed": 1}}
 {"send": {"id": "list-contacts", "op": "list", "kind": "contacts"}}
 {"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace", "mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "is_primary": "1"}}}
