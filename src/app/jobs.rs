@@ -631,7 +631,8 @@ impl Paced {
         let Msg::Progress { done, total, .. } = &m else {
             return self.held.take().into_iter().chain([m]).collect();
         };
-        let last = done >= total;
+        // A count with no total yet (0) is never the last.
+        let last = *total > 0 && done >= total;
         if !last && self.sent.is_some_and(|t| now < t + PROGRESS_GAP) {
             self.held = Some(m);
             return Vec::new();
@@ -702,6 +703,23 @@ mod tests {
         // The last count always goes, at once.
         assert_eq!(counts(&paced.pass(count(100), at(150))), [100]);
         assert!(paced.held.is_none());
+    }
+
+    #[test]
+    fn counts_with_no_total_yet_are_paced_too() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let folder = |done| Msg::Progress {
+            done,
+            total: 0,
+            now: String::new(),
+        };
+
+        assert_eq!(counts(&paced.pass(folder(1), at(0))), [1]);
+        assert!(counts(&paced.pass(folder(2), at(30))).is_empty());
+        assert!(counts(&paced.pass(folder(3), at(60))).is_empty());
+        assert_eq!(counts(&paced.pass(folder(4), at(110))), [4]);
     }
 
     #[test]
