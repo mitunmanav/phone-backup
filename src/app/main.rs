@@ -344,6 +344,8 @@ struct App {
     /// when it was asked or last read, and whether it is being read now; None after a backup
     /// changes that.
     free: Option<(PathBuf, Option<u64>, Instant, bool)>,
+    /// The number of the last free-space question; only its answer is taken.
+    free_asked: u64,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -709,6 +711,7 @@ impl App {
             stopped_at: None,
             tiles: None,
             free: None,
+            free_asked: 0,
             progress_from: Instant::now(),
             timed: false,
             paused_at: None,

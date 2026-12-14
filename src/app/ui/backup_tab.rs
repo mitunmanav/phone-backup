@@ -1000,21 +1000,27 @@ impl App {
             // The last reading stays shown for the same folder while it is read again.
             let old = self.free.take().filter(|f| f.0 == dest).and_then(|f| f.1);
             self.free = Some((dest.clone(), old, Instant::now(), true));
-            let asked = dest.clone();
+            self.free_asked += 1;
+            let n = self.free_asked;
             self.later(
-                move || disk::free_on(&asked),
-                move |app, r| {
-                    if let Some((d, free, at, asking)) = &mut app.free
-                        && *d == dest
-                    {
-                        *free = r.ok().flatten();
-                        *at = Instant::now();
-                        *asking = false;
-                    }
-                },
+                move || disk::free_on(&dest),
+                move |app, r| app.free_answer(n, r.ok().flatten()),
             );
         }
         self.free.as_ref().and_then(|f| f.1)
+    }
+
+    /// The answer to free-space question number `n`. Only the newest question's answer counts:
+    /// going from A to B and back to A asks about A twice, and the first answer may come last.
+    fn free_answer(&mut self, n: u64, room: Option<u64>) {
+        if n != self.free_asked {
+            return;
+        }
+        if let Some((_, free, at, asking)) = &mut self.free {
+            *free = room;
+            *at = Instant::now();
+            *asking = false;
+        }
     }
 
     /// The connected phone's apps size and the sizes for the current choices, once measured.
@@ -1429,6 +1435,29 @@ mod tests {
         app.free = Some((dest, Some(5), long_ago, false));
         assert_eq!(app.free_space(), Some(5));
         assert!(app.free.as_ref().is_some_and(|f| f.2 > long_ago && f.3));
+    }
+
+    #[test]
+    fn an_old_answer_about_the_same_folder_is_not_taken_for_the_newest() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let (a, b) = (PathBuf::from("A"), PathBuf::from("B"));
+        // A, then B, then A again: three questions, answered in any order.
+        for dest in [&a, &b, &a] {
+            app.dest = dest.clone();
+            app.free_space();
+        }
+
+        app.free_answer(1, Some(99));
+        assert_eq!(app.free.as_ref().map(|f| (f.1, f.3)), Some((None, true)));
+
+        app.free_answer(3, Some(7));
+        assert_eq!(
+            app.free.as_ref().map(|f| (f.1, f.3)),
+            Some((Some(7), false))
+        );
     }
 
     /// The window just after the backup `s` ended.
