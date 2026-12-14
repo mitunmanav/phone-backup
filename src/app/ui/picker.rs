@@ -773,6 +773,39 @@ fn grid(
     });
 }
 
+/// The picker's worker: lists the backup, then makes previews of the rows asked for until the
+/// picker closes. A listing that fails inside is sent as an error, and a picture that makes
+/// the decoder fail inside has no preview, so the dialog never waits forever.
+fn picker_worker(
+    listing: impl FnOnce() -> Result<restore::Listing, String>,
+    picture: impl Fn(&Path) -> Option<egui::ColorImage>,
+    asks: &mpsc::Receiver<Vec<PathBuf>>,
+    send: impl Fn(Found) -> bool,
+) {
+    if !send(Found::List(crate::jobs::caught(listing).and_then(|l| l))) {
+        return;
+    }
+    let mut todo = Vec::new();
+    loop {
+        // Only the rows in view now: rows scrolled past are never decoded.
+        while let Ok(rows) = asks.try_recv() {
+            todo = rows;
+        }
+        if todo.is_empty() {
+            match asks.recv() {
+                Ok(rows) => todo = rows,
+                Err(_) => return,
+            }
+            continue;
+        }
+        let path = todo.remove(0);
+        let img = crate::jobs::caught(|| picture(&path)).ok().flatten();
+        if !send(Found::Thumb(path, img)) {
+            return;
+        }
+    }
+}
+
 impl App {
     /// Opens the file picker; a worker lists the backup, then makes previews of the rows in view.
     pub(crate) fn open_picker(&mut self, ctx: &egui::Context, folder: PathBuf, delete: bool) {
@@ -781,35 +814,15 @@ impl App {
         let (ctx, dir) = (ctx.clone(), folder.clone());
         let version = self.version_of(&folder);
         thread::spawn(move || {
-            let send = |f: Found| {
-                ctx.request_repaint();
-                tx.send(f).is_ok()
-            };
-            if !send(Found::List(restore::backup_listing(
-                &dir,
-                version.as_deref(),
-            ))) {
-                return;
-            }
-            let mut todo = Vec::new();
-            loop {
-                // Only the rows in view now: rows scrolled past are never decoded.
-                while let Ok(rows) = asks.try_recv() {
-                    todo = rows;
-                }
-                if todo.is_empty() {
-                    match asks.recv() {
-                        Ok(rows) => todo = rows,
-                        Err(_) => return,
-                    }
-                    continue;
-                }
-                let path = todo.remove(0);
-                let img = tile_picture(&path).or_else(|| video_picture(&path));
-                if !send(Found::Thumb(path, img)) {
-                    return;
-                }
-            }
+            picker_worker(
+                || restore::backup_listing(&dir, version.as_deref()),
+                |path| tile_picture(path).or_else(|| video_picture(path)),
+                &asks,
+                |f| {
+                    ctx.request_repaint();
+                    tx.send(f).is_ok()
+                },
+            );
         });
         self.picker = Some(Picker {
             folder,
@@ -1396,6 +1409,52 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_that_fails_inside_arrives_as_an_error() {
+        let (ask, asks) = mpsc::channel();
+        drop(ask);
+        let got = std::cell::RefCell::new(Vec::new());
+
+        picker_worker(
+            || panic!("bad backup"),
+            |_| None,
+            &asks,
+            |f| {
+                got.borrow_mut().push(f);
+                true
+            },
+        );
+
+        let got = got.into_inner();
+        assert!(matches!(&got[..], [Found::List(Err(why))] if why.contains("bad backup")));
+    }
+
+    #[test]
+    fn a_picture_that_fails_inside_does_not_stop_the_next_previews() {
+        let (ask, asks) = mpsc::channel();
+        ask.send(vec![PathBuf::from("bad.jpg"), PathBuf::from("good.jpg")])
+            .unwrap();
+        drop(ask);
+        let got = std::cell::RefCell::new(Vec::new());
+
+        picker_worker(
+            || Err("empty".into()),
+            |path| {
+                assert_ne!(path, Path::new("bad.jpg"), "decoder broke");
+                Some(egui::ColorImage::new([1, 1], vec![egui::Color32::RED]))
+            },
+            &asks,
+            |f| {
+                got.borrow_mut().push(f);
+                true
+            },
+        );
+
+        let got = got.into_inner();
+        assert!(matches!(&got[1], Found::Thumb(p, None) if p == Path::new("bad.jpg")));
+        assert!(matches!(&got[2], Found::Thumb(p, Some(_)) if p == Path::new("good.jpg")));
+    }
 
     #[test]
     fn a_preview_copy_gets_a_name_windows_takes() {
