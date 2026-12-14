@@ -50,11 +50,16 @@ fn staged_by(name: &str) -> Option<u32> {
     (digits(pid) && digits(n)).then(|| pid.parse().ok())?
 }
 
+/// How long a copy of a process that still seems to run is left alone with nothing written to
+/// it. After a crash Windows may give the run's number to another program, which would
+/// otherwise keep the copy for as long as it runs.
+const STAGING_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Removes the copies other runs left half written under `root`: files named as [`Staged`]
-/// names them (or as older versions did), by another process that is no longer running, so it was killed or
-/// crashed. A copy of a process still running is left alone. Links are never followed, and
-/// other staging folders (a pull or an unpack under way) are left alone. Returns the files that
-/// could not be removed.
+/// names them (or as older versions did), by another process that is no longer running, so it
+/// was killed or crashed, or that nothing wrote to for [`STAGING_KEPT`]. A fresh copy of a
+/// process still running is left alone. Links are never followed, and other staging folders (a
+/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
     let me = std::process::id();
     let mut left = Vec::new();
@@ -62,13 +67,20 @@ pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
     while let Some(dir) = todo.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
+            let untouched = || {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
+            };
             // DirEntry::file_type does not follow links.
             match entry.file_type() {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
                 Ok(t)
                     if t.is_file()
-                        && staged_by(&name)
-                            .is_some_and(|pid| pid != me && !super::process_alive(pid))
+                        && staged_by(&name).is_some_and(|pid| {
+                            pid != me && (!super::process_alive(pid) || untouched())
+                        })
                         && fs::remove_file(entry.path()).is_err() =>
                 {
                     left.push(entry.path());
@@ -576,6 +588,38 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         assert!(live.iter().all(|name| at(name).exists()));
         assert!(!at(dead).exists());
+    }
+
+    #[test]
+    fn a_day_old_copy_goes_even_when_its_process_number_is_in_use_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // A running process that took the number of the one that crashed.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let old = at(&format!(".phone-backup-{}-0.part", other.id()));
+        let fresh = at(&format!(".phone-backup-{}-1.part", other.id()));
+        fs::write(&old, "x").unwrap();
+        fs::write(&fresh, "x").unwrap();
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+
+        let left = remove_stale_staging(dir.path());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!old.exists());
+        assert!(fresh.exists());
     }
 
     #[test]
