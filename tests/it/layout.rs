@@ -15,6 +15,10 @@ const NO_SCENARIO: [(&str, &str); 0] = [];
 /// Files in `tests/it/` that are not a feature's scenarios.
 const NOT_FEATURES: [&str; 3] = ["main", "common", "layout"];
 
+/// build.rs's check that the helper APK is whole, with its tests.
+#[path = "../../build/apk.rs"]
+mod build_apk;
+
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }

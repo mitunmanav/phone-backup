@@ -13,10 +13,14 @@
 
 use std::path::Path;
 
+#[path = "build/apk.rs"]
+mod apk;
+
 fn main() {
     // Not the APK itself: cargo counts a missing watched file as changed and would rebuild every time.
     println!("cargo::rerun-if-changed=companion");
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build/apk.rs");
     println!("cargo::rerun-if-env-changed=PB_REQUIRE_HELPER");
     let out = std::env::var("OUT_DIR").unwrap();
     let embedded = Path::new(&out).join("helper.apk");
@@ -28,7 +32,7 @@ fn main() {
         Err(e) => Some(format!("cannot be copied: {e}")),
         // An APK is a zip: one that is empty or cut short would fail only on the phone.
         Ok(_) => match std::fs::read(&embedded) {
-            Ok(bytes) if bytes.starts_with(b"PK\x03\x04") => None,
+            Ok(bytes) if apk::whole_apk(&bytes) => None,
             Ok(_) => Some("is not a whole APK".to_string()),
             Err(e) => Some(format!("cannot be read: {e}")),
         },
