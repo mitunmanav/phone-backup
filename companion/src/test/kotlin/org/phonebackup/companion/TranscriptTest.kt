@@ -53,6 +53,45 @@ class TranscriptTest {
         assertEquals(emptyList<JSONObject>(), said)
     }
 
+    @Test
+    fun aHelloSentALetterAtATimeIsClosedOnceItsTimeIsUp() {
+        var now = 0L
+        val said = mutableListOf<JSONObject>()
+        val protocol = Protocol(MemoryPhone(JSONObject()), "t", "p", clock = { now }) { message, _ -> said += message }
+        val slow = Trickle("{\"id\": 1, \"op\": \"hello\", \"token\": \"t\"}\n") { now += 1000 }
+
+        assertTrue(protocol.connection(slow))
+
+        assertEquals(emptyList<JSONObject>(), said)
+        assertTrue("read ${slow.sent} letters", slow.sent <= HELLO_MS / 1000 + 1)
+    }
+
+    @Test
+    fun aSlowHelloWithinItsTimeIsAnswered() {
+        var now = 0L
+        val said = mutableListOf<JSONObject>()
+        val phone = MemoryPhone(JSONObject().put("app", "0.1").put("sdk", 34).put("perms", JSONObject()))
+        val protocol = Protocol(phone, "t", "p", clock = { now }) { message, _ -> said += message }
+
+        protocol.connection(Trickle("{\"id\": 1, \"op\": \"hello\", \"token\": \"t\"}\n") { now += 100 })
+
+        assertEquals(true, said.single().optBoolean("ok"))
+    }
+
+    /** Sends `text` one letter a read, calling `each` after every letter, then ends. */
+    private class Trickle(private val text: String, private val each: () -> Unit) : Reader() {
+        var sent = 0
+
+        override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+            if (sent >= text.length) return -1
+            buffer[offset] = text[sent++]
+            each()
+            return 1
+        }
+
+        override fun close() {}
+    }
+
     private fun replay(file: File) {
         val lines = file.readLines().withIndex().filter { it.value.isNotBlank() }.map { (n, text) -> n + 1 to JSONObject(text) }
         val header = lines.firstOrNull()?.second?.optJSONObject("phone") ?: throw AssertionError("${file.name}: no phone first")

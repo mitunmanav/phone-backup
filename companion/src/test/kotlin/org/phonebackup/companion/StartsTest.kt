@@ -20,7 +20,8 @@ class StartsTest {
         val starts = Starts()
         starts.start("old", "p1")
         val stale = Connection()
-        starts.connected(stale)
+        starts.accepted(stale)
+        starts.greeted(stale)
 
         val then = starts.start("new", "p2")
 
@@ -28,7 +29,7 @@ class StartsTest {
         assertTrue(stale.closed)
         assertEquals("new", starts.token)
         assertEquals("p2", starts.proof)
-        assertTrue("listening goes on for the next PC", starts.ended(stale))
+        assertFalse(starts.busy)
     }
 
     @Test
@@ -36,14 +37,15 @@ class StartsTest {
         val starts = Starts()
         starts.start("t", "p")
         val connection = Connection()
-        starts.connected(connection)
+        starts.accepted(connection)
+        starts.greeted(connection)
 
         val then = starts.start(null, null)
 
         assertEquals(Starts.Then.SERVING, then)
         assertEquals("t", starts.token)
         assertFalse(connection.closed)
-        assertFalse(starts.ended(connection))
+        assertTrue(starts.busy)
     }
 
     @Test
@@ -56,9 +58,12 @@ class StartsTest {
         val starts = Starts()
         starts.start("t", "p")
         val connection = Connection()
-        starts.connected(connection)
+        starts.accepted(connection)
+        starts.greeted(connection)
 
-        assertFalse(starts.ended(connection))
+        starts.ended(connection)
+
+        assertFalse(starts.busy)
         assertFalse(starts.stoppedListening())
         assertEquals(Starts.Then.SERVE, starts.start("t2", "p2"))
     }
@@ -77,12 +82,64 @@ class StartsTest {
         val starts = Starts()
         starts.start("t", "p")
         val connection = Connection()
-        starts.connected(connection)
+        starts.accepted(connection)
+        starts.greeted(connection)
 
         starts.timeUp()
 
         assertTrue(connection.closed)
         assertEquals(Starts.Then.STOP, starts.start("t2", "p2"))
         assertFalse(starts.stoppedListening())
+    }
+
+    @Test
+    fun aConnectionThatProvesTheTokenReplacesTheOneServedBefore() {
+        val starts = Starts()
+        starts.start("t", "p")
+        val first = Connection()
+        val second = Connection()
+        starts.accepted(first)
+        starts.greeted(first)
+        starts.accepted(second)
+
+        starts.greeted(second)
+
+        assertTrue(first.closed)
+        assertFalse(second.closed)
+        assertTrue(starts.busy)
+    }
+
+    @Test
+    fun aConnectionThatSaysNothingDoesNotKeepTheListenerOn() {
+        val starts = Starts()
+        starts.start("t", "p")
+
+        starts.accepted(Connection())
+
+        assertFalse(starts.busy)
+    }
+
+    @Test
+    fun pastTheLimitTheOldestConnectionWaitingForHelloIsClosed() {
+        val starts = Starts()
+        starts.start("t", "p")
+        val connections = List(MAX_WAITING + 1) { Connection() }
+
+        connections.forEach(starts::accepted)
+
+        assertTrue(connections.first().closed)
+        assertTrue(connections.drop(1).none { it.closed })
+    }
+
+    @Test
+    fun aNewStartClosesConnectionsStillWaitingForHello() {
+        val starts = Starts()
+        starts.start("old", "p1")
+        val waiting = Connection()
+        starts.accepted(waiting)
+
+        starts.start("new", "p2")
+
+        assertTrue(waiting.closed)
     }
 }

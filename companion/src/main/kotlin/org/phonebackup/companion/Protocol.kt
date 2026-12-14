@@ -11,6 +11,8 @@ import org.json.JSONObject
 internal const val PROTO = 1
 /** A longer line ends the connection, so another app on the phone cannot exhaust memory. */
 internal const val MAX_LINE_CHARS = 64 * 1024
+/** How long a new connection has in all to say hello: the PC does at once. */
+internal const val HELLO_MS = 10 * 1000
 
 /** The fields of a text message the helper lists and adds. */
 internal val SMS_FIELDS = arrayOf("address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
@@ -58,22 +60,27 @@ private val INSERT_KINDS = setOf("contacts", "calllog", "calendar", "sms", "mms"
 /**
  * The helper's side of one connection (docs/android-design.md section 3): hello with the token
  * first, then one request a line until `bye`. `send` writes one answer line; its second
- * argument says whether to send it at once or let it wait in the buffer with the next.
+ * argument says whether to send it at once or let it wait in the buffer with the next. `clock`
+ * counts milliseconds from any fixed point, for the hello's time limit.
  */
 internal class Protocol(
     private val phone: Phone,
     private val token: String?,
     private val proof: String?,
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val send: (JSONObject, Boolean) -> Unit,
 ) {
     /**
      * Runs one connection from `reader`. Returns false once the PC says bye. `greeted` runs
-     * once hello is answered. A connection that drops, or says anything but a hello with the
-     * token first, is closed on its own; a failure to read after hello is thrown.
+     * once hello is answered. A connection that drops, says anything but a hello with the token
+     * first, or takes longer than [HELLO_MS] in all to say it, is closed on its own; a failure to
+     * read after hello is thrown.
      */
     fun connection(reader: Reader, greeted: () -> Unit = {}): Boolean {
+        // In all, not for each read: an app sending a letter now and then must not hold the helper.
+        val helloBy = clock() + HELLO_MS
         val line = try {
-            reader.readLimitedLine()
+            reader.readLimitedLine { clock() > helloBy }
         } catch (_: IOException) {
             return true
         }
@@ -174,10 +181,11 @@ internal class Protocol(
 
 internal fun failure(id: Any?, code: String): JSONObject = JSONObject().put("id", id).put("ok", false).put("error", code)
 
-/** One line, or null at the end of the stream or past [MAX_LINE_CHARS]. */
-internal fun Reader.readLimitedLine(): String? {
+/** One line, or null at the end of the stream, past [MAX_LINE_CHARS] or once `late` says so. */
+internal fun Reader.readLimitedLine(late: () -> Boolean = { false }): String? {
     val line = StringBuilder()
     while (line.length <= MAX_LINE_CHARS) {
+        if (late()) return null
         val char = read()
         if (char == '\n'.code) return line.toString()
         if (char < 0) return null

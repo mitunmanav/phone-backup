@@ -26,6 +26,7 @@ import java.net.BindException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,8 +34,6 @@ import kotlin.concurrent.thread
 
 private const val PORT = 47621
 private const val IDLE_MS = 10 * 60 * 1000
-/** How long a new connection has to say hello: the PC does at once, and the helper serves one at a time. */
-private const val HELLO_MS = 10 * 1000
 /** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
 private const val PENDING = "phonebackup-pending"
 /** The note the PC reads when Android stopped the helper for its daily time limit. */
@@ -116,27 +115,24 @@ class BridgeService : Service() {
         try {
             ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { listening ->
                 server = listening
-                // Nothing else stops the service if the PC disappears.
                 listening.soTimeout = IDLE_MS
-                var open = !starts.isTimedOut
-                while (open) open = listening.accept().use { socket ->
-                    starts.connected(socket)
-                    val more = try {
-                        handle(socket)
-                    } catch (e: IOException) {
-                        // A newer start closed it: the PC about to connect needs this listener.
-                        if (!starts.ended(socket)) throw e
-                        true
+                while (!starts.isTimedOut) {
+                    val socket = try {
+                        listening.accept()
+                    } catch (_: SocketTimeoutException) {
+                        // Nothing else stops the service if the PC disappears; a PC still connected keeps it.
+                        if (starts.busy) continue else break
                     }
-                    starts.ended(socket)
-                    more
+                    // Each on its own thread, so one that says nothing cannot keep the PC waiting.
+                    starts.accepted(socket)
+                    thread { connection(socket, listening) }
                 }
             }
         } catch (_: BindException) {
             // Another app holds the port. Without this note the PC could only say "unlock the phone".
             note("port_in_use")
         } catch (_: IOException) {
-            // A timeout or a dropped connection: the PC starts the service again if it still needs it.
+            // Closed after the PC's bye, or by Android: the PC starts the service again if it still needs it.
         } finally {
             // A start that came while this was ending is a PC about to connect: it must find a listener.
             server = null
@@ -144,14 +140,35 @@ class BridgeService : Service() {
         }
     }
 
+    /** Serves one connection; once its PC says bye, the listener stops too. */
+    private fun connection(socket: Socket, listening: ServerSocket) {
+        val bye = try {
+            socket.use { !handle(it) }
+        } catch (_: IOException) {
+            // Dropped, or closed by a newer start or connection.
+            false
+        } finally {
+            starts.ended(socket)
+        }
+        if (bye) {
+            try {
+                listening.close()
+            } catch (_: IOException) {
+            }
+        }
+    }
+
     /** Runs one connection. Returns false once the PC says bye. */
     private fun handle(socket: Socket): Boolean {
-        // Another app on the phone that connects and says nothing must not hold the helper for long.
+        // Another app on the phone that connects and says nothing must not hold a thread for long.
         socket.soTimeout = HELLO_MS
         val reader = socket.getInputStream().bufferedReader()
         val writer = socket.getOutputStream().bufferedWriter()
         val protocol = Protocol(androidPhone, starts.token, starts.proof) { message, flush -> writer.send(message, flush) }
-        return protocol.connection(reader) { socket.soTimeout = IDLE_MS }
+        return protocol.connection(reader) {
+            socket.soTimeout = IDLE_MS
+            starts.greeted(socket)
+        }
     }
 
     /** The phone as the protocol sees it: Android's providers and settings. */
