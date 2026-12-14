@@ -1,6 +1,6 @@
 //! The Read page's model: a backup's messages, contacts, calls and calendar, ready to show.
 
-use super::calendar::{self, Event, events};
+use super::calendar::{Event, checked_events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
@@ -120,13 +120,9 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     let text = read("calendar.txt")?;
     // As in an export: without a calendar.json that fits, deleted and cancelled events cannot
     // be told apart, so none are shown.
-    let damaged = !json.is_empty() && !calendar::json_fits(&text, &json);
-    let note = damaged.then(|| DAMAGED_CALENDAR.to_string());
-    let mut events = if damaged {
-        Vec::new()
-    } else {
-        events(&text, Some(json.as_str()).filter(|j| !j.is_empty()))
-    };
+    let events = checked_events(&text, Some(&json));
+    let note = events.is_none().then(|| DAMAGED_CALENDAR.to_string());
+    let mut events = events.unwrap_or_default();
     events.retain(|e| !e.hidden);
     events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();

@@ -32,21 +32,17 @@ pub(crate) struct Event {
     pub hidden: bool,
 }
 
-/// The events of calendar.txt. The helper app's calendar.json, when it has one item for each
-/// row, adds what the text does not have: lengths, left-out times, and which are cancelled.
-pub(crate) fn events(text: &str, json: Option<&str>) -> Vec<Event> {
+/// The events of calendar.txt, each file read once. The helper app's calendar.json adds what
+/// the text does not have: lengths, left-out times, and which are cancelled. It fits when it
+/// reads as a list with one item for each row; one that is damaged or left from another
+/// backup cannot tell which events were deleted or cancelled, so then there are none: None.
+/// Without calendar.json (None or empty), the text alone.
+pub(crate) fn checked_events(text: &str, json: Option<&str>) -> Option<Vec<Event>> {
     let rows = rows(text, &EVENT_KEYS);
-    match json.and_then(|j| items(j, rows.len())) {
-        Some(items) => items.iter().map(from_item).collect(),
-        None => rows.iter().map(|r| from_row(r)).collect(),
+    match json.filter(|j| !j.is_empty()) {
+        Some(json) => items(json, rows.len()).map(|items| items.iter().map(from_item).collect()),
+        None => Some(rows.iter().map(|r| from_row(r)).collect()),
     }
-}
-
-/// Whether calendar.json can be used for calendar.txt: it reads as a list with one item for
-/// each row. One that is damaged or left from another backup cannot tell which events were
-/// deleted or cancelled.
-pub(crate) fn json_fits(text: &str, json: &str) -> bool {
-    items(json, rows(text, &EVENT_KEYS).len()).is_some()
 }
 
 fn items(json: &str, rows: usize) -> Option<Vec<Value>> {
@@ -100,7 +96,11 @@ pub fn fuzz_calendar(input: &str) {
         Some((text, json)) => (text, Some(json)),
         None => (input, None),
     };
-    let _ = ics(&events(text, json));
+    // As the export reads it: without calendar.json when it does not fit.
+    let events = checked_events(text, json)
+        .or_else(|| checked_events(text, None))
+        .unwrap_or_default();
+    let _ = ics(&events);
 }
 
 /// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
@@ -303,6 +303,34 @@ pub(crate) fn fold(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The events, from the text alone when calendar.json does not fit.
+    fn events(text: &str, json: Option<&str>) -> Vec<Event> {
+        checked_events(text, json)
+            .or_else(|| checked_events(text, None))
+            .unwrap_or_default()
+    }
+
+    fn json_fits(text: &str, json: &str) -> bool {
+        checked_events(text, Some(json)).is_some()
+    }
+
+    #[test]
+    fn a_calendar_json_that_does_not_fit_gives_no_events() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        let fits = r#"[{"title":"Now","dtstart":"5","eventStatus":"2"}]"#;
+        assert_eq!(checked_events(text, Some("[]")), None);
+        assert_eq!(checked_events(text, Some("[{")), None);
+        let from_json = checked_events(text, Some(fits)).unwrap();
+        assert!(from_json[0].hidden);
+        for no_json in [None, Some("")] {
+            let from_text = checked_events(text, no_json).unwrap();
+            assert_eq!(
+                (from_text[0].title.as_str(), from_text[0].hidden),
+                ("Now", false)
+            );
+        }
+    }
 
     fn event(start: &str) -> Event {
         Event {
