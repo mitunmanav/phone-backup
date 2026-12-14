@@ -204,19 +204,31 @@ pub(crate) fn messages_html(messages: &[Message]) -> String {
     if last.is_some() {
         body += "</section>\n";
     }
+    // Each message's text is lowercased once, at load; the list is searched once typing pauses.
     body += r#"<script>
-document.getElementById("q").addEventListener("input", function () {
-  var words = this.value.toLowerCase().split(/\s+/).filter(Boolean);
-  document.querySelectorAll("section").forEach(function (s) {
-    var name = s.querySelector("h2").textContent.toLowerCase(), any = false;
-    s.querySelectorAll(".msg").forEach(function (m) {
-      var text = name + " " + m.textContent.toLowerCase();
-      var hit = words.every(function (w) { return text.indexOf(w) >= 0; });
-      m.hidden = !hit;
-      any = any || hit;
-    });
-    s.hidden = !any;
+var sections = Array.prototype.map.call(document.querySelectorAll("section"), function (s) {
+  var name = s.querySelector("h2").textContent.toLowerCase();
+  var msgs = Array.prototype.map.call(s.querySelectorAll(".msg"), function (m) {
+    return { m: m, text: name + " " + m.textContent.toLowerCase() };
   });
+  return { s: s, msgs: msgs };
+});
+var wait;
+document.getElementById("q").addEventListener("input", function () {
+  var box = this;
+  clearTimeout(wait);
+  wait = setTimeout(function () {
+    var words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+    sections.forEach(function (sec) {
+      var any = false;
+      sec.msgs.forEach(function (x) {
+        var hit = words.every(function (w) { return x.text.indexOf(w) >= 0; });
+        x.m.hidden = !hit;
+        any = any || hit;
+      });
+      sec.s.hidden = !any;
+    });
+  }, 150);
 });
 </script>"#;
     page("Messages", &body)
@@ -342,6 +354,22 @@ mod tests {
         assert!(contacts_html(&contacts).contains(
             "<td dir=\"auto\">&lt;i&gt;Ann&lt;/i&gt;</td><td dir=\"auto\">1</td><td dir=\"auto\">a@x.com</td>"
         ));
+    }
+
+    #[test]
+    fn the_message_search_lowercases_each_message_once_and_waits_for_typing_to_pause() {
+        let names = BTreeMap::new();
+        let html = messages_html(&messages(
+            "Row: 0 address=+1, date=1, type=1, body=Hi",
+            &names,
+        ));
+        let script = html.split("<script>").nth(1).unwrap();
+        let (at_load, on_typing) = script.split_once("addEventListener").unwrap();
+        assert!(at_load.contains("toLowerCase"), "{script}");
+        // Only the words typed are lowercased on each key.
+        assert_eq!(on_typing.matches("toLowerCase").count(), 1, "{script}");
+        assert!(on_typing.contains("clearTimeout"), "{script}");
+        assert!(on_typing.contains("setTimeout"), "{script}");
     }
 
     #[test]
