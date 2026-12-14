@@ -281,7 +281,7 @@ impl Reading {
                                         ui.add(text.wrap().halign(Align::Min));
                                     }
                                     for (name, path) in &said.files {
-                                        attachment(ui, &self.previews, name, path.as_deref());
+                                        attachment(ui, t, &self.previews, name, path.as_deref());
                                     }
                                 });
                         },
@@ -495,6 +495,7 @@ fn preview_paths<T>(
 /// file in its folder rather than opening it: the sender chose its type and name.
 fn attachment(
     ui: &mut egui::Ui,
+    t: &Tokens,
     previews: &HashMap<PathBuf, Option<egui::TextureHandle>>,
     name: &str,
     path: Option<&Path>,
@@ -509,8 +510,10 @@ fn attachment(
         let image = egui::Image::new(texture)
             .corner_radius(4)
             .sense(egui::Sense::click());
-        clicked = ui
-            .add(image)
+        let r = ui.add(image);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        ring(ui, &r, r.rect, 4, t);
+        clicked = r
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(hint)
             .clicked();

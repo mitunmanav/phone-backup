@@ -169,6 +169,13 @@ fn tile(
         );
     }
     let on = p.chosen.contains(path);
+    let name = store::plain_path(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Read out as a tick box with its file name; Tab shows where it is.
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &name));
+    ring(ui, &resp, img, 6, t);
     let tick = img.min + vec2(16.0, 16.0);
     if on {
         ui.painter()
@@ -193,10 +200,6 @@ fn tile(
             open_button(ui, t, resp.id, c, glyph, hint)
         })
         .is_some_and(|r| r.clicked());
-    let name = store::plain_path(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     put(
         ui,
         egui::pos2(img.left() + 2.0, img.bottom() + 3.0),
@@ -308,6 +311,13 @@ fn round_button(
         t.bg.gamma_multiply(0.85)
     };
     let ink = if resp.hovered() { t.on_accent } else { t.ink };
+    ring(
+        ui,
+        &resp,
+        Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r)),
+        r as u8,
+        t,
+    );
     ui.painter().circle_filled(c, r, fill);
     icon(ui, c, glyph, r, ink);
     resp.on_hover_text(hint)
@@ -1433,6 +1443,84 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picker of `list` with nothing ticked and no worker.
+    fn picker_of(list: Vec<(PathBuf, u64, i64)>) -> Picker {
+        let (ask, _) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        Picker {
+            folder: PathBuf::new(),
+            note: None,
+            flags: vec![0; list.len()],
+            chosen: HashSet::new(),
+            thumbs: HashMap::new(),
+            asked: Vec::new(),
+            ask,
+            rx,
+            delete: false,
+            dirs: folders_of(&list),
+            dir: None,
+            rows: (0..list.len()).collect(),
+            big: None,
+            phone: true,
+            said: None,
+            fetch: None,
+            fetched: HashMap::new(),
+            copies: Vec::new(),
+            anchor: None,
+            paint: None,
+            sort: Sort::Name,
+            files: Some(Ok(list)),
+        }
+    }
+
+    #[test]
+    fn a_tile_is_read_out_as_a_tick_box_and_shows_where_tab_put_it() {
+        let ctx = egui::Context::default();
+        let t = tokens(false);
+        let file = (PathBuf::from("notes.txt"), 10, 0);
+        let mut p = picker_of(vec![file.clone()]);
+        p.chosen.insert(file.0.clone());
+        let mut frame = |keys: &[egui::Key]| {
+            let events = keys
+                .iter()
+                .flat_map(|&key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = tile(ui, &t, &mut p, &file, 0, &mut Vec::new(), 0);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let plain = frame(&[]).shapes.len();
+
+        let tabbed = frame(&[egui::Key::Tab]);
+
+        let read = tabbed.platform_output.events.iter().find_map(|e| match e {
+            egui::output::OutputEvent::FocusGained(info) => Some(info.clone()),
+            _ => None,
+        });
+        let read = read.expect("Tab reaches the tile");
+        assert_eq!(read.role, egui::Role::CheckBox);
+        assert_eq!(read.label.as_deref(), Some("notes.txt"));
+        assert_eq!(read.selected, Some(true));
+        assert!(
+            frame(&[]).shapes.len() > plain,
+            "the focused tile has its outline"
+        );
+    }
 
     #[test]
     fn a_copy_opened_after_the_picker_closed_is_removed() {
