@@ -1972,3 +1972,31 @@ fn the_site_scripts_work_on_windows_and_serve_only_this_computer() {
         }
     }
 }
+
+#[test]
+fn the_site_check_runs_only_packages_from_its_lock_file() {
+    // npx fetches whatever the registry serves that day, past the versions and hashes in
+    // .github/site/package-lock.json.
+    let mut files = site_scripts();
+    files.push((
+        ".github/workflows/site.yml".into(),
+        read(".github/workflows/site.yml"),
+    ));
+    for (rel, text) in files {
+        for (n, line) in text.lines().enumerate() {
+            assert!(
+                !line.contains("npx"),
+                "{rel}:{}: runs a tool through npx. Add it to .github/site/package.json, run `npm install --prefix .github/site` and run it from node_modules.",
+                n + 1
+            );
+        }
+    }
+    let lock = read(".github/site/package-lock.json");
+    for tool in ["html-validate", "ignore", "lighthouse"] {
+        assert!(
+            read(".github/site/package.json").contains(&format!("\"{tool}\": \""))
+                && lock.contains(&format!("\"node_modules/{tool}\": {{")),
+            "The site check uses {tool}, which must be in .github/site/package.json and its lock file."
+        );
+    }
+}

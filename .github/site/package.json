@@ -7,6 +7,7 @@
   "type": "module",
   "dependencies": {
     "html-validate": "11.27.0",
-    "ignore": "7.0.17"
+    "ignore": "7.0.17",
+    "lighthouse": "13.7.0"
   }
 }

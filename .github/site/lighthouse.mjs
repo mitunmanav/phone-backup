@@ -1,14 +1,17 @@
 // Runs Lighthouse on every page of the site served by serve.mjs and fails if a page scores under
 // the bar: speed, accessibility, good practice and search all at 95 or more out of 100.
-// Needs Chrome (CHROME_PATH) and the site running: node .github/site/serve.mjs &
+// Needs its packages (npm ci --prefix .github/site), Chrome (CHROME_PATH) and the site running:
+// node .github/site/serve.mjs &
 // Run: node .github/site/lighthouse.mjs [base-url]   Reports go to site-report/, three per page.
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { root } from "./live.mjs";
 
 const base = process.argv[2] ?? "http://127.0.0.1:4173";
-const LIGHTHOUSE = "lighthouse@13.7.0";
+// Lighthouse as installed from the lock file, run by this same node: the same on Windows and Linux.
+const LIGHTHOUSE = fileURLToPath(new URL("node_modules/lighthouse/cli/index.js", import.meta.url));
 const BAR = { performance: 95, accessibility: 95, "best-practices": 95, seo: 95 };
 const out = "site-report";
 mkdirSync(out, { recursive: true });
@@ -27,7 +30,7 @@ for (const page of pages) {
     // run is tried again, up to three times, since it says nothing about the page.
     for (let attempt = 1; ; attempt++) {
       try {
-        execFileSync("npx", ["--yes", LIGHTHOUSE, base + page,
+        execFileSync(process.execPath, [LIGHTHOUSE, base + page,
           "--quiet", "--output=json", "--output=html", `--output-path=${join(out, `${name}-${n}`)}`,
           "--only-categories=" + Object.keys(BAR).join(","),
           "--chrome-flags=--headless=new --no-sandbox"], { stdio: "inherit" });

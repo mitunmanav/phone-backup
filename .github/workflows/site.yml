@@ -37,7 +37,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Every package, and every package those need, at the version and hash in the lock file.
+      # Every package, and every package those need, at the version and hash in the lock file:
+      # html-validate, ignore and Lighthouse.
       - name: Get the check's packages
         run: npm ci --prefix .github/site --no-audit --no-fund
 
