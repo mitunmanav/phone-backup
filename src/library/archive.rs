@@ -41,6 +41,10 @@ fn is_named(name: &str, names: &[&str]) -> bool {
         .any(|n| disk::fold_case(name) == disk::fold_case(n) || upper(name) == upper(n))
 }
 
+/// Bytes gathered before a write to the disk, as for every other copy: the zip encoder hands
+/// over many small pieces.
+const WRITE_BUFFER: usize = 1 << 18;
+
 /// The zip "extended timestamp" field: the file time in whole UTC seconds. The basic zip time
 /// has 2-second steps, which would make the next backup copy many files again.
 const EXTENDED_TIME: u16 = 0x5455;
@@ -215,7 +219,7 @@ pub fn save_archive(
     let file = staged
         .file()
         .map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
-    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+    let mut zip = zip::ZipWriter::new(BufWriter::with_capacity(WRITE_BUFFER, file));
     let mut sums = String::new();
     // What each file holds, by its name in the archive, for the marker's check.
     let mut contents = BTreeMap::new();
@@ -787,7 +791,7 @@ fn unpack<R: Read + io::Seek>(
         let mut too_big = false;
         let written = (|| -> io::Result<String> {
             let mut staged = Staged::new(&to)?;
-            let mut out = Hashing::new(BufWriter::new(staged.file()?));
+            let mut out = Hashing::new(BufWriter::with_capacity(WRITE_BUFFER, staged.file()?));
             let mut capped = (&mut f).take(declared.saturating_add(1));
             // AES archives are checked at the end of each file, so a wrong byte fails here.
             // The zip crate also stops at the declared size; the cap holds whatever it does.
