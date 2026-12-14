@@ -713,6 +713,53 @@ impl Recorder {
         Ok(())
     }
 
+    /// Puts a new copy in the place of `path` with `commit`, once the copy there is kept in
+    /// history. `aside`, a plain copy left beside a sealed one, moves into history too, so the
+    /// backup never holds the file both plain and sealed. When a step fails after a copy has
+    /// moved, every copy this call moved comes back from history: the latest folder holds the
+    /// file as it was, and the run lists no copy that nothing replaced.
+    pub(crate) fn replace(
+        &self,
+        path: &Path,
+        aside: Option<&Path>,
+        commit: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut moved = Vec::new();
+        let done = (|| {
+            for (old, stays) in [(Some(path), true), (aside, false)] {
+                let Some(old) = old else { continue };
+                // A copy this run kept earlier stays in history whatever happens now.
+                let earlier = self.keeps(old);
+                if stays {
+                    self.keep_old(old)?;
+                } else {
+                    self.move_old(old)?;
+                }
+                if !earlier {
+                    moved.push(old);
+                }
+            }
+            commit()
+        })();
+        let Err(e) = done else {
+            return Ok(());
+        };
+        for old in moved {
+            if let Err(back) = self.put_back(old) {
+                return Err(std::io::Error::other(format!(
+                    "{e}; the older copy is in this run's history ({back})"
+                )));
+            }
+        }
+        Err(e)
+    }
+
+    /// True when this run already keeps a copy of the file at `path` in history.
+    fn keeps(&self, path: &Path) -> bool {
+        backup_rel(&self.root, path)
+            .is_some_and(|key| self.run.borrow().replaced.iter().any(|r| r.path == key))
+    }
+
     /// The copy at `path` as this run keeps it, its place in this run's history and its
     /// metadata. None when there is no such file, or this run already kept a copy of it: a
     /// file replaced twice in one run keeps the copy from before the run.

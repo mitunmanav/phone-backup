@@ -390,16 +390,23 @@ fn take_place(
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
         let plain = crate::store::plain_path(&job.local);
-        if !keep(&job.local, Keep::Replaced) || !keep(&plain, Keep::Removed) {
+        if !keep(&job.local, Keep::Replaced) {
             return Err("the older copy could not be moved into history".into());
         }
-        // With no sealed copy in its place, the plain one comes back from history.
-        return staged
-            .commit()
-            .map_err(|e| match keep(&plain, Keep::PutBack) {
+        if !keep(&plain, Keep::Removed) {
+            return Err(match keep(&job.local, Keep::PutBack) {
+                true => "the older copy could not be moved into history".into(),
+                false => "the older copy could not be moved into history, and the sealed one is in this run's history".into(),
+            });
+        }
+        // With no sealed copy in its place, both older copies come back from history.
+        return staged.commit().map_err(|e| {
+            let sealed = keep(&job.local, Keep::PutBack);
+            match keep(&plain, Keep::PutBack) && sealed {
                 true => e.to_string(),
                 false => format!("{e}; the older copy is in this run's history"),
-            });
+            }
+        });
     }
     // adb named the file, so it is staged in `pulling` rather than beside its place; it is
     // flushed to the drive before the rename, as `Staged::commit` does.
@@ -888,6 +895,64 @@ pub(crate) mod tests {
             fs::read_to_string(root.join("files/a.txt")).unwrap(),
             "old plain"
         );
+    }
+
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_gives_back_every_copy_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        let key = crypt::Key::random();
+        let job = job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 3);
+        // A folder where the sealed copy goes, so it cannot be renamed into place.
+        fs::create_dir_all(job.local.join("in the way")).unwrap();
+        let plain = root.join("files/a.txt");
+        let asked = RefCell::new(Vec::new());
+        let keep = |p: &Path, how: Keep| {
+            asked.borrow_mut().push((p.to_path_buf(), how));
+            true
+        };
+
+        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+
+        let asked = asked.borrow();
+        assert_eq!(
+            asked[..2],
+            [
+                (job.local.clone(), Keep::Replaced),
+                (plain.clone(), Keep::Removed)
+            ]
+        );
+        assert!(
+            asked.contains(&(job.local.clone(), Keep::PutBack)),
+            "{asked:?}"
+        );
+        assert!(asked.contains(&(plain, Keep::PutBack)), "{asked:?}");
+    }
+
+    #[test]
+    fn a_plain_copy_that_cannot_move_aside_gives_the_sealed_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        let key = crypt::Key::random();
+        let job = job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 3);
+        let asked = RefCell::new(Vec::new());
+        let keep = |p: &Path, how: Keep| {
+            asked.borrow_mut().push((p.to_path_buf(), how));
+            how != Keep::Removed
+        };
+
+        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+
+        assert!(
+            asked.borrow().contains(&(job.local.clone(), Keep::PutBack)),
+            "{:?}",
+            asked.borrow()
+        );
+        assert!(!job.local.exists());
     }
 
     #[test]

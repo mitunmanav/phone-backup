@@ -43,22 +43,9 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // Dropped on any error below, which removes it and leaves the older copy in place.
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
-    rec.keep_old(&target)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
-    if key.is_some() && path.exists() {
-        rec.move_old(path)?;
-    }
-    if let Err(e) = staged.commit() {
-        // With no sealed copy in its place, the plain one comes back from history.
-        if key.is_some()
-            && let Err(back) = rec.put_back(path)
-        {
-            return Err(std::io::Error::other(format!(
-                "{e}; the older copy is in this run's history ({back})"
-            )));
-        }
-        return Err(e);
-    }
+    let aside = key.is_some().then_some(path);
+    rec.replace(&target, aside, || staged.commit())?;
     if !existed {
         rec.added(&target, bytes.len() as u64);
     }
@@ -419,6 +406,7 @@ fn vcard_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{After, cut_off};
     use crate::job::JobError;
 
     /// Runs the read line on this computer's shell, with `content` printing half a file and
@@ -756,6 +744,41 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         // Only the file itself is in the data folder: no staging file is left.
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn saving_cut_off_at_any_step_leaves_one_whole_copy_and_its_history_agrees() {
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let sms = root.join("data/sms.txt");
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::write(&sms, "old").unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+
+            let (saved, cut) = cut_off(n, After::Works, || keep_data(&rec, &sms, "new"));
+            rec.finish();
+
+            let kept = root.join("history/r1/data/sms.txt");
+            let listed = crate::library::runs(root)
+                .iter()
+                .any(|r| !r.replaced.is_empty());
+            if saved.is_ok() {
+                assert_eq!(fs::read_to_string(&sms).unwrap(), "new", "step {n}");
+                assert_eq!(fs::read_to_string(&kept).unwrap(), "old", "step {n}");
+                assert!(listed, "step {n}");
+            } else {
+                assert_eq!(fs::read_to_string(&sms).unwrap(), "old", "step {n}");
+                assert!(
+                    !kept.exists(),
+                    "step {n}: history kept a copy nothing replaced"
+                );
+                assert!(!listed, "step {n}: the run lists a copy nothing replaced");
+            }
+            if !cut {
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]

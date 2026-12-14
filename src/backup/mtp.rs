@@ -581,6 +581,7 @@ async fn walk(
                     &local,
                     seal,
                     same_as.as_deref(),
+                    had.is_none(),
                     rec,
                 );
                 match got.await {
@@ -675,6 +676,7 @@ impl From<mtp_rs::Error> for Fail {
 /// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
 /// keeps `phone_time`, the file's time on the phone, when the phone gave one. When the download
 /// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays: Ok(false).
+/// `new` when the backup has no copy yet.
 #[allow(clippy::too_many_arguments)]
 async fn download(
     storage: &Storage,
@@ -684,6 +686,7 @@ async fn download(
     local: &Path,
     seal: Option<&crypt::Key>,
     same_as: Option<&str>,
+    new: bool,
     rec: &Recorder,
 ) -> Result<bool, Fail> {
     let plain = plain_path(local);
@@ -725,24 +728,25 @@ async fn download(
         return Ok(false);
     }
     let ready = ready_copy(staged, local, seal, phone_time)?;
-    rec.keep_old(local)?;
-    // A plain copy left from before the password moves aside too, so the backup never holds
-    // the file both plain and sealed.
-    if seal.is_some() {
-        rec.move_old(&plain)?;
-    }
-    if let Err(e) = ready.commit() {
-        // With no sealed copy in its place, the plain one comes back from history.
-        if seal.is_some()
-            && let Err(back) = rec.put_back(&plain)
-        {
-            return Err(Fail::Other(format!(
-                "{e}; the older copy is in this run's history ({back})"
-            )));
-        }
-        return Err(e.into());
-    }
+    place(ready, local, seal.is_some(), size, new, rec)?;
     Ok(true)
+}
+
+/// Puts the whole download `ready` in its place at `local`, `size` bytes on the phone, after
+/// the older copy has moved into history; `new` when the backup had no copy of it. The change
+/// is in the run's log before it happens, so a crash right after still finds it in this run.
+/// A copy moved into history comes back when the download cannot take its place.
+fn place(
+    ready: Staged,
+    local: &Path,
+    sealed: bool,
+    size: u64,
+    new: bool,
+    rec: &Recorder,
+) -> io::Result<()> {
+    rec.expect(&[(local, size, new)]);
+    let plain = plain_path(local);
+    rec.replace(local, sealed.then_some(plain.as_path()), || ready.commit())
 }
 
 /// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
@@ -885,6 +889,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
     /// on 25 October.
@@ -953,6 +958,79 @@ mod tests {
 
     fn time_of(path: &Path) -> std::time::SystemTime {
         fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_download_cut_off_at_any_step_leaves_one_whole_copy_and_its_history_agrees() {
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let local = root.join("files/a.jpg");
+            fs::create_dir_all(root.join("files")).unwrap();
+            fs::write(&local, "old").unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+            let ready = downloaded(&local, b"new");
+
+            let (placed, cut) = cut_off(n, After::Works, || {
+                place(ready, &local, false, 3, false, &rec)
+            });
+            rec.finish();
+
+            let kept = root.join("history/r1/files/a.jpg");
+            let listed = runs(root).iter().any(|r| !r.replaced.is_empty());
+            if placed.is_ok() {
+                assert_eq!(fs::read_to_string(&local).unwrap(), "new", "step {n}");
+                assert_eq!(fs::read_to_string(&kept).unwrap(), "old", "step {n}");
+                assert!(listed, "step {n}");
+            } else {
+                assert_eq!(fs::read_to_string(&local).unwrap(), "old", "step {n}");
+                assert!(
+                    !kept.exists(),
+                    "step {n}: history kept a copy nothing replaced"
+                );
+                assert!(!listed, "step {n}: the run lists a copy nothing replaced");
+            }
+            let names: Vec<_> = fs::read_dir(root.join("files"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["a.jpg"], "step {n}");
+            if !cut {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_file_killed_right_after_it_took_its_place_is_still_listed_as_added() {
+        let app = Killable::new(
+            "backup::mtp::tests::a_new_file_killed_right_after_it_took_its_place_is_still_listed_as_added",
+            |root| {
+                let local = root.join("files/b.jpg");
+                let rec = Recorder::named(root, "r1", 1);
+                place(downloaded(&local, b"new"), &local, false, 3, true, &rec).unwrap();
+                rec.added(&local, 3);
+                rec.finish();
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("files")).unwrap();
+
+            let killed = app.run(n, root);
+
+            if root.join("files/b.jpg").exists() {
+                let added: Vec<String> = runs(root)
+                    .iter()
+                    .flat_map(|r| r.added.iter().map(|(p, _)| p.to_string()))
+                    .collect();
+                assert_eq!(added, ["files/b.jpg"], "step {n}");
+            }
+            if !killed {
+                break;
+            }
+        }
     }
 
     #[test]
