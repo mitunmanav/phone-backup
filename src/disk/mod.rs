@@ -255,8 +255,40 @@ fn open_no_follow(path: &Path) -> io::Result<fs::File> {
     }
     // A reparse point that is no link, such as a file OneDrive keeps in the cloud: opened the
     // ordinary way, so the system fetches what it holds.
-    drop(file);
-    fs::File::open(path)
+    reopen_same(&file, || fs::File::open(path))
+}
+
+/// Opens the file again with `reopen` while `first` is still held, and keeps the new handle
+/// only when it is the very same file (the same volume and file number), so a link swapped in
+/// between the two opens is refused.
+#[cfg(windows)]
+fn reopen_same(
+    first: &fs::File,
+    reopen: impl FnOnce() -> io::Result<fs::File>,
+) -> io::Result<fs::File> {
+    let second = reopen()?;
+    if file_id(first)? != file_id(&second)? {
+        return Err(io::Error::other("the file changed while it was opened"));
+    }
+    Ok(second)
+}
+
+/// The volume serial number and the file number of an open file: one pair per file on the
+/// computer.
+#[cfg(windows)]
+fn file_id(file: &fs::File) -> io::Result<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: all zeros is a valid value of this plain struct of numbers.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for as long as `file` is borrowed; `info` outlives the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one, also
@@ -454,6 +486,18 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_swapped_in_between_two_opens_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let first = fs::File::open(&a).unwrap();
+        assert!(reopen_same(&first, || fs::File::open(&b)).is_err());
+        assert!(reopen_same(&first, || fs::File::open(&a)).is_ok());
+    }
 
     #[cfg(unix)]
     #[test]
