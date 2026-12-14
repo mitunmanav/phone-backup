@@ -12,3 +12,10 @@ Go back to the published crate once a release has the fix: delete its folder her
 From crates.io, zune-image commit 1ce132fb337b66df1936fab9f5bb60f09ad99007
 (`crates/zune-heic`), licensed MIT OR Apache-2.0 OR Zlib. Left out: `Cargo.lock` and the
 registry's marker files.
+
+Changed: `src/hevc_decoder/quadtree/wpp.rs`. A HEIC photo is decoded a row at a time on several
+threads, and a row waits for the row above it. When the decoder panicked on one row of a damaged
+photo, the rows below it waited for that row forever, so converting the photo never ended and
+kept the processor busy. A row that panics now stops the other rows and lets the row below go
+on, and the panic reaches the app, which counts the photo as one it could not read.
+`tests/it/tools.rs` (`a_photo_damaged_partway_down_…`) checks it.

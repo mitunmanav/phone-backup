@@ -182,6 +182,8 @@ impl WppRows<'_> {
                             break;
                         }
                         let y = self.first_row + k;
+                        // Wakes the row below when this row ends, also by a panic.
+                        let wake = WakeBelow { progress: &progress[y], abort: &abort };
                         let row = bands[y].lock().unwrap().take();
                         if !abort.load(Ordering::Relaxed)
                             && let Some(row) = row
@@ -192,7 +194,7 @@ impl WppRows<'_> {
                             first_error.lock().unwrap().get_or_insert(e);
                         }
                         // wake up the row below, whatever happened
-                        progress[y].store(usize::MAX, Ordering::Release);
+                        drop(wake);
                     }
                 });
             }
@@ -343,6 +345,24 @@ impl WppRows<'_> {
             }
         }
         Err(NalError::GenericStr("WPP: row ended without end_of_subset_one_bit"))
+    }
+}
+
+/// Marks a picture row done when dropped, so the row below stops waiting for it. Dropped while
+/// a panic unwinds the row's thread, it also stops the other rows: the row below would
+/// otherwise wait for this one forever, and the picture never finish decoding.
+struct WakeBelow<'a> {
+    progress: &'a AtomicUsize,
+    abort:    &'a AtomicBool
+}
+
+impl Drop for WakeBelow<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.abort.store(true, Ordering::Relaxed);
+        }
+        // Release: a row that sees this also sees `abort`.
+        self.progress.store(usize::MAX, Ordering::Release);
     }
 }
 

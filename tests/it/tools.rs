@@ -422,6 +422,34 @@ fn heic_to_jpg_says_what_it_could_not_read() {
     );
 }
 
+/// A HEIC photo whose picture data breaks off partway down: the decoder fails on one row of it
+/// while other rows are being decoded at the same time.
+const DAMAGED_ROWS: &[u8] = include_bytes!("data/damaged-rows.heic");
+
+#[test]
+fn a_photo_damaged_partway_down_is_counted_as_unreadable_and_the_rest_converted() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/damaged.heic", DAMAGED_ROWS);
+    phone.put("/sdcard/DCIM/two-colors.heic", TWO_COLORS);
+    let root = back_up(&phone, dest.path());
+
+    // Run apart, so a decoder that never comes back fails this test instead of hanging it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = root.clone();
+    std::thread::spawn(move || tx.send(heic_to_jpg(&at, &|_| {})));
+    let said = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the conversion did not finish")
+        .unwrap();
+
+    assert_eq!(
+        said,
+        "Saved 1 file as JPG in the backup's jpg folder. 1 file could not be read, for example damaged.heic. This converter reads 8-bit HEIC photos only."
+    );
+    assert!(root.join("jpg/files/DCIM/two-colors.jpg").exists());
+}
+
 /// A 32 by 16 photo, red on the left and blue on the right, taken 2025:07:04 10:30:00 by its
 /// Exif. Made with libheif, as a phone's camera makes one.
 const TWO_COLORS: &[u8] = include_bytes!("data/two-colors.heic");
