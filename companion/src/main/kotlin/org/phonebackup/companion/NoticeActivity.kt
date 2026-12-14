@@ -14,6 +14,8 @@ import android.widget.TextView
 class NoticeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Another app on the phone may neither show this notice nor close it.
+        if (!ScreenKey.sentByPc(this, intent)) return finish()
         if (intent?.getBooleanExtra("done", false) == true) return finish()
         // Awake while the notice shows, so the user sees it rather than a locked phone.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -29,6 +31,6 @@ class NoticeActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra("done", false)) finish()
+        if (intent.getBooleanExtra("done", false) && ScreenKey.sentByPc(this, intent)) finish()
     }
 }

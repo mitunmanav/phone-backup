@@ -58,7 +58,7 @@ Rust client  <== JSON lines over TCP ==>      TCP server on 127.0.0.1:P
 
 1. Pick the device (existing `detect()`).
 2. Remove any copy left by an interrupted job, unless it is still the phone's messages app (`cmd role get-role-holders android.app.role.SMS`, or `settings get secure sms_default_application` on older phones), then install with `adb install -r -g`, so the phone always runs the version embedded in this PC app. `-g` grants the runtime permissions at install time, so most phones need no permission taps. Some vendor builds ignore it, and the default-SMS role can never be granted this way; the `perms` reply shows what is still missing.
-3. Start the service with `am start-foreground-service` (Android 8+) or `am startservice`, passing a random session token as an intent extra.
+3. Start the service with `am start-foreground-service` (Android 8+) or `am startservice`, passing a random session token as an intent extra, and a random key the PC sends again with each screen of the helper it opens (`--es key`). Only adb's shell may start the service, so a screen opened without that key comes from another app and is ignored: it can neither ask to become the messages app nor close the restore notice. The notice gets its key from a start of the service with no token, which keeps the key and stops at once.
 4. `adb forward tcp:0 tcp:<P>`; adb prints the free PC port it chose. `P` is a fixed port constant of the companion app.
 5. Connect and send `hello` with the token. The service rejects any connection without it, so other apps on the phone cannot use the channel.
 6. When done: `adb forward --remove` and `adb uninstall`, which also stops the service. Nothing of ours stays on the phone, unless the helper is still its messages app (see 3.4).

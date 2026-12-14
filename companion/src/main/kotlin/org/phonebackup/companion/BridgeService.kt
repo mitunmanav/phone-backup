@@ -64,6 +64,8 @@ class BridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Before anything that can fail: the PC opens the helper's screens with this key next.
+        ScreenKey.remember(this, intent)
         try {
             startForeground(1, notification())
         } catch (_: IllegalStateException) {

@@ -24,7 +24,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         // A messages app must open for "send a message to"; the helper sends nothing.
         if (intent?.action == Intent.ACTION_SENDTO) return finish()
-        val smsRole = intent?.getBooleanExtra("sms_role", false) == true
+        // Only the PC may ask to become the messages app: another app's request would take the
+        // place of the PC's, which then never hears the answer to its own.
+        val smsRole = intent?.getBooleanExtra("sms_role", false) == true && ScreenKey.sentByPc(this, intent)
         setContentView(TextView(this).apply {
             text = if (smsRole) {
                 "Phone Backup Helper\n\nTo put your messages back, choose Phone Backup Helper as the messages app for now. Your computer tells you how to switch back."

@@ -445,3 +445,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      characters. Delete the backup from the app. Look for: it goes to the Recycle Bin with that
      file in it, and restores from the bin whole. If Windows refuses instead, note the message
      and the Windows version; nothing should be lost.
+105. [manual] Helper screens answer only this computer: start a restore, and while the helper's
+     notice shows on the phone, run
+     `adb shell am start -n org.phonebackup.companion/.NoticeActivity --ez done true` (no key, as
+     another app on the phone would send it). Look for: the notice stays. Then run
+     `adb shell am start -n org.phonebackup.companion/.MainActivity --ez sms_role true --es ask x`.
+     Look for: no messages-app question, only the helper's plain screen. At the end of the
+     restore the notice still closes by itself.

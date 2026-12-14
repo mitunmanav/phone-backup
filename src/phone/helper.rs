@@ -54,6 +54,8 @@ pub struct Helper {
     /// Where the shell lines this helper runs on the phone itself go when it was not installed
     /// by this app: the made-up phone of a scenario test.
     shell: Option<Shell>,
+    /// The key the helper's screens are opened with (see `service_start`).
+    key: String,
 }
 
 /// Runs a shell line on a made-up phone (an `am start` that opens a screen, or the messages-app
@@ -107,21 +109,22 @@ fn start_with(
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
-    // The copy a notice on screen put there serves this job too; the notice removes it.
+    // The copy a notice on screen put there serves this job too; the notice removes it. It also
+    // keeps the notice's key, which closes the notice at the end.
     let borrowed = showing(serial);
     let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
-        keep: borrowed,
+        keep: borrowed.is_some(),
     };
-    if !borrowed {
+    if borrowed.is_none() {
         put_on(serial, say)?;
     }
+    let key = borrowed.unwrap_or_else(self::token);
 
     say(STARTING);
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
-    let start =
-        format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
+    let start = service_start(am, &key, Some((token, proof)));
     let started = logged(adb().args(["-s", serial, "shell", &start]));
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
@@ -145,7 +148,32 @@ fn start_with(
         Err(e) => return Err(e),
     };
     helper.installed = Some(installed);
+    helper.key = key;
     Ok(helper)
+}
+
+/// The shell line that starts the helper's service with `am`, giving it the `key` its screens
+/// are opened with and, to serve a job, the `token` it checks and the `proof` it echoes. Only
+/// adb's shell may start the service, so only this computer can give the key: another app on
+/// the phone that opens a screen without it is ignored. Without a token the service keeps the
+/// key and stops at once.
+fn service_start(am: &str, key: &str, serve: Option<(&str, &str)>) -> String {
+    let mut line = format!("am {am} -n {PACKAGE}/.BridgeService --es key {key}");
+    if let Some((token, proof)) = serve {
+        line += &format!(" --es token {token} --es proof {proof}");
+    }
+    line
+}
+
+/// The shell line that opens the helper's notice (`transfer`: about a transfer, not a
+/// restore) or, with `done`, closes it.
+fn notice_line(key: &str, transfer: bool, done: bool) -> String {
+    let what = if done {
+        "--ez done true".to_string()
+    } else {
+        format!("--ez transfer {transfer}")
+    };
+    format!("am start -n {PACKAGE}/.NoticeActivity --es key {key} {what}")
 }
 
 /// Installs the helper, replacing an older copy. `name` makes the installer's file on this
@@ -183,16 +211,21 @@ fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
 /// notice and removes the helper, unless the helper is the phone's messages app.
 pub struct Notice {
     installed: Installed,
+    /// The key the notice was opened with, which closes it too.
+    key: String,
 }
 
-/// The adb serials of phones showing a notice. A helper started on one of them meanwhile uses
-/// the copy already there: installing it again would close the notice, and some phones ask the
-/// user to tap Install each time.
-static SHOWING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The adb serials of phones showing a notice, each with the notice's key. A helper started on
+/// one of them meanwhile uses the copy already there: installing it again would close the
+/// notice, and some phones ask the user to tap Install each time.
+static SHOWING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-fn showing(serial: &str) -> bool {
+/// The key of the notice the phone `serial` shows, if it shows one.
+fn showing(serial: &str) -> Option<String> {
     let list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter().any(|s| s == serial)
+    list.iter()
+        .find(|(s, _)| s == serial)
+        .map(|(_, key)| key.clone())
 }
 
 /// Installs the helper and opens its notice that a restore (or, with `transfer`, a transfer) is
@@ -207,13 +240,16 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
         keep: false,
     };
     put_on(serial, say)?;
-    let open = format!("am start -n {PACKAGE}/.NoticeActivity --ez transfer {transfer}");
+    let key = token();
+    let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
+    let _ = logged(adb().args(["-s", serial, "shell", &service_start(am, &key, None)]));
+    let open = notice_line(&key, transfer, false);
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
     SHOWING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(serial.to_string());
-    Ok(Notice { installed })
+        .push((serial.to_string(), key.clone()));
+    Ok(Notice { installed, key })
 }
 
 impl Drop for Notice {
@@ -222,12 +258,12 @@ impl Drop for Notice {
         SHOWING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| *s != serial);
+            .retain(|(s, _)| *s != serial);
         // Removing the helper closes the notice. One that stays as the messages app is told
         // to close it.
         if !removable(sms_app(&serial)) {
             self.installed.keep = true;
-            let close = format!("am start -n {PACKAGE}/.NoticeActivity --ez done true");
+            let close = notice_line(&self.key, false, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
     }
@@ -329,6 +365,7 @@ impl Helper {
             installed: None,
             clock: Clock::Real,
             shell: None,
+            key: self::token(),
         })
     }
 
@@ -638,9 +675,7 @@ impl Helper {
     pub fn ask_sms_role(&self) -> String {
         // Random, so an answer the phone kept from an earlier run never reads as this one's.
         let ask = format!("ask-{}", token());
-        self.open(&format!(
-            "-n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}"
-        ));
+        self.open(&sms_role_screen(&self.key, &ask));
         ask
     }
 
@@ -669,6 +704,12 @@ impl Helper {
             installed.keep = true;
         }
     }
+}
+
+/// The `am start` arguments that open the helper's screen asking to become the phone's messages
+/// app, for the request `ask`. Without the `key` the screen asks nothing.
+fn sms_role_screen(key: &str, ask: &str) -> String {
+    format!("-n {PACKAGE}/.MainActivity --es key {key} --ez sms_role true --es ask {ask}")
 }
 
 /// Requests longer than this many bytes are not sent: the helper drops a line over 64K characters.
@@ -1092,6 +1133,7 @@ mod tests {
             installed: None,
             clock: Clock::Real,
             shell: None,
+            key: token(),
         };
 
         let role = helper.sms_role();
@@ -1158,6 +1200,7 @@ mod tests {
             installed: None,
             clock: Clock::Real,
             shell: None,
+            key: token(),
         });
 
         let (phone, _) = server.accept().unwrap();
@@ -1272,6 +1315,38 @@ mod tests {
                 .contains("Install via USB")
         );
         assert_eq!(why("something new"), "the phone refused it");
+    }
+
+    #[test]
+    fn every_screen_is_opened_with_the_key_the_service_was_given() {
+        let start = service_start("start-foreground-service", "k3y", Some(("t0k", "pr0")));
+
+        assert!(start.contains(".BridgeService --es key k3y"), "{start}");
+        assert!(start.contains("--es token t0k --es proof pr0"), "{start}");
+        for screen in [
+            sms_role_screen("k3y", "ask-1"),
+            notice_line("k3y", true, false),
+            notice_line("k3y", false, true),
+        ] {
+            assert!(screen.contains("--es key k3y "), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_start_only_for_the_notice_gives_the_key_and_no_token() {
+        let start = service_start("startservice", "k3y", None);
+
+        assert_eq!(
+            start,
+            format!("am startservice -n {PACKAGE}/.BridgeService --es key k3y")
+        );
+    }
+
+    #[test]
+    fn the_notice_is_opened_and_closed_as_asked() {
+        assert!(notice_line("k", true, false).ends_with("--ez transfer true"));
+        assert!(notice_line("k", false, false).ends_with("--ez transfer false"));
+        assert!(notice_line("k", false, true).ends_with("--ez done true"));
     }
 
     #[test]
