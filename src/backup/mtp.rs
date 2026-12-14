@@ -413,6 +413,7 @@ async fn walk(
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
+    let mut lists = NameLists::new(names, cards);
     let storages = device.storages().await.map_err(|e| {
         if lost(&e) {
             JobError::Disconnected.to_string()
@@ -566,6 +567,10 @@ async fn walk(
             let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
             drop_sums(root, sums, &replacing)
                 .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+            // When this fails, the save after the walk tries again and says so.
+            if !wanted.is_empty() {
+                let _ = lists.save_new(root, names, cards);
+            }
             for f in wanted {
                 // The sum of a copy the quick check calls the same; with none, the download
                 // replaces the copy.
@@ -611,6 +616,39 @@ async fn walk(
         }
     }
     Ok(())
+}
+
+/// The lists of renamed files as last saved during the walk.
+struct NameLists {
+    renamed: BTreeMap<String, String>,
+    cards: BTreeMap<String, String>,
+}
+
+impl NameLists {
+    /// The lists as `names` (the phone's own storage) and `cards` give them now.
+    fn new(names: &Names, cards: &Names) -> Self {
+        NameLists {
+            renamed: names.renamed(),
+            cards: cards.renamed(),
+        }
+    }
+
+    /// Saves each list that changed since it was last saved, before a download may take a
+    /// name given since: a run cut off after the download still finds the name next time, and
+    /// the file is not copied again under another one.
+    fn save_new(&mut self, root: &Path, names: &Names, cards: &Names) -> io::Result<()> {
+        let renamed = names.renamed();
+        if renamed != self.renamed {
+            save_renamed(root, &renamed)?;
+            self.renamed = renamed;
+        }
+        let card_names = cards.renamed();
+        if card_names != self.cards {
+            save_names(root, CARD_NAMES, &card_names)?;
+            self.cards = card_names;
+        }
+        Ok(())
+    }
 }
 
 /// A picked file of one folder that the walk downloads, once the folder is listed.
@@ -1381,6 +1419,30 @@ mod tests {
         );
         // Restore puts phone files back from the other list; the card's never goes in it.
         assert!(!dir.path().join(RENAMED).exists());
+    }
+
+    #[test]
+    fn a_name_given_in_a_folder_is_saved_before_its_files_are_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut names = Names::new(Default::default(), []);
+        let cards = Names::new(Default::default(), []);
+        let mut lists = NameLists::new(&names, &cards);
+        let (phone, own) = ("/sdcard/Docs/CON.txt", "files/Docs/CON.txt");
+        let local = names.claim(phone, own, &natural("files", "Docs/CON.txt"));
+
+        lists.save_new(root, &names, &cards).unwrap();
+        // The copy takes its place, then the app ends before the walk does.
+        fs::create_dir_all(root.join("files/Docs")).unwrap();
+        fs::write(root.join(&local), "x").unwrap();
+
+        let (before, _) = load_renamed_counted(root).unwrap();
+        let mut again = Names::new(before, [local.as_str()]);
+        assert_eq!(local, "files/Docs/_CON.txt");
+        assert_eq!(
+            again.claim(phone, own, &natural("files", "Docs/CON.txt")),
+            local
+        );
     }
 
     #[test]
