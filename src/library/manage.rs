@@ -3,7 +3,7 @@
 use crate::backup::{
     CARD_NAMES, CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT,
     load_names_counted, load_renamed, load_sum_file, load_sums, rel, save_names, sha256, sums_lost,
-    unhashed, update_sums,
+    unhashed, update_sums_with,
 };
 use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
@@ -11,11 +11,11 @@ use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
 use crate::store::{
-    StoredFile, copy_plain, is_scratch_folder, own_listed_sum, plain_path, plain_size,
+    StoredFile, copy_hashed, is_scratch_folder, own_listed_sum, plain_path, plain_size,
     same_contents, seal_in, stored,
 };
 use crate::words::{count, files, were};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -274,35 +274,41 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
-    let mut kept_names = Vec::new();
+    let mut kept_names = HashSet::new();
     let mut targets = Vec::new();
+    // The sum of each copy, made while it was written, so no copy is read again for it.
+    let mut made = HashMap::new();
     // Copied files get sums, and their real phone names, whichever way the merge ends. Files
     // that kept their name keep their real phone name too; " (2)" copies restore as named.
-    let end = |targets: &[PathBuf], kept_names: &[String]| {
-        let carried = |into_map: &BTreeMap<BackupRel, String>,
-                       from_map: &BTreeMap<BackupRel, String>| {
-            let mut map = into_map.clone();
-            for (local, remote) in from_map {
-                if kept_names.iter().any(|k| k == local.as_str()) {
-                    map.entry(local.clone()).or_insert_with(|| remote.clone());
+    let end =
+        |targets: &[PathBuf], kept_names: &HashSet<String>, made: &HashMap<PathBuf, String>| {
+            let carried = |into_map: &BTreeMap<BackupRel, String>,
+                           from_map: &BTreeMap<BackupRel, String>| {
+                let mut map = into_map.clone();
+                for (local, remote) in from_map {
+                    if kept_names.contains(local.as_str()) {
+                        map.entry(local.clone()).or_insert_with(|| remote.clone());
+                    }
                 }
-            }
-            map
+                map
+            };
+            let names = write_whole(
+                &into.at(&BackupRel::fixed(RENAMED)),
+                carried(&map, &from_names)
+                    .iter()
+                    .map(|(l, r)| format!("{l}\t{r}\n"))
+                    .collect::<String>()
+                    .as_bytes(),
+            )
+            .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
+            (
+                names,
+                update_sums_with(into, &[], targets, made.clone(), report),
+            )
         };
-        let names = write_whole(
-            &into.at(&BackupRel::fixed(RENAMED)),
-            carried(&map, &from_names)
-                .iter()
-                .map(|(l, r)| format!("{l}\t{r}\n"))
-                .collect::<String>()
-                .as_bytes(),
-        )
-        .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
-        (names, update_sums(into, &[], targets, report))
-    };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = end(&targets, &kept_names);
+            let _ = end(&targets, &kept_names, &made);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -321,7 +327,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             continue;
         }
         let Some(rel) = BackupRel::new(&plain_rel) else {
-            let _ = end(&targets, &kept_names);
+            let _ = end(&targets, &kept_names, &made);
             return Err(format!(
                 "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -353,22 +359,25 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = end(&targets, &kept_names);
+            let _ = end(&targets, &kept_names, &made);
             return Err(format!("Cannot write in {}: {e}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
         let copy =
-            seal_in(into, &target).and_then(|seal| copy_plain(&f.path, &target, seal.as_ref()));
+            seal_in(into, &target).and_then(|seal| copy_hashed(&f.path, &target, seal.as_ref()));
         match copy {
-            Ok(at) => targets.push(at),
+            Ok(c) => {
+                made.insert(c.at.clone(), c.sum);
+                targets.push(c.at);
+            }
             Err(e) => {
-                let _ = end(&targets, &kept_names);
+                let _ = end(&targets, &kept_names, &made);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
         }
         if k == 1 {
             copied += 1;
-            kept_names.push(plain_rel);
+            kept_names.insert(plain_rel);
         } else {
             renamed_n += 1;
             if plain_rel.starts_with("data/") {
@@ -376,7 +385,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    let (names, sums) = end(&targets, &kept_names);
+    let (names, sums) = end(&targets, &kept_names, &made);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),
@@ -456,6 +465,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::update_sums;
     use crate::disk::folder_size;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
@@ -533,6 +543,39 @@ mod tests {
         );
         assert!(again.starts_with("Copied 0 files. 3 files were"), "{again}");
         assert!(merge_backups(&a, root.path(), &|_| {}).is_err());
+    }
+
+    #[test]
+    fn a_stopped_merge_keeps_the_sums_of_the_files_it_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/a.jpg", "one"), ("files/b.jpg", "two")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+
+        // Stop is pressed while the first file is copied.
+        let said = merge_backups(&a, &b, &|m| {
+            if matches!(m, Msg::Progress { done: 0, .. }) {
+                cancel.stop();
+            }
+        });
+
+        assert!(said.unwrap_err().starts_with("You stopped copying. 1 file"));
+        let copied: Vec<String> = ["files/a.jpg", "files/b.jpg"]
+            .into_iter()
+            .filter(|p| b.join(p).exists())
+            .map(String::from)
+            .collect();
+        let sums = load_sums(&b).unwrap();
+        assert_eq!(
+            sums.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
+            copied
+        );
+        assert_eq!(
+            sums[copied[0].as_str()],
+            sha256(&b.join(&copied[0])).unwrap()
+        );
     }
 
     #[test]

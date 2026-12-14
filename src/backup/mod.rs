@@ -33,7 +33,7 @@ pub use checksums::{
     CARD_NAMES, CHECKSUMS, DAMAGED_SUMS, RENAMED, backup_rel, load_renamed, load_sums, read_sums,
     rel, sha256, sha256_bytes, unhashed, update_sums, verify, write_sums,
 };
-pub(crate) use checksums::{load_names_counted, save_names};
+pub(crate) use checksums::{load_names_counted, save_names, update_sums_with};
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
