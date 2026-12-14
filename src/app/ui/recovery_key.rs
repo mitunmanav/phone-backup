@@ -12,7 +12,8 @@ pub(super) fn recovery_dialog(
     kept: &mut bool,
 ) -> bool {
     let muted = |s: &str| RichText::new(s).color(t.muted);
-    // Why the printable page could not be saved, kept while this dialog is open.
+    // Why the key could not be copied or the printable page saved, kept while this dialog is
+    // open.
     let failed = egui::Id::unique("recovery page not saved");
     let done = must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
         ui.label("If the password is ever forgotten, this key opens the backup instead. It is shown only now.");
@@ -21,7 +22,13 @@ pub(super) fn recovery_dialog(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if quiet(ui, t, "Copy", true).clicked() {
-                crate::clip::copy_secret(ui.ctx(), key);
+                if crate::clip::copy_secret(ui.ctx(), key) {
+                    ui.data_mut(|d| d.remove::<String>(failed));
+                } else {
+                    // Never copied the ordinary way: Windows would keep it in its history.
+                    let why = "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.".to_string();
+                    ui.data_mut(|d| d.insert_temp(failed, why));
+                }
             }
             if quiet(ui, t, "Save printable page…", true).clicked()
                 && let Some(file) = rfd::FileDialog::new()
