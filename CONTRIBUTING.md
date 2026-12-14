@@ -41,7 +41,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | End-of-job sounds | `src/app/sound.rs` |
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
-| Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs` |
+| Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs`; the lock that keeps two computers out of one backup in `src/disk/lock.rs` |
 | Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`) |
 | The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
 | Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |
@@ -56,10 +56,11 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs`, `src/password/recovery.rs` |
 | Turning a password on or off for files already saved | `src/password/protect.rs` |
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
-| Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`) |
+| Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`); time zones for the calendar in `zone.rs` |
 | Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds with a warning, only the helper is missing. `build-helper.ps1` does both steps, and fails rather than build without the helper |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`, its line protocol in `src/phone/conn.rs`; the backup's data step in `src/backup/adb.rs` calls it |
+| A crate fixed here before its own release has the fix | `vendor/`; see its `README.md` |
 | The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |
 | The website | `docs/` (plain HTML, CSS and JS, no build step; `docs/.vercelignore` decides which files go live). `npm ci --prefix .github/site` then `node .github/site/check.mjs` checks what goes live, links and plain English, `node .github/site/serve.mjs` serves it the way Vercel does; the Site check workflow also runs Lighthouse on every page |
 
