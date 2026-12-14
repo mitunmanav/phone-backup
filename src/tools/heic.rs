@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 /// The most Exif a JPG can hold: one APP1 segment of 65,535 bytes, less its length and name.
 const EXIF_MAX: usize = 65_527;
 
+/// The biggest colour profile a JPG can hold: 255 APP2 segments, each less its length, name and
+/// numbers. A bigger one would fail the whole JPG.
+const ICC_MAX: usize = 255 * 65_519;
+
 /// The biggest HEIC file converted: the whole file is read into memory first.
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 
@@ -323,7 +327,11 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     };
     let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
     // The decoder has already turned the picture upright.
-    encode_jpg(&rgb, d.exif_data().map(|e| upright(e.clone())))
+    encode_jpg(
+        &rgb,
+        d.exif_data().map(|e| upright(e.clone())),
+        d.icc_data().cloned(),
+    )
 }
 
 /// A picture's size from its header, before any pixels are made: one over [`MAX_PIXELS`], or
@@ -342,14 +350,22 @@ fn too_many_pixels(w: usize, h: usize) -> bool {
 }
 
 /// A picture as a JPG of quality 90 in memory, and whether `exif` is in it: none given, too big
-/// for a JPG, or refused by the encoder leaves it out.
-fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<(Vec<u8>, bool), String> {
+/// for a JPG, or refused by the encoder leaves it out. The colour profile `icc` goes in with it
+/// when it fits, so a photo taken in a wide colour space keeps its colours.
+fn encode_jpg(
+    rgb: &image::RgbImage,
+    exif: Option<Vec<u8>>,
+    icc: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, bool), String> {
     use image::ImageEncoder;
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
     let kept = exif
         .filter(|e| e.len() <= EXIF_MAX)
         .is_some_and(|exif| enc.set_exif_metadata(exif).is_ok());
+    if let Some(icc) = icc.filter(|p| p.len() <= ICC_MAX) {
+        let _ = enc.set_icc_profile(icc);
+    }
     enc.write_image(
         rgb,
         rgb.width(),
@@ -483,14 +499,14 @@ mod tests {
 
     #[test]
     fn a_jpg_keeps_exif_that_fits() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
         assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
         assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 4);
     }
 
     #[test]
     fn exif_too_big_for_a_jpg_is_left_out() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!jpg.windows(6).any(|w| w == b"Exif\0\0"));
         let back = image::load_from_memory(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (4, 3));
@@ -500,13 +516,34 @@ mod tests {
     fn a_jpg_saved_without_its_photo_details_is_counted() {
         // Each JPG made says whether the photo's details went in; heic_until counts the ones
         // that did not.
-        let (with, kept) = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        let (with, kept) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
         assert!(kept && with.windows(6).any(|w| w == b"Exif\0\0"));
-        let (without, kept) = encode_jpg(&picture(), None).unwrap();
+        let (without, kept) = encode_jpg(&picture(), None, None).unwrap();
         assert!(!kept && !without.windows(6).any(|w| w == b"Exif\0\0"));
-        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!kept);
     }
+
+    #[test]
+    fn a_jpg_keeps_the_photos_colour_profile() {
+        let profile = b"a made-up colour profile".to_vec();
+
+        let (with, _) = encode_jpg(&picture(), None, Some(profile.clone())).unwrap();
+        let (without, _) = encode_jpg(&picture(), None, None).unwrap();
+
+        let segment = [&b"ICC_PROFILE\0\x01\x01"[..], &profile].concat();
+        assert!(with.windows(segment.len()).any(|w| w == segment));
+        assert!(!without.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+        assert_eq!(image::load_from_memory(&with).unwrap().width(), 4);
+    }
+
+    #[test]
+    fn a_colour_profile_too_big_for_a_jpg_is_left_out() {
+        let (jpg, _) = encode_jpg(&picture(), None, Some(vec![0; ICC_MAX + 1])).unwrap();
+
+        assert!(!jpg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+    }
+
     #[test]
     fn heic_and_heif_of_one_name_get_their_own_jpg() {
         let root = Path::new("backup");
