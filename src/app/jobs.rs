@@ -642,7 +642,7 @@ struct Paced {
 impl Paced {
     /// The messages to send now for `m`, which came at `now`.
     fn pass(&mut self, m: Msg, now: Instant) -> Vec<Msg> {
-        let Msg::Progress { done, total, .. } = &m else {
+        let (Msg::Progress { done, total, .. } | Msg::Checking { done, total, .. }) = &m else {
             return self.held.take().into_iter().chain([m]).collect();
         };
         // A count with no total yet (0) is never the last.
@@ -692,6 +692,22 @@ mod tests {
                 _ => 0,
             })
             .collect()
+    }
+
+    #[test]
+    fn counts_of_files_checked_are_paced_like_counts_copied() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let checked = |done| Msg::Checking {
+            done,
+            total: 100,
+            now: String::new(),
+        };
+
+        assert_eq!(paced.pass(checked(1), at(0)).len(), 1);
+        assert!(paced.pass(checked(2), at(30)).is_empty());
+        assert_eq!(paced.pass(checked(100), at(40)).len(), 1);
     }
 
     #[test]

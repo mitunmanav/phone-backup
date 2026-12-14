@@ -7,7 +7,7 @@ use phone_backup::backup::{
     update_sums, verify,
 };
 use phone_backup::disk::{is_staging, walk};
-use phone_backup::job::JobError;
+use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::restore::saved_apps;
@@ -623,6 +623,75 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
     assert_eq!(s.copied, 1, "{:?}", s.errors);
     assert_eq!(text(&root, "files/Documents/notes.txt"), "NOTES");
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+/// What a backup with "Check file contents" said while it checked.
+struct Checked {
+    ended: Result<(), String>,
+    /// The counts of the phone's hashing: (done, total).
+    on_phone: Vec<(usize, usize)>,
+    /// The counts of the copies on this computer, with the file each names.
+    here: Vec<(usize, usize, String)>,
+}
+
+/// Backs up `phone` into `dest` with "Check file contents" on. `each` sees every message first.
+fn counts_while_checking(phone: &FakePhone, dest: &Path, each: &dyn Fn(&Msg)) -> Checked {
+    let on_phone = std::cell::RefCell::new(Vec::new());
+    let here = std::cell::RefCell::new(Vec::new());
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+    let r = adb_backup(phone, "Pixel", dest, pick, &|m| {
+        each(&m);
+        if let Msg::Checking { done, total, now } = m {
+            if now.is_empty() {
+                on_phone.borrow_mut().push((done, total));
+            } else {
+                here.borrow_mut().push((done, total, now));
+            }
+        }
+    });
+    Checked {
+        ended: r.map(|_| ()),
+        on_phone: on_phone.into_inner(),
+        here: here.into_inner(),
+    }
+}
+
+#[test]
+fn checking_contents_counts_the_files_hashed_on_the_phone_and_here() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+
+    let Checked {
+        ended,
+        on_phone,
+        here,
+    } = counts_while_checking(&phone, dest.path(), &|_| {});
+
+    ended.unwrap();
+    assert_eq!(on_phone.last(), Some(&(3, 3)), "{on_phone:?}");
+    assert!(here.iter().all(|(_, total, _)| *total == 3), "{here:?}");
+    assert_eq!(here.last().map(|(done, ..)| *done), Some(3), "{here:?}");
+}
+
+#[test]
+fn stop_while_the_copies_here_are_checked_ends_the_backup() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+    let cancel = Cancel::new();
+    let _job = cancel.enter();
+
+    let checked = counts_while_checking(&phone, dest.path(), &|m| {
+        if matches!(m, Msg::Checking { now, .. } if !now.is_empty()) {
+            cancel.stop();
+        }
+    });
+
+    assert_eq!(checked.ended.unwrap_err(), JobError::Stopped.to_string());
 }
 
 #[test]

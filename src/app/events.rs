@@ -82,6 +82,12 @@ impl App {
                 self.fraction = None;
             }
             Msg::Tiles(done, total) => self.tiles = Some((done, total)),
+            // Not a copy: the time left of the copy starts with its own first count.
+            Msg::Checking { done, total, now } => {
+                self.now = now;
+                self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
+                self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
+            }
             Msg::Progress { done, total, now } => {
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
@@ -518,6 +524,28 @@ mod tests {
         ));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.export_msg.is_none());
+    }
+
+    #[test]
+    fn checking_file_contents_shows_its_own_count_and_leaves_the_copy_clock_alone() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Checking {
+                done: 2,
+                total: 10,
+                now: "files/DCIM/a.jpg".into(),
+            },
+        ));
+
+        assert_eq!(app.status, "Checking 2 of 10 files…");
+        assert_eq!(app.now, "files/DCIM/a.jpg");
+        assert_eq!(app.fraction, Some(0.2));
+        assert!(!app.timed);
+        app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]

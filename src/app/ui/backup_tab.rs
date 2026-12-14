@@ -63,6 +63,15 @@ const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
+/// What "Check file contents" costs: over File transfer every file comes from the phone again.
+fn check_contents_note(file_transfer: bool) -> &'static str {
+    if file_transfer {
+        "Also copies a file that changed without a new size or date. Slower: every file is downloaded again."
+    } else {
+        "Also copies a file that changed without a new size or date. Slower: every file is read again."
+    }
+}
+
 /// Switches one type of file. With files off altogether, turning one on means only that one.
 fn toggle_kind(pick: &mut Pick, k: usize) {
     if !pick.files {
@@ -1197,12 +1206,7 @@ impl App {
                 });
                 heading(ui, "Checking");
                 ui.checkbox(&mut pick.check_contents, "Check file contents");
-                ui.label(
-                    RichText::new(
-                        "Also copies a file that changed without a new size or date. Slower: every file is read again.",
-                    )
-                    .color(t.muted),
-                );
+                ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
                 if let Some((.., total, n)) = tally {
                     ui.add_space(8.0);
                     ui.label(format!(
@@ -1380,6 +1384,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checking_contents_over_file_transfer_says_every_file_is_downloaded_again() {
+        assert!(check_contents_note(true).ends_with("every file is downloaded again."));
+        assert!(check_contents_note(false).ends_with("every file is read again."));
+    }
 
     /// A backup of 9 files that went well.
     fn backed_up(full: bool) -> Summary {

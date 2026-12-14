@@ -287,6 +287,13 @@ pub enum Msg {
         total: usize,
         now: String,
     },
+    /// How far "Check file contents" got: files hashed on the phone, then their copies on this
+    /// computer (`now`, the one being read).
+    Checking {
+        done: usize,
+        total: usize,
+        now: String,
+    },
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
     Phones(Vec<Phone>),

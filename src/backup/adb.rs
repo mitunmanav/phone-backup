@@ -17,7 +17,7 @@ use crate::disk::{
     BackupRel, BackupRoot, fits, free_on, lock_backup, remove_stale_staging, safe_name,
     stale_staging_note, write_whole,
 };
-use crate::job::{JobError, Msg, stopped};
+use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{Device, STORAGES, adb, helper, is_wifi, logged_for, storage_names};
@@ -507,7 +507,7 @@ pub fn adb_backup_run(
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let changed = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
-        changed_inside(phone, &jobs, &disk)?
+        changed_inside(phone, &jobs, &disk, report)?
     } else {
         HashSet::new()
     };
@@ -645,27 +645,62 @@ fn changed_inside(
     phone: &dyn Device,
     jobs: &[Job],
     disk: &Disk,
+    report: &dyn Fn(Msg),
 ) -> Result<HashSet<String>, String> {
     let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
     let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
+    let checked = |done: usize, total: usize, now: String| {
+        if total > 0 {
+            report(Msg::Checking { done, total, now });
+        }
+    };
     // Each line runs until it ends, unless Stop or an unplug ends it first.
+    let hashed = std::cell::Cell::new(0usize);
     let out = crate::phone::each("sha256sum", &paths, |line| match phone.interrupted() {
         Some(_) => None,
-        None => phone.shell(line).ok(),
+        None => {
+            let out = phone.shell(line).ok()?;
+            // One line for each file the phone hashed.
+            hashed.set(
+                hashed
+                    .get()
+                    .saturating_add(out.lines().count())
+                    .min(paths.len()),
+            );
+            checked(hashed.get(), paths.len(), String::new());
+            Some(out)
+        }
     });
     if let Some(why) = phone.interrupted() {
         return Err(why.into());
     }
     let on_phone = phone_sums(&out);
-    let mut changed = HashSet::new();
-    for j in same {
-        if stopped() {
-            return Err(JobError::Stopped.into());
-        }
+    // With no phone sum a file is copied anyway, so its copy is not read.
+    let (asked, unsure): (Vec<&Job>, Vec<&Job>) = same
+        .into_iter()
+        .partition(|j| on_phone.contains_key(j.remote.as_str()));
+    let mut changed: HashSet<String> = unsure.iter().map(|j| j.remote.clone()).collect();
+    let mut shown = usize::MAX;
+    // The copies on this computer are read a few at a time; None for those Stop left unread.
+    let ours = par_map(
+        &asked,
+        |j| (!stopped()).then(|| backup_sum(&j.local)),
+        &mut |n| {
+            if n != shown {
+                shown = n;
+                // At the end, the last one read.
+                let now = asked.get(n).or(asked.last());
+                let now = now.map(|j| j.local.display().to_string());
+                checked(n, asked.len(), now.unwrap_or_default());
+            }
+        },
+    );
+    if stopped() {
+        return Err(JobError::Stopped.into());
+    }
+    for (j, ours) in asked.iter().zip(ours) {
         let theirs = on_phone.get(j.remote.as_str()).copied();
-        // With no phone sum it is copied anyway, so its copy is not read.
-        let ours = theirs.and_then(|_| backup_sum(&j.local));
-        if contents_differ(theirs, ours.as_deref()) {
+        if contents_differ(theirs, ours.flatten().as_deref()) {
             changed.insert(j.remote.clone());
         }
     }
