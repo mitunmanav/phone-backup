@@ -202,6 +202,17 @@ impl StoredFile {
         }
     }
 
+    /// Ok when the file opens where it is kept: a sealed file's first chunk is opened, which
+    /// fails (`InvalidData`) for a file sealed for another place or another backup, or one
+    /// whose start was changed. A plain file always opens. Err when its backup is locked.
+    pub fn opens(&self) -> io::Result<()> {
+        if self.sealed_home().is_none() {
+            return Ok(());
+        }
+        let mut first = [0; 1];
+        self.open()?.read(&mut first).map(drop)
+    }
+
     /// The size of the file's own bytes, when `stored_len` bytes are kept on disk. None for a
     /// sealed file of a size no sealed file has.
     pub fn plain_len(&self, stored_len: u64) -> Option<u64> {

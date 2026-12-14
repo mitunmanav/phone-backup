@@ -8,7 +8,7 @@ use crate::disk::{
     BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
     no_link_below, rename_patiently, walk, write_whole,
 };
-use crate::password::{Scope, crypt, key_of, lock_of};
+use crate::password::{ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed};
 use crate::store::{plain_path, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
@@ -21,6 +21,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const HISTORY: &str = "history";
 
 pub(super) const RUN: &str = "run.json";
+
+/// The place in a backup of the record of the run `name`, as its signature names it.
+pub(crate) fn record_name(name: &str) -> String {
+    format!("{HISTORY}/{name}/{RUN}")
+}
 
 /// Beside `run.json` while a run goes on: one line per copy kept and per file added, each on
 /// the drive before the backup goes on, so a kill or a power cut between two saves of
@@ -480,6 +485,41 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     Some(v)
 }
 
+/// True when the record of run `name` was changed since this app signed it (see
+/// `password::check_list`). A record that is unsigned, or cannot be checked, is taken as it is.
+pub(crate) fn record_changed(root: &Path, name: &str) -> bool {
+    run_dir(root, name)
+        .and_then(|dir| fs::read(dir.at(&BackupRel::fixed(RUN))).ok())
+        .is_some_and(|bytes| check_list(root, &record_name(name), &bytes) == ListCheck::Changed)
+}
+
+/// Signs the record of every run kept, as it is now, when the backup is unlocked: for a
+/// password just set, which finds them unsigned.
+pub(crate) fn sign_records(root: &Path) -> std::io::Result<()> {
+    for run in read_runs(root)? {
+        let Some(dir) = run_dir(root, &run.name) else {
+            continue;
+        };
+        match fs::read(dir.at(&BackupRel::fixed(RUN))) {
+            Ok(bytes) => save_signed(root, &record_name(&run.name), &bytes, || Ok(()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The titles of the runs whose records the backup as it was right after run `name` is put
+/// together from ([`as_of`]), the later ones, that were changed since this app signed them.
+pub fn changed_records(root: &Path, name: &str) -> Vec<String> {
+    let runs = try_runs(root).unwrap_or_default();
+    let later = runs.iter().skip_while(|r| r.name != name).skip(1);
+    later
+        .filter(|r| record_changed(root, &r.name))
+        .map(Run::title)
+        .collect()
+}
+
 /// What a restore or the Read page says when the version picked is not kept any more.
 fn no_longer_kept(name: &str) -> String {
     let run = Run {
@@ -566,8 +606,11 @@ pub fn rename_in_runs(
                     )
                 })?;
             }
-            write_whole(&dir.at(&BackupRel::fixed(RUN)), run.to_json().as_bytes())
-                .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
+            let json = run.to_json();
+            save_signed(root, &record_name(&run.name), json.as_bytes(), || {
+                write_whole(&dir.at(&BackupRel::fixed(RUN)), json.as_bytes())
+            })
+            .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
             // Its lines are in run.json now, under the new names.
             let _ = delete(&dir.at(&BackupRel::fixed(LOG)));
         }
@@ -1011,10 +1054,10 @@ impl Recorder {
 
     fn save(&self, run: &Run) -> std::io::Result<()> {
         fs::create_dir_all(&self.dir)?;
-        write_whole(
-            &self.dir.at(&BackupRel::fixed(RUN)),
-            run.to_json().as_bytes(),
-        )
+        let json = run.to_json();
+        save_signed(&self.root, &record_name(&run.name), json.as_bytes(), || {
+            write_whole(&self.dir.at(&BackupRel::fixed(RUN)), json.as_bytes())
+        })
     }
 
     /// The last save of the run's record, once: then its log is no longer needed.

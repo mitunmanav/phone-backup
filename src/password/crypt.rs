@@ -56,6 +56,10 @@ const SETTINGS_INFO: &[u8] = b"phone-backup settings key v1";
 
 const PLACE_INFO: &[u8] = b"phone-backup place v1\n";
 
+const LISTS_INFO: &[u8] = b"phone-backup lists key v1";
+
+const LIST_INFO: &[u8] = b"phone-backup list v1\n";
+
 /// What every chunk of a file is bound to besides its key, id and number.
 #[derive(Clone, Copy, Debug)]
 enum Bound<'a> {
@@ -281,15 +285,44 @@ pub fn signed(key: &Key, settings: &[u8], sig: &[u8]) -> bool {
     mac.verify_slice(sig).is_ok()
 }
 
+fn settings_mac(key: &Key) -> hmac::Hmac<sha2::Sha256> {
+    mac_for(key, SETTINGS_INFO)
+}
+
+/// Signs `bytes`, a list a backup keeps beside its files (its checksums, or a version's
+/// record) saved under the name `name`, with the data key: HMAC-SHA256 under a key made from it
+/// for lists alone, so nobody without the password can change a list, or pass one off as
+/// another, unseen. `name` holds no line break.
+pub fn sign_list(key: &Key, name: &str, bytes: &[u8]) -> [u8; 32] {
+    use hmac::Mac;
+    list_mac(key, name, bytes).finalize().into_bytes().into()
+}
+
+/// True when `sig` is [`sign_list`] of `name` and `bytes` with `key`. Compared in constant time.
+pub fn signed_list(key: &Key, name: &str, bytes: &[u8], sig: &[u8]) -> bool {
+    use hmac::Mac;
+    list_mac(key, name, bytes).verify_slice(sig).is_ok()
+}
+
+fn list_mac(key: &Key, name: &str, bytes: &[u8]) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut mac = mac_for(key, LISTS_INFO);
+    mac.update(LIST_INFO);
+    mac.update(name.as_bytes());
+    mac.update(b"\n");
+    mac.update(bytes);
+    mac
+}
+
 #[expect(
     clippy::expect_used,
     reason = "32 bytes is a valid HKDF length and HMAC takes any key length: neither can fail"
 )]
-fn settings_mac(key: &Key) -> hmac::Hmac<sha2::Sha256> {
+fn mac_for(key: &Key, info: &[u8]) -> hmac::Hmac<sha2::Sha256> {
     use hmac::KeyInit as _;
     let mut k = Zeroizing::new([0; 32]);
     hkdf::Hkdf::<sha2::Sha256>::new(None, key.bytes())
-        .expand(SETTINGS_INFO, k.as_mut_slice())
+        .expand(info, k.as_mut_slice())
         .expect("32 bytes is a valid HKDF length");
     hmac::Hmac::<sha2::Sha256>::new_from_slice(k.as_slice()).expect("HMAC takes any key length")
 }
@@ -1012,6 +1045,38 @@ mod tests {
         assert!(!signed(&data, b"scope=data", &sig));
         assert!(!signed(&Key::random(), b"scope=all", &sig));
         assert!(!signed(&data, b"scope=all", &sig[..31]));
+    }
+
+    #[test]
+    fn a_list_signature_matches_only_its_list_name_and_key() {
+        let data = Key::random();
+        let sig = sign_list(&data, "checksums.sha256", b"ab  files/a.jpg\n");
+        assert!(signed_list(
+            &data,
+            "checksums.sha256",
+            b"ab  files/a.jpg\n",
+            &sig
+        ));
+        assert!(!signed_list(
+            &data,
+            "checksums.sha256",
+            b"ab  files/b.jpg\n",
+            &sig
+        ));
+        assert!(!signed_list(
+            &data,
+            "history/r1/run.json",
+            b"ab  files/a.jpg\n",
+            &sig
+        ));
+        assert!(!signed_list(
+            &Key::random(),
+            "checksums.sha256",
+            b"ab  files/a.jpg\n",
+            &sig
+        ));
+        // Not the settings signature under another name: each has a key of its own.
+        assert!(!signed(&data, b"ab  files/a.jpg\n", &sig));
     }
 
     #[test]

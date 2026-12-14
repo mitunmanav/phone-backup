@@ -3,7 +3,8 @@
 use crate::backup::sha256;
 use crate::disk::{BackupRoot, no_link_below};
 use crate::job::{Msg, stopped};
-use crate::library::history::{HISTORY, RUN, run_dir, try_runs};
+use crate::library::history::{HISTORY, RUN, record_changed, run_dir, try_runs};
+use crate::store::StoredFile;
 use crate::words::{count, files};
 use std::path::Path;
 
@@ -33,7 +34,16 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
     };
     let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
     let mut done = 0;
+    // Unlocked, a sealed copy is also opened, which shows one sealed for another place.
+    let unlocked = crate::password::key(root).is_some();
     for run in &runs {
+        if record_changed(root, &run.name) {
+            found.lines.push(format!(
+                "Version {}: its record ({HISTORY}/{}/{RUN}) was changed since Phone Backup last saved it, so the checksums it lists cannot be trusted.",
+                run.title(),
+                run.name
+            ));
+        }
         if run.damaged {
             found.lines.push(format!(
                 "Version {}: its record ({HISTORY}/{}/{RUN}) is damaged, so its list of older copies was made again from the files in its folder, without their checksums.",
@@ -65,7 +75,8 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
                     Err(_) => missing.push(r.path.as_str()),
                     Ok(s) => {
                         found.checked += 1;
-                        if s != *want {
+                        let opens = || !unlocked || StoredFile::at(&at).opens().is_ok();
+                        if s != *want || !opens() {
                             changed.push(r.path.as_str());
                         }
                     }

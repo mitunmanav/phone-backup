@@ -9,7 +9,7 @@ use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
-use crate::password::{LOCK, LOCK_COPY, Scope, finished_lock_of, locked};
+use crate::password::{LOCK, LOCK_COPY, SIGNED_LISTS, Scope, finished_lock_of, locked};
 use crate::store::{
     StoredFile, copy_hashed, is_scratch_folder, own_listed_sum, plain_path, plain_size,
     same_contents, seal_in, stored,
@@ -74,7 +74,7 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 10] = [
+const OWN_FILES: [&str; 11] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
@@ -83,6 +83,7 @@ const OWN_FILES: [&str; 10] = [
     DAMAGED_SUMS,
     LOCK,
     LOCK_COPY,
+    SIGNED_LISTS,
     PHONE_ID,
     PHONE_TAG,
 ];
@@ -511,6 +512,7 @@ mod tests {
                 ("files/DCIM/new.jpg", "new"),
                 (REPORT, "a's report"),
                 (CHECKSUMS, "a's sums"),
+                (SIGNED_LISTS, "a's signatures"),
             ],
         );
         put(
@@ -535,6 +537,7 @@ mod tests {
         );
         // A's sums are not copied as a file; B's list gains the copied files.
         assert!(!b.join("checksums (2).sha256").exists());
+        assert!(!b.join(SIGNED_LISTS).exists() && !b.join("checksums (2).sig").exists());
         let sums = read(CHECKSUMS);
         assert!(
             sums.contains("new.jpg") && sums.contains("clash (2).jpg"),

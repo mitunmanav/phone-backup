@@ -533,8 +533,15 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
         sig: None,
     };
     lock.sign(&data);
+    // Signatures left from an earlier password would not match the new key.
+    super::lists::forget_signatures(root)
+        .map_err(|e| format!("Cannot remove {}: {e}", super::lists::SIGNED_LISTS))?;
     save(root, &lock)?;
     keys().insert(lock.id, (data, true));
+    // The lists the backup has now are signed for the new key. One that cannot be signed
+    // stays unsigned, which is taken as it is.
+    let _ = crate::backup::sign_sums(root);
+    let _ = crate::library::sign_records(root);
     Ok(())
 }
 
@@ -595,6 +602,10 @@ pub(crate) fn drop_password(root: &Path) -> Result<(), String> {
         keys().remove(&lock.id);
     }
     forget_read(root);
+    // Signatures first: lists left unsigned while the password file is still there are taken
+    // as they are.
+    super::lists::forget_signatures(root)
+        .map_err(|e| format!("Cannot remove {}: {e}", super::lists::SIGNED_LISTS))?;
     for name in [LOCK_COPY, LOCK] {
         match delete(&root.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

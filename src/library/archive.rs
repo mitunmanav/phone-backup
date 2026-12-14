@@ -13,8 +13,8 @@ use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
 use crate::library::survey::{Survey, directory_fits, entry_time, survey};
 use crate::password::{
-    LOCK, LOCK_COPY, Scope, crypt, finished_lock_of, forget, hex, key, key_settings, make_recovery,
-    protect_until, relist, set_password, unhex,
+    LOCK, LOCK_COPY, SIGNED_LISTS, Scope, crypt, finished_lock_of, forget, hex, key, key_settings,
+    make_recovery, protect_until, relist, set_password, unhex,
 };
 use crate::store::{StoredFile, is_scratch_folder, one_form_each, plain_path, plain_size};
 use crate::words::{changed_since_backup, count, files, size, were};
@@ -136,7 +136,7 @@ fn archive_files(root: &Path, sealed: bool) -> Result<Vec<PathBuf>, String> {
     let all: Vec<PathBuf> = found
         .files
         .into_iter()
-        .filter(|f| f.rel != CHECKSUMS && !is_named(&f.rel, &[LOCK, LOCK_COPY]))
+        .filter(|f| f.rel != CHECKSUMS && !is_named(&f.rel, &[LOCK, LOCK_COPY, SIGNED_LISTS]))
         .map(|f| f.path)
         .collect();
     // A file kept both plain and sealed would go in the zip twice under one name. Only the
@@ -751,8 +751,9 @@ fn unpack<R: Read + io::Seek>(
             continue;
         }
         let name_s = name.as_str();
-        // A password file is never taken from an archive: the backup gets its own.
-        if is_named(name_s, &[LOCK, LOCK_COPY]) {
+        // A password file is never taken from an archive: the backup gets its own, and with
+        // it signatures of its own.
+        if is_named(name_s, &[LOCK, LOCK_COPY, SIGNED_LISTS]) {
             continue;
         }
         if is_named(name_s, &[MARK]) {
@@ -1251,8 +1252,11 @@ mod tests {
         save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
         assert!(archive_has_password(&zip).unwrap());
 
-        // Inside, the files are plain and encrypted by the zip's own AES.
+        // Inside, the files are plain and encrypted by the zip's own AES. The signatures of
+        // the backup's lists are its own, like its password file, and stay behind.
         let mut a = open_zip(&zip).unwrap();
+        assert!(root.join(SIGNED_LISTS).exists());
+        assert!(a.by_name_decrypt(SIGNED_LISTS, b"zip pw").is_err());
         let mut text = String::new();
         a.by_name_decrypt("data/sms.txt", b"zip pw")
             .unwrap()
@@ -1443,10 +1447,14 @@ mod tests {
     fn password_files_in_an_archive_are_skipped() {
         let out = tempfile::tempdir().unwrap();
         let zip = out.path().join("odd.zip");
-        zip_with(&zip, &[("files/a.jpg", None), (LOCK, None)]);
+        zip_with(
+            &zip,
+            &[("files/a.jpg", None), (LOCK, None), (SIGNED_LISTS, None)],
+        );
         let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
         assert!(opened.folder.join("files/a.jpg").exists());
         assert!(!opened.folder.join(LOCK).exists());
+        assert!(!opened.folder.join(SIGNED_LISTS).exists());
         assert!(!crate::password::has_password(&opened.folder));
     }
 

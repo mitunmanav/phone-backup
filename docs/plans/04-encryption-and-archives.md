@@ -104,6 +104,18 @@ than `plan/04-encryption-and-archives`.
   finder's "kept" copies, a merge that renames, a copy into another backup) is opened and sealed
   again for its new place. `PBE1` files from older versions still open anywhere, and stay as
   they are until they are next sealed.
+- From 2.2, a backup with a password also signs the lists it checks files by: `checksums.sha256`
+  and each version's `history/<run>/run.json`. `checksums.sig` holds one `<hex>  <list>` line
+  each, HMAC-SHA256 under a key made from the data key (HKDF, `phone-backup lists key v1`) over
+  `phone-backup list v1`, a line end, the list's path, a line end and its bytes. A list is
+  signed each time it is saved while the backup is unlocked, and setting a password signs the
+  lists already there; one saved while locked loses its signature. Once unlocked, Verify and
+  Restore say when a list was changed since it was signed, and Verify also opens each sealed
+  file it checks, so one sealed for another place is named as changed. A list with no
+  signature (from an older version, or saved while locked) is taken as it is, so older backups
+  still verify and restore. The signatures are the backup's own: they are never put in an
+  archive or merged, and removing the password removes them. Taking `checksums.sig` away is not
+  caught: the password file does not name it, so older versions can still open the backup.
 - `src/backup/lock.rs`: `encryption.json` holds the settings, salt, wrapped key, scope
   (`data` or `all`), the key wrapped by the recovery key, and an `unfinished` mark. Unlocked
   keys live in memory for the session, by the backup's random id (so a rename keeps them), and

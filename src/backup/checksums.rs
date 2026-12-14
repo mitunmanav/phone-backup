@@ -4,6 +4,8 @@ use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::{HistoryCheck, verify_history};
+use crate::password::{ListCheck, check_list};
+use crate::store::StoredFile;
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
@@ -148,6 +150,8 @@ pub(crate) struct SumFile {
     pub(crate) bad_lines: usize,
     /// Paths listed twice with different sums. They get no sum: neither can be trusted.
     pub(crate) twice: usize,
+    /// What the file's signature says of it, in a backup with a password.
+    pub(crate) signed: ListCheck,
 }
 
 impl SumFile {
@@ -181,10 +185,16 @@ pub fn fuzz_renamed(text: &str) {
 
 /// The backup's checksum file, or why it could not be read.
 pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
-    Ok(parse_sums(&read_or_empty(
-        &root.at(&BackupRel::fixed(CHECKSUMS)),
-    )?))
+    let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
+    Ok(SumFile {
+        signed: check_list(root, CHECKSUMS, text.as_bytes()),
+        ..parse_sums(&text)
+    })
 }
+
+/// The problem line for a checksum file changed since it was signed: by someone without the
+/// password, or by an older version of this app, which signs nothing.
+pub const SUMS_CHANGED: &str = "The checksum file was changed since Phone Backup last saved it, so its checksums cannot be trusted: someone without the password may have changed files and their checksums. An older version of Phone Backup used on this backup changes it like this too.";
 
 /// Reads `sha256sum` lines, `<hex>  <path>` or `<hex> *<path>`, with LF or CRLF endings. A line
 /// whose path would lead outside the backup is left out, so Verify never reads such a file,
@@ -470,7 +480,8 @@ pub fn unhashed(n: usize) -> String {
 
 /// Saves the backup's checksums whole: a failed write leaves the old file as it was. An old
 /// file with lines that could not be used is first kept as [`DAMAGED_SUMS`], so what it held
-/// is not lost; when that fails, nothing is written.
+/// is not lost; when that fails, nothing is written. In a backup with a password that is
+/// unlocked, the file is signed (see `password::save_signed`).
 pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
     let path = root.at(&BackupRel::fixed(CHECKSUMS));
     if let Ok(old) = fs::read(&path) {
@@ -479,7 +490,20 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
             write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
         }
     }
-    write_whole(&path, sums_text(sums).as_bytes())
+    let text = sums_text(sums);
+    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || {
+        write_whole(&path, text.as_bytes())
+    })
+}
+
+/// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
+/// which finds the file unsigned.
+pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
+    match fs::read(root.at(&BackupRel::fixed(CHECKSUMS))) {
+        Ok(text) => crate::password::save_signed(root, CHECKSUMS, &text, || Ok(())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The checksum file as it is saved; [`parse_sums`] reads it back.
@@ -584,6 +608,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         sums,
         bad_lines,
         twice,
+        signed,
     } = load_sum_file(root).map_err(|e| {
         format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
     })?;
@@ -592,13 +617,20 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     let list: Vec<(&BackupRel, &String)> = sums.iter().collect();
     let mut shown = usize::MAX;
+    // Unlocked, a sealed file is also opened, which shows one sealed for another place.
+    let unlocked = crate::password::key(root).is_some();
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
     let found = par_map(
         &list,
         |(path, sum)| match (!stopped()).then(|| read_inside(root, path)) {
             None => None,
-            Some(Ok(s)) if s == **sum => None,
+            Some(Ok(s)) if s == **sum && !unlocked => None,
+            Some(Ok(s)) if s == **sum => match StoredFile::at(&root.at(path)).opens() {
+                Ok(()) => None,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Some(0),
+                Err(_) => Some(2),
+            },
             Some(Ok(_)) => Some(0),
             Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Some(1),
             // Open in another program, or a failing drive: there, but not checked.
@@ -638,7 +670,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         return Err("You stopped the check. The backup was not changed.".into());
     }
     let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
-    let whole_list = bad_lines == 0 && twice == 0;
+    let whole_list = bad_lines == 0 && twice == 0 && signed != ListCheck::Changed;
     let whole_history = history.is_empty() && no_sum == 0;
     if bad.iter().all(Vec::is_empty) && unlisted && whole_list && whole_history {
         let mut said = format!(
@@ -692,6 +724,9 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
                 n => format!("{} lines", count(n)),
             }
         );
+    }
+    if signed == ListCheck::Changed {
+        msg += &format!("{SUMS_CHANGED}\n");
     }
     if twice > 0 {
         msg += &format!(

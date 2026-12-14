@@ -1,14 +1,15 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, app_folder_denied, load_renamed, load_sums, phone_sums,
-    rel, report_lost, save_report, sha256, tag,
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied, load_renamed,
+    load_sum_file, load_sums, phone_sums, rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold, stopped};
-use crate::library::{AsOf, HISTORY, as_of};
+use crate::library::{AsOf, HISTORY, as_of, changed_records};
+use crate::password::ListCheck;
 use crate::phone::{Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
@@ -829,7 +830,10 @@ fn restore_files_as(
     let (left_out, jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
-    let left_out_said = left_out_lines(&scan, &left_out);
+    let mut left_out_said = left_out_lines(&scan, &left_out);
+    if load_sum_file(backup_root(folder)).is_ok_and(|f| f.signed == ListCheck::Changed) {
+        left_out_said.push(SUMS_CHANGED.to_string());
+    }
     let want = if pick.check_before_restore && !check {
         expected_sums(backup_root(folder), &jobs, version)?
     } else {
@@ -1521,6 +1525,14 @@ pub(crate) fn restore_in(
     let root = backup_root(folder);
     if !check {
         said.extend(stale_staging_note(&remove_stale_staging(root)));
+    }
+    for title in version
+        .map(|n| changed_records(root, n))
+        .unwrap_or_default()
+    {
+        said.push(format!(
+            "The record of the version from {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."
+        ));
     }
     let mut keep = |(m, n)| {
         said.push(m);

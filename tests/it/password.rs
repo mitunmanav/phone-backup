@@ -159,5 +159,109 @@ fn two_sealed_files_swapped_while_locked_are_not_restored_as_each_other() {
     assert!(new.file("/sdcard/DCIM/a.jpg").is_none(), "{said}");
     assert!(new.file("/sdcard/DCIM/b.jpg").is_none(), "{said}");
     assert!(said.contains("could not be copied"), "{said}");
+    assert!(said.contains("checksum file was changed"), "{said}");
+    forget(&root);
+}
+
+#[test]
+fn verify_names_both_sealed_files_swapped_while_locked_and_the_changed_checksum_file() {
+    let (_dest, root) = backup_with_two_sealed_files_swapped();
+    unlock(&root, "pw").unwrap();
+
+    let said = verify(&root, &quiet).unwrap_err();
+
+    assert!(said.contains("2 files are changed"), "{said}");
+    assert!(said.contains("files/DCIM/a.jpg.pbenc"), "{said}");
+    assert!(said.contains("files/DCIM/b.jpg.pbenc"), "{said}");
+    assert!(said.contains("checksum file was changed"), "{said}");
+    forget(&root);
+}
+
+#[test]
+fn a_checksum_line_changed_while_locked_is_caught_once_unlocked() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    phone.put("/sdcard/Documents/note.txt", "a note");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::Data).unwrap();
+    protect(&root, &quiet).unwrap();
+    forget(&root);
+    // The photo is kept plain under this scope: someone changes it and its checksum line.
+    std::fs::write(root.join("files/DCIM/a.jpg"), "not the photo").unwrap();
+    let sums = root.join("checksums.sha256");
+    let text = std::fs::read_to_string(&sums).unwrap();
+    let new_sum = phone_backup::backup::sha256(&root.join("files/DCIM/a.jpg")).unwrap();
+    let edited: String = text
+        .lines()
+        .map(|line| match line.split_once("  ") {
+            Some((_, "files/DCIM/a.jpg")) => format!("{new_sum}  files/DCIM/a.jpg\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect();
+    std::fs::write(&sums, edited).unwrap();
+
+    unlock(&root, "pw").unwrap();
+    let said = verify(&root, &quiet).unwrap_err();
+
+    assert!(said.contains("checksum file was changed"), "{said}");
+    forget(&root);
+}
+
+#[test]
+fn a_backup_with_a_password_checks_clean_after_another_backup() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a, edited");
+    assert_eq!(back_up(&phone, dest.path()), root);
+
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    forget(&root);
+}
+
+#[test]
+fn an_older_copy_and_its_record_changed_while_locked_are_caught_once_unlocked() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "first photo");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put("/sdcard/DCIM/a.jpg", "first photo, edited");
+    back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    forget(&root);
+    // Someone without the password changes the older copy and the sum its version recorded.
+    let [first, second] = [0, 1].map(|i| runs(&root)[i].name.clone());
+    let kept = root.join("history").join(&second);
+    let copy = walk(&kept.join("files"), |_| false).files[0].path.clone();
+    let old_sum = phone_backup::backup::sha256(&copy).unwrap();
+    std::fs::write(&copy, "not the first photo").unwrap();
+    let new_sum = phone_backup::backup::sha256(&copy).unwrap();
+    let record = kept.join("run.json");
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert!(text.contains(&old_sum));
+    std::fs::write(&record, text.replace(&old_sum, &new_sum)).unwrap();
+
+    unlock(&root, "pw").unwrap();
+    let said = verify(&root, &quiet).unwrap_err();
+    assert!(said.contains("its record"), "{said}");
+    assert!(said.contains("was changed since"), "{said}");
+    let older = FakePhone::new();
+    let (said, _) = restore_version(
+        &older,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+    assert!(said.contains("The record of the version from"), "{said}");
     forget(&root);
 }

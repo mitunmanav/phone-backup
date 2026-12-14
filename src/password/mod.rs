@@ -1,10 +1,13 @@
 //! Password-protected backups: encryption, keys, recovery keys and sealing files.
 
 pub mod crypt;
+mod lists;
 mod lock;
 mod protect;
 mod recovery;
 
+pub use lists::{ListCheck, SIGNED_LISTS};
+pub(crate) use lists::{check_list, save_signed};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use lock::fuzz_lock;
