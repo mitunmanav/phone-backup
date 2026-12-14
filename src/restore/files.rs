@@ -815,11 +815,30 @@ fn restore_files_as(
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
     // Picked files are chosen from a list that already named what the backup leaves out; a
     // restore of them speaks of them alone.
-    if only.is_some() {
+    if let Some(only) = only {
         scan.unsafe_names.clear();
         scan.missing_old.clear();
         scan.case_twins.clear();
         (scan.unreadable, scan.links) = (0, 0);
+        let root = backup_root(folder);
+        let picked_in = |top: &str| {
+            only.iter()
+                .filter(|p| {
+                    p.strip_prefix(root)
+                        .ok()
+                        .and_then(|rel| rel.components().next())
+                        .is_some_and(|c| c.as_os_str() == top)
+                })
+                .count()
+        };
+        for (card, held) in &mut scan.missing {
+            *held = picked_in(&format!("sdcard_{card}"));
+        }
+        for (name, held) in &mut scan.unplaced {
+            *held = picked_in(&format!("storage_{name}"));
+        }
+        scan.missing.retain(|(_, held)| *held > 0);
+        scan.unplaced.retain(|(_, held)| *held > 0);
     }
     if let Some(root) = first_locked(jobs.iter().map(|j| j.local.as_path())) {
         report(Msg::Locked(root));
@@ -1210,10 +1229,23 @@ fn restore_files_as(
             + unchecked.len()
             + hidden.len()
             + not_made.values().sum::<usize>()
-            + left_out.len()
-            + scan.missing_old.len()
-            + scan.case_twins.len(),
+            + not_put_back(&scan, &left_out)
+            + left_on_phone.len(),
     ))
+}
+
+/// How many files the backup holds that a restore leaves out, each one said by
+/// `left_out_lines`: a restore that skipped any of them did not finish without errors.
+fn not_put_back(scan: &Scan, left_out: &[&Job]) -> usize {
+    let held = |list: &[(String, usize)]| list.iter().map(|(_, n)| n).sum::<usize>();
+    left_out.len()
+        + scan.unsafe_names.len()
+        + scan.unreadable
+        + scan.links
+        + scan.missing_old.len()
+        + scan.case_twins.len()
+        + held(&scan.missing)
+        + held(&scan.unplaced)
 }
 
 /// Of `skipped`, files the phone has under the same name: how many have the backup's size, and
@@ -2120,6 +2152,24 @@ mod tests {
              1 link or shortcut folder in the backup was left alone: a link can lead anywhere on this computer.\n\
              This phone has no SD card named 9999-ZZ, so the 4 files saved from it cannot be restored."
         );
+    }
+
+    #[test]
+    fn every_file_left_out_counts_as_not_put_back() {
+        let scan = Scan {
+            unsafe_names: vec!["/sdcard/a\\b".into()],
+            unreadable: 2,
+            links: 1,
+            missing: vec![("9999-ZZ".into(), 4)],
+            unplaced: vec![("SD card".into(), 3)],
+            missing_old: vec!["/sdcard/old.txt".into()],
+            case_twins: vec!["/sdcard/A.txt".into()],
+            ..Scan::default()
+        };
+        let cut = job("files/cut.mp4", "/sdcard/cut.mp4", 1);
+
+        assert_eq!(not_put_back(&scan, &[&cut]), 14);
+        assert_eq!(not_put_back(&Scan::default(), &[]), 0);
     }
 
     fn job(local: &str, remote: &str, size: u64) -> Job {

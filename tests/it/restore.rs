@@ -640,6 +640,73 @@ fn a_file_transfer_backup_with_an_sd_card_lists_both_storages_for_restore() {
 }
 
 #[test]
+fn a_restore_to_a_phone_without_the_saved_sd_card_counts_its_files_as_not_put_back() {
+    let dest = folder();
+    let root = dest.path();
+    let saved = ["files/DCIM/a.jpg", "sdcard_9999-ZZ/DCIM/b.jpg"];
+    put(root, &[(saved[0], "photo a"), (saved[1], "photo b")]);
+    let every: Vec<_> = saved.iter().map(|rel| root.join(rel)).collect();
+    update_sums(root, &[], &every, &quiet).unwrap();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert!(
+        said.contains("This phone has no SD card named 9999-ZZ"),
+        "{said}"
+    );
+    assert_eq!(failed, 1, "{said}");
+    assert_eq!(phone.paths(), ["/sdcard/DCIM/a.jpg"]);
+}
+
+#[test]
+fn a_restore_of_picked_files_counts_only_the_picked_ones_a_missing_sd_card_holds() {
+    let dest = folder();
+    let root = dest.path();
+    let saved = [
+        "files/DCIM/a.jpg",
+        "sdcard_9999-ZZ/DCIM/b.jpg",
+        "sdcard_9999-ZZ/DCIM/c.jpg",
+    ];
+    put(
+        root,
+        &[
+            (saved[0], "photo a"),
+            (saved[1], "photo b"),
+            (saved[2], "photo c"),
+        ],
+    );
+    let every: Vec<_> = saved.iter().map(|rel| root.join(rel)).collect();
+    update_sums(root, &[], &every, &quiet).unwrap();
+    let pick = |rels: &[&str]| -> std::collections::HashSet<_> {
+        rels.iter().map(|rel| root.join(rel)).collect()
+    };
+
+    let (_, only_a) = restore_files(
+        &FakePhone::new(),
+        root,
+        Some(&pick(&[saved[0]])),
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+    let (said, with_b) = restore_files(
+        &FakePhone::new(),
+        root,
+        Some(&pick(&[saved[0], saved[1]])),
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(only_a, 0);
+    assert_eq!(with_b, 1, "{said}");
+    assert!(said.contains("the 1 file saved from it"), "{said}");
+}
+
+#[test]
 fn a_file_made_on_the_phone_during_a_restore_is_left_as_it_was() {
     let dest = folder();
     let (old, root) = backed_up(dest.path());
