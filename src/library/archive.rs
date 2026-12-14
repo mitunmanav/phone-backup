@@ -33,9 +33,14 @@ const MARK: &str = "phone-backup-archive.json";
 const MAX_MARK: u64 = 64 << 10;
 
 /// Whether `name` is one of `names` in any letter case: on Windows `Encryption.json` is the same
-/// file as `encryption.json`.
+/// file as `encryption.json`. Windows compares names by their capitals, where a dotless `ı` is
+/// `I` and a long `ſ` is `S`, so names are matched both in capitals and in small letters: taking
+/// one more file for one of these is safe, missing one is not.
 fn is_named(name: &str, names: &[&str]) -> bool {
-    names.iter().any(|n| name.eq_ignore_ascii_case(n))
+    let upper = |s: &str| s.chars().flat_map(char::to_uppercase).collect::<String>();
+    names
+        .iter()
+        .any(|n| disk::fold_case(name) == disk::fold_case(n) || upper(name) == upper(n))
 }
 
 /// The zip "extended timestamp" field: the file time in whole UTC seconds. The basic zip time
@@ -1479,6 +1484,41 @@ mod tests {
             "{names:?}"
         );
         assert!(!crate::password::has_password(&opened.folder));
+    }
+
+    #[test]
+    fn password_file_names_with_letters_that_capitalize_to_plain_ones_are_caught() {
+        // A dotless i and a long s are written I and S in capitals.
+        assert!(is_named("encryptıon.json", &[LOCK]));
+        assert!(is_named("encryption.jſon", &[LOCK_COPY, LOCK]));
+        assert!(is_named("phone-backup-archıve.json", &[MARK]));
+        assert!(is_named("ENCRYPTION.JSON.BAK", &[LOCK_COPY]));
+        assert!(!is_named("encryption.json.bak", &[LOCK]));
+        assert!(!is_named("encryption.jsonx", &[LOCK]));
+    }
+
+    /// Windows' own table of capitals: any letter it takes for one in these names, put in its
+    /// place, still names the file.
+    #[cfg(windows)]
+    #[test]
+    fn every_name_windows_takes_for_a_password_file_or_the_marker_is_caught() {
+        let names = [LOCK, LOCK_COPY, MARK];
+        let mut letters: Vec<char> = names.concat().chars().collect();
+        letters.sort_unstable();
+        letters.dedup();
+        for c in (0x80..=0xffff).filter_map(char::from_u32) {
+            for &l in &letters {
+                if !same_on_windows(&c.to_string(), &l.to_string()) {
+                    continue;
+                }
+                for name in names {
+                    for (at, _) in name.match_indices(l) {
+                        let odd = format!("{}{c}{}", &name[..at], &name[at + 1..]);
+                        assert!(is_named(&odd, &[name]), "{odd:?} is {name} on Windows");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
