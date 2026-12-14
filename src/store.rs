@@ -839,6 +839,19 @@ pub fn remove_open_copies() -> bool {
     })
 }
 
+/// Deletes one folder made by `open_slot`, with the copy in it, trying again for about 2 seconds
+/// while a program still holds the copy. True when it is still there: closing the app, or its
+/// next start, removes it. Any other folder is left alone. Takes a while, so not on the window's
+/// thread.
+pub fn remove_open_copy(dir: &Path) -> bool {
+    if dir.parent() != Some(open_dir().as_path()) {
+        return dir.exists();
+    }
+    remove_retrying(dir, REMOVE_TRIES, REMOVE_WAIT, |dir| {
+        fs::remove_dir_all(dir)
+    })
+}
+
 /// Runs `remove` on `dir` up to `tries` times, `wait` apart, until it is gone. True when it is
 /// still there.
 fn remove_retrying(
@@ -1103,6 +1116,18 @@ mod tests {
         assert!(!left);
         assert!(!dir.exists());
         assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn one_opened_copy_is_removed_and_no_other_folder() {
+        let dir = open_slot().unwrap();
+        fs::write(dir.join("photo.jpg"), "photo").unwrap();
+        let other = tempfile::tempdir().unwrap();
+
+        assert!(!remove_open_copy(&dir));
+        assert!(!dir.exists());
+        assert!(remove_open_copy(other.path()));
+        assert!(other.path().exists());
     }
 
     #[test]

@@ -1128,14 +1128,14 @@ impl App {
         if let Some(key) = outside {
             self.open_file(key, false);
         }
-        // The copies made to open files go: any still held open go when the app closes.
+        // The copies made to open files go, off the window's thread: a program may hold one
+        // for a moment. Any still held open go when the app closes.
         if close && let Some(p) = &mut self.picker {
             if let Some(f) = p.fetch.take() {
                 f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            for dir in p.copies.drain(..) {
-                let _ = fs::remove_dir_all(dir);
-            }
+            let copies = std::mem::take(&mut p.copies);
+            self.remove_copies(copies);
         }
         // Esc or a click outside keeps the choice too: nothing has changed on the phone yet.
         if close
@@ -1189,14 +1189,33 @@ impl App {
         }
         self.later(
             move || open_plain(&file),
-            |app, r| {
-                if let Some(p) = &mut app.picker {
-                    match r.and_then(|r| r) {
-                        Ok(copy) => p.copies.extend(copy),
-                        Err(why) => p.said = Some(why),
-                    }
+            |app, r| app.played(r.and_then(|r| r)),
+        );
+    }
+
+    /// A file was opened, from a copy in the folder given if it is sealed. The copy goes with
+    /// the picker's others; if the picker closed meanwhile, it goes now.
+    fn played(&mut self, r: Result<Option<PathBuf>, String>) {
+        match (&mut self.picker, r) {
+            (Some(p), Ok(copy)) => p.copies.extend(copy),
+            (Some(p), Err(why)) => p.said = Some(why),
+            (None, Ok(copy)) => self.remove_copies(copy.into_iter().collect()),
+            (None, Err(_)) => {}
+        }
+    }
+
+    /// Deletes folders of copies made to open files, off the window's thread.
+    fn remove_copies(&self, copies: Vec<PathBuf>) {
+        if copies.is_empty() {
+            return;
+        }
+        self.later(
+            move || {
+                for dir in copies {
+                    store::remove_open_copy(&dir);
                 }
             },
+            |_, _| {},
         );
     }
 
@@ -1242,16 +1261,21 @@ impl App {
             p.big = Some((key.clone(), None));
         }
         let rel = key.to_string_lossy().into_owned();
+        let into = to.clone();
         self.later(
-            move || backup::pull_one(&serial, &rel, &to, &stop),
-            move |app, r| app.fetched(&key, r.and_then(|r| r)),
+            move || backup::pull_one(&serial, &rel, &into, &stop),
+            move |app, r| app.fetched(&key, &to, r.and_then(|r| r)),
         );
     }
 
-    /// A copy from the phone ended: its file is opened, or why not is said. A copy cancelled,
-    /// or ended for a newer one, says nothing.
-    fn fetched(&mut self, key: &Path, r: Result<(), String>) {
-        let Some(p) = &mut self.picker else { return };
+    /// A copy from the phone to `to` ended: its file is opened, or why not is said. A copy
+    /// cancelled, or ended for a newer one, says nothing. If the picker closed meanwhile, the
+    /// copy goes.
+    fn fetched(&mut self, key: &Path, to: &Path, r: Result<(), String>) {
+        let Some(p) = &mut self.picker else {
+            self.remove_copies(to.parent().map(Path::to_path_buf).into_iter().collect());
+            return;
+        };
         let Some(f) = p.fetch.take_if(|f| f.key == key) else {
             return;
         };
@@ -1409,6 +1433,23 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_opened_after_the_picker_closed_is_removed() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let dir = store::open_slot().unwrap();
+        assert!(app.picker.is_none());
+
+        app.played(Ok(Some(dir.clone())));
+        // Removed on a worker, which answers when done.
+        let done = app.rx.recv_timeout(Duration::from_secs(30));
+        app.on_event(done.expect("the copy was never removed"));
+
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn a_listing_that_fails_inside_arrives_as_an_error() {
