@@ -3,9 +3,9 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
-    CARD_NAMES, CHECKSUMS, RENAMED, load_names_counted, load_renamed_counted, load_sum_file,
-    load_sums, read_sums, renamed_damage_note, save_names, save_renamed, sha256, unhashed,
-    update_sums,
+    CARD_NAMES, CHECKSUMS, RENAMED, backup_rel, load_names_counted, load_renamed_counted,
+    load_sum_file, load_sums, read_sums, renamed_damage_note, save_names, save_renamed, sha256,
+    unhashed, update_sums, write_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -28,7 +28,7 @@ use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -147,6 +147,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
+    let mut sums = sum_file.sums;
     let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
     let rec =
@@ -168,6 +169,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         exact,
         &rec,
         (&mut names, &mut cards),
+        &mut sums,
         &mut w,
         report,
     )
@@ -406,6 +408,7 @@ async fn walk(
     exact: bool,
     rec: &Recorder,
     (names, cards): (&mut Names, &mut Names),
+    sums: &mut BTreeMap<BackupRel, String>,
     w: &mut Walked,
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
@@ -478,6 +481,7 @@ async fn walk(
                 };
                 if n == main { &mut *names } else { &mut *cards }.hold_own(&own);
             }
+            let mut wanted = Vec::new();
             for obj in objects {
                 let path = if rel.is_empty() {
                     obj.filename.clone()
@@ -544,62 +548,121 @@ async fn walk(
                     plain_size(&local, len)
                         .is_some_and(|size| !should_copy(obj.size, size, mtime, &time))
                 });
-                let keep = |local: PathBuf, w: &mut Walked| {
-                    if let Some((_, mtime)) = same
-                        && !redate(&local, phone_time, mtime, disk.fat)
-                    {
-                        w.undated = w.undated.saturating_add(1);
-                    }
-                    w.kept.push(local);
-                };
                 if same.is_some() && !pick.check_contents {
-                    keep(local, w);
+                    keep(&local, same, phone_time, disk.fat, w);
                     continue;
                 }
+                wanted.push(Wanted {
+                    obj,
+                    local,
+                    seal,
+                    had,
+                    phone_time,
+                    same,
+                });
+            }
+            // The sums of the folder's files about to be replaced go first, in one write, so a
+            // run cut off after a replace never leaves the old sum beside the new copy.
+            let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
+            drop_sums(root, sums, &replacing)
+                .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+            for f in wanted {
                 // The sum of a copy the quick check calls the same; with none, the download
                 // replaces the copy.
-                let same_as = same.and_then(|_| backup_sum(&local));
+                let same_as = f.same.and_then(|_| backup_sum(&f.local));
                 // Pause waits between files, never inside a download.
                 if hold() {
                     return Err(JobError::Stopped.into());
                 }
-                if let Err(e) = crate::disk::no_link_to_write(root, &local) {
-                    w.errors.push(format!("{}: {e}", local.display()));
+                if let Err(e) = crate::disk::no_link_to_write(root, &f.local) {
+                    w.errors.push(format!("{}: {e}", f.local.display()));
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = had.filter(|_| disk.fat).map(|(len, _)| len);
-                let needed = room_needed(obj.size, seal.is_some(), kept_copy);
-                if let Some(full) = no_room(&local, needed, free_on(root)) {
+                let kept_copy = f.had.filter(|_| disk.fat).map(|(len, _)| len);
+                let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
+                if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);
                 }
                 let got = download(
                     storage,
-                    obj.handle,
-                    obj.size,
-                    phone_time,
-                    &local,
-                    seal,
+                    f.obj.handle,
+                    f.obj.size,
+                    f.phone_time,
+                    &f.local,
+                    f.seal,
                     same_as.as_deref(),
-                    had.is_none(),
+                    f.had.is_none(),
                     rec,
                 );
                 match got.await {
-                    Ok(false) => keep(local, w),
+                    Ok(false) => keep(&f.local, f.same, f.phone_time, disk.fat, w),
                     Ok(true) => {
-                        if had.is_none() {
-                            rec.added(&local, obj.size);
+                        if f.had.is_none() {
+                            rec.added(&f.local, f.obj.size);
                         }
-                        w.copied.push(local);
+                        w.copied.push(f.local);
                     }
                     Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
                     Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
-                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", local.display())),
+                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", f.local.display())),
                 }
             }
         }
     }
     Ok(())
+}
+
+/// A picked file of one folder that the walk downloads, once the folder is listed.
+struct Wanted<'k> {
+    obj: mtp_rs::mtp::ObjectInfo,
+    /// Its place in the backup, sealed or not.
+    local: PathBuf,
+    seal: Option<&'k crypt::Key>,
+    /// The size and time of the backup's copy, when it has one.
+    had: Option<(u64, i64)>,
+    phone_time: Option<i64>,
+    /// `had`, when the quick check calls the copy the same as the phone's file.
+    same: Option<(u64, i64)>,
+}
+
+/// Notes the backup's copy at `local` as up to date, first giving it the phone's time when
+/// the quick check found it the `same` with another time.
+fn keep(
+    local: &Path,
+    same: Option<(u64, i64)>,
+    phone_time: Option<i64>,
+    fat: bool,
+    w: &mut Walked,
+) {
+    if let Some((_, mtime)) = same
+        && !redate(local, phone_time, mtime, fat)
+    {
+        w.undated = w.undated.saturating_add(1);
+    }
+    w.kept.push(local.to_path_buf());
+}
+
+/// Drops the checksum lines of the files `replacing` (and of a plain copy beside a sealed one)
+/// from `sums` and from the backup's checksum file, in one write. Nothing is written when none
+/// has a line.
+fn drop_sums(
+    root: &Path,
+    sums: &mut BTreeMap<BackupRel, String>,
+    replacing: &[&Path],
+) -> io::Result<()> {
+    let before = sums.len();
+    for path in replacing {
+        for p in [path.to_path_buf(), plain_path(path)] {
+            if let Some(key) = backup_rel(root, &p) {
+                sums.remove(&key);
+            }
+        }
+    }
+    if sums.len() == before {
+        return Ok(());
+    }
+    write_sums(root, sums)
 }
 
 /// The problem line for a phone file whose path has a line break, in its own name or a
@@ -999,6 +1062,27 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn a_replaced_file_never_keeps_its_old_sum_when_the_run_ends_before_saving_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("files/a.jpg");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(&local, "old").unwrap();
+        update_sums(root, &[], std::slice::from_ref(&local), &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+
+        drop_sums(root, &mut sums, &[&local]).unwrap();
+        place(downloaded(&local, b"new"), &local, false, 3, false, &rec).unwrap();
+        // The app ends here. The next run finds the copy up to date, so it is only kept.
+        drop(rec);
+        update_sums(root, &[], std::slice::from_ref(&local), &|_| {}).unwrap();
+
+        let checked = crate::backup::checksums::verify(root, &|_| {});
+        assert!(checked.is_ok(), "{checked:?}");
     }
 
     #[test]
