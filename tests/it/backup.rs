@@ -3,8 +3,8 @@
 
 use crate::common::{FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put};
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup, load_sums,
-    update_sums, verify,
+    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, SUMS_CHANGED,
+    adb_backup, load_renamed, load_sums, update_sums, verify,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -987,4 +987,103 @@ fn a_phone_that_refuses_the_id_file_is_still_backed_up_and_the_user_told() {
     assert!(s.notes.contains(&NOT_ON_PHONE.to_string()), "{:?}", s.notes);
     // The folder holds no ID the phone does not hold, so a File transfer backup still finds it.
     assert!(!s.root.join(PHONE_TAG).exists());
+}
+
+/// What a File transfer backup cut short leaves in the backup `root` once it has placed a new
+/// copy of `files/Docs/a.txt` ("second") and named the phone's `Docs/C:.txt`
+/// `files/Docs/C_x.txt`: the copies, and the journals of the checksum file and the list of
+/// renamed files, each line synced before the change it records. The lists themselves are
+/// written only when a run ends.
+fn cut_short_file_transfer_backup(root: &Path) {
+    let old = load_sums(root).unwrap()["files/Docs/a.txt"].clone();
+    fs::write(root.join("files/Docs/a.txt"), "second").unwrap();
+    fs::write(
+        root.join("checksums.sha256.journal"),
+        format!("{old}  files/Docs/a.txt\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("renamed.txt.journal"),
+        "+files/Docs/C_x.txt\t/sdcard/Docs/C:.txt\n",
+    )
+    .unwrap();
+    fs::write(root.join("files/Docs/C_x.txt"), "cee").unwrap();
+    // Copies made over File transfer carry the phone's time.
+    for (rel, time) in [
+        ("files/Docs/a.txt", TIME + 60),
+        ("files/Docs/C_x.txt", TIME),
+    ] {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time as u64);
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join(rel))
+            .unwrap();
+        file.set_modified(at).unwrap();
+    }
+}
+
+#[test]
+fn a_file_transfer_backup_cut_short_keeps_right_checksums_and_the_next_backup_writes_them_once() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Docs/a.txt", "first");
+    phone.put("/sdcard/Docs/b.txt", "bee");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let written = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
+
+    cut_short_file_transfer_backup(&root);
+
+    // The old sum is still in the file, but no reader takes it for the new copy's.
+    assert_eq!(fs::read_to_string(root.join(CHECKSUMS)).unwrap(), written);
+    assert!(!load_sums(&root).unwrap().contains_key("files/Docs/a.txt"));
+    let said = verify(&root, &quiet).unwrap_err();
+    assert!(
+        said.contains("no checksum") && !said.contains("changed"),
+        "{said}"
+    );
+    assert_eq!(
+        load_renamed(&root).unwrap()["files/Docs/C_x.txt"],
+        "/sdcard/Docs/C:.txt"
+    );
+
+    phone.put_at("/sdcard/Docs/a.txt", "second", TIME + 60);
+    phone.put("/sdcard/Docs/C:.txt", "cee");
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(!root.join("checksums.sha256.journal").exists());
+    assert!(!root.join("renamed.txt.journal").exists());
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    // The name the cut-short run gave is kept: the file is not copied again under another.
+    let docs: Vec<String> = fs::read_dir(root.join("files/Docs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(docs.len(), 3, "{docs:?}");
+    assert_eq!(text(&root, "files/Docs/C_x.txt"), "cee");
+    assert_eq!(
+        load_renamed(&root).unwrap()["files/Docs/C_x.txt"],
+        "/sdcard/Docs/C:.txt"
+    );
+}
+
+#[test]
+fn a_checksum_journal_unsigned_beside_signed_checksums_makes_them_untrusted() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let (path, sum) = load_sums(&root).unwrap().pop_first().unwrap();
+
+    // Someone without the password hides a changed copy behind a sum that no longer holds.
+    fs::write(
+        root.join("checksums.sha256.journal"),
+        format!("{sum}  {path}\n"),
+    )
+    .unwrap();
+    let said = verify(&root, &quiet).unwrap_err();
+
+    assert!(said.contains(SUMS_CHANGED), "{said}");
+    forget(&root);
 }
