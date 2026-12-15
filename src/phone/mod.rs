@@ -9,6 +9,7 @@ mod devices;
 pub(crate) mod helper;
 mod setup;
 mod wifi;
+pub(crate) mod wire;
 
 pub use adb::{
     LINE, STORAGES, adb, adb_installed, adb_path, batches, connected, each, forget_stalled,

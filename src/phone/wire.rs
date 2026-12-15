@@ -1,0 +1,1073 @@
+//! The adb server's own protocol, spoken over its local port the way adb.exe speaks it, so a
+//! command costs a message instead of a new adb.exe. Nothing here falls back to adb.exe: every
+//! failure is a [`Miss`], and `phone::link` hands that command to adb.exe.
+//!
+//! The protocol is AOSP's, as adb's own notes give it:
+//! - OVERVIEW.TXT: a request is its length in four hex digits, then its text. The server answers
+//!   `OKAY`, or `FAIL` and a reason in the same hex-length form. After `host:transport:<serial>`
+//!   is answered `OKAY`, every later request on that connection goes to the phone.
+//! - SERVICES.TXT: `host:devices-l` and `host-serial:<serial>:get-state` answer `OKAY`, then their
+//!   text in hex-length form, and the server closes the connection. `shell:<command>` runs a
+//!   command and gives what it prints until the connection closes. `sync:` starts the file
+//!   service.
+//! - SYNC.TXT: in sync mode a request is a 4-byte id, a 4-byte little-endian length, then that
+//!   many bytes. `STAT` answers mode, size and time. `RECV` answers `DATA` chunks of at most 64 KB
+//!   and ends with `DONE`. `SEND` takes `<path>,<mode>`, then `DATA` chunks, then `DONE` whose
+//!   length is the file's time, and answers `OKAY` or `FAIL`.
+//!
+//! Those notes are at <https://android.googlesource.com/platform/system/core/+/refs/tags/android-10.0.0_r1/adb/OVERVIEW.TXT>
+//! (and `SERVICES.TXT`, `SYNC.TXT` beside it); the adb code now lives in
+//! <https://android.googlesource.com/platform/packages/modules/adb/>. What the notes leave out
+//! comes from the headers there: `shell_protocol.h` (shell protocol v2: a 1-byte id, a 4-byte
+//! length, then the bytes; ids 1 stdout, 2 stderr, 3 exit) and `file_sync_protocol.h`
+//! (`SYNC_DATA_MAX` 64 KB, paths of at most 1024 bytes, `QUIT`). `host-serial:<serial>:features`
+//! and `exec:` are newer than those notes; a server or phone without them answers `FAIL`, and
+//! adb.exe takes over.
+
+// Numbers in this module come from the adb server or a phone, which can send anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+// The app does not send commands this way yet: `phone::link` does, in the next step.
+#![expect(dead_code, reason = "used once phone::link sends commands this way")]
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Why the direct way did not do what was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Miss {
+    /// It failed, for the reason given: adb.exe may take over.
+    Failed(String),
+    /// Stop was pressed or the phone is gone: nothing should take over.
+    Halted,
+}
+
+/// What the direct way gives, or why it did not.
+pub(crate) type Got<T> = Result<T, Miss>;
+
+fn failed(why: impl Into<String>) -> Miss {
+    Miss::Failed(why.into())
+}
+
+impl From<io::Error> for Miss {
+    fn from(e: io::Error) -> Self {
+        failed(e.to_string())
+    }
+}
+
+/// adb's own port for its server (OVERVIEW.TXT).
+const PORT: u16 = 5037;
+
+/// How long connecting to the server may take. A running server on this computer answers in
+/// well under a millisecond; Windows takes two seconds to give up on a port nobody listens on.
+const CONNECT_WITHIN: Duration = Duration::from_millis(500);
+
+/// After the server could not be reached, how long every command goes straight to adb.exe
+/// instead of trying again. adb.exe starts the server when it is not running.
+const DOWN_FOR: Duration = Duration::from_secs(5);
+
+/// How long one step of a request may wait for the server's answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
+/// How long a write to the server may wait. A phone that stops reading must not hold a copy for
+/// ever.
+const WRITE_WITHIN: Duration = Duration::from_secs(60);
+
+/// The longest text a host request may answer: the hex length allows no more.
+const MOST_TEXT: usize = 0xFFFF;
+
+/// The adb server on this computer.
+#[derive(Debug)]
+pub(crate) struct Server {
+    /// Where it listens; None when adb.exe is set to reach some other server
+    /// (`ADB_SERVER_SOCKET`), which the direct way does not follow.
+    addr: Option<SocketAddr>,
+    /// Until when it counts as not running, after a connection to it failed.
+    down_until: Mutex<Option<Instant>>,
+}
+
+impl Server {
+    /// The server adb.exe uses: its port is 5037 unless `ANDROID_ADB_SERVER_PORT` says another,
+    /// as adb.exe reads it too.
+    pub(crate) fn local() -> Arc<Server> {
+        static LOCAL: OnceLock<Arc<Server>> = OnceLock::new();
+        LOCAL
+            .get_or_init(|| {
+                let port = std::env::var("ANDROID_ADB_SERVER_PORT")
+                    .ok()
+                    .and_then(|p| p.trim().parse().ok())
+                    .unwrap_or(PORT);
+                let elsewhere = std::env::var_os("ADB_SERVER_SOCKET").is_some();
+                Arc::new(Server {
+                    addr: (!elsewhere).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+                    down_until: Mutex::new(None),
+                })
+            })
+            .clone()
+    }
+
+    /// A server at `addr`, for tests.
+    #[cfg(test)]
+    pub(crate) fn at(addr: SocketAddr) -> Server {
+        Server {
+            addr: Some(addr),
+            down_until: Mutex::new(None),
+        }
+    }
+
+    fn connect(&self) -> Got<TcpStream> {
+        let addr = self
+            .addr
+            .ok_or_else(|| failed("adb is set to use another server"))?;
+        let down = |until: Option<Instant>| {
+            *self.down_until.lock().unwrap_or_else(|e| e.into_inner()) = until;
+        };
+        let was_down = *self.down_until.lock().unwrap_or_else(|e| e.into_inner());
+        if was_down.is_some_and(|until| Instant::now() < until) {
+            return Err(failed("the adb server was not running a moment ago"));
+        }
+        let socket = TcpStream::connect_timeout(&addr, CONNECT_WITHIN).inspect_err(|_| {
+            down(Instant::now().checked_add(DOWN_FOR));
+        })?;
+        down(None);
+        socket.set_nodelay(true)?;
+        socket.set_read_timeout(Some(ANSWER_WITHIN))?;
+        socket.set_write_timeout(Some(WRITE_WITHIN))?;
+        Ok(socket)
+    }
+
+    /// The text the server answers to the host request `request`, such as `host:devices-l`.
+    pub(crate) fn query(&self, request: &str) -> Got<String> {
+        let mut socket = self.connect()?;
+        ask(&mut socket, request)?;
+        let bytes = read_block(&mut socket, MOST_TEXT)?;
+        String::from_utf8(bytes).map_err(|_| failed("the answer was not text"))
+    }
+
+    /// A connection to the service `service` (`shell:...`, `exec:...`, `sync:`) on the phone
+    /// `serial`, once the phone has taken it: what comes next is the service's own.
+    pub(crate) fn open(&self, serial: &str, service: &str) -> Got<TcpStream> {
+        let mut socket = self.connect()?;
+        ask(&mut socket, &format!("host:transport:{serial}"))?;
+        ask(&mut socket, service)?;
+        Ok(socket)
+    }
+
+    /// The features the phone `serial` and this server both have, such as `shell_v2`.
+    pub(crate) fn features(&self, serial: &str) -> Got<Vec<String>> {
+        let said = self.query(&format!("host-serial:{serial}:features"))?;
+        Ok(said
+            .trim()
+            .split(',')
+            .map(|f| f.trim().to_string())
+            .collect())
+    }
+}
+
+/// Sends `request` in hex-length form and reads its `OKAY`.
+fn ask(socket: &mut TcpStream, request: &str) -> Got<()> {
+    if request.len() > MOST_TEXT {
+        return Err(failed("the request is too long for the adb server"));
+    }
+    // One write, so the request goes in one packet.
+    socket.write_all(format!("{:04x}{request}", request.len()).as_bytes())?;
+    status(socket)
+}
+
+/// Reads `OKAY`, or `FAIL` and its reason.
+fn status(socket: &mut impl Read) -> Got<()> {
+    let mut word = [0; 4];
+    socket.read_exact(&mut word)?;
+    match &word {
+        b"OKAY" => Ok(()),
+        b"FAIL" => {
+            let why = read_block(socket, MOST_TEXT)?;
+            Err(failed(format!(
+                "the adb server said: {}",
+                String::from_utf8_lossy(&why)
+            )))
+        }
+        _ => Err(failed(format!("unknown reply {word:?}"))),
+    }
+}
+
+/// Reads a length in four hex digits, then that many bytes, at most `most`.
+fn read_block(socket: &mut impl Read, most: usize) -> Got<Vec<u8>> {
+    let mut hex = [0; 4];
+    socket.read_exact(&mut hex)?;
+    let len = std::str::from_utf8(&hex)
+        .ok()
+        .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|h| usize::from_str_radix(h, 16).ok())
+        .ok_or_else(|| failed(format!("wrong length {hex:?}")))?;
+    if len > most {
+        return Err(failed(format!("wrong length {len}")));
+    }
+    let mut bytes = vec![0; len];
+    socket.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Shell protocol v2's packet ids that a phone sends (`shell_protocol.h`).
+const STDOUT: u8 = 1;
+const STDERR: u8 = 2;
+const EXIT: u8 = 3;
+
+/// A packet header: the id, then the length in 4 little-endian bytes.
+const HEADER: usize = 5;
+
+/// Takes what a shell command prints out of its stream: as it comes on an old phone, or out of
+/// shell protocol v2's packets on a phone that has it. Only standard output is kept, as the
+/// app keeps only adb.exe's; an old phone mixes its errors in, and so does adb.exe there.
+#[derive(Debug)]
+pub(crate) struct Unpack {
+    v2: bool,
+    /// The header being read, and how much of it came.
+    head: [u8; HEADER],
+    have: usize,
+    /// The packet being read, and how many of its bytes are still to come.
+    id: u8,
+    left: usize,
+    /// The exit code, once the phone sent it.
+    pub(crate) exit: Option<i32>,
+}
+
+impl Unpack {
+    pub(crate) fn new(v2: bool) -> Self {
+        Unpack {
+            v2,
+            head: [0; HEADER],
+            have: 0,
+            id: 0,
+            left: 0,
+            exit: None,
+        }
+    }
+
+    /// Adds the command's own output in `bytes` to `out`. Err on a packet no phone sends.
+    pub(crate) fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<u8>) -> Got<()> {
+        if !self.v2 {
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        while !bytes.is_empty() {
+            if self.left > 0 {
+                let (body, rest) = bytes.split_at(self.left.min(bytes.len()));
+                match self.id {
+                    STDOUT => out.extend_from_slice(body),
+                    EXIT if self.exit.is_none() => self.exit = body.first().map(|&c| c.into()),
+                    _ => {}
+                }
+                self.left = self.left.saturating_sub(body.len());
+                bytes = rest;
+                continue;
+            }
+            let room = HEADER.saturating_sub(self.have);
+            let (part, rest) = bytes.split_at(room.min(bytes.len()));
+            if let Some(slot) = self
+                .head
+                .get_mut(self.have..self.have.saturating_add(part.len()))
+            {
+                slot.copy_from_slice(part);
+            }
+            self.have = self.have.saturating_add(part.len());
+            bytes = rest;
+            if self.have == HEADER {
+                let [id, a, b, c, d] = self.head;
+                if !matches!(id, STDOUT | STDERR | EXIT) {
+                    return Err(failed(format!("unknown packet {id}")));
+                }
+                self.id = id;
+                self.left = usize::try_from(u32::from_le_bytes([a, b, c, d]))
+                    .map_err(|_| failed("wrong length"))?;
+                self.have = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The most bytes in one sync `DATA` chunk (`SYNC_DATA_MAX`).
+pub(crate) const DATA_MAX: usize = 64 * 1024;
+
+/// The longest path a sync request takes, in bytes.
+const PATH_MAX: usize = 1024;
+
+/// A file's mode, size and time, as `STAT` gives them. A file the phone could not look at has
+/// all three 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stat {
+    pub(crate) mode: u32,
+    pub(crate) size: u32,
+    pub(crate) mtime: u32,
+}
+
+/// The file-type bits of a mode, and the type of a plain file.
+const TYPE: u32 = 0o170_000;
+const FILE: u32 = 0o100_000;
+const DIR: u32 = 0o040_000;
+
+impl Stat {
+    pub(crate) fn is_file(&self) -> bool {
+        self.mode & TYPE == FILE
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        self.mode & TYPE == DIR
+    }
+}
+
+/// A connection in sync mode to one phone: one file request after another, until it is
+/// dropped or a request fails. After a `FAIL` the phone ends sync mode, so a connection that
+/// gave any error is never used again.
+#[derive(Debug)]
+pub(crate) struct SyncConn {
+    socket: TcpStream,
+}
+
+/// How often a copy waiting for the phone looks at Stop and whether the phone is still there.
+pub(crate) const LOOK: Duration = Duration::from_millis(250);
+
+impl SyncConn {
+    pub(crate) fn open(server: &Server, serial: &str) -> Got<SyncConn> {
+        let socket = server.open(serial, "sync:")?;
+        socket.set_read_timeout(Some(LOOK))?;
+        Ok(SyncConn { socket })
+    }
+
+    /// A sync request: its id, its length in 4 little-endian bytes, then `text`.
+    fn request(id: &[u8; 4], text: &[u8]) -> Got<Vec<u8>> {
+        if text.len() > PATH_MAX {
+            return Err(failed("the path is too long for adb"));
+        }
+        let len = u32::try_from(text.len()).map_err(|_| failed("the path is too long"))?;
+        let mut out = Vec::with_capacity(text.len().saturating_add(8));
+        out.extend_from_slice(id);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(text);
+        Ok(out)
+    }
+
+    /// Fills `buf` from the phone. While the phone is silent `go_on` is asked: false halts.
+    fn read_full(&mut self, buf: &mut [u8], go_on: &mut dyn FnMut() -> bool) -> Got<()> {
+        let mut at = 0;
+        while let Some(rest) = buf.get_mut(at..).filter(|r| !r.is_empty()) {
+            match self.socket.read(rest) {
+                Ok(0) => return Err(failed("the connection closed")),
+                Ok(n) => at = at.saturating_add(n),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    if !go_on() {
+                        return Err(Miss::Halted);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The id and length of the phone's next answer.
+    fn header(&mut self, go_on: &mut dyn FnMut() -> bool) -> Got<([u8; 4], u32)> {
+        let mut head = [0; 8];
+        self.read_full(&mut head, go_on)?;
+        let [a, b, c, d, e, f, g, h] = head;
+        Ok(([a, b, c, d], u32::from_le_bytes([e, f, g, h])))
+    }
+
+    /// The reason after a `FAIL` of `len` bytes, as the error it is.
+    fn fail(&mut self, len: u32, go_on: &mut dyn FnMut() -> bool) -> Miss {
+        let Some(len) = usize::try_from(len).ok().filter(|&l| l <= DATA_MAX) else {
+            return failed("wrong length");
+        };
+        let mut why = vec![0; len];
+        match self.read_full(&mut why, go_on) {
+            Ok(()) => failed(format!("the phone said: {}", String::from_utf8_lossy(&why))),
+            Err(miss) => miss,
+        }
+    }
+
+    fn stat_answer(&mut self, go_on: &mut dyn FnMut() -> bool) -> Got<Stat> {
+        let mut answer = [0; 16];
+        self.read_full(&mut answer, go_on)?;
+        let [
+            i0,
+            i1,
+            i2,
+            i3,
+            m0,
+            m1,
+            m2,
+            m3,
+            s0,
+            s1,
+            s2,
+            s3,
+            t0,
+            t1,
+            t2,
+            t3,
+        ] = answer;
+        if [i0, i1, i2, i3] != *b"STAT" {
+            return Err(failed(format!("unknown reply {:?}", [i0, i1, i2, i3])));
+        }
+        Ok(Stat {
+            mode: u32::from_le_bytes([m0, m1, m2, m3]),
+            size: u32::from_le_bytes([s0, s1, s2, s3]),
+            mtime: u32::from_le_bytes([t0, t1, t2, t3]),
+        })
+    }
+
+    /// The mode, size and time of `path` on the phone.
+    pub(crate) fn stat(&mut self, path: &str, go_on: &mut dyn FnMut() -> bool) -> Got<Stat> {
+        self.socket
+            .write_all(&Self::request(b"STAT", path.as_bytes())?)?;
+        self.stat_answer(go_on)
+    }
+
+    /// Copies the phone file `path` into `out` and gives what `STAT` said of it. Both requests go
+    /// at once, so the phone answers them in one round trip. `go_on` is asked while the phone
+    /// is silent: false halts. Err when the copy did not end with the phone's `DONE`: what
+    /// `out` got is then not the whole file.
+    pub(crate) fn recv(
+        &mut self,
+        path: &str,
+        out: &mut dyn Write,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Got<Stat> {
+        let mut both = Self::request(b"STAT", path.as_bytes())?;
+        both.extend(Self::request(b"RECV", path.as_bytes())?);
+        self.socket.write_all(&both)?;
+        let stat = self.stat_answer(go_on)?;
+        let mut chunk = vec![0; DATA_MAX];
+        loop {
+            let (id, len) = self.header(go_on)?;
+            match &id {
+                b"DATA" => {
+                    let body = usize::try_from(len)
+                        .ok()
+                        .and_then(|len| chunk.get_mut(..len))
+                        .ok_or_else(|| failed(format!("wrong length {len}")))?;
+                    self.read_full(body, go_on)?;
+                    out.write_all(body)?;
+                }
+                b"DONE" => return Ok(stat),
+                b"FAIL" => return Err(self.fail(len, go_on)),
+                _ => return Err(failed(format!("unknown reply {id:?}"))),
+            }
+        }
+    }
+
+    /// Copies all of `from` to the phone file `path` with the mode `mode` and the time `mtime`.
+    /// The phone makes the folders it needs. `go_on` is asked between chunks and while the
+    /// phone is silent: false halts.
+    pub(crate) fn send(
+        &mut self,
+        path: &str,
+        mode: u32,
+        mtime: u32,
+        from: &mut dyn Read,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Got<()> {
+        let head = format!("{path},{mode}");
+        self.socket
+            .write_all(&Self::request(b"SEND", head.as_bytes())?)?;
+        let mut chunk = vec![0; DATA_MAX];
+        loop {
+            let n = match from.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !go_on() {
+                return Err(Miss::Halted);
+            }
+            let body = chunk.get(..n).ok_or_else(|| failed("wrong length"))?;
+            let len = u32::try_from(n).map_err(|_| failed("wrong length"))?;
+            let mut data = Vec::with_capacity(n.saturating_add(8));
+            data.extend_from_slice(b"DATA");
+            data.extend_from_slice(&len.to_le_bytes());
+            data.extend_from_slice(body);
+            self.socket.write_all(&data)?;
+        }
+        let mut done = b"DONE".to_vec();
+        done.extend_from_slice(&mtime.to_le_bytes());
+        self.socket.write_all(&done)?;
+        let (id, len) = self.header(go_on)?;
+        match &id {
+            b"OKAY" => Ok(()),
+            b"FAIL" => Err(self.fail(len, go_on)),
+            _ => Err(failed(format!("unknown reply {id:?}"))),
+        }
+    }
+}
+
+impl Drop for SyncConn {
+    /// Ends sync mode politely, as adb.exe does; the phone also copes with a connection that
+    /// just closes.
+    fn drop(&mut self) {
+        let _ = self.socket.write_all(b"QUIT\0\0\0\0");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    //! A made-up adb server for tests: a local port that speaks the protocol above for phones
+    //! made of files in memory, and can be told to misbehave in each way a real one might.
+
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the fake server does wrong.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        None,
+        /// Answers every request with four bytes that mean nothing.
+        Nonsense,
+        /// An old server: refuses requests it does not know (`features`).
+        Old,
+        /// Closes the connection as soon as a request comes.
+        Hangs,
+        /// Closes the connection half way through a file's bytes.
+        CutMidFile,
+        /// Says a `DATA` chunk is longer than any may be.
+        LongChunk,
+        /// Sends a file without its last byte, then `DONE`.
+        Short,
+        /// Fails every `RECV` and `SEND`, as for a file the phone may not read.
+        SyncFail,
+        /// Sends a shell packet with an id no phone sends.
+        BadPacket,
+        /// Cuts a shell answer off half way.
+        CutShell,
+    }
+
+    /// How a fake phone answers a shell line: what it prints.
+    pub(crate) type Answer = dyn Fn(&str, &Phone) -> Vec<u8> + Send + Sync;
+
+    /// A phone the fake server serves.
+    pub(crate) struct Phone {
+        pub(crate) files: Mutex<BTreeMap<String, (Vec<u8>, u32)>>,
+        /// Whether the phone has shell protocol v2.
+        pub(crate) v2: bool,
+        /// Answers a shell line: what it prints.
+        pub(crate) shell: Box<Answer>,
+    }
+
+    /// The fake server: its port, and counts of what it was asked.
+    pub(crate) struct FakeServer {
+        pub(crate) addr: SocketAddr,
+        pub(crate) phone: Arc<Phone>,
+        /// Connections taken.
+        pub(crate) connections: Arc<AtomicUsize>,
+        /// Shell lines run, in order.
+        pub(crate) lines: Arc<Mutex<Vec<String>>>,
+        /// `RECV` requests answered.
+        pub(crate) recvs: Arc<AtomicUsize>,
+        fault: Arc<Mutex<Fault>>,
+    }
+
+    /// The serial the fake phone has.
+    pub(crate) const SERIAL: &str = "fake-direct";
+
+    /// The time the fake phone gives a file unless told another.
+    pub(crate) const TIME: u32 = 1_700_000_000;
+
+    impl FakeServer {
+        /// A fake server for a phone holding `files`, each with the bytes given and [`TIME`],
+        /// that answers `stat -c '%s %Y %n' '<path>'...` and `echo` lines.
+        pub(crate) fn start(files: &[(&str, &[u8])], v2: bool) -> FakeServer {
+            let phone = Phone {
+                files: Mutex::new(
+                    files
+                        .iter()
+                        .map(|(p, b)| (p.to_string(), (b.to_vec(), TIME)))
+                        .collect(),
+                ),
+                v2,
+                shell: Box::new(answer),
+            };
+            Self::serve(phone)
+        }
+
+        pub(crate) fn serve(phone: Phone) -> FakeServer {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = FakeServer {
+                addr: listener.local_addr().unwrap(),
+                phone: Arc::new(phone),
+                connections: Arc::default(),
+                lines: Arc::default(),
+                recvs: Arc::default(),
+                fault: Arc::new(Mutex::new(Fault::None)),
+            };
+            let (phone, count, lines, recvs, fault) = (
+                server.phone.clone(),
+                server.connections.clone(),
+                server.lines.clone(),
+                server.recvs.clone(),
+                server.fault.clone(),
+            );
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let Ok(socket) = socket else { return };
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let (phone, lines, recvs) = (phone.clone(), lines.clone(), recvs.clone());
+                    let fault = *fault.lock().unwrap();
+                    std::thread::spawn(move || {
+                        let _ = serve_one(socket, &phone, fault, &lines, &recvs);
+                    });
+                }
+            });
+            server
+        }
+
+        pub(crate) fn fail_with(&self, fault: Fault) {
+            *self.fault.lock().unwrap() = fault;
+        }
+
+        pub(crate) fn server(&self) -> Server {
+            Server::at(self.addr)
+        }
+
+        /// The file at `path` on the phone and its time.
+        pub(crate) fn file(&self, path: &str) -> Option<(Vec<u8>, u32)> {
+            self.phone.files.lock().unwrap().get(path).cloned()
+        }
+    }
+
+    /// The fake phone's answer to `stat -c '%s %Y %n' '<path>'...; echo <end>` and to `echo`.
+    pub(crate) fn answer(line: &str, phone: &Phone) -> Vec<u8> {
+        let (cmd, end) = line.rsplit_once("; echo ").unwrap_or((line, ""));
+        let mut out = String::new();
+        if let Some(paths) = cmd.strip_prefix("stat -c '%s %Y %n' ") {
+            let files = phone.files.lock().unwrap();
+            for p in paths.split('\'').skip(1).step_by(2) {
+                if let Some((bytes, time)) = files.get(p) {
+                    out += &format!("{} {time} {p}\n", bytes.len());
+                }
+            }
+        } else if let Some(said) = cmd.strip_prefix("echo ") {
+            out += said;
+            out += "\n";
+        }
+        if !end.is_empty() {
+            out += end;
+            out += "\n";
+        }
+        out.into_bytes()
+    }
+
+    fn read_request(socket: &mut TcpStream) -> io::Result<String> {
+        let mut hex = [0; 4];
+        socket.read_exact(&mut hex)?;
+        let len = usize::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap();
+        let mut text = vec![0; len];
+        socket.read_exact(&mut text)?;
+        Ok(String::from_utf8(text).unwrap())
+    }
+
+    fn okay_with(socket: &mut TcpStream, text: &str) -> io::Result<()> {
+        socket.write_all(format!("OKAY{:04x}{text}", text.len()).as_bytes())
+    }
+
+    fn fail_with(socket: &mut TcpStream, why: &str) -> io::Result<()> {
+        socket.write_all(format!("FAIL{:04x}{why}", why.len()).as_bytes())
+    }
+
+    fn serve_one(
+        mut socket: TcpStream,
+        phone: &Phone,
+        fault: Fault,
+        lines: &Mutex<Vec<String>>,
+        recvs: &AtomicUsize,
+    ) -> io::Result<()> {
+        let request = read_request(&mut socket)?;
+        match fault {
+            Fault::Nonsense => return socket.write_all(b"WHAT"),
+            Fault::Hangs => return Ok(()),
+            _ => {}
+        }
+        if request == "host:devices-l" {
+            return okay_with(
+                &mut socket,
+                &format!(
+                    "{SERIAL}             device product:fake model:Fake_Phone device:fake transport_id:1\n"
+                ),
+            );
+        }
+        if let Some(rest) = request.strip_prefix(&format!("host-serial:{SERIAL}:")) {
+            return match rest {
+                "get-state" => okay_with(&mut socket, "device"),
+                "features" if fault == Fault::Old => fail_with(&mut socket, "unknown host service"),
+                "features" => okay_with(
+                    &mut socket,
+                    if phone.v2 {
+                        "cmd,shell_v2,stat_v2"
+                    } else {
+                        "cmd"
+                    },
+                ),
+                _ => fail_with(&mut socket, "unknown host service"),
+            };
+        }
+        if request != format!("host:transport:{SERIAL}") {
+            return fail_with(&mut socket, &format!("device '{request}' not found"));
+        }
+        socket.write_all(b"OKAY")?;
+        let service = read_request(&mut socket)?;
+        if service == "sync:" {
+            socket.write_all(b"OKAY")?;
+            return sync(socket, phone, fault, recvs);
+        }
+        let (line, v2) = match (
+            service.strip_prefix("shell,v2,raw:"),
+            service.strip_prefix("shell:"),
+            service.strip_prefix("exec:"),
+        ) {
+            (Some(line), _, _) if phone.v2 => (line, true),
+            (None, Some(line), _) | (None, None, Some(line)) => (line, false),
+            _ => return fail_with(&mut socket, "closed"),
+        };
+        lines.lock().unwrap().push(line.to_string());
+        socket.write_all(b"OKAY")?;
+        let mut out = (phone.shell)(line, phone);
+        if fault == Fault::CutShell {
+            out.truncate(out.len() / 2);
+            if !v2 {
+                return socket.write_all(&out);
+            }
+        }
+        if !v2 {
+            return socket.write_all(&out);
+        }
+        let packet = |id: u8, bytes: &[u8]| {
+            let mut p = vec![id];
+            p.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            p.extend_from_slice(bytes);
+            p
+        };
+        // In two packets, with an error line between them that the app must not see.
+        let (a, b) = out.split_at(out.len() / 2);
+        socket.write_all(&packet(STDOUT, a))?;
+        socket.write_all(&packet(STDERR, b"warning: on stderr\n"))?;
+        if fault == Fault::BadPacket {
+            return socket.write_all(&packet(9, b"?"));
+        }
+        socket.write_all(&packet(STDOUT, b))?;
+        if fault == Fault::CutShell {
+            return Ok(());
+        }
+        socket.write_all(&packet(EXIT, &[0]))
+    }
+
+    fn sync(
+        mut socket: TcpStream,
+        phone: &Phone,
+        fault: Fault,
+        recvs: &AtomicUsize,
+    ) -> io::Result<()> {
+        loop {
+            let mut head = [0; 8];
+            socket.read_exact(&mut head)?;
+            let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+            let mut text = vec![0; len];
+            socket.read_exact(&mut text)?;
+            let text = String::from_utf8(text).unwrap();
+            let status = |socket: &mut TcpStream, id: &[u8; 4], why: &str| {
+                let mut s = id.to_vec();
+                s.extend_from_slice(&(why.len() as u32).to_le_bytes());
+                s.extend_from_slice(why.as_bytes());
+                socket.write_all(&s)
+            };
+            match &head[..4] {
+                b"STAT" => {
+                    let (mode, size, mtime) = match phone.files.lock().unwrap().get(&text) {
+                        Some((bytes, time)) => (FILE | 0o660, bytes.len() as u32, *time),
+                        None => (0, 0, 0),
+                    };
+                    let mut s = b"STAT".to_vec();
+                    for n in [mode, size, mtime] {
+                        s.extend_from_slice(&n.to_le_bytes());
+                    }
+                    socket.write_all(&s)?;
+                }
+                b"RECV" => {
+                    recvs.fetch_add(1, Ordering::Relaxed);
+                    let file = phone.files.lock().unwrap().get(&text).cloned();
+                    let Some((mut bytes, _)) = file.filter(|_| fault != Fault::SyncFail) else {
+                        // adbd ends sync mode after a failure.
+                        return status(&mut socket, b"FAIL", "open failed: No such file");
+                    };
+                    match fault {
+                        Fault::Short => {
+                            bytes.pop();
+                        }
+                        Fault::LongChunk => {
+                            return status(&mut socket, b"DATA", &"x".repeat(DATA_MAX + 1));
+                        }
+                        _ => {}
+                    }
+                    for (i, chunk) in bytes.chunks(DATA_MAX).enumerate() {
+                        let mut d = b"DATA".to_vec();
+                        d.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                        if fault == Fault::CutMidFile && i == 0 {
+                            d.extend_from_slice(&chunk[..chunk.len() / 2]);
+                            return socket.write_all(&d);
+                        }
+                        d.extend_from_slice(chunk);
+                        socket.write_all(&d)?;
+                    }
+                    status(&mut socket, b"DONE", "")?;
+                }
+                b"SEND" => {
+                    let (path, _mode) = text.rsplit_once(',').unwrap();
+                    let mut bytes = Vec::new();
+                    let mtime = loop {
+                        let mut h = [0; 8];
+                        socket.read_exact(&mut h)?;
+                        let n = u32::from_le_bytes(h[4..].try_into().unwrap());
+                        if &h[..4] == b"DONE" {
+                            break n;
+                        }
+                        let mut d = vec![0; n as usize];
+                        socket.read_exact(&mut d)?;
+                        bytes.extend(d);
+                    };
+                    if fault == Fault::SyncFail {
+                        return status(&mut socket, b"FAIL", "couldn't create file");
+                    }
+                    phone
+                        .files
+                        .lock()
+                        .unwrap()
+                        .insert(path.to_string(), (bytes, mtime));
+                    status(&mut socket, b"OKAY", "")?;
+                }
+                b"QUIT" => return Ok(()),
+                _ => return status(&mut socket, b"FAIL", "unknown command"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{FakeServer, Fault, SERIAL, TIME};
+    use super::*;
+
+    fn go_on() -> impl FnMut() -> bool {
+        || true
+    }
+
+    #[test]
+    fn the_device_list_and_a_phones_state_come_from_the_server() {
+        let fake = FakeServer::start(&[], true);
+        let server = fake.server();
+
+        let list = server.query("host:devices-l").unwrap();
+        let state = server
+            .query(&format!("host-serial:{SERIAL}:get-state"))
+            .unwrap();
+
+        assert!(
+            list.starts_with(SERIAL) && list.contains("model:Fake_Phone"),
+            "{list}"
+        );
+        assert_eq!(state, "device");
+        assert!(
+            server
+                .features(SERIAL)
+                .unwrap()
+                .contains(&"shell_v2".into())
+        );
+    }
+
+    #[test]
+    fn a_shell_answer_keeps_standard_output_only_and_its_exit_code() {
+        let fake = FakeServer::start(&[], true);
+        let mut socket = fake
+            .server()
+            .open(SERIAL, "shell,v2,raw:echo hello")
+            .unwrap();
+        let (mut raw, mut out) = (Vec::new(), Vec::new());
+        socket.read_to_end(&mut raw).unwrap();
+        let mut unpack = Unpack::new(true);
+
+        // A byte at a time: a packet's header and body may come in any pieces.
+        for b in &raw {
+            unpack.feed(std::slice::from_ref(b), &mut out).unwrap();
+        }
+
+        assert_eq!(String::from_utf8(out).unwrap(), "hello\n");
+        assert_eq!(unpack.exit, Some(0));
+    }
+
+    #[test]
+    fn a_shell_packet_no_phone_sends_is_an_error() {
+        let mut out = Vec::new();
+        let packet = [9, 1, 0, 0, 0, b'?'];
+
+        assert!(Unpack::new(true).feed(&packet, &mut out).is_err());
+        assert!(Unpack::new(false).feed(&packet, &mut out).is_ok());
+    }
+
+    #[test]
+    fn a_file_comes_whole_with_its_time() {
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let fake = FakeServer::start(&[("/sdcard/big.bin", &big)], true);
+        let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
+        let mut got = Vec::new();
+
+        let stat = sync
+            .recv("/sdcard/big.bin", &mut got, &mut go_on())
+            .unwrap();
+
+        assert_eq!(got, big);
+        assert!(stat.is_file());
+        assert_eq!((stat.size, stat.mtime), (big.len() as u32, TIME));
+        // The same connection takes the next request.
+        assert!(
+            sync.stat("/sdcard/big.bin", &mut go_on())
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            fake.connections.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn a_missing_file_stats_as_nothing() {
+        let fake = FakeServer::start(&[], true);
+        let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
+
+        let stat = sync.stat("/sdcard/gone.jpg", &mut go_on()).unwrap();
+
+        assert!(!stat.is_file() && !stat.is_dir());
+        assert_eq!(stat.mode, 0);
+    }
+
+    #[test]
+    fn a_file_sent_arrives_with_its_mode_and_time() {
+        let fake = FakeServer::start(&[], true);
+        let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
+        let bytes = vec![7u8; 150_000];
+
+        sync.send(
+            "/sdcard/Music/a.mp3",
+            FILE | 0o644,
+            1_600_000_000,
+            &mut &bytes[..],
+            &mut go_on(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fake.file("/sdcard/Music/a.mp3"),
+            Some((bytes, 1_600_000_000))
+        );
+    }
+
+    #[test]
+    fn every_way_the_server_can_fail_is_an_error_not_a_file() {
+        let data = vec![1u8; 100_000];
+        for fault in [
+            Fault::Nonsense,
+            Fault::Hangs,
+            Fault::CutMidFile,
+            Fault::LongChunk,
+            Fault::SyncFail,
+        ] {
+            let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+            fake.fail_with(fault);
+            let mut got = Vec::new();
+
+            let done = SyncConn::open(&fake.server(), SERIAL)
+                .and_then(|mut s| s.recv("/sdcard/a.bin", &mut got, &mut go_on()));
+
+            assert!(matches!(done, Err(Miss::Failed(_))), "{fault:?}: {done:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_sent_short_comes_short_for_the_size_check_to_see() {
+        let fake = FakeServer::start(&[("/sdcard/a.bin", b"abcdef")], true);
+        fake.fail_with(Fault::Short);
+        let mut got = Vec::new();
+
+        let stat = SyncConn::open(&fake.server(), SERIAL)
+            .and_then(|mut s| s.recv("/sdcard/a.bin", &mut got, &mut go_on()))
+            .unwrap();
+
+        assert_eq!(got, b"abcde");
+        assert_eq!(stat.size, 6);
+    }
+
+    #[test]
+    fn an_old_server_refuses_what_it_does_not_know() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::Old);
+
+        let said = fake.server().features(SERIAL);
+
+        assert!(matches!(said, Err(Miss::Failed(why)) if why.contains("unknown host service")));
+    }
+
+    #[test]
+    fn a_server_that_is_not_running_is_not_tried_again_at_once() {
+        // A port that was free a moment ago: nothing listens there.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let server = Server::at(addr);
+
+        assert!(server.query("host:version").is_err());
+        let started = Instant::now();
+        let again = server.query("host:version");
+
+        assert!(matches!(again, Err(Miss::Failed(why)) if why.contains("a moment ago")));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_silent_phone_halts_a_copy_when_told() {
+        // A server that takes the request and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Held until the test ends: the connection stays open and silent until then.
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0; 64];
+            let _ = s.read(&mut buf);
+            s.write_all(b"OKAY").unwrap();
+            let _ = s.read(&mut buf);
+            s.write_all(b"OKAY").unwrap();
+            let _ = ended.recv();
+        });
+        let mut sync = SyncConn::open(&Server::at(addr), "any").unwrap();
+        let mut asked = 0;
+
+        let done = sync.recv("/sdcard/a", &mut Vec::new(), &mut || {
+            asked += 1;
+            asked < 2
+        });
+
+        assert_eq!(done, Err(Miss::Halted));
+        drop(end);
+    }
+}
