@@ -130,6 +130,14 @@ pub trait Device: Send + Sync {
         remotes.iter().map(|_| None).collect()
     }
 
+    /// [`Device::pull_landed`] for files whose size and time the phone's listing gave, into the
+    /// folder `to`. A phone that can sends its small files in one stream; each is still checked
+    /// against the listing, and any that did not come as listed is copied alone.
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        self.pull_landed(&remotes, to)
+    }
+
     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
     /// into the phone folder `to` (ending in `/`) under their own names. Ok says only that the
     /// copy ran; what arrived is checked on the phone afterwards.
@@ -162,6 +170,14 @@ pub trait Device: Send + Sync {
 pub struct Landed {
     pub file: std::fs::File,
     pub sum: String,
+}
+
+/// A phone file as the phone's listing gave it: its path, size and time (seconds since 1970).
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    pub remote: &'a str,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 /// What `Device::shell_each` got back.
@@ -286,6 +302,10 @@ impl Device for AdbDevice {
 
     fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
         self.link.pull(&self.serial, remotes, to)
+    }
+
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        self.link.pull_listed(&self.serial, files, to)
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {

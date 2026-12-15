@@ -470,3 +470,18 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      empty folders, once with no `PB_SYNC_LANES`, once with `$env:PB_SYNC_LANES = "2"` and once
      with `"4"`, each started from its own window. Look for: every backup passes Verify; note
      each one's time. Plan 17 keeps more than one only if a phone is faster with it.
+110. [auto: `a_folder_of_small_files_comes_in_one_stream_as_listed`] Small files in one stream
+     (plan 17, phase 4), on an Android 6 and an Android 14 phone or emulator. Look for: a folder
+     of small files pulled as a backup pulls it matches the phone byte for byte and keeps its
+     times, an empty file, a quote, a space and an accent and a name over 100 bytes included;
+     each comes with the SHA-256 of its bytes; a file deleted after the listing is not there at
+     all. The test prints whether the phone's `tar` passed its test.
+111. [manual] Which phones stream: set `$env:PB_LOG = "1"`, start the app from that window and
+     back up the seeded phone over USB, on the Android 6 emulator, the Android 14 emulator and a
+     real phone. Open `%TEMP%\phone-backup-adb.log`. Look for: one line about the phone's `tar`
+     ("tar passed its test" or "tar failed its test"); write down which, with the Android
+     version. Where it passed, `tar -cf -` lines say how many files came as listed, and none
+     says "the stream failed" while the phone stays plugged in. Note the backup's files a second
+     against step 107's; plan 17 tunes the stream's 256 KB limit from these numbers. Then back
+     up again with Stop pressed during a folder of small files, and once with the cable pulled
+     out there. Look for: no half files, and Verify passes on what the backup kept.

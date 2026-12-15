@@ -8,7 +8,7 @@ use crate::backup::local::{pulling, pulling_next, system_time};
 use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
-use crate::phone::{Device, Landed};
+use crate::phone::{Device, Landed, Listed};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -388,13 +388,22 @@ fn fetch(
     if in_batch {
         fs::create_dir_all(&batch)?;
         for part in split(&together) {
-            let remotes: Vec<&str> = part.iter().map(|j| j.remote.as_str()).collect();
-            let came = phone.pull_landed(&remotes, &batch);
+            // With the size and time the listing gave, so a phone that sends small files in
+            // one stream can check each against them.
+            let listed: Vec<Listed> = part
+                .iter()
+                .map(|j| Listed {
+                    remote: j.remote.as_str(),
+                    size: j.size,
+                    mtime: j.mtime,
+                })
+                .collect();
+            let came = phone.pull_listed(&listed, &batch);
             landed.extend(
-                remotes
+                listed
                     .into_iter()
                     .zip(came)
-                    .filter_map(|(r, l)| Some((r, l?))),
+                    .filter_map(|(f, l)| Some((f.remote, l?))),
             );
         }
     }
@@ -780,6 +789,33 @@ pub(crate) mod tests {
     /// Pulls [`FOUR`] into `root` with a history in `root/kept`, as the app keeps one.
     fn pull_four(root: &Path) -> Pulled {
         let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
+        pull_four_from(&phone, root)
+    }
+
+    /// Pulls [`FOUR`] as [`pull_four`] does, from a phone that sends them in one `tar` stream
+    /// through the adb server.
+    fn pull_four_streamed(root: &Path) -> Pulled {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        let fake = FakeServer::start(
+            &FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes())),
+            true,
+        );
+        let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+        let got = pull_four_from(&phone, root);
+        let streamed = fake
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("tar -cf -"));
+        assert!(streamed, "the four files were not sent in a stream");
+        got
+    }
+
+    /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
+    fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
         let jobs = FOUR
             .iter()
             .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
@@ -796,7 +832,7 @@ pub(crate) mod tests {
                 Keep::PutBack => !at.exists() || fs::rename(&at, p).is_ok(),
             }
         };
-        pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
+        pull(phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
     }
 
     /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
@@ -872,6 +908,67 @@ pub(crate) mod tests {
             if !killed {
                 assert_eq!(new, FOUR.len());
                 assert_eq!(n, 2 * FOUR.len());
+                break;
+            }
+        }
+    }
+
+    /// The same for small files that come in one `tar` stream: each step of the pull fails in
+    /// turn, alone or with every step after it, a new file in the staging folder among them.
+    /// Each file is then its older copy or the whole new one, and only a file the pull says
+    /// arrived is new. A copy that a failed step spoiled is made again alone.
+    #[test]
+    fn a_streamed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                four_old(root);
+                let at = format!("step {n}, {after:?}");
+
+                let (got, cut) = cut_off(n, after, || pull_four_streamed(root));
+
+                let new = each_old_or_whole_and_new(root, &at);
+                assert_eq!(new, got.arrived.len(), "{at}");
+                assert!(!pulling(root).exists(), "{at}");
+                if !cut {
+                    assert_eq!(new, FOUR.len());
+                    // A new file, a flush and a rename for each file.
+                    assert_eq!(n, 3 * FOUR.len());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The same, killed at any step as a crash would end it.
+    #[test]
+    fn a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+            |root| {
+                pull_four_streamed(root);
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old(root);
+
+            let killed = app.run(n, root);
+
+            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
+            crate::backup::local::remove_stale_pulling(root);
+            let left: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != "files" && n != "kept")
+                .collect();
+            assert!(left.is_empty(), "step {n}: {left:?}");
+            if !killed {
+                assert_eq!(new, FOUR.len());
+                assert_eq!(n, 3 * FOUR.len());
                 break;
             }
         }
@@ -1625,11 +1722,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Counting test: a thousand files pulled through the adb server start no adb.exe at all,
-    /// are each opened once (written and flushed through the same handle), and come with the
-    /// SHA-256 of their bytes, so none is read again to be hashed.
-    #[test]
-    fn a_thousand_files_through_the_adb_server_start_no_adb_exe_and_open_each_once() {
+    /// A thousand small files of one folder pulled through the adb server from a phone whose
+    /// `tar` does as `tar` says, giving the fake server for its counts. Asserts that every file
+    /// arrived whole with the SHA-256 of its bytes, that no adb.exe was
+    /// started, that each copy was opened once (written and flushed through the same handle)
+    /// and that each sum is its bytes', so none is read again to be hashed.
+    fn a_thousand_through_the_adb_server(
+        tar: crate::phone::wire::fake::Tar,
+    ) -> crate::phone::wire::fake::FakeServer {
         use crate::phone::AdbDevice;
         use crate::phone::link::{Link, tests::exe_for};
         use crate::phone::wire::fake::{FakeServer, SERIAL};
@@ -1648,6 +1748,7 @@ pub(crate) mod tests {
             .map(|(p, b)| (p.as_str(), b.as_slice()))
             .collect();
         let fake = FakeServer::start(&on_phone, true);
+        fake.tar_is(tar);
         let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
         let jobs = files
             .iter()
@@ -1672,13 +1773,47 @@ pub(crate) mod tests {
         assert_eq!(crate::phone::adb_started(SERIAL), 0);
         assert_eq!(phone.link().took_over(), 0);
         assert_eq!(crate::disk::opened_under(root), 1000);
-        // One sync connection for the whole job, though the files came in five batches.
-        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
         let sums = sums.into_inner();
         assert_eq!(sums.len(), 1000);
         for (job, sum) in sums {
             assert_eq!(sum, Some(crate::backup::sha256(&job.local).unwrap()));
         }
+        fake
+    }
+
+    /// Counting test, on a phone with no `tar`: a thousand files pulled through the adb server
+    /// start no adb.exe at all and are each opened once, on one sync connection.
+    #[test]
+    fn a_thousand_files_through_the_adb_server_start_no_adb_exe_and_open_each_once() {
+        let fake = a_thousand_through_the_adb_server(crate::phone::wire::fake::Tar::Missing);
+
+        // One sync connection for the whole job, though the files came in five batches.
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1000);
+    }
+
+    /// Counting test, on a phone whose `tar` passed its test: a thousand small files come in
+    /// one `tar` stream for each batch of the pull, not one request each, and still each is
+    /// opened once and hashed as it is written.
+    #[test]
+    fn a_thousand_small_files_come_in_one_stream_a_batch() {
+        let fake = a_thousand_through_the_adb_server(crate::phone::wire::fake::Tar::Good);
+
+        let lines = fake.lines.lock().unwrap();
+        let streams = lines.iter().filter(|l| l.starts_with("tar -cf -")).count();
+        // The test of the phone's tar, then one stream for each batch of 200.
+        assert_eq!(streams, 1000 / BATCH);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("pb-tar-probe")).count(),
+            1
+        );
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 0);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 0);
+        // Every request: the test, the streams, and one line a batch asking each file's size
+        // and time again (shell_each's lines of at most 100 paths): no longer one a file.
+        let asked_again = lines.iter().filter(|l| l.starts_with("stat ")).count();
+        assert_eq!(asked_again, 10);
+        assert_eq!(lines.len(), 1 + streams + asked_again);
     }
 
     /// However the adb server fails mid-copy, with no adb.exe to take over, no file takes its
@@ -1728,6 +1863,75 @@ pub(crate) mod tests {
             assert_eq!(got.errors.len(), 2, "{fault:?}: {:?}", got.errors);
             assert_eq!(fs::read(root.join("D/a.bin")).unwrap(), b"old", "{fault:?}");
             assert!(!root.join("D/b.bin").exists(), "{fault:?}");
+        }
+    }
+    /// However a phone's `tar` stream goes wrong, with no adb.exe to take over and each file's
+    /// own copy failing too, no file takes its place with wrong or missing bytes: each is its
+    /// whole new copy, or a clear error with the older copy kept.
+    #[test]
+    fn a_stream_that_goes_wrong_never_puts_a_wrong_file_in_place() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::Link;
+        use crate::phone::wire::fake::{FakeServer, Fault, SERIAL, Tar};
+        let new: Vec<Vec<u8>> = (0..5u8)
+            .map(|i| vec![i + 1; 1000 + usize::from(i)])
+            .collect();
+        for tar in [
+            Tar::Vanished,
+            Tar::CutMidFile,
+            Tar::NoEnd,
+            Tar::Extra,
+            Tar::Drop,
+            Tar::Renamed,
+            Tar::WrongSize,
+            Tar::WrongTime,
+            Tar::Escape,
+            Tar::Garbage,
+            Tar::Twice,
+            Tar::Link,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("D")).unwrap();
+            let remotes: Vec<String> = (0..5).map(|i| format!("/sdcard/D/{i}.bin")).collect();
+            for i in 0..5 {
+                fs::write(root.join(format!("D/{i}.bin")), "old").unwrap();
+            }
+            let on_phone: Vec<(&str, &[u8])> = remotes
+                .iter()
+                .zip(&new)
+                .map(|(r, b)| (r.as_str(), b.as_slice()))
+                .collect();
+            let fake = FakeServer::start(&on_phone, true);
+            fake.tar_is(tar);
+            fake.fail_with(Fault::SyncFail);
+            let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
+            let jobs = (0..5)
+                .map(|i| job(root, &remotes[i], &format!("D/{i}.bin"), new[i].len()))
+                .collect();
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert_eq!(got.arrived.len() + got.errors.len(), 5, "{tar:?}");
+            // Only a stream with no end brings every file whole.
+            assert_eq!(got.errors.is_empty(), tar == Tar::NoEnd, "{tar:?}");
+            for (i, bytes) in new.iter().enumerate() {
+                let now = fs::read(root.join(format!("D/{i}.bin"))).unwrap();
+                let arrived = got.arrived.iter().any(|j| j.remote == remotes[i]);
+                let want = if arrived { bytes.as_slice() } else { b"old" };
+                assert_eq!(now, want, "{tar:?}: {i}");
+            }
+            assert!(!root.join("extra.jpg").exists() && !dir.path().join("0.bin").exists());
         }
     }
     /// Timing runs: `cargo speed`.

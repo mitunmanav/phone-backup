@@ -575,6 +575,31 @@ pub(crate) mod fake {
         Missing,
         /// Writes a header for a file it may not read and no data, as Android 9's.
         Old,
+        /// Passes its test, but in a backup's stream writes the first file's header and no
+        /// data, as Android 9's does for a file deleted after it was listed.
+        Vanished,
+        /// Closes the stream half way through the second file's data.
+        CutMidFile,
+        /// Leaves out the two blocks of zeros that end the archive.
+        NoEnd,
+        /// Sends a file nobody asked for after the first one.
+        Extra,
+        /// Leaves out the first file.
+        Drop,
+        /// Sends the first file under another name.
+        Renamed,
+        /// Sends the first file one byte short, its header saying so.
+        WrongSize,
+        /// Sends the first file with a time a second later than the phone lists.
+        WrongTime,
+        /// Sends the first file under a name that climbs out of its folder.
+        Escape,
+        /// Sends the first file's header with a wrong checksum.
+        Garbage,
+        /// Sends the first file twice.
+        Twice,
+        /// Sends the first file as a link.
+        Link,
     }
 
     /// How a fake phone answers a shell line: what it prints.
@@ -813,17 +838,104 @@ pub(crate) mod fake {
     }
 
     /// What the phone's `tar` sends for `line`, when `line` runs it.
-    fn tar_answer(line: &str, _phone: &Phone, tar: Tar) -> Option<Vec<u8>> {
-        use crate::phone::tar::write::{Unreadable, probe_answer};
+    fn tar_answer(line: &str, phone: &Phone, tar: Tar) -> Option<Vec<u8>> {
+        use crate::phone::tar::write::{Unreadable, end, file, header};
         if line == crate::phone::tar::probe_line() {
             return Some(match tar {
                 Tar::Missing => Vec::new(),
-                Tar::Old => probe_answer(Unreadable::HeaderOnly),
-                Tar::Root => probe_answer(Unreadable::Read),
-                Tar::Good => probe_answer(Unreadable::Skipped),
+                Tar::Old => crate::phone::tar::write::probe_answer(Unreadable::HeaderOnly),
+                Tar::Root => crate::phone::tar::write::probe_answer(Unreadable::Read),
+                _ => crate::phone::tar::write::probe_answer(Unreadable::Skipped),
             });
         }
-        None
+        let words = line
+            .strip_prefix("tar -cf - -C ")?
+            .strip_suffix(" 2>/dev/null")?;
+        if tar == Tar::Missing {
+            return Some(Vec::new());
+        }
+        let words = unquote(words);
+        let (dir, names) = words.split_first()?;
+        let files = phone.files.lock().unwrap();
+        let mut out = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            // A file the phone does not have is left out, as tar leaves out one it cannot read.
+            let Some((bytes, time)) = files.get(&format!("{dir}/{name}")) else {
+                continue;
+            };
+            let time = u64::from(*time);
+            let first = i == 0;
+            match tar {
+                Tar::Vanished if first => {
+                    out.extend(header(name.as_bytes(), b'0', bytes.len() as u64, time))
+                }
+                Tar::CutMidFile if i == 1.min(names.len() - 1) => {
+                    out.extend(header(name.as_bytes(), b'0', bytes.len() as u64, time));
+                    out.extend(&bytes[..bytes.len() / 2]);
+                    return Some(out);
+                }
+                Tar::Drop if first => {}
+                Tar::Renamed if first => out.extend(file(&format!("{name}.old"), bytes, time)),
+                Tar::WrongSize if first => {
+                    out.extend(file(name, &bytes[..bytes.len().saturating_sub(1)], time))
+                }
+                Tar::WrongTime if first => out.extend(file(name, bytes, time + 1)),
+                Tar::Escape if first => out.extend(file(&format!("../{name}"), bytes, time)),
+                Tar::Garbage if first => {
+                    let mut entry = file(name, bytes, time);
+                    entry[148] ^= 1;
+                    out.extend(entry);
+                }
+                Tar::Twice if first => {
+                    out.extend(file(name, bytes, time));
+                    out.extend(file(name, bytes, time));
+                }
+                Tar::Link if first => out.extend(header(name.as_bytes(), b'2', 0, time)),
+                Tar::Extra if first => {
+                    out.extend(file(name, bytes, time));
+                    out.extend(file("extra.jpg", b"not asked for", time));
+                }
+                _ => out.extend(file(name, bytes, time)),
+            }
+        }
+        if tar != Tar::NoEnd {
+            out.extend(end());
+        }
+        Some(out)
+    }
+
+    /// The words of a shell line made with `sh_quote`, unquoted.
+    fn unquote(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = line.chars();
+        let mut inside = false;
+        let mut any = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    inside = !inside;
+                    any = true;
+                }
+                '\\' if !inside => {
+                    word.extend(chars.next());
+                }
+                ' ' if !inside => {
+                    if any {
+                        words.push(std::mem::take(&mut word));
+                        any = false;
+                    }
+                }
+                c => {
+                    word.push(c);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            words.push(word);
+        }
+        words
     }
 
     fn sync(

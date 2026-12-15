@@ -12,12 +12,13 @@
 
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::stopped;
-use crate::phone::Landed;
 use crate::phone::adb::{
-    COPY, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged, stall,
+    COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged,
+    sh_quote, stall,
 };
 use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
+use crate::phone::{Landed, Listed};
 use crate::store::Tee;
 use std::collections::BTreeMap;
 use std::fs;
@@ -407,8 +408,6 @@ impl Link {
     /// True when the phone `serial` has a `tar` that answers its test as one to trust does (see
     /// `phone::tar`): then folders of small files can come in one stream. Asked the direct way
     /// once a job; a phone that cannot be asked that way does not stream.
-    // Until the backup pull streams small files.
-    #[allow(dead_code)]
     pub(crate) fn streams(&self, serial: &str) -> bool {
         let known = self
             .tar
@@ -452,9 +451,29 @@ impl Link {
     /// shared out over that many sync connections, each on a thread of its own.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
         let all: Vec<(usize, &str)> = remotes.iter().copied().enumerate().collect();
-        let lanes = self.lanes.min(remotes.len()).max(1);
-        let mut came: Vec<(usize, Option<Landed>)> = if lanes == 1 {
-            self.pull_lane(serial, &all, remotes.len(), to)
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
+        landed.resize_with(remotes.len(), || None);
+        for (i, copy) in self.pull_some(serial, &all, remotes.len(), to) {
+            if let Some(slot) = landed.get_mut(i) {
+                *slot = copy;
+            }
+        }
+        landed
+    }
+
+    /// Pulls `all` (each with its place in a pull of `count` files) as [`Link::pull`] says, and
+    /// gives each one's copy with its place, in any order. One Stop or an unplug ended leaves
+    /// out.
+    fn pull_some(
+        &self,
+        serial: &str,
+        all: &[(usize, &str)],
+        count: usize,
+        to: &Path,
+    ) -> Vec<(usize, Option<Landed>)> {
+        let lanes = self.lanes.min(all.len()).max(1);
+        if lanes == 1 {
+            self.pull_lane(serial, all, count, to)
         } else {
             // Each thread works for the same job, so it sees its Stop.
             let cancel = crate::job::Cancel::current();
@@ -466,7 +485,7 @@ impl Link {
                         let cancel = cancel.clone();
                         s.spawn(move || {
                             let _job = cancel.enter();
-                            self.pull_lane(serial, &mine, remotes.len(), to)
+                            self.pull_lane(serial, &mine, count, to)
                         })
                     })
                     .collect();
@@ -475,16 +494,140 @@ impl Link {
                     .flat_map(|lane| lane.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                     .collect()
             })
-        };
-        came.sort_by_key(|(i, _)| *i);
-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
-        landed.resize_with(remotes.len(), || None);
-        for (i, copy) in came {
+        }
+    }
+
+    /// [`Link::pull`] for files whose size and time the phone's listing gave. On a phone whose
+    /// `tar` passed its test ([`Link::streams`]), the small files of each phone folder come in
+    /// one `tar` stream (or a few, as long command lines need) instead of one request each, and
+    /// are split into their files as they arrive: each written, hashed and timed as a copy is.
+    /// A file the stream did not bring as listed (missing, cut short, another size or time, a
+    /// link) is then copied alone, as [`Link::pull`] copies it. Big files, and every file on a
+    /// phone whose `tar` is not to be trusted, are copied alone too.
+    pub(crate) fn pull_listed(
+        &self,
+        serial: &str,
+        files: &[Listed<'_>],
+        to: &Path,
+    ) -> Vec<Option<Landed>> {
+        let count = files.len();
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
+        landed.resize_with(count, || None);
+        // The files a stream may carry, by their phone folder: small, and with a name that is
+        // a file name here and that `tar` cannot take for one of its options.
+        let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, file) in files.iter().enumerate() {
+            if let Some((dir, name)) = file.remote.rsplit_once('/')
+                && file.size <= STREAM_MOST
+                && !dir.is_empty()
+                && !name.starts_with('-')
+                && destination(count, file.remote, to).is_some()
+            {
+                folders.entry(dir).or_default().push(i);
+            }
+        }
+        let small = folders.values().map(Vec::len).sum::<usize>();
+        if small >= STREAM_LEAST && self.streams(serial) {
+            let mut go_on = self.go_on(serial);
+            for (dir, all) in &folders {
+                for part in stream_parts(dir, all, files) {
+                    let streamed = self.stream(serial, dir, part, files, count, to, &mut go_on);
+                    for (i, copy) in streamed.copies {
+                        if let Some(slot) = landed.get_mut(i) {
+                            *slot = copy;
+                        }
+                    }
+                    if streamed.halted {
+                        return landed;
+                    }
+                }
+            }
+        }
+        let rest: Vec<(usize, &str)> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| landed.get(*i).is_some_and(Option::is_none))
+            .map(|(i, f)| (i, f.remote))
+            .collect();
+        for (i, copy) in self.pull_some(serial, &rest, count, to) {
             if let Some(slot) = landed.get_mut(i) {
                 *slot = copy;
             }
         }
         landed
+    }
+
+    /// One `tar` stream of the files `part` of `files` (one of `count`, in the phone folder
+    /// `dir`) into `to`, split as it arrives (see [`tar::split`]). Gives each copy that came as
+    /// listed, with its place; the others are for [`Link::pull_listed`] to copy alone. Never
+    /// handed to adb.exe: copying each file alone is how a stream that failed is made good.
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        &self,
+        serial: &str,
+        dir: &str,
+        part: &[usize],
+        files: &[Listed<'_>],
+        count: usize,
+        to: &Path,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Streamed {
+        let started = Instant::now();
+        let mut wants = Vec::with_capacity(part.len());
+        let mut at = Vec::with_capacity(part.len());
+        for &i in part {
+            let Some(file) = files.get(i) else { continue };
+            let (Some(dest), Some((_, name))) = (
+                destination(count, file.remote, to),
+                file.remote.rsplit_once('/'),
+            ) else {
+                continue;
+            };
+            wants.push(tar::Want {
+                name: name.as_bytes().to_vec(),
+                size: file.size,
+                mtime: file.mtime,
+                dest,
+            });
+            at.push(i);
+        }
+        let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
+        let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
+        copies.resize_with(wants.len(), || None);
+        let mut halted = false;
+        let ended = self
+            .server
+            .open(serial, &format!("exec:{line}"))
+            .and_then(|socket| {
+                socket.set_read_timeout(Some(LOOK))?;
+                let mut patient = Patient {
+                    socket,
+                    go_on: &mut *go_on,
+                    halted: false,
+                };
+                let split = tar::split(
+                    io::BufReader::with_capacity(DATA_MAX, &mut patient),
+                    &wants,
+                    &mut copies,
+                );
+                halted = patient.halted;
+                split.map_err(Miss::Failed)
+            });
+        let came = copies.iter().filter(|c| c.is_some()).count();
+        let note = match &ended {
+            _ if halted => "ended: stopped or the phone is gone".to_string(),
+            Ok(()) => format!("{came} of {} files came as listed", wants.len()),
+            Err(Miss::Failed(why)) => format!(
+                "the stream failed ({why}) after {came} of {} files; the rest are copied alone",
+                wants.len()
+            ),
+            Err(Miss::Halted) => "ended: stopped or the phone is gone".to_string(),
+        };
+        log_direct(&Line::Exec(&line).args(serial), None, &note, started);
+        Streamed {
+            copies: at.into_iter().zip(copies).collect(),
+            halted: halted || matches!(ended, Err(Miss::Halted)),
+        }
     }
 
     /// Pulls `remotes` (each with its place in the whole pull of `count` files) one after
@@ -612,6 +755,81 @@ impl Link {
             }
         }
         self.keep(serial, conn);
+    }
+}
+
+/// What one `tar` stream brought: each copy with its place in the pull, and whether Stop or an
+/// unplug ended it.
+struct Streamed {
+    copies: Vec<(usize, Option<Landed>)>,
+    halted: bool,
+}
+
+/// The largest file a `tar` stream carries. A request costs a round trip over the cable, a few
+/// milliseconds on USB: worth saving while a file takes about as long to send, as files under a
+/// few hundred kilobytes do at USB 2's 30 to 40 MB/s, and worth little past that. A stream that
+/// breaks costs the files after the break a second copy, so it carries only files that cost
+/// little to send again. A run on a real phone (checklist) is where this is tuned.
+pub(crate) const STREAM_MOST: u64 = 256 * 1024;
+
+/// The fewest small files worth a stream: starting `tar` on an old phone costs about as much as
+/// a few requests.
+pub(crate) const STREAM_LEAST: usize = 4;
+
+/// The `tar` line that sends the files `names` of the phone folder `dir`, its error output
+/// thrown away as it would come in the stream.
+fn tar_line<S: AsRef<str>>(dir: &str, names: impl Iterator<Item = S>) -> String {
+    let mut line = format!("tar -cf - -C {}", sh_quote(dir));
+    for name in names {
+        line.push(' ');
+        line += &sh_quote(name.as_ref());
+    }
+    line + " 2>/dev/null"
+}
+
+/// The files `all` of `files`, all in the phone folder `dir`, cut into parts whose `tar` line
+/// fits in [`LINE`] bytes (Android 6 refuses longer ones). A part holds at least one file.
+fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'a [usize]> {
+    let head = tar_line::<&str>(dir, std::iter::empty()).len();
+    let mut parts = Vec::new();
+    let (mut first, mut len) = (0usize, head);
+    for (at, &i) in all.iter().enumerate() {
+        let name = files
+            .get(i)
+            .and_then(|f| f.remote.rsplit_once('/'))
+            .map_or("", |(_, n)| n);
+        let add = sh_quote(name).len().saturating_add(1);
+        if at > first && len.saturating_add(add) > LINE {
+            parts.extend(all.get(first..at));
+            (first, len) = (at, head);
+        }
+        len = len.saturating_add(add);
+    }
+    parts.extend(all.get(first..).filter(|rest| !rest.is_empty()));
+    parts
+}
+
+/// A `tar` stream's connection, read as the phone sends it: `go_on` is asked before each read
+/// and while the phone is silent, and false ends the read with `halted` set.
+struct Patient<'a> {
+    socket: std::net::TcpStream,
+    go_on: &'a mut dyn FnMut() -> bool,
+    halted: bool,
+}
+
+impl Read for Patient<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if !(self.go_on)() {
+                self.halted = true;
+                return Err(io::Error::other("stopped or the phone is gone"));
+            }
+            match self.socket.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                done => return done,
+            }
+        }
     }
 }
 
@@ -1037,6 +1255,233 @@ pub(crate) mod tests {
         }
     }
 
+    /// A phone folder of small files with names a stream must keep (a space, an accent, a
+    /// quote, one over 100 bytes) and one file too big for a stream.
+    fn folder() -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = (0..6)
+            .map(|i| {
+                (
+                    format!("/sdcard/D/{i}.jpg"),
+                    vec![i as u8 + 1; 100 + i * 700],
+                )
+            })
+            .collect();
+        files.push(("/sdcard/D/é and space.txt".into(), b"accent".to_vec()));
+        files.push(("/sdcard/D/it's.txt".into(), b"quote".to_vec()));
+        files.push((
+            format!("/sdcard/D/{}.txt", "n".repeat(120)),
+            b"long".to_vec(),
+        ));
+        files.push((
+            "/sdcard/D/big.bin".into(),
+            vec![9; STREAM_MOST as usize + 1],
+        ));
+        files
+    }
+
+    fn fake_with(files: &[(String, Vec<u8>)], tar: crate::phone::wire::fake::Tar) -> FakeServer {
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        fake.tar_is(tar);
+        fake
+    }
+
+    /// `files` as the listing gives them: their sizes and the fake phone's time.
+    fn listed(files: &[(String, Vec<u8>)]) -> Vec<Listed<'_>> {
+        files
+            .iter()
+            .map(|(p, b)| Listed {
+                remote: p,
+                size: b.len() as u64,
+                mtime: TIME.into(),
+            })
+            .collect()
+    }
+
+    /// The names in the folder `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The `tar` lines the fake phone ran for a backup (not its test).
+    fn streams_run(fake: &FakeServer) -> usize {
+        let lines = fake.lines.lock().unwrap();
+        lines.iter().filter(|l| l.starts_with("tar -cf -")).count()
+    }
+
+    #[test]
+    fn small_files_of_a_folder_come_in_one_stream_and_big_ones_alone() {
+        use crate::phone::wire::fake::Tar;
+        let files = folder();
+        let fake = fake_with(&files, Tar::Good);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        let landed = link.pull_listed(SERIAL, &listed(&files), dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            assert_eq!(
+                secs(fs::metadata(&at).unwrap().modified().unwrap()),
+                u64::from(TIME)
+            );
+            assert_eq!(
+                copy.as_ref().unwrap().sum,
+                crate::backup::sha256(&at).unwrap()
+            );
+        }
+        assert_eq!(streams_run(&fake), 1);
+        // Only the big file came by its own request.
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_stream_that_is_wrong_in_any_way_leaves_each_file_whole_or_copied_alone() {
+        use crate::phone::wire::fake::Tar;
+        let files = folder();
+        for tar in [
+            Tar::Missing,
+            Tar::Old,
+            Tar::Root,
+            Tar::Vanished,
+            Tar::CutMidFile,
+            Tar::NoEnd,
+            Tar::Extra,
+            Tar::Drop,
+            Tar::Renamed,
+            Tar::WrongSize,
+            Tar::WrongTime,
+            Tar::Escape,
+            Tar::Garbage,
+            Tar::Twice,
+            Tar::Link,
+        ] {
+            let fake = fake_with(&files, tar);
+            let link = link(&fake);
+            let top = tempfile::tempdir().unwrap();
+            let dir = top.path().join("in");
+            fs::create_dir(&dir).unwrap();
+
+            let landed = link.pull_listed(SERIAL, &listed(&files), &dir);
+
+            for ((remote, bytes), copy) in files.iter().zip(&landed) {
+                let at = dir.join(remote.rsplit_once('/').unwrap().1);
+                assert_eq!(&fs::read(&at).unwrap(), bytes, "{tar:?}: {remote}");
+                assert_eq!(
+                    copy.as_ref().unwrap().sum,
+                    crate::backup::sha256(&at).unwrap(),
+                    "{tar:?}: {remote}"
+                );
+            }
+            // Nothing that was not asked for, inside the folder or beside it.
+            assert_eq!(names_in(top.path()), ["in"], "{tar:?}");
+            assert_eq!(names_in(&dir).len(), files.len(), "{tar:?}");
+            assert_eq!(link.took_over(), 0, "{tar:?}");
+            let trusted = !matches!(tar, Tar::Missing | Tar::Old);
+            assert_eq!(streams_run(&fake), usize::from(trusted), "{tar:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_a_stream_spoils_is_never_left_when_it_cannot_be_copied_alone() {
+        use crate::phone::wire::fake::Tar;
+        let files = folder();
+        for tar in [
+            Tar::Vanished,
+            Tar::CutMidFile,
+            Tar::NoEnd,
+            Tar::Extra,
+            Tar::Renamed,
+            Tar::WrongSize,
+            Tar::WrongTime,
+            Tar::Escape,
+            Tar::Garbage,
+            Tar::Twice,
+        ] {
+            let fake = fake_with(&files, tar);
+            fake.fail_with(Fault::SyncFail);
+            let no_adb_exe = Link::faked(fake.server(), Arc::new(|_: &[String]| Vec::new()));
+            let dir = tempfile::tempdir().unwrap();
+
+            let landed = no_adb_exe.pull_listed(SERIAL, &listed(&files), dir.path());
+
+            let mut came = 0;
+            for ((remote, bytes), copy) in files.iter().zip(&landed) {
+                let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+                match fs::read(&at) {
+                    Ok(got) => {
+                        assert_eq!(&got, bytes, "{tar:?}: {remote}");
+                        assert!(copy.is_some(), "{tar:?}: {remote}");
+                        came += 1;
+                    }
+                    Err(_) => assert!(copy.is_none(), "{tar:?}: {remote}"),
+                }
+            }
+            // The big file never streams; past that, only a stream with no end brings every
+            // file whole, and the others spoil at least one.
+            let most = files.len() - 1 - usize::from(tar != Tar::NoEnd);
+            assert!(came <= most, "{tar:?}");
+        }
+    }
+
+    #[test]
+    fn a_few_small_files_or_names_tar_could_misread_are_copied_alone() {
+        use crate::phone::wire::fake::Tar;
+        let files: Vec<(String, Vec<u8>)> = ["a", "b", "-c", "-d", "e"]
+            .iter()
+            .map(|n| (format!("/sdcard/D/{n}.jpg"), n.as_bytes().to_vec()))
+            .collect();
+        let fake = fake_with(&files, Tar::Good);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        link.pull_listed(SERIAL, &listed(&files), dir.path());
+
+        assert_eq!(names_in(dir.path()).len(), 5);
+        // Three names tar could take, fewer than a stream is worth.
+        assert_eq!(streams_run(&fake), 0);
+        assert!(fake.lines.lock().unwrap().is_empty());
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn a_long_folder_of_small_files_is_streamed_in_lines_that_fit() {
+        let names: Vec<String> = (0..300)
+            .map(|i| format!("/sdcard/DCIM/Camera/IMG_2024_{i:05}.jpg"))
+            .collect();
+        let files: Vec<Listed> = names
+            .iter()
+            .map(|n| Listed {
+                remote: n,
+                size: 1,
+                mtime: 0,
+            })
+            .collect();
+        let all: Vec<usize> = (0..300).collect();
+
+        let parts = stream_parts("/sdcard/DCIM/Camera", &all, &files);
+
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), all);
+        for part in parts {
+            let line = tar_line(
+                "/sdcard/DCIM/Camera",
+                part.iter().map(|&i| names[i].rsplit_once('/').unwrap().1),
+            );
+            assert!(line.len() <= LINE, "{}", line.len());
+        }
+    }
+
     #[test]
     fn more_lanes_are_only_used_when_asked_for_and_at_most_four() {
         assert_eq!(lanes_from(None), 1);
@@ -1131,6 +1576,93 @@ pub(crate) mod tests {
             assert!(link.connected(&serial));
             assert!(link.devices().unwrap().contains(&serial));
             assert_eq!(link.took_over(), 0);
+            exe(&["shell", &format!("rm -rf {on_phone}")]);
+        }
+
+        /// On a real phone or emulator, a folder of small files pulled as a backup pulls it
+        /// gives each file as adb.exe gives it, with its time and the SHA-256 of its bytes: in
+        /// one `tar` stream where the phone's `tar` passes its test, alone where it does not.
+        /// A file deleted after it was listed is not there, not even in part. Says which way
+        /// the phone went, for the checklist.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_folder_of_small_files_comes_in_one_stream_as_listed() {
+            let serial = serial();
+            let link = Link::new();
+            let dir = tempfile::tempdir().unwrap();
+            let on_phone = "/sdcard/E2E-tar";
+            let exe = |args: &[&str]| {
+                let mut c = adb();
+                c.args(["-s", serial.as_str()]).args(args);
+                run(c)
+            };
+            exe(&["shell", &format!("rm -rf {on_phone}; mkdir -p {on_phone}")]);
+            // Empty, small, a quote, a space and an accent, a name over 100 bytes, and the one
+            // to be deleted after the listing.
+            let long = format!("{}.txt", "n".repeat(120));
+            let names = [
+                "empty.bin",
+                "small.txt",
+                "it's.txt",
+                "a b é.txt",
+                long.as_str(),
+                "a.jpg",
+                "b.jpg",
+                "gone.jpg",
+            ];
+            let locals: Vec<PathBuf> = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let at = dir.path().join(name);
+                    let bytes: Vec<u8> = (0..i * 3000).map(|b| (b % 251) as u8 + 1).collect();
+                    fs::write(&at, bytes).unwrap();
+                    at
+                })
+                .collect();
+            link.push(&serial, &locals, &format!("{on_phone}/"));
+            let listing = link.run(
+                &serial,
+                Line::Shell(&format!("stat -c '%s %Y %n' {on_phone}/*")),
+                TEXT,
+            );
+            let listing = String::from_utf8(listing).unwrap();
+            let listed: Vec<Listed> = listing
+                .lines()
+                .filter_map(|l| {
+                    let mut it = l.trim_end_matches('\r').splitn(3, ' ');
+                    Some(Listed {
+                        size: it.next()?.parse().ok()?,
+                        mtime: it.next()?.parse().ok()?,
+                        remote: it.next()?,
+                    })
+                })
+                .collect();
+            assert_eq!(listed.len(), names.len(), "{listing}");
+            exe(&["shell", &format!("rm {on_phone}/gone.jpg")]);
+            let into = dir.path().join("pulled");
+            fs::create_dir(&into).unwrap();
+
+            let streams = link.streams(&serial);
+            let landed = link.pull_listed(&serial, &listed, &into);
+
+            eprintln!("tar passed its test on this phone: {streams}");
+            for (file, copy) in listed.iter().zip(&landed) {
+                let name = file.remote.rsplit_once('/').unwrap().1;
+                let at = into.join(name);
+                if name == "gone.jpg" {
+                    assert!(copy.is_none() && !at.exists(), "{name}");
+                    continue;
+                }
+                assert_eq!(
+                    fs::read(&at).unwrap(),
+                    fs::read(dir.path().join(name)).unwrap(),
+                    "{name}"
+                );
+                assert_eq!(mtime(&at), file.mtime as u64, "{name}");
+                let sum = crate::backup::sha256(&at).unwrap();
+                assert_eq!(copy.as_ref().map(|l| l.sum.clone()), Some(sum), "{name}");
+            }
             exe(&["shell", &format!("rm -rf {on_phone}")]);
         }
     }

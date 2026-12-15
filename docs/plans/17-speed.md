@@ -134,6 +134,26 @@ transfers are left out: adb compresses with Brotli, LZ4 or Zstd, and none of the
 - Phones without `tar`, and big files, keep the phase 3 way.
 - Restore the same way in the other direction where the phone can unpack.
 
+Built so far: every Android from 6 on ships toybox `tar`, but up to Android 9 at least it
+writes a file's header before it finds it cannot read the file, which puts the rest of the
+stream out of place (the sources are cited in `src/phone/tar.rs`). So the app never goes by the
+Android version: once a job it has the phone's `tar` make a small test archive (a file it may
+not read, a name that is not ASCII, one over 100 bytes) and streams only where that archive is
+exactly right. Then the files of a backup batch up to 256 KB each (at least 4 of them) come in
+one `tar -cf -` over the adb server's `exec:` service, a few streams for a folder whose names
+fill more than Android 6's command line. Each is split from the stream as it arrives into its
+own staging file, hashed as it is written, timed, flushed and placed as before. A file missing
+from the stream, cut short, with another size or time than the listing, a link, or whose data
+begins like a header or a block of zeros is copied alone by the phase 3 way; a stream that
+sends a name not asked for, a name that climbs out, a file twice, or breaks off is stopped
+there, and the rest are copied alone too. The "changed while copying" check stays. Counting
+test: 1,000 small files take 5 streams and the test instead of 1,000 copies. Phone runs:
+checklist steps 110 and 111. Restoring the same way is left out: it would have the phone's
+`tar` write straight into the target folders, with nothing like staging names or a check
+before each file takes its place, and how the pending `tar` of Android 6 to 13 unpacks (names
+that climb out, files already there, times, a stream cut short) cannot be shown without a
+phone.
+
 ### Phase 5: records and checksums
 
 - Version records read as typed data, not a JSON tree (F-09), and written as a journal while

@@ -66,10 +66,14 @@
         clippy::cast_possible_truncation
     )
 )]
-// Until the backup pull reads its small files through here.
-#![allow(dead_code)]
 
+use crate::phone::Landed;
+use crate::store::Tee;
+use std::collections::HashMap;
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// A tar block: every header and every piece of data is a whole number of them.
 pub(crate) const BLOCK: usize = 512;
@@ -414,6 +418,104 @@ pub(crate) fn probe_passed(stream: &[u8]) -> bool {
     PROBE_FILES
         .iter()
         .all(|(name, _)| *name == PROBE_UNREADABLE || came.contains(name))
+}
+
+/// A file asked for from a stream: its name in the archive, the size and time the phone's
+/// listing gave, and where its copy goes (a new file in a staging folder).
+#[derive(Clone, Debug)]
+pub(crate) struct Want {
+    pub(crate) name: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) mtime: i64,
+    pub(crate) dest: PathBuf,
+}
+
+/// Splits the tar stream `from` into the files `wants` asks for, each written to its `dest` and
+/// hashed as it arrives, with its time. `landed` gets, for each want in order, its copy, still
+/// open: only for a plain file whose name, size and time are the listing's and whose data came
+/// whole. A want left None was not in the stream, or not as listed, and is to be copied alone.
+/// Err when the stream broke off or sent what was not asked for, a name that climbs out, or a
+/// file twice: nothing after that is read, and a file it cut short is not left at its `dest`.
+pub(crate) fn split(
+    from: impl Read,
+    wants: &[Want],
+    landed: &mut [Option<Landed>],
+) -> Result<(), String> {
+    let by_name: HashMap<&[u8], usize> = wants
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (w.name.as_slice(), i))
+        .collect();
+    let mut seen = vec![false; wants.len()];
+    let mut reader = Reader::new(from);
+    loop {
+        let entry = match reader.next_entry() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let shown = String::from_utf8_lossy(&entry.name);
+        if !safe_name(&entry.name) {
+            return Err(format!("a name that leads out of its folder ({shown})"));
+        }
+        let Some(&i) = by_name.get(entry.name.as_slice()) else {
+            return Err(format!("a file that was not asked for ({shown})"));
+        };
+        let (Some(want), Some(seen)) = (wants.get(i), seen.get_mut(i)) else {
+            return Err("wrong length".into());
+        };
+        if std::mem::replace(seen, true) {
+            return Err(format!("a file that came twice ({shown})"));
+        }
+        let as_listed = entry.kind == Kind::File
+            && entry.size == want.size
+            && i64::try_from(entry.mtime).ok() == Some(want.mtime);
+        if !as_listed {
+            // Read past by the next entry; this file is copied alone.
+            continue;
+        }
+        let copy = land(&mut reader, want).map_err(|e| e.to_string())?;
+        if let Some(slot) = landed.get_mut(i) {
+            *slot = copy;
+        }
+    }
+}
+
+/// Writes the current entry's data to `want`'s `dest`, hashing it as it is written, and gives
+/// the copy, still open, with its time set. None, with nothing left at `dest`, when its data
+/// looks like what a tar sends for a file it could not read. Err, with nothing left at `dest`,
+/// when the stream broke off.
+fn land<R: Read>(reader: &mut Reader<R>, want: &Want) -> io::Result<Option<Landed>> {
+    let time = u64::try_from(want.mtime)
+        .ok()
+        .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+    let Some(time) = time else {
+        // A time no file here can have: copied alone, as adb copies it.
+        return Ok(None);
+    };
+    let mut copy = Tee::new(crate::disk::create_copy(&want.dest)?, true);
+    let read = reader.read_data(&mut copy);
+    let (file, sum) = copy.finish();
+    let kept = match read {
+        Ok(false) => file.set_modified(time).map(|()| {
+            Some(Landed {
+                file,
+                sum: sum.unwrap_or_default(),
+            })
+        }),
+        Ok(true) => {
+            drop(file);
+            Ok(None)
+        }
+        Err(e) => {
+            drop(file);
+            Err(e)
+        }
+    };
+    if !matches!(kept, Ok(Some(_))) {
+        let _ = fs::remove_file(&want.dest);
+    }
+    kept
 }
 
 /// For the fuzz targets in fuzz/: reads any bytes as a phone's tar stream, to its end.
