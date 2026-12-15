@@ -206,6 +206,13 @@ pub fn runs(root: &Path) -> Vec<Run> {
     runs_read(root, read_run)
 }
 
+/// True when `root` still keeps the run `name`: [`runs`] would list it. Only its folder is
+/// looked at, so nothing is read or walked.
+pub fn keeps_run(root: &Path, name: &str) -> bool {
+    // As `runs_read`: a real folder, never a link to one.
+    run_dir(root, name).is_some_and(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
+}
+
 /// [`runs`] from their records alone (`run.json` and `run.log`): a copy in a run's folder that
 /// neither lists is left out, so no run's folder is walked. For what the records hold, such as
 /// a run's place, start, or files gone from the phone, and for counting runs.
@@ -2412,6 +2419,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
         assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
+    }
+
+    #[test]
+    fn a_run_is_kept_exactly_when_runs_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::write(root.join("history/r3"), "a file, not a run").unwrap();
+
+        let listed: Vec<String> = runs(root).into_iter().map(|r| r.name).collect();
+
+        assert_eq!(listed, ["r1", "r2"]);
+        for name in ["r1", "r2", "r3", "r4", "..", ""] {
+            assert_eq!(
+                keeps_run(root, name),
+                listed.iter().any(|n| n == name),
+                "{name}"
+            );
+        }
     }
 
     #[test]

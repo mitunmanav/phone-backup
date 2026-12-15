@@ -21,7 +21,7 @@ pub use history::fuzz_run;
 pub(crate) use history::sign_records;
 pub use history::{
     AsOf, HISTORY, Recorder, Replaced, Run, as_of, changed_records, file_as_of, file_in, gone_from,
-    rename_in_runs, runs, versions,
+    keeps_run, rename_in_runs, runs, versions,
 };
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, merge_backups, rename_backup};

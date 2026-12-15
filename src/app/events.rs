@@ -51,7 +51,7 @@ impl App {
         // the latest is shown, never a version that is gone.
         if let Some((folder, name)) = self.version.clone()
             && done.iter().any(|s| s.root == folder)
-            && !library::runs(&folder).iter().any(|r| r.name == name)
+            && !library::keeps_run(&folder, &name)
         {
             self.use_version(folder, None);
         }
@@ -701,6 +701,34 @@ mod tests {
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
 
         assert_eq!(app.version_of(&folder), None);
+    }
+
+    #[test]
+    fn a_version_still_kept_stays_chosen_after_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let name = "2026-01-01_000000";
+        std::fs::create_dir_all(folder.join(library::HISTORY).join(name)).unwrap();
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.version = Some((folder.clone(), name.into()));
+        let done = Summary {
+            name: "One".into(),
+            root: folder.clone(),
+            files: 3,
+            copied: 3,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            problems: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+            report_saved: true,
+        };
+
+        app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.version_of(&folder), Some(name.to_string()));
     }
 
     #[test]
