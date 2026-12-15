@@ -21,7 +21,7 @@ use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
-    Device, STORAGES, adb, helper, is_wifi, logged_for, logged_listing, storage_names,
+    Device, STORAGES, adb, helper, is_wifi, logged_for, logged_listing, printed_text, storage_names,
 };
 use crate::store::plain_path;
 use crate::words::size;
@@ -165,7 +165,7 @@ const NOT_MEASURED: &str =
 pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
     let ask = |cmd: &str| {
         logged_listing(adb().args(["-s", serial, "shell", cmd]), MEASURE_MOST)
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .map(|o| printed_text(o.stdout))
             .unwrap_or_default()
     };
     let mut files = Vec::new();

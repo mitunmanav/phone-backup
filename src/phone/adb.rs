@@ -87,7 +87,7 @@ pub(crate) const NO_ADB: &str =
 pub fn shell(serial: &str, cmd: &str) -> String {
     let mut c = adb();
     c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run_logged(c, TEXT)).into_owned()
+    printed_text(run_logged(c, TEXT))
 }
 
 /// [`shell`], run to its end even after Stop, for as long as the phone still answers: for a
@@ -95,7 +95,13 @@ pub fn shell(serial: &str, cmd: &str) -> String {
 pub(crate) fn shell_through(serial: &str, cmd: &str) -> String {
     let mut c = adb();
     c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run_logged(c, THROUGH)).into_owned()
+    printed_text(run_logged(c, THROUGH))
+}
+
+/// What a command printed, as text. Text that is already UTF-8, as a phone's listing is, stays
+/// where it is instead of being copied: a listing of a million files is tens of megabytes.
+pub(crate) fn printed_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Runs a command and returns its stdout, or what it printed so far if Stop is pressed.
@@ -1148,6 +1154,17 @@ mod tests {
 
         assert_eq!(next, FIRST_NAP * 2);
         assert!(ending.is_some());
+    }
+
+    #[test]
+    fn printed_text_keeps_utf8_where_it_is_and_mends_the_rest() {
+        let utf8 = "5 1700000000 /sdcard/café.jpg\n".as_bytes().to_vec();
+        let at = utf8.as_ptr();
+
+        let text = printed_text(utf8);
+
+        assert_eq!(text.as_ptr(), at);
+        assert_eq!(printed_text(vec![b'a', 0xff]), "a\u{fffd}");
     }
 
     #[test]
