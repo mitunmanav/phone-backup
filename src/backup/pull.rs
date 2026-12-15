@@ -1730,4 +1730,72 @@ pub(crate) mod tests {
             assert!(!root.join("D/b.bin").exists(), "{fault:?}");
         }
     }
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        use std::time::Instant;
+
+        /// What one shell line costs the direct way, against a fake adb server on this
+        /// computer (a real phone adds its own time on the cable), and a 20,000-file pull
+        /// through it into a backup folder: written, hashed, flushed and placed.
+        #[test]
+        #[ignore = "timing run"]
+        fn shell_lines_and_twenty_thousand_files_through_the_adb_server() {
+            let files: Vec<(String, Vec<u8>)> = (0..20_000)
+                .map(|i| {
+                    (
+                        format!("/sdcard/D{}/{i}.jpg", i / 1000),
+                        vec![(i % 251) as u8; 4096],
+                    )
+                })
+                .collect();
+            let on_phone: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let fake = FakeServer::start(&on_phone, true);
+            let lines = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let mut took: Vec<f64> = (0..200)
+                .map(|_| {
+                    let started = Instant::now();
+                    lines.shell("echo hi").unwrap();
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let jobs = files
+                .iter()
+                .enumerate()
+                .map(|(i, (p, b))| job(root, p, &format!("D{}/{i}.jpg", i / 1000), b.len()))
+                .collect();
+
+            let started = Instant::now();
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &|_| {},
+                &|_| {},
+            );
+            let pulled = started.elapsed();
+
+            assert_eq!(got.arrived.len(), 20_000);
+            assert_eq!(phone.link().took_over(), 0);
+            println!(
+                "direct: shell line (median of 200) {:.2} ms; 20,000 files pulled and placed in {:.1} s ({:.2} ms a file)",
+                took[100],
+                pulled.as_secs_f64(),
+                pulled.as_secs_f64() * 1000.0 / 20_000.0
+            );
+        }
+    }
 }
