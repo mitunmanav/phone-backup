@@ -147,7 +147,11 @@ from the stream, cut short, with another size or time than the listing, a link, 
 begins like a header or a block of zeros is copied alone by the phase 3 way; a stream that
 sends a name not asked for, a name that climbs out, a file twice, or breaks off is stopped
 there, and the rest are copied alone too. The "changed while copying" check stays. Counting
-test: 1,000 small files take 5 streams and the test instead of 1,000 copies. Phone runs:
+test: 1,000 small files take 5 streams and the test instead of 1,000 copies. `cargo speed`
+before and after: 20,000 files through the fake adb server 21.9 s then 21.4 s (1.10 then 1.07
+ms a file). The fake server answers a request in microseconds, so that time is this
+computer's own work (writing, hashing, flushing, renaming); what the stream saves is a round
+trip over the cable for each file, which only a phone run measures. Phone runs:
 checklist steps 110 and 111. Restoring the same way is left out: it would have the phone's
 `tar` write straight into the target folders, with nothing like staging names or a check
 before each file takes its place, and how the pending `tar` of Android 6 to 13 unpacks (names
