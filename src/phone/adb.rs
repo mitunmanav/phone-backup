@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
@@ -237,7 +237,9 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let printed = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
     let counter = printed.clone();
+    let (closed, mut ending) = closing();
     let reader = std::thread::spawn(move || {
+        let _closed = closed;
         let mut out = Vec::new();
         let mut buf = [0; 8192];
         if let Some(s) = stdout.as_mut() {
@@ -257,9 +259,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let errors = tail(child.stderr.take(), ERR_TAIL);
     let (mut code, mut stalled) = (None, false);
     let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
-    // Most adb commands end within milliseconds: check often at first, then less often, so a
-    // quick command is not held up and a long pull does not keep a core busy.
-    let mut nap = Duration::from_millis(1);
+    let mut nap = FIRST_NAP;
     loop {
         match child.try_wait() {
             Ok(None) => {
@@ -285,8 +285,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                     let _ = child.wait();
                     break;
                 }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
+                nap = wait(&mut ending, nap);
             }
             Ok(Some(status)) => {
                 code = status.code();
@@ -306,6 +305,40 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
         err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
         stalled,
         started: true,
+    }
+}
+
+/// The first wait between two looks at a running command. Most adb commands end within
+/// milliseconds: it is looked at often at first, then less often, so a long pull does not keep
+/// a core busy.
+const FIRST_NAP: Duration = Duration::from_millis(1);
+
+/// The longest wait between two looks at a running command.
+const LONGEST_NAP: Duration = Duration::from_millis(50);
+
+/// What a thread reading a command's output holds until that output closes, as it does when the
+/// command ends, and what [`wait`] hears that on.
+fn closing() -> (mpsc::Sender<()>, Option<mpsc::Receiver<()>>) {
+    let (closed, ending) = mpsc::channel();
+    (closed, Some(ending))
+}
+
+/// Waits `nap` before a command is looked at again, or less: until its output closes, so its end
+/// is seen at once instead of up to [`LONGEST_NAP`] late. Returns the next wait: twice as long,
+/// up to the longest, or the first again once the output closed, as the command is then
+/// ending. After that it waits on the timer alone, for a command that goes on with its output
+/// closed, or whose output a program it started still holds.
+fn wait(ending: &mut Option<mpsc::Receiver<()>>, nap: Duration) -> Duration {
+    let Some(closes) = ending else {
+        std::thread::sleep(nap);
+        return (nap * 2).min(LONGEST_NAP);
+    };
+    match closes.recv_timeout(nap) {
+        Err(mpsc::RecvTimeoutError::Timeout) => (nap * 2).min(LONGEST_NAP),
+        _ => {
+            *ending = None;
+            FIRST_NAP
+        }
     }
 }
 
@@ -406,9 +439,12 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
         .spawn()?;
     // Read in threads so a long answer cannot fill a pipe and stall the command.
     let too_long = Arc::new(AtomicBool::new(false));
+    // Both outputs closed: the command is ending.
+    let (closed, mut ending) = closing();
     let read_all = |pipe: Option<Box<dyn Read + Send>>| {
-        let too_long = too_long.clone();
+        let (too_long, closed) = (too_long.clone(), closed.clone());
         std::thread::spawn(move || {
+            let _closed = closed;
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
                 // One past the most marks the answer as too long.
@@ -432,7 +468,8 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let mut nap = Duration::from_millis(1);
+    drop(closed);
+    let mut nap = FIRST_NAP;
     let status = loop {
         let waited = child.try_wait();
         match waited {
@@ -445,10 +482,7 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
                     "the answer was too long",
                 ));
             }
-            Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
-            }
+            Ok(None) if started.elapsed() < limit => nap = wait(&mut ending, nap),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1092,6 +1126,28 @@ mod tests {
             Some(std::io::ErrorKind::InvalidData)
         );
         assert_eq!(listing.stdout.len(), text.len());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_ends_as_soon_as_its_output_closes() {
+        let (closed, mut ending) = closing();
+        std::thread::spawn(move || drop(closed)).join().unwrap();
+
+        // Without the close this would wait an hour.
+        let next = wait(&mut ending, Duration::from_secs(3600));
+
+        assert_eq!(next, FIRST_NAP);
+        assert!(ending.is_none());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_grows_while_its_output_is_open() {
+        let (_closed, mut ending) = closing();
+
+        let next = wait(&mut ending, FIRST_NAP);
+
+        assert_eq!(next, FIRST_NAP * 2);
+        assert!(ending.is_some());
     }
 
     #[test]
