@@ -166,6 +166,23 @@ phone.
   written once (F-07, F-08).
 - Restore reads the checksum file once (F-18).
 
+Built so far: `run.json` and `run.log` are read straight into typed fields with serde (no JSON
+tree), as leniently as before and written byte for byte as before. A backup reads only each
+older run's number at its start and only the files gone from the phone at its end. While it
+runs, `run.log` is the journal and `run.json` is written once at the end; only when the log
+cannot be written is it saved every 30 s as before. File transfer keeps dropped sums and new
+names in memory and in `checksums.sha256.journal`, `renamed.txt.journal` and
+`card-names.txt.journal`, one synced write before each folder's downloads; every reader applies
+them, and the files are written whole once at the end. After a File transfer backup cut short,
+`sha256sum -c` by hand calls the replaced copies FAILED until the next backup; the app's own
+Verify does not. F-18 was done in phase 1 and still holds. `cargo speed` before and after:
+version record of 200,000 files read, saved and read 885 ms and 353 MB then 295 ms and 74 MB;
+20 versions listed 389 ms and 355 MB then 156 ms and 76 MB; a run of 200,000 files recorded,
+start 311 ms then 17 ms, end 795 ms then 65 ms, peak 417 MB then 102 MB; sums dropped in 100
+folders of a 200,000-line checksum file 27.3 s then 0.15 s, with the file written once instead
+of 100 times; 150,000 names in 3,000 folders 94.5 s then 4.4 s. The 30 s saves a long run no
+longer makes are not in these numbers: the timing run lasts under 30 s.
+
 ### Phase 6: the window
 
 - Phone list from adb's own device-change messages and Windows' device-change messages; no
