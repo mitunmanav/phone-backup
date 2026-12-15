@@ -9,6 +9,7 @@ mod history;
 mod history_check;
 mod manage;
 mod prune;
+mod record;
 mod survey;
 
 #[cfg(feature = "fuzzing")]

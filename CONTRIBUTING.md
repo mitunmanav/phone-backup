@@ -52,7 +52,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
-| Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |
+| Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`, the record read and written as typed data in `src/library/record.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |
 | Saving and opening a backup as one zip | `src/library/archive.rs`, the look over its entries before opening in `src/library/survey.rs` |
 | Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs`, `src/password/recovery.rs` |
 | Turning a password on or off for files already saved | `src/password/protect.rs` |
