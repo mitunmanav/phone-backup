@@ -1544,4 +1544,54 @@ pub(crate) mod tests {
             "other"
         );
     }
+
+    /// The pull a backup makes, through the adb server's own protocol: on a phone with shell
+    /// protocol v2 and on an old one without it, as Android 6 is. No adb.exe is started.
+    #[test]
+    fn a_pull_through_the_adb_server_places_every_file_on_new_and_old_phones() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        for v2 in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let fake = FakeServer::start(
+                &[
+                    ("/sdcard/D/a.jpg", b"aaaa"),
+                    ("/sdcard/D/b.jpg", b"bb"),
+                    ("/sdcard/E/c.jpg", b"c"),
+                ],
+                v2,
+            );
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let jobs = vec![
+                job(root, "/sdcard/D/a.jpg", "D/a.jpg", 4),
+                job(root, "/sdcard/D/b.jpg", "D/b.jpg", 2),
+                job(root, "/sdcard/E/c.jpg", "E/c.jpg", 1),
+            ];
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert!(got.errors.is_empty(), "{:?}", got.errors);
+            assert_eq!(got.arrived.len(), 3);
+            for (at, bytes) in [
+                ("D/a.jpg", &b"aaaa"[..]),
+                ("D/b.jpg", b"bb"),
+                ("E/c.jpg", b"c"),
+            ] {
+                assert_eq!(fs::read(root.join(at)).unwrap(), bytes);
+            }
+            assert_eq!(phone.link().took_over(), 0);
+            assert_eq!(crate::phone::adb_started(SERIAL), 0);
+        }
+    }
 }

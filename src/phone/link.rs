@@ -1,0 +1,751 @@
+//! Every adb command the app sends goes the direct way first (`wire`: the adb server's own
+//! protocol on its local port) and to adb.exe when that fails in any way: a refused connection,
+//! an unknown reply, an old server, a sync error. One command at a time: the next one tries the
+//! direct way again, except for a few seconds after the server could not be reached at all.
+//! adb.exe stays the only way to start the server, pair and install apps. Each direct command
+//! and each takeover is in the `PB_LOG=1` log, and nowhere else.
+//!
+//! A shell command goes to adb.exe only when it failed before the phone took it. Once the phone
+//! runs it, it is never sent a second time: what it printed is its answer, cut short or not, as
+//! adb.exe's would be. A copy is safe to make again, so a file whose copy failed at any point
+//! is copied again by adb.exe.
+
+use crate::disk::{BackupRel, BackupRoot};
+use crate::job::stopped;
+use crate::phone::adb::{
+    COPY, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged, stall,
+};
+use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// The way to the phones: the adb server, and adb.exe behind it.
+pub(crate) struct Link {
+    server: Arc<Server>,
+    exe: Exe,
+    /// Whether each phone has shell protocol v2, and when that was asked.
+    v2: Mutex<BTreeMap<String, (Instant, bool)>>,
+    /// Commands adb.exe took over.
+    took_over: AtomicUsize,
+}
+
+/// How a command adb.exe takes over is run.
+enum Exe {
+    Real,
+    /// Tests: a stand-in that gets adb.exe's arguments and gives what adb.exe would print.
+    #[cfg(test)]
+    Fake(Arc<FakeExe>),
+}
+
+/// A stand-in for adb.exe in tests.
+#[cfg(test)]
+pub(crate) type FakeExe = dyn Fn(&[String]) -> Vec<u8> + Send + Sync;
+
+/// A command for the phone's shell.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Line<'a> {
+    /// `adb shell`: what it prints on standard output, as text.
+    Shell(&'a str),
+    /// `adb exec-out`: what it prints, byte for byte.
+    Exec(&'a str),
+}
+
+impl Line<'_> {
+    /// adb.exe's arguments for it.
+    fn args(self, serial: &str) -> Vec<String> {
+        let (verb, line) = match self {
+            Line::Shell(line) => ("shell", line),
+            Line::Exec(line) => ("exec-out", line),
+        };
+        words(&["-s", serial, verb, line])
+    }
+}
+
+fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// How a direct command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// It ended by itself.
+    Done,
+    /// Stop was pressed.
+    Stopped,
+    /// It printed nothing for too long and the phone did not answer.
+    Stalled,
+    /// The phone is gone.
+    Gone,
+    /// It printed more than allowed.
+    TooLong,
+    /// It ran past its time limit.
+    Late,
+    /// The connection broke or sent what no phone sends.
+    Cut,
+}
+
+/// How long a phone's answer about shell protocol v2 is kept.
+const KEEP_V2: Duration = Duration::from_secs(60);
+
+/// The mode a pushed file gets on the phone: a plain file the user may read and write. Storage
+/// shared with apps keeps its own modes whatever is asked.
+const PUSHED_MODE: u32 = 0o100_644;
+
+impl Link {
+    fn with(server: Arc<Server>, exe: Exe) -> Self {
+        Link {
+            server,
+            exe,
+            v2: Mutex::new(BTreeMap::new()),
+            took_over: AtomicUsize::new(0),
+        }
+    }
+
+    /// A new way to the adb server adb.exe uses, for one job.
+    pub(crate) fn new() -> Self {
+        Self::with(Server::local(), Exe::Real)
+    }
+
+    /// The way the app's other parts share, outside a job's phone.
+    pub(crate) fn local() -> Arc<Link> {
+        static LOCAL: OnceLock<Arc<Link>> = OnceLock::new();
+        LOCAL.get_or_init(|| Arc::new(Link::new())).clone()
+    }
+
+    /// A way to the fake server `server`, with `exe` standing in for adb.exe.
+    #[cfg(test)]
+    pub(crate) fn faked(server: Server, exe: Arc<FakeExe>) -> Self {
+        Self::with(Arc::new(server), Exe::Fake(exe))
+    }
+
+    /// How many commands adb.exe took over so far.
+    #[cfg(test)]
+    pub(crate) fn took_over(&self) -> usize {
+        self.took_over.load(Ordering::Relaxed)
+    }
+
+    /// Notes that the direct way failed for `args`, so adb.exe takes over.
+    fn hand_over(&self, args: &[String], miss: &Miss, started: Instant) {
+        self.took_over.fetch_add(1, Ordering::Relaxed);
+        let why = match miss {
+            Miss::Failed(why) => why.as_str(),
+            Miss::Halted => "halted",
+        };
+        log_direct(
+            args,
+            None,
+            &format!("the direct way failed ({why}); adb.exe takes over"),
+            started,
+        );
+    }
+
+    /// adb.exe with `args`, read as `watch` says.
+    fn exe_run(&self, args: &[String], watch: Watch) -> Vec<u8> {
+        match &self.exe {
+            Exe::Real => {
+                let mut c = adb();
+                c.args(args);
+                run_logged(c, watch)
+            }
+            #[cfg(test)]
+            Exe::Fake(exe) => exe(args),
+        }
+    }
+
+    /// adb.exe with `args`, given up after `limit` or past `most` bytes.
+    fn exe_quick(&self, args: &[String], limit: Duration, most: usize) -> io::Result<Vec<u8>> {
+        match &self.exe {
+            Exe::Real => logged_up_to(adb().args(args), limit, most).map(|o| o.stdout),
+            #[cfg(test)]
+            Exe::Fake(exe) => Ok(exe(args)),
+        }
+    }
+
+    /// Whether the phone `serial` has shell protocol v2, which keeps its error output apart.
+    fn speaks_v2(&self, serial: &str) -> Got<bool> {
+        let known = self
+            .v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(serial)
+            .filter(|(asked, _)| asked.elapsed() < KEEP_V2)
+            .map(|&(_, v2)| v2);
+        if let Some(v2) = known {
+            return Ok(v2);
+        }
+        let v2 = self
+            .server
+            .features(serial)?
+            .iter()
+            .any(|f| f == "shell_v2");
+        self.v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(serial.to_string(), (Instant::now(), v2));
+        Ok(v2)
+    }
+
+    /// `line` run the direct way: what it printed, how it ended and its exit code, read as
+    /// `watch` says and given up after `limit`. Err only when the phone never took it.
+    fn direct(
+        &self,
+        serial: &str,
+        line: Line,
+        watch: Watch,
+        limit: Option<Duration>,
+    ) -> Got<(Vec<u8>, End, Option<i32>)> {
+        let started = Instant::now();
+        // As adb.exe asks for them: with no terminal, and on a phone with protocol v2 with
+        // the error output kept apart.
+        let (service, v2) = match line {
+            Line::Shell(text) => match self.speaks_v2(serial)? {
+                true => (format!("shell,v2,raw:{text}"), true),
+                false => (format!("shell:{text}"), false),
+            },
+            Line::Exec(text) => (format!("exec:{text}"), false),
+        };
+        let mut socket = self.server.open(serial, &service)?;
+        // The phone runs the command from here: whatever happens next, it is not sent again.
+        let _ = socket.set_read_timeout(Some(LOOK));
+        let mut unpack = Unpack::new(v2);
+        let mut out = Vec::new();
+        let mut buf = vec![0; DATA_MAX];
+        let (mut heard, mut asked) = (Instant::now(), Instant::now());
+        let end = loop {
+            if (watch.stop)() {
+                break End::Stopped;
+            }
+            if limit.is_some_and(|limit| started.elapsed() > limit) {
+                break End::Late;
+            }
+            match socket.read(&mut buf) {
+                // Protocol v2 ends with the exit code; a connection that closes before it
+                // was cut.
+                Ok(0) if v2 && unpack.exit.is_none() => break End::Cut,
+                Ok(0) => break End::Done,
+                Ok(n) => {
+                    heard = Instant::now();
+                    let came = buf.get(..n).unwrap_or_default();
+                    if unpack.feed(came, &mut out).is_err() {
+                        break End::Cut;
+                    }
+                    if out.len() > watch.most {
+                        out.truncate(watch.most);
+                        break End::TooLong;
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    // A slow command on a healthy phone is silent too: it goes on while the
+                    // phone still answers, as `run_with` lets adb.exe go on.
+                    if watch.idle.is_some_and(|idle| heard.elapsed() > idle) {
+                        if !(watch.answers)(serial) {
+                            break End::Stalled;
+                        }
+                        heard = Instant::now();
+                    }
+                    if asked.elapsed() > watch.every {
+                        asked = Instant::now();
+                        if !self.connected(serial) {
+                            break End::Gone;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break End::Cut,
+            }
+        };
+        Ok((out, end, unpack.exit))
+    }
+
+    /// What `line` printed, read as `watch` says, as `run_logged` gives it for adb.exe: cut
+    /// short on Stop, on a phone that is gone or stalled, or past the most it may print.
+    pub(crate) fn run(&self, serial: &str, line: Line, watch: Watch) -> Vec<u8> {
+        let started = Instant::now();
+        let args = line.args(serial);
+        match self.direct(serial, line, watch, None) {
+            Ok((out, end, code)) => {
+                if matches!(end, End::Stalled | End::TooLong) {
+                    stall(serial);
+                }
+                log_direct(&args, code, &said(end), started);
+                out
+            }
+            Err(miss) => {
+                self.hand_over(&args, &miss, started);
+                self.exe_run(&args, watch)
+            }
+        }
+    }
+
+    /// What `line` printed, as `logged_up_to` gives it for adb.exe: `TimedOut` past `limit`,
+    /// `InvalidData` past `most` bytes. Stop does not end it.
+    pub(crate) fn quick(
+        &self,
+        serial: &str,
+        line: Line,
+        limit: Duration,
+        most: usize,
+    ) -> io::Result<Vec<u8>> {
+        let started = Instant::now();
+        let args = line.args(serial);
+        let watch = Watch {
+            idle: None,
+            answers: |_| true,
+            every: Duration::MAX,
+            most,
+            stop: || false,
+        };
+        match self.direct(serial, line, watch, Some(limit)) {
+            Ok((out, end, code)) => {
+                log_direct(&args, code, &said(end), started);
+                match end {
+                    End::Late => Err(io::Error::new(ErrorKind::TimedOut, "no answer in time")),
+                    End::TooLong => Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "the answer was too long",
+                    )),
+                    _ => Ok(out),
+                }
+            }
+            Err(miss) => {
+                self.hand_over(&args, &miss, started);
+                self.exe_quick(&args, limit, most)
+            }
+        }
+    }
+
+    /// True while the server sees the phone `serial` ready (`adb get-state` says `device`).
+    pub(crate) fn connected(&self, serial: &str) -> bool {
+        let started = Instant::now();
+        let args = words(&["-s", serial, "get-state"]);
+        match self
+            .server
+            .query(&format!("host-serial:{serial}:get-state"))
+        {
+            Ok(state) => {
+                log_direct(&args, Some(0), "", started);
+                state.trim() == "device"
+            }
+            Err(miss) => {
+                self.hand_over(&args, &miss, started);
+                self.exe_quick(&args, QUICK, MAX_QUICK_OUTPUT)
+                    .is_ok_and(|o| String::from_utf8_lossy(&o).trim() == "device")
+            }
+        }
+    }
+
+    /// The list of devices, as `adb devices -l` prints it (the direct way without its first
+    /// line). None when neither way answered.
+    pub(crate) fn devices(&self) -> Option<String> {
+        let started = Instant::now();
+        let args = words(&["devices", "-l"]);
+        match self.server.query("host:devices-l") {
+            Ok(list) => {
+                log_direct(&args, Some(0), "", started);
+                Some(list)
+            }
+            Err(miss) => {
+                self.hand_over(&args, &miss, started);
+                self.exe_quick(&args, QUICK, MAX_QUICK_OUTPUT)
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o).into_owned())
+            }
+        }
+    }
+
+    /// Asked while a copy waits for the phone and between its chunks: false once Stop is
+    /// pressed, or once the phone is gone, which is asked every 15 seconds at most, as a copy
+    /// by adb.exe is watched.
+    fn go_on<'a>(&'a self, serial: &'a str) -> impl FnMut() -> bool + 'a {
+        let mut asked = Instant::now();
+        move || {
+            if stopped() {
+                return false;
+            }
+            if asked.elapsed() > COPY.every {
+                asked = Instant::now();
+                return self.connected(serial);
+            }
+            true
+        }
+    }
+
+    /// `adb pull -a`: copies each of `remotes` to the path `to` (one file that is not a folder
+    /// here) or into the folder `to` under its own name, with its time on the phone. A file
+    /// that fails is not there. Stop or an unplug ends it.
+    pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) {
+        let mut conn = None;
+        let mut go_on = self.go_on(serial);
+        for remote in remotes {
+            let started = Instant::now();
+            let dest = destination(remotes.len(), remote, to);
+            let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
+            let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
+            let got = match &dest {
+                Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
+                None => Err(Miss::Failed(
+                    "its name is not one a file here can have".into(),
+                )),
+            };
+            match got {
+                Ok(()) => log_direct(&args, Some(0), "", started),
+                Err(Miss::Halted) => {
+                    log_direct(&args, None, "ended: stopped or the phone is gone", started);
+                    return;
+                }
+                Err(miss) => {
+                    conn = None;
+                    self.hand_over(&args, &miss, started);
+                    self.exe_run(&args, COPY);
+                }
+            }
+        }
+    }
+
+    /// Copies the phone file `remote` to `dest` on the sync connection `conn`, opened when
+    /// there is none. On any error nothing is left at `dest`.
+    fn fetch(
+        &self,
+        conn: &mut Option<SyncConn>,
+        serial: &str,
+        remote: &str,
+        dest: &Path,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Got<()> {
+        let sync = match conn {
+            Some(sync) => sync,
+            None => conn.insert(SyncConn::open(&self.server, serial)?),
+        };
+        let mut file = crate::disk::create_copy(dest)?;
+        let got = sync.recv(remote, &mut file, go_on).and_then(|stat| {
+            // A link or a folder is left to adb.exe, which knows what to do with each.
+            if !stat.is_file() {
+                return Err(Miss::Failed("it is not a plain file".into()));
+            }
+            let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
+            file.set_modified(time)?;
+            Ok(())
+        });
+        drop(file);
+        if got.is_err() {
+            *conn = None;
+            let _ = fs::remove_file(dest);
+        }
+        got
+    }
+
+    /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
+    /// folder `to` (one ending in `/`, or several files) under its own name, with its time
+    /// here. Stop or an unplug ends it.
+    pub(crate) fn push(&self, serial: &str, locals: &[PathBuf], to: &str) {
+        let mut conn = None;
+        let mut go_on = self.go_on(serial);
+        for local in locals {
+            let started = Instant::now();
+            let args = words(&["-s", serial, "push", &local.to_string_lossy(), to]);
+            match self.send(&mut conn, serial, locals.len(), local, to, &mut go_on) {
+                Ok(()) => log_direct(&args, Some(0), "", started),
+                Err(Miss::Halted) => {
+                    log_direct(&args, None, "ended: stopped or the phone is gone", started);
+                    return;
+                }
+                Err(miss) => {
+                    conn = None;
+                    self.hand_over(&args, &miss, started);
+                    self.exe_run(&args, COPY);
+                }
+            }
+        }
+    }
+
+    fn send(
+        &self,
+        conn: &mut Option<SyncConn>,
+        serial: &str,
+        count: usize,
+        local: &Path,
+        to: &str,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Got<()> {
+        let sync = match conn {
+            Some(sync) => sync,
+            None => conn.insert(SyncConn::open(&self.server, serial)?),
+        };
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Miss::Failed("its name is not text".into()))?;
+        // As adb.exe decides: into the folder `to` when it is one.
+        let target = if to.ends_with('/') {
+            format!("{to}{name}")
+        } else if count > 1 || sync.stat(to, go_on)?.is_dir() {
+            format!("{to}/{name}")
+        } else {
+            to.to_string()
+        };
+        let mut file = fs::File::open(local)?;
+        let mtime = file
+            .metadata()?
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
+        let sent = sync.send(&target, PUSHED_MODE, mtime, &mut file, go_on);
+        if sent.is_err() {
+            *conn = None;
+        }
+        sent
+    }
+}
+
+/// Where `adb pull` puts the phone file `remote`, one of `count`: at `to` when it is the only
+/// one and `to` is not a folder, else in the folder `to` under its own name. None when that
+/// name cannot be a file name here.
+fn destination(count: usize, remote: &str, to: &Path) -> Option<PathBuf> {
+    if count == 1 && !to.is_dir() {
+        return Some(to.to_path_buf());
+    }
+    let name = remote.rsplit('/').next()?;
+    BackupRel::new(name).map(|name| to.at(&name))
+}
+
+/// What the log says of how a direct command ended.
+fn said(end: End) -> String {
+    match end {
+        End::Done => String::new(),
+        other => format!("ended: {other:?}"),
+    }
+}
+
+/// The time `t` as whole seconds since 1970, for tests.
+#[cfg(test)]
+fn secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::phone::adb::{TEXT, adb_started};
+    use crate::phone::wire::fake::{FakeServer, Fault, SERIAL, TIME};
+
+    /// A stand-in for adb.exe that answers as the fake server's phone would: it copies the
+    /// file a pull names from that phone and prints what the phone prints for a shell line.
+    pub(crate) fn exe_for(fake: &FakeServer) -> Arc<FakeExe> {
+        let phone = fake.phone.clone();
+        Arc::new(move |args: &[String]| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match args.as_slice() {
+                ["-s", _, "pull", "-a", remote, to] => {
+                    if let Some((bytes, _)) = phone.files.lock().unwrap().get(*remote) {
+                        fs::write(to, bytes).unwrap();
+                    }
+                    Vec::new()
+                }
+                ["-s", _, "shell" | "exec-out", line] => (phone.shell)(line, &phone),
+                ["-s", _, "get-state"] => b"device\n".to_vec(),
+                _ => Vec::new(),
+            }
+        })
+    }
+
+    fn link(fake: &FakeServer) -> Link {
+        Link::faked(fake.server(), exe_for(fake))
+    }
+
+    #[test]
+    fn a_shell_line_goes_the_direct_way_and_gives_standard_output_only() {
+        for v2 in [true, false] {
+            let fake = FakeServer::start(&[], v2);
+            let link = link(&fake);
+
+            let out = link.run(SERIAL, Line::Shell("echo hi; echo end"), TEXT);
+
+            assert_eq!(String::from_utf8(out).unwrap(), "hi\nend\n");
+            assert_eq!(link.took_over(), 0);
+            assert!(link.connected(SERIAL));
+            assert_eq!(*fake.lines.lock().unwrap(), ["echo hi; echo end"]);
+        }
+    }
+
+    #[test]
+    fn a_failure_before_the_phone_takes_a_line_hands_it_to_adb_exe() {
+        for fault in [Fault::Nonsense, Fault::Hangs, Fault::Old] {
+            let fake = FakeServer::start(&[], true);
+            fake.fail_with(fault);
+            let link = link(&fake);
+
+            let out = link.run(SERIAL, Line::Shell("echo hi"), TEXT);
+            let quick = link.quick(SERIAL, Line::Shell("echo hi"), QUICK, MAX_QUICK_OUTPUT);
+
+            assert_eq!(out, b"hi\n", "{fault:?}");
+            assert_eq!(quick.unwrap(), b"hi\n", "{fault:?}");
+            assert_eq!(link.took_over(), 2, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_the_phone_took_is_never_sent_again() {
+        for fault in [Fault::CutShell, Fault::BadPacket] {
+            let fake = FakeServer::start(&[], true);
+            fake.fail_with(fault);
+            let link = link(&fake);
+
+            let out = link.run(SERIAL, Line::Shell("echo 0123456789"), TEXT);
+
+            assert!(out.len() < 11, "{fault:?}: {out:?}");
+            assert_eq!(link.took_over(), 0, "{fault:?}");
+            assert_eq!(fake.lines.lock().unwrap().len(), 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_not_running_hands_every_command_to_adb_exe() {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let fake = FakeServer::start(&[("/sdcard/a.jpg", b"abc")], true);
+        let link = Link::faked(Server::at(addr), exe_for(&fake));
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(link.run(SERIAL, Line::Shell("echo hi"), TEXT), b"hi\n");
+        assert!(link.connected(SERIAL));
+        link.pull(SERIAL, &["/sdcard/a.jpg"], &dir.path().join("a.jpg"));
+
+        assert_eq!(fs::read(dir.path().join("a.jpg")).unwrap(), b"abc");
+        assert_eq!(link.took_over(), 3);
+    }
+
+    #[test]
+    fn a_pull_brings_each_file_whole_with_its_phone_time() {
+        let fake = FakeServer::start(
+            &[
+                ("/sdcard/DCIM/a.jpg", b"aaaa"),
+                ("/sdcard/DCIM/b.jpg", &[7; 70_000]),
+            ],
+            true,
+        );
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        link.pull(
+            SERIAL,
+            &["/sdcard/DCIM/a.jpg", "/sdcard/DCIM/b.jpg"],
+            dir.path(),
+        );
+
+        for (name, bytes) in [("a.jpg", &b"aaaa"[..]), ("b.jpg", &[7; 70_000])] {
+            let at = dir.path().join(name);
+            assert_eq!(fs::read(&at).unwrap(), bytes);
+            let time = fs::metadata(&at).unwrap().modified().unwrap();
+            assert_eq!(secs(time), u64::from(TIME));
+        }
+        assert_eq!(link.took_over(), 0);
+        assert_eq!(adb_started(SERIAL), 0);
+    }
+
+    #[test]
+    fn every_failure_in_a_pull_ends_with_adb_exe_or_no_file_never_a_wrong_one() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 253) as u8).collect();
+        for fault in [
+            Fault::Nonsense,
+            Fault::Hangs,
+            Fault::CutMidFile,
+            Fault::LongChunk,
+            Fault::SyncFail,
+        ] {
+            let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+            fake.fail_with(fault);
+            let dir = tempfile::tempdir().unwrap();
+            let to = dir.path().join("a.bin");
+
+            // With adb.exe there, it brings the file.
+            let link = link(&fake);
+            link.pull(SERIAL, &["/sdcard/a.bin"], &to);
+            assert_eq!(fs::read(&to).unwrap(), data, "{fault:?}");
+            assert_eq!(link.took_over(), 1, "{fault:?}");
+
+            // Without it, nothing is left, not even part of the file.
+            fs::remove_file(&to).unwrap();
+            let none = Link::faked(fake.server(), Arc::new(|_: &[String]| Vec::new()));
+            none.pull(SERIAL, &["/sdcard/a.bin"], &to);
+            assert!(!to.exists(), "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_push_sends_each_file_with_its_time_into_the_folder_named() {
+        let fake = FakeServer::start(&[], true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        fs::write(&a, "aaa").unwrap();
+        fs::write(&b, "bbb").unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+
+        link.push(SERIAL, &[a.clone(), b], "/data/local/tmp/pb/");
+        link.push(SERIAL, &[a], "/data/local/tmp/one.txt");
+
+        assert_eq!(
+            fake.file("/data/local/tmp/pb/a.txt"),
+            Some((b"aaa".to_vec(), 1_500_000_000))
+        );
+        assert_eq!(fake.file("/data/local/tmp/pb/b.txt").unwrap().0, b"bbb");
+        assert_eq!(fake.file("/data/local/tmp/one.txt").unwrap().0, b"aaa");
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_push_the_phone_refuses_is_handed_to_adb_exe() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::SyncFail);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        fs::write(&a, "aaa").unwrap();
+
+        link.push(SERIAL, &[a], "/sdcard/a.txt");
+
+        assert_eq!(link.took_over(), 1);
+    }
+
+    #[test]
+    fn the_device_list_comes_the_direct_way() {
+        let fake = FakeServer::start(&[], true);
+
+        let list = link(&fake).devices().unwrap();
+
+        assert!(list.contains("model:Fake_Phone"), "{list}");
+    }
+
+    #[test]
+    fn an_answer_past_its_time_limit_is_given_up() {
+        // A phone that takes the command and says nothing.
+        let fake = FakeServer::serve(crate::phone::wire::fake::Phone {
+            files: Mutex::default(),
+            v2: true,
+            shell: Box::new(|_, _| {
+                std::thread::park();
+                Vec::new()
+            }),
+        });
+        let link = link(&fake);
+
+        let out = link.quick(SERIAL, Line::Shell("sleep"), LOOK, MAX_QUICK_OUTPUT);
+
+        assert_eq!(out.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(link.took_over(), 0);
+    }
+}

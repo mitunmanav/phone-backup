@@ -25,8 +25,8 @@ pub(crate) use staging::{
     walks,
 };
 pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, flush_all, is_staging,
-    remove_if_stale, remove_stale_staging, rename_patiently, reserve, staging_path,
+    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, create_copy, delete, flush_all,
+    is_staging, remove_if_stale, remove_stale_staging, rename_patiently, reserve, staging_path,
     stale_staging_note, write_in_unfinished, write_streamed, write_whole,
 };
 pub use walk::{Found, Walk, walk};

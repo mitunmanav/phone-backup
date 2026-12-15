@@ -4,11 +4,17 @@
 use crate::backup::tag;
 use crate::job::{JobError, stopped};
 use crate::phone::adb::{
-    LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run, run_said,
-    said_success, sh_quote, shell,
+    COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
+    run_said, said_success, sh_quote, stalled,
 };
 use crate::phone::helper::{self, Helper, Notice};
+use crate::phone::link::{Line, Link};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long `shell_to_end` waits for an answer.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// Why a backup ends when the phone did not say whether it holds Phone Backup's ID.
 const NO_TAG_ANSWER: &str = "The phone did not answer when asked for Phone Backup's ID file. Unlock the phone, then press Try again.";
@@ -179,16 +185,48 @@ pub(crate) fn answered(out: &str) -> Option<&str> {
     (body.is_empty() || body.ends_with('\n')).then_some(body)
 }
 
-/// A phone reached through adb.
-#[derive(Clone, Debug, PartialEq)]
+/// A phone reached through adb: the adb server's own protocol first, adb.exe when that fails
+/// (see `phone::link`). Copies of one job share their sync connection.
+#[derive(Clone)]
 pub struct AdbDevice {
     pub serial: String,
+    link: Arc<Link>,
+}
+
+impl std::fmt::Debug for AdbDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdbDevice")
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
+impl PartialEq for AdbDevice {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
 }
 
 impl AdbDevice {
     pub fn new(serial: impl Into<String>) -> Self {
         AdbDevice {
             serial: serial.into(),
+            link: Arc::new(Link::new()),
+        }
+    }
+
+    /// The way this phone is reached, for tests.
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The phone `serial` reached through `link`, for tests.
+    #[cfg(test)]
+    pub(crate) fn through(serial: impl Into<String>, link: Link) -> Self {
+        AdbDevice {
+            serial: serial.into(),
+            link: Arc::new(link),
         }
     }
 }
@@ -199,37 +237,38 @@ impl Device for AdbDevice {
     }
 
     fn id(&self) -> String {
-        phone_id(&self.serial)
+        id_in(&self.serial, &self.link)
     }
 
     /// adb does not say when a shell line failed to run: an empty answer is how a gone phone
     /// shows, so this is always Ok.
     fn shell(&self, line: &str) -> Result<String, String> {
-        Ok(shell(&self.serial, line))
+        let out = self.link.run(&self.serial, Line::Shell(line), TEXT);
+        Ok(printed_text(out))
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        logged(adb().args(["-s", &self.serial, "shell", line]))
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        self.link
+            .quick(&self.serial, Line::Shell(line), MINUTE, MAX_QUICK_OUTPUT)
+            .map(|o| String::from_utf8_lossy(&o).into_owned())
             .map_err(|e| e.to_string())
     }
 
     fn shell_through(&self, line: &str) -> Result<String, String> {
-        Ok(super::adb::shell_through(&self.serial, line))
+        let out = self.link.run(&self.serial, Line::Shell(line), THROUGH);
+        Ok(printed_text(out))
+    }
+
+    fn exec_out(&self, line: &str) -> Vec<u8> {
+        self.link.run(&self.serial, Line::Exec(line), COPY)
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        let mut c = adb();
-        c.args(["-s", &self.serial, "pull", "-a"])
-            .args(remotes)
-            .arg(to);
-        run(c);
+        self.link.pull(&self.serial, remotes, to);
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
-        let mut c = adb();
-        c.args(["-s", &self.serial, "push"]).args(locals).arg(to);
-        run(c);
+        self.link.push(&self.serial, locals, to);
         Ok(())
     }
 
@@ -247,11 +286,19 @@ impl Device for AdbDevice {
     }
 
     fn connected(&self) -> bool {
-        connected(&self.serial)
+        self.link.connected(&self.serial)
     }
 
     fn interrupted(&self) -> Option<JobError> {
-        interrupted(&self.serial)
+        if stopped() {
+            Some(JobError::Stopped)
+        } else if stalled(&self.serial) {
+            Some(JobError::Stalled)
+        } else if !self.connected() {
+            Some(JobError::Disconnected)
+        } else {
+            None
+        }
     }
 }
 

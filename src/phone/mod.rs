@@ -7,10 +7,13 @@ pub(crate) mod conn;
 mod device;
 mod devices;
 pub(crate) mod helper;
+pub(crate) mod link;
 mod setup;
 mod wifi;
 pub(crate) mod wire;
 
+#[cfg(test)]
+pub(crate) use adb::adb_started;
 pub use adb::{
     LINE, STORAGES, adb, adb_installed, adb_path, batches, connected, each, forget_stalled,
     interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,

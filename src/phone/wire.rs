@@ -34,8 +34,6 @@
         clippy::cast_possible_truncation
     )
 )]
-// The app does not send commands this way yet: `phone::link` does, in the next step.
-#![expect(dead_code, reason = "used once phone::link sends commands this way")]
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -436,7 +434,7 @@ impl SyncConn {
 
     /// Copies the phone file `path` into `out` and gives what `STAT` said of it. Both requests go
     /// at once, so the phone answers them in one round trip. `go_on` is asked while the phone
-    /// is silent: false halts. Err when the copy did not end with the phone's `DONE`: what
+    /// is silent and after each chunk: false halts. Err when the copy did not end with the phone's `DONE`: what
     /// `out` got is then not the whole file.
     pub(crate) fn recv(
         &mut self,
@@ -459,6 +457,10 @@ impl SyncConn {
                         .ok_or_else(|| failed(format!("wrong length {len}")))?;
                     self.read_full(body, go_on)?;
                     out.write_all(body)?;
+                    // Stop is seen between chunks too, not only while the phone is silent.
+                    if !go_on() {
+                        return Err(Miss::Halted);
+                    }
                 }
                 b"DONE" => return Ok(stat),
                 b"FAIL" => return Err(self.fail(len, go_on)),

@@ -243,6 +243,15 @@ pub fn write_streamed(
     staged.commit()
 }
 
+/// A new, empty file at `path`, for bytes this app receives from a phone: only in a staging
+/// folder, where the file waits, under no real name, until [`flush_all`] has flushed it and it
+/// is renamed into its place. `path` must not exist yet. A crash leaves it in that folder, which
+/// is cleared as a whole.
+pub fn create_copy(path: &Path) -> io::Result<File> {
+    reach(Step::Reserve)?;
+    File::create_new(path)
+}
+
 /// Flushes each file of `paths` to the drive, up to `threads` at once, and says for each, in the
 /// same order, whether that worked. Each is opened for writing, which Windows needs to flush a
 /// file another program wrote, such as one `adb pull` made. Only a file whose flush worked may

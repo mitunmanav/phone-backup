@@ -2,6 +2,7 @@
 
 use crate::job::{JobError, stopped};
 use crate::phone::devices::{Kept, kept};
+use crate::phone::link::{Line, Link};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -84,18 +85,9 @@ pub(crate) const NO_ADB: &str =
 /// for unreadable folders) is ignored on purpose: we keep whatever could be read. A command
 /// that prints nothing for [`IDLE`] is ended only when the phone then fails to answer a quick
 /// command of its own, and the phone counts as stalled (see `interrupted`).
+/// Sent the direct way when it can be, by adb.exe otherwise (see `phone::link`).
 pub fn shell(serial: &str, cmd: &str) -> String {
-    let mut c = adb();
-    c.args(["-s", serial, "shell", cmd]);
-    printed_text(run_logged(c, TEXT))
-}
-
-/// [`shell`], run to its end even after Stop, for as long as the phone still answers: for a
-/// step that must report what it did and may take the phone longer than a minute.
-pub(crate) fn shell_through(serial: &str, cmd: &str) -> String {
-    let mut c = adb();
-    c.args(["-s", serial, "shell", cmd]);
-    printed_text(run_logged(c, THROUGH))
+    printed_text(Link::local().run(serial, Line::Shell(cmd), TEXT))
 }
 
 /// What a command printed, as text. Text that is already UTF-8, as a phone's listing is, stays
@@ -131,7 +123,7 @@ pub(crate) fn said_success(said: &str) -> bool {
 }
 
 /// `run_with`, with the command in the debug log.
-fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
+pub(super) fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
     let ran = run_with(&mut c, watch);
     let err = match ran.stalled {
@@ -144,19 +136,19 @@ fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
 
 /// When `run_with` gives up on a command that is still running.
 #[derive(Clone, Copy)]
-struct Watch {
+pub(crate) struct Watch {
     /// How long it may print nothing before the phone is asked whether it still answers; None
     /// for a copy, which prints nothing while it works.
-    idle: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     /// Whether the phone still answers a quick command of its own.
-    answers: fn(&str) -> bool,
+    pub(crate) answers: fn(&str) -> bool,
     /// How often to ask adb whether the phone the command names is still there.
-    every: Duration,
+    pub(crate) every: Duration,
     /// The most it may print, in bytes.
-    most: usize,
+    pub(crate) most: usize,
     /// Whether Stop ends it: [`stopped`] for most commands, never for a step that must report
     /// what it did.
-    stop: fn() -> bool,
+    pub(crate) stop: fn() -> bool,
 }
 
 /// The most one phone command may print: far above a listing of a million files, but a
@@ -175,16 +167,19 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// Whether the phone runs a quick command of its own: a phone busy with a slow command still
 /// does, a phone that stopped answering does not.
 fn answers(serial: &str) -> bool {
-    logged_for(
-        adb().args(["-s", serial, "shell", "echo", "phone-backup-here"]),
-        ANSWER_WITHIN,
-    )
-    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("phone-backup-here"))
+    Link::local()
+        .quick(
+            serial,
+            Line::Shell("echo phone-backup-here"),
+            ANSWER_WITHIN,
+            MAX_QUICK_OUTPUT,
+        )
+        .is_ok_and(|o| String::from_utf8_lossy(&o).contains("phone-backup-here"))
 }
 
 /// Copies, installs and reads print nothing while they work: only a phone that is gone ends
 /// them.
-const COPY: Watch = Watch {
+pub(crate) const COPY: Watch = Watch {
     idle: None,
     answers,
     every: Duration::from_secs(15),
@@ -193,14 +188,14 @@ const COPY: Watch = Watch {
 };
 
 /// Shell commands: one silent for [`IDLE`] on a phone that no longer answers is ended too.
-const TEXT: Watch = Watch {
+pub(crate) const TEXT: Watch = Watch {
     idle: Some(IDLE),
     ..COPY
 };
 
 /// Shell commands that must report what they did, such as a delete: as [`TEXT`], but Stop
 /// does not end them.
-const THROUGH: Watch = Watch {
+pub(crate) const THROUGH: Watch = Watch {
     stop: || false,
     ..TEXT
 };
@@ -238,6 +233,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     else {
         return Ran::default();
     };
+    count_start(c);
     let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
     let printed = Arc::new(AtomicUsize::new(0));
@@ -358,14 +354,14 @@ fn serial_of(c: &Command) -> Option<String> {
 /// Phones that stopped answering during the running job.
 static STALLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn stall(serial: &str) {
+pub(super) fn stall(serial: &str) {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(serial.to_string());
 }
 
-fn stalled(serial: &str) -> bool {
+pub(super) fn stalled(serial: &str) -> bool {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -415,7 +411,11 @@ pub(crate) fn logged_listing(c: &mut Command, limit: Duration) -> std::io::Resul
 }
 
 /// `logged_for`, ended once it prints more than `most` bytes to one output.
-fn logged_up_to(c: &mut Command, limit: Duration, most: usize) -> std::io::Result<Output> {
+pub(super) fn logged_up_to(
+    c: &mut Command,
+    limit: Duration,
+    most: usize,
+) -> std::io::Result<Output> {
     let started = Instant::now();
     let out = output_within(c, limit, most);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
@@ -432,7 +432,7 @@ fn logged_up_to(c: &mut Command, limit: Duration, most: usize) -> std::io::Resul
 
 /// The most a quick adb command may print to each of its outputs. Quick commands answer in a few
 /// lines; a phone that floods one must not fill this computer's memory.
-const MAX_QUICK_OUTPUT: usize = 16 << 20;
+pub(crate) const MAX_QUICK_OUTPUT: usize = 16 << 20;
 
 /// Runs `c` and collects what it printed, ending it when it takes longer than `limit` or prints
 /// more than `most` bytes to one output (then the error is `InvalidData`).
@@ -443,6 +443,7 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    count_start(c);
     // Read in threads so a long answer cannot fill a pipe and stall the command.
     let too_long = Arc::new(AtomicBool::new(false));
     // Both outputs closed: the command is ending.
@@ -534,6 +535,44 @@ fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     }
 }
 
+/// [`log_adb`] for a command sent the direct way, or handed from there to adb.exe: the log
+/// names its program `adb-server`.
+pub(super) fn log_direct(args: &[String], code: Option<i32>, said: &str, started: Instant) {
+    if std::env::var_os("PB_LOG").is_some() {
+        let mut c = Command::new("adb-server");
+        c.args(args);
+        log_adb(&c, code, said, started);
+    }
+}
+
+/// adb.exe processes started for each phone, for tests that count them.
+#[cfg(test)]
+static STARTED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Counts a start of `c`, by the phone it names.
+fn count_start(c: &Command) {
+    #[cfg(test)]
+    if let Some(serial) = serial_of(c) {
+        *STARTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(serial)
+            .or_default() += 1;
+    }
+    let _ = c;
+}
+
+/// How many adb.exe processes were started for the phone `serial` so far. Tests only.
+#[cfg(test)]
+pub(crate) fn adb_started(serial: &str) -> usize {
+    STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(serial)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Stands in the log for a secret.
 const HIDDEN: &str = "***";
 
@@ -570,8 +609,7 @@ fn hide_extras(arg: &str) -> String {
 
 /// True while adb still sees the phone. Listing commands just return nothing when it is gone.
 pub fn connected(serial: &str) -> bool {
-    logged_for(adb().args(["-s", serial, "get-state"]), QUICK)
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
+    Link::local().connected(serial)
 }
 
 /// Why the running job must end now: Stop was pressed, the phone stopped answering or it is
@@ -612,12 +650,19 @@ pub fn storage_names(out: &str) -> Option<Vec<String>> {
 /// ro.serialno is the same over USB and Wi-Fi, unlike the adb serial.
 /// Not stoppable like `shell`: the phone list calls it too, and Stop stays set after a job ends.
 pub fn phone_id(serial: &str) -> String {
-    let out = logged_for(
-        adb().args(["-s", serial, "shell", "getprop ro.serialno"]),
-        QUICK,
-    )
-    .map(|o| o.stdout)
-    .unwrap_or_default();
+    id_in(serial, &Link::local())
+}
+
+/// `ro.serialno` of the phone `serial`, asked the way `link` goes; `serial` when it gives none.
+pub(super) fn id_in(serial: &str, link: &Link) -> String {
+    let out = link
+        .quick(
+            serial,
+            Line::Shell("getprop ro.serialno"),
+            QUICK,
+            MAX_QUICK_OUTPUT,
+        )
+        .unwrap_or_default();
     match String::from_utf8_lossy(&out).trim() {
         "" => serial.to_string(),
         s => s.to_string(),
