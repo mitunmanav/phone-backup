@@ -8,7 +8,7 @@ use crate::backup::local::{pulling, pulling_next, system_time};
 use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
-use crate::phone::Device;
+use crate::phone::{Device, Landed};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -99,16 +99,25 @@ pub(crate) fn pull(
     };
     // Places a unit's files that came whole and unchanged (`ready`). False when the pull must
     // end: the phone is gone or stopped.
-    let place = |unit: &Unit, mut ready: Vec<(&Job, &PathBuf)>, out: &mut Pulled| -> bool {
+    let place = |unit: &Unit, ready: Vec<Ready<'_>>, out: &mut Pulled| -> bool {
         // Every copy that takes its place as it is is flushed to the drive before any does, as
         // many at once as the drive gains from. One that could not be flushed never takes its
-        // place. A sealed copy is flushed as it is sealed, beside its place.
-        let copies: Vec<(&Path, &Path)> = ready
+        // place. A sealed copy is flushed as it is sealed, beside its place. A copy this app
+        // wrote itself is flushed through the handle it was written with, not opened again.
+        let (mut ready, open): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .map(|(job, at, landed)| match landed {
+                Some(Landed { file, sum }) => ((job, at, Some(sum)), Some(file)),
+                None => ((job, at, None), None),
+            })
+            .unzip();
+        let copies = ready
             .iter()
-            .map(|(job, at)| (at.as_path(), job.local.as_path()))
+            .zip(open)
+            .map(|((job, at, _), open)| (at.as_path(), job.local.as_path(), open))
             .collect();
-        let mut flushed = crate::store::flush_unsealed(&copies, threads).into_iter();
-        ready.retain(|(job, at)| {
+        let mut flushed = crate::store::flush_unsealed(copies, threads).into_iter();
+        ready.retain(|(job, at, _)| {
             let why = match flushed.next() {
                 Some(Ok(())) => return true,
                 Some(Err(e)) => e.to_string(),
@@ -120,24 +129,26 @@ pub(crate) fn pull(
         });
         if unit.together && ready.len() < unit.jobs.len() {
             out.errors
-                .extend(ready.drain(..).map(|(job, _)| failure(job, PIECE_FAILED)));
+                .extend(ready.drain(..).map(|(job, ..)| failure(job, PIECE_FAILED)));
         }
         if !ready.is_empty() {
-            ahead(&ready.iter().map(|(job, _)| *job).collect::<Vec<_>>());
+            ahead(&ready.iter().map(|(job, ..)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
-        for (job, at) in ready {
+        for (job, at, pulled_sum) in ready {
             let existed = fs::symlink_metadata(&job.local).is_ok();
             let placed_now = crate::disk::no_link_to_write(root, &job.local)
-                .and_then(|()| take_place(at, job, seal, keep));
+                .and_then(|()| take_place(&at, job, seal, keep));
             if placed_now.is_err() {
-                let _ = fs::remove_file(at);
+                let _ = fs::remove_file(&at);
             }
             match placed_now {
+                // A sealed copy gives the sum of its sealed bytes; a plain one keeps the sum
+                // its bytes were given as they came from the phone, if they came that way.
                 Ok(sum) => {
-                    arrived.push((job.clone(), sum));
+                    arrived.push((job.clone(), sum.or(pulled_sum)));
                     placed.push((job, existed));
                 }
                 Err(e) => out.errors.push(failure(job, &e)),
@@ -195,11 +206,12 @@ pub(crate) fn pull(
                 }
             };
             let mut ready = Vec::new();
-            for (job, at) in unit.jobs.iter().zip(&pulled) {
-                match arrived_whole(at, job).and_then(|()| now.unchanged(job)) {
-                    Ok(()) => ready.push((job, at)),
+            for (job, (at, landed)) in unit.jobs.iter().zip(pulled) {
+                match arrived_whole(&at, job).and_then(|()| now.unchanged(job)) {
+                    Ok(()) => ready.push((job, at, landed)),
                     Err(e) => {
-                        let _ = fs::remove_file(at);
+                        drop(landed);
+                        let _ = fs::remove_file(&at);
                         out.errors.push(failure(job, &e));
                     }
                 }
@@ -345,7 +357,11 @@ fn fresh_stage(tmp: &Path) -> io::Result<()> {
 
 /// A unit's files as they came from the phone: where each landed, and what the phone said of
 /// them right after.
-type Brought = io::Result<(Vec<PathBuf>, SecondLook)>;
+type Brought = io::Result<(Vec<(PathBuf, Option<Landed>)>, SecondLook)>;
+
+/// A file that came whole and unchanged, ready to take its place: its job, where it landed, and
+/// the open copy with its sum when this app wrote it itself.
+type Ready<'a> = (&'a Job, PathBuf, Option<Landed>);
 
 /// Brings `jobs` from the phone into the staging folder `stage`, made new and empty first, and
 /// asks the phone again for each file's size and time.
@@ -356,16 +372,30 @@ fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
 }
 
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
-/// came): files adb names right in one pull, each other file alone.
-fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf>> {
+/// came), with its open copy and sum when this app wrote it itself: files adb names right in
+/// one pull, each other file alone.
+fn fetch(
+    phone: &dyn Device,
+    jobs: &[Job],
+    tmp: &Path,
+) -> io::Result<Vec<(PathBuf, Option<Landed>)>> {
     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
     let batch = tmp.at(&BackupRel::fixed("batch"));
     let in_batch = together.len() > 1;
+    // What this app wrote itself, by phone path: a batch holds one folder's files, so each
+    // path is there once.
+    let mut landed: HashMap<&str, Landed> = HashMap::new();
     if in_batch {
         fs::create_dir_all(&batch)?;
         for part in split(&together) {
             let remotes: Vec<&str> = part.iter().map(|j| j.remote.as_str()).collect();
-            phone.pull(&remotes, &batch);
+            let came = phone.pull_landed(&remotes, &batch);
+            landed.extend(
+                remotes
+                    .into_iter()
+                    .zip(came)
+                    .filter_map(|(r, l)| Some((r, l?))),
+            );
         }
     }
     let mut at = Vec::with_capacity(jobs.len());
@@ -376,11 +406,11 @@ fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf
             .then(|| BackupRel::new(phone_name(&job.remote)))
             .flatten();
         if let Some(name) = in_this {
-            at.push(batch.at(&name));
+            at.push((batch.at(&name), landed.remove(job.remote.as_str())));
         } else {
             let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
-            phone.pull(&[job.remote.as_str()], &one);
-            at.push(one);
+            let came = phone.pull_landed(&[job.remote.as_str()], &one);
+            at.push((one, came.into_iter().next().flatten()));
         }
     }
     Ok(at)
@@ -1592,6 +1622,110 @@ pub(crate) mod tests {
             }
             assert_eq!(phone.link().took_over(), 0);
             assert_eq!(crate::phone::adb_started(SERIAL), 0);
+        }
+    }
+
+    /// Counting test: a thousand files pulled through the adb server start no adb.exe at all,
+    /// are each opened once (written and flushed through the same handle), and come with the
+    /// SHA-256 of their bytes, so none is read again to be hashed.
+    #[test]
+    fn a_thousand_files_through_the_adb_server_start_no_adb_exe_and_open_each_once() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files: Vec<(String, Vec<u8>)> = (0..1000)
+            .map(|i| {
+                (
+                    format!("/sdcard/DCIM/{i}.jpg"),
+                    format!("photo {i}").into_bytes(),
+                )
+            })
+            .collect();
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+        let jobs = files
+            .iter()
+            .enumerate()
+            .map(|(i, (p, b))| job(root, p, &format!("DCIM/{i}.jpg"), b.len()))
+            .collect();
+        let sums = RefCell::new(Vec::new());
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &quiet,
+            &|arrived| sums.borrow_mut().extend(arrived.iter().cloned()),
+        );
+
+        assert!(got.errors.is_empty(), "{:?}", &got.errors[..3]);
+        assert_eq!(got.arrived.len(), 1000);
+        assert_eq!(crate::phone::adb_started(SERIAL), 0);
+        assert_eq!(phone.link().took_over(), 0);
+        assert_eq!(crate::disk::opened_under(root), 1000);
+        let sums = sums.into_inner();
+        assert_eq!(sums.len(), 1000);
+        for (job, sum) in sums {
+            assert_eq!(sum, Some(crate::backup::sha256(&job.local).unwrap()));
+        }
+    }
+
+    /// However the adb server fails mid-copy, with no adb.exe to take over, no file takes its
+    /// place with wrong or missing bytes: each is a clear error of its own and the older copy
+    /// stays.
+    #[test]
+    fn a_copy_the_adb_server_spoils_never_takes_its_place() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::Link;
+        use crate::phone::wire::fake::{FakeServer, Fault, SERIAL};
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
+        for fault in [
+            Fault::CutMidFile,
+            Fault::LongChunk,
+            Fault::SyncFail,
+            Fault::Short,
+            Fault::Nonsense,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("D")).unwrap();
+            fs::write(root.join("D/a.bin"), "old").unwrap();
+            let fake = FakeServer::start(
+                &[("/sdcard/D/a.bin", &data), ("/sdcard/D/b.bin", &data)],
+                true,
+            );
+            fake.fail_with(fault);
+            let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
+            let jobs = vec![
+                job(root, "/sdcard/D/a.bin", "D/a.bin", data.len()),
+                job(root, "/sdcard/D/b.bin", "D/b.bin", data.len()),
+            ];
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert!(got.arrived.is_empty(), "{fault:?}");
+            assert_eq!(got.errors.len(), 2, "{fault:?}: {:?}", got.errors);
+            assert_eq!(fs::read(root.join("D/a.bin")).unwrap(), b"old", "{fault:?}");
+            assert!(!root.join("D/b.bin").exists(), "{fault:?}");
         }
     }
 }

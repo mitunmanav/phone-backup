@@ -430,19 +430,28 @@ pub(crate) fn open_bytes(
 }
 
 /// Flushes to the drive, up to `threads` at once, each pulled copy that takes its place as it is,
-/// given as (pulled copy, its place), and says for each, in order, whether that worked. A copy
+/// given as (pulled copy, its place, the copy if it is still open), and says for each, in order, whether that worked. A copy
 /// whose place is sealed is not flushed, and is Ok: it is sealed into a new copy, which is
 /// flushed as it is committed ([`seal_staged_hashed`]).
-pub(crate) fn flush_unsealed(copies: &[(&Path, &Path)], threads: usize) -> Vec<io::Result<()>> {
-    let plain: Vec<&Path> = copies
+pub(crate) fn flush_unsealed(
+    copies: Vec<(&Path, &Path, Option<fs::File>)>,
+    threads: usize,
+) -> Vec<io::Result<()>> {
+    let sealed: Vec<bool> = copies
         .iter()
-        .filter(|(_, place)| !is_sealed(place))
-        .map(|(pulled, _)| *pulled)
+        .map(|(_, place, _)| is_sealed(place))
         .collect();
-    let mut flushed = disk::flush_all(&plain, threads).into_iter();
-    copies
-        .iter()
-        .map(|(_, place)| match is_sealed(place) {
+    // A copy still open from being written here is flushed through that handle; one to be
+    // sealed is closed, as the seal reads it by its path.
+    let plain: Vec<(&Path, Option<fs::File>)> = copies
+        .into_iter()
+        .filter(|(_, place, _)| !is_sealed(place))
+        .map(|(pulled, _, open)| (pulled, open))
+        .collect();
+    let mut flushed = disk::flush_all_open(plain, threads).into_iter();
+    sealed
+        .into_iter()
+        .map(|sealed| match sealed {
             true => Ok(()),
             false => flushed
                 .next()
@@ -570,13 +579,13 @@ fn sealed_sha256(path: &Path, home: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// A reader or writer that hashes the bytes going through it, when asked to.
-struct Tee<T> {
+pub(crate) struct Tee<T> {
     inner: T,
     hash: Option<sha2::Sha256>,
 }
 
 impl<T> Tee<T> {
-    fn new(inner: T, hash: bool) -> Self {
+    pub(crate) fn new(inner: T, hash: bool) -> Self {
         Tee {
             inner,
             hash: hash.then(sha2::Digest::new),
@@ -584,6 +593,10 @@ impl<T> Tee<T> {
     }
     fn sum(self) -> Option<String> {
         self.hash.map(hex_sum)
+    }
+    /// What it wrote to, and the SHA-256 of what went through it when it hashes.
+    pub(crate) fn finish(self) -> (T, Option<String>) {
+        (self.inner, self.hash.map(hex_sum))
     }
 }
 
@@ -904,7 +917,10 @@ mod tests {
         let place = |name: &str| dir.path().join(name);
         let (a, b, c) = (place("a.jpg"), place("b.jpg.pbenc"), place("c.jpg"));
 
-        let done = flush_unsealed(&[(&here, &a), (&gone, &b), (&gone, &c)], 4);
+        let done = flush_unsealed(
+            vec![(&here, &a, None), (&gone, &b, None), (&gone, &c, None)],
+            4,
+        );
 
         let ok: Vec<bool> = done.iter().map(Result::is_ok).collect();
         assert_eq!(ok, [true, true, false]);

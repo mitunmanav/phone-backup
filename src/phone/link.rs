@@ -12,10 +12,12 @@
 
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::stopped;
+use crate::phone::Landed;
 use crate::phone::adb::{
     COPY, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged, stall,
 };
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
+use crate::store::Tee;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
@@ -376,11 +378,14 @@ impl Link {
     }
 
     /// `adb pull -a`: copies each of `remotes` to the path `to` (one file that is not a folder
-    /// here) or into the folder `to` under its own name, with its time on the phone. A file
-    /// that fails is not there. Stop or an unplug ends it.
-    pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) {
+    /// here) or into the folder `to` under its own name, with its time on the phone. Gives, for
+    /// each in order, the copy written here, still open, with the SHA-256 of its bytes: None
+    /// for one adb.exe brought instead, or that did not come. A file that fails is not there.
+    /// Stop or an unplug ends it.
+    pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
         let mut conn = None;
         let mut go_on = self.go_on(serial);
+        let mut landed = Vec::with_capacity(remotes.len());
         for remote in remotes {
             let started = Instant::now();
             let dest = destination(remotes.len(), remote, to);
@@ -393,22 +398,29 @@ impl Link {
                 )),
             };
             match got {
-                Ok(()) => log_direct(&args, Some(0), "", started),
+                Ok(copy) => {
+                    log_direct(&args, Some(0), "", started);
+                    landed.push(Some(copy));
+                }
                 Err(Miss::Halted) => {
                     log_direct(&args, None, "ended: stopped or the phone is gone", started);
-                    return;
+                    break;
                 }
                 Err(miss) => {
                     conn = None;
                     self.hand_over(&args, &miss, started);
                     self.exe_run(&args, COPY);
+                    landed.push(None);
                 }
             }
         }
+        landed.resize_with(remotes.len(), || None);
+        landed
     }
 
     /// Copies the phone file `remote` to `dest` on the sync connection `conn`, opened when
-    /// there is none. On any error nothing is left at `dest`.
+    /// there is none, hashing its bytes as they are written. On any error nothing is left at
+    /// `dest`.
     fn fetch(
         &self,
         conn: &mut Option<SyncConn>,
@@ -416,22 +428,26 @@ impl Link {
         remote: &str,
         dest: &Path,
         go_on: &mut dyn FnMut() -> bool,
-    ) -> Got<()> {
+    ) -> Got<Landed> {
         let sync = match conn {
             Some(sync) => sync,
             None => conn.insert(SyncConn::open(&self.server, serial)?),
         };
-        let mut file = crate::disk::create_copy(dest)?;
-        let got = sync.recv(remote, &mut file, go_on).and_then(|stat| {
+        let mut copy = Tee::new(crate::disk::create_copy(dest)?, true);
+        let got = sync.recv(remote, &mut copy, go_on);
+        let (file, sum) = copy.finish();
+        let got = got.and_then(|stat| {
             // A link or a folder is left to adb.exe, which knows what to do with each.
             if !stat.is_file() {
                 return Err(Miss::Failed("it is not a plain file".into()));
             }
             let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
             file.set_modified(time)?;
-            Ok(())
+            Ok(Landed {
+                file,
+                sum: sum.unwrap_or_default(),
+            })
         });
-        drop(file);
         if got.is_err() {
             *conn = None;
             let _ = fs::remove_file(dest);

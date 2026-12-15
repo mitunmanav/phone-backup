@@ -249,7 +249,34 @@ pub fn write_streamed(
 /// is cleared as a whole.
 pub fn create_copy(path: &Path) -> io::Result<File> {
     reach(Step::Reserve)?;
+    count_open(path);
     File::create_new(path)
+}
+
+/// Files this app opened to write or flush them, for tests that count them: on any thread, as
+/// flushes run on several.
+#[cfg(test)]
+static OPENED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts an open of `path` for [`opened_under`].
+fn count_open(path: &Path) {
+    #[cfg(test)]
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(path.to_path_buf());
+    let _ = path;
+}
+
+/// How many times files in `dir` were opened to be written or flushed. Tests only.
+#[cfg(test)]
+pub(crate) fn opened_under(dir: &Path) -> usize {
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| p.starts_with(dir))
+        .count()
 }
 
 /// Flushes each file of `paths` to the drive, up to `threads` at once, and says for each, in the
@@ -257,18 +284,36 @@ pub fn create_copy(path: &Path) -> io::Result<File> {
 /// file another program wrote, such as one `adb pull` made. Only a file whose flush worked may
 /// then take its real name, as [`Staged::commit`] renames only after its own flush.
 pub fn flush_all(paths: &[&Path], threads: usize) -> Vec<io::Result<()>> {
+    flush_all_open(paths.iter().map(|&p| (p, None)).collect(), threads)
+}
+
+/// [`flush_all`], for files some of which are still open from being written here: those are
+/// flushed through the handle they were written with, not opened again.
+pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<io::Result<()>> {
     // A test's cut is counted here, a step for each file in order, on the calling thread: the
     // threads below cannot see it.
-    let mut done: Vec<io::Result<()>> = paths.iter().map(|_| reach(Step::Sync)).collect();
-    let todo: Vec<usize> = (0..paths.len())
+    let mut done: Vec<io::Result<()>> = files.iter().map(|_| reach(Step::Sync)).collect();
+    let todo: Vec<usize> = (0..files.len())
         .filter(|&i| done.get(i).is_some_and(Result::is_ok))
+        .collect();
+    // Each still open file is taken by the thread that flushes it, and closed there.
+    let files: Vec<(&Path, std::sync::Mutex<Option<File>>)> = files
+        .into_iter()
+        .map(|(path, file)| (path, std::sync::Mutex::new(file)))
         .collect();
     let next = AtomicUsize::new(0);
     let work = || {
         let mut mine = Vec::new();
         while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-            if let Some(path) = paths.get(i) {
-                mine.push((i, flush(path)));
+            if let Some((path, open)) = files.get(i) {
+                let open = open.lock().unwrap_or_else(|e| e.into_inner()).take();
+                mine.push((
+                    i,
+                    match open {
+                        Some(file) => file.sync_all(),
+                        None => flush(path),
+                    },
+                ));
             }
         }
         mine
@@ -298,6 +343,7 @@ pub fn flush_all(paths: &[&Path], threads: usize) -> Vec<io::Result<()>> {
 
 /// Flushes the file at `path` to the drive. Writing access is needed to flush on Windows.
 fn flush(path: &Path) -> io::Result<()> {
+    count_open(path);
     fs::OpenOptions::new().write(true).open(path)?.sync_all()
 }
 

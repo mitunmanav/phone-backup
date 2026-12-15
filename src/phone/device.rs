@@ -121,6 +121,15 @@ pub trait Device: Send + Sync {
     /// into the folder `to` under their own names. A file that fails is simply not there.
     fn pull(&self, remotes: &[&str], to: &Path);
 
+    /// [`Device::pull`], with what this app wrote itself of each of `remotes`, in order: the new
+    /// copy, still open and not yet flushed, with the SHA-256 of its bytes made as they were
+    /// written, so it is never opened again to be hashed. None for a file that came another way
+    /// (adb.exe wrote it) or not at all.
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.pull(remotes, to);
+        remotes.iter().map(|_| None).collect()
+    }
+
     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
     /// into the phone folder `to` (ending in `/`) under their own names. Ok says only that the
     /// copy ran; what arrived is checked on the phone afterwards.
@@ -145,6 +154,14 @@ pub trait Device: Send + Sync {
             None
         }
     }
+}
+
+/// A file this app wrote itself as it came from the phone: still open and not yet flushed, with
+/// the SHA-256 of its bytes, made as they were written.
+#[derive(Debug)]
+pub struct Landed {
+    pub file: std::fs::File,
+    pub sum: String,
 }
 
 /// What `Device::shell_each` got back.
@@ -265,6 +282,10 @@ impl Device for AdbDevice {
 
     fn pull(&self, remotes: &[&str], to: &Path) {
         self.link.pull(&self.serial, remotes, to);
+    }
+
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.link.pull(&self.serial, remotes, to)
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
