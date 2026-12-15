@@ -637,12 +637,18 @@ impl App {
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
-        // it was unpacking (a slow or network drive must not hold up the window).
-        remove_old_open_copies(&env::temp_dir(), std::process::id());
-        // And plain copies on their way to a phone, left by a restore that crashed.
-        restore::remove_old_push_copies(&env::temp_dir(), std::time::SystemTime::now());
-        let dest = app.dest.clone();
-        thread::spawn(move || jobs::caught(|| library::remove_stale_unpacks(&dest)));
+        // it was unpacking (a slow or network drive must not hold up the window), and plain
+        // copies on their way to a phone, left by a restore that crashed. A full temp folder
+        // must not hold up the window either. Each skips what this run makes: its own folder,
+        // and push folders newer than a day.
+        let (dest, now) = (app.dest.clone(), std::time::SystemTime::now());
+        thread::spawn(move || {
+            jobs::caught(|| {
+                remove_old_open_copies(&env::temp_dir(), std::process::id());
+                restore::remove_old_push_copies(&env::temp_dir(), now);
+                library::remove_stale_unpacks(&dest)
+            })
+        });
         // A crash of the window itself still deletes this run's plain copies.
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
