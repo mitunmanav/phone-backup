@@ -34,6 +34,9 @@ pub(crate) struct Link {
     v2: Mutex<BTreeMap<String, (Instant, bool)>>,
     /// Commands adb.exe took over.
     took_over: AtomicUsize,
+    /// Sync connections kept open between the commands of a job, with their phone: one is
+    /// opened for the job's first copy and used for every later one, until a request fails.
+    kept: Mutex<Vec<(String, SyncConn)>>,
 }
 
 /// How a command adb.exe takes over is run.
@@ -105,6 +108,7 @@ impl Link {
             exe,
             v2: Mutex::new(BTreeMap::new()),
             took_over: AtomicUsize::new(0),
+            kept: Mutex::new(Vec::new()),
         }
     }
 
@@ -123,6 +127,14 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn faked(server: Server, exe: Arc<FakeExe>) -> Self {
         Self::with(Arc::new(server), Exe::Fake(exe))
+    }
+
+    /// Closes every sync connection kept, as a restarted server would. Tests only.
+    #[cfg(test)]
+    pub(crate) fn cut_kept(&self) {
+        for (_, conn) in self.kept.lock().unwrap().iter() {
+            conn.cut();
+        }
     }
 
     /// How many commands adb.exe took over so far.
@@ -383,7 +395,7 @@ impl Link {
     /// for one adb.exe brought instead, or that did not come. A file that fails is not there.
     /// Stop or an unplug ends it.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        let mut conn = None;
+        let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
         let mut landed = Vec::with_capacity(remotes.len());
         for remote in remotes {
@@ -407,20 +419,63 @@ impl Link {
                     break;
                 }
                 Err(miss) => {
-                    conn = None;
                     self.hand_over(&args, &miss, started);
                     self.exe_run(&args, COPY);
                     landed.push(None);
                 }
             }
         }
+        self.keep(serial, conn);
         landed.resize_with(remotes.len(), || None);
         landed
     }
 
-    /// Copies the phone file `remote` to `dest` on the sync connection `conn`, opened when
-    /// there is none, hashing its bytes as they are written. On any error nothing is left at
-    /// `dest`.
+    /// A sync connection to `serial` kept from an earlier command of this job, if there is one.
+    fn take_kept(&self, serial: &str) -> Option<SyncConn> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let at = kept.iter().position(|(s, _)| s == serial)?;
+        Some(kept.swap_remove(at).1)
+    }
+
+    /// Keeps `conn`, whose last request went well, for the job's next command.
+    fn keep(&self, serial: &str, conn: Option<SyncConn>) {
+        if let Some(conn) = conn {
+            self.kept
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((serial.to_string(), conn));
+        }
+    }
+
+    /// Runs `job` on the sync connection `conn`, opened when there is none. A connection kept
+    /// from before may have closed since, as when the server restarted: a failure on one is
+    /// tried once more on a new connection. After any error `conn` is dropped: the phone ends
+    /// sync mode after a failure.
+    fn on_sync<T>(
+        &self,
+        conn: &mut Option<SyncConn>,
+        serial: &str,
+        mut job: impl FnMut(&mut SyncConn) -> Got<T>,
+    ) -> Got<T> {
+        let kept = conn.is_some();
+        let sync = match conn {
+            Some(sync) => sync,
+            None => conn.insert(SyncConn::open(&self.server, serial)?),
+        };
+        let mut done = job(sync);
+        if kept && matches!(done, Err(Miss::Failed(_))) {
+            *conn = None;
+            done = job(conn.insert(SyncConn::open(&self.server, serial)?));
+        }
+        if done.is_err() {
+            *conn = None;
+        }
+        done
+    }
+
+    /// Copies the phone file `remote` to `dest` on the sync connection `conn` (see
+    /// [`Link::on_sync`]), hashing its bytes as they are written. On any error nothing is left
+    /// at `dest`.
     fn fetch(
         &self,
         conn: &mut Option<SyncConn>,
@@ -429,94 +484,94 @@ impl Link {
         dest: &Path,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Got<Landed> {
-        let sync = match conn {
-            Some(sync) => sync,
-            None => conn.insert(SyncConn::open(&self.server, serial)?),
-        };
-        let mut copy = Tee::new(crate::disk::create_copy(dest)?, true);
-        let got = sync.recv(remote, &mut copy, go_on);
-        let (file, sum) = copy.finish();
-        let got = got.and_then(|stat| {
-            // A link or a folder is left to adb.exe, which knows what to do with each.
-            if !stat.is_file() {
-                return Err(Miss::Failed("it is not a plain file".into()));
-            }
-            let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
-            file.set_modified(time)?;
-            Ok(Landed {
-                file,
-                sum: sum.unwrap_or_default(),
-            })
-        });
-        if got.is_err() {
-            *conn = None;
-            let _ = fs::remove_file(dest);
-        }
-        got
+        self.on_sync(conn, serial, |sync| fetch_on(sync, remote, dest, go_on))
     }
 
     /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
     /// folder `to` (one ending in `/`, or several files) under its own name, with its time
     /// here. Stop or an unplug ends it.
     pub(crate) fn push(&self, serial: &str, locals: &[PathBuf], to: &str) {
-        let mut conn = None;
+        let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
         for local in locals {
             let started = Instant::now();
             let args = words(&["-s", serial, "push", &local.to_string_lossy(), to]);
-            match self.send(&mut conn, serial, locals.len(), local, to, &mut go_on) {
+            let sent = self.on_sync(&mut conn, serial, |sync| {
+                send_on(sync, locals.len(), local, to, &mut go_on)
+            });
+            match sent {
                 Ok(()) => log_direct(&args, Some(0), "", started),
                 Err(Miss::Halted) => {
                     log_direct(&args, None, "ended: stopped or the phone is gone", started);
                     return;
                 }
                 Err(miss) => {
-                    conn = None;
                     self.hand_over(&args, &miss, started);
                     self.exe_run(&args, COPY);
                 }
             }
         }
+        self.keep(serial, conn);
     }
+}
 
-    fn send(
-        &self,
-        conn: &mut Option<SyncConn>,
-        serial: &str,
-        count: usize,
-        local: &Path,
-        to: &str,
-        go_on: &mut dyn FnMut() -> bool,
-    ) -> Got<()> {
-        let sync = match conn {
-            Some(sync) => sync,
-            None => conn.insert(SyncConn::open(&self.server, serial)?),
-        };
-        let name = local
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| Miss::Failed("its name is not text".into()))?;
-        // As adb.exe decides: into the folder `to` when it is one.
-        let target = if to.ends_with('/') {
-            format!("{to}{name}")
-        } else if count > 1 || sync.stat(to, go_on)?.is_dir() {
-            format!("{to}/{name}")
-        } else {
-            to.to_string()
-        };
-        let mut file = fs::File::open(local)?;
-        let mtime = file
-            .metadata()?
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
-        let sent = sync.send(&target, PUSHED_MODE, mtime, &mut file, go_on);
-        if sent.is_err() {
-            *conn = None;
+/// Copies the phone file `remote` to `dest` on `sync`, hashing its bytes as they are written.
+/// On any error nothing is left at `dest`.
+fn fetch_on(
+    sync: &mut SyncConn,
+    remote: &str,
+    dest: &Path,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Got<Landed> {
+    let mut copy = Tee::new(crate::disk::create_copy(dest)?, true);
+    let got = sync.recv(remote, &mut copy, go_on);
+    let (file, sum) = copy.finish();
+    let got = got.and_then(|stat| {
+        // A link or a folder is left to adb.exe, which knows what to do with each.
+        if !stat.is_file() {
+            return Err(Miss::Failed("it is not a plain file".into()));
         }
-        sent
+        let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
+        file.set_modified(time)?;
+        Ok(Landed {
+            file,
+            sum: sum.unwrap_or_default(),
+        })
+    });
+    if got.is_err() {
+        let _ = fs::remove_file(dest);
     }
+    got
+}
+
+/// Copies `local`, one of `count`, to `to` on the phone on `sync`, as [`Link::push`] says.
+fn send_on(
+    sync: &mut SyncConn,
+    count: usize,
+    local: &Path,
+    to: &str,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Got<()> {
+    let name = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Miss::Failed("its name is not text".into()))?;
+    // As adb.exe decides: into the folder `to` when it is one.
+    let target = if to.ends_with('/') {
+        format!("{to}{name}")
+    } else if count > 1 || sync.stat(to, go_on)?.is_dir() {
+        format!("{to}/{name}")
+    } else {
+        to.to_string()
+    };
+    let mut file = fs::File::open(local)?;
+    let mtime = file
+        .metadata()?
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX));
+    sync.send(&target, PUSHED_MODE, mtime, &mut file, go_on)
 }
 
 /// Where `adb pull` puts the phone file `remote`, one of `count`: at `to` when it is the only
@@ -762,6 +817,42 @@ pub(crate) mod tests {
         let out = link.quick(SERIAL, Line::Shell("sleep"), LOOK, MAX_QUICK_OUTPUT);
 
         assert_eq!(out.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn one_sync_connection_serves_every_copy_of_a_job() {
+        let fake = FakeServer::start(&[("/sdcard/a.jpg", b"a"), ("/sdcard/b.jpg", b"b")], true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let sent = dir.path().join("c.txt");
+        fs::write(&sent, "c").unwrap();
+
+        for _ in 0..3 {
+            link.pull(SERIAL, &["/sdcard/a.jpg", "/sdcard/b.jpg"], dir.path());
+            fs::remove_file(dir.path().join("a.jpg")).unwrap();
+            fs::remove_file(dir.path().join("b.jpg")).unwrap();
+            link.push(SERIAL, std::slice::from_ref(&sent), "/sdcard/c.txt");
+        }
+
+        assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(fake.recvs.load(std::sync::atomic::Ordering::Relaxed), 6);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_kept_connection_that_closed_is_replaced_without_adb_exe() {
+        let fake = FakeServer::start(&[("/sdcard/a.jpg", b"a")], true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        link.pull(SERIAL, &["/sdcard/a.jpg"], &dir.path().join("1.jpg"));
+
+        link.cut_kept();
+        let landed = link.pull(SERIAL, &["/sdcard/a.jpg"], &dir.path().join("2.jpg"));
+
+        assert!(landed[0].is_some());
+        assert_eq!(fs::read(dir.path().join("2.jpg")).unwrap(), b"a");
+        assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(link.took_over(), 0);
     }
 }

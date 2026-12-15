@@ -1672,6 +1672,8 @@ pub(crate) mod tests {
         assert_eq!(crate::phone::adb_started(SERIAL), 0);
         assert_eq!(phone.link().took_over(), 0);
         assert_eq!(crate::disk::opened_under(root), 1000);
+        // One sync connection for the whole job, though the files came in five batches.
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
         let sums = sums.into_inner();
         assert_eq!(sums.len(), 1000);
         for (job, sum) in sums {

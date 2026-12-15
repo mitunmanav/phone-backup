@@ -514,6 +514,14 @@ impl SyncConn {
     }
 }
 
+impl SyncConn {
+    /// Closes the connection under it, as a restarted server would. Tests only.
+    #[cfg(test)]
+    pub(crate) fn cut(&self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Drop for SyncConn {
     /// Ends sync mode politely, as adb.exe does; the phone also copes with a connection that
     /// just closes.
@@ -578,6 +586,8 @@ pub(crate) mod fake {
         pub(crate) lines: Arc<Mutex<Vec<String>>>,
         /// `RECV` requests answered.
         pub(crate) recvs: Arc<AtomicUsize>,
+        /// Sync connections opened.
+        pub(crate) syncs: Arc<AtomicUsize>,
         fault: Arc<Mutex<Fault>>,
     }
 
@@ -612,23 +622,26 @@ pub(crate) mod fake {
                 connections: Arc::default(),
                 lines: Arc::default(),
                 recvs: Arc::default(),
+                syncs: Arc::default(),
                 fault: Arc::new(Mutex::new(Fault::None)),
             };
-            let (phone, count, lines, recvs, fault) = (
+            let (phone, count, lines, recvs, syncs, fault) = (
                 server.phone.clone(),
                 server.connections.clone(),
                 server.lines.clone(),
                 server.recvs.clone(),
+                server.syncs.clone(),
                 server.fault.clone(),
             );
             std::thread::spawn(move || {
                 for socket in listener.incoming() {
                     let Ok(socket) = socket else { return };
                     count.fetch_add(1, Ordering::Relaxed);
-                    let (phone, lines, recvs) = (phone.clone(), lines.clone(), recvs.clone());
+                    let (phone, lines, recvs, syncs) =
+                        (phone.clone(), lines.clone(), recvs.clone(), syncs.clone());
                     let fault = *fault.lock().unwrap();
                     std::thread::spawn(move || {
-                        let _ = serve_one(socket, &phone, fault, &lines, &recvs);
+                        let _ = serve_one(socket, &phone, fault, &lines, &recvs, &syncs);
                     });
                 }
             });
@@ -694,6 +707,7 @@ pub(crate) mod fake {
         fault: Fault,
         lines: &Mutex<Vec<String>>,
         recvs: &AtomicUsize,
+        syncs: &AtomicUsize,
     ) -> io::Result<()> {
         let request = read_request(&mut socket)?;
         match fault {
@@ -730,6 +744,7 @@ pub(crate) mod fake {
         socket.write_all(b"OKAY")?;
         let service = read_request(&mut socket)?;
         if service == "sync:" {
+            syncs.fetch_add(1, Ordering::Relaxed);
             socket.write_all(b"OKAY")?;
             return sync(socket, phone, fault, recvs);
         }
