@@ -3,8 +3,8 @@
 
 use crate::common::{FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put};
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, SUMS_CHANGED,
-    adb_backup, load_renamed, load_sums, update_sums, verify,
+    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
+    load_renamed, load_sums, sha256, update_sums, verify, write_sums,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -989,19 +989,31 @@ fn a_phone_that_refuses_the_id_file_is_still_backed_up_and_the_user_told() {
     assert!(!s.root.join(PHONE_TAG).exists());
 }
 
+/// Every line of the checksum file of `root` that `sha256sum -c` would call FAILED: a file that
+/// is not there, or whose SHA-256 is not the one the line gives.
+fn sha256sum_c_fails(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join(CHECKSUMS))
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            let (sum, path) = l.split_at(64);
+            let path = path.strip_prefix("  ").unwrap();
+            sha256(&root.join(path)).ok().as_deref() != Some(sum)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// What a File transfer backup cut short leaves in the backup `root` once it has placed a new
 /// copy of `files/Docs/a.txt` ("second") and named the phone's `Docs/C:.txt`
-/// `files/Docs/C_x.txt`: the copies, and the journals of the checksum file and the list of
-/// renamed files, each line synced before the change it records. The lists themselves are
-/// written only when a run ends.
+/// `files/Docs/C_x.txt`: the checksum file without a's line, written before a's folder was
+/// downloaded; the copies; and the journal of the list of renamed files, each line synced
+/// before the change it records. The list itself is written only when a run ends.
 fn cut_short_file_transfer_backup(root: &Path) {
-    let old = load_sums(root).unwrap()["files/Docs/a.txt"].clone();
+    let mut sums = load_sums(root).unwrap();
+    sums.retain(|path, _| path.as_str() != "files/Docs/a.txt");
+    write_sums(root, &sums).unwrap();
     fs::write(root.join("files/Docs/a.txt"), "second").unwrap();
-    fs::write(
-        root.join("checksums.sha256.journal"),
-        format!("{old}  files/Docs/a.txt\n"),
-    )
-    .unwrap();
     fs::write(
         root.join("renamed.txt.journal"),
         "+files/Docs/C_x.txt\t/sdcard/Docs/C:.txt\n",
@@ -1023,19 +1035,16 @@ fn cut_short_file_transfer_backup(root: &Path) {
 }
 
 #[test]
-fn a_file_transfer_backup_cut_short_keeps_right_checksums_and_the_next_backup_writes_them_once() {
+fn a_file_transfer_backup_cut_short_keeps_checksums_sha256sum_passes_and_its_names() {
     let phone = FakePhone::new();
     phone.put("/sdcard/Docs/a.txt", "first");
     phone.put("/sdcard/Docs/b.txt", "bee");
     let dest = folder();
     let root = back_up(&phone, dest.path());
-    let written = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
 
     cut_short_file_transfer_backup(&root);
 
-    // The old sum is still in the file, but no reader takes it for the new copy's.
-    assert_eq!(fs::read_to_string(root.join(CHECKSUMS)).unwrap(), written);
-    assert!(!load_sums(&root).unwrap().contains_key("files/Docs/a.txt"));
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
     let said = verify(&root, &quiet).unwrap_err();
     assert!(
         said.contains("no checksum") && !said.contains("changed"),
@@ -1051,9 +1060,9 @@ fn a_file_transfer_backup_cut_short_keeps_right_checksums_and_the_next_backup_wr
     let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
 
     assert!(s.errors.is_empty(), "{:?}", s.errors);
-    assert!(!root.join("checksums.sha256.journal").exists());
     assert!(!root.join("renamed.txt.journal").exists());
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
     // The name the cut-short run gave is kept: the file is not copied again under another.
     let docs: Vec<String> = fs::read_dir(root.join("files/Docs"))
         .unwrap()
@@ -1068,22 +1077,22 @@ fn a_file_transfer_backup_cut_short_keeps_right_checksums_and_the_next_backup_wr
 }
 
 #[test]
-fn a_checksum_journal_unsigned_beside_signed_checksums_makes_them_untrusted() {
-    let phone = phone_with_photos();
+fn a_backup_cut_short_after_some_replaced_files_leaves_checksums_sha256sum_passes() {
+    let phone = FakePhone::new();
+    for dir in ["A", "B", "C", "D"] {
+        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    }
     let dest = folder();
     let root = back_up(&phone, dest.path());
-    set_password(&root, "pw", Scope::All).unwrap();
-    protect(&root, &quiet).unwrap();
-    let (path, sum) = load_sums(&root).unwrap().pop_first().unwrap();
+    for dir in ["A", "B", "C", "D"] {
+        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
+    }
+    // Two folders' files arrive, then the cable is pulled.
+    phone.unplug_after_pulls(2);
 
-    // Someone without the password hides a changed copy behind a sum that no longer holds.
-    fs::write(
-        root.join("checksums.sha256.journal"),
-        format!("{sum}  {path}\n"),
-    )
-    .unwrap();
-    let said = verify(&root, &quiet).unwrap_err();
+    let cut = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
 
-    assert!(said.contains(SUMS_CHANGED), "{said}");
-    forget(&root);
+    assert_eq!(cut.err(), Some(JobError::Disconnected.to_string()));
+    assert_eq!(text(&root, "files/A/f.txt"), "second");
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
 }

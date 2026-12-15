@@ -49,7 +49,7 @@ a measurement already showed is possible, where there is one.
 | GPU while a backup runs | 8.8 % | 0.1 % | not known | GPU counters |
 | Verify, 50,000 small files | 6.3 s | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
 | Version record of 200,000 files | 0.97 s, 375 MB peak | 10 ms, 4 MB | not known | speed test |
-| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | one per backup | one per backup | counting test |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
 | Phone-size reading on a big phone | fails, then rescans every 30 s | once | once | counting test |
 | Start to window | 29 to 445 ms | 5 ms | not known | script |
 
@@ -163,25 +163,27 @@ phone.
 - Version records read as typed data, not a JSON tree (F-09), and written as a journal while
   the backup runs; the full record is written once at the end.
 - MTP: checksum changes and renamed files kept in memory and in a journal; the checksum file
-  written once (F-07, F-08).
+  written once (F-07, F-08). F-07 gave way to "What must not change": see below.
 - Restore reads the checksum file once (F-18).
 
 Built so far: `run.json` and `run.log` are read straight into typed fields with serde (no JSON
 tree), as leniently as before and written byte for byte as before. A backup reads only each
 older run's number at its start and only the files gone from the phone at its end. While it
 runs, `run.log` is the journal and `run.json` is written once at the end; only when the log
-cannot be written is it saved every 30 s as before. File transfer keeps dropped sums and new
-names in memory and in `checksums.sha256.journal`, `renamed.txt.journal` and
-`card-names.txt.journal`, one synced write before each folder's downloads; every reader applies
-them, and the files are written whole once at the end. After a File transfer backup cut short,
-`sha256sum -c` by hand calls the replaced copies FAILED until the next backup; the app's own
-Verify does not. F-18 was done in phase 1 and still holds. `cargo speed` before and after:
-version record of 200,000 files read, saved and read 885 ms and 353 MB then 295 ms and 74 MB;
-20 versions listed 389 ms and 355 MB then 156 ms and 76 MB; a run of 200,000 files recorded,
-start 311 ms then 17 ms, end 795 ms then 65 ms, peak 417 MB then 102 MB; sums dropped in 100
-folders of a 200,000-line checksum file 27.3 s then 0.15 s, with the file written once instead
-of 100 times; 150,000 names in 3,000 folders 94.5 s then 4.4 s. The 30 s saves a long run no
-longer makes are not in these numbers: the timing run lasts under 30 s.
+cannot be written is it saved every 30 s as before. File transfer keeps new names in memory and
+in `renamed.txt.journal` and `card-names.txt.journal`, one synced write before each folder's
+downloads; every reader applies them, and the lists are written whole once at the end. The
+checksum file has no journal: `sha256sum -c` must pass on it after a crash too, so the lines of
+copies about to be replaced must be gone from the file itself first. The walk lists a folder
+only once the one before is copied, so it never knows the next folders' replacements, and the
+file is still written once per folder that replaces files, as before (F-07 not done; the target
+gives way to the rule). F-18 was done in phase 1 and still holds. `cargo speed` before and
+after: version record of 200,000 files read, saved and read 885 ms and 353 MB then 295 ms and
+74 MB; 20 versions listed 389 ms and 355 MB then 156 ms and 76 MB; a run of 200,000 files
+recorded, start 311 ms then 17 ms, end 795 ms then 65 ms, peak 417 MB then 102 MB; 150,000 names
+in 3,000 folders 94.5 s then 4.4 s; sums dropped in 100 folders of a 200,000-line checksum file
+27.3 s then 26.6 s, unchanged: 100 writes, one a folder. The 30 s saves a long run no longer
+makes are not in these numbers: the timing run lasts under 30 s.
 
 ### Phase 6: the window
 

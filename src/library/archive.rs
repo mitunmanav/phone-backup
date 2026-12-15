@@ -4,7 +4,7 @@
 //! each file is encrypted with WinZip AES-256, which 7-Zip reads. Photos, videos and other
 //! files that are already compressed are stored as they are; text is compressed.
 
-use crate::backup::{CHECKSUMS, SUMS_JOURNAL, load_sums, rel, write_sums};
+use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
 use crate::disk::{
     self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
     safe_name, walk,
@@ -136,12 +136,7 @@ fn archive_files(root: &Path, sealed: bool) -> Result<Vec<PathBuf>, String> {
     let all: Vec<PathBuf> = found
         .files
         .into_iter()
-        // The archive gets checksums of its own, with what the journal said already left out.
-        .filter(|f| {
-            f.rel != CHECKSUMS
-                && f.rel != SUMS_JOURNAL
-                && !is_named(&f.rel, &[LOCK, LOCK_COPY, SIGNED_LISTS])
-        })
+        .filter(|f| f.rel != CHECKSUMS && !is_named(&f.rel, &[LOCK, LOCK_COPY, SIGNED_LISTS]))
         .map(|f| f.path)
         .collect();
     // A file kept both plain and sealed would go in the zip twice under one name. Only the

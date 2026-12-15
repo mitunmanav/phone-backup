@@ -2,8 +2,8 @@
 
 use crate::backup::{
     CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED,
-    RENAMED_JOURNAL, REPORT, RESTORE_REPORT, SUMS_JOURNAL, load_names_counted, load_renamed,
-    load_sum_file, load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
+    RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
+    load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
 use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
@@ -74,14 +74,13 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 14] = [
+const OWN_FILES: [&str; 13] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
     CARD_NAMES,
     CHECKSUMS,
     DAMAGED_SUMS,
-    SUMS_JOURNAL,
     RENAMED_JOURNAL,
     CARD_NAMES_JOURNAL,
     LOCK,

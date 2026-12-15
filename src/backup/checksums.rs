@@ -56,22 +56,19 @@ pub(crate) fn load_names_counted(
     Ok((map, bad))
 }
 
-/// While a File transfer backup runs, the changes to a list since it was last written whole:
-/// one line each, on the drive before the change it records takes effect. Whoever reads the
-/// list applies them. The list is written whole once, at the end of the run, and its journal is
-/// then removed. For the checksum file, each line is a sum that no longer holds, in its own
-/// format: the copy it was the sum of is being replaced.
-pub const SUMS_JOURNAL: &str = "checksums.sha256.journal";
-/// [`SUMS_JOURNAL`] for [`RENAMED`]: "+" with a line of the list sets a path's entry, "-" with a
-/// path removes it.
+/// While a File transfer backup runs, the changes to a list of renamed files since it was last
+/// written whole: one line each, on the drive before the change it records takes effect.
+/// Whoever reads the list applies them. The list is written whole once, at the end of the run,
+/// and its journal is then removed. "+" with a line of the list sets a path's entry, "-" with a
+/// path removes it. The checksum file has none: `sha256sum -c` reads it alone, so it is written
+/// before the copies it would call changed are replaced.
 pub const RENAMED_JOURNAL: &str = "renamed.txt.journal";
 /// [`RENAMED_JOURNAL`] for [`CARD_NAMES`].
 pub const CARD_NAMES_JOURNAL: &str = "card-names.txt.journal";
 
-/// The journal of the list `list`.
+/// The journal of the list `list`, [`RENAMED`] or [`CARD_NAMES`].
 fn journal_of(list: &str) -> &'static str {
     match list {
-        CHECKSUMS => SUMS_JOURNAL,
         RENAMED => RENAMED_JOURNAL,
         _ => CARD_NAMES_JOURNAL,
     }
@@ -104,48 +101,39 @@ pub(crate) fn name_change_line(local: &str, remote: Option<&str>) -> String {
     }
 }
 
-/// A list's journal being added to, with what it holds so far.
+/// A list's journal being added to.
 pub(crate) struct Journal {
     list: &'static str,
-    text: String,
+    /// Its last line was cut short by a crash: the next one starts on a line of its own.
+    cut: bool,
 }
 
 impl Journal {
-    /// The journal of `list` ([`CHECKSUMS`], [`RENAMED`] or [`CARD_NAMES`]) in the backup `root`,
-    /// with what an earlier run that did not end left in it. Err when it is there and cannot
-    /// be read.
+    /// The journal of `list` ([`RENAMED`] or [`CARD_NAMES`]) in the backup `root`, after what an
+    /// earlier run that did not end left in it. Err when it is there and cannot be read.
     pub(crate) fn open(root: &Path, list: &str) -> io::Result<Journal> {
         let list = journal_of(list);
+        let text = read_or_empty(&list_at(root, list)?)?;
         Ok(Journal {
             list,
-            text: read_or_empty(&list_at(root, list)?)?,
+            cut: !text.is_empty() && !text.ends_with('\n'),
         })
     }
 
     /// Adds `lines`, each ending in a line break, to the journal, synced to the drive before
-    /// this returns. The checksum file's journal is signed like the file.
+    /// this returns.
     pub(crate) fn add(&mut self, root: &Path, lines: &str) -> io::Result<()> {
-        let mut added = String::new();
-        // A line an earlier run's crash cut short is ended first, so it stays apart.
-        if !self.text.is_empty() && !self.text.ends_with('\n') {
-            added.push('\n');
-        }
-        added.push_str(lines);
-        let text = format!("{}{added}", self.text);
-        let path = list_at(root, self.list)?;
-        let append = || {
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            disk::append_synced(&mut file, &added)
-        };
-        if self.list == SUMS_JOURNAL {
-            crate::password::save_signed(root, self.list, text.as_bytes(), append)?;
+        let added = if self.cut {
+            format!("\n{lines}")
         } else {
-            append()?;
-        }
-        self.text = text;
+            lines.to_string()
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(list_at(root, self.list)?)?;
+        disk::append_synced(&mut file, &added)?;
+        self.cut = false;
         Ok(())
     }
 }
@@ -156,11 +144,6 @@ fn clear_journal(root: &Path, list: &str) {
     if let Ok(path) = list_at(root, journal_of(list)) {
         let _ = disk::delete(&path);
     }
-}
-
-/// True when `list` has a journal, so it is to be written whole even if nothing else changed.
-fn has_journal(root: &Path, list: &str) -> bool {
-    list_at(root, journal_of(list)).is_ok_and(|p| p.exists())
 }
 
 /// Reads the text of a list of renamed files, with how many lines could not be read.
@@ -304,34 +287,13 @@ pub fn fuzz_renamed(text: &str) {
     let _ = names_in(text);
 }
 
-/// The backup's checksum file, with the sums its journal says no longer hold left out, or why
-/// either could not be read.
+/// The backup's checksum file, or why it could not be read.
 pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
     let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
-    let mut file = SumFile {
+    Ok(SumFile {
         signed: check_list(root, CHECKSUMS, text.as_bytes()),
         ..parse_sums(&text)
-    };
-    let journal = read_or_empty(&root.at(&BackupRel::fixed(SUMS_JOURNAL)))?;
-    if !journal.is_empty() {
-        // A journal changed since it was signed could hide a changed copy behind a missing sum.
-        // Beside a signed checksum file, the app signs its journal too: one unsigned was
-        // written by someone else, or cut off by a crash between its line and its signature.
-        match check_list(root, SUMS_JOURNAL, journal.as_bytes()) {
-            ListCheck::Changed => file.signed = ListCheck::Changed,
-            ListCheck::Unsigned if file.signed == ListCheck::Signed => {
-                file.signed = ListCheck::Changed;
-            }
-            _ => {}
-        }
-        // Only the sum it names goes: a copy that has a new sum since keeps it.
-        for (path, sum) in whole_lines(&journal).filter_map(sum_line) {
-            if file.sums.get(&path) == Some(&sum) {
-                file.sums.remove(&path);
-            }
-        }
-    }
-    Ok(file)
+    })
 }
 
 /// The problem line for a checksum file changed since it was signed: by someone without the
@@ -349,7 +311,16 @@ fn parse_sums(text: &str) -> SumFile {
         if line.is_empty() {
             continue;
         }
-        let Some((path, sum)) = sum_line(line) else {
+        let read = line.split_at_checked(64).and_then(|(sum, path)| {
+            let path = path
+                .strip_prefix("  ")
+                .or_else(|| path.strip_prefix(" *"))?;
+            let path = BackupRel::new(path)?;
+            sum.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| (path, sum.to_ascii_lowercase()))
+        });
+        let Some((path, sum)) = read else {
             out.bad_lines = out.bad_lines.saturating_add(1);
             continue;
         };
@@ -367,25 +338,6 @@ fn parse_sums(text: &str) -> SumFile {
     }
     out.twice = conflicting.len();
     out
-}
-
-/// One `sha256sum` line, `<hex>  <path>` or `<hex> *<path>`, as a path inside the backup and its
-/// sum in lower case; None for any other line.
-fn sum_line(line: &str) -> Option<(BackupRel, String)> {
-    line.split_at_checked(64).and_then(|(sum, path)| {
-        let path = path
-            .strip_prefix("  ")
-            .or_else(|| path.strip_prefix(" *"))?;
-        let path = BackupRel::new(path)?;
-        sum.bytes()
-            .all(|b| b.is_ascii_hexdigit())
-            .then(|| (path, sum.to_ascii_lowercase()))
-    })
-}
-
-/// The journal lines that say the sums `dropped` no longer hold.
-pub(crate) fn dropped_sum_lines(dropped: &[(BackupRel, String)]) -> String {
-    sums_text(dropped.iter().map(|(p, s)| (p, s)))
 }
 
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
@@ -618,8 +570,7 @@ fn update_sums_by(
             None => {}
         }
     }
-    // A journal left by a File transfer backup goes once the file holds what it said.
-    if sums != old || damaged || has_journal(root, CHECKSUMS) {
+    if sums != old || damaged {
         write_sums(root, &sums)?;
     }
     Ok((unread, sums))
@@ -653,9 +604,7 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
     let text = sums_text(sums);
     crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || {
         write_whole(&path, text.as_bytes())
-    })?;
-    clear_journal(root, CHECKSUMS);
-    Ok(())
+    })
 }
 
 /// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
@@ -669,8 +618,8 @@ pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
 }
 
 /// The checksum file as it is saved; [`parse_sums`] reads it back.
-fn sums_text<'a>(sums: impl IntoIterator<Item = (&'a BackupRel, &'a String)>) -> String {
-    sums.into_iter()
+fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
+    sums.iter()
         .map(|(path, sum)| format!("{sum}  {path}\n"))
         .collect()
 }
@@ -1063,14 +1012,6 @@ mod tests {
         dir
     }
 
-    /// [`backup`], with the checksum file a backup run saves.
-    fn summed(files: &[(&str, &str)]) -> tempfile::TempDir {
-        let dir = backup(files);
-        let all: Vec<PathBuf> = files.iter().map(|(rel, _)| dir.path().join(rel)).collect();
-        update_sums(dir.path(), &all, &all, &quiet).unwrap();
-        dir
-    }
-
     fn quiet(_: Msg) {}
 
     #[test]
@@ -1197,52 +1138,6 @@ mod tests {
 
         assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/b.jpg"]);
         assert_eq!(read.twice, 1);
-    }
-
-    #[test]
-    fn a_sum_journal_leaves_out_only_the_sums_it_names_and_goes_with_the_next_whole_write() {
-        let dir = summed(&[("files/a.jpg", "abc"), ("files/b.jpg", "abc")]);
-        let root = dir.path();
-        let other = "0".repeat(64);
-        let mut journal = Journal::open(root, CHECKSUMS).unwrap();
-        journal
-            .add(
-                root,
-                // b's line names a sum the file does not hold: b keeps its own.
-                &format!("{ABC}  files/a.jpg\n{other}  files/b.jpg\n"),
-            )
-            .unwrap();
-
-        let read = load_sum_file(root).unwrap();
-
-        assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/b.jpg"]);
-        assert_eq!(read.signed, ListCheck::Unsigned);
-        assert!(
-            fs::read_to_string(root.join(CHECKSUMS))
-                .unwrap()
-                .contains("files/a.jpg")
-        );
-        let a = root.join("files/a.jpg");
-        update_sums(root, &[], std::slice::from_ref(&a), &quiet).unwrap();
-        assert!(!root.join(SUMS_JOURNAL).exists());
-        assert_eq!(load_sums(root).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn a_journal_line_cut_short_is_passed_over_and_the_next_one_starts_apart() {
-        let dir = summed(&[("files/a.jpg", "abc"), ("files/b.jpg", "abc")]);
-        let root = dir.path();
-        // A crash cut a's line in the middle of its path.
-        fs::write(root.join(SUMS_JOURNAL), format!("{ABC}  files/a")).unwrap();
-        assert_eq!(load_sums(root).unwrap().len(), 2);
-        let mut journal = Journal::open(root, CHECKSUMS).unwrap();
-
-        journal.add(root, &format!("{ABC}  files/b.jpg\n")).unwrap();
-
-        assert_eq!(
-            load_sums(root).unwrap().keys().collect::<Vec<_>>(),
-            ["files/a.jpg"]
-        );
     }
 
     #[test]
