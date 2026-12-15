@@ -25,7 +25,7 @@ pub(crate) use staging::{
     walks,
 };
 pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, is_staging,
+    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, flush_all, is_staging,
     remove_if_stale, remove_stale_staging, rename_patiently, reserve, staging_path,
     stale_staging_note, write_in_unfinished, write_streamed, write_whole,
 };
@@ -105,6 +105,129 @@ pub fn is_fat(path: &Path) -> bool {
 /// Other systems are only used for tests and development: their drives keep exact times.
 #[cfg(not(windows))]
 pub fn is_fat(_: &Path) -> bool {
+    false
+}
+
+/// How many files to flush at once ([`flush_all`]) on the drive holding `path`. A drive inside
+/// the computer with no seek penalty, an NVMe or SATA SSD, flushes several at once in a
+/// fraction of the time one by one takes (`cargo speed`, `psync`). Anything else gets one at a
+/// time, as before: a hard drive, a USB drive or memory card, or a drive that does not say what
+/// it is. Several at once were not measured on those.
+pub fn flush_threads(path: &Path) -> usize {
+    if internal_ssd(path) { SSD_FLUSHES } else { 1 }
+}
+
+/// Files flushed at once on an internal SSD, chosen from `psync` timings on NVMe.
+const SSD_FLUSHES: usize = 16;
+
+/// True when the drive holding `path` (or the nearest folder of it that exists) says it is inside
+/// the computer, on NVMe, SATA, SAS or RAID, not removable, and has no seek penalty.
+#[cfg(windows)]
+fn internal_ssd(path: &Path) -> bool {
+    use std::mem::offset_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetVolumePathNameW,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageDeviceProperty,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    let Some(at) = path.ancestors().find(|p| p.exists()) else {
+        return false;
+    };
+    let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `volume` is as long as the length given with it.
+    let found =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if found == 0 {
+        return false;
+    }
+    let end = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+    let volume = String::from_utf16_lossy(volume.get(..end).unwrap_or_default());
+    // Only a drive letter names its device simply, as `\\.\C:`; a folder a drive is mounted on
+    // does not, and counts as a drive that does not say.
+    let Some(letter) = volume
+        .strip_suffix('\\')
+        .filter(|v| v.len() == 2 && v.ends_with(':'))
+    else {
+        return false;
+    };
+    // Asking a drive what it is needs no access to its data, nor an administrator.
+    let Ok(device) = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\{letter}"))
+    else {
+        return false;
+    };
+    let said = || -> Option<bool> {
+        let seek = storage_property(&device, StorageDeviceSeekPenaltyProperty)?;
+        let penalty = *seek.get(offset_of!(
+            DEVICE_SEEK_PENALTY_DESCRIPTOR,
+            IncursSeekPenalty
+        ))?;
+        let about = storage_property(&device, StorageDeviceProperty)?;
+        let removable = *about.get(offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia))?;
+        let bus = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        let bus = i32::from_ne_bytes(about.get(bus..bus + 4)?.try_into().ok()?);
+        Some(
+            penalty == 0
+                && removable == 0
+                && [BusTypeNvme, BusTypeSata, BusTypeSas, BusTypeRAID].contains(&bus),
+        )
+    };
+    said().unwrap_or(false)
+}
+
+/// What the drive `device` answers to a standard query for its property `id`, as bytes: the
+/// descriptor Windows documents for it. None when it does not answer.
+#[cfg(windows)]
+fn storage_property(
+    device: &fs::File,
+    id: windows_sys::Win32::System::Ioctl::STORAGE_PROPERTY_ID,
+) -> Option<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: id,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // Room for the descriptor and the text that may follow it.
+    let mut out = vec![0u8; 1024];
+    let mut returned = 0u32;
+    // SAFETY: the handle is open; `query`, `out` and `returned` outlive the call, and each
+    // buffer's length is given with it. The call is not overlapped.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    out.truncate(returned as usize);
+    Some(out)
+}
+
+/// Other systems are only used for tests and development: one at a time, as a drive that does
+/// not say.
+#[cfg(not(windows))]
+fn internal_ssd(_: &Path) -> bool {
     false
 }
 
@@ -807,6 +930,17 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    /// The drive of a path that does not exist, or that no drive letter names, gets one flush
+    /// at a time; any real drive gets one of the two counts.
+    #[test]
+    fn a_drive_that_does_not_say_gets_one_flush_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(flush_threads(Path::new("")), 1);
+        assert!([1, SSD_FLUSHES].contains(&flush_threads(dir.path())));
+        assert!([1, SSD_FLUSHES].contains(&flush_threads(&dir.path().join("not/made"))));
     }
 
     #[test]

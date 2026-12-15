@@ -82,6 +82,7 @@ pub(crate) fn pull(
 ) -> Pulled {
     let total = jobs.len();
     let tmp = pulling(root);
+    let threads = crate::disk::flush_threads(root);
     let mut out = Pulled::default();
     let mut done = 0;
     let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
@@ -115,6 +116,24 @@ pub(crate) fn pull(
                 }
             }
         }
+        // Every copy that takes its place as it is is flushed to the drive before any does, as
+        // many at once as the drive gains from. One that could not be flushed never takes its
+        // place. A sealed copy is flushed as it is sealed, beside its place.
+        let copies: Vec<(&Path, &Path)> = ready
+            .iter()
+            .map(|(job, at)| (at.as_path(), job.local.as_path()))
+            .collect();
+        let mut flushed = crate::store::flush_unsealed(&copies, threads).into_iter();
+        ready.retain(|(job, at)| {
+            let why = match flushed.next() {
+                Some(Ok(())) => return true,
+                Some(Err(e)) => e.to_string(),
+                None => "it was not flushed to the drive".into(),
+            };
+            let _ = fs::remove_file(at);
+            out.errors.push(failure(job, &why));
+            false
+        });
         if unit.together && ready.len() < unit.jobs.len() {
             out.errors
                 .extend(ready.drain(..).map(|(job, _)| failure(job, PIECE_FAILED)));
@@ -376,6 +395,7 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
 /// that fails the new copy is dropped. A sealed copy gives its SHA-256, made as it was written.
+/// A plain `pulled` file must be flushed to the drive first ([`crate::disk::flush_all`]).
 fn take_place(
     pulled: &Path,
     job: &Job,
@@ -413,13 +433,9 @@ fn take_place(
             }
         });
     }
-    // adb named the file, so it is staged in `pulling` rather than beside its place; it is
-    // flushed to the drive before the rename, as `Staged::commit` does.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(pulled)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
+    // adb named the file, so it is staged in `pulling` rather than beside its place. [`pull`]
+    // flushed it to the drive already, with the rest of its batch: as `Staged::commit` does,
+    // before the rename.
     if !keep(&job.local, Keep::Replaced) {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
@@ -648,6 +664,135 @@ pub(crate) mod tests {
             "bb"
         );
         assert!(!pulling(root).exists());
+    }
+
+    /// Files of one folder, two with an older copy in the backup and two new, and the phone's
+    /// newer copies of them: (phone path, path in the backup, older bytes, newer bytes).
+    const FOUR: [(&str, &str, Option<&str>, &str); 4] = [
+        (
+            "/sdcard/D/a.jpg",
+            "files/D/a.jpg",
+            Some("old a"),
+            "new a, longer",
+        ),
+        ("/sdcard/D/b.jpg", "files/D/b.jpg", None, "new b"),
+        (
+            "/sdcard/D/c.jpg",
+            "files/D/c.jpg",
+            Some("old c"),
+            "new c, longer",
+        ),
+        ("/sdcard/D/d.jpg", "files/D/d.jpg", None, "new d"),
+    ];
+
+    /// The backup `root` with the older copies of [`FOUR`].
+    fn four_old(root: &Path) {
+        fs::create_dir_all(root.join("files/D")).unwrap();
+        for (_, local, old, _) in FOUR {
+            if let Some(old) = old {
+                fs::write(root.join(local), old).unwrap();
+            }
+        }
+    }
+
+    /// Pulls [`FOUR`] into `root` with a history in `root/kept`, as the app keeps one.
+    fn pull_four(root: &Path) -> Pulled {
+        let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
+        let jobs = FOUR
+            .iter()
+            .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
+            .collect();
+        let kept = root.join("kept");
+        let keep = |p: &Path, how: Keep| {
+            let at = kept.join(p.file_name().unwrap());
+            match how {
+                Keep::Replaced => {
+                    fs::create_dir_all(&kept).unwrap();
+                    !p.exists() || fs::copy(p, &at).is_ok()
+                }
+                Keep::Removed => true,
+                Keep::PutBack => !at.exists() || fs::rename(&at, p).is_ok(),
+            }
+        };
+        pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
+    }
+
+    /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
+    /// the whole new one. Returns how many are new.
+    fn each_old_or_whole_and_new(root: &Path, at: &str) -> usize {
+        let mut new = 0;
+        for (_, local, old, whole) in FOUR {
+            match (fs::read_to_string(root.join(local)).ok(), old) {
+                (Some(now), _) if now == whole => new += 1,
+                (Some(now), Some(old)) => assert_eq!(now, old, "{local}, {at}"),
+                (now, old) => assert_eq!(now.as_deref(), old, "{local}, {at}"),
+            }
+        }
+        new
+    }
+
+    /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
+    /// or an unplugged one makes it: a flush among them. Each file is then its older copy or
+    /// the whole new one, and only a file the pull says arrived is new.
+    #[test]
+    fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                four_old(root);
+                let at = format!("step {n}, {after:?}");
+
+                let (got, cut) = cut_off(n, after, || pull_four(root));
+
+                let new = each_old_or_whole_and_new(root, &at);
+                assert_eq!(new, got.arrived.len(), "{at}");
+                assert!(!pulling(root).exists(), "{at}");
+                if !cut {
+                    assert_eq!(new, FOUR.len());
+                    // A flush and a rename for each file.
+                    assert_eq!(n, 2 * FOUR.len());
+                    break;
+                }
+                if after == After::Works {
+                    assert_eq!(new, FOUR.len() - 1, "{at}");
+                }
+            }
+        }
+    }
+
+    /// A pull killed at any step, as a crash would end it: each file is its older copy or the
+    /// whole new one, and the next backup removes the staging folder it left.
+    #[test]
+    fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+            |root| {
+                pull_four(root);
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old(root);
+
+            let killed = app.run(n, root);
+
+            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
+            crate::backup::local::remove_stale_pulling(root);
+            let left: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != "files" && n != "kept")
+                .collect();
+            assert!(left.is_empty(), "step {n}: {left:?}");
+            if !killed {
+                assert_eq!(new, FOUR.len());
+                assert_eq!(n, 2 * FOUR.len());
+                break;
+            }
+        }
     }
 
     #[test]

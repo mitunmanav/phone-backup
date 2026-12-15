@@ -1,7 +1,7 @@
 //! Reading and writing files inside a backup, sealed or plain.
 
 use crate::backup::{rel, sha256_bytes};
-use crate::disk::{Staged, fold_case, same_file, write_whole};
+use crate::disk::{self, Staged, fold_case, same_file, write_whole};
 use crate::job::JobError;
 use crate::library::HISTORY;
 use crate::password::{
@@ -427,6 +427,28 @@ pub(crate) fn open_bytes(
     sealed: &[u8],
 ) -> io::Result<Zeroizing<Vec<u8>>> {
     crypt::open_bytes(&LEAVE, key, &place_of(at)?, sealed)
+}
+
+/// Flushes to the drive, up to `threads` at once, each pulled copy that takes its place as it is,
+/// given as (pulled copy, its place), and says for each, in order, whether that worked. A copy
+/// whose place is sealed is not flushed, and is Ok: it is sealed into a new copy, which is
+/// flushed as it is committed ([`seal_staged_hashed`]).
+pub(crate) fn flush_unsealed(copies: &[(&Path, &Path)], threads: usize) -> Vec<io::Result<()>> {
+    let plain: Vec<&Path> = copies
+        .iter()
+        .filter(|(_, place)| !is_sealed(place))
+        .map(|(pulled, _)| *pulled)
+        .collect();
+    let mut flushed = disk::flush_all(&plain, threads).into_iter();
+    copies
+        .iter()
+        .map(|(_, place)| match is_sealed(place) {
+            true => Ok(()),
+            false => flushed
+                .next()
+                .unwrap_or_else(|| Err(io::Error::other("it was not flushed to the drive"))),
+        })
+        .collect()
 }
 
 /// A sealed copy of the plain file at `plain`, staged beside `sealed`, ready to commit, with the
@@ -871,6 +893,22 @@ mod tests {
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
     use std::time::UNIX_EPOCH;
+
+    /// Only a copy that takes its place as it is gets flushed: a missing one then fails. One
+    /// to be sealed is left to its seal, so a missing one is not even looked at.
+    #[test]
+    fn only_copies_that_take_their_place_as_they_are_are_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (here, gone) = (dir.path().join("here"), dir.path().join("gone"));
+        fs::write(&here, "x").unwrap();
+        let place = |name: &str| dir.path().join(name);
+        let (a, b, c) = (place("a.jpg"), place("b.jpg.pbenc"), place("c.jpg"));
+
+        let done = flush_unsealed(&[(&here, &a), (&gone, &b), (&gone, &c)], 4);
+
+        let ok: Vec<bool> = done.iter().map(Result::is_ok).collect();
+        assert_eq!(ok, [true, true, false]);
+    }
 
     #[cfg(unix)]
     #[test]

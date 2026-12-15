@@ -243,6 +243,55 @@ pub fn write_streamed(
     staged.commit()
 }
 
+/// Flushes each file of `paths` to the drive, up to `threads` at once, and says for each, in the
+/// same order, whether that worked. Each is opened for writing, which Windows needs to flush a
+/// file another program wrote, such as one `adb pull` made. Only a file whose flush worked may
+/// then take its real name, as [`Staged::commit`] renames only after its own flush.
+pub fn flush_all(paths: &[&Path], threads: usize) -> Vec<io::Result<()>> {
+    // A test's cut is counted here, a step for each file in order, on the calling thread: the
+    // threads below cannot see it.
+    let mut done: Vec<io::Result<()>> = paths.iter().map(|_| reach(Step::Sync)).collect();
+    let todo: Vec<usize> = (0..paths.len())
+        .filter(|&i| done.get(i).is_some_and(Result::is_ok))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Some(path) = paths.get(i) {
+                mine.push((i, flush(path)));
+            }
+        }
+        mine
+    };
+    let flushed = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads.min(todo.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let mut all = work();
+        for other in others {
+            // A panic in a flush is passed on, as it would be without threads.
+            all.extend(
+                other
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            );
+        }
+        all
+    });
+    for (i, result) in flushed {
+        if let Some(slot) = done.get_mut(i) {
+            *slot = result;
+        }
+    }
+    done
+}
+
+/// Flushes the file at `path` to the drive. Writing access is needed to flush on Windows.
+fn flush(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
 /// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
 /// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
 /// name, and takes its real name in one rename once every file in it is whole and flushed, as an
@@ -882,6 +931,44 @@ mod tests {
         assert!(write_whole(&dest, b"new payload").is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn files_flushed_on_threads_say_each_how_it_went_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..40).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in paths.iter().filter(|p| !p.ends_with("7")) {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for threads in [1, 4, 16, 64] {
+            let done = flush_all(&paths, threads);
+
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [7], "{threads} threads");
+        }
+        assert!(flush_all(&[], 16).is_empty());
+    }
+
+    /// Each flush is a step a test can cut off, counted in order whatever thread does it: the
+    /// file cut off, alone, fails.
+    #[test]
+    fn a_flush_cut_off_fails_that_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..5).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in &paths {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for n in 0..5 {
+            let (done, cut) = cut_off(n, After::Works, || flush_all(&paths, 4));
+
+            assert!(cut);
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [n]);
+        }
     }
 
     #[test]
