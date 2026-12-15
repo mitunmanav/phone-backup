@@ -20,7 +20,9 @@ use crate::disk::{
 use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
-use crate::phone::{Device, STORAGES, adb, helper, is_wifi, logged_for, storage_names};
+use crate::phone::{
+    Device, STORAGES, adb, helper, is_wifi, logged_for, logged_listing, storage_names,
+};
 use crate::store::plain_path;
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -158,10 +160,11 @@ const NOT_MEASURED: &str =
 /// What the phone holds, to show the size of each choice before a backup: every file as
 /// (path inside its storage, size), and the total size of the installed apps. Stop does not cut
 /// it short, as it runs beside the jobs; a reading the phone did not finish is an error, never
-/// a smaller size.
+/// a smaller size. A phone with hundreds of thousands of files prints far more than a quick
+/// command may, so its listing may be as long as a backup's own.
 pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
     let ask = |cmd: &str| {
-        logged_for(adb().args(["-s", serial, "shell", cmd]), MEASURE_MOST)
+        logged_listing(adb().args(["-s", serial, "shell", cmd]), MEASURE_MOST)
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default()
     };
