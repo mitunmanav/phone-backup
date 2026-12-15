@@ -37,6 +37,9 @@ pub(crate) struct Link {
     /// Sync connections kept open between the commands of a job, with their phone: one is
     /// opened for the job's first copy and used for every later one, until a request fails.
     kept: Mutex<Vec<(String, SyncConn)>>,
+    /// How many sync connections one pull uses at once: 1 unless `PB_SYNC_LANES` asks for up
+    /// to [`MOST_LANES`]. Off by default until a run on a real phone shows more is faster.
+    lanes: usize,
 }
 
 /// How a command adb.exe takes over is run.
@@ -109,6 +112,7 @@ impl Link {
             v2: Mutex::new(BTreeMap::new()),
             took_over: AtomicUsize::new(0),
             kept: Mutex::new(Vec::new()),
+            lanes: lanes_from(std::env::var("PB_SYNC_LANES").ok().as_deref()),
         }
     }
 
@@ -127,6 +131,13 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn faked(server: Server, exe: Arc<FakeExe>) -> Self {
         Self::with(Arc::new(server), Exe::Fake(exe))
+    }
+
+    /// The same, pulling on `lanes` sync connections at once.
+    #[cfg(test)]
+    pub(crate) fn in_lanes(mut self, lanes: usize) -> Self {
+        self.lanes = lanes;
+        self
     }
 
     /// Closes every sync connection kept, as a restarted server would. Tests only.
@@ -393,14 +404,60 @@ impl Link {
     /// here) or into the folder `to` under its own name, with its time on the phone. Gives, for
     /// each in order, the copy written here, still open, with the SHA-256 of its bytes: None
     /// for one adb.exe brought instead, or that did not come. A file that fails is not there.
-    /// Stop or an unplug ends it.
+    /// Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`), the files are
+    /// shared out over that many sync connections, each on a thread of its own.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        let all: Vec<(usize, &str)> = remotes.iter().copied().enumerate().collect();
+        let lanes = self.lanes.min(remotes.len()).max(1);
+        let mut came: Vec<(usize, Option<Landed>)> = if lanes == 1 {
+            self.pull_lane(serial, &all, remotes.len(), to)
+        } else {
+            // Each thread works for the same job, so it sees its Stop.
+            let cancel = crate::job::Cancel::current();
+            std::thread::scope(|s| {
+                let lanes: Vec<_> = (0..lanes)
+                    .map(|lane| {
+                        let mine: Vec<(usize, &str)> =
+                            all.iter().skip(lane).step_by(lanes).copied().collect();
+                        let cancel = cancel.clone();
+                        s.spawn(move || {
+                            let _job = cancel.enter();
+                            self.pull_lane(serial, &mine, remotes.len(), to)
+                        })
+                    })
+                    .collect();
+                lanes
+                    .into_iter()
+                    .flat_map(|lane| lane.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .collect()
+            })
+        };
+        came.sort_by_key(|(i, _)| *i);
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
+        landed.resize_with(remotes.len(), || None);
+        for (i, copy) in came {
+            if let Some(slot) = landed.get_mut(i) {
+                *slot = copy;
+            }
+        }
+        landed
+    }
+
+    /// Pulls `remotes` (each with its place in the whole pull of `count` files) one after
+    /// another on one sync connection, as [`Link::pull`] says.
+    fn pull_lane(
+        &self,
+        serial: &str,
+        remotes: &[(usize, &str)],
+        count: usize,
+        to: &Path,
+    ) -> Vec<(usize, Option<Landed>)> {
         let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
         let mut landed = Vec::with_capacity(remotes.len());
-        for remote in remotes {
+        for &(i, remote) in remotes {
             let started = Instant::now();
-            let dest = destination(remotes.len(), remote, to);
+            let dest = destination(count, remote, to);
             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
             let got = match &dest {
@@ -412,7 +469,7 @@ impl Link {
             match got {
                 Ok(copy) => {
                     log_direct(&args, Some(0), "", started);
-                    landed.push(Some(copy));
+                    landed.push((i, Some(copy)));
                 }
                 Err(Miss::Halted) => {
                     log_direct(&args, None, "ended: stopped or the phone is gone", started);
@@ -421,12 +478,11 @@ impl Link {
                 Err(miss) => {
                     self.hand_over(&args, &miss, started);
                     self.exe_run(&args, COPY);
-                    landed.push(None);
+                    landed.push((i, None));
                 }
             }
         }
         self.keep(serial, conn);
-        landed.resize_with(remotes.len(), || None);
         landed
     }
 
@@ -583,6 +639,17 @@ fn destination(count: usize, remote: &str, to: &Path) -> Option<PathBuf> {
     }
     let name = remote.rsplit('/').next()?;
     BackupRel::new(name).map(|name| to.at(&name))
+}
+
+/// The most sync connections one pull may use at once.
+const MOST_LANES: usize = 4;
+
+/// The lanes `PB_SYNC_LANES` asks for: a number from 1 to [`MOST_LANES`], else 1.
+fn lanes_from(asked: Option<&str>) -> usize {
+    asked
+        .and_then(|a| a.trim().parse().ok())
+        .filter(|n| (1..=MOST_LANES).contains(n))
+        .unwrap_or(1)
 }
 
 /// What the log says of how a direct command ended.
@@ -854,5 +921,134 @@ pub(crate) mod tests {
         assert_eq!(fs::read(dir.path().join("2.jpg")).unwrap(), b"a");
         assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn several_lanes_bring_every_file_in_its_order_on_a_connection_each() {
+        let files: Vec<(String, Vec<u8>)> = (0..10)
+            .map(|i| (format!("/sdcard/D/{i}.jpg"), vec![i as u8; 1000 + i]))
+            .collect();
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let link = link(&fake).in_lanes(3);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.path().join(format!("{i}.jpg"))).unwrap(),
+                *bytes
+            );
+            let copy = landed[i].as_ref().unwrap();
+            assert_eq!(
+                copy.sum,
+                crate::backup::sha256(&dir.path().join(format!("{i}.jpg"))).unwrap()
+            );
+        }
+        assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn more_lanes_are_only_used_when_asked_for_and_at_most_four() {
+        assert_eq!(lanes_from(None), 1);
+        assert_eq!(lanes_from(Some("3")), 3);
+        assert_eq!(lanes_from(Some(" 4 ")), 4);
+        for wrong in ["0", "5", "many", ""] {
+            assert_eq!(lanes_from(Some(wrong)), 1, "{wrong}");
+        }
+    }
+
+    mod on_phone {
+        use super::*;
+        use crate::phone::{adb, run};
+
+        fn serial() -> String {
+            std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
+        }
+
+        fn mtime(path: &Path) -> u64 {
+            secs(fs::metadata(path).unwrap().modified().unwrap())
+        }
+
+        /// On a real phone or emulator, the direct way gives what adb.exe gives: shell output,
+        /// raw output, copies both ways with their times, the phone's state and the device
+        /// list, and hands nothing to adb.exe.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_direct_way_gives_what_adb_exe_gives() {
+            let serial = serial();
+            let link = Link::new();
+            let dir = tempfile::tempdir().unwrap();
+            let on_phone = "/sdcard/E2E-direct";
+            let exe = |args: &[&str]| {
+                let mut c = adb();
+                c.args(["-s", serial.as_str()]).args(args);
+                run(c)
+            };
+            exe(&["shell", &format!("rm -rf {on_phone}; mkdir -p {on_phone}")]);
+            // Empty, small, longer than one sync chunk, and a name with a space and an accent.
+            let names = ["empty.bin", "small.txt", "big.bin", "a b é.txt"];
+            let locals: Vec<PathBuf> = names
+                .iter()
+                .zip([0usize, 5, 300_000, 17])
+                .map(|(name, size)| {
+                    let at = dir.path().join(name);
+                    fs::write(&at, (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+                    at
+                })
+                .collect();
+
+            link.push(&serial, &locals, &format!("{on_phone}/"));
+
+            for (name, local) in names.iter().zip(&locals) {
+                let remote = format!("{on_phone}/{name}");
+                let direct = dir.path().join(format!("direct-{name}"));
+                let by_exe = dir.path().join(format!("exe-{name}"));
+                let landed = link.pull(&serial, &[remote.as_str()], &direct);
+                exe(&["pull", "-a", &remote, &by_exe.to_string_lossy()]);
+                assert_eq!(
+                    fs::read(&direct).unwrap(),
+                    fs::read(local).unwrap(),
+                    "{name}"
+                );
+                assert_eq!(
+                    fs::read(&direct).unwrap(),
+                    fs::read(&by_exe).unwrap(),
+                    "{name}"
+                );
+                assert_eq!(mtime(&direct), mtime(&by_exe), "{name}");
+                assert_eq!(mtime(&direct), mtime(local), "{name}");
+                let sum = crate::backup::sha256(local).unwrap();
+                assert_eq!(
+                    landed[0].as_ref().map(|l| l.sum.clone()),
+                    Some(sum),
+                    "{name}"
+                );
+            }
+            let list = format!("ls {on_phone}");
+            for line in [
+                "getprop ro.build.version.sdk",
+                "ls /e2e-not-there; echo out",
+                list.as_str(),
+            ] {
+                let direct = link.run(&serial, Line::Shell(line), TEXT);
+                assert_eq!(direct, exe(&["shell", line]), "{line}");
+            }
+            let cat = format!("cat '{on_phone}/big.bin'");
+            assert_eq!(
+                link.run(&serial, Line::Exec(&cat), COPY),
+                fs::read(&locals[2]).unwrap()
+            );
+            assert!(link.connected(&serial));
+            assert!(link.devices().unwrap().contains(&serial));
+            assert_eq!(link.took_over(), 0);
+            exe(&["shell", &format!("rm -rf {on_phone}")]);
+        }
     }
 }

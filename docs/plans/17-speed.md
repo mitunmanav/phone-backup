@@ -120,6 +120,13 @@ window thread).
 - On phones that offer it (Android 11 and later), try compressed transfers for files that
   are not already compressed; media stays uncompressed.
 
+Built so far: the direct way for the device list, state, shell, exec, pull and push, with
+adb.exe taking over any command that fails; pulled bytes hashed as written and flushed through
+the same handle; one sync connection per job. Several connections are behind `PB_SYNC_LANES`
+(1 to 4, off by default) until a phone run measures them (checklist step 109). Compressed
+transfers are left out: adb compresses with Brotli, LZ4 or Zstd, and none of them is in
+`Cargo.lock`, so they need a new dependency first.
+
 ### Phase 4: small files in one stream
 
 - Where the phone has `tar`, send folders of small files as one stream and split it on the

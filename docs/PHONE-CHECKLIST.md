@@ -452,3 +452,21 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      `adb shell am start -n org.phonebackup.companion/.MainActivity --ez sms_role true --es ask x`.
      Look for: no messages-app question, only the helper's plain screen. At the end of the
      restore the notice still closes by itself.
+106. [auto: `the_direct_way_gives_what_adb_exe_gives`] The direct way to the adb server (plan 17, phase 3), on an Android 6 and an Android 14
+     phone or emulator. Look for: files pushed and pulled the direct way match adb.exe's byte
+     for byte and keep their times, an empty file and one with a space and an accent in its
+     name included; shell lines print what `adb shell` prints, error lines left out the same
+     way; no command is handed to adb.exe.
+107. [manual] Direct way in a real backup: set `$env:PB_LOG = "1"`, start the app from that
+     window, back up the seeded phone over USB into an empty folder, then restore a folder of
+     it. Open `%TEMP%\phone-backup-adb.log`. Look for: almost every line names `adb-server`
+     (the direct way), and none says "adb.exe takes over" while the phone stays plugged in.
+     Note the files a second and MB a second of the backup against phase 0's numbers.
+108. [manual] Fallback in a real backup: during a backup over USB, run `adb kill-server` in a
+     terminal. Look for: the log says "adb.exe takes over" for the commands that failed, adb.exe
+     starts the server again, and the backup either goes on or ends as failed with no half
+     files and no file with wrong bytes (Verify passes on what it kept).
+109. [manual] Several connections at once (off unless asked): back up the same phone into three
+     empty folders, once with no `PB_SYNC_LANES`, once with `$env:PB_SYNC_LANES = "2"` and once
+     with `"4"`, each started from its own window. Look for: every backup passes Verify; note
+     each one's time. Plan 17 keeps more than one only if a phone is faster with it.
