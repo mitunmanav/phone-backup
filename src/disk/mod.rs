@@ -21,12 +21,13 @@ pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
 #[cfg(test)]
 pub(crate) use staging::{
-    After, Killable, Step as WriteStep, cut_here, cut_off, fail_at as fail_writes_at,
+    After, Killable, Step as WriteStep, count_walk, cut_here, cut_off, fail_at as fail_writes_at,
+    walks,
 };
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, is_staging,
-    remove_stale_staging, rename_patiently, reserve, staging_path, stale_staging_note,
-    write_streamed, write_whole,
+    remove_if_stale, remove_stale_staging, rename_patiently, reserve, staging_path,
+    stale_staging_note, write_streamed, write_whole,
 };
 pub use walk::{Found, Walk, walk};
 

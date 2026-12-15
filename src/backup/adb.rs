@@ -14,8 +14,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, fits, free_on, lock_backup, remove_stale_staging, safe_name,
-    stale_staging_note, write_whole,
+    BackupRel, BackupRoot, fits, free_on, lock_backup, safe_name, stale_staging_note, write_whole,
 };
 use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
@@ -409,7 +408,6 @@ pub fn adb_backup_run(
     let sums_before = sum_file.sums;
     // Left by a backup that crashed; only this app writes there.
     remove_stale_pulling(&root);
-    let stale = stale_staging_note(&remove_stale_staging(&root));
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
     let rec = Recorder::start(&root, "USB or Wi-Fi")
@@ -437,7 +435,9 @@ pub fn adb_backup_run(
     if held {
         tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
-    let disk = Disk::read(&root);
+    // The one walk of the backup also removes the copies other runs left half written.
+    let (disk, left) = Disk::read_and_clean(&root);
+    let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
 
@@ -1277,6 +1277,60 @@ mod tests {
     }
     use crate::backup::checksums::sha256;
     use crate::backup::pull::tests::{FakePhone, job};
+
+    /// A [`FakePhone`] that holds no ID file and keeps the one it is given.
+    struct Tagged(FakePhone);
+
+    impl Device for Tagged {
+        fn serial(&self) -> &str {
+            self.0.serial()
+        }
+        fn id(&self) -> String {
+            self.0.id()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn put_tag(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.0.shell(line)
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.0.shell_to_end(line)
+        }
+        fn pull(&self, remotes: &[&str], to: &Path) {
+            self.0.pull(remotes, to)
+        }
+        fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+            self.0.push(locals, to)
+        }
+        fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+            self.0.install(apks)
+        }
+        fn connected(&self) -> bool {
+            self.0.connected()
+        }
+    }
+
+    #[test]
+    fn a_backup_walks_its_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Tagged(FakePhone::new(&[]));
+        let pick = Pick {
+            files: false,
+            apps: false,
+            data: false,
+            ..Pick::default()
+        };
+        let walks = crate::disk::walks();
+
+        let done = adb_backup(&phone, "Pixel", dir.path(), pick, &|_| {});
+
+        assert!(done.is_ok(), "{:?}", done.err());
+        assert_eq!(crate::disk::walks() - walks, 1);
+    }
 
     #[test]
     fn a_stop_before_personal_data_asks_the_phone_nothing() {

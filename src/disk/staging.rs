@@ -61,35 +61,57 @@ const STAGING_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60
 /// process still running is left alone. Links are never followed, and other staging folders (a
 /// pull or an unpack under way) are left alone. Returns the files that could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
-    let me = std::process::id();
+    #[cfg(test)]
+    count_walk();
     let mut left = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let untouched = || {
-                entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
-            };
             // DirEntry::file_type does not follow links.
             match entry.file_type() {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
-                Ok(t)
-                    if t.is_file()
-                        && staged_by(&name).is_some_and(|pid| {
-                            pid != me && (!super::process_alive(pid) || untouched())
-                        })
-                        && fs::remove_file(entry.path()).is_err() =>
-                {
-                    left.push(entry.path());
-                }
+                Ok(t) if t.is_file() => left.extend(remove_if_stale(&entry, &name)),
                 _ => {}
             }
         }
     }
     left
+}
+
+/// For a file a walk found, `entry` named `name`: removes it when it is a copy another run left
+/// half written, as [`remove_stale_staging`] tells them. Returns its path when it is one and
+/// could not be removed. A walk that reads the folders anyway calls this instead of walking
+/// them all again.
+pub fn remove_if_stale(entry: &fs::DirEntry, name: &str) -> Option<PathBuf> {
+    let untouched = || {
+        entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
+    };
+    let stale = staged_by(name).is_some_and(|pid| {
+        pid != std::process::id() && (!super::process_alive(pid) || untouched())
+    });
+    (stale && fs::remove_file(entry.path()).is_err()).then(|| entry.path())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Walks of a whole backup folder made on this thread, for tests that count them.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a walk of a whole backup folder. Tests only.
+#[cfg(test)]
+pub(crate) fn count_walk() {
+    WALKS.set(WALKS.get() + 1);
+}
+
+/// Walks of a whole backup folder made on this thread so far. Tests only.
+#[cfg(test)]
+pub(crate) fn walks() -> usize {
+    WALKS.get()
 }
 
 /// The problem to report when [`remove_stale_staging`] could not remove `left`, if any.

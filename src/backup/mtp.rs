@@ -15,8 +15,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, remove_stale_staging,
-    safe_name, stale_staging_note,
+    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, safe_name,
+    stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
@@ -157,11 +157,12 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let damaged = sum_file.damage_note();
     let mut sums_damaged = damaged.is_some();
     let mut sums = sum_file.sums;
-    let stale = stale_staging_note(&remove_stale_staging(&root));
     let exact = keeps_phone_times(&root);
     let rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
-    let mut disk = Disk::read(&root);
+    // The one walk of the backup also removes the copies other runs left half written.
+    let (mut disk, left) = Disk::read_and_clean(&root);
+    let stale = stale_staging_note(&left);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
