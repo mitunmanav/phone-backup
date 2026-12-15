@@ -269,21 +269,28 @@ pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
     sha256_of(fs::File::open(path)?)
 }
 
+thread_local! {
+    /// The buffer each thread hashes through, made once for the thread instead of for every
+    /// file: most files in a backup are small, and making and zeroing it cost more than them.
+    /// 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
+    static HASH_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1 << 18]);
+}
+
 /// SHA-256 of what is left to read in `file`.
 fn sha256_of(mut file: fs::File) -> io::Result<[u8; 32]> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    // 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
-    let mut buf = vec![0; 1 << 18];
-    loop {
-        match file.read(&mut buf)? {
-            0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(
-                buf.get(..n)
-                    .ok_or_else(|| io::Error::other("read past the buffer"))?,
-            ),
+    HASH_BUF.with_borrow_mut(|buf| {
+        loop {
+            match file.read(buf)? {
+                0 => return Ok(hasher.finalize().into()),
+                n => hasher.update(
+                    buf.get(..n)
+                        .ok_or_else(|| io::Error::other("read past the buffer"))?,
+                ),
+            }
         }
-    }
+    })
 }
 
 /// Drops the sums of `fresh` files (just rewritten) and of files gone from the folder, then
@@ -888,6 +895,23 @@ mod tests {
     }
 
     fn quiet(_: Msg) {}
+
+    #[test]
+    fn a_small_file_hashed_after_a_big_one_has_its_own_sum() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+        // Past the buffer, so the second read leaves the first's bytes behind in it.
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &bytes).unwrap();
+        fs::write(&small, "abc").unwrap();
+
+        let big_sum = sha256_bytes(&big).unwrap();
+        let small_sum = sha256(&small).unwrap();
+
+        assert_eq!(big_sum, <[u8; 32]>::from(sha2::Sha256::digest(&bytes)));
+        assert_eq!(small_sum, ABC);
+    }
 
     #[test]
     fn writes_sums_in_sha256sum_format_without_the_report() {
