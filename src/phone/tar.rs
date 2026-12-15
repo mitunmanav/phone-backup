@@ -1,0 +1,542 @@
+//! Reading the tar stream a phone's `tar -cf -` sends, as it arrives, so a folder of small files
+//! comes in one stream instead of one request per file. The stream is only a way to carry the
+//! files: each one is written as a plain file, and no archive is ever kept.
+//!
+//! The format is the one Android's toybox `tar` writes, as its source shows
+//! (<https://android.googlesource.com/platform/external/toybox/+/refs/tags/android-14.0.0_r1/toys/posix/tar.c>,
+//! and `toys/pending/tar.c` at the android-6.0.0_r1 to android-13 tags):
+//! - 512-byte headers with the GNU magic `ustar ` and zero-padded octal size and time
+//!   (`strcpy(hdr.magic, "ustar ")`, `itoo`). The POSIX magic `ustar\0` with its name prefix is
+//!   read too.
+//! - A name longer than the 100 bytes of a header comes first in a `././@LongLink` entry of type
+//!   `L` (`write_longname`); a long link target in one of type `K`. Pax headers (`x`, `g`) are
+//!   written only with `--selinux`, which the app never asks for: they are refused.
+//! - The data, padded with zeros to a whole block; two blocks of zeros end the archive.
+//!
+//! The stream comes from the phone, which can send anything: every header is checked (its
+//! checksum, magic, numbers and type), a name that could climb out of a folder is refused, and a
+//! stream that breaks off or says what no tar says is an error. Which entries were asked for is
+//! for the caller to say; nothing here chooses where a file goes.
+
+// Numbers in this module come from a phone: arithmetic that could overflow and indexing that
+// could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+// Until the backup pull reads its small files through here.
+#![allow(dead_code)]
+
+use std::io::{self, ErrorKind, Read, Write};
+
+/// A tar block: every header and every piece of data is a whole number of them.
+pub(crate) const BLOCK: usize = 512;
+
+/// The longest name a `L` entry may give: Linux's `PATH_MAX`.
+const NAME_MOST: u64 = 4096;
+
+/// How much data is read at once.
+const CHUNK: usize = 64 * 1024;
+
+/// What an entry is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A plain file, whose bytes follow.
+    File,
+    /// A link, folder, device or pipe: no bytes follow.
+    Other,
+}
+
+/// One entry's header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Its name, as the phone's bytes.
+    pub(crate) name: Vec<u8>,
+    pub(crate) size: u64,
+    /// Seconds since 1970.
+    pub(crate) mtime: u64,
+    pub(crate) kind: Kind,
+}
+
+fn bad(why: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, why.into())
+}
+
+/// Reads a tar stream from `R` one entry at a time, never holding more than one block and one
+/// chunk of data.
+pub(crate) struct Reader<R> {
+    from: R,
+    /// Bytes of the current entry's data not read yet, and the zeros padding it after them.
+    left: u64,
+    pad: u64,
+    /// Set once the two blocks of zeros came: the archive is over.
+    ended: bool,
+}
+
+impl<R: Read> Reader<R> {
+    pub(crate) fn new(from: R) -> Self {
+        Reader {
+            from,
+            left: 0,
+            pad: 0,
+            ended: false,
+        }
+    }
+
+    /// The next entry, or None once the archive ended as it should. What was not read of the
+    /// entry before is read past first. Err on a stream that is cut short or is not tar.
+    pub(crate) fn next_entry(&mut self) -> io::Result<Option<Entry>> {
+        if self.left > 0 || self.pad > 0 {
+            self.read_data(&mut io::sink())?;
+        }
+        if self.ended {
+            return Ok(None);
+        }
+        // The name a `L` entry gave the entry after it.
+        let mut long: Option<Vec<u8>> = None;
+        loop {
+            let block = self.block()?;
+            if block.iter().all(|&b| b == 0) {
+                if long.is_some() {
+                    return Err(bad("the archive ended after a long name"));
+                }
+                if self.block()?.iter().any(|&b| b != 0) {
+                    return Err(bad("an empty block in the middle of the archive"));
+                }
+                self.ended = true;
+                return Ok(None);
+            }
+            let head = Header::parse(&block)?;
+            match head.kind {
+                b'L' | b'K' => {
+                    if head.name != b"././@LongLink" {
+                        return Err(bad("a long name entry with a wrong name"));
+                    }
+                    if head.size > NAME_MOST {
+                        return Err(bad("a long name longer than any path"));
+                    }
+                    let mut name = Vec::new();
+                    self.start_data(head.size)?;
+                    self.read_data(&mut name)?;
+                    // A link target's long name is of no use here: links are not copied.
+                    if head.kind == b'L' {
+                        if long.is_some() {
+                            return Err(bad("two long names for one entry"));
+                        }
+                        while name.last() == Some(&0) {
+                            name.pop();
+                        }
+                        long = Some(name);
+                    }
+                }
+                b'x' | b'g' => return Err(bad("pax headers are not read")),
+                b'0' | 0 | b'7' => {
+                    self.start_data(head.size)?;
+                    return Ok(Some(Entry {
+                        name: long.unwrap_or(head.name),
+                        size: head.size,
+                        mtime: head.mtime,
+                        kind: Kind::File,
+                    }));
+                }
+                b'1'..=b'6' => {
+                    // No bytes follow these; a size would put every later header out of place.
+                    if head.size != 0 {
+                        return Err(bad("a link or folder with a size"));
+                    }
+                    return Ok(Some(Entry {
+                        name: long.unwrap_or(head.name),
+                        size: 0,
+                        mtime: head.mtime,
+                        kind: Kind::Other,
+                    }));
+                }
+                other => return Err(bad(format!("an unknown entry type {other}"))),
+            }
+        }
+    }
+
+    fn start_data(&mut self, size: u64) -> io::Result<()> {
+        let block = BLOCK as u64;
+        self.left = size;
+        self.pad = size
+            .checked_next_multiple_of(block)
+            .and_then(|whole| whole.checked_sub(size))
+            .ok_or_else(|| bad("a size too big for any file"))?;
+        Ok(())
+    }
+
+    /// Copies the rest of the current entry's data to `out`, then reads past its padding. True
+    /// when its first block, padding included, looks like a header or is all zeros: what a tar
+    /// that wrote a header for a file it then could not read sends next (the tar of Android 9
+    /// and older writes the header before it opens the file). Such a file is not to be trusted.
+    pub(crate) fn read_data(&mut self, out: &mut dyn Write) -> io::Result<bool> {
+        let mut first = [0u8; BLOCK];
+        let mut have = 0usize;
+        let had_data = self.left > 0;
+        let mut buf = vec![0u8; CHUNK];
+        while self.left > 0 || self.pad > 0 {
+            let from_data = self.left > 0;
+            let want = if from_data { self.left } else { self.pad };
+            let n = usize::try_from(want).map_or(CHUNK, |w| w.min(CHUNK));
+            let part = buf.get_mut(..n).ok_or_else(|| bad("wrong length"))?;
+            self.from.read_exact(part).map_err(cut)?;
+            if from_data {
+                out.write_all(part)?;
+                self.left = self.left.saturating_sub(n as u64);
+            } else {
+                self.pad = self.pad.saturating_sub(n as u64);
+            }
+            if let (Some(slot), Some(came)) = (
+                first.get_mut(have..),
+                part.get(..BLOCK.saturating_sub(have).min(n)),
+            ) && let Some(slot) = slot.get_mut(..came.len())
+            {
+                slot.copy_from_slice(came);
+                have = have.saturating_add(came.len());
+            }
+        }
+        Ok(had_data && (first.iter().all(|&b| b == 0) || Header::parse(&first).is_ok()))
+    }
+
+    fn block(&mut self) -> io::Result<[u8; BLOCK]> {
+        let mut block = [0u8; BLOCK];
+        self.from.read_exact(&mut block).map_err(cut)?;
+        Ok(block)
+    }
+}
+
+/// A stream that ends early is cut short, whatever else the error says.
+fn cut(e: io::Error) -> io::Error {
+    match e.kind() {
+        ErrorKind::UnexpectedEof => bad("the stream was cut short"),
+        _ => e,
+    }
+}
+
+/// What a header says.
+struct Header {
+    name: Vec<u8>,
+    size: u64,
+    mtime: u64,
+    kind: u8,
+}
+
+impl Header {
+    fn parse(block: &[u8; BLOCK]) -> io::Result<Header> {
+        let field = |at: usize, len: usize| {
+            block
+                .get(at..at.saturating_add(len))
+                .ok_or_else(|| bad("wrong length"))
+        };
+        let said = octal(field(148, 8)?).ok_or_else(|| bad("a header without a checksum"))?;
+        // The sum of every byte with the checksum's own field as spaces; old tars added the
+        // bytes as signed, so either sum is right.
+        let (mut unsigned, mut signed) = (0u64, 0i64);
+        for (i, &b) in block.iter().enumerate() {
+            let b = if (148..156).contains(&i) { b' ' } else { b };
+            unsigned = unsigned.saturating_add(b.into());
+            signed = signed.saturating_add((b as i8).into());
+        }
+        if said != unsigned && i64::try_from(said).ok() != Some(signed) {
+            return Err(bad("a header whose checksum is wrong"));
+        }
+        let magic = field(257, 6)?;
+        let posix = magic == b"ustar\0";
+        if !posix && magic != b"ustar " {
+            return Err(bad("a header that is not ustar"));
+        }
+        let mut name = until_nul(field(0, 100)?).to_vec();
+        // Only POSIX ustar has the name prefix; GNU keeps other things there.
+        let prefix = until_nul(field(345, 155)?);
+        if posix && !prefix.is_empty() {
+            let mut whole = prefix.to_vec();
+            whole.push(b'/');
+            whole.append(&mut name);
+            name = whole;
+        }
+        Ok(Header {
+            name,
+            size: octal(field(124, 12)?).ok_or_else(|| bad("a header with a wrong size"))?,
+            mtime: octal(field(136, 12)?).ok_or_else(|| bad("a header with a wrong time"))?,
+            kind: *block.get(156).ok_or_else(|| bad("wrong length"))?,
+        })
+    }
+}
+
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    bytes.get(..end).unwrap_or_default()
+}
+
+/// An octal number as tar writes it: spaces before it allowed, then at least one digit, then
+/// only spaces and zero bytes. None for anything else, including the base-256 form of numbers
+/// too big for octal, which no small file needs.
+fn octal(field: &[u8]) -> Option<u64> {
+    let start = field.iter().position(|&b| b != b' ')?;
+    let digits = field.get(start..)?;
+    let end = digits
+        .iter()
+        .position(|&b| !(b'0'..=b'7').contains(&b))
+        .unwrap_or(digits.len());
+    let (number, rest) = digits.split_at_checked(end)?;
+    if number.is_empty() || rest.iter().any(|&b| b != b' ' && b != 0) {
+        return None;
+    }
+    number.iter().try_fold(0u64, |n, &d| {
+        n.checked_mul(8)?
+            .checked_add(u64::from(d.checked_sub(b'0')?))
+    })
+}
+
+/// True when `name` stays inside the folder it is read into: not empty, not starting at the top
+/// of a drive (`/`, `C:`), with no `\`, no `..` and no empty part.
+pub(crate) fn safe_name(name: &[u8]) -> bool {
+    let mut parts = name.split(|&b| b == b'/');
+    let first_ok = parts
+        .clone()
+        .next()
+        .is_some_and(|first| !first.contains(&b':'));
+    !name.is_empty()
+        && first_ok
+        && !name.contains(&b'\\')
+        && !name.contains(&0)
+        && parts.all(|part| !part.is_empty() && part != b"..")
+}
+
+/// For the fuzz targets in fuzz/: reads any bytes as a phone's tar stream, to its end.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_tar(bytes: &[u8]) {
+    let mut reader = Reader::new(bytes);
+    while let Ok(Some(entry)) = reader.next_entry() {
+        let _ = safe_name(&entry.name);
+        if reader.read_data(&mut io::sink()).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod write {
+    //! A tar stream as a phone's toybox writes one, for tests.
+
+    use super::BLOCK;
+
+    /// A header for `name`, of type `kind`, `size` bytes and the time `mtime`.
+    pub(crate) fn header(name: &[u8], kind: u8, size: u64, mtime: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        if name.len() > 100 {
+            let mut long = name.to_vec();
+            long.push(0);
+            out.extend(header(b"././@LongLink", b'L', long.len() as u64, 0));
+            out.extend(padded(&long));
+        }
+        let mut h = [0u8; BLOCK];
+        let short = &name[..name.len().min(100)];
+        h[..short.len()].copy_from_slice(short);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(format!("{mtime:011o}\0").as_bytes());
+        h[156] = kind;
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend(h);
+        out
+    }
+
+    /// `bytes` padded with zeros to a whole block.
+    pub(crate) fn padded(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out.resize(bytes.len().next_multiple_of(BLOCK), 0);
+        out
+    }
+
+    /// A plain file's entry.
+    pub(crate) fn file(name: &str, bytes: &[u8], mtime: u64) -> Vec<u8> {
+        let mut out = header(name.as_bytes(), b'0', bytes.len() as u64, mtime);
+        out.extend(padded(bytes));
+        out
+    }
+
+    /// The two blocks of zeros that end an archive.
+    pub(crate) fn end() -> Vec<u8> {
+        vec![0; 2 * BLOCK]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write::*;
+    use super::*;
+
+    fn all(bytes: &[u8]) -> io::Result<Vec<(Entry, Vec<u8>, bool)>> {
+        let mut reader = Reader::new(bytes);
+        let mut out = Vec::new();
+        while let Some(entry) = reader.next_entry()? {
+            let mut data = Vec::new();
+            let odd = reader.read_data(&mut data)?;
+            out.push((entry, data, odd));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn files_come_with_their_names_sizes_times_and_bytes() {
+        let long = format!("{}/é\nnew line.txt", "d".repeat(120));
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut tar = file("a.txt", b"hello", 1_700_000_000);
+        tar.extend(file(&long, b"x", 5));
+        tar.extend(file("empty", b"", 6));
+        tar.extend(file("big.bin", &big, 7));
+        tar.extend(end());
+
+        let got = all(&tar).unwrap();
+
+        let names: Vec<_> = got.iter().map(|(e, ..)| e.name.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                b"a.txt".to_vec(),
+                long.into_bytes(),
+                b"empty".to_vec(),
+                b"big.bin".to_vec()
+            ]
+        );
+        assert_eq!((got[0].0.size, got[0].0.mtime), (5, 1_700_000_000));
+        assert_eq!(got[0].1, b"hello");
+        assert_eq!(got[3].1, big);
+        assert!(got.iter().all(|(e, _, odd)| e.kind == Kind::File && !odd));
+    }
+
+    #[test]
+    fn the_posix_name_prefix_is_read() {
+        let mut h = header(b"name.txt", b'0', 0, 1);
+        h[257..265].copy_from_slice(b"ustar\x0000");
+        h[345..351].copy_from_slice(b"folder");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h.extend(end());
+
+        assert_eq!(all(&h).unwrap()[0].0.name, b"folder/name.txt");
+    }
+
+    #[test]
+    fn a_stream_cut_anywhere_is_an_error() {
+        let mut tar = file("a.txt", &[1; 700], 1);
+        tar.extend(file("b.txt", b"b", 1));
+        tar.extend(end());
+
+        for len in 0..tar.len() {
+            assert!(all(&tar[..len]).is_err(), "cut at {len}");
+        }
+        assert!(all(&tar).is_ok());
+    }
+
+    #[test]
+    fn a_header_that_is_not_right_is_an_error() {
+        let good = file("a.txt", b"abc", 1);
+        let mut wrong_sum = good.clone();
+        wrong_sum[0] = b'b';
+        let mut not_ustar = good.clone();
+        not_ustar[257] = b'x';
+        let mut pax = header(b"a.txt", b'x', 3, 1);
+        pax.extend(padded(b"abc"));
+        let mut letters = good.clone();
+        letters[124..136].copy_from_slice(b"00000000009\0");
+        let unknown = header(b"a.txt", b'Z', 0, 1);
+        let link_with_size = header(b"a.txt", b'2', 3, 1);
+        let mut one_empty = vec![0; BLOCK];
+        one_empty.extend(good.clone());
+
+        for (what, mut tar) in [
+            ("checksum", wrong_sum),
+            ("magic", not_ustar),
+            ("pax", pax),
+            ("size", letters),
+            ("type", unknown),
+            ("link size", link_with_size),
+            ("one empty block", one_empty),
+        ] {
+            tar.extend(end());
+            let e = all(&tar).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_header_with_no_data_after_it_is_seen() {
+        // The tar of Android 9 and older writes a header, then finds it cannot read the file and
+        // goes on to the next one: the next header comes where the data should.
+        for next in [file("b.txt", b"bbb", 1), end()] {
+            let mut tar = header(b"a.txt", b'0', 3, 1);
+            tar.extend(next.clone());
+            tar.extend(end());
+
+            let mut reader = Reader::new(&tar[..]);
+            reader.next_entry().unwrap();
+            let odd = reader.read_data(&mut io::sink()).unwrap();
+
+            assert!(odd);
+        }
+    }
+
+    #[test]
+    fn links_and_folders_have_no_data() {
+        let mut tar = header(b"link", b'2', 0, 1);
+        tar.extend(header(b"dir/", b'5', 0, 1));
+        tar.extend(file("a", b"a", 1));
+        tar.extend(end());
+
+        let got = all(&tar).unwrap();
+
+        let kinds: Vec<_> = got.iter().map(|(e, ..)| e.kind).collect();
+        assert_eq!(kinds, [Kind::Other, Kind::Other, Kind::File]);
+    }
+
+    #[test]
+    fn names_that_climb_out_are_not_safe() {
+        for name in [
+            &b""[..],
+            b"/etc/passwd",
+            b"../a",
+            b"a/../../b",
+            b"a/..",
+            b"C:/a",
+            b"C:a",
+            b"a\\b",
+            b"a//b",
+            b"a\0b",
+        ] {
+            assert!(!safe_name(name), "{}", String::from_utf8_lossy(name));
+        }
+        for name in [
+            &b"a.txt"[..],
+            b"a/b c.jpg",
+            "é\n.txt".as_bytes(),
+            b"..a",
+            b"a/b:c",
+        ] {
+            assert!(safe_name(name), "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn octal_numbers_are_read_as_tar_writes_them() {
+        assert_eq!(octal(b"00000000017\0"), Some(15));
+        assert_eq!(octal(b"     17 \0\0\0\0"), Some(15));
+        assert_eq!(octal(b"\0\0\0\0"), None);
+        assert_eq!(octal(b"0018"), None);
+        assert_eq!(octal(b"17 1"), None);
+        assert_eq!(octal(&[0x80, 0, 0, 0, 0, 0, 0, 1]), None);
+        assert_eq!(octal(b"7777777777777777777777777"), None);
+    }
+}

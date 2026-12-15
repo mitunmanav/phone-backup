@@ -9,6 +9,7 @@ mod devices;
 pub(crate) mod helper;
 pub(crate) mod link;
 mod setup;
+pub(crate) mod tar;
 mod wifi;
 pub(crate) mod wire;
 
@@ -34,6 +35,9 @@ pub use devices::{TWO_MTP, detect};
 pub use helper::fuzz_helper;
 pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice, SMS_APP};
 pub use setup::{check_update, explorer, get_adb, windows_tool};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use tar::fuzz_tar;
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 
 /// What kind of device an ADB device is: TVs and watches also have USB debugging.
