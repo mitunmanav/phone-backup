@@ -2595,4 +2595,176 @@ mod tests {
 
         assert!(steps > 15, "only {steps} steps were cut");
     }
+
+    /// Timing runs: `cargo speed`. Each runs alone in a process of its own, so the peak memory
+    /// it prints is its own.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        const ALONE: &str = "PB_SPEED_ALONE";
+
+        /// True in a process that runs the test `name` alone. Elsewhere starts that process,
+        /// prints what it printed from `tag` on, and returns false.
+        fn alone(name: &str, tag: &str) -> bool {
+            if std::env::var_os(ALONE).is_some() {
+                return true;
+            }
+            let module = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&format!("{module}::{name}"), "--exact", "--ignored"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{said}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // The test's line follows the test runner's own "test <name> ... " on the same line.
+            let tag = format!("{tag}: ");
+            for line in said.lines().filter_map(|l| l.find(&tag).map(|i| &l[i..])) {
+                println!("{line}");
+            }
+            false
+        }
+
+        /// The most memory this process has held so far.
+        #[cfg(windows)]
+        fn peak_memory() -> String {
+            #[repr(C)]
+            #[derive(Default)]
+            struct Counters {
+                size: u32,
+                faults: u32,
+                peak_working_set: usize,
+                working_set: usize,
+                pools: [usize; 4],
+                private: usize,
+                peak_private: usize,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn K32GetProcessMemoryInfo(
+                    process: *mut std::ffi::c_void,
+                    counters: *mut Counters,
+                    size: u32,
+                ) -> i32;
+            }
+            let size = size_of::<Counters>() as u32;
+            let mut c = Counters {
+                size,
+                ..Counters::default()
+            };
+            // SAFETY: `c` is a PROCESS_MEMORY_COUNTERS of the size given, and the handle is the
+            // one Windows gives for this process.
+            let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) };
+            assert_ne!(ok, 0);
+            format!(
+                "peak memory {} MB working set, {} MB private",
+                c.peak_working_set >> 20,
+                c.peak_private >> 20
+            )
+        }
+
+        #[cfg(not(windows))]
+        fn peak_memory() -> String {
+            let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let peak = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+            format!("peak memory {}", peak.unwrap_or("not known").trim())
+        }
+
+        /// `n` new files of a run, from file number `from`.
+        fn added(from: usize, n: usize) -> Vec<(BackupRel, u64)> {
+            (from..from + n)
+                .map(|i| {
+                    let path = format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+                    (BackupRel::new(&path).unwrap(), 3_000_000)
+                })
+                .collect()
+        }
+
+        /// Writes the record of run `name` (number `seq`) that added `files`.
+        fn put_run(root: &Path, name: &str, seq: u64, files: Vec<(BackupRel, u64)>) {
+            let run = Run {
+                name: name.into(),
+                when: seq as i64,
+                seq,
+                how: "USB or Wi-Fi".into(),
+                added: files,
+                finished: true,
+                ..Run::default()
+            };
+            let dir = root.join(HISTORY).join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(RUN), run.to_json()).unwrap();
+        }
+
+        /// The version record of a run of 200,000 files: read, saved and read again, as a
+        /// backup does at its start and end.
+        #[test]
+        #[ignore = "timing run"]
+        fn run_json_of_200_000_files_is_read_saved_and_read() {
+            if !alone(
+                "run_json_of_200_000_files_is_read_saved_and_read",
+                "runjson",
+            ) {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let rec = Recorder::named(root, "r1", 1);
+            put_run(root, "r1", 1, added(0, 200_000));
+            let run_dir = root.join(HISTORY).join("r1");
+
+            let started = Instant::now();
+            let run = read_record("r1".into(), &run_dir);
+            rec.save(&run).unwrap();
+            let again = read_record("r1".into(), &run_dir);
+            let took = started.elapsed();
+
+            assert_eq!(again.added.len(), 200_000);
+            println!(
+                "runjson: 200,000 files read, saved and read in {took:?}; {}",
+                peak_memory()
+            );
+        }
+
+        /// The versions of a backup with 20, the first of 200,000 files and each later one of
+        /// 1,000, read as the Restore tab lists them.
+        #[test]
+        #[ignore = "timing run"]
+        fn runs_of_20_versions_are_read() {
+            if !alone("runs_of_20_versions_are_read", "runs") {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            put_run(root, "r01", 1, added(0, 200_000));
+            for n in 2..=20 {
+                put_run(
+                    root,
+                    &format!("r{n:02}"),
+                    n,
+                    added(200_000 + n as usize * 1000, 1000),
+                );
+            }
+
+            let started = Instant::now();
+            let listed = runs(root);
+            let took = started.elapsed();
+            let started = Instant::now();
+            let counted = versions(root);
+            let counting = started.elapsed();
+
+            assert_eq!((listed.len(), counted), (20, 20));
+            println!(
+                "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
+                peak_memory()
+            );
+        }
+    }
 }

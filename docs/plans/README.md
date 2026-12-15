@@ -43,6 +43,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
 | 14 | [Trust and install](14-trust-and-install.md) | none | Medium |
 | 15 | [Accessibility and languages](15-accessibility-and-languages.md) | none | Medium |
 | 16 | [Mac and Linux](16-mac-and-linux.md) | 14 for signing | Large |
+| 17 | [Speed](17-speed.md) | none | Large |
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 

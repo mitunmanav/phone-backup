@@ -1461,4 +1461,102 @@ mod tests {
             );
         }
     }
+
+    /// Timing runs: `cargo speed`. Each prints its numbers.
+    mod speed {
+        use super::*;
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        fn median(mut took: Vec<Duration>) -> Duration {
+            took.sort();
+            took[took.len() / 2]
+        }
+
+        /// SHA-256 of a 1 GiB file just written, so read from the cache: one thread.
+        #[test]
+        #[ignore = "timing run"]
+        fn sha_of_a_1_gib_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("big.bin");
+            let block: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+            let mut file = fs::File::create(&path).unwrap();
+            for _ in 0..1024 {
+                file.write_all(&block).unwrap();
+            }
+            drop(file);
+
+            let started = Instant::now();
+            sha256(&path).unwrap();
+            let took = started.elapsed();
+
+            println!(
+                "sha: 1 GiB in {took:?}, {:.0} MiB/s",
+                1024.0 / took.as_secs_f64()
+            );
+        }
+
+        /// A checksum file of 200,000 lines, as a big backup has: saved, then read.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_of_200_000_files_are_saved_and_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| {
+                    let path = format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+                    (BackupRel::new(&path).unwrap(), format!("{i:064x}"))
+                })
+                .collect();
+            let (mut saved, mut read) = (Vec::new(), Vec::new());
+
+            for _ in 0..5 {
+                let started = Instant::now();
+                write_sums(dir.path(), &sums).unwrap();
+                saved.push(started.elapsed());
+                let started = Instant::now();
+                assert_eq!(load_sums(dir.path()).unwrap().len(), sums.len());
+                read.push(started.elapsed());
+            }
+
+            println!(
+                "sums: 200,000 lines: write_sums {:?}, load_sums {:?} (medians of 5)",
+                median(saved),
+                median(read)
+            );
+        }
+
+        /// Verify of a backup of 50,000 small files, after the backup hashed them. The files
+        /// are new, so Defender looks at each the first time it is read: that is the hashing.
+        #[test]
+        #[ignore = "timing run"]
+        fn verify_of_50_000_small_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let files: Vec<PathBuf> = (0..50_000)
+                .map(|i| root.join(format!("files/DCIM/{:02}/IMG_{i:05}.jpg", i / 1000)))
+                .collect();
+            for (i, file) in files.iter().enumerate() {
+                if i % 1000 == 0 {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                }
+                fs::write(file, format!("photo {i}")).unwrap();
+            }
+
+            let started = Instant::now();
+            update_sums(root, &files, &files, &|_| {}).unwrap();
+            let hashed = started.elapsed();
+            let mut checked = Vec::new();
+            for _ in 0..3 {
+                let started = Instant::now();
+                let said = verify(root, &|_| {});
+                checked.push(started.elapsed());
+                assert!(said.is_ok(), "{said:?}");
+            }
+
+            println!(
+                "verify: 50,000 small files: hashed new files {hashed:?}; verify {:?}, then {:?} and {:?}",
+                checked[0], checked[1], checked[2]
+            );
+        }
+    }
 }

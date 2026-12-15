@@ -151,4 +151,35 @@ mod tests {
         assert!(walk.files.is_empty());
         assert_eq!(walk.links.len(), 2);
     }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A walk of 50,000 files in 50 folders, as the start of a backup makes.
+        #[test]
+        #[ignore = "timing run"]
+        fn walk_of_50_000_files() {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..50_000 {
+                let sub = dir.path().join(format!("{:02}", i / 1000));
+                if i % 1000 == 0 {
+                    fs::create_dir_all(&sub).unwrap();
+                }
+                fs::write(sub.join(format!("IMG_{i:05}.jpg")), "x").unwrap();
+            }
+
+            let mut took: Vec<_> = (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert_eq!(walk(dir.path(), |_| false).files.len(), 50_000);
+                    started.elapsed()
+                })
+                .collect();
+
+            took.sort();
+            println!("walk: 50,000 files in {:?} (median of 5)", took[2]);
+        }
+    }
 }

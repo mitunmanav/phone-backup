@@ -21,7 +21,7 @@ cargo quick     # unit tests inside src/: seconds, after every change
 cargo medium    # quick + scenario tests in tests/it/ with a fake phone and the layout check: before every commit
 cargo full      # everything but phone and timing tests, every failure listed: before a release
 cargo phone     # the tests that need a phone or emulator you can wipe; set PB_E2E_SERIAL first
-cargo speed     # timing runs, best with --release
+cargo speed     # timing runs, in a release build
 ```
 
 What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECKLIST.md). To add or remove a feature, follow [docs/ADDING-A-FEATURE.md](docs/ADDING-A-FEATURE.md); `templates/feature/` holds a copy-ready skeleton.

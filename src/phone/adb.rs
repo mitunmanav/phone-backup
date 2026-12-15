@@ -1095,4 +1095,58 @@ mod tests {
         plain.args(["-s", "R5CT", "shell", "getprop ro.build.version.sdk"]);
         assert!(for_log(&plain).contains("getprop ro.build.version.sdk"));
     }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+
+        /// `args` as a command.
+        fn command(args: &[&str]) -> Command {
+            let mut c = Command::new(args[0]);
+            c.args(&args[1..]);
+            c
+        }
+
+        /// The middle time of `times` runs of `job`, in milliseconds.
+        fn median_ms(times: usize, job: impl Fn()) -> f64 {
+            let mut took: Vec<f64> = (0..times)
+                .map(|_| {
+                    let started = Instant::now();
+                    job();
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            took[times / 2]
+        }
+
+        /// How much later than `Command::output` the app's runners notice a command has ended:
+        /// on a quick command, run 30 times, and on one of about a second, run 5 times.
+        #[test]
+        #[ignore = "timing run"]
+        fn the_command_runners_wait_against_output() {
+            let (quick, second): (&[&str], &[&str]) = if cfg!(windows) {
+                (&["cmd", "/c", "exit"], &["ping", "-n", "2", "127.0.0.1"])
+            } else {
+                (&["true"], &["sleep", "1"])
+            };
+            for (what, args, times) in [("quick", quick, 30), ("1 s", second, 5)] {
+                let plain = median_ms(times, || {
+                    command(args).output().unwrap();
+                });
+                let ran = median_ms(times, || {
+                    run(command(args));
+                });
+                let log = median_ms(times, || {
+                    logged(&mut command(args)).unwrap();
+                });
+
+                println!(
+                    "poll: {what} command (median of {times}): output {plain:.1} ms; run {ran:.1} ms ({:+.1}); logged {log:.1} ms ({:+.1})",
+                    ran - plain,
+                    log - plain
+                );
+            }
+        }
+    }
 }

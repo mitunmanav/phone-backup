@@ -839,4 +839,32 @@ mod tests {
         assert!(free_space(dir.path()).is_some_and(|f| f > 0));
         assert!(free_on(&dir.path().join("not/made/yet")).is_some_and(|f| f > 0));
     }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// The link check Verify makes twice for each file, on a file four folders down.
+        #[test]
+        #[ignore = "timing run"]
+        fn no_link_below_per_call() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("files/DCIM/Camera/2026/IMG_0001.jpg");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            let calls = 20_000;
+
+            let started = Instant::now();
+            for _ in 0..calls {
+                assert!(no_link_below(dir.path(), &path));
+            }
+            let took = started.elapsed();
+
+            println!(
+                "links: no_link_below {:.1} µs per call ({calls} calls)",
+                took.as_secs_f64() * 1e6 / f64::from(calls)
+            );
+        }
+    }
 }

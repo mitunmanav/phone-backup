@@ -9,7 +9,7 @@ defined in `.cargo/config.toml`.
 | `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone; about 40 seconds on a Windows PC after a change | before every commit |
 | `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::` and `speed::` | internet for the `online` tests | before a release |
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand; Release runs them on emulators too and publishes nothing if one fails |
-| `cargo speed` | timing runs, printed | best with `--release` | when a change may be slow |
+| `cargo speed` | only the `speed::` timing runs, in a release build, one at a time so they do not slow each other; each prints its numbers | a quiet computer | when a change may be slow |
 
 GitHub runs `cargo phone` too, on every push to any branch, every Monday and by hand: the
 "Phone tests" workflow (`.github/workflows/phone.yml`) on Android emulators with API 34 and
@@ -38,6 +38,51 @@ PB_E2E_SERIAL=emulator-5554 cargo test -- --ignored --exact backup::adb::tests::
 ```
 
 Add `--nocapture` after `--` to see what the test prints.
+
+One timing run (`cargo speed` itself runs them all):
+
+```sh
+cargo test --release --lib -- --ignored --nocapture disk::staging::tests::speed::
+```
+
+## Timing runs
+
+`cargo speed` runs every `mod speed` test. Each prints a line that starts with its short name,
+which `docs/plans/17-speed.md` uses in its Targets table:
+
+| Name | What | In |
+|---|---|---|
+| `sha` | SHA-256 of a 1 GiB file, one thread | `src/backup/checksums.rs` |
+| `sums` | `write_sums` and `load_sums` with 200,000 lines | `src/backup/checksums.rs` |
+| `verify` | hashing 50,000 new small files, then Verify of them | `src/backup/checksums.rs` |
+| `runjson` | a `run.json` of 200,000 files read, saved and read; peak memory | `src/library/history.rs` |
+| `runs` | `runs` and `versions` over 20 versions; peak memory | `src/library/history.rs` |
+| `walk` | `disk::walk` of 50,000 files | `src/disk/walk.rs` |
+| `links` | `no_link_below`, per call | `src/disk/mod.rs` |
+| `small` | 4 KiB files written safely (`write_whole`) and plainly | `src/disk/staging.rs` |
+| `psync` | flushing fresh 4 KiB files on 1, 4, 8 and 16 threads | `src/disk/staging.rs` |
+| `poll` | the wait the adb command runners add over `Command::output` | `src/phone/adb.rs` |
+
+Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
+Run it three times and take the middle number. `runjson` and `runs` start a process of their
+own, so the peak memory they print is theirs alone.
+
+### Timing the window
+
+`measure-window.ps1` starts the window program, samples it from Windows' own performance
+counters, then stops that one process by its ID. It runs four cases three times each and prints
+the middle numbers: the release build idle with the default graphics engine and with OpenGL
+(`WGPU_BACKEND=gl`), and the debug build showing a backup running (`PB_FIXTURE="many busy"`),
+on screen and minimized. Close the app first, and build both programs:
+
+```powershell
+cargo build --release
+cargo build
+powershell -ExecutionPolicy Bypass -File measure-window.ps1
+```
+
+It takes about ten minutes. Leave the computer alone meanwhile, or the numbers include what
+else ran.
 
 ## Where each kind of test goes
 

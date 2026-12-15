@@ -847,4 +847,72 @@ mod tests {
         let second = Staged::new(&dest).unwrap();
         assert_ne!(first.path(), second.path());
     }
+
+    /// Timing runs: `cargo speed`. Each set of files goes in a fresh folder.
+    mod speed {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        const FILES: usize = 2_000;
+
+        fn ms_per_file(took: Duration) -> f64 {
+            took.as_secs_f64() * 1000.0 / FILES as f64
+        }
+
+        /// Saving 4 KiB files the safe way (written beside, flushed, renamed) against a plain
+        /// write.
+        #[test]
+        #[ignore = "timing run"]
+        fn small_files_written_safely_and_plainly() {
+            let (safe, plain) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let block = [7u8; 4096];
+
+            let started = Instant::now();
+            for i in 0..FILES {
+                write_whole(&safe.path().join(format!("{i}.jpg")), &block).unwrap();
+            }
+            let safely = started.elapsed();
+            let started = Instant::now();
+            for i in 0..FILES {
+                fs::write(plain.path().join(format!("{i}.jpg")), block).unwrap();
+            }
+            let plainly = started.elapsed();
+
+            println!(
+                "small: 4 KiB files: write_whole {:.2} ms, fs::write {:.2} ms per file ({FILES} each)",
+                ms_per_file(safely),
+                ms_per_file(plainly)
+            );
+        }
+
+        /// Flushing fresh 4 KiB files to the drive, shared out over 1, 4, 8 and 16 threads.
+        /// The files are written first; only the flushes are timed.
+        #[test]
+        #[ignore = "timing run"]
+        fn fresh_files_flushed_on_threads() {
+            for threads in [1, 4, 8, 16] {
+                let dir = tempfile::tempdir().unwrap();
+                let files: Vec<File> = (0..FILES)
+                    .map(|i| {
+                        let mut file = File::create(dir.path().join(format!("{i}.jpg"))).unwrap();
+                        file.write_all(&[7u8; 4096]).unwrap();
+                        file
+                    })
+                    .collect();
+
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    for part in files.chunks(FILES.div_ceil(threads)) {
+                        s.spawn(move || part.iter().for_each(|f| f.sync_all().unwrap()));
+                    }
+                });
+                let took = started.elapsed();
+
+                println!(
+                    "psync: {threads:>2} threads: {:.3} ms per file ({FILES} files)",
+                    ms_per_file(took)
+                );
+            }
+        }
+    }
 }

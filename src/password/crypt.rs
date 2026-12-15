@@ -1100,7 +1100,7 @@ mod tests {
     mod speed {
         use super::*;
 
-        /// How fast files are sealed and opened. Run with `cargo speed --release`.
+        /// How fast files are sealed and opened. Run with `cargo speed`.
         #[test]
         #[ignore = "timing run"]
         fn seals_and_opens_256_mb() {
