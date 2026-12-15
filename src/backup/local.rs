@@ -26,9 +26,18 @@ pub(crate) fn pulling(root: &Path) -> PathBuf {
     disk::staging_path(root, &format!("pulling-{}", std::process::id()))
 }
 
+/// The second folder of [`pulling`]: the next batch comes from the phone into it while the batch
+/// in the first takes its place, and the two take turns. Removed with it.
+pub(crate) fn pulling_next(root: &Path) -> PathBuf {
+    disk::staging_path(root, &format!("pulling-{}{NEXT}", std::process::id()))
+}
+
+/// Ends the name of [`pulling_next`] before `.part`.
+const NEXT: &str = "-next";
+
 /// Removes the pull folders of `root` that backups left when they crashed: those of programs no
-/// longer running, and the ones older builds made, which have no owner in their name. Another
-/// program's folder is left alone while it runs.
+/// longer running, both [`pulling`] and [`pulling_next`], and the ones older builds made, which
+/// have no owner in their name. Another program's folders are left alone while it runs.
 pub(crate) fn remove_stale_pulling(root: &Path) {
     for left in [
         disk::staging_path(root, "pulling"),
@@ -42,6 +51,7 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
         let owner = name
             .strip_prefix(PULLING_OF)
             .and_then(|n| n.strip_suffix(".part"))
+            .map(|n| n.strip_suffix(NEXT).unwrap_or(n))
             .and_then(|pid| pid.parse::<u32>().ok());
         if owner.is_some_and(|pid| pid == me || !crate::disk::process_alive(pid)) {
             let _ = fs::remove_dir_all(entry.path());
@@ -304,8 +314,9 @@ mod tests {
             .unwrap();
         let theirs = root.join(format!(".phone-backup-pulling-{}.part", other.id()));
         let crashed = root.join(".phone-backup-pulling-999999.part");
+        let crashed_next = root.join(".phone-backup-pulling-999999-next.part");
         let unnamed = [root.join(PULLING), root.join(OLD_PULLING)];
-        for folder in unnamed.iter().chain([&theirs, &crashed]) {
+        for folder in unnamed.iter().chain([&theirs, &crashed, &crashed_next]) {
             fs::create_dir_all(folder.join("batch")).unwrap();
         }
 
@@ -315,6 +326,7 @@ mod tests {
 
         assert!(theirs.join("batch").exists());
         assert!(!crashed.exists());
+        assert!(!crashed_next.exists());
         assert!(unnamed.iter().all(|f| !f.exists()));
         assert_ne!(pulling(root), theirs);
         assert!(is_staging(

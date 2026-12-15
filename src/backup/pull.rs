@@ -4,7 +4,7 @@
 
 use crate::backup::Job;
 use crate::backup::listing::parse_stat;
-use crate::backup::local::{pulling, system_time};
+use crate::backup::local::{pulling, pulling_next, system_time};
 use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
@@ -81,41 +81,25 @@ pub(crate) fn pull(
     each: &dyn Fn(&[Arrived]),
 ) -> Pulled {
     let total = jobs.len();
-    let tmp = pulling(root);
+    // Two staging folders taking turns: the next unit comes from the phone into one while the
+    // unit in the other takes its place.
+    let stages = [pulling(root), pulling_next(root)];
     let threads = crate::disk::flush_threads(root);
+    let units = group(jobs, root);
     let mut out = Pulled::default();
-    let mut done = 0;
-    let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
-        if hold() {
-            out.stop = Some(JobError::Stopped);
-            return false;
-        }
+    let done = std::cell::Cell::new(0);
+    // Says which unit is coming from the phone now, after how many files.
+    let announce = |unit: &Unit| {
         report(Msg::Progress {
-            done,
+            done: done.get(),
             total,
             now: unit.now.clone(),
         });
-        done = usize::saturating_add(done, unit.jobs.len());
-        let pulled = match fresh_stage(&tmp).and_then(|()| fetch(phone, &unit.jobs, &tmp)) {
-            Ok(pulled) => pulled,
-            Err(e) => {
-                let why = format!("the folder for new copies could not be used ({e})");
-                out.errors
-                    .extend(unit.jobs.iter().map(|j| failure(j, &why)));
-                return true;
-            }
-        };
-        let now = second_look(phone, &unit.jobs);
-        let mut ready = Vec::new();
-        for (job, at) in unit.jobs.iter().zip(&pulled) {
-            match arrived_whole(at, job).and_then(|()| now.unchanged(job)) {
-                Ok(()) => ready.push((job, at)),
-                Err(e) => {
-                    let _ = fs::remove_file(at);
-                    out.errors.push(failure(job, &e));
-                }
-            }
-        }
+        done.set(usize::saturating_add(done.get(), unit.jobs.len()));
+    };
+    // Places a unit's files that came whole and unchanged (`ready`). False when the pull must
+    // end: the phone is gone or stopped.
+    let place = |unit: &Unit, mut ready: Vec<(&Job, &PathBuf)>, out: &mut Pulled| -> bool {
         // Every copy that takes its place as it is is flushed to the drive before any does, as
         // many at once as the drive gains from. One that could not be flushed never takes its
         // place. A sealed copy is flushed as it is sealed, beside its place.
@@ -182,14 +166,70 @@ pub(crate) fn pull(
         }
         true
     };
-    for unit in group(jobs, root) {
-        if !step(&unit, &mut out) {
-            break;
+    // A unit still coming when the pull ends early is waited for as the scope ends; what it
+    // brought is not used.
+    std::thread::scope(|s| {
+        // The unit the phone is sending while the one before it takes its place: what `bring`
+        // gave, or None when Stop came first.
+        let mut coming: Option<std::thread::ScopedJoinHandle<'_, Option<Brought>>> = None;
+        for (i, (unit, stage)) in units.iter().zip(stages.iter().cycle()).enumerate() {
+            // A unit that came while the one before it took its place was announced then.
+            let came = coming
+                .take()
+                .map(|it| it.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            if hold() {
+                out.stop = Some(JobError::Stopped);
+                break;
+            }
+            if came.is_none() {
+                announce(unit);
+            }
+            let brought = came.flatten();
+            let (pulled, now) = match brought.unwrap_or_else(|| bring(phone, &unit.jobs, stage)) {
+                Ok(brought) => brought,
+                Err(e) => {
+                    let why = format!("the folder for new copies could not be used ({e})");
+                    out.errors
+                        .extend(unit.jobs.iter().map(|j| failure(j, &why)));
+                    continue;
+                }
+            };
+            let mut ready = Vec::new();
+            for (job, at) in unit.jobs.iter().zip(&pulled) {
+                match arrived_whole(at, job).and_then(|()| now.unchanged(job)) {
+                    Ok(()) => ready.push((job, at)),
+                    Err(e) => {
+                        let _ = fs::remove_file(at);
+                        out.errors.push(failure(job, &e));
+                    }
+                }
+            }
+            // The next unit comes from the phone while this one takes its place, into the other
+            // staging folder: the phone and this computer's drive then work at the same time.
+            // Not when a file of this unit did not come and the phone is gone or stopped: then
+            // no pull starts after it, as before.
+            let then = i.saturating_add(1);
+            if let (Some(next), Some(next_stage)) = (units.get(then), stages.get(then % 2))
+                && (ready.len() == unit.jobs.len() || phone.interrupted().is_none())
+            {
+                announce(next);
+                // The thread works for the same job, so it sees its Stop and Pause.
+                let cancel = crate::job::Cancel::current();
+                coming = Some(s.spawn(move || {
+                    let _job = cancel.enter();
+                    (!hold()).then(|| bring(phone, &next.jobs, next_stage))
+                }));
+            }
+            if !place(unit, ready, &mut out) {
+                break;
+            }
         }
+    });
+    for stage in &stages {
+        let _ = fs::remove_dir_all(stage);
     }
-    let _ = fs::remove_dir_all(&tmp);
     report(Msg::Progress {
-        done,
+        done: done.get(),
         total,
         now: String::new(),
     });
@@ -301,6 +341,18 @@ fn fresh_stage(tmp: &Path) -> io::Result<()> {
         return Err(io::Error::other("an older file is still in it"));
     }
     Ok(())
+}
+
+/// A unit's files as they came from the phone: where each landed, and what the phone said of
+/// them right after.
+type Brought = io::Result<(Vec<PathBuf>, SecondLook)>;
+
+/// Brings `jobs` from the phone into the staging folder `stage`, made new and empty first, and
+/// asks the phone again for each file's size and time.
+fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
+    fresh_stage(stage)?;
+    let pulled = fetch(phone, jobs, stage)?;
+    Ok((pulled, second_look(phone, jobs)))
 }
 
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
@@ -793,6 +845,153 @@ pub(crate) mod tests {
                 break;
             }
         }
+    }
+
+    /// A [`FakePhone`] that says on `pulled` each time a pull has ended.
+    struct Telling {
+        phone: FakePhone,
+        pulled: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Device for Telling {
+        fn serial(&self) -> &str {
+            self.phone.serial()
+        }
+        fn id(&self) -> String {
+            self.phone.id()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.phone.shell(line)
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.phone.shell_to_end(line)
+        }
+        fn pull(&self, remotes: &[&str], to: &Path) {
+            self.phone.pull(remotes, to);
+            let _ = self.pulled.send(());
+        }
+        fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+            self.phone.push(locals, to)
+        }
+        fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+            self.phone.install(apks)
+        }
+        fn connected(&self) -> bool {
+            self.phone.connected()
+        }
+        fn interrupted(&self) -> Option<JobError> {
+            self.phone.interrupted()
+        }
+    }
+
+    /// Files in three folders, so three pulls, and the jobs for them in `root`.
+    fn three_folders(root: &Path) -> (FakePhone, Vec<Job>) {
+        let files = [
+            ("/sdcard/A/a.jpg", "a"),
+            ("/sdcard/B/b.jpg", "b"),
+            ("/sdcard/C/c.jpg", "c"),
+        ];
+        let jobs = files
+            .iter()
+            .map(|(remote, bytes)| {
+                let local = format!("files{}", remote.trim_start_matches("/sdcard"));
+                job(root, remote, &local, bytes.len())
+            })
+            .collect();
+        (FakePhone::new(&files), jobs)
+    }
+
+    /// The first folder's file waits, as it takes its place, for the second folder's pull to
+    /// end: only a pull made beside it can, so the test would hang without one.
+    #[test]
+    fn the_next_batch_comes_from_the_phone_while_this_one_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let (pulled, ended) = std::sync::mpsc::channel();
+        let phone = Telling { phone, pulled };
+        let waited = std::cell::Cell::new(false);
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("a.jpg") {
+                let wait = std::time::Duration::from_secs(60);
+                // The first folder's own pull, then the second's.
+                waited.set(ended.recv_timeout(wait).is_ok() && ended.recv_timeout(wait).is_ok());
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(waited.get());
+        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        assert!(!pulling(root).exists() && !pulling_next(root).exists());
+    }
+
+    /// Progress names each folder before its pull ends, even one that comes while the folder
+    /// before it takes its place: the window shows what is coming from the phone.
+    #[test]
+    fn progress_names_each_folder_before_it_comes_from_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let (pulled, ended) = std::sync::mpsc::channel();
+        let phone = Telling { phone, pulled };
+        // Pulls ended when each folder was named.
+        let named = RefCell::new(Vec::new());
+        let ends = std::cell::Cell::new(0);
+        let report = |msg: Msg| {
+            if let Msg::Progress { now, .. } = msg
+                && !now.is_empty()
+            {
+                ends.set(ends.get() + ended.try_iter().count());
+                named.borrow_mut().push((now, ends.get()));
+            }
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &report,
+            &|_| {},
+        );
+
+        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        let named = named.into_inner();
+        let folders: Vec<&str> = named.iter().map(|(now, _)| now.as_str()).collect();
+        assert_eq!(folders, ["files/A", "files/B", "files/C"]);
+        for (k, (now, ends)) in named.iter().enumerate() {
+            assert!(*ends <= k, "{now} was named after {ends} pulls ended");
+        }
+    }
+
+    /// Stop while a folder's files take their place: they are kept, the next folder, which may
+    /// already be coming, is not, and no pull starts after it.
+    #[test]
+    fn a_stop_while_a_batch_takes_its_place_keeps_nothing_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("a.jpg") {
+                cancel.stop();
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert_eq!(got.stop, Some(JobError::Stopped));
+        assert_eq!(got.arrived.len(), 1);
+        assert!(root.join("files/A/a.jpg").exists());
+        assert!(!root.join("files/B/b.jpg").exists());
+        assert!(phone.pulls.load(Ordering::Relaxed) <= 2);
+        assert!(!pulling(root).exists() && !pulling_next(root).exists());
     }
 
     #[test]
