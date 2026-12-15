@@ -243,6 +243,29 @@ pub fn write_streamed(
     staged.commit()
 }
 
+/// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
+/// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
+/// name, and takes its real name in one rename once every file in it is whole and flushed, as an
+/// archive being unpacked does: a crash there leaves no file under a real name, only that folder,
+/// which is removed whole. `path` must not exist yet. On error the file is removed.
+pub fn write_in_unfinished<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
+    reach(Step::Reserve)?;
+    let mut file = File::create_new(path)?;
+    let done = write(&mut file).and_then(|out| {
+        reach(Step::Sync)?;
+        file.sync_all()?;
+        Ok(out)
+    });
+    if done.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    done
+}
+
 /// Copies the file at `from` to `to` whole, as [`write_whole`] writes: `to` is either as it
 /// was or the full copy, never half of it.
 pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
@@ -859,6 +882,32 @@ mod tests {
         assert!(write_whole(&dest, b"new payload").is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
         assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_in_an_unfinished_folder_is_written_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        for step in [Step::Reserve, Step::Sync] {
+            fail_at(Some(step));
+            let failed = write_in_unfinished(&path, |f| f.write_all(b"photo"));
+            fail_at(None);
+
+            assert!(failed.is_err(), "{step:?}");
+            assert!(!path.exists(), "{step:?}");
+        }
+        let failed = write_in_unfinished(&path, |f| {
+            f.write_all(b"pho")?;
+            Err::<(), _>(io::Error::other("cut off"))
+        });
+        assert!(failed.is_err() && !path.exists());
+
+        write_in_unfinished(&path, |f| f.write_all(b"photo")).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_in_unfinished(&path, |f| f.write_all(b"other")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
     }
 
     #[test]
