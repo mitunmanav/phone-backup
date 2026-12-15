@@ -656,6 +656,9 @@ pub struct Recorder {
     /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
     /// (true for a kept copy, false for a new file; its path inside the backup).
     logged: RefCell<HashSet<(bool, BackupRel)>>,
+    /// The paths of `run.replaced`, kept beside it so asking whether this run kept a copy of a
+    /// file does not search the whole list.
+    kept: RefCell<HashSet<BackupRel>>,
     /// Files this run moved out of the latest folder, and did not put back.
     removed: RefCell<HashSet<BackupRel>>,
 }
@@ -718,6 +721,7 @@ impl Recorder {
             failed: RefCell::new(None),
             ended: Cell::new(false),
             logged: RefCell::new(HashSet::new()),
+            kept: RefCell::new(HashSet::new()),
             removed: RefCell::new(HashSet::new()),
         })
     }
@@ -793,7 +797,7 @@ impl Recorder {
         let Some(key) = backup_rel(&self.root, path) else {
             return Ok(());
         };
-        if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
+        if !self.kept.borrow().contains(&key) {
             return Ok(());
         }
         // The copy kept by `keep_old` can be a second name of the very file still at `path`;
@@ -802,6 +806,7 @@ impl Recorder {
         let _ = delete(path);
         rename_patiently(&self.dir.at(&key), path)?;
         self.removed.borrow_mut().remove(&key);
+        self.kept.borrow_mut().remove(&key);
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
         // Saved now, so a record saved earlier never names a copy that is no longer there.
@@ -854,8 +859,7 @@ impl Recorder {
 
     /// True when this run already keeps a copy of the file at `path` in history.
     fn keeps(&self, path: &Path) -> bool {
-        backup_rel(&self.root, path)
-            .is_some_and(|key| self.run.borrow().replaced.iter().any(|r| r.path == key))
+        backup_rel(&self.root, path).is_some_and(|key| self.kept.borrow().contains(&key))
     }
 
     /// The copy at `path` as this run keeps it, its place in this run's history and its
@@ -896,6 +900,7 @@ impl Recorder {
     }
 
     fn note_replaced(&self, kept: Replaced) {
+        self.kept.borrow_mut().insert(kept.path.clone());
         self.run.borrow_mut().replaced.push(kept);
         self.save_soon();
     }
@@ -2407,6 +2412,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(fs::read_to_string(&b).unwrap(), "bee");
         assert!(runs(root).iter().all(|r| r.replaced.is_empty()));
+    }
+
+    #[test]
+    fn a_run_that_replaced_many_files_knows_which_copies_it_still_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..500).map(|i| format!("files/{i}.txt")).collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "old")).collect();
+        backup(root, "r1", 1, &files);
+        let paths: Vec<PathBuf> = names.iter().map(|n| root.join(n)).collect();
+
+        let rec = Recorder::named(root, "r2", 2);
+        for path in &paths {
+            rec.keep_old(path).unwrap();
+        }
+        for path in paths.iter().step_by(2) {
+            rec.put_back(path).unwrap();
+        }
+        // Replaced again: a copy put back is kept again, one still kept stays as it was.
+        rec.keep_old(&paths[0]).unwrap();
+        rec.keep_old(&paths[1]).unwrap();
+
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(rec.keeps(path), i < 2 || i % 2 == 1, "{i}");
+        }
+        rec.finish();
+        assert_eq!(runs(root).last().unwrap().replaced.len(), 251);
     }
 
     #[test]
