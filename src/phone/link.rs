@@ -16,6 +16,7 @@ use crate::phone::Landed;
 use crate::phone::adb::{
     COPY, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged, stall,
 };
+use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
 use crate::store::Tee;
 use std::collections::BTreeMap;
@@ -40,6 +41,8 @@ pub(crate) struct Link {
     /// How many sync connections one pull uses at once: 1 unless `PB_SYNC_LANES` asks for up
     /// to [`MOST_LANES`]. Off by default until a run on a real phone shows more is faster.
     lanes: usize,
+    /// Whether each phone's `tar` passed the test of [`tar::probe_line`]: asked once a job.
+    tar: Mutex<BTreeMap<String, bool>>,
 }
 
 /// How a command adb.exe takes over is run.
@@ -113,6 +116,7 @@ impl Link {
             took_over: AtomicUsize::new(0),
             kept: Mutex::new(Vec::new()),
             lanes: lanes_from(std::env::var("PB_SYNC_LANES").ok().as_deref()),
+            tar: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -400,6 +404,46 @@ impl Link {
         }
     }
 
+    /// True when the phone `serial` has a `tar` that answers its test as one to trust does (see
+    /// `phone::tar`): then folders of small files can come in one stream. Asked the direct way
+    /// once a job; a phone that cannot be asked that way does not stream.
+    // Until the backup pull streams small files.
+    #[allow(dead_code)]
+    pub(crate) fn streams(&self, serial: &str) -> bool {
+        let known = self
+            .tar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(serial)
+            .copied();
+        if let Some(known) = known {
+            return known;
+        }
+        let started = Instant::now();
+        let line = tar::probe_line();
+        let watch = Watch {
+            idle: None,
+            answers: |_| true,
+            every: Duration::MAX,
+            most: PROBE_MOST,
+            stop: stopped,
+        };
+        let answer = self.direct(serial, Line::Exec(&line), watch, Some(PROBE_WITHIN));
+        let ok = matches!(&answer, Ok((stream, End::Done, _)) if tar::probe_passed(stream));
+        let args = Line::Exec(&line).args(serial);
+        let note = match &answer {
+            _ if ok => "tar passed its test: folders of small files come in one stream",
+            Ok(_) => "tar failed its test: each file is copied alone",
+            Err(_) => "tar could not be asked: each file is copied alone",
+        };
+        log_direct(&args, None, note, started);
+        self.tar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(serial.to_string(), ok);
+        ok
+    }
+
     /// `adb pull -a`: copies each of `remotes` to the path `to` (one file that is not a folder
     /// here) or into the folder `to` under its own name, with its time on the phone. Gives, for
     /// each in order, the copy written here, still open, with the SHA-256 of its bytes: None
@@ -640,6 +684,12 @@ fn destination(count: usize, remote: &str, to: &Path) -> Option<PathBuf> {
     let name = remote.rsplit('/').next()?;
     BackupRel::new(name).map(|name| to.at(&name))
 }
+
+/// The most the test of a phone's `tar` may send: its archive is a few kilobytes.
+const PROBE_MOST: usize = 64 * 1024;
+
+/// How long the test of a phone's `tar` may take: it makes four tiny files and archives them.
+const PROBE_WITHIN: Duration = Duration::from_secs(15);
 
 /// The most sync connections one pull may use at once.
 const MOST_LANES: usize = 4;
@@ -952,6 +1002,39 @@ pub(crate) mod tests {
         }
         assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 3);
         assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_phones_tar_is_tested_once_a_job_and_trusted_only_when_it_answers_right() {
+        use crate::phone::wire::fake::Tar;
+        for (tar, trusted) in [
+            (Tar::Good, true),
+            (Tar::Root, true),
+            (Tar::Missing, false),
+            (Tar::Old, false),
+        ] {
+            let fake = FakeServer::start(&[], true);
+            fake.tar_is(tar);
+            let link = link(&fake);
+
+            assert_eq!(link.streams(SERIAL), trusted, "{tar:?}");
+            assert_eq!(link.streams(SERIAL), trusted, "{tar:?}");
+
+            assert_eq!(fake.lines.lock().unwrap().len(), 1, "{tar:?}");
+            assert_eq!(link.took_over(), 0, "{tar:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_whose_tar_cannot_be_asked_the_direct_way_does_not_stream() {
+        for fault in [Fault::Nonsense, Fault::Hangs] {
+            let fake = FakeServer::start(&[], true);
+            fake.fail_with(fault);
+            let link = link(&fake);
+
+            assert!(!link.streams(SERIAL), "{fault:?}");
+            assert_eq!(link.took_over(), 0, "{fault:?}");
+        }
     }
 
     #[test]

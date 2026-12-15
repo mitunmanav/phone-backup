@@ -564,6 +564,19 @@ pub(crate) mod fake {
         CutShell,
     }
 
+    /// What the fake phone's `tar` does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Tar {
+        /// Sends what it is asked for, and leaves out a file it may not read, as Android 14's.
+        Good,
+        /// Reads every file: adb runs as root.
+        Root,
+        /// There is no `tar`: it sends nothing.
+        Missing,
+        /// Writes a header for a file it may not read and no data, as Android 9's.
+        Old,
+    }
+
     /// How a fake phone answers a shell line: what it prints.
     pub(crate) type Answer = dyn Fn(&str, &Phone) -> Vec<u8> + Send + Sync;
 
@@ -589,6 +602,7 @@ pub(crate) mod fake {
         /// Sync connections opened.
         pub(crate) syncs: Arc<AtomicUsize>,
         fault: Arc<Mutex<Fault>>,
+        tar: Arc<Mutex<Tar>>,
     }
 
     /// The serial the fake phone has.
@@ -624,14 +638,16 @@ pub(crate) mod fake {
                 recvs: Arc::default(),
                 syncs: Arc::default(),
                 fault: Arc::new(Mutex::new(Fault::None)),
+                tar: Arc::new(Mutex::new(Tar::Good)),
             };
-            let (phone, count, lines, recvs, syncs, fault) = (
+            let (phone, count, lines, recvs, syncs, fault, tar) = (
                 server.phone.clone(),
                 server.connections.clone(),
                 server.lines.clone(),
                 server.recvs.clone(),
                 server.syncs.clone(),
                 server.fault.clone(),
+                server.tar.clone(),
             );
             std::thread::spawn(move || {
                 for socket in listener.incoming() {
@@ -640,8 +656,9 @@ pub(crate) mod fake {
                     let (phone, lines, recvs, syncs) =
                         (phone.clone(), lines.clone(), recvs.clone(), syncs.clone());
                     let fault = *fault.lock().unwrap();
+                    let tar = *tar.lock().unwrap();
                     std::thread::spawn(move || {
-                        let _ = serve_one(socket, &phone, fault, &lines, &recvs, &syncs);
+                        let _ = serve_one(socket, &phone, fault, tar, &lines, &recvs, &syncs);
                     });
                 }
             });
@@ -650,6 +667,11 @@ pub(crate) mod fake {
 
         pub(crate) fn fail_with(&self, fault: Fault) {
             *self.fault.lock().unwrap() = fault;
+        }
+
+        /// Makes the phone's `tar` do as `tar` says from the next connection on.
+        pub(crate) fn tar_is(&self, tar: Tar) {
+            *self.tar.lock().unwrap() = tar;
         }
 
         pub(crate) fn server(&self) -> Server {
@@ -705,6 +727,7 @@ pub(crate) mod fake {
         mut socket: TcpStream,
         phone: &Phone,
         fault: Fault,
+        tar: Tar,
         lines: &Mutex<Vec<String>>,
         recvs: &AtomicUsize,
         syncs: &AtomicUsize,
@@ -759,7 +782,7 @@ pub(crate) mod fake {
         };
         lines.lock().unwrap().push(line.to_string());
         socket.write_all(b"OKAY")?;
-        let mut out = (phone.shell)(line, phone);
+        let mut out = tar_answer(line, phone, tar).unwrap_or_else(|| (phone.shell)(line, phone));
         if fault == Fault::CutShell {
             out.truncate(out.len() / 2);
             if !v2 {
@@ -787,6 +810,20 @@ pub(crate) mod fake {
             return Ok(());
         }
         socket.write_all(&packet(EXIT, &[0]))
+    }
+
+    /// What the phone's `tar` sends for `line`, when `line` runs it.
+    fn tar_answer(line: &str, _phone: &Phone, tar: Tar) -> Option<Vec<u8>> {
+        use crate::phone::tar::write::{Unreadable, probe_answer};
+        if line == crate::phone::tar::probe_line() {
+            return Some(match tar {
+                Tar::Missing => Vec::new(),
+                Tar::Old => probe_answer(Unreadable::HeaderOnly),
+                Tar::Root => probe_answer(Unreadable::Read),
+                Tar::Good => probe_answer(Unreadable::Skipped),
+            });
+        }
+        None
     }
 
     fn sync(

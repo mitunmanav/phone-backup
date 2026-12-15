@@ -17,6 +17,44 @@
 //! checksum, magic, numbers and type), a name that could climb out of a folder is refused, and a
 //! stream that breaks off or says what no tar says is an error. Which entries were asked for is
 //! for the caller to say; nothing here chooses where a file goes.
+//!
+//! # Which phones have a `tar` to trust
+//!
+//! What AOSP's sources show (read 2026-12-15):
+//! - Every Android from 6 on builds `tar` into toybox and links `/system/bin/tar` to it: `tar` is
+//!   in the tool list of `external/toybox/Android.mk` at android-6.0.0_r1, 7.0.0_r1, 8.0.0_r1 and
+//!   9.0.0_r1, and in the symlinks of `Android.bp` at android-10.0.0_r1 and 14.0.0_r1
+//!   (<https://android.googlesource.com/platform/external/toybox/+/refs/tags/android-6.0.0_r1/Android.mk>).
+//!   Up to Android 10 at least it is built from `toys/pending/`, toybox's folder for commands
+//!   not finished yet; by Android 14 it is in `toys/posix/`. Android 5 and older are not
+//!   supported by this app and were not looked at.
+//! - Long names (over 100 bytes): a `L` entry first, in both the Android 9 and the Android 14
+//!   `tar.c`. The name prefix field is left empty.
+//! - Names that are not ASCII, or hold a line break: written as the bytes they are; `tar.c`
+//!   changes only a leading `/` and `..` parts. The app gives it plain names relative to `-C`,
+//!   each quoted for the shell, so neither change applies.
+//! - A file it cannot read: Android 14's `tar.c` opens the file before writing its header, and
+//!   skips it with a message on its error output. Android 9's writes the header first, then
+//!   finds it cannot open the file and goes on: the stream then has a header with no data after
+//!   it, and every later entry is out of place
+//!   (<https://android.googlesource.com/platform/external/toybox/+/refs/tags/android-9.0.0_r1/toys/pending/tar.c>).
+//!   A file deleted between being listed and being read ends the same way there.
+//! - A file that changes while it is read: both copy as many bytes as `stat` gave before; a file
+//!   that shrank may leave the stream out of place. The backup's second look at each file's size
+//!   and time after the copy catches the change, as it does for `adb pull`.
+//! - adbd's `exec:` service sends the command's error output in the same stream as its output
+//!   and does not send its exit code
+//!   (<https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/daemon/shell_service.cpp>):
+//!   the app sends tar's error output to `/dev/null`, and a stream counts as whole only when it
+//!   ends with the archive's two blocks of zeros.
+//!
+//! So the app never goes by the Android version. Once per job it asks the phone's own `tar` for a
+//! small test archive ([`probe_line`]): a file it can read, one it may not read, a name that is
+//! not ASCII and one longer than 100 bytes, in the form a backup asks for them. Only a `tar`
+//! whose archive is right, and that leaves out the file it cannot read (or reads it, on a phone
+//! where adb runs as root), is used. Even then each file whose data begins with a header or a
+//! block of zeros is copied again alone ([`Reader::read_data`]), and every file is checked
+//! against the size and time the listing gave.
 
 // Numbers in this module come from a phone: arithmetic that could overflow and indexing that
 // could panic are refused here.
@@ -308,6 +346,76 @@ pub(crate) fn safe_name(name: &[u8]) -> bool {
         && parts.all(|part| !part.is_empty() && part != b"..")
 }
 
+/// Where the test archive is made on the phone: a folder the adb shell may always write to.
+const PROBE_DIR: &str = "/data/local/tmp/pb-tar-probe";
+
+/// The test archive's files, as (name, the word it holds on a line), and the one the shell
+/// may not read.
+const PROBE_FILES: [(&str, &str); 4] = [
+    ("a", "ok"),
+    ("b", "no"),
+    ("é", "é"),
+    (
+        "pb-long-name-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+        "long",
+    ),
+];
+const PROBE_UNREADABLE: &str = "b";
+
+/// The shell line that makes the test archive and sends it, as a backup's `tar` line does: with
+/// `-C` and plain names. Its folder is made new and removed again. The line's own error output
+/// goes to `/dev/null`, as the archive comes on the same stream.
+pub(crate) fn probe_line() -> String {
+    let quote = crate::phone::sh_quote;
+    let made: Vec<String> = PROBE_FILES
+        .iter()
+        .map(|(name, held)| format!("echo {} > {}", quote(held), quote(name)))
+        .collect();
+    let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
+    format!(
+        "exec 2>/dev/null; d={PROBE_DIR}; rm -rf $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; rm -rf $d",
+        made.join(" && "),
+        names.join(" "),
+    )
+}
+
+/// True when `stream`, what [`probe_line`] sent, is the archive a `tar` to trust sends: each
+/// readable file once, whole, with a time, nothing else, and the unreadable one left out (or
+/// whole, where adb runs as root and may read it).
+pub(crate) fn probe_passed(stream: &[u8]) -> bool {
+    let mut reader = Reader::new(stream);
+    let mut came: Vec<&str> = Vec::new();
+    loop {
+        let entry = match reader.next_entry() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(_) => return false,
+        };
+        let mut data = Vec::new();
+        let Ok(odd) = reader.read_data(&mut data) else {
+            return false;
+        };
+        let file = PROBE_FILES.iter().find(|(name, held)| {
+            name.as_bytes() == entry.name && format!("{held}\n").as_bytes() == data
+        });
+        match file {
+            Some((name, _))
+                if entry.kind == Kind::File
+                    && !odd
+                    && entry.mtime > 0
+                    && entry.size == data.len() as u64
+                    && !came.contains(name) =>
+            {
+                came.push(name)
+            }
+            _ => return false,
+        }
+    }
+    PROBE_FILES
+        .iter()
+        .all(|(name, _)| *name == PROBE_UNREADABLE || came.contains(name))
+}
+
 /// For the fuzz targets in fuzz/: reads any bytes as a phone's tar stream, to its end.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_tar(bytes: &[u8]) {
@@ -369,6 +477,37 @@ pub(crate) mod write {
     /// The two blocks of zeros that end an archive.
     pub(crate) fn end() -> Vec<u8> {
         vec![0; 2 * BLOCK]
+    }
+
+    /// What a phone's tar does with the test archive's file it may not read.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Unreadable {
+        /// Leaves it out, as Android 14's does.
+        Skipped,
+        /// Reads it: adb runs as root.
+        Read,
+        /// Writes its header and no data, as Android 9's does.
+        HeaderOnly,
+    }
+
+    /// What a phone's tar sends for [`super::probe_line`].
+    pub(crate) fn probe_answer(how: Unreadable) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, held) in super::PROBE_FILES {
+            let held = format!("{held}\n");
+            match (name == super::PROBE_UNREADABLE, how) {
+                (true, Unreadable::Skipped) => {}
+                (true, Unreadable::HeaderOnly) => out.extend(header(
+                    name.as_bytes(),
+                    b'0',
+                    held.len() as u64,
+                    1_700_000_000,
+                )),
+                _ => out.extend(file(name, held.as_bytes(), 1_700_000_000)),
+            }
+        }
+        out.extend(end());
+        out
     }
 }
 
@@ -527,6 +666,59 @@ mod tests {
         ] {
             assert!(safe_name(name), "{}", String::from_utf8_lossy(name));
         }
+    }
+
+    #[test]
+    fn a_tar_that_skips_or_reads_what_it_may_not_read_passes_the_probe() {
+        assert!(PROBE_FILES.iter().any(|(name, _)| name.len() > 100));
+        assert!(PROBE_FILES.iter().any(|(name, _)| !name.is_ascii()));
+        assert!(probe_passed(&probe_answer(Unreadable::Skipped)));
+        assert!(probe_passed(&probe_answer(Unreadable::Read)));
+    }
+
+    #[test]
+    fn a_tar_that_answers_the_probe_wrong_is_not_used() {
+        let good = probe_answer(Unreadable::Skipped);
+        let mut extra = good[..good.len() - 2 * BLOCK].to_vec();
+        extra.extend(file("c", b"c\n", 1));
+        extra.extend(end());
+        let mut wrong = good.clone();
+        let at = good.windows(3).position(|w| w == b"ok\n").unwrap();
+        wrong[at] = b'O';
+        let mut twice = good[..good.len() - 2 * BLOCK].to_vec();
+        twice.extend(file("a", b"ok\n", 1));
+        twice.extend(end());
+        let no_time = {
+            let mut t = Vec::new();
+            for (name, held) in PROBE_FILES.iter().filter(|(n, _)| *n != "b") {
+                t.extend(file(name, format!("{held}\n").as_bytes(), 0));
+            }
+            t.extend(end());
+            t
+        };
+
+        for (what, stream) in [
+            ("header only", probe_answer(Unreadable::HeaderOnly)),
+            ("nothing", Vec::new()),
+            ("no end", good[..good.len() - 2 * BLOCK].to_vec()),
+            ("one missing", good[BLOCK * 2..].to_vec()),
+            ("extra", extra),
+            ("wrong bytes", wrong),
+            ("twice", twice),
+            ("no time", no_time),
+            ("not tar", b"tar: not found\n".to_vec()),
+        ] {
+            assert!(!probe_passed(&stream), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_probe_line_makes_each_file_and_quotes_each_name() {
+        let line = probe_line();
+
+        assert!(line.starts_with("exec 2>/dev/null; "));
+        assert!(line.contains("chmod 0 b && tar -cf - -C $d 'a' 'b' 'é' 'pb-long-name-"));
+        assert!(line.ends_with("; cd /; rm -rf $d"));
     }
 
     #[test]
