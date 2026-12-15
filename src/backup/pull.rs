@@ -25,6 +25,10 @@ pub(crate) struct Pulled {
     pub(crate) stop: Option<JobError>,
 }
 
+/// A job whose file took its place, with the SHA-256 of its copy when that was made as the copy
+/// was written, as a sealed copy's is.
+pub(crate) type Arrived = (Job, Option<String>);
+
 /// Most files in one `adb pull`, so progress moves inside a big Camera folder.
 const BATCH: usize = 200;
 /// Most characters of phone paths in one `adb pull`, well under Windows' 32,767 per command line.
@@ -62,8 +66,9 @@ pub(crate) enum Keep {
 /// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
 /// so their record can be on the drive before the backup changes. `keep(old, how)` keeps
 /// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
-/// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
-/// `.pbenc` path is sealed with `seal` as it takes its place.
+/// the new copy is dropped. `each` hears of the jobs that arrived after every pull, each with the
+/// SHA-256 of its copy when that was made as the copy was written. A job with a `.pbenc` path
+/// is sealed with `seal` as it takes its place, and hashed as it is sealed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
     phone: &dyn Device,
@@ -73,7 +78,7 @@ pub(crate) fn pull(
     ahead: &dyn Fn(&[&Job]),
     keep: &dyn Fn(&Path, Keep) -> bool,
     report: &dyn Fn(Msg),
-    each: &dyn Fn(&[Job]),
+    each: &dyn Fn(&[Arrived]),
 ) -> Pulled {
     let total = jobs.len();
     let tmp = pulling(root);
@@ -128,8 +133,8 @@ pub(crate) fn pull(
                 let _ = fs::remove_file(at);
             }
             match placed_now {
-                Ok(()) => {
-                    arrived.push(job.clone());
+                Ok(sum) => {
+                    arrived.push((job.clone(), sum));
                     placed.push((job, existed));
                 }
                 Err(e) => out.errors.push(failure(job, &e)),
@@ -150,7 +155,7 @@ pub(crate) fn pull(
         }
         each(&arrived);
         let all = arrived.len() == unit.jobs.len();
-        out.arrived.extend(arrived);
+        out.arrived.extend(arrived.into_iter().map(|(job, _)| job));
         // A file that did not arrive may mean the phone is gone: then every later pull fails too.
         if !all && let Some(why) = phone.interrupted() {
             out.stop = Some(why);
@@ -370,13 +375,13 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
 }
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
-/// that fails the new copy is dropped.
+/// that fails the new copy is dropped. A sealed copy gives its SHA-256, made as it was written.
 fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
     keep: &dyn Fn(&Path, Keep) -> bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -386,7 +391,7 @@ fn take_place(
         let key = seal.ok_or("the backup's password is not entered")?;
         let staged = seal_into(pulled, &job.local, key, job.mtime).map_err(|e| e.to_string());
         let _ = fs::remove_file(pulled);
-        let staged = staged?;
+        let (staged, sum) = staged?;
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
         let plain = crate::store::plain_path(&job.local);
@@ -400,7 +405,7 @@ fn take_place(
             });
         }
         // With no sealed copy in its place, both older copies come back from history.
-        return staged.commit().map_err(|e| {
+        return staged.commit().map(|()| Some(sum)).map_err(|e| {
             let sealed = keep(&job.local, Keep::PutBack);
             match keep(&plain, Keep::PutBack) && sealed {
                 true => e.to_string(),
@@ -421,28 +426,31 @@ fn take_place(
     }
     // Antivirus can hold the new file for a moment. Without it in place, the older copy comes
     // back from history.
-    crate::disk::rename_patiently(pulled, &job.local).map_err(|e| {
-        let _ = fs::remove_file(pulled);
-        match keep(&job.local, Keep::PutBack) {
-            true => e.to_string(),
-            false => format!("{e}; the older copy is in this run's history"),
-        }
-    })
+    crate::disk::rename_patiently(pulled, &job.local)
+        .map(|()| None)
+        .map_err(|e| {
+            let _ = fs::remove_file(pulled);
+            match keep(&job.local, Keep::PutBack) {
+                true => e.to_string(),
+                false => format!("{e}; the older copy is in this run's history"),
+            }
+        })
 }
 
 /// A sealed copy of the file at `plain`, staged beside `sealed` with the phone's time `mtime`,
-/// ready to commit.
+/// ready to commit, with the SHA-256 of the sealed bytes, made as they were written: what
+/// `checksums.sha256` lists for it, so the copy is not read again to be hashed.
 pub(crate) fn seal_into(
     plain: &Path,
     sealed: &Path,
     key: &crypt::Key,
     mtime: i64,
-) -> io::Result<Staged> {
-    let mut staged = crate::store::seal_staged(plain, sealed, key)?;
+) -> io::Result<(Staged, String)> {
+    let (mut staged, sum) = crate::store::seal_staged_hashed(plain, sealed, key)?;
     if let Some(t) = system_time(mtime) {
         staged.file()?.set_modified(t)?;
     }
-    Ok(staged)
+    Ok((staged, sum))
 }
 
 #[cfg(test)]
@@ -600,12 +608,13 @@ pub(crate) mod tests {
         fs::write(&plain, "photo").unwrap();
         let sealed = dir.path().join("a.jpg.pbenc");
 
-        let staged = seal_into(&plain, &sealed, &k, 1_700_000_000).unwrap();
+        let (staged, sum) = seal_into(&plain, &sealed, &k, 1_700_000_000).unwrap();
 
         let name = staged.path().file_name().unwrap().to_string_lossy();
         assert!(crate::disk::is_staging(&name), "{name}");
         assert!(!sealed.exists());
         staged.commit().unwrap();
+        assert_eq!(sum, crate::backup::sha256(&sealed).unwrap());
         assert_eq!(
             fs::metadata(&sealed).unwrap().modified().unwrap(),
             system_time(1_700_000_000).unwrap()
@@ -757,10 +766,10 @@ pub(crate) mod tests {
             job(root, "/sdcard/D/b.jpg", "files/D/b.jpg", 5),
         ];
         let heard = RefCell::new(Vec::new());
-        let each = |js: &[Job]| {
+        let each = |js: &[Arrived]| {
             heard
                 .borrow_mut()
-                .extend(js.iter().map(|j| j.remote.clone()))
+                .extend(js.iter().map(|(j, _)| j.remote.clone()))
         };
         let got = pull(
             &phone,

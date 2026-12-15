@@ -9,7 +9,7 @@ use crate::backup::listing::{END, listing, listing_command, parse_listing, parse
 use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
-use crate::backup::pull::{Keep, pull};
+use crate::backup::pull::{Arrived, Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
@@ -1017,12 +1017,19 @@ fn copy_files(
     report(Msg::Tiles([0; 6], total));
     let copied = std::cell::Cell::new([0; 6]);
     let hasher = Hasher::new();
-    let each = |arrived: &[Job]| {
+    // Sums made as the copies were written: sealed ones, hashed as they were sealed.
+    let made = std::cell::RefCell::new(HashMap::new());
+    let each = |arrived: &[Arrived]| {
         let mut done = copied.get();
-        for j in arrived {
+        for (j, sum) in arrived {
             add_to_tile(&mut done, tile(j), j.size);
-            // Hashed now, while the file is fresh in memory.
-            hasher.add(j.local.clone());
+            match sum {
+                Some(sum) => {
+                    made.borrow_mut().insert(j.local.clone(), sum.clone());
+                }
+                // Hashed now, while the file is fresh in memory.
+                None => hasher.add(j.local.clone()),
+            }
         }
         copied.set(done);
         report(Msg::Tiles(done, total));
@@ -1052,6 +1059,7 @@ fn copy_files(
     }
     let arrived: HashSet<&PathBuf> = pulled.arrived.iter().map(|j| &j.local).collect();
     let mut ready = hasher.finish();
+    ready.extend(made.into_inner());
     for p in tried.iter().filter(|p| !arrived.contains(p)) {
         if let Some(sum) = before.get(rel(root, p).as_str()) {
             ready.insert(p.clone(), sum.clone());
@@ -1330,6 +1338,40 @@ mod tests {
 
         assert!(done.is_ok(), "{:?}", done.err());
         assert_eq!(crate::disk::walks() - walks, 1);
+    }
+
+    /// A sealed copy is hashed as it is sealed: it is not queued to be read again. A plain one
+    /// still is.
+    #[test]
+    fn a_sealed_copy_is_not_read_again_for_its_sum() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let phone = FakePhone::new(&[("/sdcard/a.txt", "secret"), ("/sdcard/b.txt", "plain")]);
+        let sealed = job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 6);
+        let plain = job(root, "/sdcard/b.txt", "files/b.txt", 5);
+        let rec = Recorder::start(root, "test").unwrap();
+        // Marked after the history is started, which would read the mark as a real one.
+        crate::backup::pull::tests::in_a_backup_with_a_password(root);
+        let key = crypt::Key::random();
+        let adds = crate::backup::checksums::hasher_adds();
+
+        let copied = copy_files(
+            &phone,
+            root,
+            vec![sealed.clone(), plain.clone()],
+            (&BTreeMap::new(), false),
+            &|_| false,
+            &rec,
+            Some(&key),
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(copied.arrived.len(), 2, "{:?}", copied.errors);
+        assert_eq!(crate::backup::checksums::hasher_adds() - adds, 1);
+        for j in [&sealed, &plain] {
+            assert_eq!(copied.ready[&j.local], sha256(&j.local).unwrap());
+        }
     }
 
     #[test]

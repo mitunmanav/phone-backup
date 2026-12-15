@@ -520,6 +520,18 @@ fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Files queued on this thread to be read again and hashed, for tests that count them.
+    static HASHER_ADDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Files queued on this thread to be read again and hashed so far. Tests only.
+#[cfg(test)]
+pub(crate) fn hasher_adds() -> usize {
+    HASHER_ADDS.get()
+}
+
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
 /// it is still in memory and the copy does not wait for it. Stop does not end it: every file
 /// queued has arrived on this computer and needs its sum.
@@ -556,6 +568,8 @@ impl Hasher {
 
     /// Queues a file that has arrived whole.
     pub(crate) fn add(&self, path: PathBuf) {
+        #[cfg(test)]
+        HASHER_ADDS.set(HASHER_ADDS.get() + 1);
         if let Some(tx) = &self.tx {
             let _ = tx.send(path);
         }
