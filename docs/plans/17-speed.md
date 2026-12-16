@@ -32,26 +32,27 @@ Every phase keeps all of these. A change that needs to break one is dropped, not
 
 ## Targets
 
-"Now" is measured unless it says otherwise. "Stretch" is the goal. "Known floor" is the best
-a measurement already showed is possible, where there is one.
+"Now" is measured unless it says otherwise. "Phase 6" is the window measured after phase 6
+(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Stretch" is
+the goal. "Known floor" is the best a measurement already showed is possible, where there is one.
 
-| What | Now | Stretch | Known floor | Measured by |
-|---|---|---|---|---|
-| Computer work per small file in a backup | 3.7 to 4.0 ms | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
-| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | under 1 s | not known | same |
-| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | under 1 s | not known | same |
-| Real phone, small files (files a second) | not measured | 25× phase 0 | not known | phone run, phase 0 |
-| Real phone, big files (MB/s) | not measured | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
-| Wait added to each adb command | +6.5 to +54 ms | 0 | 0 (no command at all, phase 3) | `poll` speed test |
-| Idle memory (private) | 313 MB | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
-| GPU memory at idle | 400 MB | 4 MB | 160 MB (OpenGL) | GPU counters |
-| Idle CPU, no phone | 0.84 % of a core | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
-| GPU while a backup runs | 8.8 % | 0.1 % | not known | GPU counters |
-| Verify, 50,000 small files | 6.3 s | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
-| Version record of 200,000 files | 0.97 s, 375 MB peak | 10 ms, 4 MB | not known | speed test |
-| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
-| Phone-size reading on a big phone | fails, then rescans every 30 s | once | once | counting test |
-| Start to window | 29 to 445 ms | 5 ms | not known | script |
+| What | Now | Phase 6 | Stretch | Known floor | Measured by |
+|---|---|---|---|---|---|
+| Computer work per small file in a backup | 3.7 to 4.0 ms | — | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
+| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | under 1 s | not known | same |
+| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | under 1 s | not known | same |
+| Real phone, small files (files a second) | not measured | — | 25× phase 0 | not known | phone run, phase 0 |
+| Real phone, big files (MB/s) | not measured | — | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
+| Wait added to each adb command | +6.5 to +54 ms | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
+| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
+| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | 4 MB | 160 MB (OpenGL) | GPU counters |
+| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
+| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | 0.1 % | not known | GPU counters |
+| Verify, 50,000 small files | 6.3 s | — | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
+| Version record of 200,000 files | 0.97 s, 375 MB peak | — | 10 ms, 4 MB | not known | speed test |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
+| Phone-size reading on a big phone | fails, then rescans every 30 s | — | once | once | counting test |
+| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms) | 5 ms | not known | script |
 
 ## Where the big multiples can come from
 
@@ -194,6 +195,35 @@ makes are not in these numbers: the timing run lasts under 30 s.
 - Redraw the animation only when a pixel changes. It is pixel art placed on whole pixels, so
   most of the 60 frames a second draw the same picture; the look stays exactly the same.
 - Load only the fonts and glyphs in use.
+
+Built so far: the phone list follows the adb server's own news (`host:track-devices`) and
+Windows' news of each device added, started or removed (`CM_Register_Notification`), in
+`src/phone/track.rs`, and looks only then; a listed phone's battery is read every 20 s; while
+the server cannot be followed the list is asked for every 2 s as before. The window draws with
+DX12, and with OpenGL only where DX12 has no graphics card; Vulkan is no longer built; wgpu
+sets GPU memory aside in small blocks. A check for DX12 before the window opened, to leave
+OpenGL out, was tried and dropped: it made the window open 70 ms later (102 ms against 30 ms)
+and saved only 4 to 12 MB. The courier is moved in fixed steps of 1/60 s and the window is
+woken only for the next step that changes a pixel; a test shows the picture is the same at
+every step. It saves little: he walks fast enough that nearly every step moves a pixel, 56.6
+redraws a second against about 60, and fewer would change the look. The two weights of Segoe
+UI share one copy of its 1.85 MB file; egui 0.37 already parses a font and draws a glyph only
+when first needed, and looks up system fonts only for characters no loaded font has.
+
+`measure-window.ps1`, phase 5 build then phase 6 build, medians of three runs, both built
+without the helper app (release exe 23.7 MB then 22.6 MB):
+
+| Case | Private memory | GPU memory committed | CPU, % of a core | GPU load | Start to window |
+|---|---|---|---|---|---|
+| Release, idle, DX12 (the default) | 310 → 176 MB | 351 → 158 MB | 0.27 → 0.00 % | 0 → 0 % | 30 → 30 ms |
+| Release, idle, OpenGL | 83 → 82 MB | 160 → 160 MB | 0.17 → 0.00 % | 0 → 0 % | 30 → 30 ms |
+| Debug, backup running, DX12 | 311 → 168 MB | 351 → 150 MB | 9.66 → 6.56 % | 10.2 → 7.3 % | |
+| Debug, backup running, OpenGL | 59 → 57 MB | 137 → 137 MB | 9.78 → 8.54 % | 16.6 → 15.0 % | |
+| Debug, backup running, minimized | 311 → 168 MB | 351 → 150 MB | 8.55 → 6.78 % | 9.5 → 7.3 % | |
+
+DX12 stays the default: OpenGL uses about 95 MB less private memory, but the same GPU memory
+and twice the GPU load while the courier walks, through backups that run for hours. A minimized
+window still draws the courier (56.8 redraws a second): not looked into in this phase.
 
 ### Phase 7: restore and personal data
 
