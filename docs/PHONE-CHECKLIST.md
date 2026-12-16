@@ -492,3 +492,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      `content query --uri content://mms/$id/addr`; without it, one line does, for every message.
      Both backups' `data/mms.txt` name the same senders. Note how long "Saving contacts, calls,
      messages and calendar…" took each time.
+113. [auto: `the_helper_adds_200_calls_and_says_how_long_it_took`] Helper inserts timed (plan 17,
+     phase 7), on the Android 6 and Android 14 emulators and a real phone. Look for: all 200 calls
+     added, none failed, and none left in the call log afterwards. Write down the milliseconds a
+     call it prints, with the Android version. Plan 17 tries adding items together on the phone
+     only if these show the per-item time, not the round trip, is most of a restore of messages
+     and calls; a restore keeps "one bad item fails alone" either way.

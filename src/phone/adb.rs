@@ -555,6 +555,16 @@ pub(super) fn log_direct(args: &[String], code: Option<i32>, said: &str, started
     }
 }
 
+/// [`log_adb`] for a request to the helper app, named by `words`, with what it `said`: the log
+/// names its program `helper`.
+pub(super) fn log_helper(words: &[&str], said: &str, started: Instant) {
+    if std::env::var_os("PB_LOG").is_some() {
+        let mut c = Command::new("helper");
+        c.args(words);
+        log_adb(&c, Some(0), said, started);
+    }
+}
+
 /// adb.exe processes started for each phone, for tests that count them.
 #[cfg(test)]
 static STARTED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
