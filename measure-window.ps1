@@ -28,16 +28,18 @@ function Measure-Once([string]$Exe, [string]$Backend, [string]$Fixture, [bool]$M
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $said
     try {
-        while ($p.MainWindowHandle -eq 0) {
+        # Not $p.MainWindowHandle: that can be a helper window the graphics library opens
+        # first, never shown on screen, rather than the window the user sees.
+        while (([PbMeasure.Window]::Shown($p.Id)) -eq [IntPtr]::Zero) {
             if ($p.HasExited) { throw "$Exe ended at once (code $($p.ExitCode)). Is another copy still open?" }
             if ($clock.Elapsed.TotalSeconds -gt 60) { throw "$Exe showed no window within 60 s." }
-            Start-Sleep -Milliseconds 5
-            $p.Refresh()
+            Start-Sleep -Milliseconds 2
         }
+        $window = [PbMeasure.Window]::Shown($p.Id)
         $startMs = $clock.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds $Warm
         if ($Minimize) {
-            [void][PbMeasure.Window]::ShowWindow($p.MainWindowHandle, 6)
+            [void][PbMeasure.Window]::ShowWindow($window, 6)
             Start-Sleep -Seconds 3
         }
         $p.Refresh()
@@ -113,7 +115,26 @@ function Get-Median([double[]]$Values) {
     $sorted[[int][math]::Floor($sorted.Count / 2)]
 }
 
-Add-Type -Namespace PbMeasure -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'
+# Shown(pid): the process's first visible top-level window that has a title, the one the user
+# sees; zero while there is none.
+Add-Type -Namespace PbMeasure -Name Window -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(System.IntPtr h);
+[DllImport("user32.dll")] static extern int GetWindowTextLength(System.IntPtr h);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
+delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
+[DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, System.IntPtr l);
+public static System.IntPtr Shown(int pid) {
+    System.IntPtr found = System.IntPtr.Zero;
+    EnumWindows((h, l) => {
+        uint owner;
+        GetWindowThreadProcessId(h, out owner);
+        if (owner == pid && IsWindowVisible(h) && GetWindowTextLength(h) > 0) { found = h; return false; }
+        return true;
+    }, System.IntPtr.Zero);
+    return found;
+}
+'@
 
 $cases = @(
     @{ Name = "release, idle, default graphics"; Exe = $Release; Backend = ""; Fixture = ""; Minimize = $false },

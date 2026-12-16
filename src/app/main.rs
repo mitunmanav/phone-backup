@@ -97,9 +97,20 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut config = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
         let device = new.device_descriptor.clone();
-        new.device_descriptor = Arc::new(move |adapter| DeviceDescriptor {
-            memory_hints: MemoryHints::MemoryUsage,
-            ..device(adapter)
+        new.device_descriptor = Arc::new(move |adapter| {
+            let asked = device(adapter);
+            DeviceDescriptor {
+                memory_hints: MemoryHints::MemoryUsage,
+                // DX12 sets aside a table entry for every texture that can be in use at once,
+                // a million by default: about 60 MB of memory and 60 MB of GPU memory for a
+                // window that holds a few hundred pictures at most (docs/plans/17-speed-limits.md).
+                required_limits: eframe::wgpu::Limits {
+                    max_non_sampler_bindings: TEXTURES_AT_ONCE
+                        .min(adapter.limits().max_non_sampler_bindings),
+                    ..asked.required_limits
+                },
+                ..asked
+            }
         });
         new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
             adapters
@@ -112,6 +123,10 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
     }
     config
 }
+
+/// The most textures the window can hold at once: each picture shown is one. Far above what it
+/// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
+const TEXTURES_AT_ONCE: u32 = 65_536;
 
 /// The order graphics adapters are tried in, lowest first: a graphics card before software
 /// drawing; DX12 before OpenGL; and, as eframe chose before, a card of its own before one
