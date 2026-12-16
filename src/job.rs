@@ -184,7 +184,12 @@ pub fn par_map_on<T: Sync, R: Send>(
     work: impl Fn(&T) -> R + Sync,
     tick: &mut dyn FnMut(usize),
 ) -> Vec<R> {
-    let threads = threads.clamp(1, items.len().max(1));
+    // Nothing to do: no worker, and no wait for one to finish.
+    if items.is_empty() {
+        tick(0);
+        return Vec::new();
+    }
+    let threads = threads.clamp(1, items.len());
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // The workers work for the same job, so they see its Stop.
     let cancel = Cancel::current();
@@ -478,6 +483,19 @@ mod tests {
     }
 
     #[test]
+    fn par_map_of_nothing_runs_no_work_and_counts_zero_once() {
+        let mut ticks = Vec::new();
+        let out = par_map_on(
+            8,
+            &[] as &[u32],
+            |_| -> u32 { unreachable!("no item, no work") },
+            &mut |done| ticks.push(done),
+        );
+        assert!(out.is_empty());
+        assert_eq!(ticks, [0]);
+    }
+
+    #[test]
     fn par_map_workers_see_their_jobs_stop() {
         let cancel = Cancel::new();
         let _job = cancel.enter();
@@ -564,5 +582,28 @@ mod tests {
         assert_eq!(waited, Waited::TimedOut);
         // At 0, 1, 2 and 2.5 seconds.
         assert_eq!(asked, 4);
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A pass over an empty list, as the duplicates and free-space tools make when a
+        /// group has nothing in it.
+        #[test]
+        #[ignore = "timing run"]
+        fn par_map_of_nothing_per_call() {
+            let calls = 1_000;
+            let started = Instant::now();
+            for _ in 0..calls {
+                assert!(par_map_on(4, &[] as &[u32], |n| *n, &mut |_| {}).is_empty());
+            }
+            let took = started.elapsed();
+            println!(
+                "parnone: par_map_on of an empty list {:.2} µs per call ({calls} calls)",
+                took.as_secs_f64() * 1e6 / f64::from(calls)
+            );
+        }
     }
 }
