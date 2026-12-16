@@ -80,6 +80,9 @@ impl Conn {
     pub(super) fn new(socket: TcpStream) -> std::io::Result<Self> {
         // A helper that stops reading must not hold a request, such as a big insert, forever.
         socket.set_write_timeout(Some(Duration::from_secs(60)))?;
+        // A request goes out at once: it is one write, so nothing waits for the phone to
+        // acknowledge an earlier packet.
+        socket.set_nodelay(true)?;
         Ok(Self {
             reader: BufReader::new(socket.try_clone()?),
             writer: socket,
@@ -95,8 +98,12 @@ impl Conn {
         self.wait = Duration::from_secs(secs);
     }
 
+    /// Sends `line` and its end in one write, as one packet where it fits.
     pub(super) fn send(&mut self, line: &str) -> Result<(), Failure> {
-        writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
+        let mut whole = Vec::with_capacity(line.len().saturating_add(1));
+        whole.extend_from_slice(line.as_bytes());
+        whole.push(b'\n');
+        self.writer.write_all(&whole).map_err(|_| Failure::Lost)
     }
 
     /// The next answer line, read by `until`. Lost at the end of the connection, when the time
@@ -171,5 +178,26 @@ impl Conn {
             }
             return Ok(answer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_request_goes_out_whole_without_waiting_for_an_earlier_ack() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (phone, _) = server.accept().unwrap();
+        let mut conn = Conn::new(ours).unwrap();
+
+        conn.send(r#"{"id":"list-1","op":"list"}"#).unwrap();
+
+        assert!(conn.writer.nodelay().unwrap());
+        let mut line = String::new();
+        BufReader::new(phone).read_line(&mut line).unwrap();
+        assert_eq!(line, "{\"id\":\"list-1\",\"op\":\"list\"}\n");
     }
 }
