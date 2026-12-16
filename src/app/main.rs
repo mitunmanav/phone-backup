@@ -542,6 +542,8 @@ struct App {
     scroll: Option<f32>,
     /// Debug builds only: save a picture of the window here, then close.
     shot: Option<PathBuf>,
+    /// Debug builds only: print a line with the time of each frame drawn, to count redraws.
+    frames: bool,
 }
 
 /// A restore's choices: phone serial, backup folder, files, apps, the chosen files (None: all),
@@ -863,6 +865,7 @@ impl App {
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
+            frames: false,
         }
     }
 
@@ -942,6 +945,12 @@ impl eframe::App for App {
             ui.ctx()
                 .all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             ui.ctx().request_repaint();
+        }
+        if self.frames {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            eprintln!("PB_FIXTURE: frame {at}");
         }
         while let Ok(ev) = self.rx.try_recv() {
             self.on_event(ev);

@@ -70,10 +70,13 @@ own, so the peak memory they print is theirs alone.
 ### Timing the window
 
 `measure-window.ps1` starts the window program, samples it from Windows' own performance
-counters, then stops that one process by its ID. It runs four cases three times each and prints
-the middle numbers: the release build idle with the default graphics engine and with OpenGL
-(`WGPU_BACKEND=gl`), and the debug build showing a backup running (`PB_FIXTURE="many busy"`),
-on screen and minimized. Close the app first, and build both programs:
+counters, then stops that one process by its ID. It runs six cases three times each and prints
+the middle numbers: the release build idle with the graphics engine it chooses (DX12) and with
+its fallback, OpenGL (`WGPU_BACKEND=gl`); the debug build idle; and the debug build showing a
+backup running (`PB_FIXTURE="many busy frames"`) with each engine, and minimized. In the debug
+build the word `frames` prints a line for each frame drawn, from which it counts redraws a
+second. Close the app first, keep the screen on and unlocked (a locked or covered window draws
+less), and build both programs:
 
 ```powershell
 cargo build --release
@@ -81,7 +84,7 @@ cargo build
 powershell -ExecutionPolicy Bypass -File measure-window.ps1
 ```
 
-It takes about ten minutes. Leave the computer alone meanwhile, or the numbers include what
+It takes about fifteen minutes. Leave the computer alone meanwhile, or the numbers include what
 else ran.
 
 ## Where each kind of test goes
