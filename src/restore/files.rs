@@ -997,8 +997,10 @@ fn restore_files_as(
     let mut hidden: Vec<&Job> = Vec::new();
     // Files whose copy on this computer changed since the backup.
     let mut changed: Vec<&Job> = Vec::new();
-    // Whether the phone can hash files, asked once before the first check.
-    let mut can_hash: Option<bool> = None;
+    // Whether the phone can hash files, asked once before the first batch: a phone without
+    // sha256sum cannot check the copies, so no sum is made for them.
+    let can_hash = (pick.check_after_restore && !batches.is_empty()).then(|| device.can_hash());
+    let check_after = can_hash == Some(true);
     for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
         report(Msg::Progress {
             done: tried.len(),
@@ -1048,12 +1050,11 @@ fn restore_files_as(
         for job in batch {
             let name = plain_path(&job.local);
             let name = name.file_name().unwrap_or_default().to_string_lossy();
-            let need_sum = pick.check_after_restore;
-            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref(), need_sum) {
+            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref(), check_after) {
                 Ok((src, copy_sum)) => {
                     // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
                     // just checked against, or else the file's own.
-                    if pick.check_after_restore {
+                    if check_after {
                         let sum = copy_sum
                             .or_else(|| want.get(&job.local).cloned())
                             .or_else(|| sha256(&src).ok());
@@ -1085,7 +1086,7 @@ fn restore_files_as(
         }
         // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
         // temp folder and goes with it. A phone without sha256sum is left to the size check.
-        if pick.check_after_restore && *can_hash.get_or_insert_with(|| device.can_hash()) {
+        if check_after {
             let at: Vec<String> = sending
                 .iter()
                 .map(|j| format!("{temp}/{}", phone_name(&j.remote)))

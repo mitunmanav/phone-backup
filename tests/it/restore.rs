@@ -165,6 +165,24 @@ fn a_phone_without_sha256sum_is_checked_by_size_and_says_so() {
 }
 
 #[test]
+fn a_restore_asks_once_whether_the_phone_can_hash_before_any_file_goes() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.drop_sha256sum();
+
+    restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    let lines = new.shell_lines();
+    let asked: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i] == "sha256sum /dev/null")
+        .collect();
+    let first_batch = lines.iter().position(|l| l.starts_with("for f in "));
+    assert_eq!(asked.len(), 1, "{lines:?}");
+    assert!(first_batch.is_some_and(|b| asked[0] < b), "{lines:?}");
+}
+
+#[test]
 fn a_rotted_copy_goes_back_when_the_check_is_turned_off() {
     let dest = folder();
     let (_, root) = backed_up(dest.path());
