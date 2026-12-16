@@ -612,9 +612,8 @@ async fn walk(
             {
                 w.sums_written = true;
             }
-            // When this fails, the save after the walk tries again and says so.
             if !wanted.is_empty() {
-                let _ = lists.save_new(root, names, cards);
+                lists.save_first(root, names, cards)?;
             }
             for f in wanted {
                 // The sum of a copy the quick check calls the same; with none, the download
@@ -699,6 +698,18 @@ impl NameLists {
             self.cards = card_names;
         }
         Ok(())
+    }
+
+    /// [`NameLists::save_new`], before a folder's files are copied. When it fails, the walk
+    /// stops there: a copy whose name is not saved could come again under another name next
+    /// time. The save after the walk then tries again.
+    fn save_first(&mut self, root: &Path, names: &Names, cards: &Names) -> Result<(), String> {
+        self.save_new(root, names, cards).map_err(|e| {
+            format!(
+                "Cannot save the list of renamed files in {} ({e}). Close any program using it, then press Try again.",
+                root.display()
+            )
+        })
     }
 }
 
@@ -1067,7 +1078,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::checksums::{load_sums, sha256, update_sums};
+    use crate::backup::checksums::{load_renamed, load_sums, sha256, update_sums};
     use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
@@ -1587,6 +1598,34 @@ mod tests {
         let local = cards.claim(own, own, &natural("storage_SD", "Docs/CON.txt"));
         save_names(root, CARD_NAMES, &cards.renamed()).unwrap();
         local
+    }
+
+    #[test]
+    fn a_name_list_that_cannot_be_saved_before_a_copy_stops_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut names = Names::new(BTreeMap::new(), std::iter::empty());
+        let cards = Names::new(BTreeMap::new(), std::iter::empty());
+        let mut lists = NameLists::new(&names, &cards);
+        names.claim(
+            "/sdcard/Docs/CON.txt",
+            "files/Docs/CON.txt",
+            &natural("files", "Docs/CON.txt"),
+        );
+
+        crate::disk::fail_writes_at(Some(crate::disk::WriteStep::Reserve));
+        let failed = lists.save_first(root, &names, &cards);
+        crate::disk::fail_writes_at(None);
+
+        let why = failed.unwrap_err();
+        assert!(
+            why.starts_with("Cannot save the list of renamed files"),
+            "{why}"
+        );
+        assert!(load_renamed(root).unwrap().is_empty());
+        // Tried again, it saves the name it could not save before.
+        lists.save_first(root, &names, &cards).unwrap();
+        assert_eq!(load_renamed(root).unwrap().len(), 1);
     }
 
     #[test]
