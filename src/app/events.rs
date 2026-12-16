@@ -582,6 +582,32 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_counts_nothing_shows_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        // Every file copied, then contacts, calls and messages, which report no share done.
+        let all = [1_000, 0, 0, 0, 0, 0];
+        app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 10,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+        app.progress_from -= Duration::from_secs(3600);
+        app.on_event(Event::Msg(
+            id,
+            Msg::Status("Saving contacts, calls, messages and calendar…".into()),
+        ));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn a_tool_that_finds_the_backup_locked_asks_for_its_password() {
         let mut app = app();
         app.chosen = Some("Pixel_1".into());

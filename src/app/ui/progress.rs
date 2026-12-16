@@ -80,12 +80,15 @@ pub(super) fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     }
 }
 
-/// The time left: by bytes when a backup reports them, else by the share of files done.
+/// The time left: by bytes when a backup reports them, else by the share of files done. None
+/// while a step that counts nothing runs (the helper, contacts and messages): the bytes of the
+/// files before it would say "less than a minute left" for as long as that step takes.
 pub(super) fn time_left_guess(
     tiles: Option<([u64; 6], [u64; 6])>,
     file_fraction: Option<f32>,
     spent: f32,
 ) -> Option<String> {
+    file_fraction?;
     let bytes = tiles.and_then(|(done, total)| {
         let (done, total): (u64, u64) = (done.iter().sum(), total.iter().sum());
         (total > 0).then(|| done as f32 / total as f32)
@@ -215,7 +218,7 @@ mod tests {
         assert_eq!(time_left_guess(None, Some(0.0), 60.0), None);
         // Files that grew while copied can count past the total: that is done, not negative.
         assert_eq!(
-            time_left_guess(Some(([3_000; 6], [2_000; 6])), None, 60.0).as_deref(),
+            time_left_guess(Some(([3_000; 6], [2_000; 6])), Some(0.9), 60.0).as_deref(),
             Some("less than a minute left")
         );
         assert_eq!(
