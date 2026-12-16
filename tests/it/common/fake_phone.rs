@@ -94,7 +94,9 @@ struct State {
     pushed: Vec<String>,
     /// The computer's path of every file pushed, in order.
     pushed_from: Vec<PathBuf>,
-    /// For each push, how many files pushed before it were still on the computer then.
+    /// Plain copies pushed (files in a restore's temp folder) not yet seen gone from the computer.
+    copies_out: Vec<PathBuf>,
+    /// For each push, how many plain copies pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
     /// The next install fails because Stop is pressed while it runs.
@@ -620,8 +622,13 @@ impl FakePhone {
         s.pushes += 1;
         let airplane = s.airplane == Some(true);
         s.airplane_at_push.push(airplane);
-        let left = s.pushed_from.iter().filter(|p| p.exists()).count();
+        s.copies_out.retain(|p| p.exists());
+        let left = s.copies_out.len();
         s.left_at_push.push(left);
+        let copies = locals
+            .iter()
+            .filter(|p| p.to_string_lossy().contains("phone-backup-push-"));
+        s.copies_out.extend(copies.cloned());
         s.pushed_from.extend_from_slice(locals);
         let cut = s.push_cut.is_some_and(|n| s.pushes > n);
         for (at, bytes, mtime) in files {
@@ -751,7 +758,7 @@ impl FakePhone {
         self.state().pushed.clone()
     }
 
-    /// For each push, how many files pushed before it were still on the computer then: the
+    /// For each push, how many plain copies pushed before it were still on the computer: the
     /// plain copies of a protected backup are deleted batch by batch.
     pub fn earlier_pushes_left(&self) -> Vec<usize> {
         self.state().left_at_push.clone()

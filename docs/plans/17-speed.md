@@ -33,26 +33,30 @@ Every phase keeps all of these. A change that needs to break one is dropped, not
 ## Targets
 
 "Now" is measured unless it says otherwise. "Phase 6" is the window measured after phase 6
-(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Stretch" is
-the goal. "Known floor" is the best a measurement already showed is possible, where there is one.
+(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Phase 7" is
+restore and personal data measured after phase 7 (`cargo speed`, medians of three runs, and
+counting tests; a dash where phase 7 changed nothing). "Stretch" is the goal. "Known floor" is
+the best a measurement already showed is possible, where there is one.
 
-| What | Now | Phase 6 | Stretch | Known floor | Measured by |
-|---|---|---|---|---|---|
-| Computer work per small file in a backup | 3.7 to 4.0 ms | — | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
-| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | under 1 s | not known | same |
-| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | under 1 s | not known | same |
-| Real phone, small files (files a second) | not measured | — | 25× phase 0 | not known | phone run, phase 0 |
-| Real phone, big files (MB/s) | not measured | — | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
-| Wait added to each adb command | +6.5 to +54 ms | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
-| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
-| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | 4 MB | 160 MB (OpenGL) | GPU counters |
-| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
-| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | 0.1 % | not known | GPU counters |
-| Verify, 50,000 small files | 6.3 s | — | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
-| Version record of 200,000 files | 0.97 s, 375 MB peak | — | 10 ms, 4 MB | not known | speed test |
-| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
-| Phone-size reading on a big phone | fails, then rescans every 30 s | — | once | once | counting test |
-| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms) | 5 ms | not known | script |
+| What | Now | Phase 6 | Phase 7 | Stretch | Known floor | Measured by |
+|---|---|---|---|---|---|---|
+| Computer work per small file in a backup | 3.7 to 4.0 ms | — | — | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
+| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | — | under 1 s | not known | same |
+| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | 4.3 s; 4.5 s by push alone, the way before phase 7 (phase 6 build: 52.2 s, and 4.5 s once the fake phone no longer looks at every file pushed before each push: see phase 7) | under 1 s | not known | same |
+| Protected backup, 5,000 small files, fake phone: restore | not measured | — | 2.9 s (through plain copies, the way before: 48.6 s) | under 1 s | not known | `restore::speed` 5,000-file test |
+| Phone programs to read the senders of 1,000 picture messages | 1,003 (one a message, counted from the code) | — | 2 with the helper; 1,003 without it, as before | 2 | 2 | counting test |
+| Real phone, small files (files a second) | not measured | — | not measured (no phone) | 25× phase 0 | not known | phone run, phase 0 |
+| Real phone, big files (MB/s) | not measured | — | not measured (no phone) | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
+| Wait added to each adb command | +6.5 to +54 ms | — | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
+| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | — | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
+| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | — | 4 MB | 160 MB (OpenGL) | GPU counters |
+| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | — | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
+| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | — | 0.1 % | not known | GPU counters |
+| Verify, 50,000 small files | 6.3 s | — | — | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
+| Version record of 200,000 files | 0.97 s, 375 MB peak | — | — | 10 ms, 4 MB | not known | speed test |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
+| Phone-size reading on a big phone | fails, then rescans every 30 s | — | — | once | once | counting test |
+| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms) | — | 5 ms | not known | script |
 
 ## Where the big multiples can come from
 
@@ -232,6 +236,36 @@ window still draws the courier (56.8 redraws a second): not looked into in this 
 - Time the helper's inserts on a phone; try batched inserts only if the numbers show a gain,
   keeping "one bad item fails alone".
 - F-30, F-31, F-32.
+
+Built so far: pushes already went the direct way since phase 3, but adb.exe can only send a file
+as it is on disk, so a restore wrote a plain copy of every sealed file (and of every file whose
+path is too long for adb.exe) to the temp folder first: written, flushed, renamed, read again,
+deleted. A restore now sends each file on the job's sync connection straight from the backup
+(`Device::send`), opened if sealed and hashed as it goes when the copy is checked on the phone;
+a file the direct way fails for, and every file on a phone without it, goes by push through a
+plain copy as before. The temp folder on the phone, the checks there and the move into place
+are unchanged. Picture message senders (F-04) come from the helper's `list mms`, now with each
+message's `_id`, written as `content query` would have printed them, so `mms.txt` is byte for
+byte the same; only messages the helper did not give are read on the phone, by the old loop or
+one over just those ids. F-30: an app installer that goes through a plain copy is checked
+against its checksum as that copy is made, not read once before. F-31: a restore asks once,
+before the first batch, whether the phone has `sha256sum`, and makes no sums for one that does
+not. F-32: a request to the helper is one write on a socket with `TCP_NODELAY`. The helper's
+inserts are timed in the `PB_LOG` log and by a phone test (checklist step 113); nothing was
+batched, since no phone or emulator was at hand to measure on.
+
+`cargo speed`, medians of three runs: 5,000 small files of a protected backup restored through
+plain copies 48.6 s, sent from the backup as read 2.9 s. 20,000 plain small files restored 4.3 s,
+and 4.5 s by push alone, the way before: no plain copies are made for plain files, so nothing
+changed there. The phase 6 build took 52.2 s for that restore; nearly all of it was the fake
+phone's own counting, which looked at every file pushed before each push to see whether plain
+copies were left (O(n²) file lookups). It now follows only plain copies, and the phase 6 build
+with that change restores the 20,000 files in 4.5 s, so the "Now" figure of 55.9 to 60.1 s was
+mostly the test's cost too. Counting tests: 1,000 picture messages take 2 programs on the phone
+with the helper (1,003 before); the files of a protected backup reach the phone with no plain
+copy. Not measured, for want of a phone: files a second and MB/s on a real phone, what one
+`content` start costs (checklist step 112), what `TCP_NODELAY` saves, and the helper's time per
+insert (step 113), which decides whether batched inserts are tried.
 
 ### Phase 8: verify and tools
 

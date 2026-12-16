@@ -2069,10 +2069,19 @@ mod speed {
         let new = FakePhone::new();
         let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
         let restored = started.elapsed() - backed_up;
+        // The way before plan 17 phase 7: every file by push, as through adb.exe alone.
+        let by_push = FakePhone::new();
+        by_push.push_only();
+        let started = std::time::Instant::now();
+        restore_files(&by_push, &root, None, None, false, &quiet).unwrap();
+        let pushed = started.elapsed();
 
-        eprintln!("20,000 files: backup {backed_up:?}, restore {restored:?}");
+        eprintln!(
+            "20,000 files: backup {backed_up:?}, restore {restored:?}, restore by push alone {pushed:?}"
+        );
         assert_eq!(failed, 0, "{said}");
         assert_eq!(new.paths().len(), 20_000);
+        assert_eq!(by_push.paths().len(), 20_000);
         assert!(backed_up.as_secs() < 60, "{backed_up:?}");
         assert!(restored.as_secs() < 60, "{restored:?}");
     }
