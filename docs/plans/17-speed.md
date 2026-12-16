@@ -64,6 +64,35 @@ the old code built under the temp folder ran up to 25 times slower on file write
 in the phase 8 commit messages for the password, Verify, history and HEIC steps, which were measured
 against that copy, overstate the gain. The numbers above are the fair ones.
 
+### Phase 9 (build and tests)
+
+Phase 9 changes no number in the table above: it is about building and testing the app. Its own
+numbers, from one run before (`e339922`) and one after, each from an empty build folder on the same
+drive as the repo, on the same laptop while other work ran on it:
+
+| What | Before phase 9 | After phase 9 | Measured by |
+|---|---|---|---|
+| Crates the library needs, without the window | 326 (the window crates came with it) | 142 (2.3× fewer) | `cargo tree -e normal --no-default-features` |
+| Crates the app needs | 326 | 325 (no tokio) | `cargo tree -e normal` |
+| Crates the fuzz targets build | 329 | 145 | `cargo tree` on `fuzz/Cargo.toml` |
+| Checking the fuzz targets, from empty | 80.7 s | 42.3 s (1.9×) | `cargo check --manifest-path fuzz/Cargo.toml --bins` |
+| Building the app, from empty | 360.7 s | 241.5 s | `cargo build` |
+| Building the app after one edit | 9.3 s | 7.1 s | `cargo build` after touching `src/password/lock.rs` |
+| Building the tests after the app | 69.7 s | 53.5 s | `cargo medium --no-run` |
+| Running `cargo medium` | 70.5 s and 71.4 s | 73.9 s and 68.0 s | `cargo medium`, twice |
+| Scenario tests in `tests/it/` | about 21 s | about 15 s | `cargo medium`'s second part, in the runs made while building the phase |
+| Helper APK | not measured | not measured | no Android tools on this laptop: compare the APK in a CI test build before and after |
+
+Only the crate counts, the fuzz check and the scenario tests come from a change made in this
+phase. The app build drops only tokio, so most of its gain is the laptop being less busy in the
+second run. `cargo medium` as a whole did not get faster: the library's own unit tests take most
+of its time, and they already used cheap passwords. The cheap passwords (F-35) save time in the
+scenario and window tests only. The window crates (F-34) leave the fuzz targets and the Linux CI
+jobs, not the Windows build, which still builds the window. The Fuzz workflow (F-36) now builds
+cargo-fuzz and the targets once instead of in each of its 16 jobs. That and the helper (F-38) can
+only be checked on GitHub: a Fuzz run started by hand, and the phone workflow on Android 6 and 14.
+The MTP calls without tokio (F-37) need one backup in File transfer mode on a real phone.
+
 ## Where the big multiples can come from
 
 Small cuts add up to 2 or 3 times at most. These are the changes that can each give 10 times
