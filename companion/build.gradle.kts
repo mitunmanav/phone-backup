@@ -17,7 +17,7 @@ android {
         minSdk = 23
         targetSdk = 36
         // Raise with each change, so a newer helper always installs over an older one.
-        versionCode = 5
+        versionCode = 6
         versionName = "0.1"
     }
 
@@ -51,6 +51,13 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
+            // R8 leaves out the code and resources the helper never uses, so the APK the PC
+            // installs is smaller. The screens, receivers and services in AndroidManifest.xml keep
+            // their names through the rules Android's build makes for them; no other code is
+            // reached by name.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
     }
 }
