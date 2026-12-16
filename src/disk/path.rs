@@ -91,9 +91,19 @@ impl BackupRel {
     /// Windows cannot keep (see [`fit_part`]), or has a part that is one of this app's
     /// unfinished copies.
     pub fn new(text: &str) -> Option<Self> {
+        Self::checks(text).then(|| Self(Cow::Owned(text.to_string())))
+    }
+
+    /// [`BackupRel::new`] for text already owned, kept rather than copied: for paths read by
+    /// the hundred thousand, as from a version record.
+    pub fn from_string(text: String) -> Option<Self> {
+        Self::checks(&text).then_some(Self(Cow::Owned(text)))
+    }
+
+    /// True when `text` may be a place inside a backup, as [`BackupRel::new`] says.
+    fn checks(text: &str) -> bool {
         text.split('/')
             .all(|part| fit_part(part) && !super::is_staging(part))
-            .then(|| Self(Cow::Owned(text.to_string())))
     }
 
     /// A name written in this code, such as `apps` or `run.json`. Not checked when it is made:

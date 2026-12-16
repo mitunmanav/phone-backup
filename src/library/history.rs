@@ -138,7 +138,7 @@ impl Run {
     /// elsewhere.
     fn from_record(name: &str, r: Record) -> Run {
         let mut bad = 0;
-        let mut safe = |p: Option<String>| match p.as_deref().and_then(BackupRel::new) {
+        let mut safe = |p: Option<String>| match p.and_then(BackupRel::from_string) {
             Some(p) => Some(p),
             None => {
                 bad += 1;
@@ -3048,13 +3048,17 @@ mod tests {
 
             let started = Instant::now();
             let run = read_record("r1".into(), &run_dir);
+            let read = started.elapsed();
             rec.save(&run).unwrap();
+            let saved = started.elapsed() - read;
             let again = read_record("r1".into(), &run_dir);
             let took = started.elapsed();
+            let size = fs::metadata(run_dir.join(RUN)).unwrap().len();
 
             assert_eq!(again.added.len(), 200_000);
             println!(
-                "runjson: 200,000 files read, saved and read in {took:?}; {}",
+                "runjson: 200,000 files read, saved and read in {took:?} (read {read:?}, saved {saved:?}); record {:.1} MB; {}",
+                size as f64 / 1e6,
                 peak_memory()
             );
         }

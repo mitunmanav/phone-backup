@@ -287,6 +287,11 @@ pub fn safe_name(name: &str) -> String {
 /// dot.
 pub fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    // No device name is longer than 7 letters, and capitals are never fewer letters: most names
+    // are told apart here, without a copy in capitals.
+    if stem.chars().count() > 7 {
+        return false;
+    }
     let stem = stem.to_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {

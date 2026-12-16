@@ -33,8 +33,15 @@ pub fn staging_path(dir: &Path, what: &str) -> PathBuf {
 /// True for a name this app gives its own unfinished copies. Walks skip these; a phone file
 /// named `photo.jpg.part` is not one.
 pub fn is_staging(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
+    // Without a lower-case copy: paths are checked by the hundred thousand.
+    let has = |part: Option<&str>, of: &str| part.is_some_and(|p| p.eq_ignore_ascii_case(of));
+    has(name.get(..PREFIX.len()), PREFIX)
+        && has(
+            name.len()
+                .checked_sub(SUFFIX.len())
+                .and_then(|at| name.get(at..)),
+            SUFFIX,
+        )
 }
 
 /// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
@@ -653,6 +660,9 @@ mod tests {
         assert!(!is_staging("photo.jpg.part"));
         assert!(!is_staging(".phone-backup-notes.txt"));
         assert!(!is_staging("checksums.sha256.part"));
+        // Letters of more than one byte where the name is cut are no trouble.
+        assert!(!is_staging(".phone-backupé-.parté"));
+        assert!(!is_staging("é"));
     }
 
     #[test]
