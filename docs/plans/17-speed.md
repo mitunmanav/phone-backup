@@ -33,26 +33,28 @@ Every phase keeps all of these. A change that needs to break one is dropped, not
 ## Targets
 
 "Now" is measured unless it says otherwise. "Phase 6" is the window measured after phase 6
-(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Stretch" is
-the goal. "Known floor" is the best a measurement already showed is possible, where there is one.
+(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Limits"
+is after the push for the stretch targets of 2026-12-16, which [17-speed-limits.md](17-speed-limits.md)
+explains target by target (a dash where it changed nothing). "Stretch" is the goal. "Known
+floor" is the best a measurement already showed is possible, where there is one.
 
-| What | Now | Phase 6 | Stretch | Known floor | Measured by |
-|---|---|---|---|---|---|
-| Computer work per small file in a backup | 3.7 to 4.0 ms | — | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
-| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | under 1 s | not known | same |
-| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | under 1 s | not known | same |
-| Real phone, small files (files a second) | not measured | — | 25× phase 0 | not known | phone run, phase 0 |
-| Real phone, big files (MB/s) | not measured | — | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
-| Wait added to each adb command | +6.5 to +54 ms | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
-| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
-| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | 4 MB | 160 MB (OpenGL) | GPU counters |
-| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
-| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | 0.1 % | not known | GPU counters |
-| Verify, 50,000 small files | 6.3 s | — | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
-| Version record of 200,000 files | 0.97 s, 375 MB peak | — | 10 ms, 4 MB | not known | speed test |
-| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
-| Phone-size reading on a big phone | fails, then rescans every 30 s | — | once | once | counting test |
-| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms) | 5 ms | not known | script |
+| What | Now | Phase 6 | Limits | Stretch | Known floor | Measured by |
+|---|---|---|---|---|---|---|
+| Computer work per small file in a backup | 3.7 to 4.0 ms | — | 1.0 to 1.07 ms (fake adb server) | 0.04 ms (100×) | 0.38 ms with 8 folders at once, about 0.6 ms a folder at a time; closing a new file alone 0.09 ms on any number of threads (`floor`) | `restore::speed` 20,000-file test, `direct`, `floor` |
+| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | 34.9 to 35.7 s | under 1 s | about 7.6 s (20,000 × 0.38 ms) | same |
+| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | 52.7 to 53.8 s | under 1 s | about 7.6 s, as for a backup | same |
+| Real phone, small files (files a second) | not measured | — | not measured: checklist step 112 | 25× version 2.1.1 | the phone's own cost per file (step 112) | phone run |
+| Real phone, big files (MB/s) | not measured | — | not measured: checklist step 112 | 25× version 2.1.1, or the cable's limit | the cable: USB 2 about 38 MB/s | phone run |
+| Wait added to each adb command | +6.5 to +54 ms | — | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
+| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | 120 MB | 3 MB (100×) | an empty window: 101 MB with DX12, 46 MB with OpenGL | Task Manager / script |
+| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | 101 MB committed | 4 MB | an empty window: 63 MB with DX12 | GPU counters |
+| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | 0.09 % | 0.01 % | 0 % | 60 s of process time |
+| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | 7.4 % shown, 0 % minimized | 0.1 % | an empty window redrawn 60 times a second: 4.4 % | GPU counters |
+| Verify, 50,000 small files | 6.3 s | — | 1.6 to 1.9 s | 0.06 s | about 0.9 s: opening, reading and closing each file (`floor`) | speed test |
+| Version record of 200,000 files | 0.97 s, 375 MB peak | — | 0.17 to 0.22 s, 74 MB | 10 ms, 4 MB | the record is 16.4 MB and its paths alone over 4 MB | speed test |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
+| Phone-size reading on a big phone | fails, then rescans every 30 s | — | — | once | once | counting test |
+| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms), timed to a hidden helper window | 47 ms to the window the user sees | 5 ms | not known | script |
 
 ## Where the big multiples can come from
 
@@ -223,7 +225,9 @@ without the helper app (release exe 23.7 MB then 22.6 MB):
 
 DX12 stays the default: OpenGL uses about 95 MB less private memory, but the same GPU memory
 and twice the GPU load while the courier walks, through backups that run for hours. A minimized
-window still draws the courier (56.8 redraws a second): not looked into in this phase.
+window still draws the courier (56.8 redraws a second): not looked into in this phase. (Wrong:
+the script minimized a hidden helper window, not the app. Measured on the real window, a
+minimized app draws nothing; see [17-speed-limits.md](17-speed-limits.md).)
 
 ### Phase 7: restore and personal data
 

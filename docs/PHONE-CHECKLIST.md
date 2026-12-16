@@ -485,3 +485,13 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      against step 107's; plan 17 tunes the stream's 256 KB limit from these numbers. Then back
      up again with Stop pressed during a folder of small files, and once with the cable pulled
      out there. Look for: no half files, and Verify passes on what the backup kept.
+112. [manual] Speed against version 2.1.1 (plan 17's targets, [17-speed-limits.md](plans/17-speed-limits.md)),
+     on the owner's phone over USB, the same cable and port throughout. Put 10,000 small photos
+     (100 to 500 KB) in a few folders, 20 videos of about 1 GB and 1,000 picture messages on it.
+     First the limits no app can pass: time `adb pull` of one 1 GB video into an empty folder
+     (the cable), and in `adb shell` time `tar -cf - <a folder of 1,000 small photos> | wc -c`
+     (the phone, per file). Then back up into an empty folder with version 2.1.1, and into
+     another with this build, `$env:PB_LOG = "1"` set; then this build with `PB_SYNC_LANES` 2 and
+     4 (step 109). Restore one folder of 1,000 small photos with each version. Look for: every
+     backup passes Verify. Write down, for each, the small photos' files a second, the videos'
+     MB a second and the total time, next to the two limits, in `docs/checklist-runs/`.
