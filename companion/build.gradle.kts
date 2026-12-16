@@ -52,12 +52,12 @@ android {
         release {
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
             // R8 leaves out the code and resources the helper never uses, so the APK the PC
-            // installs is smaller. The screens, receivers and services in AndroidManifest.xml keep
-            // their names through the rules Android's build makes for them; no other code is
-            // reached by name.
+            // installs is smaller. proguard-rules.pro keeps, by name, every part the PC or Android
+            // starts by name, and scrambles no name. No other code is reached by name. The phone
+            // workflow tests this release build on Android 6 and 14.
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }
