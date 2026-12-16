@@ -87,11 +87,13 @@ fn main() -> eframe::Result {
 
 /// eframe's graphics setup, with two changes measured in docs/plans/17-speed.md (phase 6). The
 /// window draws with DX12, which used the least GPU memory and GPU time; OpenGL, which used
-/// twice the GPU time while the courier walks, only where DX12 is missing. And wgpu sets GPU
-/// memory aside in blocks of 8 to 64 MB rather than 128 to 256 MB: the window needs a few MB.
+/// twice the GPU time while the courier walks, only where DX12 has no graphics card. Both are
+/// looked for as the window opens: checking for DX12 before it delayed the window by 70 ms
+/// and saved only 4 to 12 MB. And wgpu sets GPU memory aside in blocks of 8 to 64 MB rather
+/// than 128 to 256 MB: the window needs a few MB.
 fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
-    use eframe::wgpu::{Backends, DeviceDescriptor, MemoryHints};
+    use eframe::wgpu::{DeviceDescriptor, MemoryHints};
     let mut config = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
         let device = new.device_descriptor.clone();
@@ -99,17 +101,6 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
             memory_hints: MemoryHints::MemoryUsage,
             ..device(adapter)
         });
-        // OpenGL is started only on a computer with no DX12 adapter: just looking for its
-        // adapters cost 20 MB and 55 ms at start. WGPU_BACKEND still picks one for tests.
-        if std::env::var_os("WGPU_BACKEND").is_none()
-            && new.instance_descriptor.backends.contains(Backends::DX12)
-        {
-            new.instance_descriptor.backends = if has_dx12() {
-                Backends::DX12
-            } else {
-                new.instance_descriptor.backends - Backends::DX12
-            };
-        }
         new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
             adapters
                 .iter()
@@ -120,20 +111,6 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
         }));
     }
     config
-}
-
-/// True when DX12 has an adapter that is a graphics card, not software drawing.
-fn has_dx12() -> bool {
-    use eframe::wgpu::{Backends, Instance, InstanceDescriptor};
-    use futures_util::FutureExt;
-    let dx12 = Instance::new(InstanceDescriptor {
-        backends: Backends::DX12,
-        ..InstanceDescriptor::new_without_display_handle_from_env()
-    });
-    // The search is done at once on Windows; one still waiting counts as found.
-    dx12.enumerate_adapters(Backends::DX12)
-        .now_or_never()
-        .is_none_or(|adapters| adapters.iter().any(|a| !adapter_rank(&a.get_info()).0))
 }
 
 /// The order graphics adapters are tried in, lowest first: a graphics card before software
