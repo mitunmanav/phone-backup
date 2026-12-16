@@ -239,7 +239,7 @@ impl StoredFile {
 
     /// [`copy_plain`] of this file to `dst`.
     pub fn copy_to(&self, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-        copy_with(self, dst, seal, false).map(|c| c.at)
+        copy_with(self, dst, seal, false, false).map(|c| c.at)
     }
 }
 
@@ -641,22 +641,31 @@ pub(crate) struct Copied {
 /// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
 pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, false).map(|c| c.at)
+    copy_with(&src, dst, seal, false, false).map(|c| c.at)
 }
 
 /// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
 pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, true)
+    copy_with(&src, dst, seal, true, true)
 }
 
-/// [`copy_plain`] of the stored file `src`. A sealed copy is sealed for its own place, so a
-/// sealed file is only copied as it is when it goes to the same place with the same key.
+/// [`copy_plain`] that also hashes what it reads, in the same pass, and returns that SHA-256:
+/// the bytes as stored, which `checksums.sha256` lists.
+pub(crate) fn copy_read_hashed(src: &Path, dst: &Path) -> io::Result<String> {
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, None, true, false).map(|c| c.source_sum)
+}
+
+/// [`copy_plain`] of the stored file `src`, hashing what it reads with `hash_source` and what it
+/// writes with `hash_copy`. A sealed copy is sealed for its own place, so a sealed file is only
+/// copied as it is when it goes to the same place with the same key.
 fn copy_with(
     src: &StoredFile,
     dst: &Path,
     seal: Option<&crypt::Key>,
-    hash: bool,
+    hash_source: bool,
+    hash_copy: bool,
 ) -> io::Result<Copied> {
     let at = src.path();
     let target = match seal {
@@ -666,8 +675,8 @@ fn copy_with(
     let source = fs::File::open(at)?;
     let when = source.metadata()?.modified().ok();
     let mut staged = Staged::new(&target)?;
-    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash);
-    let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash);
+    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash_source);
+    let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash_copy);
     match (src.sealed_home(), seal) {
         (None, None) => io::copy(&mut r, &mut w).map(|_| ()),
         (Some((_, home)), None) => {

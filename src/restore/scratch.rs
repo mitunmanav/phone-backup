@@ -4,7 +4,7 @@
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
-use crate::store::{copy_hashed, copy_plain, is_sealed};
+use crate::store::{copy_hashed, copy_plain, copy_read_hashed, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -93,6 +93,26 @@ impl Scratch {
                 .set_modified(when)?;
         }
         Ok((copy, sum))
+    }
+
+    /// The plain copy, named `name` in `into`, of the file at `local` (one [`needs_copy`] sends
+    /// through a copy), whose bytes as stored must have the SHA-256 `sum`. They are hashed as the
+    /// copy is made, so the file is read once. Ok(None), with no copy left, when they do not
+    /// match: the file is damaged.
+    pub(super) fn opened_if_whole(
+        local: &Path,
+        name: &str,
+        into: Option<&Path>,
+        sum: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let into = into.ok_or(std::io::ErrorKind::NotFound)?;
+        let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
+        let read = copy_read_hashed(local, &copy)?;
+        if read.eq_ignore_ascii_case(sum) {
+            return Ok(Some(copy));
+        }
+        fs::remove_file(&copy)?;
+        Ok(None)
     }
 }
 

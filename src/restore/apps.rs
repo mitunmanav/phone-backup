@@ -1,7 +1,7 @@
 //! Restoring saved apps to a phone.
 
 use super::files::backup_sums;
-use super::scratch::Scratch;
+use super::scratch::{Scratch, needs_copy};
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold, par_map, stopped};
@@ -232,16 +232,19 @@ pub fn restore_apps(
         }
     }
     // Every installer is hashed once, a few at a time; Pause waits before each and Stop ends
-    // the check.
+    // the check. One that goes through a plain copy (sealed, or a path too long for adb.exe) is
+    // checked as that copy is made, just before its app is installed, so it is read once; a
+    // check alone makes no copies, so it hashes it here.
     let apks: Vec<&Path> = sets
         .iter()
         .flat_map(|(_, set)| set)
         .map(PathBuf::as_path)
         .collect();
+    let later = |apk: &Path| !check && needs_copy(apk);
     let whole = match &sums {
         Some(sums) => par_map(
             &apks,
-            |apk| !hold() && saved_whole(&root, apk, sums),
+            |apk| !hold() && (later(apk) || saved_whole(&root, apk, sums)),
             &mut |done| {
                 report(Msg::Progress {
                     done,
@@ -266,14 +269,16 @@ pub fn restore_apps(
         }
     }
     unfit.sort();
-    let unfit_said: Vec<String> = [
-        missing_piece_line(&unfit),
-        damaged_line(&damaged),
-        unchecked_line(&unchecked),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let left_out_said = |damaged: &[String]| -> Vec<String> {
+        [
+            missing_piece_line(&unfit),
+            damaged_line(damaged),
+            unchecked_line(&unchecked),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
     let left_out = unfit.len() + damaged.len() + unchecked.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
@@ -293,7 +298,7 @@ pub fn restore_apps(
                 names.join(", ")
             ),
         };
-        for line in unfit_said {
+        for line in left_out_said(&damaged) {
             said += " ";
             said += &line;
         }
@@ -311,24 +316,51 @@ pub fn restore_apps(
             n + 1,
             packages.len()
         )));
-        // One folder per app, deleted after; an installer that cannot be opened fails the app.
+        // One folder per app, deleted after; an installer that cannot be opened fails the app,
+        // and one copied that does not match its checksum leaves it out as damaged.
         let into = scratch.as_mut().and_then(|s| s.batch().ok());
-        let opened: Vec<PathBuf> = apks
-            .iter()
-            .map(|a| {
-                let name = plain_path(a);
-                let name = name.file_name().unwrap_or_default().to_string_lossy();
-                Scratch::pushable(a, &name, 0, into.as_deref(), false).map(|(p, _)| p)
-            })
-            .collect::<Result<_, _>>()
-            .unwrap_or_default();
-        let installed = match opened.is_empty() {
-            true => Err("its installer files could not be opened on this computer"),
-            false => device.install(&opened).map_err(|said| refused_why(&said)),
+        let mut opened = Vec::new();
+        let mut whole = true;
+        for apk in apks {
+            let name = plain_path(apk);
+            let name = name.file_name().unwrap_or_default().to_string_lossy();
+            let got = match needs_copy(apk) {
+                true => match sums.as_ref().and_then(|s| s.get(rel(&root, apk).as_str())) {
+                    Some(sum) => Scratch::opened_if_whole(apk, &name, into.as_deref(), sum),
+                    None => Ok(None),
+                },
+                false => Ok(Some(apk.to_path_buf())),
+            };
+            match got {
+                Ok(Some(copy)) => opened.push(copy),
+                Ok(None) => {
+                    whole = false;
+                    break;
+                }
+                Err(_) => {
+                    // A sealed file changed in any way no longer opens: its checksum tells
+                    // damage from a file this computer could not read.
+                    whole = !needs_copy(apk)
+                        || sums.as_ref().is_none_or(|s| saved_whole(&root, apk, s));
+                    opened.clear();
+                    break;
+                }
+            }
+        }
+        let installed = match (whole, opened.is_empty()) {
+            (false, _) => None,
+            (true, true) => Some(Err(
+                "its installer files could not be opened on this computer",
+            )),
+            (true, false) => Some(device.install(&opened).map_err(|said| refused_why(&said))),
         };
         if let Some(dir) = into {
             let _ = fs::remove_dir_all(dir);
         }
+        let Some(installed) = installed else {
+            damaged.push(pkg.clone());
+            continue;
+        };
         match installed {
             Ok(()) => done += 1,
             // An install cut short by Stop is not the phone refusing the app.
@@ -350,11 +382,14 @@ pub fn restore_apps(
     if !failed.is_empty() {
         msg += &format!(" Could not install: {}.", failed.join(", "));
     }
-    for line in unfit_said {
+    for line in left_out_said(&damaged) {
         msg += " ";
         msg += &line;
     }
-    Ok((msg, failed.len() + left_out))
+    Ok((
+        msg,
+        failed.len() + unfit.len() + damaged.len() + unchecked.len(),
+    ))
 }
 
 const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue.";

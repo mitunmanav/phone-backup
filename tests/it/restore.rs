@@ -515,6 +515,45 @@ fn a_changed_installer_is_left_out_of_an_app_restore() {
 }
 
 #[test]
+fn a_protected_app_backup_installs_each_app_whole() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.installed(), [["base.apk", "split_en.apk"]], "{said}");
+    forget(&root);
+}
+
+#[test]
+fn a_changed_sealed_installer_is_left_out_of_an_app_restore() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let sealed = root.join("apps/com.lost/split_en.apk.pbenc");
+    let mut bytes = fs::read(&sealed).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&sealed, bytes).unwrap();
+    let new = FakePhone::new();
+
+    let (check, _) = restore_apps(&new, &root, None, true, &quiet).unwrap();
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    let why = "Left out 1 app whose installer is damaged or was not saved whole: com.lost.";
+    assert!(check.contains(why), "{check}");
+    assert!(said.contains(why), "{said}");
+    assert_eq!(failed, 1);
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
 fn a_backup_without_its_checksum_list_installs_no_app_and_says_why() {
     let dest = folder();
     let root = apps_backed_up(dest.path());
