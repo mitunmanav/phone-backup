@@ -491,8 +491,14 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
         }
     }
     let text = sums_text(sums);
-    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || {
-        write_whole(&path, text.as_bytes())
+    // `sha256sum -c` refuses a file with no line, so with no sum left there is no file: a
+    // backup with no checksums yet, as before its first backup ended.
+    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || match text.is_empty() {
+        true => match disk::delete(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        },
+        false => write_whole(&path, text.as_bytes()),
     })
 }
 
@@ -508,9 +514,20 @@ pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
 
 /// The checksum file as it is saved; [`parse_sums`] reads it back.
 fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
-    sums.iter()
-        .map(|(path, sum)| format!("{sum}  {path}\n"))
-        .collect()
+    // Each line is "<sum>  <path>\n": its length is known, so the text is made in one string.
+    let size = sums.iter().fold(0usize, |n, (path, sum)| {
+        n.saturating_add(sum.len())
+            .saturating_add(path.as_str().len())
+            .saturating_add(3)
+    });
+    let mut text = String::with_capacity(size);
+    for (path, sum) in sums {
+        text.push_str(sum);
+        text.push_str("  ");
+        text.push_str(path.as_str());
+        text.push('\n');
+    }
+    text
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
@@ -898,6 +915,40 @@ mod tests {
         update_sums(dir.path(), &[], &[a], &quiet).unwrap();
         let text = fs::read_to_string(dir.path().join(CHECKSUMS)).unwrap();
         assert_eq!(text, format!("{ABC}  files/DCIM/a.jpg\n"));
+    }
+
+    #[test]
+    fn the_checksum_file_has_the_same_bytes_as_one_line_at_a_time_made() {
+        let mut sums = BTreeMap::new();
+        for path in [
+            "files/DCIM/a.jpg",
+            "files/Música/ü ñ.mp3",
+            "files/写真/猫.png",
+            "a",
+        ] {
+            sums.insert(BackupRel::new(path).unwrap(), ABC.to_string());
+        }
+        let one_at_a_time: String = sums
+            .iter()
+            .map(|(path, sum)| format!("{sum}  {path}\n"))
+            .collect();
+
+        assert_eq!(sums_text(&sums), one_at_a_time);
+        assert_eq!(sums_text(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn with_no_sum_left_there_is_no_checksum_file_rather_than_an_empty_one() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let a = dir.path().join("files/a.jpg");
+        update_sums(dir.path(), &[], &[a], &quiet).unwrap();
+
+        write_sums(dir.path(), &BTreeMap::new()).unwrap();
+        assert!(!dir.path().join(CHECKSUMS).exists());
+        // Again, with no file to remove.
+        write_sums(dir.path(), &BTreeMap::new()).unwrap();
+        assert!(!dir.path().join(CHECKSUMS).exists());
+        assert!(load_sums(dir.path()).unwrap().is_empty());
     }
 
     #[test]

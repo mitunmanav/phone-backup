@@ -1214,6 +1214,72 @@ mod tests {
         assert!(checked.is_ok(), "{checked:?}");
     }
 
+    /// Why `sha256sum -c` would refuse the backup's checksum file, as GNU Coreutils reads it: no
+    /// line to check, a line it cannot read, or a file whose contents differ. None when it passes,
+    /// or when there is no checksum file, as in a backup with no checksums yet. Where the
+    /// `sha256sum` command is found, it checks the file too.
+    fn refused_by_sha256sum(root: &Path) -> Option<String> {
+        let text = fs::read_to_string(root.join(crate::backup::CHECKSUMS)).ok()?;
+        if text.is_empty() {
+            return Some("the checksum file is empty".into());
+        }
+        for line in text.lines() {
+            let Some((sum, path)) = line.split_once("  ") else {
+                return Some(format!("cannot read the line {line:?}"));
+            };
+            match sha256(&root.join(path)) {
+                Ok(s) if s == sum => {}
+                found => return Some(format!("{path}: {found:?} is not {sum}")),
+            }
+        }
+        let gnu = std::process::Command::new("sha256sum")
+            .args(["--quiet", "-c", crate::backup::CHECKSUMS])
+            .current_dir(root)
+            .output();
+        match gnu {
+            Ok(out) if !out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stderr).into_owned())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_run_cut_off_while_replacing_every_listed_file_leaves_checksums_sha256sum_accepts() {
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                fs::create_dir_all(root.join("files")).unwrap();
+                let all = [root.join("files/a.jpg"), root.join("files/b.jpg")];
+                for path in &all {
+                    fs::write(path, "old").unwrap();
+                }
+                update_sums(root, &[], &all, &|_| {}).unwrap();
+                let mut sums = load_sums(root).unwrap();
+
+                let (_, cut) = cut_off(n, after, || -> io::Result<()> {
+                    let rec = Recorder::named(root, "r1", 1);
+                    drop_sums(root, &mut sums, &[&all[0], &all[1]])?;
+                    for path in &all {
+                        let mut staged = Staged::new(path)?;
+                        staged.file()?.write_all(b"new")?;
+                        place(staged, path, false, 3, false, &rec)?;
+                    }
+                    update_sums(root, &all, &all, &|_| {})?;
+                    Ok(())
+                });
+
+                let refused = refused_by_sha256sum(root);
+                assert_eq!(refused, None, "step {n}, {after:?}");
+                if !cut {
+                    assert!(root.join(crate::backup::CHECKSUMS).exists());
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_new_file_killed_right_after_it_took_its_place_is_still_listed_as_added() {
         let app = Killable::new(
