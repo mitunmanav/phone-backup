@@ -29,7 +29,7 @@
 
 use crate::store::Sealing;
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Nonce, Payload, Tag};
 use std::io::{self, Read, Write};
 use zeroize::Zeroizing;
 
@@ -49,6 +49,10 @@ pub const HEAD: u64 = (MAGIC.len() + ID) as u64;
 const CHUNK: usize = 1 << 20;
 
 const TAG: usize = 16;
+
+/// The first size of a chunk buffer. A buffer grows towards a whole chunk only as a file fills
+/// it, so a small file, such as a 4 KiB thumbnail, is not given two 1 MiB buffers.
+const FIRST_BUFFER: usize = 16 << 10;
 
 const FILE_INFO: &[u8] = b"phone-backup file key v1";
 
@@ -363,6 +367,30 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// Reads until `buf` holds `want` bytes or the input ends, growing `buf` (by doubling, from
+/// [`FIRST_BUFFER`]) only while the input fills it. Returns how much was read. A buffer left
+/// behind as it grows is zeroed, as it may hold plain bytes.
+fn fill(r: &mut impl Read, buf: &mut Zeroizing<Vec<u8>>, want: usize) -> io::Result<usize> {
+    if buf.len() < want.min(FIRST_BUFFER) {
+        *buf = Zeroizing::new(vec![0; want.min(FIRST_BUFFER)]);
+    }
+    let mut n = 0;
+    loop {
+        let room = buf.len().min(want);
+        let rest = buf.get_mut(n..room).ok_or_else(chunk_too_long)?;
+        n = n.saturating_add(read_full(r, rest)?);
+        if n < room || room == want {
+            return Ok(n);
+        }
+        let mut bigger = Zeroizing::new(vec![0; room.saturating_mul(2).min(want)]);
+        bigger
+            .get_mut(..n)
+            .ok_or_else(chunk_too_long)?
+            .copy_from_slice(buf.get(..n).ok_or_else(chunk_too_long)?);
+        *buf = bigger;
+    }
+}
+
 /// The key was already checked when the backup was unlocked, so a file that does not open is
 /// damaged, or was sealed for another backup.
 fn damaged() -> io::Error {
@@ -401,28 +429,26 @@ fn encrypt_chunks(
     let aad = bound.data();
     w.write_all(bound.magic())?;
     w.write_all(id)?;
-    let (mut cur, mut next) = (
-        Zeroizing::new(vec![0; chunk]),
-        Zeroizing::new(vec![0; chunk]),
-    );
-    let mut n = read_full(r, &mut cur)?;
+    let (mut cur, mut next) = (Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new()));
+    let mut n = fill(r, &mut cur, chunk)?;
     let (mut i, mut total) = (0u32, 0u64);
     loop {
         // Only a short chunk, or a full one with nothing after it, is the last.
         let m = if n == chunk {
-            read_full(r, &mut next)?
+            fill(r, &mut next, chunk)?
         } else {
             0
         };
         let last = m == 0;
-        let msg = cur.get(..n).ok_or_else(chunk_too_long)?;
+        let msg = cur.get_mut(..n).ok_or_else(chunk_too_long)?;
         let nonce = chunk_nonce(i, last);
-        let sealed = match &aad {
-            Some(aad) => cipher.encrypt(&nonce, Payload { msg, aad }),
-            None => cipher.encrypt(&nonce, msg),
-        }
-        .map_err(|_| io::Error::other("could not seal a chunk"))?;
-        w.write_all(&sealed)?;
+        // Sealed where it lies, then written with its tag after it: the same bytes as a sealed
+        // copy made beside it, without a new buffer for each chunk.
+        let tag = cipher
+            .encrypt_inout_detached(&nonce, aad.as_deref().unwrap_or_default(), msg.into())
+            .map_err(|_| io::Error::other("could not seal a chunk"))?;
+        w.write_all(msg)?;
+        w.write_all(&tag)?;
         total = total.saturating_add(n as u64);
         if last {
             return Ok(total);
@@ -442,8 +468,8 @@ fn decrypt(key: &Key, place: &str, r: &mut impl Read, w: &mut impl Write) -> io:
     let mut opener = Opener::new(key, place, r)?;
     let mut total: u64 = 0;
     while opener.open_next()? {
-        w.write_all(&opener.open)?;
-        total = total.saturating_add(opener.open.len() as u64);
+        w.write_all(opener.opened())?;
+        total = total.saturating_add(opener.len as u64);
     }
     Ok(total)
 }
@@ -457,14 +483,18 @@ pub struct Opener<R: Read> {
     cipher: Aes256Gcm,
     /// The data every chunk is bound to: none for a file sealed before 2.2.
     aad: Option<Vec<u8>>,
+    /// The size of a whole sealed chunk.
+    sealed_chunk: usize,
     /// The sealed chunk to open next, and the one after it, read ahead to tell the last one.
-    cur: Vec<u8>,
-    next: Vec<u8>,
+    /// Each is opened where it lies and then becomes `open`, so all three may hold plain bytes.
+    cur: Zeroizing<Vec<u8>>,
+    next: Zeroizing<Vec<u8>>,
     /// Bytes in `cur`; None once the last chunk is open.
     n: Option<usize>,
     i: u32,
-    /// The chunk opened last, handed out from `at`.
+    /// The chunk opened last, its first `len` bytes, handed out from `at`.
     open: Zeroizing<Vec<u8>>,
+    len: usize,
     at: usize,
 }
 
@@ -492,19 +522,26 @@ impl<R: Read> Opener<R> {
             reason = "the head read above is exactly the magic and the id"
         )]
         let id: [u8; ID] = head[4..].try_into().expect("HEAD is magic and id");
-        let mut cur = vec![0; sealed_chunk];
-        let n = read_full(&mut r, &mut cur)?;
+        let mut cur = Zeroizing::new(Vec::new());
+        let n = fill(&mut r, &mut cur, sealed_chunk)?;
         Ok(Opener {
             r,
             cipher: file_cipher(key, &id),
             aad,
+            sealed_chunk,
             cur,
-            next: vec![0; sealed_chunk],
+            next: Zeroizing::new(Vec::new()),
             n: Some(n),
             i: 0,
             open: Zeroizing::new(Vec::new()),
+            len: 0,
             at: 0,
         })
+    }
+
+    /// The plain bytes of the chunk opened last.
+    fn opened(&self) -> &[u8] {
+        self.open.get(..self.len).unwrap_or_default()
     }
 
     /// Opens the next chunk into `open`. False when every chunk was opened.
@@ -513,23 +550,27 @@ impl<R: Read> Opener<R> {
             return Ok(false);
         };
         // Only a short chunk, or a full one with nothing after it, is the last.
-        let m = if n == self.cur.len() {
-            read_full(&mut self.r, &mut self.next)?
+        let m = if n == self.sealed_chunk {
+            fill(&mut self.r, &mut self.next, self.sealed_chunk)?
         } else {
             0
         };
         let last = m == 0;
-        if n < TAG {
-            return Err(damaged());
-        }
-        let msg = self.cur.get(..n).ok_or_else(chunk_too_long)?;
+        let len = n.checked_sub(TAG).ok_or_else(damaged)?;
+        let (msg, tag) = self
+            .cur
+            .get_mut(..n)
+            .ok_or_else(chunk_too_long)?
+            .split_at_mut(len);
+        let tag = Tag::<Aes256Gcm>::try_from(&*tag).map_err(|_| damaged())?;
         let nonce = chunk_nonce(self.i, last);
-        let open = match &self.aad {
-            Some(aad) => self.cipher.decrypt(&nonce, Payload { msg, aad }),
-            None => self.cipher.decrypt(&nonce, msg),
-        };
-        self.open = Zeroizing::new(open.map_err(|_| damaged())?);
-        self.at = 0;
+        let aad = self.aad.as_deref().unwrap_or_default();
+        self.cipher
+            .decrypt_inout_detached(&nonce, aad, msg.into(), &tag)
+            .map_err(|_| damaged())?;
+        // The chunk just opened is handed out; the buffer handed out before is read into next.
+        std::mem::swap(&mut self.open, &mut self.cur);
+        (self.len, self.at) = (len, 0);
         if last {
             self.n = None;
         } else {
@@ -543,12 +584,12 @@ impl<R: Read> Opener<R> {
 
 impl<R: Read> Read for Opener<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.at == self.open.len() {
+        while self.at == self.len {
             if !self.open_next()? {
                 return Ok(0);
             }
         }
-        let open = self.open.get(self.at..).unwrap_or_default();
+        let open = self.opened().get(self.at..).unwrap_or_default();
         let k = buf.len().min(open.len());
         let (from, _) = open.split_at(k);
         let (to, _) = buf.split_at_mut(k);
@@ -944,6 +985,76 @@ mod tests {
     // Checked against Python's `cryptography` too.
     const KNOWN_PLACED: &str = "ea1b3de38e4b0f64bd955a970e3ce25501923fbe6e7427a3998318af15318da4";
 
+    /// Sealing as versions before 2.1.1 did: a whole chunk buffer read at once, and each chunk
+    /// sealed into a new buffer with its tag.
+    fn sealed_the_old_way(id: &[u8; ID], bound: Bound<'_>, chunk: usize, plain: &[u8]) -> Vec<u8> {
+        let cipher = file_cipher(&key(1), id);
+        let aad = bound.data();
+        let mut out = [&bound.magic()[..], id].concat();
+        let pieces: Vec<&[u8]> = if plain.is_empty() {
+            vec![&[]]
+        } else {
+            plain.chunks(chunk).collect()
+        };
+        for (i, msg) in pieces.iter().enumerate() {
+            let nonce = chunk_nonce(i as u32, i + 1 == pieces.len());
+            let sealed = match &aad {
+                Some(aad) => cipher.encrypt(&nonce, Payload { msg, aad }),
+                None => cipher.encrypt(&nonce, *msg),
+            };
+            out.extend(sealed.unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn sealing_in_place_writes_the_same_bytes_as_before() {
+        for bound in [Bound::Nothing, Bound::Place("files/dcim/a.jpg")] {
+            for (chunk, n) in [
+                (CHUNK, 0),
+                (CHUNK, 1),
+                (CHUNK, 4096),
+                (CHUNK, FIRST_BUFFER),
+                (CHUNK, FIRST_BUFFER + 1),
+                (CHUNK, CHUNK - 1),
+                (CHUNK, CHUNK),
+                (CHUNK, CHUNK + 1),
+                (CHUNK, 3 * CHUNK + 5),
+                (100, 1000),
+                (100, 1001),
+            ] {
+                let plain = sample(n);
+                let mut out = Vec::new();
+                encrypt_chunks(&key(1), &[2; ID], bound, chunk, &mut &plain[..], &mut out).unwrap();
+                assert!(
+                    out == sealed_the_old_way(&[2; ID], bound, chunk, &plain),
+                    "{bound:?}, {n} bytes in chunks of {chunk}"
+                );
+                let mut opened = Vec::new();
+                Opener::with_chunk(&key(1), "files/dcim/a.jpg", chunk, &out[..])
+                    .unwrap()
+                    .read_to_end(&mut opened)
+                    .unwrap();
+                assert!(opened == plain, "{bound:?}, {n} bytes in chunks of {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_file_gets_a_small_buffer() {
+        let mut buf = Zeroizing::new(Vec::new());
+        assert_eq!(fill(&mut &sample(4096)[..], &mut buf, CHUNK).unwrap(), 4096);
+        assert_eq!(buf.len(), FIRST_BUFFER);
+        let big = sample(3 * CHUNK);
+        let mut r = &big[..];
+        assert_eq!(fill(&mut r, &mut buf, CHUNK).unwrap(), CHUNK);
+        assert_eq!(buf.len(), CHUNK);
+        assert!(buf[..] == big[..CHUNK]);
+        // A buffer already grown is used again as it is.
+        assert_eq!(fill(&mut r, &mut buf, CHUNK).unwrap(), CHUNK);
+        assert!(buf[..] == big[CHUNK..2 * CHUNK]);
+    }
+
     #[test]
     fn a_file_sealed_for_one_place_does_not_open_at_another() {
         let k = key(1);
@@ -1113,6 +1224,29 @@ mod tests {
             let open = t.elapsed();
             let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
             println!("seal {:.0} MB/s, open {:.0} MB/s", mbs(seal), mbs(open));
+        }
+
+        /// How fast many small files, such as thumbnails, are sealed and opened.
+        #[test]
+        #[ignore = "timing run"]
+        fn seals_and_opens_20_000_small_files() {
+            let (k, plain) = (key(9), sample(4096));
+            let t = std::time::Instant::now();
+            let sealed: Vec<Vec<u8>> = (0..20_000)
+                .map(|_| encrypt_bytes(&k, PLACE, &plain))
+                .collect();
+            let seal = t.elapsed();
+            let t = std::time::Instant::now();
+            for s in &sealed {
+                decrypt_bytes(&k, PLACE, s).unwrap();
+            }
+            let open = t.elapsed();
+            let each = |d: std::time::Duration| d.as_secs_f64() * 1e6 / 20_000.0;
+            println!(
+                "small: 20,000 files of 4 KiB: seal {seal:?} ({:.1} µs each), open {open:?} ({:.1} µs each)",
+                each(seal),
+                each(open)
+            );
         }
     }
 }
