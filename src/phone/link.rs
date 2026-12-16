@@ -23,6 +23,7 @@ use crate::store::Tee;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -385,6 +386,26 @@ impl Link {
                     .ok()
                     .map(|o| String::from_utf8_lossy(&o).into_owned())
             }
+        }
+    }
+
+    /// A connection on which the adb server tells of each change to its list of devices, or
+    /// None when it cannot be followed. adb.exe has no such thing to take over: until the server
+    /// can be followed again, the list is asked for with [`Link::devices`].
+    pub(crate) fn follow(&self) -> Option<TcpStream> {
+        let started = Instant::now();
+        let args = words(&["track-devices"]);
+        match self.server.follow() {
+            Ok(socket) => {
+                log_direct(&args, Some(0), "", started);
+                Some(socket)
+            }
+            Err(Miss::Failed(why)) => {
+                let said = format!("the direct way failed ({why}); the list is asked for instead");
+                log_direct(&args, None, &said, started);
+                None
+            }
+            Err(Miss::Halted) => None,
         }
     }
 

@@ -260,8 +260,9 @@ struct App {
     rx: mpsc::Receiver<Event>,
     /// A job of the command bar runs; cleared when its last message reaches the window.
     busy: Arc<AtomicBool>,
-    /// The running job reads or writes a phone: phone detection waits meanwhile.
-    phone_job: Arc<AtomicBool>,
+    /// The phone watcher: told when the running job reads or writes a phone, as phone detection
+    /// waits meanwhile, and when to look again.
+    lookout: phone::Lookout,
     /// The number of the running or last job; messages of other jobs are dropped.
     job_id: u64,
     /// What the running copy or delete works on: the backup, and the one copied into.
@@ -617,23 +618,21 @@ impl App {
         }
         sound::warm();
         {
-            // Looks for phones every 2 seconds, except while a job is using a phone.
-            let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
-            thread::spawn(move || {
-                // The window hears only of changes, so it stays asleep while nothing happens.
-                let mut last = None;
-                loop {
-                    let look = || (phone::detect(), phone::adb_installed());
-                    if let Some((phones, _)) =
-                        jobs::new_look(busy.load(Ordering::Relaxed), &mut last, look)
-                    {
-                        if tx.send(Event::Msg(0, Msg::Phones(phones))).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
-                    }
-                    thread::sleep(Duration::from_secs(2));
+            // Looks for phones each time adb or Windows says a device changed, except while a
+            // job is using a phone.
+            let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
+            // The window hears only of changes, so it stays asleep while nothing happens.
+            let mut last = None;
+            phone::watch_phones(&app.lookout, move |list| {
+                let look = || (phone::detect_in(list()), phone::adb_installed());
+                if let Some((phones, _)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
+                    tx.send(Event::Msg(0, Msg::Phones(phones))).ok()?;
+                    ctx.request_repaint();
                 }
+                // A phone's battery is read again in a while.
+                Some(last.as_ref().is_some_and(|(phones, _)| {
+                    phones.iter().any(|p| matches!(p, Phone::Adb { .. }))
+                }))
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
@@ -679,7 +678,7 @@ impl App {
             tx,
             rx,
             busy: Arc::new(AtomicBool::new(false)),
-            phone_job: Arc::new(AtomicBool::new(false)),
+            lookout: phone::Lookout::default(),
             job_id: 0,
             tidying: None,
             phones_failed: Vec::new(),

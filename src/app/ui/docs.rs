@@ -287,6 +287,7 @@ impl App {
                     self.adb_missing(ui, t);
                     if ui.button("Check again").clicked() {
                         self.adb_ok = phone::adb_installed();
+                        self.lookout.look_again();
                     }
                 }
             }

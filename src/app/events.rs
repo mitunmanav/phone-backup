@@ -31,7 +31,7 @@ impl App {
             Event::End(job, _) if job != self.job_id => {}
             Event::End(_, end) => {
                 self.busy.store(false, Ordering::Relaxed);
-                self.phone_job.store(false, Ordering::Relaxed);
+                self.lookout.set_busy(false);
                 // Whatever the job wrote, the folder sizes shown may have changed.
                 self.sizes_changed();
                 match end {
@@ -108,6 +108,7 @@ impl App {
                 self.adb_working = false;
                 self.adb_ok = phone::adb_installed();
                 self.adb_err = r.err();
+                self.lookout.look_again();
             }
             Msg::Update(r) => {
                 self.update_working = false;
@@ -277,7 +278,7 @@ impl App {
             self.tool_busy
         } else {
             self.sizes_changed();
-            self.phone_job.store(false, Ordering::Relaxed);
+            self.lookout.set_busy(false);
             self.tool_busy.take()
         }
         .unwrap_or("");

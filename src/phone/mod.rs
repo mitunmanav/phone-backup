@@ -10,6 +10,7 @@ pub(crate) mod helper;
 pub(crate) mod link;
 mod setup;
 pub(crate) mod tar;
+mod track;
 mod wifi;
 pub(crate) mod wire;
 
@@ -29,7 +30,7 @@ pub use device::{AdbDevice, Device, Each, Landed, Listed};
 pub use devices::fuzz_devices;
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;
-pub use devices::{TWO_MTP, detect};
+pub use devices::{TWO_MTP, detect, detect_in};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use helper::fuzz_helper;
@@ -38,6 +39,7 @@ pub use setup::{check_update, explorer, get_adb, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use tar::fuzz_tar;
+pub use track::{Lookout, watch_phones};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 
 /// What kind of device an ADB device is: TVs and watches also have USB debugging.

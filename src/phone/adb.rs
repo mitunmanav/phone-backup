@@ -64,10 +64,20 @@ pub fn adb() -> Command {
     c
 }
 
+/// Set once the app ended the adb server as it closes: nothing may start it again.
+static SERVER_ENDED: AtomicBool = AtomicBool::new(false);
+
 /// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
 /// nothing to do about it while the app closes.
 pub fn stop_server() {
+    SERVER_ENDED.store(true, Ordering::Relaxed);
     stop_server_if(adb_installed());
+}
+
+/// True once [`stop_server`] ran: the phone list stops looking, as asking adb.exe for the list
+/// would start the server again.
+pub(crate) fn server_ended() -> bool {
+    SERVER_ENDED.load(Ordering::Relaxed)
 }
 
 /// `stop_server` when adb is `installed`; true when adb was asked.

@@ -138,7 +138,7 @@ impl App {
         }
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
-        self.phone_job.store(uses_phone(job), Ordering::Relaxed);
+        self.lookout.set_busy(uses_phone(job));
         self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
@@ -657,7 +657,8 @@ impl Paced {
     }
 }
 
-/// One look for phones, by `look`, every 2 seconds: what it found when that differs from `last`.
+/// One look for phones, by `look`, each time something may have changed: what it found when
+/// that differs from `last`.
 /// While `busy` a job uses the phone, and may change what the list shows, such as the battery,
 /// so nothing is looked at and the next look is sent whatever it finds. A look that fails inside
 /// counts the same, so a bad answer from one phone never ends the looking.

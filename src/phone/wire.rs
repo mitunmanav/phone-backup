@@ -7,7 +7,9 @@
 //!   `OKAY`, or `FAIL` and a reason in the same hex-length form. After `host:transport:<serial>`
 //!   is answered `OKAY`, every later request on that connection goes to the phone.
 //! - SERVICES.TXT: `host:devices-l` and `host-serial:<serial>:get-state` answer `OKAY`, then their
-//!   text in hex-length form, and the server closes the connection. `shell:<command>` runs a
+//!   text in hex-length form, and the server closes the connection. `host:track-devices` answers
+//!   `OKAY` and the list of devices in the same form, then keeps the connection open and sends
+//!   the list again each time it changes. `shell:<command>` runs a
 //!   command and gives what it prints until the connection closes. `sync:` starts the file
 //!   service.
 //! - SYNC.TXT: in sync mode a request is a 4-byte id, a 4-byte little-endian length, then that
@@ -160,6 +162,17 @@ impl Server {
         Ok(socket)
     }
 
+    /// A connection on which the server tells of each change to its list of devices
+    /// (`host:track-devices`), once it has sent the list as it is now. Read each later list
+    /// with [`next_list`]; the connection stays silent while nothing changes.
+    pub(crate) fn follow(&self) -> Got<TcpStream> {
+        let mut socket = self.connect()?;
+        ask(&mut socket, "host:track-devices")?;
+        next_list(&mut socket)?;
+        socket.set_read_timeout(None)?;
+        Ok(socket)
+    }
+
     /// The features the phone `serial` and this server both have, such as `shell_v2`.
     pub(crate) fn features(&self, serial: &str) -> Got<Vec<String>> {
         let said = self.query(&format!("host-serial:{serial}:features"))?;
@@ -169,6 +182,12 @@ impl Server {
             .map(|f| f.trim().to_string())
             .collect())
     }
+}
+
+/// The next list of devices on a connection from [`Server::follow`]: Err once it closes.
+pub(crate) fn next_list(socket: &mut TcpStream) -> Got<String> {
+    let bytes = read_block(socket, MOST_TEXT)?;
+    String::from_utf8(bytes).map_err(|_| failed("the answer was not text"))
 }
 
 /// Sends `request` in hex-length form and reads its `OKAY`.
@@ -626,6 +645,8 @@ pub(crate) mod fake {
         pub(crate) recvs: Arc<AtomicUsize>,
         /// Sync connections opened.
         pub(crate) syncs: Arc<AtomicUsize>,
+        /// Connections following the list of devices, kept open.
+        followers: Arc<Mutex<Vec<TcpStream>>>,
         fault: Arc<Mutex<Fault>>,
         tar: Arc<Mutex<Tar>>,
     }
@@ -662,15 +683,17 @@ pub(crate) mod fake {
                 lines: Arc::default(),
                 recvs: Arc::default(),
                 syncs: Arc::default(),
+                followers: Arc::default(),
                 fault: Arc::new(Mutex::new(Fault::None)),
                 tar: Arc::new(Mutex::new(Tar::Good)),
             };
-            let (phone, count, lines, recvs, syncs, fault, tar) = (
+            let (phone, count, lines, recvs, syncs, followers, fault, tar) = (
                 server.phone.clone(),
                 server.connections.clone(),
                 server.lines.clone(),
                 server.recvs.clone(),
                 server.syncs.clone(),
+                server.followers.clone(),
                 server.fault.clone(),
                 server.tar.clone(),
             );
@@ -678,12 +701,23 @@ pub(crate) mod fake {
                 for socket in listener.incoming() {
                     let Ok(socket) = socket else { return };
                     count.fetch_add(1, Ordering::Relaxed);
-                    let (phone, lines, recvs, syncs) =
-                        (phone.clone(), lines.clone(), recvs.clone(), syncs.clone());
+                    let (phone, lines, recvs, syncs, followers) = (
+                        phone.clone(),
+                        lines.clone(),
+                        recvs.clone(),
+                        syncs.clone(),
+                        followers.clone(),
+                    );
                     let fault = *fault.lock().unwrap();
                     let tar = *tar.lock().unwrap();
                     std::thread::spawn(move || {
-                        let _ = serve_one(socket, &phone, fault, tar, &lines, &recvs, &syncs);
+                        let kept = Kept {
+                            lines: &lines,
+                            recvs: &recvs,
+                            syncs: &syncs,
+                            followers: &followers,
+                        };
+                        let _ = serve_one(socket, &phone, fault, tar, kept);
                     });
                 }
             });
@@ -701,6 +735,21 @@ pub(crate) mod fake {
 
         pub(crate) fn server(&self) -> Server {
             Server::at(self.addr)
+        }
+
+        /// Sends the list of devices again on every connection following it, as a server does
+        /// when a phone comes, goes or changes state.
+        pub(crate) fn list_changed(&self) {
+            for socket in self.followers.lock().unwrap().iter_mut() {
+                let _ = socket.write_all(list_block().as_bytes());
+            }
+        }
+
+        /// Closes every connection following the list of devices, as a server that stops does.
+        pub(crate) fn drop_followers(&self) {
+            for socket in self.followers.lock().unwrap().drain(..) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
         }
 
         /// The file at `path` on the phone and its time.
@@ -748,15 +797,40 @@ pub(crate) mod fake {
         socket.write_all(format!("FAIL{:04x}{why}", why.len()).as_bytes())
     }
 
+    /// What the fake server counts and keeps, shared by its connections.
+    struct Kept<'a> {
+        lines: &'a Mutex<Vec<String>>,
+        recvs: &'a AtomicUsize,
+        syncs: &'a AtomicUsize,
+        followers: &'a Mutex<Vec<TcpStream>>,
+    }
+
+    /// The fake phone's line in `host:devices-l`.
+    pub(crate) fn listed() -> String {
+        format!(
+            "{SERIAL}             device product:fake model:Fake_Phone device:fake transport_id:1\n"
+        )
+    }
+
+    /// The list `host:track-devices` sends, serial and state only, in hex-length form.
+    fn list_block() -> String {
+        let list = format!("{SERIAL}\tdevice\n");
+        format!("{:04x}{list}", list.len())
+    }
+
     fn serve_one(
         mut socket: TcpStream,
         phone: &Phone,
         fault: Fault,
         tar: Tar,
-        lines: &Mutex<Vec<String>>,
-        recvs: &AtomicUsize,
-        syncs: &AtomicUsize,
+        kept: Kept,
     ) -> io::Result<()> {
+        let Kept {
+            lines,
+            recvs,
+            syncs,
+            followers,
+        } = kept;
         let request = read_request(&mut socket)?;
         match fault {
             Fault::Nonsense => return socket.write_all(b"WHAT"),
@@ -764,12 +838,14 @@ pub(crate) mod fake {
             _ => {}
         }
         if request == "host:devices-l" {
-            return okay_with(
-                &mut socket,
-                &format!(
-                    "{SERIAL}             device product:fake model:Fake_Phone device:fake transport_id:1\n"
-                ),
-            );
+            return okay_with(&mut socket, &listed());
+        }
+        if request == "host:track-devices" {
+            // Kept before the first list is read, so a change told after it reaches this one.
+            let mut all = followers.lock().unwrap();
+            socket.write_all(format!("OKAY{}", list_block()).as_bytes())?;
+            all.push(socket);
+            return Ok(());
         }
         if let Some(rest) = request.strip_prefix(&format!("host-serial:{SERIAL}:")) {
             return match rest {
