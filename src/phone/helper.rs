@@ -73,18 +73,46 @@ struct Installed {
     keep: bool,
 }
 
-impl Drop for Installed {
-    fn drop(&mut self) {
+impl Installed {
+    /// Removes the helper from the phone now, unless it stays as the phone's messages app. The
+    /// note says so when the phone still has it afterwards, or did not say. Done once: dropping
+    /// it after does nothing more.
+    fn remove(&mut self) -> Option<String> {
         let serial = self.serial.as_str();
         if self.port != 0 {
             let forward = format!("tcp:{}", self.port);
             let _ = logged(adb().args(["-s", serial, "forward", "--remove", &forward]));
+            self.port = 0;
         }
         // Also when the user made it the messages app after this job stopped waiting for that.
-        if !self.keep && removable(sms_app(serial)) {
-            let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+        if self.keep || !removable(sms_app(serial)) {
+            return None;
         }
+        self.keep = true;
+        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+        let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+        still_installed(listed.as_deref()).then(|| NOT_REMOVED.to_string())
     }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+/// What the user hears when the helper should have left the phone but may still be on it.
+pub const NOT_REMOVED: &str = "Phone Backup Helper could not be removed from the phone. The next backup or restore with this phone removes it, or remove it yourself in the phone's Settings, under Apps.";
+
+/// Whether the helper may still be on the phone, from its answer to `pm list packages` with the
+/// helper's name (None: the phone did not answer). That command also lists apps whose name only
+/// starts with the helper's, so only the helper's own line counts.
+fn still_installed(listed: Option<&str>) -> bool {
+    let own = format!("package:{PACKAGE}");
+    listed.is_none_or(|out| out.lines().any(|line| line.trim() == own))
 }
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
@@ -252,8 +280,20 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
     Ok(Notice { installed, key })
 }
 
-impl Drop for Notice {
-    fn drop(&mut self) {
+impl Notice {
+    /// Closes the notice and removes the helper now, as dropping it does. The note says when
+    /// the phone may still have the helper afterwards; none when it stays as the messages app.
+    pub fn remove(mut self) -> Option<String> {
+        self.close();
+        self.installed.remove()
+    }
+
+    /// Takes the phone off the list of those showing a notice. A helper that stays as the
+    /// messages app is told to close it; removing the helper closes it otherwise. Done once.
+    fn close(&mut self) {
+        if self.installed.keep {
+            return;
+        }
         let serial = self.installed.serial.clone();
         SHOWING
             .lock()
@@ -266,6 +306,12 @@ impl Drop for Notice {
             let close = notice_line(&self.key, false, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -420,12 +466,28 @@ impl Drop for Helper {
     /// messages app keeps waiting ten minutes for this connection to go quiet before it stops.
     /// The answer is not waited for.
     fn drop(&mut self) {
+        self.bye();
+    }
+}
+
+impl Helper {
+    /// Says bye once (see `drop`).
+    fn bye(&mut self) {
         let conn = self.conn.get_mut();
         if conn.broken {
             return;
         }
         let _ = conn.writer.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = conn.send(&format!(r#"{{"id":"{}","op":"bye"}}"#, next_id("bye")));
+        conn.broken = true;
+    }
+
+    /// Ends the helper and removes it from the phone now, as dropping it does. The note says
+    /// when the phone may still have it afterwards; none when it stays on purpose, as the
+    /// phone's messages app or for the restore's notice. Use it no more after.
+    pub fn remove(&mut self) -> Option<String> {
+        self.bye();
+        self.installed.as_mut().and_then(Installed::remove)
     }
 }
 
@@ -1276,6 +1338,19 @@ mod tests {
     #[test]
     fn a_helper_of_another_protocol_is_not_trusted() {
         assert!(hello_answer(r#"{"id":1,"ok":true,"proto":2,"proof":"p"}"#).is_err());
+    }
+
+    #[test]
+    fn a_helper_still_listed_or_not_asked_about_after_its_removal_is_told() {
+        assert!(still_installed(Some(&format!("package:{PACKAGE}\n"))));
+        assert!(still_installed(Some(&format!(
+            "package:{PACKAGE}.test\r\npackage:{PACKAGE}\r\n"
+        ))));
+        // The phone did not answer, as when it was unplugged at the end.
+        assert!(still_installed(None));
+
+        assert!(!still_installed(Some("")));
+        assert!(!still_installed(Some(&format!("package:{PACKAGE}.test\n"))));
     }
 
     #[test]

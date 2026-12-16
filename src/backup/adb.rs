@@ -1218,10 +1218,10 @@ fn save_personal(
         }
         out.saved.push((label, kept));
     }
-    if helper.is_some() {
+    if let Some(mut helper) = helper {
         status(helper::REMOVING);
+        out.notes.extend(helper.remove());
     }
-    drop(helper);
     out
 }
 

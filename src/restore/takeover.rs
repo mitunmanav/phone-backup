@@ -12,7 +12,7 @@
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::Msg;
 use crate::phone::changed::put_back_left;
-use crate::phone::{Changed, Device, is_wifi, mark_of};
+use crate::phone::{Changed, Device, Notice, is_wifi, mark_of};
 use std::path::{Path, PathBuf};
 
 /// Reads airplane mode as "enabled" or "disabled"; with " enable" or " disable", switches it.
@@ -86,13 +86,18 @@ pub fn take_over(
     let notice = device.notice(transfer, &say).ok();
     let airplane = turn_on(device, marks);
     let mut result = work();
-    drop(notice);
-    if airplane.is_some_and(|on| !on.put_back()) {
+    let mut add = |line: &str| {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(STILL_ON);
+        text.push_str(line);
+    };
+    if let Some(note) = notice.and_then(Notice::remove) {
+        add(&note);
+    }
+    if airplane.is_some_and(|on| !on.put_back()) {
+        add(STILL_ON);
     }
     result
 }

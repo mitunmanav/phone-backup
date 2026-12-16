@@ -700,9 +700,11 @@ impl SmsRoleLoan<'_> {
         take_sms_role(&self.helper, self.phone, self.report, &mut self.previous)
     }
 
-    /// Gives the messages app back now. The note says so when the helper had to stay.
-    fn give_back(mut self) -> Option<String> {
-        self.hand_back()
+    /// Gives the messages app back now, then removes the helper. The notes say so when the
+    /// helper had to stay, or could not be removed.
+    fn give_back(mut self) -> Vec<String> {
+        let back = self.hand_back();
+        back.into_iter().chain(self.helper.remove()).collect()
     }
 
     /// Gives the messages app back, if it was asked for and not given back yet.
