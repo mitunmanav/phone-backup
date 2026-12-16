@@ -2096,6 +2096,32 @@ mod tests {
         assert!(lines[1].contains("missing") && lines[1].contains("files/b.txt"));
     }
 
+    #[test]
+    fn copies_checked_side_by_side_are_still_told_a_version_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..30).map(|i| format!("files/{i:02}.txt")).collect();
+        for (n, run) in ["r1", "r2", "r3", "r4"].iter().enumerate() {
+            let files: Vec<(&str, String)> = names
+                .iter()
+                .map(|p| (p.as_str(), format!("{run} {p}")))
+                .collect();
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            backup(root, run, n as i64 + 1, &files);
+        }
+        fs::write(root.join("history/r2/files/07.txt"), "changed").unwrap();
+        fs::remove_file(root.join("history/r3/files/03.txt")).unwrap();
+        fs::write(root.join("history/r4/files/29.txt"), "changed").unwrap();
+
+        let HistoryCheck { checked, lines, .. } = verify_history(root, &|_| {});
+
+        assert_eq!(checked, 3 * 30 - 1);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("changed") && lines[0].contains("files/07.txt"));
+        assert!(lines[1].contains("missing") && lines[1].contains("files/03.txt"));
+        assert!(lines[2].contains("changed") && lines[2].contains("files/29.txt"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_history_copy_reached_through_a_link_is_not_read() {
@@ -2765,6 +2791,46 @@ mod tests {
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
                 peak_memory()
             );
+        }
+
+        /// The copies kept in history checked by Verify: 4 versions of 5,000 small files each.
+        #[test]
+        #[ignore = "timing run"]
+        fn history_check_of_20_000_copies() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for n in 1..=4u64 {
+                let name = format!("r{n}");
+                let replaced = added(0, 5_000)
+                    .into_iter()
+                    .map(|(path, _)| {
+                        let at = root.join(HISTORY).join(&name).join(path.as_str());
+                        if path.as_str().ends_with("000.jpg") {
+                            fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        }
+                        fs::write(&at, format!("{name} {path}")).unwrap();
+                        let sum = Some(crate::backup::sha256(&at).unwrap());
+                        Replaced { path, size: 0, sum }
+                    })
+                    .collect();
+                let run = Run {
+                    name: name.clone(),
+                    when: n as i64,
+                    seq: n,
+                    how: "USB or Wi-Fi".into(),
+                    replaced,
+                    finished: true,
+                    ..Run::default()
+                };
+                fs::write(root.join(HISTORY).join(&name).join(RUN), run.to_json()).unwrap();
+            }
+
+            let started = Instant::now();
+            let found = verify_history(root, &|_| {});
+            let took = started.elapsed();
+
+            assert_eq!((found.checked, found.lines.len()), (20_000, 0), "{found:?}");
+            println!("history: 20,000 copies checked in {took:?}");
         }
     }
 }

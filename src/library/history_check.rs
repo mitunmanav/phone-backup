@@ -2,11 +2,11 @@
 
 use crate::backup::sha256;
 use crate::disk::{BackupRoot, no_link_below};
-use crate::job::{Msg, stopped};
-use crate::library::history::{HISTORY, RUN, record_changed, run_dir, try_runs};
+use crate::job::{Msg, par_map, stopped};
+use crate::library::history::{HISTORY, RUN, Replaced, record_changed, run_dir, try_runs};
 use crate::store::StoredFile;
 use crate::words::{count, files};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What re-hashing the copies kept in history found.
 #[derive(Debug, Default, PartialEq)]
@@ -17,6 +17,44 @@ pub struct HistoryCheck {
     pub no_sum: usize,
     /// Problems in words, one line per version that has any.
     pub lines: Vec<String>,
+}
+
+/// What re-hashing one copy kept in history found.
+enum Seen {
+    /// Reached through a link or junction, so not read.
+    Unread,
+    Missing,
+    /// It has a recorded sum, and matches it.
+    Matches,
+    /// It has a recorded sum and no longer matches it, or, unlocked, its seal does not open.
+    Changed,
+    /// There, but with no recorded sum.
+    NoSum,
+    /// Not looked at: Stop was pressed.
+    NotLooked,
+}
+
+/// Re-hashes the copy `r` kept in the history folder `dir` of the backup at `root`.
+fn look_at(root: &Path, dir: &Path, r: &Replaced, unlocked: bool) -> Seen {
+    let at = dir.at(&r.path);
+    if !no_link_below(root, &at) {
+        return Seen::Unread;
+    }
+    match &r.sum {
+        Some(want) => match sha256(&at) {
+            Err(_) => Seen::Missing,
+            Ok(s) => {
+                let opens = || !unlocked || StoredFile::at(&at).opens().is_ok();
+                if s != *want || !opens() {
+                    Seen::Changed
+                } else {
+                    Seen::Matches
+                }
+            }
+        },
+        None if !at.is_file() => Seen::Missing,
+        None => Seen::NoSum,
+    }
 }
 
 /// Re-hashes every replaced copy kept in history. A copy with no recorded sum (from a run that
@@ -32,11 +70,44 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
             return found;
         }
     };
-    let total: usize = runs.iter().map(|r| r.replaced.len()).sum();
-    let mut done = 0;
     // Unlocked, a sealed copy is also opened, which shows one sealed for another place.
     let unlocked = crate::password::key(root).is_some();
-    for run in &runs {
+    // Every copy of every version is checked side by side; the words come after, a version
+    // at a time.
+    let dirs: Vec<Option<PathBuf>> = runs.iter().map(|r| run_dir(root, &r.name)).collect();
+    let copies: Vec<(usize, &Replaced)> = runs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| dirs.get(*i).is_some_and(Option::is_some))
+        .flat_map(|(i, run)| run.replaced.iter().map(move |r| (i, r)))
+        .collect();
+    let mut shown = usize::MAX;
+    let seen = par_map(
+        &copies,
+        |&(i, r)| match dirs.get(i).and_then(Option::as_ref) {
+            Some(dir) if !stopped() => look_at(root, dir, r, unlocked),
+            _ => Seen::NotLooked,
+        },
+        &mut |n| {
+            if n != shown {
+                shown = n;
+                report(Msg::Progress {
+                    done: n,
+                    total: copies.len(),
+                    now: copies
+                        .get(n)
+                        .and_then(|&(i, r)| Some((runs.get(i)?, r)))
+                        .map(|(run, r)| format!("{HISTORY}/{}/{}", run.name, r.path))
+                        .unwrap_or_default(),
+                });
+            }
+        },
+    );
+    if stopped() {
+        return found;
+    }
+    let mut seen = seen.into_iter();
+    for (run, dir) in runs.iter().zip(&dirs) {
         if record_changed(root, &run.name) {
             found.lines.push(format!(
                 "Version {}: its record ({HISTORY}/{}/{RUN}) was changed since Phone Backup last saved it, so the checksums it lists cannot be trusted.",
@@ -51,38 +122,22 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
                 run.name
             ));
         }
-        let Some(dir) = run_dir(root, &run.name) else {
+        if dir.is_none() {
             continue;
-        };
+        }
         let (mut changed, mut missing, mut unread) = (Vec::new(), Vec::new(), Vec::new());
-        for r in &run.replaced {
-            if stopped() {
-                return found;
-            }
-            report(Msg::Progress {
-                done,
-                total,
-                now: format!("{HISTORY}/{}/{}", run.name, r.path),
-            });
-            done += 1;
-            let at = dir.at(&r.path);
-            if !no_link_below(root, &at) {
-                unread.push(r.path.as_str());
-                continue;
-            }
-            match &r.sum {
-                Some(want) => match sha256(&at) {
-                    Err(_) => missing.push(r.path.as_str()),
-                    Ok(s) => {
-                        found.checked += 1;
-                        let opens = || !unlocked || StoredFile::at(&at).opens().is_ok();
-                        if s != *want || !opens() {
-                            changed.push(r.path.as_str());
-                        }
-                    }
-                },
-                None if !at.is_file() => missing.push(r.path.as_str()),
-                None => found.no_sum += 1,
+        for (r, seen) in run.replaced.iter().zip(seen.by_ref()) {
+            let path = r.path.as_str();
+            match seen {
+                Seen::Unread => unread.push(path),
+                Seen::Missing => missing.push(path),
+                Seen::Matches => found.checked += 1,
+                Seen::Changed => {
+                    found.checked += 1;
+                    changed.push(path);
+                }
+                Seen::NoSum => found.no_sum += 1,
+                Seen::NotLooked => {}
             }
         }
         for (list, what) in [
