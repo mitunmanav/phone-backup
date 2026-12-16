@@ -30,9 +30,12 @@ pub use staging::{
 };
 pub use walk::{Found, Walk, walk};
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Gives the file at `from` a second name `to` (a hard link), never over a file already
 /// named `to`. Fails on a drive without hard links (exFAT, FAT32); callers fall back to a copy.
@@ -225,15 +228,87 @@ pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
 /// file is opened without following a link, and the folders are looked at again once it is
 /// open, so a link swapped in after the first look is refused too.
 pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
-    let refused = || io::Error::other("a link or junction is on its way");
-    if !no_link_below(root, path) {
-        return Err(refused());
+    Inside::new(root).open(path)
+}
+
+/// [`open_inside`] for many files of one backup, such as every file one Verify reads. Before a
+/// file is opened, a folder already found to be no link is not looked at again; the file itself
+/// still is. Once a file is open, every part of its path is looked at again, as in
+/// [`open_inside`], so a folder swapped for a link meanwhile is still refused. Safe to use from
+/// several threads at once.
+pub struct Inside<'a> {
+    root: &'a Path,
+    /// Folders below `root` found to be no link.
+    clear: Mutex<HashSet<PathBuf>>,
+    /// How many parts were looked at before opening, for the tests.
+    looked: AtomicUsize,
+}
+
+impl<'a> Inside<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Inside {
+            root,
+            clear: Mutex::new(HashSet::new()),
+            looked: AtomicUsize::new(0),
+        }
     }
-    let file = open_no_follow(path)?;
-    if !no_link_below(root, path) {
-        return Err(refused());
+
+    /// Opens `path`, a file below the backup, to read; see [`open_inside`].
+    pub fn open(&self, path: &Path) -> io::Result<fs::File> {
+        let refused = || io::Error::other("a link or junction is on its way");
+        if !self.no_link_before(path) {
+            return Err(refused());
+        }
+        let file = open_no_follow(path)?;
+        if !no_link_below(self.root, path) {
+            // Something was swapped for a link: no folder is taken as clear any more.
+            if let Ok(mut clear) = self.clear.lock() {
+                clear.clear();
+            }
+            return Err(refused());
+        }
+        Ok(file)
     }
-    Ok(file)
+
+    /// [`no_link_below`], with the folders already found clear left out.
+    fn no_link_before(&self, path: &Path) -> bool {
+        let Ok(below) = path.strip_prefix(self.root) else {
+            return false;
+        };
+        if !below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return false;
+        }
+        let mut parts = path.ancestors().take_while(|p| *p != self.root);
+        if parts.next().is_some_and(|file| self.is_link(file)) {
+            return false;
+        }
+        let fresh: Vec<&Path> = match self.clear.lock() {
+            // Every folder above a clear one was found clear with it.
+            Ok(clear) => parts.take_while(|dir| !clear.contains(*dir)).collect(),
+            Err(_) => parts.collect(),
+        };
+        if fresh.iter().any(|dir| self.is_link(dir)) {
+            return false;
+        }
+        if let Ok(mut clear) = self.clear.lock() {
+            clear.extend(fresh.into_iter().map(Path::to_path_buf));
+        }
+        true
+    }
+
+    fn is_link(&self, path: &Path) -> bool {
+        self.looked.fetch_add(1, Ordering::Relaxed);
+        is_link(path)
+    }
+
+    /// How many parts of paths were looked at before opening.
+    #[cfg(test)]
+    fn looked(&self) -> usize {
+        self.looked.load(Ordering::Relaxed)
+    }
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one.
@@ -788,6 +863,65 @@ mod tests {
         assert!(open_inside(dir.path(), &dir.path().join("linked/secret.txt")).is_err());
         // A file turned into a link after the folders were looked at is still refused.
         assert!(open_no_follow(&files.join("b.txt")).is_err());
+    }
+
+    /// Makes `link` a link to the folder `to`: a junction on Windows.
+    fn link_folder(to: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, link).unwrap();
+    }
+
+    #[test]
+    fn each_folder_is_looked_at_once_before_its_files_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..100)
+            .map(|i| dir.path().join(format!("files/{}/{i}.jpg", i % 2)))
+            .collect();
+        for f in &files {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "x").unwrap();
+        }
+        let inside = Inside::new(dir.path());
+
+        for f in &files {
+            inside.open(f).unwrap();
+        }
+
+        // Each file, then `files`, `files/0` and `files/1` once.
+        assert_eq!(inside.looked(), 100 + 3);
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_after_it_was_looked_at_is_refused() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = dir.path().join("files").join("DCIM");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.jpg"), "photo").unwrap();
+        fs::write(outside.path().join("a.jpg"), "not the backup's").unwrap();
+        fs::write(outside.path().join("b.jpg"), "not the backup's").unwrap();
+        let inside = Inside::new(dir.path());
+        inside.open(&folder.join("a.jpg")).unwrap();
+
+        fs::remove_dir_all(&folder).unwrap();
+        link_folder(outside.path(), &folder);
+
+        // The folder was found clear before, so it is not looked at again before opening; the
+        // look after opening refuses it.
+        assert!(inside.open(&folder.join("a.jpg")).is_err());
+        // Then no folder is taken as clear: the next file is refused before it is opened.
+        let looked = inside.looked();
+        assert!(inside.open(&folder.join("b.jpg")).is_err());
+        assert_eq!(inside.looked(), looked + 2);
     }
 
     #[test]

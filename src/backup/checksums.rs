@@ -621,9 +621,10 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let unlocked = crate::password::key(root).is_some();
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
+    let inside = disk::Inside::new(root);
     let found = par_map(
         &list,
-        |(path, sum)| match (!stopped()).then(|| read_inside(root, path)) {
+        |(path, sum)| match (!stopped()).then(|| read_inside(&inside, root, path)) {
             None => None,
             Some(Ok(s)) if s == **sum && !unlocked => None,
             Some(Ok(s)) if s == **sum => match StoredFile::at(&root.at(path)).opens() {
@@ -778,8 +779,9 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 
 /// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
 /// it could lead anywhere on this computer, so the file counts as one that could not be read.
-fn read_inside(root: &Path, path: &BackupRel) -> io::Result<String> {
-    to_hex(sha256_of(disk::open_inside(root, &root.at(path))?)?)
+/// `inside` opens files of the backup at `root`.
+fn read_inside(inside: &disk::Inside, root: &Path, path: &BackupRel) -> io::Result<String> {
+    to_hex(sha256_of(inside.open(&root.at(path))?)?)
 }
 
 /// "for example a, b, c": the first three paths.
