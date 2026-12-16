@@ -35,23 +35,34 @@ Every phase keeps all of these. A change that needs to break one is dropped, not
 "Now" is measured unless it says otherwise. "Stretch" is the goal. "Known floor" is the best
 a measurement already showed is possible, where there is one.
 
-| What | Now | Stretch | Known floor | Measured by |
-|---|---|---|---|---|
-| Computer work per small file in a backup | 3.7 to 4.0 ms | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test |
-| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | under 1 s | not known | same |
-| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | under 1 s | not known | same |
-| Real phone, small files (files a second) | not measured | 25× phase 0 | not known | phone run, phase 0 |
-| Real phone, big files (MB/s) | not measured | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 |
-| Wait added to each adb command | +6.5 to +54 ms | 0 | 0 (no command at all, phase 3) | `poll` speed test |
-| Idle memory (private) | 313 MB | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script |
-| GPU memory at idle | 400 MB | 4 MB | 160 MB (OpenGL) | GPU counters |
-| Idle CPU, no phone | 0.84 % of a core | 0.01 % | 0.27 % (OpenGL) | 60 s of process time |
-| GPU while a backup runs | 8.8 % | 0.1 % | not known | GPU counters |
-| Verify, 50,000 small files | 6.3 s | 0.06 s | 2.0 s (hashing alone, files cached) | speed test |
-| Version record of 200,000 files | 0.97 s, 375 MB peak | 10 ms, 4 MB | not known | speed test |
-| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | one per backup | one per backup | counting test |
-| Phone-size reading on a big phone | fails, then rescans every 30 s | once | once | counting test |
-| Start to window | 29 to 445 ms | 5 ms | not known | script |
+| What | Now | Stretch | Known floor | Measured by | After phase 8 |
+|---|---|---|---|---|---|
+| Computer work per small file in a backup | 3.7 to 4.0 ms | 0.04 ms (100×) | flush alone 0.37 ms on 4 threads; not tried with more | `restore::speed` 20,000-file test | not changed by phase 8 |
+| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | under 1 s | not known | same | not changed by phase 8 |
+| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | under 1 s | not known | same | not changed by phase 8 |
+| Real phone, small files (files a second) | not measured | 25× phase 0 | not known | phone run, phase 0 | not changed by phase 8 |
+| Real phone, big files (MB/s) | not measured | 25× phase 0, or the cable's limit | the cable | phone run, phase 0 | not changed by phase 8 |
+| Wait added to each adb command | +6.5 to +54 ms | 0 | 0 (no command at all, phase 3) | `poll` speed test | not changed by phase 8 |
+| Idle memory (private) | 313 MB | 3 MB (100×) | 82 MB (OpenGL) | Task Manager / script | not changed by phase 8 |
+| GPU memory at idle | 400 MB | 4 MB | 160 MB (OpenGL) | GPU counters | not changed by phase 8 |
+| Idle CPU, no phone | 0.84 % of a core | 0.01 % | 0.27 % (OpenGL) | 60 s of process time | not changed by phase 8 |
+| GPU while a backup runs | 8.8 % | 0.1 % | not known | GPU counters | not changed by phase 8 |
+| Verify, 50,000 small files | 6.3 s | 0.06 s | 2.0 s (hashing alone, files cached) | speed test | 4.8 s against 6.2 s for the old code in the same run (1.3×); 3.5 s when the computer was less busy |
+| Version record of 200,000 files | 0.97 s, 375 MB peak | 10 ms, 4 MB | not known | speed test | not changed by phase 8 |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | one per backup | one per backup | counting test | not changed by phase 8 |
+| Phone-size reading on a big phone | fails, then rescans every 30 s | once | once | counting test | not changed by phase 8 |
+| Start to window | 29 to 445 ms | 5 ms | not known | script | not changed by phase 8 |
+| Sealing 20,000 files of 4 KiB (password on) | 11.3 s (563 µs a file), measured in phase 8 | not set | not known | `crypt::speed` small-file test | 0.11 s (5.6 µs a file, 100×); opening 18.4 to 5.1 µs a file |
+| Sealing one 256 MB file | 1,117 MB/s seal, 716 MB/s open, measured in phase 8 | not set | not known | `crypt::speed` 256 MB test | 1,737 MB/s seal, 900 MB/s open |
+| Password on, then off, 5,000 small files | 19.5 s on, 17.6 s off, measured in phase 8 | not set | not known | `protect::speed` test | 9.3 s on, 8.9 s off (2×) |
+| Verify of 20,000 copies kept in history | 3.95 s, measured in phase 8 | not set | not known | `history::speed` test | 1.95 s (2×) |
+| HEIC to JPG, 200 photos | 0.66 s with the repo's tiny sample, measured in phase 8 | not set | not known | `heic::speed` test | 0.66 s: no change with a tiny photo, where saving the JPG is the time; real phone photos not measured |
+
+Phase 8 numbers come from one run of the old code (2.1.1 at `abba181`) and the new code side by side,
+on the same laptop, while other work was running on it. Both builds sat on the same drive: a copy of
+the old code built under the temp folder ran up to 25 times slower on file writes, so the numbers
+in the phase 8 commit messages for the password, Verify, history and HEIC steps, which were measured
+against that copy, overstate the gain. The numbers above are the fair ones.
 
 ## Where the big multiples can come from
 
