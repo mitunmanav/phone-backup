@@ -368,6 +368,50 @@ fn scripts_find_the_windows_sdk_where_it_was_installed() {
     }
 }
 
+/// Cheap passwords are for tests only. They are turned on by the dev-dependency alone, which
+/// cargo uses for test builds, and by no build command, so the app always has the full cost.
+#[test]
+fn cheap_test_passwords_are_only_turned_on_by_tests() {
+    const NAME: &str = "cheap-test-passwords";
+    let cargo = read("Cargo.toml");
+    let mut section = "";
+    let mut named = Vec::new();
+    for line in cargo.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if line.contains(NAME) && !line.starts_with('#') {
+            named.push((section, line));
+        }
+    }
+    let dev = format!("phone-backup = {{ path = \".\", features = [\"{NAME}\"] }}");
+    assert_eq!(
+        named,
+        [
+            ("[features]", format!("{NAME} = []").as_str()),
+            ("[dev-dependencies]", dev.as_str()),
+        ],
+        "Cargo.toml must name {NAME} only as a feature and in the one [dev-dependencies] line \
+         that turns it on, so no normal or release build has it."
+    );
+    let mut files: Vec<String> = fs::read_dir(repo().join(".github/workflows"))
+        .unwrap()
+        .map(|e| {
+            format!(
+                ".github/workflows/{}",
+                e.unwrap().file_name().to_string_lossy()
+            )
+        })
+        .collect();
+    files.extend([".cargo/config.toml".into(), "fuzz/Cargo.toml".into()]);
+    for file in files {
+        let text = read(&file);
+        assert!(
+            !text.contains(NAME) && !text.contains("--all-features"),
+            "{file} turns on {NAME} or every feature: builds outside tests must keep the full password cost."
+        );
+    }
+}
+
 #[test]
 fn a_release_publishes_the_version_its_source_says() {
     // The tag points at the commit merged, so rewriting the number on the build machine would
