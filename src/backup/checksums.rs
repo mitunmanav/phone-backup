@@ -624,7 +624,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let inside = disk::Inside::new(root);
     let found = par_map(
         &list,
-        |(path, sum)| match (!stopped()).then(|| read_inside(&inside, root, path)) {
+        |(path, sum)| match (!stopped()).then(|| read_inside(&inside, &root.at(path))) {
             None => None,
             Some(Ok(s)) if s == **sum && !unlocked => None,
             Some(Ok(s)) if s == **sum => match StoredFile::at(&root.at(path)).opens() {
@@ -777,11 +777,11 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     Err(msg.trim_end().to_string())
 }
 
-/// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
-/// it could lead anywhere on this computer, so the file counts as one that could not be read.
-/// `inside` opens files of the backup at `root`.
-fn read_inside(inside: &disk::Inside, root: &Path, path: &BackupRel) -> io::Result<String> {
-    to_hex(sha256_of(inside.open(&root.at(path))?)?)
+/// The SHA-256 of `path`, a file inside the backup that `inside` opens. A link or junction on
+/// its way is not followed: it could lead anywhere on this computer, so the file counts as one
+/// that could not be read. The file read is the one checked: it is hashed as it was opened.
+pub(crate) fn read_inside(inside: &disk::Inside, path: &Path) -> io::Result<String> {
+    to_hex(sha256_of(inside.open(path)?)?)
 }
 
 /// "for example a, b, c": the first three paths.

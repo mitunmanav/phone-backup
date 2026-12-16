@@ -1,11 +1,12 @@
 //! Checking the copies kept in a backup's history against their recorded checksums.
 
-use crate::backup::sha256;
-use crate::disk::{BackupRoot, no_link_below};
+use crate::backup::read_inside;
+use crate::disk::{BackupRoot, Inside};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::history::{HISTORY, RUN, Replaced, record_changed, run_dir, try_runs};
 use crate::store::StoredFile;
 use crate::words::{count, files};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// What re-hashing the copies kept in history found.
@@ -21,7 +22,7 @@ pub struct HistoryCheck {
 
 /// What re-hashing one copy kept in history found.
 enum Seen {
-    /// Reached through a link or junction, so not read.
+    /// Reached through a link or junction, so not read, or there but could not be read.
     Unread,
     Missing,
     /// It has a recorded sum, and matches it.
@@ -34,15 +35,14 @@ enum Seen {
     NotLooked,
 }
 
-/// Re-hashes the copy `r` kept in the history folder `dir` of the backup at `root`.
-fn look_at(root: &Path, dir: &Path, r: &Replaced, unlocked: bool) -> Seen {
+/// Re-hashes the copy `r` kept in the history folder `dir` of the backup that `inside` opens.
+/// The copy is opened as the latest copies are, so the file read is the one checked for links.
+fn look_at(inside: &Inside, dir: &Path, r: &Replaced, unlocked: bool) -> Seen {
     let at = dir.at(&r.path);
-    if !no_link_below(root, &at) {
-        return Seen::Unread;
-    }
     match &r.sum {
-        Some(want) => match sha256(&at) {
-            Err(_) => Seen::Missing,
+        Some(want) => match read_inside(inside, &at) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Seen::Missing,
+            Err(_) => Seen::Unread,
             Ok(s) => {
                 let opens = || !unlocked || StoredFile::at(&at).opens().is_ok();
                 if s != *want || !opens() {
@@ -52,8 +52,12 @@ fn look_at(root: &Path, dir: &Path, r: &Replaced, unlocked: bool) -> Seen {
                 }
             }
         },
-        None if !at.is_file() => Seen::Missing,
-        None => Seen::NoSum,
+        None => match inside.open(&at) {
+            Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => Seen::NoSum,
+            Ok(_) => Seen::Missing,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Seen::Missing,
+            Err(_) => Seen::Unread,
+        },
     }
 }
 
@@ -82,10 +86,11 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
         .flat_map(|(i, run)| run.replaced.iter().map(move |r| (i, r)))
         .collect();
     let mut shown = usize::MAX;
+    let inside = Inside::new(root);
     let seen = par_map(
         &copies,
         |&(i, r)| match dirs.get(i).and_then(Option::as_ref) {
-            Some(dir) if !stopped() => look_at(root, dir, r, unlocked),
+            Some(dir) if !stopped() => look_at(&inside, dir, r, unlocked),
             _ => Seen::NotLooked,
         },
         &mut |n| {
@@ -167,4 +172,47 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::{BackupRel, link_folder};
+    use std::fs;
+
+    /// The copy at `path` in the history folder `run`, with the sum of what it holds now.
+    fn copy(run: &Path, path: &str) -> Replaced {
+        let path = BackupRel::new(path).unwrap();
+        let at = run.at(&path);
+        Replaced {
+            size: fs::metadata(&at).unwrap().len(),
+            sum: Some(crate::backup::sha256(&at).unwrap()),
+            path,
+        }
+    }
+
+    #[test]
+    fn a_history_folder_swapped_for_a_link_mid_verify_is_refused() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, run) = (dir.path(), dir.path().join(HISTORY).join("r2"));
+        let files = run.join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("a.txt"), "one").unwrap();
+        fs::write(files.join("b.txt"), "bee").unwrap();
+        fs::write(outside.path().join("b.txt"), "bee").unwrap();
+        let inside = Inside::new(root);
+        let (a, b) = (copy(&run, "files/a.txt"), copy(&run, "files/b.txt"));
+        assert!(matches!(look_at(&inside, &run, &a, false), Seen::Matches));
+
+        // The folder was found clear with the first copy; it is swapped before the next.
+        fs::remove_dir_all(&files).unwrap();
+        link_folder(outside.path(), &files);
+
+        assert!(matches!(look_at(&inside, &run, &b, false), Seen::Unread));
+        let no_sum = Replaced { sum: None, ..b };
+        assert!(matches!(
+            look_at(&inside, &run, &no_sum, false),
+            Seen::Unread
+        ));
+    }
 }

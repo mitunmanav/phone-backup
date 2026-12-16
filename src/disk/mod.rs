@@ -604,6 +604,23 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Makes `link` a link to the folder `to`: a junction on Windows. For the tests.
+#[cfg(test)]
+pub(crate) fn link_folder(to: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,22 +880,6 @@ mod tests {
         assert!(open_inside(dir.path(), &dir.path().join("linked/secret.txt")).is_err());
         // A file turned into a link after the folders were looked at is still refused.
         assert!(open_no_follow(&files.join("b.txt")).is_err());
-    }
-
-    /// Makes `link` a link to the folder `to`: a junction on Windows.
-    fn link_folder(to: &Path, link: &Path) {
-        #[cfg(windows)]
-        {
-            let made = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(to)
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "{made:?}");
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(to, link).unwrap();
     }
 
     #[test]
