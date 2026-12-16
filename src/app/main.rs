@@ -75,6 +75,7 @@ fn main() -> eframe::Result {
                 }
             }),
         persist_window: !test_run(),
+        wgpu_options: graphics(),
         ..Default::default()
     };
     eframe::run_native(
@@ -82,6 +83,71 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// eframe's graphics setup, with two changes measured in docs/plans/17-speed.md (phase 6). The
+/// window draws with DX12, which used the least GPU memory and GPU time; OpenGL, which used
+/// twice the GPU time while the courier walks, only where DX12 is missing. And wgpu sets GPU
+/// memory aside in blocks of 8 to 64 MB rather than 128 to 256 MB: the window needs a few MB.
+fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu::{Backends, DeviceDescriptor, MemoryHints};
+    let mut config = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
+        let device = new.device_descriptor.clone();
+        new.device_descriptor = Arc::new(move |adapter| DeviceDescriptor {
+            memory_hints: MemoryHints::MemoryUsage,
+            ..device(adapter)
+        });
+        // OpenGL is started only on a computer with no DX12 adapter: just looking for its
+        // adapters cost 20 MB and 55 ms at start. WGPU_BACKEND still picks one for tests.
+        if std::env::var_os("WGPU_BACKEND").is_none()
+            && new.instance_descriptor.backends.contains(Backends::DX12)
+        {
+            new.instance_descriptor.backends = if has_dx12() {
+                Backends::DX12
+            } else {
+                new.instance_descriptor.backends - Backends::DX12
+            };
+        }
+        new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .min_by_key(|a| adapter_rank(&a.get_info()))
+                .cloned()
+                .ok_or_else(|| "No DX12 or OpenGL graphics adapter can draw the window.".into())
+        }));
+    }
+    config
+}
+
+/// True when DX12 has an adapter that is a graphics card, not software drawing.
+fn has_dx12() -> bool {
+    use eframe::wgpu::{Backends, Instance, InstanceDescriptor};
+    use futures_util::FutureExt;
+    let dx12 = Instance::new(InstanceDescriptor {
+        backends: Backends::DX12,
+        ..InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    // The search is done at once on Windows; one still waiting counts as found.
+    dx12.enumerate_adapters(Backends::DX12)
+        .now_or_never()
+        .is_none_or(|adapters| adapters.iter().any(|a| !adapter_rank(&a.get_info()).0))
+}
+
+/// The order graphics adapters are tried in, lowest first: a graphics card before software
+/// drawing; DX12 before OpenGL; and, as eframe chose before, a card of its own before one
+/// built into the processor.
+fn adapter_rank(info: &eframe::wgpu::AdapterInfo) -> (bool, bool, u8) {
+    use eframe::wgpu::{Backend, DeviceType};
+    let software = matches!(info.device_type, DeviceType::Cpu | DeviceType::Other);
+    let kind = match info.device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        _ => 2,
+    };
+    (software, info.backend != Backend::Dx12, kind)
 }
 
 /// The files in a backup: path, size and time, from `restore::backup_listing`.
@@ -953,6 +1019,35 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_draws_with_dx12_and_with_opengl_only_where_dx12_is_missing() {
+        use eframe::wgpu::{AdapterInfo, Backend, DeviceType};
+        let mut adapters = [
+            AdapterInfo::new(DeviceType::Cpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12),
+        ];
+        adapters.sort_by_key(adapter_rank);
+        let order: Vec<_> = adapters
+            .iter()
+            .map(|a| (a.device_type, a.backend))
+            .collect();
+
+        assert_eq!(
+            order,
+            [
+                (DeviceType::DiscreteGpu, Backend::Dx12),
+                (DeviceType::IntegratedGpu, Backend::Dx12),
+                (DeviceType::DiscreteGpu, Backend::Gl),
+                (DeviceType::IntegratedGpu, Backend::Gl),
+                // Software drawing comes last, even with DX12.
+                (DeviceType::Cpu, Backend::Dx12),
+            ]
+        );
+    }
 
     #[test]
     fn without_any_windows_font_every_family_the_app_names_still_exists() {
