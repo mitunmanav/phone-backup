@@ -69,6 +69,8 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
+    /// `content` programs started on the phone to read picture messages.
+    mms_programs: usize,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
     push_only: bool,
     /// The direct way fails for every file, so each goes by push.
@@ -263,6 +265,28 @@ impl FakePhone {
 
     /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
     /// them) with `text` and one picture, `name` holding `bytes`.
+    /// Adds a picture message from `address` dated `date` (seconds) with only `text` in it.
+    pub fn add_picture_text(&self, address: &str, date: i64, text: &str) {
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts: vec![Part {
+                ct: "text/plain".into(),
+                cl: "text_0.txt".into(),
+                text: text.into(),
+                bytes: Vec::new(),
+            }],
+        });
+    }
+
+    /// The phone hides picture message number `id` (from 1, in the order added) from the
+    /// helper, as Android can hide rows from an app; `content query` still lists it.
+    pub fn hide_picture_message_from_helper(&self, id: usize) {
+        self.personal().hidden_mms.push(id);
+    }
+
     pub fn add_picture_message(
         &self,
         address: &str,
@@ -564,6 +588,11 @@ impl FakePhone {
         self.state().unstat.insert(path.into());
     }
 
+    /// How many `content` programs were started on the phone to read picture messages.
+    pub fn mms_programs(&self) -> usize {
+        self.state().mms_programs
+    }
+
     /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
     pub fn push_only(&self) {
         self.state().push_only = true;
@@ -791,9 +820,26 @@ impl FakePhone {
                 _ => "Bad argument\n".into(),
             });
         }
-        // Picture messages are read with `content query`, each answer ended as `ended` makes it.
+        // Picture messages are read with `content query`, each answer ended as `ended` makes it;
+        // each `content` the line runs is a program started on the phone.
+        if line.contains("for id in $(content query --uri content://mms --projection _id ") {
+            let personal = self.personal();
+            s.mms_programs += 1 + personal.mms_count();
+            return Ok(personal.senders_text(None) + "\n__pb_end=0\n");
+        }
+        if line.contains("content://mms/$id/addr")
+            && let Some(rest) = line.split("for id in ").nth(1)
+        {
+            let ids: Vec<usize> = (rest.split("; do").next().unwrap_or(""))
+                .split_whitespace()
+                .filter_map(|id| id.trim_matches('\'').parse().ok())
+                .collect();
+            s.mms_programs += ids.len();
+            return Ok(self.personal().senders_text(Some(&ids)) + "\n__pb_end=0\n");
+        }
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
-            return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
+            s.mms_programs += 2;
+            return Ok(self.personal().mms_list_text() + "\n__pb_end=0\n");
         }
         if line.contains("content://mms/part --projection _id:mid:ct:cl; ") {
             return Ok(self.personal().parts_text() + "\n__pb_end=0\n");

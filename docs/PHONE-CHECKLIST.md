@@ -485,3 +485,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      against step 107's; plan 17 tunes the stream's 256 KB limit from these numbers. Then back
      up again with Stop pressed during a folder of small files, and once with the cable pulled
      out there. Look for: no half files, and Verify passes on what the backup kept.
+112. [manual] Picture message senders from the helper (plan 17, phase 7): set `$env:PB_LOG = "1"`,
+     start the app from that window and back up personal data from a phone with about 1,000
+     picture messages, then again with the helper's SMS permission denied in the phone's
+     settings. Open `%TEMP%\phone-backup-adb.log`. Look for: with the helper, no line runs
+     `content query --uri content://mms/$id/addr`; without it, one line does, for every message.
+     Both backups' `data/mms.txt` name the same senders. Note how long "Saving contacts, calls,
+     messages and calendar…" took each time.
