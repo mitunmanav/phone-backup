@@ -64,6 +64,7 @@ which `docs/plans/17-speed.md` uses in its Targets table:
 | `floor` | the least a small file costs, step by step (made, written, flushed, closed, renamed; read back), in two folder layouts on 1 and 16 threads | `src/disk/staging.rs` |
 | `poll` | the wait the adb command runners add over `Command::output` | `src/phone/adb.rs` |
 | `parnone` | `par_map_on` of an empty list, per call | `src/job.rs` |
+| `send` | 1 GiB sent over an adb sync connection to a local listener | `src/phone/wire.rs` |
 
 Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
 Run it three times and take the middle number. `runjson` and `runs` start a process of their

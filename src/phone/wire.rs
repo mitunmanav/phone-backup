@@ -502,9 +502,13 @@ impl SyncConn {
         let head = format!("{path},{mode}");
         self.socket
             .write_all(&Self::request(b"SEND", head.as_bytes())?)?;
-        let mut chunk = vec![0; DATA_MAX];
+        // One message for every chunk: its 8-byte head, then the file's bytes read in after it.
+        let mut data = vec![0; DATA_MAX + 8];
         loop {
-            let n = match from.read(&mut chunk) {
+            let (header, body) = data
+                .split_first_chunk_mut::<8>()
+                .ok_or_else(|| failed("wrong length"))?;
+            let n = match from.read(body) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -513,13 +517,14 @@ impl SyncConn {
             if !go_on() {
                 return Err(Miss::Halted);
             }
-            let body = chunk.get(..n).ok_or_else(|| failed("wrong length"))?;
-            let len = u32::try_from(n).map_err(|_| failed("wrong length"))?;
-            let mut data = Vec::with_capacity(n.saturating_add(8));
-            data.extend_from_slice(b"DATA");
-            data.extend_from_slice(&len.to_le_bytes());
-            data.extend_from_slice(body);
-            self.socket.write_all(&data)?;
+            let [a, b, c, d] = u32::try_from(n)
+                .map_err(|_| failed("wrong length"))?
+                .to_le_bytes();
+            *header = [b'D', b'A', b'T', b'A', a, b, c, d];
+            let message = data
+                .get(..n.saturating_add(8))
+                .ok_or_else(|| failed("wrong length"))?;
+            self.socket.write_all(message)?;
         }
         let mut done = b"DONE".to_vec();
         done.extend_from_slice(&mtime.to_le_bytes());
@@ -1311,5 +1316,158 @@ mod tests {
 
         assert_eq!(done, Err(Miss::Halted));
         drop(end);
+    }
+
+    /// A phone that takes sync messages on one connection and keeps every byte it is sent
+    /// (or none, when `keep` is false), answering `OKAY` to each `DONE`. Its thread gives the
+    /// bytes back once the connection closes.
+    fn sync_sink(keep: bool) -> (SyncConn, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kept = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (mut kept, mut body) = (Vec::new(), vec![0; DATA_MAX]);
+            let mut head = [0; 8];
+            while s.read_exact(&mut head).is_ok() {
+                kept.extend_from_slice(&head);
+                let len = u32::from_le_bytes(head[4..].try_into().unwrap()) as usize;
+                match &head[..4] {
+                    b"DONE" => s.write_all(b"OKAY\0\0\0\0").unwrap(),
+                    _ => {
+                        let body = &mut body[..len];
+                        s.read_exact(body).unwrap();
+                        if keep {
+                            kept.extend_from_slice(body);
+                        }
+                    }
+                }
+            }
+            kept
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(LOOK)).unwrap();
+        (SyncConn { socket }, kept)
+    }
+
+    /// A file that comes in reads of the sizes given; `None` is a read that was interrupted.
+    struct Pieces(std::collections::VecDeque<Option<usize>>, u8);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(None) => Err(ErrorKind::Interrupted.into()),
+                Some(Some(n)) => {
+                    for b in &mut buf[..n] {
+                        *b = self.1;
+                        self.1 = self.1.wrapping_add(1);
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    /// The bytes adb's sync protocol says a `send` of reads `sizes` makes.
+    fn sent_as_adb_says(path: &str, mode: u32, mtime: u32, sizes: &[usize]) -> Vec<u8> {
+        let head = format!("{path},{mode}");
+        let mut out = b"SEND".to_vec();
+        out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        out.extend_from_slice(head.as_bytes());
+        let mut next = 0u8;
+        for &n in sizes {
+            out.extend_from_slice(b"DATA");
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            for _ in 0..n {
+                out.push(next);
+                next = next.wrapping_add(1);
+            }
+        }
+        out.extend_from_slice(b"DONE");
+        out.extend_from_slice(&mtime.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_file_sent_is_the_bytes_adb_says_for_every_size_of_read() {
+        let (path, mode, mtime) = ("/sdcard/a.bin", FILE | 0o644, 1_600_000_000);
+        for reads in [
+            vec![],
+            vec![Some(1)],
+            vec![Some(100), None, Some(DATA_MAX), Some(1)],
+            vec![Some(DATA_MAX), Some(DATA_MAX), Some(7)],
+        ] {
+            let sizes: Vec<usize> = reads.iter().flatten().copied().collect();
+            let (mut sync, kept) = sync_sink(true);
+
+            sync.send(
+                path,
+                mode,
+                mtime,
+                &mut Pieces(reads.into(), 0),
+                &mut go_on(),
+            )
+            .unwrap();
+            drop(sync);
+
+            let mut want = sent_as_adb_says(path, mode, mtime, &sizes);
+            // Said when the connection is dropped.
+            want.extend_from_slice(b"QUIT\0\0\0\0");
+            assert!(kept.join().unwrap() == want, "reads of {sizes:?}");
+        }
+    }
+
+    #[test]
+    fn a_send_halted_before_its_first_chunk_sends_no_data() {
+        let (mut sync, kept) = sync_sink(true);
+
+        let done = sync.send(
+            "/sdcard/a.bin",
+            FILE | 0o644,
+            1,
+            &mut Pieces([Some(10)].into(), 0),
+            &mut || false,
+        );
+        drop(sync);
+
+        assert_eq!(done, Err(Miss::Halted));
+        let mut want = sent_as_adb_says("/sdcard/a.bin", FILE | 0o644, 1, &[]);
+        // No `DONE`, and `QUIT` when the connection is dropped.
+        want.truncate(want.len() - 8);
+        want.extend_from_slice(b"QUIT\0\0\0\0");
+        assert_eq!(kept.join().unwrap(), want);
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+
+        /// Sending 1 GiB over a sync connection to a phone that takes it at once, so what is
+        /// timed is this side's work per chunk.
+        #[test]
+        #[ignore = "timing run"]
+        fn send_a_gib() {
+            let gib: u64 = 1 << 30;
+            let (mut sync, kept) = sync_sink(false);
+
+            let started = Instant::now();
+            sync.send(
+                "/sdcard/big.bin",
+                FILE | 0o644,
+                1,
+                &mut io::repeat(7).take(gib),
+                &mut go_on(),
+            )
+            .unwrap();
+            let took = started.elapsed();
+            drop(sync);
+            kept.join().unwrap();
+
+            println!(
+                "send: 1 GiB over a sync connection in {:.0} ms, {:.0} MiB/s",
+                took.as_secs_f64() * 1e3,
+                1024.0 / took.as_secs_f64()
+            );
+        }
     }
 }
