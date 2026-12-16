@@ -576,14 +576,18 @@ enum Confirm {
 /// not.
 fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    let weight = |bytes: Vec<u8>, wght: f32| {
-        egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+    let weight = |bytes: &'static [u8], wght: f32| {
+        egui::FontData::from_static(bytes).tweak(egui::FontTweak {
             coords: egui::epaint::text::VariationCoords::new([(b"wght", wght), (b"opsz", 14.0)]),
             ..Default::default()
         })
     };
     let (regular, semibold_face) = match read("SegUIVar.ttf") {
-        Some(var) => (Some(weight(var.clone(), 400.0)), Some(weight(var, 600.0))),
+        Some(var) => {
+            // One copy of the file (1.85 MB) for both weights; fonts last as long as the app.
+            let var: &'static [u8] = Box::leak(var.into_boxed_slice());
+            (Some(weight(var, 400.0)), Some(weight(var, 600.0)))
+        }
         None => (
             read("segoeui.ttf").map(egui::FontData::from_owned),
             read("seguisb.ttf").map(egui::FontData::from_owned),
