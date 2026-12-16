@@ -5,7 +5,7 @@
 
 use crate::backup::{load_sums, rel, sha256, write_sums};
 use crate::disk::{BackupRel, BackupRoot, delete, remove_stale_staging, stale_staging_note, walk};
-use crate::job::{Cancel, JobError, Msg, hold_while, stopped};
+use crate::job::{Cancel, JobError, Msg, hold_while, par_map, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
 use crate::password::crypt;
 use crate::password::lock::{
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The other name of a backup file: `X` for `X.pbenc`, `X.pbenc` for `X`.
 fn other_name(rel: &str) -> String {
@@ -135,8 +136,36 @@ fn convert(
             .collect();
         out.total += todo.len();
         let moved_before = out.moved;
-        let mut history: Option<Recorder> = None;
+        // A file whose other name is free is changed on its own, side by side with others. One
+        // whose other name is taken, or is also another file's other name, may need the
+        // history, so those are changed one at a time after the rest.
+        let mut others: HashMap<PathBuf, usize> = HashMap::new();
         for f in &todo {
+            *others.entry(other_path(f)).or_default() += 1;
+        }
+        let (alone, both): (Vec<&PathBuf>, Vec<&PathBuf>) = todo.iter().partition(|f| {
+            let other = other_path(f);
+            others.get(&other) == Some(&1) && !other.exists()
+        });
+        let (done, total) = (out.done, out.total);
+        let mut shown = usize::MAX;
+        let mut progress = |n: usize| {
+            if n != shown {
+                shown = n;
+                report(Msg::Progress {
+                    done: done + n,
+                    total,
+                    now: alone
+                        .get(n)
+                        .map(|f| rel(root, &plain_path(f)))
+                        .unwrap_or_default(),
+                });
+            }
+        };
+        let changed = change_side_by_side(root, &key, &alone, &listed, &mut progress, stop, paused);
+        count_changed(root, &alone, changed, &mut out);
+        let mut history: Option<Recorder> = None;
+        for f in both {
             if hold_while(paused) || stop() {
                 break;
             }
@@ -182,6 +211,55 @@ fn convert(
     Ok(out)
 }
 
+/// Seals or opens each of `files`, whose other names are free, on several threads (see
+/// [`par_map`]). Each file is still written whole, synced and renamed before the old one is
+/// deleted, so a stop or a crash part way loses nothing. A file not yet begun is left on the
+/// job's Stop or when `stop` says so, and waits while `paused` says so: both are asked on this
+/// thread, as they need not be safe to ask from another. `progress` is told how many are done.
+fn change_side_by_side(
+    root: &Path,
+    key: &crypt::Key,
+    files: &[&PathBuf],
+    listed: &HashMap<String, String>,
+    progress: &mut dyn FnMut(usize),
+    stop: &dyn Fn() -> bool,
+    paused: &dyn Fn() -> bool,
+) -> Vec<Outcome> {
+    let (halt, held) = (AtomicBool::new(stop()), AtomicBool::new(paused()));
+    par_map(
+        files,
+        |f| {
+            if hold_while(&|| held.load(Ordering::Relaxed)) || halt.load(Ordering::Relaxed) {
+                return None;
+            }
+            let seal = (!is_sealed(f)).then_some(key);
+            Some(copy_over(root, f, seal, listed).map(|c| (c, remove_source(f))))
+        },
+        &mut |n| {
+            halt.store(stop(), Ordering::Relaxed);
+            held.store(paused(), Ordering::Relaxed);
+            progress(n);
+        },
+    )
+}
+
+/// Adds what [`change_side_by_side`] did with each of `files` to `out`.
+fn count_changed(root: &Path, files: &[&PathBuf], changed: Vec<Outcome>, out: &mut Converted) {
+    for (f, r) in files.iter().zip(changed) {
+        match r {
+            None => {}
+            Some(Ok((c, removed))) => {
+                out.add(c);
+                match removed {
+                    Ok(()) => out.done += 1,
+                    Err(e) => out.failed.push(format!("{}: {e}", rel(root, f))),
+                }
+            }
+            Some(Err(e)) => out.failed.push(format!("{}: {e}", rel(root, f))),
+        }
+    }
+}
+
 /// Seals (`seal`) or opens one file under its other name, then deletes it. When the other name
 /// is already taken (a stopped change, then a backup), neither copy is overwritten.
 fn convert_one(
@@ -196,17 +274,52 @@ fn convert_one(
     if other.exists() && !settle_both(root, f, &other, listed, history, out)? {
         return Ok(());
     }
+    out.add(copy_over(root, f, seal, listed)?);
+    remove_source(f)
+}
+
+/// A file written under its other name.
+struct Changed {
+    at: PathBuf,
+    /// The SHA-256 to list for it.
+    sum: String,
+    /// The file's plain name when it no longer matched its checksum before it was changed.
+    damaged: Option<String>,
+}
+
+/// What became of one file changed side by side: None when it was not begun; otherwise its
+/// copy, and whether the file itself was then deleted.
+type Outcome = Option<io::Result<(Changed, io::Result<()>)>>;
+
+impl Converted {
+    fn add(&mut self, c: Changed) {
+        self.damaged.extend(c.damaged);
+        self.fresh.insert(c.at, c.sum);
+    }
+}
+
+/// Seals (`seal`) or opens one file under its other name, which must be free. The file itself
+/// is left for the caller to delete.
+fn copy_over(
+    root: &Path,
+    f: &Path,
+    seal: Option<&crypt::Key>,
+    listed: &HashMap<String, String>,
+) -> io::Result<Changed> {
     let copied = copy_hashed(f, &plain_path(f), seal)?;
     let name = rel(root, f);
-    let sum = match listed.get(&name) {
-        Some(was) if *was != copied.source_sum => {
-            out.damaged.push(rel(root, &plain_path(f)));
-            was.clone()
-        }
-        _ => copied.sum,
-    };
-    out.fresh.insert(copied.at, sum);
-    remove_source(f)
+    Ok(match listed.get(&name) {
+        Some(was) if *was != copied.source_sum => Changed {
+            at: copied.at,
+            sum: was.clone(),
+            damaged: Some(rel(root, &plain_path(f))),
+        },
+        _ => Changed {
+            at: copied.at,
+            sum: copied.sum,
+            damaged: None,
+        },
+    })
 }
 
 /// Both names of a file are there: `f`, in the form to change, and `other`, already in the
@@ -557,35 +670,60 @@ mod tests {
     }
 
     #[test]
-    fn pause_holds_a_lock_until_it_is_cleared() {
+    fn pause_holds_every_file_until_it_is_cleared() {
         let b = Backup::new();
         let root = b.path();
         run(root, "r1", &[("data/a.txt", "a"), ("data/b.txt", "b")]);
         set_password(root, "pw", Scope::Data).unwrap();
-        let begun = std::cell::Cell::new(0);
+        let sealed_any = || {
+            ["data/a.txt.pbenc", "data/b.txt.pbenc"]
+                .iter()
+                .any(|p| root.join(p).exists())
+        };
         let looks = std::cell::Cell::new(0);
-        // How many times Pause had been looked at when the second file began.
-        let looks_at_second = std::cell::Cell::new(None);
-        // Pressed once the first file began, cleared on its third look.
+        let changed_while_paused = std::cell::Cell::new(false);
+        // Down for its first three looks, then cleared.
         let paused = || {
-            if begun.get() == 0 {
-                return false;
-            }
             looks.set(looks.get() + 1);
-            looks.get() <= 2
-        };
-        let report = |m: Msg| {
-            if matches!(m, Msg::Progress { .. }) {
-                begun.set(begun.get() + 1);
-                if begun.get() == 2 {
-                    looks_at_second.set(Some(looks.get()));
-                }
+            let down = looks.get() <= 3;
+            if down && sealed_any() {
+                changed_while_paused.set(true);
             }
+            down
         };
 
-        protect_paused(root, &report, &|| false, &paused).unwrap();
+        protect_paused(root, &|_| {}, &|| false, &paused).unwrap();
 
-        assert_eq!(looks_at_second.get(), Some(3));
+        assert!(looks.get() > 3);
+        assert!(!changed_while_paused.get());
+        assert!(root.join("data/a.txt.pbenc").exists());
+        assert!(root.join("data/b.txt.pbenc").exists());
+    }
+
+    #[test]
+    fn many_files_are_changed_side_by_side_and_back_without_losing_any() {
+        let b = Backup::new();
+        let root = b.path();
+        let texts: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("files/DCIM/{i:02}.jpg"), format!("photo {i}")))
+            .collect();
+        let files: Vec<(&str, &str)> = texts.iter().map(|(p, t)| (&**p, &**t)).collect();
+        run(root, "r1", &files);
+        set_password(root, "pw", Scope::All).unwrap();
+
+        protect(root, &|_| {}).unwrap();
+
+        for (p, t) in &texts {
+            assert!(!root.join(p).exists(), "{p}");
+            assert!(root.join(format!("{p}.{}", crypt::EXT)).exists(), "{p}");
+            assert_eq!(b.text(p), *t);
+        }
+        assert!(verify(root, &|_| {}).is_ok());
+        unprotect(root, &|_| {}).unwrap();
+        for (p, t) in &texts {
+            assert_eq!(b.text(p), *t);
+        }
+        assert!(verify(root, &|_| {}).is_ok());
     }
 
     #[test]
@@ -1415,5 +1553,39 @@ mod tests {
         );
 
         assert!(steps > 10, "only {steps} steps were tried");
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A password put on, then taken off, a backup of 5,000 small files.
+        #[test]
+        #[ignore = "timing run"]
+        fn password_on_and_off_5_000_small_files() {
+            let b = Backup::new();
+            let root = b.path();
+            let texts: Vec<(String, String)> = (0..5_000)
+                .map(|i| {
+                    (
+                        format!("files/DCIM/{:02}/{i:04}.jpg", i / 500),
+                        format!("photo {i}"),
+                    )
+                })
+                .collect();
+            let files: Vec<(&str, &str)> = texts.iter().map(|(p, t)| (&**p, &**t)).collect();
+            run(root, "r1", &files);
+            set_password(root, "pw", Scope::All).unwrap();
+
+            let started = Instant::now();
+            protect(root, &|_| {}).unwrap();
+            let on = started.elapsed();
+            let started = Instant::now();
+            unprotect(root, &|_| {}).unwrap();
+            let off = started.elapsed();
+
+            println!("password: 5,000 small files: on {on:?}, off {off:?}");
+        }
     }
 }
