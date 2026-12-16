@@ -1796,13 +1796,65 @@ fn a_protected_restore_deletes_each_batchs_opened_copies_before_the_next() {
     set_password(&root, "pw", Scope::All).unwrap();
     protect(&root, &quiet).unwrap();
     let new = FakePhone::new();
+    new.push_only();
 
     let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
 
     forget(&root);
     assert_eq!(failed, 0, "{said}");
     assert_eq!(new.paths(), old.paths());
+    assert_eq!(new.files_pushed_from_disk(), 6);
     assert_eq!(new.earlier_pushes_left(), [0, 0, 0]);
+}
+
+/// A protected backup of 150 files in 2 folders, the phone it was made from, and the folder.
+fn protected_150() -> (tempfile::TempDir, FakePhone, std::path::PathBuf) {
+    let dest = folder();
+    let old = FakePhone::new();
+    for i in 0..150 {
+        old.put(
+            &format!("/sdcard/DCIM/{:02}/IMG_{i:04}.jpg", i / 75),
+            format!("photo {i}"),
+        );
+    }
+    let root = back_up(&old, dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    (dest, old, root)
+}
+
+#[test]
+fn a_protected_restore_sends_every_file_from_the_backup_with_no_plain_copy() {
+    let (_dest, old, root) = protected_150();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.files_pushed_from_disk(), 0);
+    assert_eq!(new.paths(), old.paths());
+    for path in old.paths() {
+        assert_eq!(new.file(&path), old.file(&path), "{path}");
+        assert_eq!(new.time(&path), old.time(&path), "{path}");
+    }
+}
+
+#[test]
+fn files_the_direct_way_fails_for_go_by_push_through_plain_copies() {
+    let (_dest, old, root) = protected_150();
+    let new = FakePhone::new();
+    new.fail_direct_sends();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.files_pushed_from_disk(), 150);
+    assert_eq!(new.paths(), old.paths());
+    for path in old.paths() {
+        assert_eq!(new.file(&path), old.file(&path), "{path}");
+    }
 }
 
 #[test]
@@ -1879,6 +1931,17 @@ fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
 
 #[test]
 fn a_restore_unplugged_at_any_push_replaces_and_doubles_nothing() {
+    unplugged_at_every_push(|_| {});
+}
+
+#[test]
+fn a_restore_by_push_alone_unplugged_at_any_push_replaces_and_doubles_nothing() {
+    unplugged_at_every_push(FakePhone::push_only);
+}
+
+/// Restores to a new phone, made ready with `ways`, unplugged at each push in turn, then again
+/// once plugged in.
+fn unplugged_at_every_push(ways: fn(&FakePhone)) {
     const MINE: &str = "/sdcard/Documents/b.bin";
     let dest = folder();
     let old = FakePhone::new();
@@ -1893,6 +1956,7 @@ fn a_restore_unplugged_at_any_push_replaces_and_doubles_nothing() {
     let root = back_up(&old, dest.path());
     let cut_restore = |n: usize| -> bool {
         let new = FakePhone::new();
+        ways(&new);
         // The new phone has its own file under a backed-up name.
         new.put(MINE, "made on the new phone");
         let whole = |path: &str| match path {
@@ -2011,6 +2075,43 @@ mod speed {
         assert_eq!(new.paths().len(), 20_000);
         assert!(backed_up.as_secs() < 60, "{backed_up:?}");
         assert!(restored.as_secs() < 60, "{restored:?}");
+    }
+
+    /// A protected backup of 5,000 small files restored through plain copies, as adb.exe needs
+    /// them, then sent from the backup as read, as the direct way sends them.
+    #[test]
+    #[ignore = "timing run"]
+    fn five_thousand_protected_files_restore_through_copies_and_sent_as_read() {
+        let dest = folder();
+        let old = FakePhone::new();
+        for i in 0..5_000 {
+            let dir = i / 1000;
+            old.put(
+                &format!("/sdcard/DCIM/{dir:02}/IMG_{i:05}.jpg"),
+                format!("photo {i}"),
+            );
+        }
+        let root = back_up(&old, dest.path());
+        set_password(&root, "pw", Scope::All).unwrap();
+        protect(&root, &quiet).unwrap();
+        let copied = FakePhone::new();
+        copied.push_only();
+        let sent = FakePhone::new();
+
+        let started = std::time::Instant::now();
+        let (said_copied, _) = restore_files(&copied, &root, None, None, false, &quiet).unwrap();
+        let through_copies = started.elapsed();
+        let started = std::time::Instant::now();
+        let (said_sent, _) = restore_files(&sent, &root, None, None, false, &quiet).unwrap();
+        let as_read = started.elapsed();
+
+        forget(&root);
+        eprintln!(
+            "5,000 protected files: restore through plain copies {through_copies:?}, sent as read {as_read:?}"
+        );
+        assert_eq!(copied.paths().len(), 5_000, "{said_copied}");
+        assert_eq!(sent.paths().len(), 5_000, "{said_sent}");
+        assert_eq!(sent.files_pushed_from_disk(), 0);
     }
 }
 

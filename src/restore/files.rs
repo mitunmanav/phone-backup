@@ -10,13 +10,16 @@ use crate::disk::{
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of, changed_records};
 use crate::password::ListCheck;
-use crate::phone::{Device, Each, LINE, STORAGES, batches, sh_quote, storage_names};
+use crate::phone::{
+    Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
+};
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
-use crate::store::{first_locked, own_listed_sum, plain_path, plain_size};
+use crate::store::{ReadSum, first_locked, locate, own_listed_sum, plain_path, plain_size};
 use crate::words::{count, files, or_list, size, were};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -780,6 +783,78 @@ fn plan_pushes<'a>(group: &[&'a Job]) -> Vec<Vec<&'a Job>> {
     out
 }
 
+/// What [`send_direct`] did with a batch.
+struct Direct<'a> {
+    /// The files sent, whole or cut short by Stop or an unplug: the check on the phone tells.
+    sent: Vec<&'a Job>,
+    /// With sums asked for, the SHA-256 of what was read of each file of `sent`, in order.
+    sums: Vec<Option<String>>,
+    /// The files the direct way did not take: every one when the phone has no direct way.
+    left: Vec<&'a Job>,
+}
+
+/// Sends the files of `batch` into the phone folder `temp` the direct way ([`Device::send`]),
+/// each read straight from the backup, opened if sealed: no plain copy is made. With `sums`,
+/// each one's SHA-256 is made as it is read, unless it is plain and was just checked against
+/// its sum in `want`, which is then that of the bytes sent.
+fn send_direct<'a>(
+    device: &dyn Device,
+    batch: &[&'a Job],
+    temp: &str,
+    sums: bool,
+    want: &HashMap<PathBuf, String>,
+) -> Direct<'a> {
+    let slots: Vec<RefCell<Option<ReadSum>>> = batch.iter().map(|_| RefCell::new(None)).collect();
+    let mut files: Vec<Outgoing> = batch
+        .iter()
+        .zip(&slots)
+        .map(|(job, slot)| {
+            let known = !super::scratch::needs_copy(&job.local) && want.contains_key(&job.local);
+            let hash = sums && !known;
+            Outgoing {
+                name: phone_name(&job.remote),
+                mtime: job.mtime,
+                open: Box::new(move || {
+                    let stored = locate(&job.local).ok_or(std::io::ErrorKind::NotFound)?;
+                    if !hash {
+                        return stored.open();
+                    }
+                    let (bytes, sum) = stored.open_hashed()?;
+                    *slot.borrow_mut() = Some(sum);
+                    Ok(bytes)
+                }),
+            }
+        })
+        .collect();
+    let Some(how) = device.send(&mut files, &format!("{temp}/")) else {
+        return Direct {
+            sent: Vec::new(),
+            sums: Vec::new(),
+            left: batch.to_vec(),
+        };
+    };
+    drop(files);
+    let mut direct = Direct {
+        sent: Vec::new(),
+        sums: Vec::new(),
+        left: Vec::new(),
+    };
+    for ((job, slot), how) in batch.iter().zip(slots).zip(how) {
+        if how == Sent::Push {
+            direct.left.push(job);
+            continue;
+        }
+        if sums {
+            let read = slot.into_inner().map(|s| s.hex());
+            direct
+                .sums
+                .push(read.or_else(|| want.get(&job.local).cloned()));
+        }
+        direct.sent.push(job);
+    }
+    direct
+}
+
 /// Copies the photos and files of a backup back to the phone, skipping any file the phone
 /// already has, so restoring twice copies nothing twice and nothing on the phone is replaced.
 /// With `check`, copies nothing and says what a restore would do. `only` limits it to those
@@ -1044,45 +1119,52 @@ fn restore_files_as(
         if batch.is_empty() {
             continue;
         }
-        // A file that cannot be opened is not sent; it counts as failed.
-        let into = scratch.as_mut().and_then(|s| s.batch().ok());
-        let (mut sources, mut sending, mut sent_sums) = (Vec::new(), Vec::new(), Vec::new());
-        for job in batch {
-            let name = plain_path(&job.local);
-            let name = name.file_name().unwrap_or_default().to_string_lossy();
-            match Scratch::pushable(&job.local, &name, job.mtime, into.as_deref(), check_after) {
-                Ok((src, copy_sum)) => {
-                    // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
-                    // just checked against, or else the file's own.
-                    if check_after {
-                        let sum = copy_sum
-                            .or_else(|| want.get(&job.local).cloned())
-                            .or_else(|| sha256(&src).ok());
-                        sent_sums.push(sum);
+        tried.extend(&batch);
+        // The direct way sends each file straight from the backup, opened if sealed and hashed
+        // as it goes. What it did not take goes by `adb push`, through a plain copy where
+        // adb.exe needs one; a file that cannot be opened is not sent and counts as failed.
+        let direct = send_direct(device, &batch, temp, check_after, &want);
+        let (mut sending, mut sent_sums) = (direct.sent, direct.sums);
+        if !direct.left.is_empty() {
+            let into = scratch.as_mut().and_then(|s| s.batch().ok());
+            let (mut sources, mut pushing) = (Vec::new(), Vec::new());
+            for job in direct.left {
+                let name = plain_path(&job.local);
+                let name = name.file_name().unwrap_or_default().to_string_lossy();
+                let local = &job.local;
+                match Scratch::pushable(local, &name, job.mtime, into.as_deref(), check_after) {
+                    Ok((src, copy_sum)) => {
+                        // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
+                        // just checked against, or else the file's own.
+                        if check_after {
+                            let sum = copy_sum
+                                .or_else(|| want.get(local).cloned())
+                                .or_else(|| sha256(&src).ok());
+                            sent_sums.push(sum);
+                        }
+                        sources.push(src);
+                        pushing.push(job);
                     }
-                    sources.push(src);
-                    sending.push(job);
+                    Err(_) => broken.push(job),
                 }
-                Err(_) => broken.push(job),
             }
-            tried.push(job);
-        }
-        let Some(first) = sending.first() else {
+            if let Some(first) = pushing.first() {
+                let to = if alone(first) {
+                    format!("{temp}/{}", phone_name(&first.remote))
+                } else {
+                    format!("{temp}/")
+                };
+                let _ = device.push(&sources, &to);
+            }
+            // The plain copies are on the phone now. Each batch's go before the next is made,
+            // so a big restore never fills the computer's drive.
             if let Some(dir) = into {
                 let _ = fs::remove_dir_all(dir);
             }
+            sending.extend(pushing);
+        }
+        if sending.is_empty() {
             continue;
-        };
-        let to = if alone(first) {
-            format!("{temp}/{}", phone_name(&first.remote))
-        } else {
-            format!("{temp}/")
-        };
-        let _ = device.push(&sources, &to);
-        // The plain copies are on the phone now. Each batch's go before the next is made, so a
-        // big restore never fills the computer's drive.
-        if let Some(dir) = into {
-            let _ = fs::remove_dir_all(dir);
         }
         // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
         // temp folder and goes with it. A phone without sha256sum is left to the size check.

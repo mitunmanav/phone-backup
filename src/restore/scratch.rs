@@ -1,6 +1,8 @@
-//! Temporary folders for plain copies of files on their way to the phone: opened sealed files,
-//! and files whose path is too long for adb.exe. Each is deleted when dropped; folders left by a
-//! crash or a killed app are deleted by a later restore once they are a day old.
+//! Temporary folders for plain copies of files on their way to the phone through adb.exe:
+//! opened sealed files, and files whose path is too long for it. App installers always go this
+//! way; restored files only when the direct way (`Device::send`, which sends them as they are
+//! read) is missing or fails. Each is deleted when dropped; folders left by a crash or a killed
+//! app are deleted by a later restore once they are a day old.
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};

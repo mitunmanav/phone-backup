@@ -194,6 +194,17 @@ impl StoredFile {
         Ok((Box::new(opened), ListedSum(Some(sum))))
     }
 
+    /// [`StoredFile::open`], with the SHA-256 of the file's own bytes as they are read: the bytes
+    /// a copy of it holds, known once all of it was read.
+    pub fn open_hashed(&self) -> io::Result<(Box<dyn Read + Send>, ReadSum)> {
+        let sum = Arc::new(Mutex::new(<sha2::Sha256 as sha2::Digest>::new()));
+        let r = SharedTee {
+            r: self.open()?,
+            sum: Arc::clone(&sum),
+        };
+        Ok((Box::new(r), ReadSum(sum)))
+    }
+
     /// SHA-256 of the file's own bytes. Read in chunks.
     pub fn hash(&self) -> io::Result<[u8; 32]> {
         match self.sealed_home() {
@@ -345,6 +356,21 @@ impl ListedSum {
                 hex(&sha2::Digest::finalize(sum))
             }
         }
+    }
+}
+
+/// The SHA-256 of what was read so far through [`StoredFile::open_hashed`].
+pub struct ReadSum(Arc<Mutex<sha2::Sha256>>);
+
+impl ReadSum {
+    /// That SHA-256, as `checksums.sha256` writes one.
+    pub fn hex(&self) -> String {
+        hex_sum(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 }
 

@@ -219,6 +219,8 @@ phone.save_after_lines(2, "/sdcard/DCIM/a.jpg", "new");  // another app saves be
 phone.switch_off_after_delete_commands(4);  // off midway through Free up space's deletes
 phone.save_during_push("/sdcard/DCIM/a.jpg", "new");  // another app saves while a push runs
 phone.break_pushes();          // pushes copy half; stick(path): rm cannot remove it; mend()
+phone.push_only();             // no direct way: files go by push, through plain copies if sealed
+phone.fail_direct_sends();     // the direct way fails for each file sent, so each goes by push
 phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, until mend()
 phone.save_during_pull("/sdcard/DCIM/a.jpg", "new", TIME + 60);  // changes while it is pulled
 phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
@@ -231,8 +233,10 @@ let root = back_up(&phone, dest.path());                  // common.rs: files on
 It answers the shell lines backup, restore and Free up space send (listing, `stat`,
 free space by `stat -f` and `df -k`, `sha256sum`, the delete line, `rm`, `pm list packages`,
 ...), and records what the job did:
-`pulls()`, `pushed()`, `installed()`, `shell_lines()`, `file(path)`, `time(path)`, `paths()`.
-A line it does not know prints nothing.
+`pulls()`, `pushed()`, `files_pushed_from_disk()`, `installed()`, `shell_lines()`, `file(path)`,
+`time(path)`, `paths()`.
+A line it does not know prints nothing. A restore sends files to it the direct way (`Device::send`),
+as to a phone through the adb server, unless `push_only` or `fail_direct_sends` says otherwise.
 
 `FakePhone::with_helper()` also runs the helper app: `tests/it/common/fake_helper.rs` answers
 on this computer the way `companion/` answers on a phone (same lines, same fields, same
