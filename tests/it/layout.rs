@@ -383,7 +383,9 @@ fn cheap_test_passwords_are_only_turned_on_by_tests() {
             named.push((section, line));
         }
     }
-    let dev = format!("phone-backup = {{ path = \".\", features = [\"{NAME}\"] }}");
+    let dev = format!(
+        "phone-backup = {{ path = \".\", default-features = false, features = [\"{NAME}\"] }}"
+    );
     assert_eq!(
         named,
         [
@@ -1246,14 +1248,15 @@ fn locked(text: &str) -> BTreeMap<&str, Vec<&str>> {
     out
 }
 
-/// Crates both lock files hold at different versions, the app's own aside.
+/// Crates fuzz/Cargo.lock holds at a version Cargo.lock does not, the app's own aside. The fuzz
+/// targets build without the window crates, so an older copy only they need may be missing.
 fn lock_drift(app: &str, fuzz: &str) -> Vec<String> {
     let (app, fuzz) = (locked(app), locked(fuzz));
     app.iter()
         .filter(|(name, _)| **name != "phone-backup")
         .filter_map(|(name, versions)| {
             let other = fuzz.get(name)?;
-            (other != versions).then(|| {
+            other.iter().any(|v| !versions.contains(v)).then(|| {
                 format!("{name}: {versions:?} in Cargo.lock, {other:?} in fuzz/Cargo.lock")
             })
         })
@@ -1279,6 +1282,11 @@ fn a_crate_locked_at_another_version_for_fuzzing_is_found() {
     let behind = same.replace("9.5.1", "9.5.0");
 
     assert!(lock_drift(app, same).is_empty());
+    let fewer = same.replace(
+        "name = \"syn\"\nversion = \"1.0.109\"",
+        "name = \"rand\"\nversion = \"1.0.0\"",
+    );
+    assert!(lock_drift(app, &fewer).is_empty());
     assert_eq!(
         lock_drift(app, &behind),
         ["zip: [\"9.5.1\"] in Cargo.lock, [\"9.5.0\"] in fuzz/Cargo.lock"]
@@ -1292,7 +1300,7 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
     let linux = job(&ci, "linux-tests");
     let has = |want: &str| linux.iter().any(|l| l.trim() == want);
     assert!(
-        has("run: cargo test --locked --no-fail-fast --lib --test it"),
+        has("run: cargo test --locked --no-fail-fast --no-default-features --lib --test it"),
         "ci.yml: the Linux tests must also run without coverage, so a problem with the coverage tool never hides a failed test."
     );
 

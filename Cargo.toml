@@ -15,9 +15,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "phone-backup"
 path = "src/app/main.rs"
+required-features = ["gui"]
 
 [dependencies]
-eframe = { version = "0.37.0", features = ["persistence"] }
+# The window crates, in the window program only (the gui feature): the library, its tests and
+# the fuzz targets build without them.
+eframe = { version = "0.37.0", features = ["persistence"], optional = true }
 mtp-rs = "0.38"
 # For saving Phone Backup's ID file over MTP: mtp-rs takes a file as a stream of bytes. Both
 # are already in the build through mtp-rs.
@@ -25,11 +28,11 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 # Runs the MTP calls; mtp-rs uses it inside itself too, so it is already in the build.
 futures-executor = "0.3"
-rfd = "0.18.0"
+rfd = { version = "0.18.0", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sha2 = "0.11"
 serde_json = "1"
-qrcodegen = "1.8.0"
+qrcodegen = { version = "1.8.0", optional = true }
 zune-heic = "0.5"
 # Time zone rules for the calendar export, so a repeating meeting keeps its hour after a clock
 # change. chrono-tz is written against chrono's types, so both are named.
@@ -47,6 +50,9 @@ zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
+default = ["gui"]
+# The window program and the crates only it uses. Off for the fuzz targets and the Linux tests.
+gui = ["dep:eframe", "dep:rfd", "dep:qrcodegen"]
 # Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 fuzzing = []
 # Tiny Argon2id settings for new passwords, so tests run fast. Turned on only by the
@@ -55,7 +61,7 @@ cheap-test-passwords = []
 
 [dev-dependencies]
 # This package itself, with cheap passwords for the scenario and window tests.
-phone-backup = { path = ".", features = ["cheap-test-passwords"] }
+phone-backup = { path = ".", default-features = false, features = ["cheap-test-passwords"] }
 # Temporary folders for tests that delete themselves, even when a test fails.
 tempfile = "3"
 # Made-up inputs by the thousand for the rules every backup rests on (TESTING.md, "Property tests").
