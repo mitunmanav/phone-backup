@@ -2,7 +2,7 @@
 
 use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
-use crate::job::{Msg, par_map, stopped};
+use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::password::{ListCheck, check_list};
 use crate::store::StoredFile;
@@ -744,11 +744,14 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let mut shown = usize::MAX;
     // Unlocked, a sealed file is also opened, which shows one sealed for another place.
     let unlocked = crate::password::key(root).is_some();
+    // Each folder is looked at for links once, not for every file in it.
+    let inside = disk::Inside::new(root);
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
-    let found = par_map(
+    let found = par_map_on(
+        disk::read_threads(root),
         &list,
-        |(path, sum)| match (!stopped()).then(|| read_inside(root, path)) {
+        |(path, sum)| match (!stopped()).then(|| read_inside(&inside, root, path)) {
             None => None,
             Some(Ok(s)) if s == **sum && !unlocked => None,
             Some(Ok(s)) if s == **sum => match StoredFile::at(&root.at(path)).opens() {
@@ -903,8 +906,8 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 
 /// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
 /// it could lead anywhere on this computer, so the file counts as one that could not be read.
-fn read_inside(root: &Path, path: &BackupRel) -> io::Result<String> {
-    to_hex(sha256_of(disk::open_inside(root, &root.at(path))?)?)
+fn read_inside(inside: &disk::Inside<'_>, root: &Path, path: &BackupRel) -> io::Result<String> {
+    to_hex(sha256_of(inside.open(&root.at(path))?)?)
 }
 
 /// "for example a, b, c": the first three paths.

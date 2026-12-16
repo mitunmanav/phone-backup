@@ -172,8 +172,19 @@ pub fn par_map<T: Sync, R: Send>(
 ) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(1, 4)
-        .min(items.len().max(1));
+        .clamp(1, 4);
+    par_map_on(threads, items, work, tick)
+}
+
+/// [`par_map`] on `threads` threads, for a drive known to gain from more than four
+/// ([`crate::disk::read_threads`]).
+pub fn par_map_on<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+    tick: &mut dyn FnMut(usize),
+) -> Vec<R> {
+    let threads = threads.clamp(1, items.len().max(1));
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // The workers work for the same job, so they see its Stop.
     let cancel = Cancel::current();

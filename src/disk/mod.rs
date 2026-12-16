@@ -117,6 +117,21 @@ pub fn flush_threads(path: &Path) -> usize {
     if internal_ssd(path) { SSD_FLUSHES } else { 1 }
 }
 
+/// How many files to read at once on the drive holding `path`, as Verify reads a backup. An
+/// internal SSD reads small files faster on more threads (`cargo speed`, `floor` and `verify`);
+/// anything else gets four, as before: a spinning drive slows down when many files are read
+/// at once.
+pub fn read_threads(path: &Path) -> usize {
+    if internal_ssd(path) {
+        std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, SSD_READS))
+    } else {
+        4
+    }
+}
+
+/// The most files read at once on an internal SSD.
+const SSD_READS: usize = 16;
+
 /// Files flushed at once on an internal SSD, chosen from `psync` timings on NVMe.
 const SSD_FLUSHES: usize = 16;
 
@@ -358,6 +373,137 @@ pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
         return Err(refused());
     }
     Ok(file)
+}
+
+/// Opens many files below one `root` to read, refusing a link or junction on the way, as
+/// [`open_inside`] does, at a fraction of its cost (`cargo speed`, `verify`). Each folder on the
+/// way is looked at once, not twice for every file in it. Once a file is open, the path Windows
+/// reached it by is compared with the one asked for, under the path it gives for `root`: a link
+/// swapped in after its folder was looked at leads elsewhere, so it is refused too. A file whose
+/// path does not compare, or whose folders were not all link-free, is looked at the slow way,
+/// as `open_inside` looks.
+pub struct Inside<'a> {
+    root: &'a Path,
+    /// The path Windows gives for `root` itself, links followed, in lower case; None when it
+    /// gave none, and every file is then looked at the slow way.
+    real_root: Option<String>,
+    /// Folders below `root` already looked at, and whether each is free of links.
+    folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
+}
+
+impl<'a> Inside<'a> {
+    pub fn new(root: &'a Path) -> Inside<'a> {
+        Inside {
+            root,
+            real_root: open_folder(root)
+                .and_then(|dir| real_path(&dir))
+                .map(|p| p.to_lowercase()),
+            folders: Default::default(),
+        }
+    }
+
+    /// Opens `path`, a file below the root, to read: Err when a link or junction is on its way.
+    pub fn open(&self, path: &Path) -> io::Result<fs::File> {
+        let Ok(below) = path.strip_prefix(self.root) else {
+            return open_inside(self.root, path);
+        };
+        let plain = below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        if !plain || !path.parent().is_some_and(|dir| self.folder_free(dir)) {
+            return open_inside(self.root, path);
+        }
+        let file = open_no_follow(path)?;
+        let reached = self.real_root.as_ref().zip(real_path(&file));
+        match reached {
+            Some((root, real)) if real.to_lowercase() == below_root(root, below) => Ok(file),
+            // Elsewhere, or not known where: the folders are looked at again, as by open_inside.
+            _ if no_link_below(self.root, path) => Ok(file),
+            _ => Err(io::Error::other("a link or junction is on its way")),
+        }
+    }
+
+    /// True when no folder from the root down to `dir` is a link, looking at each only once.
+    fn folder_free(&self, dir: &Path) -> bool {
+        dir.ancestors().take_while(|p| *p != self.root).all(|p| {
+            let known = self
+                .folders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(p)
+                .copied();
+            known.unwrap_or_else(|| {
+                let free = !is_link(p);
+                self.folders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(p.to_path_buf(), free);
+                free
+            })
+        })
+    }
+}
+
+/// `below` under `root`, a path [`real_path`] gave in lower case, as `real_path` would give it.
+fn below_root(root: &str, below: &Path) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut out = root.trim_end_matches(sep).to_string();
+    for part in below.components() {
+        out.push(sep);
+        out.push_str(&part.as_os_str().to_string_lossy().to_lowercase());
+    }
+    out
+}
+
+/// The path Windows reached the open file or folder `file` by, every link on the way followed:
+/// the same file through a junction gives the junction's target. None when it does not say.
+#[cfg(windows)]
+fn real_path(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open while `file` is borrowed, and `buf` is as long as said.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_OPENED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n < buf.len() => return String::from_utf16(buf.get(..n)?).ok(),
+            // Too short: n is the length needed, with its ending zero.
+            n => buf.resize(n, 0),
+        }
+    }
+}
+
+/// The folder `path` opened just to ask about it, links followed. None when it cannot be.
+#[cfg(windows)]
+fn open_folder(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn open_folder(path: &Path) -> Option<fs::File> {
+    fs::File::open(path).ok()
+}
+
+/// Elsewhere, where only tests run, the folders are always looked at again.
+#[cfg(not(windows))]
+fn real_path(_: &fs::File) -> Option<String> {
+    None
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one.
@@ -912,6 +1058,52 @@ mod tests {
         assert!(open_inside(dir.path(), &dir.path().join("linked/secret.txt")).is_err());
         // A file turned into a link after the folders were looked at is still refused.
         assert!(open_no_follow(&files.join("b.txt")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inside_reads_files_but_never_through_a_junction_even_one_swapped_in_later() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("a.txt"), "abc").unwrap();
+        fs::write(outside.path().join("a.txt"), "not the backup's").unwrap();
+        let inside = Inside::new(dir.path());
+
+        let mut text = String::new();
+        inside
+            .open(&files.join("a.txt"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc");
+        assert!(inside.open(&files.join("b.txt")).is_err());
+        // The folder was looked at above; now it becomes a junction to elsewhere.
+        fs::remove_dir_all(&files).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&files)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        assert!(inside.open(&files.join("a.txt")).is_err());
+        assert!(Inside::new(dir.path()).open(&files.join("a.txt")).is_err());
+    }
+
+    #[test]
+    fn inside_reads_a_backup_kept_through_a_link_and_names_in_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("Photo.JPG"), "abc").unwrap();
+        let inside = Inside::new(dir.path());
+
+        assert!(inside.open(&files.join("Photo.JPG")).is_ok());
+        // Found the slow way where the name's case differs on a drive that ignores case.
+        let other = inside.open(&dir.path().join("FILES").join("photo.jpg"));
+        assert_eq!(other.is_ok(), cfg!(windows));
     }
 
     #[test]

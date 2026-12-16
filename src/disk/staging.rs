@@ -1064,6 +1064,7 @@ mod tests {
     /// Timing runs: `cargo speed`. Each set of files goes in a fresh folder.
     mod speed {
         use super::*;
+        use std::io::Read as _;
         use std::time::{Duration, Instant};
 
         const FILES: usize = 2_000;
@@ -1125,6 +1126,108 @@ mod tests {
                     "psync: {threads:>2} threads: {:.3} ms per file ({FILES} files)",
                     ms_per_file(took)
                 );
+            }
+        }
+
+        /// The least a small file can cost on this drive with nothing of the app around it.
+        /// Every backed-up file must be made new, written, flushed, closed and renamed into its
+        /// place; this does each step for 8,000 files of 4 KiB, one step for all of them before
+        /// the next, as the app does, and times each step. Then each file is read back whole
+        /// (opened, read, closed), as Verify must. Two layouts: the files one folder after
+        /// another and staged in other folders, as a backup's batches are; and spread over 8
+        /// folders at once and staged beside their places. On 1 and 16 threads, in a fresh
+        /// folder each time, so Defender sees new files. `docs/plans/17-speed-limits.md` uses it.
+        #[test]
+        #[ignore = "timing run"]
+        fn floor_of_a_small_file() {
+            use std::sync::Mutex;
+            const N: usize = 8_000;
+            let per = |took: Duration| took.as_secs_f64() * 1000.0 / N as f64;
+            let block = [7u8; 4096];
+            // Runs `each(i)` for every file number, shared out over `threads`.
+            let on = |threads: usize, each: &(dyn Fn(usize) + Sync)| {
+                let next = AtomicUsize::new(0);
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= N {
+                                    break;
+                                }
+                                each(i);
+                            }
+                        });
+                    }
+                });
+                started.elapsed()
+            };
+            for spread in [false, true] {
+                for threads in [1, 16] {
+                    let dir = tempfile::tempdir().unwrap();
+                    // Where file `i` is staged ("stage"), placed or written plainly.
+                    let at = |what: &str, i: usize| {
+                        let (what, part) = match what {
+                            "stage" if spread => ("place", ".part"),
+                            _ => (what, ""),
+                        };
+                        let folder = if spread { i % 8 } else { i / 1000 };
+                        dir.path()
+                            .join(format!("{what}{folder}"))
+                            .join(format!("{i}.jpg{part}"))
+                    };
+                    for i in 0..8 {
+                        for what in ["stage", "place", "plain"] {
+                            let first = if spread { i } else { i * 1000 };
+                            fs::create_dir_all(at(what, first).parent().unwrap()).unwrap();
+                        }
+                    }
+                    let open: Vec<Mutex<Option<File>>> = (0..N).map(|_| Mutex::new(None)).collect();
+                    let written = on(threads, &|i| {
+                        let mut file = File::create_new(at("stage", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                        *open[i].lock().unwrap() = Some(file);
+                    });
+                    let flushed = on(threads, &|i| {
+                        open[i]
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .sync_all()
+                            .unwrap();
+                    });
+                    let closed = on(threads, &|i| drop(open[i].lock().unwrap().take()));
+                    let renamed = on(threads, &|i| {
+                        fs::rename(at("stage", i), at("place", i)).unwrap()
+                    });
+                    let plain = on(threads, &|i| {
+                        let mut file = File::create_new(at("plain", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                    });
+                    let read = on(threads, &|i| {
+                        let mut file = File::open(at("place", i)).unwrap();
+                        let mut got = Vec::with_capacity(4096);
+                        file.read_to_end(&mut got).unwrap();
+                        assert_eq!(got.len(), 4096);
+                    });
+                    let layout = if spread {
+                        "8 folders at once, staged beside"
+                    } else {
+                        "a folder at a time, staged apart"
+                    };
+                    println!(
+                        "floor: {layout}, {threads:>2} threads, ms per file: new+write {:.3}, flush {:.3}, close {:.3}, rename {:.3}: all {:.3}; plain new+write+close {:.3}; open+read+close {:.4}",
+                        per(written),
+                        per(flushed),
+                        per(closed),
+                        per(renamed),
+                        per(written + flushed + closed + renamed),
+                        per(plain),
+                        per(read)
+                    );
+                }
             }
         }
     }

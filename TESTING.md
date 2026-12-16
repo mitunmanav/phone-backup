@@ -61,6 +61,7 @@ which `docs/plans/17-speed.md` uses in its Targets table:
 | `links` | `no_link_below`, per call | `src/disk/mod.rs` |
 | `small` | 4 KiB files written safely (`write_whole`) and plainly | `src/disk/staging.rs` |
 | `psync` | flushing fresh 4 KiB files on 1, 4, 8 and 16 threads | `src/disk/staging.rs` |
+| `floor` | the least a small file costs, step by step (made, written, flushed, closed, renamed; read back), in two folder layouts on 1 and 16 threads | `src/disk/staging.rs` |
 | `poll` | the wait the adb command runners add over `Command::output` | `src/phone/adb.rs` |
 
 Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
