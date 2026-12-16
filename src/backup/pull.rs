@@ -137,10 +137,23 @@ pub(crate) fn pull(
         let mut arrived = Vec::new();
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
+        // Whether the folders on the way are free of links, looked at once for each folder:
+        // a unit's files mostly share one. Each file's own place is looked at as it is placed.
+        let mut folders: HashMap<&Path, bool> = HashMap::new();
         for (job, at, pulled_sum) in ready {
-            let existed = fs::symlink_metadata(&job.local).is_ok();
-            let placed_now = crate::disk::no_link_to_write(root, &job.local)
-                .and_then(|()| take_place(&at, job, seal, keep));
+            let there = fs::symlink_metadata(&job.local);
+            let existed = there.is_ok();
+            let linked = there.is_ok_and(|m| m.file_type().is_symlink());
+            let dir = job.local.parent().unwrap_or(root);
+            let free = crate::disk::plainly_below(root, &job.local)
+                && !linked
+                && *folders
+                    .entry(dir)
+                    .or_insert_with(|| crate::disk::no_link_below(root, dir));
+            let placed_now = match free {
+                true => take_place(&at, job, seal, keep),
+                false => Err(crate::disk::LINK_IN_THE_WAY.to_string()),
+            };
             if placed_now.is_err() {
                 let _ = fs::remove_file(&at);
             }

@@ -356,8 +356,22 @@ pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
     if no_link_below(root, path) {
         Ok(())
     } else {
-        Err("a link or junction is in its way in the backup folder, so it was not copied".into())
+        Err(LINK_IN_THE_WAY.into())
     }
+}
+
+/// What [`no_link_to_write`] says of a copy with a link in its way.
+pub const LINK_IN_THE_WAY: &str =
+    "a link or junction is in its way in the backup folder, so it was not copied";
+
+/// True when `path` lies inside `root` and climbs out nowhere on the way: the part of
+/// [`no_link_below`] that looks at the path's words, not at the drive.
+pub fn plainly_below(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|below| {
+        below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    })
 }
 
 /// Opens `path`, a file below `root`, to read, refusing a link or junction on the way. The
