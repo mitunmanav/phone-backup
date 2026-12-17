@@ -2,7 +2,9 @@
 //! again in the backup.
 
 use crate::common::{FakePhone, back_up, folder};
-use phone_backup::whatsapp::{App, Lock, in_backup, on_phone};
+use phone_backup::whatsapp::{
+    App, Key, Lock, in_backup, lock_for_test, make_for_test, on_phone, save_chats,
+};
 
 const CHATS: &str = "/sdcard/Android/media/com.whatsapp/WhatsApp/Databases";
 const BUSINESS: &str = "/sdcard/Android/media/com.whatsapp.w4b/WhatsApp Business/Databases";
@@ -90,4 +92,121 @@ fn a_files_backup_keeps_the_chat_backup_and_finds_it_again() {
             .iter()
             .all(|(c, path)| c.when.is_none() && path.is_file())
     );
+}
+
+/// The 64-digit key the made-up backups below are locked with.
+const KEY: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
+/// A phone whose WhatsApp holds a chat with Anu, a family group, and a photo Anu sent.
+fn phone_with_chats() -> FakePhone {
+    let db = make_for_test(&[
+        (
+            "919800000001@s.whatsapp.net",
+            None,
+            &[
+                (
+                    1_765_000_000_000,
+                    false,
+                    None,
+                    "Photos from Sunday",
+                    None,
+                    None,
+                ),
+                (
+                    1_765_000_060_000,
+                    false,
+                    None,
+                    "",
+                    Some("Media/WhatsApp Images/IMG-20261206-WA0001.jpg"),
+                    Some("image/jpeg"),
+                ),
+                (1_765_000_120_000, true, None, "Lovely, thanks!", None, None),
+            ],
+        ),
+        (
+            "120363000000@g.us",
+            Some("Family"),
+            &[(
+                1_765_100_000_000,
+                false,
+                Some("919800000002"),
+                "Lunch at 1?",
+                None,
+                None,
+            )],
+        ),
+    ])
+    .unwrap();
+    let key = Key::parse(KEY).unwrap();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{CHATS}/msgstore.db.crypt15"),
+        lock_for_test(&db, &key, [3; 16], true).unwrap(),
+    );
+    phone.put(
+        "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/IMG-20261206-WA0001.jpg",
+        "jpeg",
+    );
+    phone
+}
+
+#[test]
+fn chats_in_a_backup_are_saved_as_web_pages_with_the_users_key() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+
+    let said = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap();
+
+    assert!(
+        said.starts_with("Saved 2 WhatsApp chats as web pages"),
+        "{said}"
+    );
+    let out = root.join("exports/whatsapp");
+    let index = std::fs::read_to_string(out.join("index.html")).unwrap();
+    // The group had the newest message, so it is first, as in WhatsApp.
+    let family = index.find("Family").unwrap();
+    let anu = index.find("+919800000001").unwrap();
+    assert!(family < anu, "{index}");
+    let anu_page = std::fs::read_to_string(out.join("chat-0002.html")).unwrap();
+    assert!(anu_page.contains("Photos from Sunday"));
+    assert!(anu_page.contains("<div class=\"msg me\">"));
+    assert!(anu_page.contains(
+        "<img src=\"../../files/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp%20Images/IMG-20261206-WA0001.jpg\""
+    ));
+    let family_page = std::fs::read_to_string(out.join("chat-0001.html")).unwrap();
+    assert!(family_page.contains("+919800000002"));
+}
+
+#[test]
+fn a_wrong_key_saves_nothing_and_says_what_to_check() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+    let wrong = Key::parse(&KEY.replace('0', "9")).unwrap();
+
+    let err = save_chats(&root, App::WhatsApp, &wrong).unwrap_err();
+
+    assert!(String::from(err).contains("Check the 64 digits"));
+    assert!(!root.join("exports").exists());
+}
+
+#[test]
+fn a_backup_not_encrypted_end_to_end_says_how_to_turn_it_on() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{BUSINESS}/msgstore.db.crypt14"),
+        "locked by WhatsApp",
+    );
+    let root = back_up(&phone, dest.path());
+
+    let err = save_chats(&root, App::Business, &Key::parse(KEY).unwrap()).unwrap_err();
+
+    let said = String::from(err);
+    assert!(
+        said.contains("WhatsApp Business chat backup is not end-to-end encrypted"),
+        "{said}"
+    );
+    assert!(said.contains("End-to-end encrypted backup"), "{said}");
+    let none = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap_err();
+    assert!(String::from(none).contains("has no WhatsApp chat backup"));
 }
