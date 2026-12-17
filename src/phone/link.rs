@@ -912,10 +912,6 @@ fn fetch_on(
     let got = sync.recv(remote, &mut copy, go_on);
     let (file, sum) = copy.finish();
     let got = got.and_then(|stat| {
-        // A link or a folder is left to adb.exe, which knows what to do with each.
-        if !stat.is_file() {
-            return Err(Miss::Failed("it is not a plain file".into()));
-        }
         let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
         file.set_modified(time)?;
         Ok(Landed {

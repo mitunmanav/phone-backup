@@ -454,7 +454,7 @@ impl SyncConn {
     /// Copies the phone file `path` into `out` and gives what `STAT` said of it. Both requests go
     /// at once, so the phone answers them in one round trip. `go_on` is asked while the phone
     /// is silent and after each chunk: false halts. Err when the copy did not end with the phone's `DONE`: what
-    /// `out` got is then not the whole file.
+    /// `out` got is then not the whole file. Err before any byte, too, when it is not a plain file.
     pub(crate) fn recv(
         &mut self,
         path: &str,
@@ -465,6 +465,12 @@ impl SyncConn {
         both.extend(Self::request(b"RECV", path.as_bytes())?);
         self.socket.write_all(&both)?;
         let stat = self.stat_answer(go_on)?;
+        // A link or a folder is left to adb.exe, which knows what to do with each, and so is a
+        // file an old phone cannot describe (mode 0 for one of 4 GB or more): its bytes are not
+        // read first. The connection is then out of step and must not be used again.
+        if !stat.is_file() {
+            return Err(failed("it is not a plain file"));
+        }
         let mut chunk = vec![0; DATA_MAX];
         loop {
             let (id, len) = self.header(go_on)?;
@@ -586,6 +592,8 @@ pub(crate) mod fake {
         BadPacket,
         /// Cuts a shell answer off half way.
         CutShell,
+        /// `STAT` gives mode 0 for a file it has, as an old phone does for one of 4 GB or more.
+        NoMode,
     }
 
     /// What the fake phone's `tar` does.
@@ -1041,6 +1049,7 @@ pub(crate) mod fake {
             match &head[..4] {
                 b"STAT" => {
                     let (mode, size, mtime) = match phone.files.lock().unwrap().get(&text) {
+                        Some(_) if fault == Fault::NoMode => (0, 0, 0),
                         Some((bytes, time)) => (FILE | 0o660, bytes.len() as u32, *time),
                         None => (0, 0, 0),
                     };
@@ -1247,6 +1256,19 @@ mod tests {
 
             assert!(matches!(done, Err(Miss::Failed(_))), "{fault:?}: {done:?}");
         }
+    }
+
+    #[test]
+    fn a_file_that_is_not_plain_is_refused_before_its_bytes_are_read() {
+        let fake = FakeServer::start(&[("/sdcard/huge.mp4", &[5u8; 100_000])], true);
+        fake.fail_with(Fault::NoMode);
+        let mut got = Vec::new();
+
+        let done = SyncConn::open(&fake.server(), SERIAL)
+            .and_then(|mut s| s.recv("/sdcard/huge.mp4", &mut got, &mut go_on()));
+
+        assert!(matches!(done, Err(Miss::Failed(_))), "{done:?}");
+        assert!(got.is_empty(), "{} bytes read", got.len());
     }
 
     #[test]
