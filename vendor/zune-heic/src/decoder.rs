@@ -576,7 +576,12 @@ where
             warn!("Ignoring alpha image {alpha_id} of unsupported type {alpha_type:?}");
             return;
         }
-        match self.read_layout(alpha_id) {
+        // Its size before cropping is what is given memory, so it has the
+        // colour image's limits.
+        match self.read_layout(alpha_id).and_then(|layout| {
+            self.check_dimensions(&layout)?;
+            Ok(layout)
+        }) {
             Ok(layout) => {
                 trace!("Alpha plane in item {alpha_id}");
                 self.alpha = Some(layout);

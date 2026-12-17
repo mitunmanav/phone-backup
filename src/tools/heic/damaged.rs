@@ -275,3 +275,63 @@ fn image_data_claiming_more_than_the_file_is_refused_before_it_is_read() {
         assert!(format!("{e:?}").contains("longer than the file"), "{e:?}");
     }
 }
+
+/// An `infe` box: item `id` of `kind`.
+fn infe(id: u16, kind: &[u8; 4]) -> Vec<u8> {
+    full(
+        b"infe",
+        2,
+        &[&id.to_be_bytes()[..], &[0, 0], kind, b"\0"].concat(),
+    )
+}
+
+/// [`Photo::two_colors`] with an alpha image, item 3, that is `w` by `h` before it is cropped
+/// to the colour image's 32 by 16.
+fn with_alpha(w: u32, h: u32) -> Photo {
+    let mut photo = Photo::two_colors();
+    let picture = photo.items[0].1.clone();
+    photo.items.push((3, picture));
+    photo.iinf = full(
+        b"iinf",
+        0,
+        &[
+            &3u16.to_be_bytes()[..],
+            &infe(1, b"hvc1"),
+            &infe(2, b"Exif"),
+            &infe(3, b"hvc1"),
+        ]
+        .concat(),
+    );
+    let one =
+        |from: u16, to: u16| [from.to_be_bytes(), 1u16.to_be_bytes(), to.to_be_bytes()].concat();
+    photo.iref = full(
+        b"iref",
+        0,
+        &[boxed(b"cdsc", &one(2, 1)), boxed(b"auxl", &one(3, 1))].concat(),
+    );
+    let clap: Vec<u8> = [32u32, 1, 16, 1, 0, 1, 0, 1]
+        .iter()
+        .flat_map(|n| n.to_be_bytes())
+        .collect();
+    photo.properties.extend([
+        full(b"ispe", 0, &[w.to_be_bytes(), h.to_be_bytes()].concat()),
+        boxed(b"clap", &clap),
+        full(b"auxC", 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+    ]);
+    photo.ipma.push((3, vec![0x81, 6, 0x87, 8]));
+    photo
+}
+
+#[test]
+fn an_alpha_image_too_large_before_cropping_is_left_out() {
+    let fits = with_alpha(64, 64).bytes();
+    let mut d = decoder(&fits);
+    d.decode_headers().unwrap();
+    assert_eq!(d.colorspace().map(|c| c.num_components()), Some(4));
+
+    let bytes = with_alpha(1_000_000, 1_000_000).bytes();
+    let mut d = decoder(&bytes);
+
+    assert!(d.decode().is_ok());
+    assert_eq!(d.colorspace().map(|c| c.num_components()), Some(3));
+}

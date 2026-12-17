@@ -31,3 +31,9 @@ size could overflow the limit's check. Image data longer than the rest of the fi
 before any memory is given to it, data "to the end of the file" is checked before it is read, and
 the check cannot overflow. `src/tools/heic/damaged.rs`
 (`image_data_claiming_more_than_the_file_is_refused_before_it_is_read`) checks it.
+
+Changed: `src/decoder.rs`, the alpha image. Only its size after cropping was checked, but its
+size before cropping is what is given memory, so a damaged photo with a huge alpha image closed
+the app. An alpha image over the colour image's size limits is now left out, as one that cannot
+be read already was. `src/tools/heic/damaged.rs`
+(`an_alpha_image_too_large_before_cropping_is_left_out`) checks it.
