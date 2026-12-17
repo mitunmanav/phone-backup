@@ -222,6 +222,51 @@ impl FakePhone {
         self.personal().add_contact(&rows);
     }
 
+    /// Gives the contact called `name` a photo, its thumbnail's bytes as Base64 `photo`.
+    pub fn give_photo(&self, name: &str, photo: &str) {
+        self.personal().add_detail(
+            name,
+            |_| json!({"mimetype": format!("{MIME}photo"), "data15_base64": photo}),
+        );
+    }
+
+    /// Puts the contact called `name` in the group called `title`, made when the phone has none.
+    pub fn put_in_group(&self, name: &str, title: &str) {
+        self.personal().add_detail(name, |personal| {
+            json!({
+                "mimetype": format!("{MIME}group_membership"),
+                "data1": personal.group_id(title),
+                "group_title": title,
+            })
+        });
+    }
+
+    /// Each contact with a photo as "name: photo", sorted.
+    pub fn photos(&self) -> Vec<String> {
+        self.details("photo", "data15_base64")
+    }
+
+    /// Each contact in a group as "name: group", sorted.
+    pub fn groups(&self) -> Vec<String> {
+        self.details("group_membership", "group_title")
+    }
+
+    /// Each detail of `kind` as "name: its `key`", sorted.
+    fn details(&self, kind: &str, key: &str) -> Vec<String> {
+        let personal = self.personal();
+        let mut out: Vec<String> = personal
+            .contacts
+            .iter()
+            .filter(|row| row["mimetype"] == format!("{MIME}{kind}"))
+            .map(|row| {
+                let text = |k: &str| row[k].as_str().unwrap_or("").to_string();
+                format!("{}: {}", text("display_name"), text(key))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
     /// Android's call type: 1 incoming, 2 outgoing, 3 missed.
     pub fn add_call(&self, number: &str, date: i64, secs: u32, kind: u8) {
@@ -324,7 +369,12 @@ impl FakePhone {
             let entry = by_id
                 .entry(row["contact_id"].as_str().unwrap_or(""))
                 .or_insert_with(|| (text("display_name"), Vec::new()));
-            if row["mimetype"] != format!("{MIME}name") {
+            // A photo or a group is not a detail of its own; `photos` and `groups` list them.
+            let kind = row["mimetype"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches(MIME);
+            if !matches!(kind, "name" | "photo" | "group_membership") {
                 entry.1.push(text("data1"));
             }
         }

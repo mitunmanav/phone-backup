@@ -1256,6 +1256,83 @@ fn contacts_calls_and_calendar_come_back_after_a_restore() {
     assert!(new.texts().is_empty());
 }
 
+#[test]
+fn contact_photos_and_groups_come_back() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    old.give_photo("Asha Rao", "/9j/4AAQSkZJRg==");
+    old.put_in_group("Asha Rao", "Book club");
+    old.put_in_group("Asha Rao", "Family");
+    old.add_contact("Dev Menon", &[("phone_v2", "+91 99000 54321")]);
+    old.put_in_group("Dev Menon", "Book club");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(backup.errors.is_empty(), "{:?}", backup.errors);
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &backup.root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Contacts: added 2 of 2."), "{said}");
+    assert_eq!(new.contacts(), old.contacts());
+    assert_eq!(new.photos(), ["Asha Rao: /9j/4AAQSkZJRg=="]);
+    assert_eq!(
+        new.groups(),
+        [
+            "Asha Rao: Book club",
+            "Asha Rao: Family",
+            "Dev Menon: Book club"
+        ]
+    );
+}
+
+#[test]
+fn a_photo_or_group_already_on_the_phone_is_not_added_twice() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    old.give_photo("Asha Rao", "/9j/4AAQSkZJRg==");
+    old.put_in_group("Asha Rao", "Book club");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    let new = FakePhone::with_helper();
+    let contacts_only = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+    restore_version(
+        &new,
+        "Pixel",
+        &backup.root,
+        contacts_only.clone(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    let (said, _) = restore_version(
+        &new,
+        "Pixel",
+        &backup.root,
+        contacts_only,
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(said.contains("Contacts: added 0 of 1."), "{said}");
+    assert_eq!(new.photos().len(), 1);
+    assert_eq!(new.groups().len(), 1);
+}
+
 /// The `files` folder can be picked in place of the backup; contacts still come back.
 #[test]
 fn a_restore_from_the_files_folder_brings_contacts_back_too() {
