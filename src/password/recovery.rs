@@ -42,6 +42,8 @@ pub(super) fn recovery_text(bytes: &[u8; 20]) -> Zeroizing<String> {
             out.push(BASE32[((bits >> n) & 31) as usize] as char);
         }
     }
+    // The bits shifted through hold the key too.
+    bits.zeroize();
     out
 }
 
@@ -64,8 +66,11 @@ pub(super) fn recovery_bytes(text: &str) -> Option<Zeroizing<[u8; 20]>> {
             '8' => 'B',
             c => c,
         };
-        let v = BASE32.iter().position(|&b| b as char == c)? as u64;
-        bits = (bits << 5) | v;
+        let Some(v) = BASE32.iter().position(|&b| b as char == c) else {
+            bits.zeroize();
+            return None;
+        };
+        bits = (bits << 5) | v as u64;
         n += 5;
         if n >= 8 {
             n -= 8;
