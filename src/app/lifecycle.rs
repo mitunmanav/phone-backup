@@ -316,8 +316,8 @@ impl App {
 
     /// The close question for a job of the command bar: title, what is kept, and the buttons.
     fn job_close_words(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        // In Help or Settings, the words are those of the page the job runs on.
-        let page = if matches!(self.tab, Tab::Help | Tab::Settings) {
+        // In Help, Settings or its pages, the words are those of the page the job runs on.
+        let page = if side_page(self.tab) {
             self.job_page
         } else {
             self.tab
@@ -577,6 +577,9 @@ mod tests {
 
         app.go(Tab::Settings);
 
+        assert_eq!(app.job_close_words().0, "Stop the transfer?");
+        // Privacy and License open from Settings during a job too.
+        app.go(Tab::Privacy);
         assert_eq!(app.job_close_words().0, "Stop the transfer?");
         app.tab = Tab::Restore;
         assert_eq!(app.job_close_words().0, "Stop restoring?");

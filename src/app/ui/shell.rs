@@ -542,7 +542,7 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// Help, Settings and the pages opened from Settings: they hold no result of their own.
-fn side_page(tab: Tab) -> bool {
+pub(crate) fn side_page(tab: Tab) -> bool {
     matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
 }
 

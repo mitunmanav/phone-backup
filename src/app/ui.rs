@@ -19,6 +19,7 @@ mod wifi;
 pub(crate) use picker::*;
 pub(crate) use progress::problems;
 pub(crate) use read_page::*;
+pub(crate) use shell::side_page;
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};
 #[cfg(any(debug_assertions, test))]
