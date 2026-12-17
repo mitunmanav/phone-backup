@@ -12,6 +12,7 @@
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::Msg;
 use crate::phone::changed::put_back_left;
+use crate::phone::helper::STILL_MESSAGES_APP;
 use crate::phone::{Changed, Device, Notice, is_wifi, mark_of};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +87,10 @@ pub fn take_over(
     let notice = device.notice(transfer, &say).ok();
     let airplane = turn_on(device, marks);
     let mut result = work();
+    let note = notice.and_then(Notice::remove).filter(|note| {
+        let (Ok((text, _)) | Err(text)) = &result;
+        !said_already(text, note)
+    });
     let mut add = |line: &str| {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if !text.is_empty() {
@@ -93,13 +98,19 @@ pub fn take_over(
         }
         text.push_str(line);
     };
-    if let Some(note) = notice.and_then(Notice::remove) {
+    if let Some(note) = note {
         add(&note);
     }
     if airplane.is_some_and(|on| !on.put_back()) {
         add(STILL_ON);
     }
     result
+}
+
+/// Whether the restore's `words` already say what the notice's `note` says: a restore that could
+/// not hand the messages app back says so itself, naming the app to choose.
+fn said_already(words: &str, note: &str) -> bool {
+    note == STILL_MESSAGES_APP && words.contains("is still the messages app")
 }
 
 /// When a restore left airplane mode on (see `take_over`), turns it off: Some(true) when it did,
@@ -111,6 +122,15 @@ pub fn airplane_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_messages_app_note_is_said_once() {
+        let handed_back = "Contacts: added 4 of 4.";
+        let not_handed_back = "Phone Backup Helper is still the messages app on Pixel, so it stays there. In Settings, under Default apps, choose Messages again; then you can uninstall Phone Backup Helper.";
+        assert!(!said_already(handed_back, STILL_MESSAGES_APP));
+        assert!(said_already(not_handed_back, STILL_MESSAGES_APP));
+        assert!(!said_already(not_handed_back, "something else"));
+    }
 
     #[test]
     fn airplane_and_stay_awake_marks_share_the_app_state_folder() {

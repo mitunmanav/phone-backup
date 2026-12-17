@@ -526,3 +526,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      first file is copied, and the whole backup's time. The app asks the phone about each file on
      its own; plan 17 tries one request per folder only if that first wait is a large part of the
      time.
+118. [manual] Pull the cable during a restore of messages, once the phone has made Phone Backup
+     Helper its messages app. Plug it back in, then back up, or restore only files. Look for: the
+     result says Phone Backup Helper is still the messages app and how to choose yours again, and
+     says it once.

@@ -86,11 +86,15 @@ impl Installed {
             let _ = logged(adb().args(["-s", serial, "forward", "--remove", &forward]));
             self.port = 0;
         }
-        // Also when the user made it the messages app after this job stopped waiting for that.
-        if self.keep || !removable(sms_app(serial)) {
+        if self.keep {
             return None;
         }
+        // Also when the user made it the messages app after this job stopped waiting for that,
+        // or an earlier restore cut short left it so.
         self.keep = true;
+        if let Leave::Stay(note) = leave(sms_app(serial)) {
+            return note.map(str::to_string);
+        }
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
         let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
             .ok()
@@ -105,6 +109,29 @@ impl Drop for Installed {
         let _ = self.remove();
     }
 }
+
+/// What happens to the helper at the end of a job.
+#[derive(Debug, PartialEq)]
+enum Leave {
+    Uninstall,
+    /// It stays on the phone, with what the user is told.
+    Stay(Option<&'static str>),
+}
+
+/// What happens to the helper at the end of a job, from whether it is the phone's messages app
+/// (None: the phone did not say). One still the messages app stays, as removing it leaves some
+/// phones with none, and the user is told to choose theirs again: a restore cut short by an
+/// unplug left it so, and Android hands it the picture messages it cannot keep.
+fn leave(holder: Option<bool>) -> Leave {
+    match holder {
+        Some(false) => Leave::Uninstall,
+        Some(true) => Leave::Stay(Some(STILL_MESSAGES_APP)),
+        None => Leave::Stay(None),
+    }
+}
+
+/// What the user hears when the helper stays because it is still the phone's messages app.
+pub const STILL_MESSAGES_APP: &str = "Phone Backup Helper is still the messages app on the phone, so it stays there. In the phone's Settings, under Default apps, choose your messages app again; then you can uninstall Phone Backup Helper.";
 
 /// What the user hears when the helper should have left the phone but may still be on it.
 pub const NOT_REMOVED: &str = "Phone Backup Helper could not be removed from the phone. The next backup or restore with this phone removes it, or remove it yourself in the phone's Settings, under Apps.";
@@ -284,7 +311,7 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
 
 impl Notice {
     /// Closes the notice and removes the helper now, as dropping it does. The note says when
-    /// the phone may still have the helper afterwards; none when it stays as the messages app.
+    /// the phone may still have the helper afterwards, or keeps it as the messages app.
     pub fn remove(mut self) -> Option<String> {
         self.close();
         self.installed.remove()
@@ -301,10 +328,9 @@ impl Notice {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(s, _)| *s != serial);
-        // Removing the helper closes the notice. One that stays as the messages app is told
-        // to close it.
+        // Removing the helper closes the notice. One that stays as the messages app is told to
+        // close it; removing it afterwards asks again, and says why it stays.
         if !removable(sms_app(&serial)) {
-            self.installed.keep = true;
             let close = notice_line(&self.key, false, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
@@ -1414,6 +1440,13 @@ mod tests {
 
         assert!(!still_installed(Some("")));
         assert!(!still_installed(Some(&format!("package:{PACKAGE}.test\n"))));
+    }
+
+    #[test]
+    fn a_helper_left_as_the_messages_app_stays_and_says_so() {
+        // A restore cut short by an unplug left it so: the next job must not keep it quietly.
+        assert_eq!(leave(Some(true)), Leave::Stay(Some(STILL_MESSAGES_APP)));
+        assert_eq!(leave(Some(false)), Leave::Uninstall);
     }
 
     #[test]
