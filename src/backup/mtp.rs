@@ -86,8 +86,13 @@ struct Walked {
     sums_written: bool,
 }
 
-#[tokio::main(flavor = "current_thread")]
-pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+/// Backs up the phone in File transfer mode, on the calling thread. Run by `futures`' own small
+/// runner, the one mtp-rs uses inside itself, so the app needs no other async runtime.
+pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+    futures_executor::block_on(backup_mtp(dest, pick, report))
+}
+
+async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
     let devices = MtpDevice::list_devices().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
@@ -274,8 +279,11 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 /// The top folders of the phone in File transfer mode, on all its storages, for the folder
 /// choice; "" stands for files not in any folder, as in `Pick::folders`. Only the top of each
 /// storage is read: a size would need every file listed, which takes minutes this way.
-#[tokio::main(flavor = "current_thread")]
-pub async fn mtp_folders() -> Result<Vec<String>, String> {
+pub fn mtp_folders() -> Result<Vec<String>, String> {
+    futures_executor::block_on(folders_mtp())
+}
+
+async fn folders_mtp() -> Result<Vec<String>, String> {
     let devices = MtpDevice::list_devices().map_err(phone)?;
     let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)

@@ -20,15 +20,12 @@ permissions:
   actions: read
 
 jobs:
-  fuzz:
-    name: Fuzz ${{ matrix.target }}
+  # cargo-fuzz and every target are built once here, and each fuzz job below runs its own target
+  # from that build. Building both in each of the 17 jobs took most of every job's time.
+  build:
+    name: Build the fuzz targets
     runs-on: ubuntu-latest
-    # Room for an hour of fuzzing plus the build; a hang in the tools must not run for hours.
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [listing, apps, sums, sealed, rows, items, zip, lock, run, helper, renamed, vcards, devices, heif, heic, calendar, tar]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,6 +38,45 @@ jobs:
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      # As `cargo fuzz run` builds them: release, with address checks and debug assertions.
+      - name: Build every target
+        run: cargo fuzz build
+
+      - name: Gather the targets
+        run: |
+          set -euo pipefail
+          mkdir built
+          for target in $(cargo fuzz list); do
+            cp "fuzz/target/x86_64-unknown-linux-gnu/release/$target" built/
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-targets
+          path: built/
+          retention-days: 1
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: build
+    runs-on: ubuntu-latest
+    # Room for an hour of fuzzing; a hang in the tools must not run for hours.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [listing, apps, sums, sealed, rows, items, zip, lock, run, helper, renamed, vcards, devices, heif, heic, calendar, tar]
+    steps:
+      # For the seed inputs in fuzz/seeds.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fuzz-targets
+          path: built
 
       # Each run starts from every input the last one found useful, so weeks add up. Kept as an
       # artifact: a cache is dropped after a week unused, which is how far apart the runs are.
@@ -68,7 +104,14 @@ jobs:
           # A weekly run has no inputs.
           SECONDS_EACH: ${{ inputs.seconds || '600' }}
           TARGET: ${{ matrix.target }}
-        run: cargo fuzz run "$TARGET" -- -max_total_time="$SECONDS_EACH"
+          # What `cargo fuzz run` sets for a target built with address checks.
+          ASAN_OPTIONS: detect_odr_violation=0
+        # The arguments `cargo fuzz run` gives a target; libFuzzer needs the trailing slash.
+        run: |
+          set -euo pipefail
+          chmod +x "built/$TARGET"
+          mkdir -p "fuzz/artifacts/$TARGET"
+          "built/$TARGET" -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_EACH" "fuzz/corpus/$TARGET"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}

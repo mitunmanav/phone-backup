@@ -13,7 +13,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-phone-backup = { path = "..", features = ["fuzzing"] }
+# Without the window crates (the gui feature), which no fuzz target needs.
+phone-backup = { path = "..", default-features = false, features = ["fuzzing"] }
 
 # Its own workspace, so the app's cargo commands never build it.
 [workspace]

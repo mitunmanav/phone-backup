@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "phone-backup"
 path = "src/app/main.rs"
+required-features = ["gui"]
 
 [dependencies]
 mtp-rs = "0.38"
@@ -22,15 +23,16 @@ mtp-rs = "0.38"
 # are already in the build through mtp-rs.
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
-rfd = "0.18.0"
-tokio = { version = "1", features = ["rt", "macros"] }
+# Runs the MTP calls; mtp-rs uses it inside itself too, so it is already in the build.
+futures-executor = "0.3"
+rfd = { version = "0.18.0", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sha2 = "0.11"
 serde_json = "1"
 # For reading version records straight into their fields (no JSON tree); already in the build
 # through serde_json.
 serde = "1"
-qrcodegen = "1.8.0"
+qrcodegen = { version = "1.8.0", optional = true }
 zune-heic = "0.5"
 # Time zone rules for the calendar export, so a repeating meeting keeps its hour after a clock
 # change. chrono-tz is written against chrono's types, so both are named.
@@ -46,22 +48,32 @@ zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-# eframe's default features that matter on Windows, with only the graphics engines the window
-# uses (wgpu below): eframe's `wgpu` feature would build in every engine wgpu has.
-eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "persistence", "system_fonts", "wgpu_no_default_features"] }
+# The window crates, in the window program only (the gui feature): the library, its tests and
+# the fuzz targets build without them. eframe's default features that matter on Windows, with
+# only the graphics engines the window uses (wgpu below): eframe's `wgpu` feature would build in
+# every engine wgpu has.
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "persistence", "system_fonts", "wgpu_no_default_features"], optional = true }
 # The window draws with DX12, or OpenGL on a computer without it (see `graphics` in
 # src/app/main.rs). Already in the build through eframe; named here to leave Vulkan out.
-wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles", "parking_lot", "std", "wgsl"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles", "parking_lot", "std", "wgsl"], optional = true }
 
 # Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
 [target.'cfg(not(windows))'.dependencies]
-eframe = { version = "0.37.0", features = ["persistence"] }
+eframe = { version = "0.37.0", features = ["persistence"], optional = true }
 
-# Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 [features]
+default = ["gui"]
+# The window program and the crates only it uses. Off for the fuzz targets and the Linux tests.
+gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen"]
+# Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 fuzzing = []
+# Tiny Argon2id settings for new passwords, so tests run fast. Turned on only by the
+# dev-dependency below, which cargo uses for test builds alone; never turn it on by hand.
+cheap-test-passwords = []
 
 [dev-dependencies]
+# This package itself, with cheap passwords for the scenario and window tests.
+phone-backup = { path = ".", default-features = false, features = ["cheap-test-passwords"] }
 # Temporary folders for tests that delete themselves, even when a test fails.
 tempfile = "3"
 # Made-up inputs by the thousand for the rules every backup rests on (TESTING.md, "Property tests").

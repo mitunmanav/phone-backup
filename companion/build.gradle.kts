@@ -17,7 +17,7 @@ android {
         minSdk = 23
         targetSdk = 36
         // Raise with each change, so a newer helper always installs over an older one.
-        versionCode = 5
+        versionCode = 6
         versionName = "0.1"
     }
 
@@ -51,6 +51,13 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(if (keystore != null) "release" else "debug")
+            // R8 leaves out the code and resources the helper never uses, so the APK the PC
+            // installs is smaller. proguard-rules.pro keeps, by name, every part the PC or Android
+            // starts by name, and scrambles no name. No other code is reached by name. The phone
+            // workflow tests this release build on Android 6 and 14.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }

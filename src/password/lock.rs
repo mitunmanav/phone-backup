@@ -275,12 +275,17 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// Argon2id settings for new passwords. Tests use tiny ones so they run fast.
+/// Argon2id settings for new passwords in the app.
+const FULL: (u32, u32, u32) = (crypt::ARGON_M, crypt::ARGON_T, crypt::ARGON_P);
+
+/// Argon2id settings for new passwords. Tests use tiny ones so they run fast: this library's own
+/// tests, and the scenario and window tests through the `cheap-test-passwords` feature. Only the
+/// dev-dependency in Cargo.toml turns that on, so no normal or release build has it.
 pub(crate) fn settings() -> (u32, u32, u32) {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "cheap-test-passwords")) {
         (8, 1, 1)
     } else {
-        (crypt::ARGON_M, crypt::ARGON_T, crypt::ARGON_P)
+        FULL
     }
 }
 
@@ -708,6 +713,25 @@ mod tests {
             pending: Some(Pending::Remove),
             sig: Some([7; 32]),
         }
+    }
+
+    /// Every other test makes passwords with tiny settings, so this one keeps the app's full cost
+    /// covered: it is what the app ships, a reader accepts it, and its key opens what it wrapped.
+    #[test]
+    fn the_full_password_cost_makes_a_key_that_opens_what_it_wrapped() {
+        assert_eq!(FULL, (64 * 1024, 3, 1));
+        let (m, t, p) = FULL;
+        assert!(crypt::sane_settings(m, t, p, 16));
+        let salt: [u8; 16] = crypt::random();
+        let data = Key::random();
+        let wrapped = crypt::wrap(
+            &crypt::from_password("pass", &salt, m, t, p).unwrap(),
+            &data,
+        );
+        let again = crypt::from_password("pass", &salt, m, t, p).unwrap();
+        assert!(crypt::unwrap(&again, &wrapped).is_some());
+        let wrong = crypt::from_password("pasS", &salt, m, t, p).unwrap();
+        assert!(crypt::unwrap(&wrong, &wrapped).is_none());
     }
 
     #[test]
