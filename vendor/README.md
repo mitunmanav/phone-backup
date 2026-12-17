@@ -80,3 +80,10 @@ row, tile and pixel padding were added and multiplied unchecked, so padding near
 components or tiles overflowed and panicked. Working out a size that overflows is now an error,
 as no data could hold it. `src/tools/heic/damaged.rs`
 (`uncompressed_padding_too_large_to_add_up_is_an_error`) checks it.
+
+Changed: `src/hevc_decoder/nal_unit_parsers/sps.rs`, the picture size in each SPS. It was not
+checked to be a whole number of minimum coding blocks, as the standard requires (7.4.3.2.1), so
+a picture one pixel wide had colour planes with no pixels, and turning a row to RGB in
+`src/colour.rs` took the last of an empty row and panicked (as did other steps). A size of 0 or
+not a whole number of coding blocks is now an error. `src/tools/heic/damaged.rs`
+(`a_picture_not_a_whole_number_of_coding_blocks_is_an_error`) checks it.

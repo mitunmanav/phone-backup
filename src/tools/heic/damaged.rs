@@ -539,3 +539,14 @@ fn uncompressed_padding_too_large_to_add_up_is_an_error() {
 
     assert!(e.contains("padding is too large"), "{e}");
 }
+
+#[test]
+fn a_picture_not_a_whole_number_of_coding_blocks_is_an_error() {
+    // One pixel wide, its colour planes, half as wide, would have no pixels at all.
+    let mut photo = Photo::two_colors();
+    photo.properties[0] = hvcc(&vps(), &sps_sized(1, 64), &pps());
+
+    let e = decoded(&photo.bytes()).unwrap_err();
+
+    assert!(e.contains("coding blocks"), "{e}");
+}

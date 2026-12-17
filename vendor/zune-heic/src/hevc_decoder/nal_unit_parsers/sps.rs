@@ -249,6 +249,20 @@ pub fn decode_sps(nal: &NalUnit) -> Result<Sps, NalError> {
     // --- Compute Derived Values ---
     sps.min_cb_size_y = 1 << sps.log2_min_luma_coding_block_size;
 
+    // 7.4.3.2.1: the picture is a whole number of minimum coding blocks, so
+    // no plane, chroma included, is empty
+    for (size, field) in [
+        (sps.pic_width_in_luma_samples, "(sps) width"),
+        (sps.pic_height_in_luma_samples, "(sps) height")
+    ] {
+        if size == 0 || !size.is_multiple_of(u64::from(sps.min_cb_size_y)) {
+            return Err(NalError::Generic(format!(
+                "{field} {size} is not a whole number of {}-pixel coding blocks",
+                sps.min_cb_size_y
+            )));
+        }
+    }
+
     let log2_ctb_size_y =
         sps.log2_min_luma_coding_block_size + (sps.log2_diff_max_min_luma_coding_block_size);
     sps.ctb_size_y = 1 << log2_ctb_size_y;
