@@ -532,7 +532,7 @@ pub fn adb_backup_run(
         ));
     }
     let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
-    let copy = copy_files(
+    let mut copy = copy_files(
         phone,
         &root,
         jobs,
@@ -547,14 +547,38 @@ pub fn adb_backup_run(
         return Err(why.into());
     }
     let arrived: HashSet<&PathBuf> = copy.arrived.iter().map(|j| &j.local).collect();
-    let failed: HashSet<&PathBuf> = copy.tried.iter().filter(|p| !arrived.contains(p)).collect();
+    let failed: HashSet<PathBuf> = copy
+        .tried
+        .iter()
+        .filter(|p| !arrived.contains(p))
+        .cloned()
+        .collect();
+    let failed: HashSet<&PathBuf> = failed.iter().collect();
     // An app update can drop a split installer; an old one left beside the new ones would make
     // the restore install a mix of versions. An app whose new pieces did not all arrive keeps
     // its older set whole instead.
-    problems.extend(move_stale(
-        &rec,
-        &stale_apks(disk.files.keys(), &apps, &failed),
-    ));
+    let stale = stale_apks(disk.files.keys(), &apps, &failed);
+    let lists_to_save = piece_lists(&pieces, &failed);
+    // What changes below loses its sum first, as the copies did, so a crash before the sums
+    // are saved leaves no old sum beside a changed file; what is left as it was gets it back.
+    let mut changing = stale.clone();
+    for (path, _) in &lists_to_save {
+        changing.push(path.clone());
+        changing.push(crypt::sealed_path(path));
+    }
+    if pick.data {
+        changing.extend(
+            copy.sums
+                .0
+                .keys()
+                .filter(|k| k.as_str().starts_with("data/"))
+                .map(|k| root.at(k)),
+        );
+    }
+    let mut held = Held::default();
+    copy.drop_sums(&root, &changing, &mut held)
+        .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+    problems.extend(move_stale(&rec, &stale));
     // An app whose new pieces did not all arrive keeps its older list too: still there, not gone.
     let kept_lists: Vec<PathBuf> = pieces
         .keys()
@@ -562,7 +586,7 @@ pub fn adb_backup_run(
         .map(|dir| dir.at(&BackupRel::fixed(PIECES)))
         .collect();
     let mut lists = Vec::new();
-    for (path, text) in piece_lists(&pieces, &failed) {
+    for (path, text) in lists_to_save {
         match keep_data(&rec, &path, &text) {
             Ok(saved) => lists.push(saved),
             Err(e) => problems.push(format!(
@@ -585,6 +609,7 @@ pub fn adb_backup_run(
     notes.extend(data.notes);
     let mut written = lists.clone();
     written.extend(data.written.iter().cloned());
+    copy.give_back_sums(held, &written);
     if let Some(why) = data.stop {
         copy.save_sums(&root, &written, report);
         return Err(why.into());
@@ -930,6 +955,34 @@ struct Copied {
 }
 
 impl Copied {
+    /// Takes the sums of the `changing` files out of the checksum file before they change, into
+    /// `held` (see `checksums::drop_sums`).
+    fn drop_sums(
+        &mut self,
+        root: &Path,
+        changing: &[PathBuf],
+        held: &mut Held,
+    ) -> std::io::Result<()> {
+        let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
+        if drop_sums(root, &mut self.sums.0, &refs, held)? {
+            // Written again, the file has no damaged lines left.
+            self.sums.1 = false;
+        }
+        Ok(())
+    }
+
+    /// Gives back the sums `held` for every file but those `written` (see
+    /// `checksums::give_back_sums`).
+    fn give_back_sums(&mut self, held: Held, written: &[PathBuf]) {
+        let written: HashSet<&Path> = written.iter().map(PathBuf::as_path).collect();
+        give_back_sums(
+            held,
+            |p| written.contains(p),
+            &mut self.ready,
+            &mut self.given_back,
+        );
+    }
+
     /// Saves the sums after a stop: the arrived files and the untouched ones, plus `written`.
     fn save_sums(&self, root: &Path, written: &[PathBuf], report: &dyn Fn(Msg)) {
         let _ = self.save_sums_known(root, written, &self.tried, report);

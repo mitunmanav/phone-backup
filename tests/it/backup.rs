@@ -778,6 +778,47 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
     );
 }
 
+/// What a crash just before the checksums are saved leaves: an app updated without one of its
+/// pieces, a new piece list and new contacts are in place, and Verify finds no file changed or
+/// missing, only the new ones without a checksum yet.
+#[test]
+fn a_crash_before_the_checksums_are_saved_leaves_no_old_checksum_for_a_changed_file() {
+    let phone = FakePhone::with_helper();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    assert!(verify(&root, &quiet).is_ok());
+    phone.remove("/data/app/com.x/split.apk");
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+    let said = std::cell::RefCell::new(None);
+    let at_the_end = |m: Msg| {
+        if matches!(&m, Msg::Status(s) if s == "Saving checksums…") {
+            said.replace(Some(verify(&root, &quiet)));
+        }
+    };
+
+    adb_backup(&phone, "Pixel", dest.path(), pick, &at_the_end).unwrap();
+
+    let said = said.into_inner().expect("checksums saved");
+    let said = said.err().unwrap_or_default();
+    assert!(
+        !said.contains("changed") && !said.contains("missing"),
+        "{said}"
+    );
+    assert!(verify(&root, &quiet).is_ok());
+}
+
 #[test]
 fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
     let phone = FakePhone::new();
