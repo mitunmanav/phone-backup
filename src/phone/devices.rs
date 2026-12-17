@@ -16,7 +16,7 @@ pub fn detect() -> Vec<Phone> {
 /// [`detect`] with the list of devices adb gave (`adb devices -l`), None when it gave none.
 pub fn detect_in(list: Option<String>) -> Vec<Phone> {
     let mut phones = list.map(|o| parse_adb_devices(&o)).unwrap_or_default();
-    drop_wifi_twins(&mut phones, listed_id);
+    drop_wifi_twins(&mut phones, twin_id);
     for p in &mut phones {
         if let Phone::Adb {
             serial,
@@ -86,6 +86,29 @@ fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
         phones.push(Phone::Stuck);
     }
     phones
+}
+
+/// What tells two phones apart in the list: the serial number (`listed_id`) and Android's ID for
+/// the phone, as cheap phones can share a serial number. Kept for a minute, as `listed_id` is.
+fn twin_id(serial: &str) -> String {
+    static IDS: Mutex<BTreeMap<String, Kept<String>>> = Mutex::new(BTreeMap::new());
+    kept(&IDS, &serial.to_string(), 60, || {
+        let android = Link::local()
+            .quick(
+                serial,
+                Line::Shell("settings get secure android_id"),
+                QUICK,
+                MAX_QUICK_OUTPUT,
+            )
+            .ok();
+        let android = android.as_deref().map(String::from_utf8_lossy);
+        twin_key(&listed_id(serial), android.as_deref())
+    })
+}
+
+/// [`twin_id`] from the phone's serial number and what it said of its Android ID (None: nothing).
+fn twin_key(serial_number: &str, android_id: Option<&str>) -> String {
+    format!("{serial_number} {}", android_id.map_or("", str::trim))
 }
 
 /// One phone on both USB and Wi-Fi is listed twice: keeps the faster USB entry. Two phones that
@@ -397,6 +420,21 @@ mod tests {
     fn a_phone_on_both_usb_and_wifi_is_listed_once_by_usb() {
         let mut phones = vec![usb("192.168.1.5:41235"), usb("R58M")];
         drop_wifi_twins(&mut phones, |_| "R58M".into());
+        assert_eq!(serials(&phones), ["R58M"]);
+    }
+
+    #[test]
+    fn a_wifi_phone_with_the_serial_of_another_on_usb_is_still_listed() {
+        // Two cheap phones with one serial number; Android's ID tells them apart.
+        let mut phones = vec![usb("0123456789ABCDEF"), usb("192.168.1.6:5555")];
+        let android = |serial: &str| if is_wifi(serial) { "a1" } else { "b2" };
+        drop_wifi_twins(&mut phones, |s| {
+            twin_key("0123456789ABCDEF", Some(android(s)))
+        });
+        assert_eq!(serials(&phones), ["0123456789ABCDEF", "192.168.1.6:5555"]);
+        // One phone on both: the same serial number and ID.
+        let mut phones = vec![usb("192.168.1.5:5555"), usb("R58M")];
+        drop_wifi_twins(&mut phones, |_| twin_key("R58M", Some("c3\n")));
         assert_eq!(serials(&phones), ["R58M"]);
     }
 
