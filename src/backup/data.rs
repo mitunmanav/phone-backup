@@ -250,9 +250,22 @@ fn save_attachments(
         .flatten()
         .collect();
     let list_path = dir.at(&BackupRel::fixed(PARTS));
-    let mut list = read_text(&list_path)
-        .map(|t| parts_list(&t))
-        .unwrap_or_default();
+    // Only a list not there yet starts empty: one that cannot be read must not be replaced by
+    // a shorter one, so nothing is saved and the summary says some were not.
+    let mut list = match crate::store::read_file(&list_path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => parts_list(text),
+            Err(_) => {
+                out.all_saved = false;
+                return out;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => {
+            out.all_saved = false;
+            return out;
+        }
+    };
     let before = list.clone();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -524,6 +537,23 @@ mod tests {
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
         assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn a_list_of_parts_that_cannot_be_read_stays_as_it_was() {
+        let (_root, dir, rec) = backup();
+        // Not text: it cannot be read as a list, nor be replaced by an empty one.
+        let unreadable = b"1\t4\t100\t3\t1_a.jpg\n\xff\xfe\n".to_vec();
+        fs::write(dir.join(PARTS), &unreadable).unwrap();
+        let read = |id: u64| -> Result<Vec<u8>, JobError> {
+            panic!("part {id} is read with no list to keep it in")
+        };
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+
+        assert!(!got.all_saved);
+        assert!(got.written.is_empty(), "{:?}", got.written);
+        assert_eq!(fs::read(dir.join(PARTS)).unwrap(), unreadable);
     }
 
     #[test]
