@@ -62,6 +62,18 @@ pub(crate) fn shared_serial(serial: &str) -> bool {
 
 const NO_PHONE: &str = "No phone was found in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
 
+/// A locked phone shows no storage in File transfer mode, which is never a phone with no files.
+const NO_STORAGE: &str = "The phone shows no storage in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
+
+/// `storages`, or Err with [`NO_STORAGE`] when there is none.
+fn some_storage<T>(storages: Vec<T>) -> Result<Vec<T>, String> {
+    if storages.is_empty() {
+        Err(NO_STORAGE.to_string())
+    } else {
+        Ok(storages)
+    }
+}
+
 /// End of the name an older version gave unfinished downloads.
 const OLD_PART: &str = ".part-download";
 
@@ -440,7 +452,8 @@ async fn put_tag(device: &MtpDevice, id: &str) -> bool {
 }
 
 /// The ID Phone Backup saved at the top of the phone's own storage (see `tag`), or None when it
-/// holds none. A file of that name too big to be one is not read.
+/// holds none. A file of that name too big to be one is not read. Err with [`NO_STORAGE`] for a
+/// phone that shows no storage, so a locked phone stops the backup before any folder is chosen.
 async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
     let failed = |e: mtp_rs::Error| {
         if lost(&e) {
@@ -449,7 +462,7 @@ async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
             phone(e)
         }
     };
-    let storages = device.storages().await.map_err(failed)?;
+    let storages = some_storage(device.storages().await.map_err(failed)?)?;
     let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
     let Some(storage) = storages.get(main_storage(&types)) else {
         return Ok(None);
@@ -506,13 +519,15 @@ async fn walk(
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
     let tops = walked_tops(pick);
-    let storages = device.storages().await.map_err(|e| {
+    // Locked since the start: a walk of no storage would find nothing and say every copy keeps
+    // the phone's time.
+    let storages = some_storage(device.storages().await.map_err(|e| {
         if lost(&e) {
             JobError::Disconnected.to_string()
         } else {
             phone(e)
         }
-    })?;
+    })?)?;
     let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
     let main = main_storage(&types);
     for (n, storage) in storages.iter().enumerate() {
@@ -1712,6 +1727,15 @@ mod tests {
         let devices = [(CANON, "camera")];
 
         assert_eq!(only_phone(&devices, |d| d.0).err(), Some(NO_PHONE));
+    }
+
+    #[test]
+    fn a_phone_that_shows_no_storage_is_asked_to_be_unlocked() {
+        assert_eq!(some_storage(Vec::<u8>::new()), Err(NO_STORAGE.to_string()));
+        assert_eq!(some_storage(vec![1u8]), Ok(vec![1]));
+        assert!(
+            NO_STORAGE.contains("Unlock the phone") && NO_STORAGE.ends_with("press Try again.")
+        );
     }
 
     #[test]
