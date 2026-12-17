@@ -128,6 +128,51 @@ The MTP calls without tokio (F-37) need one backup in File transfer mode on a re
 
 The build that holds phases 1 to 9 and the review's changes together has not been measured yet.
 
+### Review leftovers
+
+The speed changes the outside review of 2026-12-16 left open (its numbers are those of the
+checked review, `17-speed-review.md`, not yet on this branch), built on `dev/2.1.1` at
+`7a4ec84`. Each was measured with the build before and the build after side by
+side in one session on the same laptop, from the D: drive, old and new alternating, medians.
+
+| Change | Before | After | Kept |
+|---|---|---|---|
+| DX12 frame latency of 1 (eframe's default is 2) | GPU memory 101 MB idle, 93 MB while the courier walks | 82 MB idle, 74 MB while he walks; private memory, CPU, GPU load and 56.7 to 56.8 redraws a second unchanged | yes |
+| 10: SHA-256 written as hex in one string, not one per byte | 1,568 ns a sum | 65 ns a sum (about 0.3 s per 200,000 files) | yes |
+| 10: screen totals of the reader and the Free up space list | not measured | | no: a sum over a list already in memory, only while that page is shown; caching it adds state to keep right for no measurable gain |
+| 10: one sample buffer per worker in the duplicates tool | not measured | | no: not plainly cheaper without a timing, and the review ties it to hard links, sealed files and short reads |
+| 8: the courier's picture worked out once a frame (`courier`) | 6.7 µs a frame | 6.2 µs a frame | yes, though at 57 frames a second it is about 0.003 % of a core |
+| 7: helper items turned into text once (`helper`, 100,000 messages) | 668 ms saved, 732 ms with 1 % hidden, 53 ms of restore requests | 505 ms, 601 ms, 33 ms | yes |
+| 6: whole bookkeeping lists not copied (200,000 files) | copies held: adb jobs 43.8 MB, sums table 35.8 MB, kept list 47.9 MB | moved or borrowed: none | yes |
+| 11: start of the window | see below | | no change |
+
+Change 6 was measured with throwaway tests of the copies alone; the peak of a whole backup was
+not, as there is no fake File transfer phone to back up from.
+
+Change 11, a release build with timing lines, seven starts (medians; the first, cold start took
+about twice as long):
+
+| From main | ms |
+|---|---|
+| Windows starts the process, to `main` | 19 |
+| Only one window (`OneWindow::claim`) | 10 |
+| Window options, icon and graphics settings | 7 |
+| The window and DX12 made, to `App::new` | about 270 |
+| Fonts read | 9 |
+| Fonts set | 7 |
+| The rest of `App::new`, to the first frame's start | 11 |
+| The first frame | 43 |
+
+The graphics start is most of it, and has no small fix: a check for DX12 before the window
+opened made it slower (phase 6). Reading the fonts while the graphics start, the review's idea,
+saves 9 ms at most. Nothing was changed. The "start to window" of 30 to 47 ms in the tables above
+is the time until Windows shows a window with the app's title: in three of the seven starts that
+came about 40 ms after `main`, well before the first frame was drawn at about 330 ms, so it does
+not time a window with anything drawn in it.
+
+Not measured, for want of a phone: change 3b (a 512 KB stream limit on Wi-Fi), adb burst mode
+and the File transfer listing in one request per folder. Checklist steps 115 to 117.
+
 ## Where the big multiples can come from
 
 Small cuts add up to 2 or 3 times at most. These are the changes that can each give 10 times
