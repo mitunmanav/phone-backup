@@ -152,7 +152,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | SD card | Files on a removable card | DF, AD, SY, SS (backup to card), TB | ✓ |
 | Very large files | Files over a few GB (videos) | most PC tools; SC refuses files over 1 GB | ✓ (with a "skip files over" option) |
 | Contacts | Names, numbers, emails, photos, notes | all suites, SS, SC, HS, CP, MM, VE, G1 (via Google account) | ✓ |
-| Contact groups and labels | Which contacts are in which group | DF, CM, MK, SY | — |
+| Contact groups and labels | Which contacts are in which group | DF, CM, MK, SY | ✓ (groups the user made, by name) |
 | Blocked numbers list | The phone's call and SMS block list | MT (contact blacklist) | — |
 | Text messages (SMS) | All conversations | all suites, SS, SC, HS, CP, MM, G1, SB, SBR, NB (special backup) | ✓ |
 | Picture and group messages (MMS) | Messages with pictures, group threads | SS, SC, G1, SBR, SY, SB | ✓ |

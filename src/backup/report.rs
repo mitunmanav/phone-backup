@@ -111,8 +111,8 @@ pub(crate) fn held_files(sums: &BTreeMap<BackupRel, String>) -> usize {
         .count()
 }
 
-/// Said wherever saved contacts are named: their photos are not read from the phone.
-pub const NO_CONTACT_PHOTOS: &str = "Contact photos are not included in backups.";
+/// Said wherever saved contacts are named: their photos are saved small, for a restore only.
+pub const CONTACT_PHOTOS: &str = "Contact photos are saved small and come back with a restore. The contacts.vcf file has no photos.";
 
 /// The backup's report: what it holds (`held` files, None when its checksums could not be
 /// saved or read, so the total is not known), what went wrong besides the copies, every file
@@ -135,7 +135,7 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
         };
         body += &format!("{what}: {state}\n");
         if *what == "Contacts" && *kept == Kept::Saved {
-            body += &format!("{NO_CONTACT_PHOTOS}\n");
+            body += &format!("{CONTACT_PHOTOS}\n");
         }
     }
     for note in &s.notes {
@@ -320,7 +320,7 @@ mod tests {
 
         let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
         assert!(
-            text.contains("Contacts: saved\nContact photos are not included in backups.\n"),
+            text.contains(&format!("Contacts: saved\n{CONTACT_PHOTOS}\n")),
             "{text}"
         );
     }

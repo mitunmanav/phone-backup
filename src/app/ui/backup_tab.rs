@@ -1491,7 +1491,7 @@ impl App {
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
-                                    ui.label(muted(&format!("Contacts are in data\\contacts.vcf, which Google Contacts or any phone can import. {}", phone_backup::backup::NO_CONTACT_PHOTOS)));
+                                    ui.label(muted(&format!("Contacts are in data\\contacts.vcf, which Google Contacts or any phone can import. {}", phone_backup::backup::CONTACT_PHOTOS)));
                                 }
                             }
                             if !refused.is_empty() {
