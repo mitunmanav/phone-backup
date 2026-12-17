@@ -124,6 +124,7 @@ impl App {
                 format!("Copying to {to_name}…"),
                 "Keep both phones plugged in and unlocked.".into(),
             ),
+            _ if busy => self.other_job_words(),
             Phase::Done(n) if n > 0 => (
                 finished_with(n),
                 restore_done_note(n, self.restore_report.is_some()).into(),
@@ -403,5 +404,29 @@ impl App {
         ] {
             ui.add(egui::Label::new(txt(fact, 12.0, 400.0, t.muted)).wrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn while_another_job_runs_the_bar_says_what_it_is() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let t = tokens(false);
+        let mut title = String::new();
+        let mut out = app.ctx.clone().run_ui(Default::default(), |ui| {
+            title = app.transfer_tab(ui, &t).title;
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(title, "Checking the backup…");
+        app.busy.store(false, Ordering::Relaxed);
     }
 }

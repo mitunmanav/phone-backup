@@ -821,28 +821,33 @@ impl App {
         row
     }
 
+    /// What a command bar says while a job of another page runs: that job, not this page's
+    /// "Ready to…".
+    pub(crate) fn other_job_words(&self) -> (String, String) {
+        let percent = self
+            .fraction
+            .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
+        let title = match self.job {
+            Job::Backup => format!("Backing up…{percent}"),
+            Job::Verify => format!("Checking the backup…{percent}"),
+            Job::Copy => format!("Copying between backups…{percent}"),
+            Job::Delete => "Deleting the backup…".into(),
+            Job::Export => format!("Exporting…{percent}"),
+            Job::Protect => format!("Changing the backup's protection…{percent}"),
+            Job::Restore => "Checking…".into(),
+        };
+        (title, self.status.clone())
+    }
+
     /// What the command bar says and offers.
     fn restore_cmd(&self, plan: Option<Plan>) -> Cmd {
         let busy = self.busy.load(Ordering::Relaxed);
         let phase = self.restore_phase();
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let phone = self.adb_phone().is_some();
-        let percent = self
-            .fraction
-            .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
         let (title, note): (String, String) = match phase {
             Phase::Running => running_words(&self.status, &self.now),
-            _ if busy => (
-                match self.job {
-                    Job::Verify => format!("Checking the backup…{percent}"),
-                    Job::Copy => format!("Copying between backups…{percent}"),
-                    Job::Delete => "Deleting the backup…".into(),
-                    Job::Export => format!("Exporting…{percent}"),
-                    Job::Protect => format!("Changing the backup's protection…{percent}"),
-                    _ => "Checking…".into(),
-                },
-                self.status.clone(),
-            ),
+            _ if busy => self.other_job_words(),
             Phase::Done(0) => (
                 "Restore finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
