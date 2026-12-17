@@ -552,3 +552,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 123. [manual] While the helper is the messages app during a restore, send a text to the phone
      from another phone. Look for: the text shows in the usual messages app once the restore is
      done and that app is picked again.
+124. [manual] Back up a real phone once, tick "Back up this phone by itself when it is plugged
+     in", unplug it and plug it in again with the app open on another page. Look for: the
+     Backup page opens and the backup starts with the same choices; plugging it in again the
+     same day says it already backed up by itself today; with the box unticked, nothing starts.
+125. [manual] Plug in a phone that backs itself up while its battery is under 15% and not
+     charging, and once while a Verify runs. Look for: no backup starts, and the Backup page
+     says why and that Back up now still works.
