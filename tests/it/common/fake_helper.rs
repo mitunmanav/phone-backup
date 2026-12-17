@@ -541,6 +541,32 @@ fn is_base64(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
+/// An event's reminders as the helper adds them and lists them again: minutes before the start
+/// (-1 for the calendar's usual time) and method (1 an alert, unless saved as 0 to 4), each once,
+/// at most five.
+fn reminders(item: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for reminder in item["reminders"].as_array().into_iter().flatten() {
+        let Some(minutes) = field(reminder, "minutes")
+            .parse::<i32>()
+            .ok()
+            .filter(|m| *m >= -1)
+        else {
+            continue;
+        };
+        let method = field(reminder, "method")
+            .parse::<i32>()
+            .ok()
+            .filter(|m| (0..=4).contains(m))
+            .unwrap_or(1);
+        let kept = json!({"minutes": minutes.to_string(), "method": method.to_string()});
+        if !out.contains(&kept) && out.len() < 5 {
+            out.push(kept);
+        }
+    }
+    out
+}
+
 /// A column of a contact's detail row the helper writes: `data1` to `data15` (all Android has),
 /// `mimetype`, `is_primary` and `is_super_primary`.
 fn contact_column(key: &str) -> bool {
@@ -560,7 +586,14 @@ const HOUR_MS: i64 = 3_600_000;
 /// day for an all-day event, when neither is. `zone` is the phone's, for an event naming none.
 fn event(item: &Value, zone: &str) -> Option<Value> {
     let mut e = fields(item, &EVENTS);
-    e.insert("hasAlarm".into(), "0".into());
+    let alarms = reminders(item);
+    e.insert(
+        "hasAlarm".into(),
+        if alarms.is_empty() { "0" } else { "1" }.into(),
+    );
+    if !alarms.is_empty() {
+        e.insert("reminders".into(), alarms.into());
+    }
     let all_day = field(item, "allDay") == "1";
     // Android keeps all-day events in UTC.
     if all_day {
