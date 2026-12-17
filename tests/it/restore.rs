@@ -2518,3 +2518,48 @@ fn the_files_a_restore_check_counts_are_the_files_the_restore_copies() {
     .unwrap();
     assert_eq!(new.paths().len(), 1 + files.add);
 }
+
+/// A restore cut off partway adds only what is still missing when run again.
+#[test]
+fn a_personal_restore_cut_short_adds_only_the_rest_when_run_again() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.hang_up_after_insert();
+
+    let cut = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        personal_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    );
+    let added_before_the_cut = new.contacts();
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        personal_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(
+        cut.as_ref().map_or(true, |(_, failed)| *failed > 0),
+        "{cut:?}"
+    );
+    assert_eq!(added_before_the_cut, old.contacts());
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Contacts: added 0 of 2."), "{said}");
+    assert!(said.contains("Call history: added 2 of 2."), "{said}");
+    assert_eq!(new.contacts(), old.contacts());
+    assert_eq!(new.calls(), old.calls());
+    assert_eq!(new.events(), old.events());
+    assert_eq!(new.texts(), old.texts());
+}
