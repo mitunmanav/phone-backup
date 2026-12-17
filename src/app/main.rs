@@ -26,7 +26,7 @@ use phone_backup::restore::FLAGS;
 use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
     auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
-    words,
+    whatsapp, words,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -599,6 +599,14 @@ struct App {
     /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
     /// is there (None while it is looked for): looked for once, off the window's thread.
     jpg_seen: Option<(PathBuf, Option<bool>)>,
+    /// The WhatsApp chat backups in the chosen backup (None while they are looked for): looked
+    /// for once for each backup, off the window's thread.
+    wa_found: Option<(PathBuf, Option<Vec<whatsapp::Chats>>)>,
+    /// The 64-digit WhatsApp key as typed. Emptied when a save starts or the backup changes;
+    /// never saved.
+    wa_key: zeroize::Zeroizing<String>,
+    /// Whose chats to save when a backup has both WhatsApp and WhatsApp Business.
+    wa_app: whatsapp::App,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -992,6 +1000,9 @@ impl App {
             tool_status: String::new(),
             tool_msg: None,
             jpg_seen: None,
+            wa_found: None,
+            wa_key: Default::default(),
+            wa_app: whatsapp::App::WhatsApp,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,

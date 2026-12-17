@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 7] = [
+const TOOLS: [Tool; 8] = [
     Tool {
         id: "read",
         short: "Read",
@@ -29,6 +29,16 @@ const TOOLS: [Tool; 7] = [
         safe: "",
         input: ("\u{E8B7}", "Your backup"),
         output: ("\u{E736}", "Read it here"),
+    },
+    Tool {
+        id: "whatsapp",
+        short: "WhatsApp",
+        name: "Read WhatsApp chats",
+        note: "Saves the chats in the backup's copy of WhatsApp's own chat backup as web pages you can open in any browser. It needs the 64-digit key WhatsApp gave you when you turned on end-to-end encrypted backup.",
+        glyph: "\u{E8BD}",
+        safe: "The key is used only here and never saved. WhatsApp's backup stays as it is.",
+        input: ("\u{E8BD}", "WhatsApp's chat backup"),
+        output: ("\u{E774}", "Web pages"),
     },
     Tool {
         id: "dupes",
@@ -192,7 +202,7 @@ impl App {
     pub(crate) fn tools_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let width = ui.available_width();
         let locked = self.running();
-        // One row when it fits, else rows of four and three; very narrow windows get three.
+        // One row when it fits, else rows of four; very narrow windows get three.
         let cols: f32 = match width {
             w if w >= 760.0 => TOOLS.len() as f32,
             w if w >= 440.0 => 4.0,
@@ -481,6 +491,12 @@ impl App {
         if k.id == "dupes" {
             ticked = self.dupes_list(ui, t, folder.as_deref(), running);
         }
+        if k.id == "whatsapp"
+            && self.tool_busy != Some(k.id)
+            && let Some(f) = folder.as_deref()
+        {
+            self.whatsapp_form(ui, t, f, running);
+        }
         ui.add_space(12.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -508,6 +524,7 @@ impl App {
                     }
                 }
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
+                "whatsapp" => self.whatsapp_buttons(ui, t, folder.clone(), can),
                 "zip" => {
                     if primary(ui, t, "Save as .zip…", can)
                         && let Some(f) = folder.clone()
@@ -852,6 +869,129 @@ impl App {
     /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
     /// once after the tool ended, off the window's thread, not on every frame: the drive may be
     /// slow. None while it is looked for.
+    /// The WhatsApp chat backups in `folder`, looked for once, off the window's thread. None
+    /// while they are looked for.
+    fn wa_found(&mut self, folder: &Path) -> Option<Vec<whatsapp::Chats>> {
+        match &self.wa_found {
+            Some((f, found)) if f == folder => return found.clone(),
+            _ => {}
+        }
+        self.wa_found = Some((folder.to_path_buf(), None));
+        let looked = folder.to_path_buf();
+        let root = looked.clone();
+        self.later(
+            move || {
+                whatsapp::in_backup(&root)
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect::<Vec<_>>()
+            },
+            move |app, r| {
+                if let Some((f, found)) = &mut app.wa_found
+                    && *f == looked
+                {
+                    *found = Some(r.unwrap_or_default());
+                }
+            },
+        );
+        None
+    }
+
+    /// What WhatsApp kept in the backup, and the field for the key.
+    fn whatsapp_form(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: &Path, running: bool) {
+        let wrapped = |ui: &mut egui::Ui, text: RichText| {
+            ui.add(egui::Label::new(text).wrap());
+        };
+        let Some(found) = self.wa_found(folder) else {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(txt(
+                    "Looking for WhatsApp's chat backup…",
+                    12.0,
+                    400.0,
+                    t.muted,
+                ));
+            });
+            return;
+        };
+        if found.is_empty() {
+            wrapped(ui, txt(WA_NONE, 13.0, 600.0, t.ink));
+            wrapped(ui, txt(WA_HOW, 12.0, 400.0, t.muted));
+            return;
+        }
+        if !found.iter().any(|c| c.app == self.wa_app)
+            && let Some(first) = found.first()
+        {
+            self.wa_app = first.app;
+        }
+        for chats in &found {
+            if found.len() > 1 {
+                ui.radio_value(&mut self.wa_app, chats.app, chats.app.name());
+            }
+            wrapped(ui, txt(&chats.words(), 12.0, 400.0, t.muted));
+        }
+        let chosen = found.iter().find(|c| c.app == self.wa_app);
+        if chosen.is_some_and(|c| !c.lock.readable()) {
+            ui.add_space(6.0);
+            wrapped(ui, txt(WA_TURN_ON, 12.0, 400.0, t.ink));
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(txt("64-digit key", 12.0, 400.0, t.muted));
+        ui.add_enabled(
+            !running,
+            egui::TextEdit::singleline(&mut *self.wa_key)
+                .password(true)
+                .hint_text("Spaces between groups are fine")
+                .desired_width(ui.available_width().min(520.0)),
+        );
+    }
+
+    /// Save chats as web pages, and once saved, open them.
+    fn whatsapp_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        folder: Option<PathBuf>,
+        can: bool,
+    ) {
+        let app = self.wa_app;
+        let readable = self
+            .wa_found
+            .as_ref()
+            .filter(|(f, _)| Some(f) == folder.as_ref())
+            .and_then(|(_, found)| found.as_ref())
+            .is_some_and(|found| found.iter().any(|c| c.app == app && c.lock.readable()));
+        if matches!(self.tool_result("whatsapp"), Some(Ok(_)))
+            && let Some(f) = &folder
+            && primary(ui, t, "Open chats", true)
+        {
+            let index = f.join(export::EXPORTS).join(app.slug()).join("index.html");
+            let _ = phone::explorer().arg(index).spawn();
+        }
+        let ready = can && readable && !self.wa_key.trim().is_empty();
+        let save = if matches!(self.tool_result("whatsapp"), Some(Ok(_))) {
+            quiet(ui, t, "Save as web pages", ready).clicked()
+        } else {
+            primary(ui, t, "Save as web pages", ready)
+        };
+        if save
+            && let Some(f) = folder
+            && !self.ask_password(&f, true)
+        {
+            match whatsapp::Key::parse(&self.wa_key) {
+                Err(e) => self.tool_msg = Some(("whatsapp", Err(e))),
+                Ok(key) => {
+                    self.wa_key = Default::default();
+                    self.run_tool("whatsapp", move |say| {
+                        say("Opening the chat backup…".into());
+                        tools::Done::Text(whatsapp::save_chats(&f, app, &key))
+                    });
+                }
+            }
+        }
+    }
+
     fn jpg_folder(&mut self, folder: &Path) -> Option<PathBuf> {
         let jpg = folder.join("jpg");
         match &self.jpg_seen {
@@ -1021,6 +1161,12 @@ impl DupesTicked {
 }
 
 /// Goes through the groups once for all three answers.
+/// What the WhatsApp tool says about a backup without WhatsApp's chat backup.
+const WA_NONE: &str = "No WhatsApp chat backup in this backup";
+const WA_HOW: &str = "In WhatsApp on the phone, open Settings, Chats, Chat backup and tap Back up. Then back up the phone here again.";
+/// For a chat backup whose key stays inside WhatsApp.
+const WA_TURN_ON: &str = "This chat backup is not end-to-end encrypted, so its key stays inside WhatsApp on the phone. In WhatsApp, open Settings, Chats, Chat backup and turn on End-to-end encrypted backup with a 64-digit key. Back up, then back up the phone here again.";
+
 fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
     let mut sum = DupesTicked::default();
     for group in groups {
@@ -1250,6 +1396,48 @@ mod tests {
         fs::remove_dir(dir.path().join("jpg")).unwrap();
         assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
         assert!(app.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn whatsapp_chat_backups_are_looked_for_once_per_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir
+            .path()
+            .join("files/Android/media/com.whatsapp.w4b/WhatsApp Business/Databases");
+        fs::create_dir_all(&db).unwrap();
+        fs::write(db.join("msgstore.db.crypt15"), "sealed").unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        assert!(app.wa_found(dir.path()).is_none(), "still looking");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+        let found = app.wa_found(dir.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].app, whatsapp::App::Business);
+        assert!(found[0].lock.readable());
+
+        fs::remove_file(db.join("msgstore.db.crypt15")).unwrap();
+        assert_eq!(app.wa_found(dir.path()).map(|f| f.len()), Some(1));
+        assert!(app.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_whatsapp_key_is_forgotten_when_another_backup_is_chosen() {
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.choose(Some(PathBuf::from("Pixel_1")));
+        app.wa_key.push_str("0123 4567");
+
+        app.choose(Some(PathBuf::from("Pixel_1")));
+        assert_eq!(app.wa_key.as_str(), "0123 4567", "same backup, key kept");
+
+        app.choose(Some(PathBuf::from("Pixel_2")));
+        assert!(app.wa_key.is_empty());
     }
 
     #[test]
