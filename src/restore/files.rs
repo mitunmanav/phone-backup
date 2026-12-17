@@ -1036,11 +1036,15 @@ fn restore_files_as(
             size(needed),
             files(same)
         );
+        let whatsapp = crate::whatsapp::before_restore(&crate::whatsapp::apps_among(
+            jobs.iter().chain(&already).map(|j| j.remote.as_str()),
+        ));
         return Ok((
             std::iter::once(msg)
                 .chain(other_size_line(&other, false))
                 .chain(space_said)
                 .chain(left_out_said)
+                .chain(whatsapp)
                 .collect::<Vec<_>>()
                 .join(" "),
             0,
@@ -1079,6 +1083,8 @@ fn restore_files_as(
     let mut scratch = Scratch::new().ok();
     let mut tried: Vec<&Job> = Vec::new();
     let (mut copied, mut broken) = (0, Vec::new());
+    // The files now on the phone, for what the restore says about them.
+    let mut moved: Vec<&Job> = Vec::new();
     // The storages files reached, so each is rescanned for the Gallery.
     let mut reached = BTreeSet::new();
     // Files found on the phone only just before their push or their move into place, and
@@ -1216,6 +1222,7 @@ fn restore_files_as(
             if done.moved.contains(&i) {
                 copied += 1;
                 reached.insert(storage_of(&job.remote));
+                moved.push(job);
             } else if done.had.contains(&i) {
                 late.push(job);
             } else if done.unanswered.contains(&i) {
@@ -1335,7 +1342,10 @@ fn restore_files_as(
     } else if reached.iter().any(|r| r != "/sdcard") {
         msg += " If the photos on the SD card do not show in the Gallery, restart the phone.";
     }
-    for line in space_said.into_iter().chain(left_out_said) {
+    let whatsapp = crate::whatsapp::after_restore(&crate::whatsapp::apps_among(
+        moved.iter().chain(&skipped).map(|j| j.remote.as_str()),
+    ));
+    for line in space_said.into_iter().chain(left_out_said).chain(whatsapp) {
         msg += " ";
         msg += &line;
     }

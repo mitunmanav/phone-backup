@@ -1,10 +1,13 @@
-//! WhatsApp's own chat backup: found on the phone, kept whole by a files backup, and found
-//! again in the backup.
+//! WhatsApp's own chat backup: found on the phone, kept whole by a files backup, found again in
+//! the backup, read with the user's key, and put back on a new phone with the steps to restore it.
 
 use crate::common::{FakePhone, back_up, folder};
+use phone_backup::restore::restore_files;
 use phone_backup::whatsapp::{
     App, Key, Lock, in_backup, lock_for_test, make_for_test, on_phone, save_chats,
 };
+
+fn quiet(_: phone_backup::job::Msg) {}
 
 const CHATS: &str = "/sdcard/Android/media/com.whatsapp/WhatsApp/Databases";
 const BUSINESS: &str = "/sdcard/Android/media/com.whatsapp.w4b/WhatsApp Business/Databases";
@@ -209,4 +212,51 @@ fn a_backup_not_encrypted_end_to_end_says_how_to_turn_it_on() {
     assert!(said.contains("End-to-end encrypted backup"), "{said}");
     let none = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap_err();
     assert!(String::from(none).contains("has no WhatsApp chat backup"));
+}
+
+#[test]
+fn moving_to_a_new_phone_puts_the_chat_backup_back_and_says_how_to_restore_it() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put(&format!("{CHATS}/msgstore.db.crypt15"), "chats");
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo");
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    assert!(
+        check.contains("The WhatsApp chat backup is among these files."),
+        "{check}"
+    );
+    assert!(
+        check.contains("restore first, then install WhatsApp"),
+        "{check}"
+    );
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file(&format!("{CHATS}/msgstore.db.crypt15")),
+        old.file(&format!("{CHATS}/msgstore.db.crypt15"))
+    );
+    assert!(
+        said.contains("The WhatsApp chat backup is on the phone now."),
+        "{said}"
+    );
+    assert!(said.contains("tap Restore"), "{said}");
+}
+
+#[test]
+fn a_restore_without_a_chat_backup_says_nothing_about_whatsapp() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put(
+        "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/IMG-1.jpg",
+        "photo",
+    );
+    let root = back_up(&old, dest.path());
+
+    let (said, _) = restore_files(&FakePhone::new(), &root, None, None, false, &quiet).unwrap();
+
+    assert!(!said.contains("chat backup"), "{said}");
 }

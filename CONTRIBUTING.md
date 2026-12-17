@@ -63,7 +63,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
 | Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`); time zones for the calendar in `zone.rs` |
 | Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
-| WhatsApp: its own chat backup found on a phone and in a backup, opened with the user's 64-digit key, and its chats read and saved as web pages | `src/whatsapp/` (`find.rs`, `crypt15.rs`, `db.rs`, `export.rs`); its Tools page screen in `src/app/ui/tools_page.rs` |
+| WhatsApp: its own chat backup found on a phone and in a backup, opened with the user's 64-digit key, its chats read and saved as web pages, and the steps to restore it on a new phone | `src/whatsapp/` (`find.rs`, `crypt15.rs`, `db.rs`, `export.rs`, `moving.rs`); its Tools page screen in `src/app/ui/tools_page.rs` |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds with a warning, only the helper is missing. `build-helper.ps1` does both steps, and fails rather than build without the helper |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`, its line protocol in `src/phone/conn.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 | A crate fixed here before its own release has the fix | `vendor/`; see its `README.md` |
