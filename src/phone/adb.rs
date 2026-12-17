@@ -596,7 +596,7 @@ pub(crate) fn adb_started(serial: &str) -> usize {
 /// Stands in the log for a secret.
 const HIDDEN: &str = "***";
 
-/// `c` as the log shows it: the helper's token and proof and a Wi-Fi pairing code are hidden,
+/// `c` as the log shows it: the helper's token, proof and key and a Wi-Fi pairing code are hidden,
 /// since the log is a plain file anyone on this computer may read.
 fn for_log(c: &Command) -> String {
     let args: Vec<String> = c
@@ -616,12 +616,13 @@ fn for_log(c: &Command) -> String {
     format!("{:?} {shown:?}", c.get_program())
 }
 
-/// `arg` with the value after each `--es token` and `--es proof` hidden.
+/// `arg` with the value after each `--es token`, `--es proof` and `--es key` hidden.
 fn hide_extras(arg: &str) -> String {
     let words: Vec<&str> = arg.split(' ').collect();
     let mut out = Vec::with_capacity(words.len());
     for (i, w) in words.iter().enumerate() {
-        let secret = i >= 2 && words[i - 2] == "--es" && matches!(words[i - 1], "token" | "proof");
+        let secret =
+            i >= 2 && words[i - 2] == "--es" && matches!(words[i - 1], "token" | "proof" | "key");
         out.push(if secret { HIDDEN } else { w });
     }
     out.join(" ")
@@ -1262,6 +1263,18 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("--es token *** --es proof ***"), "{line}");
+
+        // The key the helper's screens are opened with.
+        let mut screen = Command::new("adb");
+        screen.args([
+            "-s",
+            "R5CT",
+            "shell",
+            "am start -n x/.N --es key k3y9 --ez done true",
+        ]);
+        let line = for_log(&screen);
+        assert!(!line.contains("k3y9"), "{line}");
+        assert!(line.contains("--es key *** --ez done true"), "{line}");
         assert!(line.contains("R5CT"), "{line}");
 
         let mut pair = Command::new("adb");
