@@ -440,3 +440,12 @@ fn a_grid_photo_with_no_properties_box_is_an_error() {
 
     assert!(decoded(&photo.bytes()).is_err());
 }
+
+#[test]
+fn picture_data_with_no_sequence_parameters_is_an_error() {
+    // Every parameter set slot holds a VPS, so no SPS is ever read.
+    let mut photo = Photo::two_colors();
+    photo.properties[0] = hvcc(&vps(), &vps(), &vps());
+
+    assert!(decoded(&photo.bytes()).is_err());
+}

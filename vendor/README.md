@@ -60,3 +60,7 @@ pixels of padding, is now an error. `src/tools/heic/damaged.rs`
 Changed: `src/decoder.rs`, the colour profile. Reading it assumed the photo has a properties box
 (`ipco`) and panicked when a grid photo had none. It is now read only when there is one.
 `src/tools/heic/damaged.rs` (`a_grid_photo_with_no_properties_box_is_an_error`) checks it.
+
+Changed: `src/hevc_decoder.rs`, picture data before any SPS. It panicked (`expect`); it is now
+an error. `src/tools/heic/damaged.rs` (`picture_data_with_no_sequence_parameters_is_an_error`)
+checks it.

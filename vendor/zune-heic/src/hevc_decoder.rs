@@ -162,9 +162,9 @@ impl HevcDecoder {
                         // We need the SPS to know the resolution.
                         // TODO: Get the raw sps_id
                         let active_sps =
-                            self.sps_storage.iter().find_map(|sps| sps.as_ref()).expect(
-                                "Stream Error: VCL NAL encountered before any SPS was loaded!"
-                            );
+                            self.sps_storage.iter().find_map(|sps| sps.as_ref()).ok_or(
+                                NalError::GenericStr("picture data before any SPS")
+                            )?;
 
                         let units_w = active_sps.pic_width_in_luma_samples as usize;
                         let units_h = active_sps.pic_height_in_luma_samples as usize;
