@@ -248,6 +248,15 @@ impl StoredFile {
         self.open()?.read(&mut first).map(drop)
     }
 
+    /// [`StoredFile::opens`], the file opened through `inside`, never through a link.
+    pub fn opens_inside(&self, inside: &crate::disk::Inside) -> io::Result<()> {
+        if self.sealed_home().is_none() {
+            return Ok(());
+        }
+        let mut first = [0; 1];
+        self.open_inside(inside)?.read(&mut first).map(drop)
+    }
+
     /// The size of the file's own bytes, when `stored_len` bytes are kept on disk. None for a
     /// sealed file of a size no sealed file has.
     pub fn plain_len(&self, stored_len: u64) -> Option<u64> {

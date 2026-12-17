@@ -44,7 +44,7 @@ fn look_at(inside: &Inside, dir: &Path, r: &Replaced, unlocked: bool) -> Seen {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Seen::Missing,
             Err(_) => Seen::Unread,
             Ok(s) => {
-                let opens = || !unlocked || StoredFile::at(&at).opens().is_ok();
+                let opens = || !unlocked || StoredFile::at(&at).opens_inside(inside).is_ok();
                 if s != *want || !opens() {
                     Seen::Changed
                 } else {
