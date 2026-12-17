@@ -607,6 +607,9 @@ struct App {
     wa_key: zeroize::Zeroizing<String>,
     /// Whose chats to save when a backup has both WhatsApp and WhatsApp Business.
     wa_app: whatsapp::App,
+    /// WhatsApp's chat backups on the connected phone, by its serial (None while they are
+    /// looked for), shown before a backup. Looked for again after each backup.
+    wa_phone: Option<(String, Option<Vec<whatsapp::Chats>>)>,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -1003,6 +1006,7 @@ impl App {
             wa_found: None,
             wa_key: Default::default(),
             wa_app: whatsapp::App::WhatsApp,
+            wa_phone: None,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,

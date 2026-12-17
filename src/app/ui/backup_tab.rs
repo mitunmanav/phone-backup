@@ -63,6 +63,18 @@ const INSTALL_CARD: (&str, &str) = (
     "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
 );
 
+/// After the line about WhatsApp's chat backups on the phone.
+const WA_FRESH: &str = "The backup copies the chat backup as it is: for today's chats, tap Back up in WhatsApp first (Settings, Chats, Chat backup).";
+
+/// What the phone's WhatsApp chat backups are, in one line; None when there are none.
+fn whatsapp_line(found: &[whatsapp::Chats]) -> Option<String> {
+    if found.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = found.iter().map(whatsapp::Chats::words).collect();
+    Some(format!("{} {WA_FRESH}", each.join(" ")))
+}
+
 /// Under "Ready to back up" while contacts and messages are picked.
 /// Under the backup button while two phones are in File transfer mode.
 const TWO_PHONES: &str =
@@ -773,6 +785,12 @@ impl App {
             None
         };
         let room_warning = estimate.as_ref().and_then(|e| e.1.clone());
+        // WhatsApp's own chat backup goes with the files: when it was made, for one phone.
+        let whatsapp = if adb.len() == 1 && !busy && self.pick.files {
+            self.wa_on_phone()
+        } else {
+            None
+        };
 
         // The cable takes what the tiles leave, so it grows with the window. The same height with
         // or without a phone, so plugging one in moves nothing.
@@ -797,7 +815,8 @@ impl App {
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
-            + f32::from(u8::from(room_warning.is_some()));
+            + f32::from(u8::from(room_warning.is_some()))
+            + f32::from(u8::from(whatsapp.is_some()));
         let limits_row = 24.0
             * f32::from(
                 u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
@@ -829,6 +848,9 @@ impl App {
         }
         if let Some(warning) = &room_warning {
             ui.add(egui::Label::new(RichText::new(warning).color(t.warning)).wrap());
+        }
+        if let Some(chats) = &whatsapp {
+            ui.add(egui::Label::new(muted(chats)).wrap());
         }
         if let Some(said) = &self.auto_said {
             ui.add(egui::Label::new(muted(said)).wrap());
@@ -1242,6 +1264,33 @@ impl App {
     /// killed, so the job is the only one reading the phone. The sizes are read again after.
     pub(crate) fn end_sizes_reading(&self) {
         self.sizes_cancel.stop();
+    }
+
+    /// The line about WhatsApp's chat backups on the one USB-debugging phone, once they were
+    /// looked for; None when the phone has none. Looked for once per phone, in the background.
+    pub(crate) fn wa_on_phone(&mut self) -> Option<String> {
+        let (serial, _) = self.adb_phone()?;
+        if let Some((s, found)) = &self.wa_phone
+            && *s == serial
+        {
+            return found.as_deref().and_then(whatsapp_line);
+        }
+        if self.fixture != Fixture::Real || self.running() {
+            return None;
+        }
+        self.wa_phone = Some((serial.clone(), None));
+        let asked = serial.clone();
+        self.later(
+            move || whatsapp::on_phone(&phone::AdbDevice::new(asked.as_str())),
+            move |app, r| {
+                if let Some((s, found)) = &mut app.wa_phone
+                    && *s == serial
+                {
+                    *found = Some(r.and_then(|r| r).unwrap_or_default());
+                }
+            },
+        );
+        None
     }
 
     /// Reads the files the connected phone's backup folder holds in the background, unless they
@@ -1924,6 +1973,40 @@ mod tests {
         });
         app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
         app
+    }
+
+    #[test]
+    fn the_phones_whatsapp_chat_backup_is_named_with_its_date_before_a_backup() {
+        let mut app = estimating(&[], None);
+        let chats = whatsapp::Chats {
+            app: whatsapp::App::Business,
+            name: "msgstore.db.crypt15".into(),
+            size: 3_000_000,
+            when: None,
+            lock: whatsapp::Lock::Crypt15,
+        };
+        app.wa_phone = Some(("R58M".into(), Some(vec![chats])));
+
+        let line = app.wa_on_phone().unwrap();
+
+        assert!(
+            line.starts_with("WhatsApp Business: chat backup found, 3 MB, end-to-end encrypted."),
+            "{line}"
+        );
+        assert!(line.ends_with(WA_FRESH));
+        assert!(
+            app.rx.try_recv().is_err(),
+            "known for this phone, not looked for again"
+        );
+    }
+
+    #[test]
+    fn a_phone_without_whatsapp_gets_no_line() {
+        let mut app = estimating(&[], None);
+        app.wa_phone = Some(("R58M".into(), Some(Vec::new())));
+
+        assert_eq!(app.wa_on_phone(), None);
+        assert!(app.rx.try_recv().is_err());
     }
 
     const GB: u64 = 1_000_000_000;
