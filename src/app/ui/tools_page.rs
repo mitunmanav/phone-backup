@@ -146,6 +146,14 @@ impl App {
         });
     }
 
+    /// Undoes the contacts merge of the backup `folder`, as a Tools job: deleting its files may
+    /// wait on a slow drive.
+    pub(crate) fn unmerge(&mut self, folder: PathBuf) {
+        self.run_tool("contacts", move |_| {
+            tools::Done::Text(tools::unmerge_contacts(&folder).map_err(Into::into))
+        });
+    }
+
     /// Lists the groups found; every copy but the first of each group starts ticked.
     pub(crate) fn show_dupes(&mut self, groups: tools::Groups, unread: Option<String>) {
         self.ticked = groups
@@ -540,7 +548,7 @@ impl App {
                     if merged && let Some(f) = &folder {
                         let data = f.join("data");
                         if primary(ui, t, "Undo", can) {
-                            self.tool_msg = Some(("contacts", tools::unmerge_contacts(f)));
+                            self.unmerge(f.clone());
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {
                             let _ = phone::explorer().arg(&data).spawn();

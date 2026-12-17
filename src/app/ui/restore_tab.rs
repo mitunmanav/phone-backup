@@ -1053,9 +1053,38 @@ impl App {
         }
     }
 
+    /// Renames the backup `path` to `name` on a worker, as a slow or sleeping drive may take a
+    /// while. The Rename dialog stays, waiting, until the answer: then it closes, or says why not.
+    pub(crate) fn rename(&mut self, path: PathBuf, name: String) {
+        self.show_ask(Ask::Rename(path.clone(), name.clone(), None));
+        self.renaming = true;
+        let (from, to) = (path.clone(), name.clone());
+        self.later(
+            move || library::rename_backup(&from, &to),
+            move |app, r| {
+                app.renaming = false;
+                app.ask.take_if(|a| matches!(a, Ask::Rename(..)));
+                match r.and_then(|r| r) {
+                    Ok(new) => {
+                        app.forget_backup(&path);
+                        app.choose(Some(new.clone()));
+                        // A backup folder chosen on its own is listed under its new name.
+                        let dir = if app.scanned == path {
+                            new
+                        } else {
+                            app.scanned.clone()
+                        };
+                        app.scan(&dir);
+                    }
+                    Err(e) => app.show_ask(Ask::Rename(path, name, Some(e))),
+                }
+            },
+        );
+    }
+
     /// The dialog about the chosen backup: delete, rename or copy into another.
     pub(crate) fn ask_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
-        let busy = self.ask_busy;
+        let busy = self.ask_busy || self.renaming;
         let Some(ask) = &mut self.ask else {
             if std::mem::take(&mut self.typed_secret) {
                 forget_typing(ctx);
@@ -1325,20 +1354,7 @@ impl App {
                     }
                 }
                 Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
-                Some(Ask::Rename(path, name, _)) => match library::rename_backup(&path, &name) {
-                    Ok(new) => {
-                        self.forget_backup(&path);
-                        self.choose(Some(new.clone()));
-                        // A backup folder chosen on its own is listed under its new name.
-                        let dir = if self.scanned == path {
-                            new
-                        } else {
-                            self.scanned.clone()
-                        };
-                        self.scan(&dir);
-                    }
-                    Err(e) => self.show_ask(Ask::Rename(path, name, Some(e))),
-                },
+                Some(Ask::Rename(path, name, _)) => self.rename(path, name),
                 None => {}
             },
             None => {}

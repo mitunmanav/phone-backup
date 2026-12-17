@@ -136,6 +136,11 @@ impl Reading {
         }
     }
 
+    /// A search is typed, but the lower-case copy it looks in is still being made.
+    pub(crate) fn searching(&self) -> bool {
+        self.lower.is_none() && !self.query.trim().is_empty()
+    }
+
     /// Worked out when the part, search or conversation changes, not on every frame.
     pub(crate) fn refilter(&mut self) {
         let words: Vec<String> = self
@@ -144,9 +149,21 @@ impl Reading {
             .map(str::to_lowercase)
             .collect();
         if !words.is_empty() && self.lower.is_none() {
-            // Waits only for what the worker has left to do; made here if the worker failed.
-            let made = self.lower_made.take().and_then(|m| m.recv().ok());
-            self.lower = Some(made.unwrap_or_else(|| Lower::of(&self.book)));
+            // Never waits for the worker on the window's thread: until its copy comes, nothing
+            // shows, and the page asks again. Made here only if the worker failed.
+            match self.lower_made.as_ref().map(mpsc::Receiver::try_recv) {
+                Some(Err(mpsc::TryRecvError::Empty)) => {
+                    self.shown.clear();
+                    self.open_shown.clear();
+                    self.in_view = None;
+                    return;
+                }
+                Some(Ok(made)) => self.lower = Some(made),
+                None | Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    self.lower = Some(Lower::of(&self.book));
+                }
+            }
+            self.lower_made = None;
         }
         // Every word is in one of the two texts.
         let hit = |a: &str, b: &str| words.iter().all(|w| a.contains(w) || b.contains(w));
@@ -663,8 +680,12 @@ impl App {
         let search = egui::TextEdit::singleline(&mut r.query)
             .hint_text("Search")
             .desired_width(f32::INFINITY);
-        if ui.add(search).changed() {
+        if ui.add(search).changed() || r.searching() {
             r.refilter();
+        }
+        if r.searching() {
+            // The worker making the lower-case copy cannot wake the window: look again soon.
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         let empty = match r.part {
             Part::Messages if r.book.threads.is_empty() => "This backup has no messages.",
@@ -674,6 +695,7 @@ impl App {
                 Some(note) => note.as_str(),
                 None => "This backup has no calendar.",
             },
+            _ if r.searching() => "Searching…",
             _ if r.shown.is_empty() => "Nothing matches your search.",
             _ => "",
         };
@@ -695,6 +717,15 @@ mod tests {
     use super::*;
     use crate::export::Thread;
 
+    /// Waits for the worker making the lower-case copy, and leaves the copy for `refilter` to
+    /// take, as it would find it on a later frame.
+    fn made(r: &mut Reading) {
+        let copy = r.lower_made.take().unwrap().recv().unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(copy).unwrap();
+        r.lower_made = Some(rx);
+    }
+
     #[test]
     fn search_uses_the_lower_case_copy_made_when_the_backup_opened() {
         let row = |a: &str, b: &str| [a.to_string(), b.to_string()];
@@ -707,6 +738,7 @@ mod tests {
         };
         let mut r = Reading::new(String::new(), book);
         assert!(r.lower.is_none() && r.lower_made.is_some());
+        made(&mut r);
 
         r.part = Part::Contacts;
         r.query = "mail BOB".into();
@@ -714,6 +746,36 @@ mod tests {
 
         assert_eq!(r.shown, [1]);
         assert!(r.lower.is_some() && r.lower_made.is_none());
+    }
+
+    #[test]
+    fn a_search_typed_before_the_lower_case_copy_is_made_waits_without_blocking() {
+        let row = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        let book = Book {
+            threads: Vec::new(),
+            contacts: vec![row("Ann Lee", "+1 555"), row("Bob", "bob@MAIL.example")],
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+        let mut r = Reading::new(String::new(), book);
+        made(&mut r);
+        // The copy is still being made: this test makes it, when it chooses.
+        let (made, lower_made) = mpsc::channel();
+        r.lower_made = Some(lower_made);
+
+        r.part = Part::Contacts;
+        r.query = "mail BOB".into();
+        r.refilter();
+
+        assert!(r.searching());
+        assert!(r.shown.is_empty());
+
+        made.send(Lower::of(&r.book)).unwrap();
+        r.refilter();
+
+        assert!(!r.searching());
+        assert_eq!(r.shown, [1]);
     }
 
     #[test]
@@ -736,6 +798,7 @@ mod tests {
             note: None,
         };
         let mut r = Reading::new(String::new(), book);
+        made(&mut r);
         let ctx = egui::Context::default();
         let asked = |r: &Reading| r.preview_gen.load(Ordering::Relaxed);
         r.open(0);
@@ -783,6 +846,7 @@ mod tests {
             note: None,
         };
         let mut r = Reading::new(String::new(), book);
+        made(&mut r);
         let ctx = egui::Context::default();
         // The worker's requests come here instead.
         let (ask, asks) = mpsc::channel();
@@ -879,6 +943,7 @@ mod tests {
                 note: None,
             },
         );
+        made(&mut r);
         assert_eq!(r.shown, [0, 1]);
         r.open(0);
         assert_eq!(r.open_shown, [0, 1]);

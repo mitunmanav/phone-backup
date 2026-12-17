@@ -95,11 +95,12 @@ const UNKEPT: [(&str, u32); 3] = [
 ];
 
 /// How many times the clipboard is asked for, and the wait between: another program holding it
-/// a moment, as clipboard tools do, is waited for, about a tenth of a second in all.
+/// a moment, as clipboard tools do, is waited for, 20 ms in all: it is asked on the window's
+/// thread, which must not freeze.
 #[cfg_attr(not(windows), allow(dead_code))]
-const OPEN_TRIES: u32 = 5;
+const OPEN_TRIES: u32 = 3;
 #[cfg_attr(not(windows), allow(dead_code))]
-const OPEN_WAIT: Duration = Duration::from_millis(25);
+const OPEN_WAIT: Duration = Duration::from_millis(10);
 
 /// Opens the clipboard with `open`, trying up to `tries` times `wait` apart, then runs `put` on
 /// it and closes it with `close`. False when it never opened, or `put` failed.
@@ -272,6 +273,12 @@ mod tests {
         assert!(!emptied.get());
         assert!(empty_if_still(7, 7, empty));
         assert!(emptied.get());
+    }
+
+    #[test]
+    fn the_window_waits_for_a_held_clipboard_no_more_than_a_frame() {
+        // The clipboard is asked for on the window's thread: a long wait would freeze it.
+        const { assert!(OPEN_TRIES >= 3 && OPEN_WAIT.as_millis() * (OPEN_TRIES as u128 - 1) <= 20) };
     }
 
     #[test]

@@ -343,6 +343,8 @@ struct App {
     awake_tried: HashSet<String>,
     /// The open dialog's answer is being worked out (a password checked): its buttons wait.
     ask_busy: bool,
+    /// A backup is being renamed on a worker: the Rename dialog waits for the answer.
+    renaming: bool,
     /// When Stop and close was chosen, while the job is still stopping.
     closing_since: Option<Instant>,
     /// The user chose Close anyway: the window closes without waiting for the job.
@@ -762,6 +764,7 @@ impl App {
             airplane_tried: HashSet::new(),
             awake_tried: HashSet::new(),
             ask_busy: false,
+            renaming: false,
             closing_since: None,
             force_close: false,
             scan_id: 0,

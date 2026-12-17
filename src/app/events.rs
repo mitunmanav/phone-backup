@@ -594,6 +594,39 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_runs_on_a_worker_and_its_dialog_waits_for_it() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        // Not a backup, so the rename is refused: what matters is where it ran.
+        let folder = dir.path().join("Holiday");
+        fs::create_dir(&folder).unwrap();
+
+        app.rename(folder.clone(), "Trip".into());
+
+        // The window's thread went on at once, with the dialog held until the answer.
+        assert!(app.renaming);
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, name, None)) if name == "Trip"));
+        let answer = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(answer);
+        assert!(!app.renaming);
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, _, Some(_)))));
+    }
+
+    #[test]
+    fn undoing_a_contacts_merge_runs_on_a_worker() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+
+        app.unmerge(dir.path().to_path_buf());
+
+        assert_eq!(app.tool_busy, Some("contacts"));
+        let done = app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_tool(done);
+        assert!(app.tool_busy.is_none());
+        assert!(matches!(app.tool_msg, Some(("contacts", _))));
+    }
+
+    #[test]
     fn a_second_phone_or_phase_starts_the_time_left_over() {
         let mut app = app();
         assert!(app.begin(Job::Backup));
