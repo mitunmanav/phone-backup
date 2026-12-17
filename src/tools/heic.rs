@@ -260,9 +260,8 @@ impl Photos<'_> {
 /// header alone. 0 when the header cannot be read: the photo then fails before any pixels are
 /// made, as it does when they would be over the limit.
 fn pixel_bytes(data: &[u8]) -> u64 {
-    use zune_heic::zune_core::bytestream::ZCursor;
     let pixels = unpanicked(|| {
-        let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+        let mut d = decoder(data);
         d.decode_headers().ok()?;
         let colours = d.colorspace().map_or(4, |c| c.num_components());
         Some(
@@ -413,9 +412,8 @@ fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
 /// most of a gigabyte, and what is tried here is the reading, not the size.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_heic(data: &[u8]) {
-    use zune_heic::zune_core::bytestream::ZCursor;
     let pixels = unpanicked(|| {
-        let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+        let mut d = decoder(data);
         d.decode_headers().ok()?;
         d.width()?.checked_mul(d.height()?)
     });
@@ -431,9 +429,18 @@ fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
         .map_err(|_| "the picture could not be decoded".to_string())
 }
 
+/// A decoder of the photo `data`. It takes as much image data as a photo the app converts can
+/// hold: its default stops at 16 MiB, less than many large phone photos have.
+fn decoder(
+    data: &[u8],
+) -> zune_heic::HeifDecoder<zune_heic::zune_core::bytestream::ZCursor<&[u8]>> {
+    use zune_heic::zune_core::{bytestream::ZCursor, options::DecoderOptions};
+    let options = DecoderOptions::default().set_hevc_max_mdat_size(MAX_FILE as usize);
+    zune_heic::HeifDecoder::new_with_options(ZCursor::new(data), options)
+}
+
 fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
-    use zune_heic::zune_core::bytestream::ZCursor;
-    let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+    let mut d = decoder(data);
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
     let colours = d.colorspace().map(|c| c.num_components());
@@ -882,6 +889,26 @@ mod tests {
             let jpg = root.join(format!("jpg/files/DCIM/p{i:02}.jpg"));
             assert!(ends_whole(&jpg), "{}", jpg.display());
         }
+    }
+
+    /// `photo` with an empty `mdat` box of `n` bytes added at its end: as much more image data
+    /// as a large photo has, without changing its picture.
+    fn with_image_data(photo: &[u8], n: usize) -> Vec<u8> {
+        let mut out = photo.to_vec();
+        out.extend_from_slice(&u32::try_from(n + 8).unwrap().to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.resize(out.len() + n, 0);
+        out
+    }
+
+    #[test]
+    fn a_photo_with_more_than_16_mib_of_image_data_is_converted() {
+        let big = with_image_data(TWO_COLORS, 17 * 1024 * 1024);
+
+        assert!(pixel_bytes(&big) > 0);
+        let (jpg, kept) = to_jpg_bytes(&big).unwrap();
+        assert!(kept);
+        assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 32);
     }
 
     #[test]
