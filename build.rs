@@ -55,4 +55,10 @@ fn main() {
             .compile()
             .unwrap();
     }
+    // The DLLs the exe needs at start load from System32 only, never from the folder it sits in
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32): a portable exe in Downloads may sit beside a planted DLL.
+    // `main` sets the same rule for DLLs loaded later.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
 }

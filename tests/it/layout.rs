@@ -2127,3 +2127,24 @@ fn the_emulator_seed_fails_when_the_phone_does_not_say_its_android_version() {
         "docs/e2e-seed.sh must stop with \"Not seeded\" when getprop gives no Android version."
     );
 }
+
+#[test]
+fn the_windows_exe_loads_dlls_only_from_system32() {
+    // A portable exe may sit in Downloads beside a planted DLL of a system name.
+    let build = read("build.rs");
+    assert!(
+        build.contains("/DEPENDENTLOADFLAG:0x800"),
+        "build.rs must link the exe with /DEPENDENTLOADFLAG:0x800, so the DLLs it needs load from System32 only."
+    );
+    let main = read("src/app/main.rs");
+    let first = main
+        .split("fn main()")
+        .nth(1)
+        .and_then(|body| body.lines().nth(1))
+        .unwrap_or_default();
+    assert!(
+        first.contains("dlls_from_system32_only()")
+            && main.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"),
+        "src/app/main.rs must call SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) first thing in main."
+    );
+}

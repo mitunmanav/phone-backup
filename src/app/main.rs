@@ -57,6 +57,7 @@ fn test_run() -> bool {
 }
 
 fn main() -> eframe::Result {
+    dlls_from_system32_only();
     let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
         lifecycle::say_already_open();
         return Ok(());
@@ -83,6 +84,24 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// DLLs loaded from now on come from System32 only, never from the folder the exe sits in: a
+/// portable exe in Downloads may sit beside a planted DLL of a system name. build.rs sets the
+/// same rule for the DLLs the exe needs at start.
+fn dlls_from_system32_only() {
+    #[cfg(windows)]
+    {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        // Declared here: windows-sys has it only behind a feature this app does not otherwise need.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(flags: u32) -> i32;
+        }
+        // SAFETY: takes a flag value and changes only where this process looks for DLLs.
+        // A failure leaves Windows' usual search, which is no worse than before.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
 }
 
 /// eframe's graphics setup, with two changes measured in docs/plans/17-speed.md (phase 6). The
