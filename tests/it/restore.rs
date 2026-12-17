@@ -1292,6 +1292,32 @@ fn contact_photos_and_groups_come_back() {
 }
 
 #[test]
+fn event_reminders_come_back() {
+    let dest = folder();
+    let ms = TIME * 1000;
+    let old = FakePhone::with_helper();
+    old.add_event("Dentist", ms, ms + 3_600_000, "");
+    old.remind("Dentist", 30);
+    old.remind("Dentist", 1440);
+    old.add_event("Team call", ms, ms + 1_800_000, "FREQ=WEEKLY");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(backup.errors.is_empty(), "{:?}", backup.errors);
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [false, false, true, false],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &backup.root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Calendar: added 2 of 2."), "{said}");
+    assert_eq!(new.events(), old.events());
+    assert_eq!(new.reminders(), ["Dentist: 30, 1440"]);
+}
+
+#[test]
 fn a_photo_or_group_already_on_the_phone_is_not_added_twice() {
     let dest = folder();
     let old = FakePhone::with_helper();

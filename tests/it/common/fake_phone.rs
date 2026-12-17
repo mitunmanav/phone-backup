@@ -317,6 +317,44 @@ impl FakePhone {
         out
     }
 
+    /// Adds a reminder `minutes` before the event called `title`, as an alert.
+    pub fn remind(&self, title: &str, minutes: i32) {
+        let mut personal = self.personal();
+        for event in personal.events.iter_mut().filter(|e| e["title"] == title) {
+            if !event["reminders"].is_array() {
+                event["reminders"] = json!([]);
+            }
+            if let Some(list) = event["reminders"].as_array_mut() {
+                list.push(json!({"minutes": minutes.to_string(), "method": "1"}));
+            }
+            event["hasAlarm"] = "1".into();
+        }
+    }
+
+    /// Each event with reminders as "title: minutes, minutes" (the minutes before its start),
+    /// sorted.
+    pub fn reminders(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .personal()
+            .events
+            .iter()
+            .filter_map(|e| {
+                let minutes: Vec<&str> = e["reminders"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|r| r["minutes"].as_str())
+                    .collect();
+                Some(format!(
+                    "{}: {}",
+                    e["title"].as_str().unwrap_or(""),
+                    minutes.join(", ")
+                ))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
     /// Android's call type: 1 incoming, 2 outgoing, 3 missed.
     pub fn add_call(&self, number: &str, date: i64, secs: u32, kind: u8) {
