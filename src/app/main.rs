@@ -75,6 +75,7 @@ fn main() -> eframe::Result {
                 }
             }),
         persist_window: !test_run(),
+        wgpu_options: graphics(),
         ..Default::default()
     };
     eframe::run_native(
@@ -82,6 +83,63 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// eframe's graphics setup, with two changes measured in docs/plans/17-speed.md (phase 6). The
+/// window draws with DX12, which used the least GPU memory and GPU time; OpenGL, which used
+/// twice the GPU time while the courier walks, only where DX12 has no graphics card. Both are
+/// looked for as the window opens: checking for DX12 before it delayed the window by 70 ms
+/// and saved only 4 to 12 MB. And wgpu sets GPU memory aside in blocks of 8 to 64 MB rather
+/// than 128 to 256 MB: the window needs a few MB.
+fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu::{DeviceDescriptor, MemoryHints};
+    let mut config = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
+        let device = new.device_descriptor.clone();
+        new.device_descriptor = Arc::new(move |adapter| {
+            let asked = device(adapter);
+            DeviceDescriptor {
+                memory_hints: MemoryHints::MemoryUsage,
+                // DX12 sets aside a table entry for every texture that can be in use at once,
+                // a million by default: about 60 MB of memory and 60 MB of GPU memory for a
+                // window that holds a few hundred pictures at most (docs/plans/17-speed-limits.md).
+                required_limits: eframe::wgpu::Limits {
+                    max_non_sampler_bindings: TEXTURES_AT_ONCE
+                        .min(adapter.limits().max_non_sampler_bindings),
+                    ..asked.required_limits
+                },
+                ..asked
+            }
+        });
+        new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .min_by_key(|a| adapter_rank(&a.get_info()))
+                .cloned()
+                .ok_or_else(|| "No DX12 or OpenGL graphics adapter can draw the window.".into())
+        }));
+    }
+    config
+}
+
+/// The most textures the window can hold at once: each picture shown is one. Far above what it
+/// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
+const TEXTURES_AT_ONCE: u32 = 65_536;
+
+/// The order graphics adapters are tried in, lowest first: a graphics card before software
+/// drawing; DX12 before OpenGL; and, as eframe chose before, a card of its own before one
+/// built into the processor.
+fn adapter_rank(info: &eframe::wgpu::AdapterInfo) -> (bool, bool, u8) {
+    use eframe::wgpu::{Backend, DeviceType};
+    let software = matches!(info.device_type, DeviceType::Cpu | DeviceType::Other);
+    let kind = match info.device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        _ => 2,
+    };
+    (software, info.backend != Backend::Dx12, kind)
 }
 
 /// The files in a backup: path, size and time, from `restore::backup_listing`.
@@ -260,8 +318,9 @@ struct App {
     rx: mpsc::Receiver<Event>,
     /// A job of the command bar runs; cleared when its last message reaches the window.
     busy: Arc<AtomicBool>,
-    /// The running job reads or writes a phone: phone detection waits meanwhile.
-    phone_job: Arc<AtomicBool>,
+    /// The phone watcher: told when the running job reads or writes a phone, as phone detection
+    /// waits meanwhile, and when to look again.
+    lookout: phone::Lookout,
     /// The number of the running or last job; messages of other jobs are dropped.
     job_id: u64,
     /// What the running copy or delete works on: the backup, and the one copied into.
@@ -475,6 +534,8 @@ struct App {
     scroll: Option<f32>,
     /// Debug builds only: save a picture of the window here, then close.
     shot: Option<PathBuf>,
+    /// Debug builds only: print a line with the time of each frame drawn, to count redraws.
+    frames: bool,
 }
 
 /// A restore's choices: phone serial, backup folder, files, apps, the chosen files (None: all),
@@ -507,14 +568,18 @@ enum Confirm {
 /// not.
 fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    let weight = |bytes: Vec<u8>, wght: f32| {
-        egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+    let weight = |bytes: &'static [u8], wght: f32| {
+        egui::FontData::from_static(bytes).tweak(egui::FontTweak {
             coords: egui::epaint::text::VariationCoords::new([(b"wght", wght), (b"opsz", 14.0)]),
             ..Default::default()
         })
     };
     let (regular, semibold_face) = match read("SegUIVar.ttf") {
-        Some(var) => (Some(weight(var.clone(), 400.0)), Some(weight(var, 600.0))),
+        Some(var) => {
+            // One copy of the file (1.85 MB) for both weights; fonts last as long as the app.
+            let var: &'static [u8] = Box::leak(var.into_boxed_slice());
+            (Some(weight(var, 400.0)), Some(weight(var, 600.0)))
+        }
         None => (
             read("segoeui.ttf").map(egui::FontData::from_owned),
             read("seguisb.ttf").map(egui::FontData::from_owned),
@@ -617,32 +682,36 @@ impl App {
         }
         sound::warm();
         {
-            // Looks for phones every 2 seconds, except while a job is using a phone.
-            let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
-            thread::spawn(move || {
-                // The window hears only of changes, so it stays asleep while nothing happens.
-                let mut last = None;
-                loop {
-                    let look = || (phone::detect(), phone::adb_installed());
-                    if let Some((phones, _)) =
-                        jobs::new_look(busy.load(Ordering::Relaxed), &mut last, look)
-                    {
-                        if tx.send(Event::Msg(0, Msg::Phones(phones))).is_err() {
-                            break;
-                        }
-                        ctx.request_repaint();
-                    }
-                    thread::sleep(Duration::from_secs(2));
+            // Looks for phones each time adb or Windows says a device changed, except while a
+            // job is using a phone.
+            let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
+            // The window hears only of changes, so it stays asleep while nothing happens.
+            let mut last = None;
+            phone::watch_phones(&app.lookout, move |list| {
+                let look = || (phone::detect_in(list()), phone::adb_installed());
+                if let Some((phones, _)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
+                    tx.send(Event::Msg(0, Msg::Phones(phones))).ok()?;
+                    ctx.request_repaint();
                 }
+                // A phone's battery is read again in a while.
+                Some(last.as_ref().is_some_and(|(phones, _)| {
+                    phones.iter().any(|p| matches!(p, Phone::Adb { .. }))
+                }))
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
-        // it was unpacking (a slow or network drive must not hold up the window).
-        remove_old_open_copies(&env::temp_dir(), std::process::id());
-        // And plain copies on their way to a phone, left by a restore that crashed.
-        restore::remove_old_push_copies(&env::temp_dir(), std::time::SystemTime::now());
-        let dest = app.dest.clone();
-        thread::spawn(move || jobs::caught(|| library::remove_stale_unpacks(&dest)));
+        // it was unpacking (a slow or network drive must not hold up the window), and plain
+        // copies on their way to a phone, left by a restore that crashed. A full temp folder
+        // must not hold up the window either. Each skips what this run makes: its own folder,
+        // and push folders newer than a day.
+        let (dest, now) = (app.dest.clone(), std::time::SystemTime::now());
+        thread::spawn(move || {
+            jobs::caught(|| {
+                remove_old_open_copies(&env::temp_dir(), std::process::id());
+                restore::remove_old_push_copies(&env::temp_dir(), now);
+                library::remove_stale_unpacks(&dest)
+            })
+        });
         // A crash of the window itself still deletes this run's plain copies.
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -673,7 +742,7 @@ impl App {
             tx,
             rx,
             busy: Arc::new(AtomicBool::new(false)),
-            phone_job: Arc::new(AtomicBool::new(false)),
+            lookout: phone::Lookout::default(),
             job_id: 0,
             tidying: None,
             phones_failed: Vec::new(),
@@ -792,6 +861,7 @@ impl App {
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
+            frames: false,
         }
     }
 
@@ -872,6 +942,12 @@ impl eframe::App for App {
                 .all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             ui.ctx().request_repaint();
         }
+        if self.frames {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            eprintln!("PB_FIXTURE: frame {at}");
+        }
         while let Ok(ev) = self.rx.try_recv() {
             self.on_event(ev);
         }
@@ -948,6 +1024,35 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_draws_with_dx12_and_with_opengl_only_where_dx12_is_missing() {
+        use eframe::wgpu::{AdapterInfo, Backend, DeviceType};
+        let mut adapters = [
+            AdapterInfo::new(DeviceType::Cpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12),
+        ];
+        adapters.sort_by_key(adapter_rank);
+        let order: Vec<_> = adapters
+            .iter()
+            .map(|a| (a.device_type, a.backend))
+            .collect();
+
+        assert_eq!(
+            order,
+            [
+                (DeviceType::DiscreteGpu, Backend::Dx12),
+                (DeviceType::IntegratedGpu, Backend::Dx12),
+                (DeviceType::DiscreteGpu, Backend::Gl),
+                (DeviceType::IntegratedGpu, Backend::Gl),
+                // Software drawing comes last, even with DX12.
+                (DeviceType::Cpu, Backend::Dx12),
+            ]
+        );
+    }
 
     #[test]
     fn without_any_windows_font_every_family_the_app_names_still_exists() {

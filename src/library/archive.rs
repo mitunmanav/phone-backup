@@ -717,7 +717,8 @@ fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBu
 /// What [`unpack`] gives: files unpacked, the SHA-256 of each, and the archive's mark.
 type Unpacked = (usize, HashMap<PathBuf, String>, Option<serde_json::Value>);
 
-/// Writes every entry into `folder`, each under a staging name until it is whole and synced.
+/// Writes every entry into `folder`, which is unfinished until it takes its real name: each file
+/// under its own name, flushed to the drive before the next.
 fn unpack<R: Read + io::Seek>(
     a: &mut zip::ZipArchive<R>,
     survey: &Survey,
@@ -790,9 +791,10 @@ fn unpack<R: Read + io::Seek>(
         // sizes, so a crafted archive cannot fill the drive.
         let declared = f.size();
         let mut too_big = false;
-        let written = (|| -> io::Result<String> {
-            let mut staged = Staged::new(&to)?;
-            let mut out = Hashing::new(BufWriter::with_capacity(WRITE_BUFFER, staged.file()?));
+        // Under its own name, with no rename: the whole folder is unfinished until it takes its
+        // name. Each file is still flushed before that.
+        let written = disk::write_in_unfinished(&to, |file| -> io::Result<String> {
+            let mut out = Hashing::new(BufWriter::with_capacity(WRITE_BUFFER, &mut *file));
             let mut capped = (&mut f).take(declared.saturating_add(1));
             // AES archives are checked at the end of each file, so a wrong byte fails here.
             // The zip crate also stops at the declared size; the cap holds whatever it does.
@@ -806,13 +808,10 @@ fn unpack<R: Read + io::Seek>(
             out.flush()?;
             let sum = out.sum();
             if let Some(t) = when {
-                staged
-                    .file()?
-                    .set_modified(UNIX_EPOCH + Duration::from_secs(t))?;
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(t))?;
             }
-            staged.commit()?;
             Ok(sum)
-        })();
+        });
         match written {
             Ok(sum) => {
                 fresh.insert(to, sum);
@@ -1551,6 +1550,82 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| !n.ends_with(".zip"))
             .collect()
+    }
+
+    /// The unpacked backup in `folder` holds the files of [`backup`], each whole.
+    fn assert_unpacked_whole(folder: &Path, at: &str) {
+        let read = |p: &str| fs::read_to_string(folder.join(p)).unwrap();
+        assert_eq!(read("files/DCIM/a.jpg"), "photo", "{at}");
+        assert_eq!(read("data/sms.txt"), "Row: 0 body=hello\n", "{at}");
+    }
+
+    /// Each step of an unpack fails in turn, alone or with every step after it: the backup is
+    /// then not there at all, and nothing is left beside the archive, or it is there whole.
+    #[test]
+    fn an_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one() {
+        use crate::disk::{After, cut_off};
+        let (root, zips) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let zip = zips.path().join("Pixel.zip");
+        save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let out = tempfile::tempdir().unwrap();
+                let at = format!("step {n}, {after:?}");
+
+                let (opened, cut) = cut_off(n, after, || {
+                    open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+                });
+
+                match opened {
+                    Ok(opened) => assert_unpacked_whole(&opened.folder, &at),
+                    Err(_) => assert_eq!(left_beside_zip(out.path()), Vec::<String>::new(), "{at}"),
+                }
+                if !cut {
+                    assert!(n > 4, "only {n} steps");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// An unpack killed at any step, as a crash or a power cut would end it, leaves no backup
+    /// under a real name: only its unfinished folder, which the next start removes.
+    #[test]
+    fn an_unpack_killed_at_any_step_leaves_only_a_folder_the_next_start_removes() {
+        let app = crate::disk::Killable::new(
+            "library::archive::tests::an_unpack_killed_at_any_step_leaves_only_a_folder_the_next_start_removes",
+            |dir| {
+                open_archive(&dir.join("Pixel.zip"), dir, None, &|_| {}, &|| false).unwrap();
+            },
+        );
+        let root = tempfile::tempdir().unwrap();
+        backup(root.path());
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            save_archive(
+                root.path(),
+                &dir.path().join("Pixel.zip"),
+                None,
+                &|_| {},
+                &|| false,
+            )
+            .unwrap();
+
+            if !app.run(n, dir.path()) {
+                assert!(n > 4, "only {n} steps");
+                assert_unpacked_whole(&dir.path().join("Pixel"), "whole run");
+                break;
+            }
+
+            assert!(!dir.path().join("Pixel").exists(), "step {n}");
+            remove_stale_unpacks(dir.path());
+            assert_eq!(
+                left_beside_zip(dir.path()),
+                Vec::<String>::new(),
+                "step {n}"
+            );
+        }
     }
 
     #[test]

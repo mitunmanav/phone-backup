@@ -133,6 +133,8 @@ The current layout stays; new files are added beside it.
 - `contacts.txt`, `call_log.txt`, `sms.txt` and `calendar.txt` keep the `content query` text form whichever way they were read, so exports and older backups share one reader.
 - `content query` also runs on every backup. When it sees more rows than the companion app, the rows the app did not give are added to the app's list with their text fields only, so none is lost and the rest keep every field; the backup says how many were saved that way. If the app gave a row `content query` lacks, `content query`'s list is kept on its own. A phone can hide messages from an ordinary app without an error: recent one-time codes for three hours on current Android, and a shell-written message on an Android 17 emulator. On a phone that refuses `content query`, those hidden messages cannot be detected or saved, so the backup summary and report warn that some may be missing. An empty list from the companion app is never trusted on its own.
 - `checksums.sha256` is in `sha256sum` format, so `sha256sum -c` checks a backup without this app.
+- `checksums.sha256` never lists a copy about to be replaced: a backup removes its line from the file before the new copy takes its place, so `sha256sum -c` passes even on a backup cut short by a crash or a power cut. A File transfer backup does this once for each folder whose files it replaces.
+- While a File transfer backup runs, `renamed.txt.journal` and `card-names.txt.journal` list the names it gives, each line on the drive before a file takes that name. The app reads each list with its journal; the lists are written whole once, when the run ends, and the journals removed.
 
 ### 4.1 Optional encryption
 

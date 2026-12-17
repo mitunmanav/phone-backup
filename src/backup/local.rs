@@ -26,9 +26,18 @@ pub(crate) fn pulling(root: &Path) -> PathBuf {
     disk::staging_path(root, &format!("pulling-{}", std::process::id()))
 }
 
+/// The second folder of [`pulling`]: the next batch comes from the phone into it while the batch
+/// in the first takes its place, and the two take turns. Removed with it.
+pub(crate) fn pulling_next(root: &Path) -> PathBuf {
+    disk::staging_path(root, &format!("pulling-{}{NEXT}", std::process::id()))
+}
+
+/// Ends the name of [`pulling_next`] before `.part`.
+const NEXT: &str = "-next";
+
 /// Removes the pull folders of `root` that backups left when they crashed: those of programs no
-/// longer running, and the ones older builds made, which have no owner in their name. Another
-/// program's folder is left alone while it runs.
+/// longer running, both [`pulling`] and [`pulling_next`], and the ones older builds made, which
+/// have no owner in their name. Another program's folders are left alone while it runs.
 pub(crate) fn remove_stale_pulling(root: &Path) {
     for left in [
         disk::staging_path(root, "pulling"),
@@ -42,6 +51,7 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
         let owner = name
             .strip_prefix(PULLING_OF)
             .and_then(|n| n.strip_suffix(".part"))
+            .map(|n| n.strip_suffix(NEXT).unwrap_or(n))
             .and_then(|pid| pid.parse::<u32>().ok());
         if owner.is_some_and(|pid| pid == me || !crate::disk::process_alive(pid)) {
             let _ = fs::remove_dir_all(entry.path());
@@ -67,14 +77,32 @@ pub(crate) struct Disk {
 
 impl Disk {
     pub(crate) fn read(root: &Path) -> Disk {
+        Disk::walk(root, None)
+    }
+
+    /// [`Disk::read`] at the start of a backup: the same walk also removes the copies other runs
+    /// left half written, as [`disk::remove_stale_staging`] does, so the folder is walked once,
+    /// not twice. Their rules are the same: history is looked in for them too, but its files are
+    /// not listed. Returns the copies that could not be removed too.
+    pub(crate) fn read_and_clean(root: &Path) -> (Disk, Vec<PathBuf>) {
+        let mut left = Vec::new();
+        let disk = Disk::walk(root, Some(&mut left));
+        (disk, left)
+    }
+
+    /// The walk of [`Disk::read`], removing stale copies into `clean` when it is given.
+    fn walk(root: &Path, mut clean: Option<&mut Vec<PathBuf>>) -> Disk {
+        #[cfg(test)]
+        disk::count_walk();
         let mut disk = Disk {
             files: HashMap::new(),
             complete: true,
             fat: is_fat(root),
         };
         let history = root.at(&BackupRel::fixed(HISTORY));
-        let mut todo = vec![root.to_path_buf()];
-        while let Some(dir) = todo.pop() {
+        // Each folder to read, and whether it is in history: walked only for stale copies.
+        let mut todo = vec![(root.to_path_buf(), false)];
+        while let Some((dir, old)) = todo.pop() {
             // Stop ends a long walk; the files not yet seen are then asked about one by one.
             if crate::job::stopped() {
                 disk.complete = false;
@@ -84,25 +112,32 @@ impl Disk {
                 Ok(entries) => entries,
                 // A backup that does not exist yet holds nothing; any other error hides files.
                 Err(e) => {
-                    disk.complete &= e.kind() == std::io::ErrorKind::NotFound && dir == root;
+                    disk.complete &= old || e.kind() == std::io::ErrorKind::NotFound && dir == root;
                     continue;
                 }
             };
             for entry in entries {
                 let Ok(entry) = entry else {
-                    disk.complete = false;
+                    disk.complete &= old;
                     continue;
                 };
                 // DirEntry::file_type does not follow links, so a link is neither and is left alone.
                 match entry.file_type() {
                     Ok(t) if t.is_dir() => {
                         let path = entry.path();
-                        if path != history && !is_staging(&entry.file_name().to_string_lossy()) {
-                            todo.push(path);
+                        let in_history = old || path == history;
+                        if !is_staging(&entry.file_name().to_string_lossy())
+                            && (!in_history || clean.is_some())
+                        {
+                            todo.push((path, in_history));
                         }
                     }
                     Ok(t) if t.is_file() => {
-                        if is_staging(&entry.file_name().to_string_lossy()) {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(left) = clean.as_deref_mut() {
+                            left.extend(disk::remove_if_stale(&entry, &name));
+                        }
+                        if old || is_staging(&name) {
                             continue;
                         }
                         match entry.metadata() {
@@ -113,7 +148,7 @@ impl Disk {
                         }
                     }
                     Ok(_) => {}
-                    Err(_) => disk.complete = false,
+                    Err(_) => disk.complete &= old,
                 }
             }
         }
@@ -279,8 +314,9 @@ mod tests {
             .unwrap();
         let theirs = root.join(format!(".phone-backup-pulling-{}.part", other.id()));
         let crashed = root.join(".phone-backup-pulling-999999.part");
+        let crashed_next = root.join(".phone-backup-pulling-999999-next.part");
         let unnamed = [root.join(PULLING), root.join(OLD_PULLING)];
-        for folder in unnamed.iter().chain([&theirs, &crashed]) {
+        for folder in unnamed.iter().chain([&theirs, &crashed, &crashed_next]) {
             fs::create_dir_all(folder.join("batch")).unwrap();
         }
 
@@ -290,6 +326,7 @@ mod tests {
 
         assert!(theirs.join("batch").exists());
         assert!(!crashed.exists());
+        assert!(!crashed_next.exists());
         assert!(unnamed.iter().all(|f| !f.exists()));
         assert_ne!(pulling(root), theirs);
         assert!(is_staging(
@@ -423,6 +460,38 @@ mod tests {
         let mut rels = disk.plain_rels(root);
         rels.sort();
         assert_eq!(rels, ["files/a.jpg", "files/a.jpg.part"]);
+        assert!(disk.complete);
+    }
+
+    #[test]
+    fn one_walk_lists_the_backup_and_removes_what_other_runs_left_half_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dead = [
+            "files/.phone-backup-999999-0.part",
+            "history/run/files/.phone-backup-999999-1.part",
+        ];
+        let kept = [
+            "files/a.jpg",
+            "history/run/files/a.jpg",
+            ".phone-backup-pulling.part/.phone-backup-999999-2.part",
+        ];
+        for p in dead.iter().chain(&kept) {
+            let path = root.join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let mine = crate::disk::Staged::new(&root.join("files/b.jpg")).unwrap();
+        let walks = crate::disk::walks();
+
+        let (disk, left) = Disk::read_and_clean(root);
+
+        assert_eq!(crate::disk::walks() - walks, 1);
+        assert!(left.is_empty(), "{left:?}");
+        assert!(dead.iter().all(|p| !root.join(p).exists()));
+        assert!(kept.iter().all(|p| root.join(p).exists()));
+        assert!(mine.path().exists());
+        assert_eq!(disk.plain_rels(root), ["files/a.jpg"]);
         assert!(disk.complete);
     }
 

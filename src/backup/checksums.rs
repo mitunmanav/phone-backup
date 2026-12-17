@@ -2,7 +2,7 @@
 
 use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
-use crate::job::{Msg, par_map, stopped};
+use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::password::{ListCheck, check_list};
 use crate::store::StoredFile;
@@ -35,12 +35,115 @@ pub(crate) fn load_renamed_counted(
     load_names_counted(root, RENAMED)
 }
 
-/// A list of renamed files, [`RENAMED`] or [`CARD_NAMES`], with how many lines could not be read.
+/// A list of renamed files, [`RENAMED`] or [`CARD_NAMES`], with how many lines could not be read,
+/// and the changes its journal holds applied.
 pub(crate) fn load_names_counted(
     root: &Path,
     list: &str,
 ) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
-    Ok(names_in(&read_or_empty(&list_at(root, list)?)?))
+    let (mut map, mut bad) = names_in(&read_or_empty(&list_at(root, list)?)?);
+    for line in whole_lines(&read_or_empty(&list_at(root, journal_of(list))?)?) {
+        match name_change(line) {
+            Some((local, Some(remote))) => {
+                map.insert(local, remote.to_string());
+            }
+            Some((local, None)) => {
+                map.remove(&local);
+            }
+            None => bad = usize::saturating_add(bad, 1),
+        }
+    }
+    Ok((map, bad))
+}
+
+/// While a File transfer backup runs, the changes to a list of renamed files since it was last
+/// written whole: one line each, on the drive before the change it records takes effect.
+/// Whoever reads the list applies them. The list is written whole once, at the end of the run,
+/// and its journal is then removed. "+" with a line of the list sets a path's entry, "-" with a
+/// path removes it. The checksum file has none: `sha256sum -c` reads it alone, so it is written
+/// before the copies it would call changed are replaced.
+pub const RENAMED_JOURNAL: &str = "renamed.txt.journal";
+/// [`RENAMED_JOURNAL`] for [`CARD_NAMES`].
+pub const CARD_NAMES_JOURNAL: &str = "card-names.txt.journal";
+
+/// The journal of the list `list`, [`RENAMED`] or [`CARD_NAMES`].
+fn journal_of(list: &str) -> &'static str {
+    match list {
+        RENAMED => RENAMED_JOURNAL,
+        _ => CARD_NAMES_JOURNAL,
+    }
+}
+
+/// The lines of a journal that were written whole. A crash can cut only the last line short,
+/// and that line has no line break yet.
+fn whole_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
+        .map(|l| l.trim_end_matches('\r'))
+}
+
+/// A line of a list's journal: the path, and the phone path it now has, or None when it has
+/// none any more. None for a line that is neither.
+fn name_change(line: &str) -> Option<(BackupRel, Option<&str>)> {
+    if let Some(set) = line.strip_prefix('+') {
+        let (local, remote) = set.split_once('\t')?;
+        Some((BackupRel::new(local)?, Some(remote)))
+    } else {
+        Some((BackupRel::new(line.strip_prefix('-')?)?, None))
+    }
+}
+
+/// The journal line that sets `local`'s entry to `remote`, or removes it for None.
+pub(crate) fn name_change_line(local: &str, remote: Option<&str>) -> String {
+    match remote {
+        Some(remote) => format!("+{local}\t{remote}\n"),
+        None => format!("-{local}\n"),
+    }
+}
+
+/// A list's journal being added to.
+pub(crate) struct Journal {
+    list: &'static str,
+    /// Its last line was cut short by a crash: the next one starts on a line of its own.
+    cut: bool,
+}
+
+impl Journal {
+    /// The journal of `list` ([`RENAMED`] or [`CARD_NAMES`]) in the backup `root`, after what an
+    /// earlier run that did not end left in it. Err when it is there and cannot be read.
+    pub(crate) fn open(root: &Path, list: &str) -> io::Result<Journal> {
+        let list = journal_of(list);
+        let text = read_or_empty(&list_at(root, list)?)?;
+        Ok(Journal {
+            list,
+            cut: !text.is_empty() && !text.ends_with('\n'),
+        })
+    }
+
+    /// Adds `lines`, each ending in a line break, to the journal, synced to the drive before
+    /// this returns.
+    pub(crate) fn add(&mut self, root: &Path, lines: &str) -> io::Result<()> {
+        let added = if self.cut {
+            format!("\n{lines}")
+        } else {
+            lines.to_string()
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(list_at(root, self.list)?)?;
+        disk::append_synced(&mut file, &added)?;
+        self.cut = false;
+        Ok(())
+    }
+}
+
+/// Removes the journal of `list`, once `list` is written whole: what it held is in the list.
+/// One that cannot be removed only says again what the list says.
+fn clear_journal(root: &Path, list: &str) {
+    if let Ok(path) = list_at(root, journal_of(list)) {
+        let _ = disk::delete(&path);
+    }
 }
 
 /// Reads the text of a list of renamed files, with how many lines could not be read.
@@ -117,11 +220,12 @@ pub(crate) fn save_names(
 ) -> io::Result<()> {
     let text = names_text(map);
     let path = list_at(root, list)?;
-    if read_or_empty(&path).is_ok_and(|old| old == text) {
-        return Ok(());
+    if !read_or_empty(&path).is_ok_and(|old| old == text) {
+        fs::create_dir_all(root)?;
+        write_whole(&path, text.as_bytes())?;
     }
-    fs::create_dir_all(root)?;
-    write_whole(&path, text.as_bytes())
+    clear_journal(root, list);
+    Ok(())
 }
 
 /// SHA-256 of every file in a backup, in `sha256sum` format so `sha256sum -c` can check it too.
@@ -269,21 +373,28 @@ pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
     sha256_of(fs::File::open(path)?)
 }
 
+thread_local! {
+    /// The buffer each thread hashes through, made once for the thread instead of for every
+    /// file: most files in a backup are small, and making and zeroing it cost more than them.
+    /// 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
+    static HASH_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1 << 18]);
+}
+
 /// SHA-256 of what is left to read in `file`.
 fn sha256_of(mut file: fs::File) -> io::Result<[u8; 32]> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
-    // 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
-    let mut buf = vec![0; 1 << 18];
-    loop {
-        match file.read(&mut buf)? {
-            0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(
-                buf.get(..n)
-                    .ok_or_else(|| io::Error::other("read past the buffer"))?,
-            ),
+    HASH_BUF.with_borrow_mut(|buf| {
+        loop {
+            match file.read(buf)? {
+                0 => return Ok(hasher.finalize().into()),
+                n => hasher.update(
+                    buf.get(..n)
+                        .ok_or_else(|| io::Error::other("read past the buffer"))?,
+                ),
+            }
         }
-    }
+    })
 }
 
 /// Drops the sums of `fresh` files (just rewritten) and of files gone from the folder, then
@@ -530,6 +641,18 @@ fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
     text
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Files queued on this thread to be read again and hashed, for tests that count them.
+    static HASHER_ADDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Files queued on this thread to be read again and hashed so far. Tests only.
+#[cfg(test)]
+pub(crate) fn hasher_adds() -> usize {
+    HASHER_ADDS.get()
+}
+
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
 /// it is still in memory and the copy does not wait for it. Stop does not end it: every file
 /// queued has arrived on this computer and needs its sum.
@@ -566,6 +689,8 @@ impl Hasher {
 
     /// Queues a file that has arrived whole.
     pub(crate) fn add(&self, path: PathBuf) {
+        #[cfg(test)]
+        HASHER_ADDS.set(HASHER_ADDS.get() + 1);
         if let Some(tx) = &self.tx {
             let _ = tx.send(path);
         }
@@ -636,10 +761,12 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let mut shown = usize::MAX;
     // Unlocked, a sealed file is also opened, which shows one sealed for another place.
     let unlocked = crate::password::key(root).is_some();
+    // Each folder is looked at for links once, not for every file in it.
+    let inside = disk::Inside::new(root);
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
-    let inside = disk::Inside::new(root);
-    let found = par_map(
+    let found = par_map_on(
+        disk::read_threads(root),
         &list,
         |(path, sum)| match (!stopped()).then(|| read_inside(&inside, &root.at(path))) {
             None => None,
@@ -797,7 +924,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 /// The SHA-256 of `path`, a file inside the backup that `inside` opens. A link or junction on
 /// its way is not followed: it could lead anywhere on this computer, so the file counts as one
 /// that could not be read. The file read is the one checked: it is hashed as it was opened.
-pub(crate) fn read_inside(inside: &disk::Inside, path: &Path) -> io::Result<String> {
+pub(crate) fn read_inside(inside: &disk::Inside<'_>, path: &Path) -> io::Result<String> {
     to_hex(sha256_of(inside.open(path)?)?)
 }
 
@@ -907,6 +1034,23 @@ mod tests {
     }
 
     fn quiet(_: Msg) {}
+
+    #[test]
+    fn a_small_file_hashed_after_a_big_one_has_its_own_sum() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+        // Past the buffer, so the second read leaves the first's bytes behind in it.
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &bytes).unwrap();
+        fs::write(&small, "abc").unwrap();
+
+        let big_sum = sha256_bytes(&big).unwrap();
+        let small_sum = sha256(&small).unwrap();
+
+        assert_eq!(big_sum, <[u8; 32]>::from(sha2::Sha256::digest(&bytes)));
+        assert_eq!(small_sum, ABC);
+    }
 
     #[test]
     fn writes_sums_in_sha256sum_format_without_the_report() {
@@ -1049,6 +1193,43 @@ mod tests {
 
         assert_eq!(read.sums.keys().collect::<Vec<_>>(), ["files/b.jpg"]);
         assert_eq!(read.twice, 1);
+    }
+
+    #[test]
+    fn a_list_journal_sets_and_removes_entries_and_goes_with_the_next_whole_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let before = BTreeMap::from([
+            (
+                BackupRel::fixed("files/_A.txt"),
+                "/sdcard/A:.txt".to_string(),
+            ),
+            (
+                BackupRel::fixed("files/_B.txt"),
+                "/sdcard/B:.txt".to_string(),
+            ),
+        ]);
+        save_renamed(root, &before).unwrap();
+        let mut journal = Journal::open(root, RENAMED).unwrap();
+        let lines = [
+            name_change_line("files/_C.txt", Some("/sdcard/C:.txt")),
+            name_change_line("files/_A.txt", None),
+            "not a change\n".to_string(),
+            // Cut short by a crash: never read.
+            "-files/_B".to_string(),
+        ];
+        journal.add(root, &lines.concat()).unwrap();
+
+        let (read, bad) = load_renamed_counted(root).unwrap();
+
+        assert_eq!(bad, 1);
+        assert_eq!(
+            read.keys().collect::<Vec<_>>(),
+            ["files/_B.txt", "files/_C.txt"]
+        );
+        save_renamed(root, &read).unwrap();
+        assert!(!root.join(RENAMED_JOURNAL).exists());
+        assert_eq!(load_renamed_counted(root).unwrap(), (read, 0));
     }
 
     #[test]

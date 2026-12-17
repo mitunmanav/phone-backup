@@ -33,8 +33,15 @@ pub fn staging_path(dir: &Path, what: &str) -> PathBuf {
 /// True for a name this app gives its own unfinished copies. Walks skip these; a phone file
 /// named `photo.jpg.part` is not one.
 pub fn is_staging(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
+    // Without a lower-case copy: paths are checked by the hundred thousand.
+    let has = |part: Option<&str>, of: &str| part.is_some_and(|p| p.eq_ignore_ascii_case(of));
+    has(name.get(..PREFIX.len()), PREFIX)
+        && has(
+            name.len()
+                .checked_sub(SUFFIX.len())
+                .and_then(|at| name.get(at..)),
+            SUFFIX,
+        )
 }
 
 /// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
@@ -61,35 +68,57 @@ const STAGING_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60
 /// process still running is left alone. Links are never followed, and other staging folders (a
 /// pull or an unpack under way) are left alone. Returns the files that could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
-    let me = std::process::id();
+    #[cfg(test)]
+    count_walk();
     let mut left = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let untouched = || {
-                entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
-            };
             // DirEntry::file_type does not follow links.
             match entry.file_type() {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
-                Ok(t)
-                    if t.is_file()
-                        && staged_by(&name).is_some_and(|pid| {
-                            pid != me && (!super::process_alive(pid) || untouched())
-                        })
-                        && fs::remove_file(entry.path()).is_err() =>
-                {
-                    left.push(entry.path());
-                }
+                Ok(t) if t.is_file() => left.extend(remove_if_stale(&entry, &name)),
                 _ => {}
             }
         }
     }
     left
+}
+
+/// For a file a walk found, `entry` named `name`: removes it when it is a copy another run left
+/// half written, as [`remove_stale_staging`] tells them. Returns its path when it is one and
+/// could not be removed. A walk that reads the folders anyway calls this instead of walking
+/// them all again.
+pub fn remove_if_stale(entry: &fs::DirEntry, name: &str) -> Option<PathBuf> {
+    let untouched = || {
+        entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
+    };
+    let stale = staged_by(name).is_some_and(|pid| {
+        pid != std::process::id() && (!super::process_alive(pid) || untouched())
+    });
+    (stale && fs::remove_file(entry.path()).is_err()).then(|| entry.path())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Walks of a whole backup folder made on this thread, for tests that count them.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a walk of a whole backup folder. Tests only.
+#[cfg(test)]
+pub(crate) fn count_walk() {
+    WALKS.set(WALKS.get() + 1);
+}
+
+/// Walks of a whole backup folder made on this thread so far. Tests only.
+#[cfg(test)]
+pub(crate) fn walks() -> usize {
+    WALKS.get()
 }
 
 /// The problem to report when [`remove_stale_staging`] could not remove `left`, if any.
@@ -219,6 +248,133 @@ pub fn write_streamed(
     let mut staged = Staged::new(path)?;
     write(staged.file()?)?;
     staged.commit()
+}
+
+/// A new, empty file at `path`, for bytes this app receives from a phone: only in a staging
+/// folder, where the file waits, under no real name, until [`flush_all`] has flushed it and it
+/// is renamed into its place. `path` must not exist yet. A crash leaves it in that folder, which
+/// is cleared as a whole.
+pub fn create_copy(path: &Path) -> io::Result<File> {
+    reach(Step::Reserve)?;
+    count_open(path);
+    File::create_new(path)
+}
+
+/// Files this app opened to write or flush them, for tests that count them: on any thread, as
+/// flushes run on several.
+#[cfg(test)]
+static OPENED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts an open of `path` for [`opened_under`].
+fn count_open(path: &Path) {
+    #[cfg(test)]
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(path.to_path_buf());
+    let _ = path;
+}
+
+/// How many times files in `dir` were opened to be written or flushed. Tests only.
+#[cfg(test)]
+pub(crate) fn opened_under(dir: &Path) -> usize {
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| p.starts_with(dir))
+        .count()
+}
+
+/// Flushes each file of `paths` to the drive, up to `threads` at once, and says for each, in the
+/// same order, whether that worked. Each is opened for writing, which Windows needs to flush a
+/// file another program wrote, such as one `adb pull` made. Only a file whose flush worked may
+/// then take its real name, as [`Staged::commit`] renames only after its own flush.
+pub fn flush_all(paths: &[&Path], threads: usize) -> Vec<io::Result<()>> {
+    flush_all_open(paths.iter().map(|&p| (p, None)).collect(), threads)
+}
+
+/// [`flush_all`], for files some of which are still open from being written here: those are
+/// flushed through the handle they were written with, not opened again.
+pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<io::Result<()>> {
+    // A test's cut is counted here, a step for each file in order, on the calling thread: the
+    // threads below cannot see it.
+    let mut done: Vec<io::Result<()>> = files.iter().map(|_| reach(Step::Sync)).collect();
+    let todo: Vec<usize> = (0..files.len())
+        .filter(|&i| done.get(i).is_some_and(Result::is_ok))
+        .collect();
+    // Each still open file is taken by the thread that flushes it, and closed there.
+    let files: Vec<(&Path, std::sync::Mutex<Option<File>>)> = files
+        .into_iter()
+        .map(|(path, file)| (path, std::sync::Mutex::new(file)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Some((path, open)) = files.get(i) {
+                let open = open.lock().unwrap_or_else(|e| e.into_inner()).take();
+                mine.push((
+                    i,
+                    match open {
+                        Some(file) => file.sync_all(),
+                        None => flush(path),
+                    },
+                ));
+            }
+        }
+        mine
+    };
+    let flushed = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads.min(todo.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let mut all = work();
+        for other in others {
+            // A panic in a flush is passed on, as it would be without threads.
+            all.extend(
+                other
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            );
+        }
+        all
+    });
+    for (i, result) in flushed {
+        if let Some(slot) = done.get_mut(i) {
+            *slot = result;
+        }
+    }
+    done
+}
+
+/// Flushes the file at `path` to the drive. Writing access is needed to flush on Windows.
+fn flush(path: &Path) -> io::Result<()> {
+    count_open(path);
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+/// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
+/// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
+/// name, and takes its real name in one rename once every file in it is whole and flushed, as an
+/// archive being unpacked does: a crash there leaves no file under a real name, only that folder,
+/// which is removed whole. `path` must not exist yet. On error the file is removed.
+pub fn write_in_unfinished<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
+    reach(Step::Reserve)?;
+    let mut file = File::create_new(path)?;
+    let done = write(&mut file).and_then(|out| {
+        reach(Step::Sync)?;
+        file.sync_all()?;
+        Ok(out)
+    });
+    if done.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    done
 }
 
 /// Copies the file at `from` to `to` whole, as [`write_whole`] writes: `to` is either as it
@@ -504,6 +660,9 @@ mod tests {
         assert!(!is_staging("photo.jpg.part"));
         assert!(!is_staging(".phone-backup-notes.txt"));
         assert!(!is_staging("checksums.sha256.part"));
+        // Letters of more than one byte where the name is cut are no trouble.
+        assert!(!is_staging(".phone-backupé-.parté"));
+        assert!(!is_staging("é"));
     }
 
     #[test]
@@ -840,6 +999,70 @@ mod tests {
     }
 
     #[test]
+    fn files_flushed_on_threads_say_each_how_it_went_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..40).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in paths.iter().filter(|p| !p.ends_with("7")) {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for threads in [1, 4, 16, 64] {
+            let done = flush_all(&paths, threads);
+
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [7], "{threads} threads");
+        }
+        assert!(flush_all(&[], 16).is_empty());
+    }
+
+    /// Each flush is a step a test can cut off, counted in order whatever thread does it: the
+    /// file cut off, alone, fails.
+    #[test]
+    fn a_flush_cut_off_fails_that_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..5).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in &paths {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for n in 0..5 {
+            let (done, cut) = cut_off(n, After::Works, || flush_all(&paths, 4));
+
+            assert!(cut);
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [n]);
+        }
+    }
+
+    #[test]
+    fn a_file_in_an_unfinished_folder_is_written_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        for step in [Step::Reserve, Step::Sync] {
+            fail_at(Some(step));
+            let failed = write_in_unfinished(&path, |f| f.write_all(b"photo"));
+            fail_at(None);
+
+            assert!(failed.is_err(), "{step:?}");
+            assert!(!path.exists(), "{step:?}");
+        }
+        let failed = write_in_unfinished(&path, |f| {
+            f.write_all(b"pho")?;
+            Err::<(), _>(io::Error::other("cut off"))
+        });
+        assert!(failed.is_err() && !path.exists());
+
+        write_in_unfinished(&path, |f| f.write_all(b"photo")).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_in_unfinished(&path, |f| f.write_all(b"other")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+    }
+
+    #[test]
     fn never_reuses_an_existing_name() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("a.txt");
@@ -851,6 +1074,7 @@ mod tests {
     /// Timing runs: `cargo speed`. Each set of files goes in a fresh folder.
     mod speed {
         use super::*;
+        use std::io::Read as _;
         use std::time::{Duration, Instant};
 
         const FILES: usize = 2_000;
@@ -912,6 +1136,108 @@ mod tests {
                     "psync: {threads:>2} threads: {:.3} ms per file ({FILES} files)",
                     ms_per_file(took)
                 );
+            }
+        }
+
+        /// The least a small file can cost on this drive with nothing of the app around it.
+        /// Every backed-up file must be made new, written, flushed, closed and renamed into its
+        /// place; this does each step for 8,000 files of 4 KiB, one step for all of them before
+        /// the next, as the app does, and times each step. Then each file is read back whole
+        /// (opened, read, closed), as Verify must. Two layouts: the files one folder after
+        /// another and staged in other folders, as a backup's batches are; and spread over 8
+        /// folders at once and staged beside their places. On 1 and 16 threads, in a fresh
+        /// folder each time, so Defender sees new files. `docs/plans/17-speed-limits.md` uses it.
+        #[test]
+        #[ignore = "timing run"]
+        fn floor_of_a_small_file() {
+            use std::sync::Mutex;
+            const N: usize = 8_000;
+            let per = |took: Duration| took.as_secs_f64() * 1000.0 / N as f64;
+            let block = [7u8; 4096];
+            // Runs `each(i)` for every file number, shared out over `threads`.
+            let on = |threads: usize, each: &(dyn Fn(usize) + Sync)| {
+                let next = AtomicUsize::new(0);
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= N {
+                                    break;
+                                }
+                                each(i);
+                            }
+                        });
+                    }
+                });
+                started.elapsed()
+            };
+            for spread in [false, true] {
+                for threads in [1, 16] {
+                    let dir = tempfile::tempdir().unwrap();
+                    // Where file `i` is staged ("stage"), placed or written plainly.
+                    let at = |what: &str, i: usize| {
+                        let (what, part) = match what {
+                            "stage" if spread => ("place", ".part"),
+                            _ => (what, ""),
+                        };
+                        let folder = if spread { i % 8 } else { i / 1000 };
+                        dir.path()
+                            .join(format!("{what}{folder}"))
+                            .join(format!("{i}.jpg{part}"))
+                    };
+                    for i in 0..8 {
+                        for what in ["stage", "place", "plain"] {
+                            let first = if spread { i } else { i * 1000 };
+                            fs::create_dir_all(at(what, first).parent().unwrap()).unwrap();
+                        }
+                    }
+                    let open: Vec<Mutex<Option<File>>> = (0..N).map(|_| Mutex::new(None)).collect();
+                    let written = on(threads, &|i| {
+                        let mut file = File::create_new(at("stage", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                        *open[i].lock().unwrap() = Some(file);
+                    });
+                    let flushed = on(threads, &|i| {
+                        open[i]
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .sync_all()
+                            .unwrap();
+                    });
+                    let closed = on(threads, &|i| drop(open[i].lock().unwrap().take()));
+                    let renamed = on(threads, &|i| {
+                        fs::rename(at("stage", i), at("place", i)).unwrap()
+                    });
+                    let plain = on(threads, &|i| {
+                        let mut file = File::create_new(at("plain", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                    });
+                    let read = on(threads, &|i| {
+                        let mut file = File::open(at("place", i)).unwrap();
+                        let mut got = Vec::with_capacity(4096);
+                        file.read_to_end(&mut got).unwrap();
+                        assert_eq!(got.len(), 4096);
+                    });
+                    let layout = if spread {
+                        "8 folders at once, staged beside"
+                    } else {
+                        "a folder at a time, staged apart"
+                    };
+                    println!(
+                        "floor: {layout}, {threads:>2} threads, ms per file: new+write {:.3}, flush {:.3}, close {:.3}, rename {:.3}: all {:.3}; plain new+write+close {:.3}; open+read+close {:.4}",
+                        per(written),
+                        per(flushed),
+                        per(closed),
+                        per(renamed),
+                        per(written + flushed + closed + renamed),
+                        per(plain),
+                        per(read)
+                    );
+                }
             }
         }
     }

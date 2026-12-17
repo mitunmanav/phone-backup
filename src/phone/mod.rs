@@ -7,29 +7,39 @@ pub(crate) mod conn;
 mod device;
 mod devices;
 pub(crate) mod helper;
+pub(crate) mod link;
 mod setup;
+pub(crate) mod tar;
+mod track;
 mod wifi;
+pub(crate) mod wire;
 
+#[cfg(test)]
+pub(crate) use adb::adb_started;
 pub use adb::{
     LINE, STORAGES, adb, adb_installed, adb_path, batches, connected, each, forget_stalled,
     interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,
     storage_names,
 };
-pub(crate) use adb::{QUICK, logged_for};
+pub(crate) use adb::{QUICK, logged_for, logged_listing, printed_text};
 pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
 pub use changed::{Changed, mark_of};
-pub use device::{AdbDevice, Device, Each};
+pub use device::{AdbDevice, Device, Each, Landed, Listed};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use devices::fuzz_devices;
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;
-pub use devices::{TWO_MTP, detect};
+pub use devices::{TWO_MTP, detect, detect_in};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use helper::fuzz_helper;
 pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice, SMS_APP};
 pub use setup::{check_update, explorer, get_adb, windows_tool};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use tar::fuzz_tar;
+pub use track::{Lookout, watch_phones};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 
 /// What kind of device an ADB device is: TVs and watches also have USB debugging.

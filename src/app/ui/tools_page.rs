@@ -126,7 +126,7 @@ impl App {
         self.tool_cancel = job::Cancel::new();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
-        self.phone_job.store(which == "phone", Ordering::Relaxed);
+        self.lookout.set_busy(which == "phone");
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
@@ -1095,12 +1095,12 @@ mod tests {
         app.run_tool("phone", |_| {
             tools::Done::Text(Ok("Deleted 2 files.".into()))
         });
-        let during = app.phone_job.load(Ordering::Relaxed);
+        let during = app.lookout.is_busy();
         let done = app.tool_rx.recv().unwrap();
         app.on_tool(done);
 
         assert!(during);
-        assert!(!app.phone_job.load(Ordering::Relaxed));
+        assert!(!app.lookout.is_busy());
         assert!(!app.running());
     }
 

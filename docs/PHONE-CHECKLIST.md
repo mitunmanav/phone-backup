@@ -452,3 +452,46 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      `adb shell am start -n org.phonebackup.companion/.MainActivity --ez sms_role true --es ask x`.
      Look for: no messages-app question, only the helper's plain screen. At the end of the
      restore the notice still closes by itself.
+106. [auto: `the_direct_way_gives_what_adb_exe_gives`] The direct way to the adb server (plan 17, phase 3), on an Android 6 and an Android 14
+     phone or emulator. Look for: files pushed and pulled the direct way match adb.exe's byte
+     for byte and keep their times, an empty file and one with a space and an accent in its
+     name included; shell lines print what `adb shell` prints, error lines left out the same
+     way; no command is handed to adb.exe.
+107. [manual] Direct way in a real backup: set `$env:PB_LOG = "1"`, start the app from that
+     window, back up the seeded phone over USB into an empty folder, then restore a folder of
+     it. Open `%TEMP%\phone-backup-adb.log`. Look for: almost every line names `adb-server`
+     (the direct way), and none says "adb.exe takes over" while the phone stays plugged in.
+     Note the files a second and MB a second of the backup against phase 0's numbers.
+108. [manual] Fallback in a real backup: during a backup over USB, run `adb kill-server` in a
+     terminal. Look for: the log says "adb.exe takes over" for the commands that failed, adb.exe
+     starts the server again, and the backup either goes on or ends as failed with no half
+     files and no file with wrong bytes (Verify passes on what it kept).
+109. [manual] Several connections at once (off unless asked): back up the same phone into three
+     empty folders, once with no `PB_SYNC_LANES`, once with `$env:PB_SYNC_LANES = "2"` and once
+     with `"4"`, each started from its own window. Look for: every backup passes Verify; note
+     each one's time. Plan 17 keeps more than one only if a phone is faster with it.
+110. [auto: `a_folder_of_small_files_comes_in_one_stream_as_listed`] Small files in one stream
+     (plan 17, phase 4), on an Android 6 and an Android 14 phone or emulator. Look for: a folder
+     of small files pulled as a backup pulls it matches the phone byte for byte and keeps its
+     times, an empty file, a quote, a space and an accent and a name over 100 bytes included;
+     each comes with the SHA-256 of its bytes; a file deleted after the listing is not there at
+     all. The test prints whether the phone's `tar` passed its test.
+111. [manual] Which phones stream: set `$env:PB_LOG = "1"`, start the app from that window and
+     back up the seeded phone over USB, on the Android 6 emulator, the Android 14 emulator and a
+     real phone. Open `%TEMP%\phone-backup-adb.log`. Look for: one line about the phone's `tar`
+     ("tar passed its test" or "tar failed its test"); write down which, with the Android
+     version. Where it passed, `tar -cf -` lines say how many files came as listed, and none
+     says "the stream failed" while the phone stays plugged in. Note the backup's files a second
+     against step 107's; plan 17 tunes the stream's 256 KB limit from these numbers. Then back
+     up again with Stop pressed during a folder of small files, and once with the cable pulled
+     out there. Look for: no half files, and Verify passes on what the backup kept.
+112. [manual] Speed against version 2.1.1 (plan 17's targets, [17-speed-limits.md](plans/17-speed-limits.md)),
+     on the owner's phone over USB, the same cable and port throughout. Put 10,000 small photos
+     (100 to 500 KB) in a few folders, 20 videos of about 1 GB and 1,000 picture messages on it.
+     First the limits no app can pass: time `adb pull` of one 1 GB video into an empty folder
+     (the cable), and in `adb shell` time `tar -cf - <a folder of 1,000 small photos> | wc -c`
+     (the phone, per file). Then back up into an empty folder with version 2.1.1, and into
+     another with this build, `$env:PB_LOG = "1"` set; then this build with `PB_SYNC_LANES` 2 and
+     4 (step 109). Restore one folder of 1,000 small photos with each version. Look for: every
+     backup passes Verify. Write down, for each, the small photos' files a second, the videos'
+     MB a second and the total time, next to the two limits, in `docs/checklist-runs/`.

@@ -2,13 +2,14 @@
 
 use crate::job::{JobError, stopped};
 use crate::phone::devices::{Kept, kept};
+use crate::phone::link::{Line, Link};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
@@ -63,10 +64,20 @@ pub fn adb() -> Command {
     c
 }
 
+/// Set once the app ended the adb server as it closes: nothing may start it again.
+static SERVER_ENDED: AtomicBool = AtomicBool::new(false);
+
 /// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
 /// nothing to do about it while the app closes.
 pub fn stop_server() {
+    SERVER_ENDED.store(true, Ordering::Relaxed);
     stop_server_if(adb_installed());
+}
+
+/// True once [`stop_server`] ran: the phone list stops looking, as asking adb.exe for the list
+/// would start the server again.
+pub(crate) fn server_ended() -> bool {
+    SERVER_ENDED.load(Ordering::Relaxed)
 }
 
 /// `stop_server` when adb is `installed`; true when adb was asked.
@@ -84,18 +95,15 @@ pub(crate) const NO_ADB: &str =
 /// for unreadable folders) is ignored on purpose: we keep whatever could be read. A command
 /// that prints nothing for [`IDLE`] is ended only when the phone then fails to answer a quick
 /// command of its own, and the phone counts as stalled (see `interrupted`).
+/// Sent the direct way when it can be, by adb.exe otherwise (see `phone::link`).
 pub fn shell(serial: &str, cmd: &str) -> String {
-    let mut c = adb();
-    c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run_logged(c, TEXT)).into_owned()
+    printed_text(Link::local().run(serial, Line::Shell(cmd), TEXT))
 }
 
-/// [`shell`], run to its end even after Stop, for as long as the phone still answers: for a
-/// step that must report what it did and may take the phone longer than a minute.
-pub(crate) fn shell_through(serial: &str, cmd: &str) -> String {
-    let mut c = adb();
-    c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run_logged(c, THROUGH)).into_owned()
+/// What a command printed, as text. Text that is already UTF-8, as a phone's listing is, stays
+/// where it is instead of being copied: a listing of a million files is tens of megabytes.
+pub(crate) fn printed_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Runs a command and returns its stdout, or what it printed so far if Stop is pressed.
@@ -125,7 +133,7 @@ pub(crate) fn said_success(said: &str) -> bool {
 }
 
 /// `run_with`, with the command in the debug log.
-fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
+pub(super) fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
     let ran = run_with(&mut c, watch);
     let err = match ran.stalled {
@@ -138,19 +146,19 @@ fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
 
 /// When `run_with` gives up on a command that is still running.
 #[derive(Clone, Copy)]
-struct Watch {
+pub(crate) struct Watch {
     /// How long it may print nothing before the phone is asked whether it still answers; None
     /// for a copy, which prints nothing while it works.
-    idle: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     /// Whether the phone still answers a quick command of its own.
-    answers: fn(&str) -> bool,
+    pub(crate) answers: fn(&str) -> bool,
     /// How often to ask adb whether the phone the command names is still there.
-    every: Duration,
+    pub(crate) every: Duration,
     /// The most it may print, in bytes.
-    most: usize,
+    pub(crate) most: usize,
     /// Whether Stop ends it: [`stopped`] for most commands, never for a step that must report
     /// what it did.
-    stop: fn() -> bool,
+    pub(crate) stop: fn() -> bool,
 }
 
 /// The most one phone command may print: far above a listing of a million files, but a
@@ -169,16 +177,19 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// Whether the phone runs a quick command of its own: a phone busy with a slow command still
 /// does, a phone that stopped answering does not.
 fn answers(serial: &str) -> bool {
-    logged_for(
-        adb().args(["-s", serial, "shell", "echo", "phone-backup-here"]),
-        ANSWER_WITHIN,
-    )
-    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("phone-backup-here"))
+    Link::local()
+        .quick(
+            serial,
+            Line::Shell("echo phone-backup-here"),
+            ANSWER_WITHIN,
+            MAX_QUICK_OUTPUT,
+        )
+        .is_ok_and(|o| String::from_utf8_lossy(&o).contains("phone-backup-here"))
 }
 
 /// Copies, installs and reads print nothing while they work: only a phone that is gone ends
 /// them.
-const COPY: Watch = Watch {
+pub(crate) const COPY: Watch = Watch {
     idle: None,
     answers,
     every: Duration::from_secs(15),
@@ -187,14 +198,14 @@ const COPY: Watch = Watch {
 };
 
 /// Shell commands: one silent for [`IDLE`] on a phone that no longer answers is ended too.
-const TEXT: Watch = Watch {
+pub(crate) const TEXT: Watch = Watch {
     idle: Some(IDLE),
     ..COPY
 };
 
 /// Shell commands that must report what they did, such as a delete: as [`TEXT`], but Stop
 /// does not end them.
-const THROUGH: Watch = Watch {
+pub(crate) const THROUGH: Watch = Watch {
     stop: || false,
     ..TEXT
 };
@@ -232,12 +243,15 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     else {
         return Ran::default();
     };
+    count_start(c);
     let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
     let printed = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
     let counter = printed.clone();
+    let (closed, mut ending) = closing();
     let reader = std::thread::spawn(move || {
+        let _closed = closed;
         let mut out = Vec::new();
         let mut buf = [0; 8192];
         if let Some(s) = stdout.as_mut() {
@@ -257,9 +271,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let errors = tail(child.stderr.take(), ERR_TAIL);
     let (mut code, mut stalled) = (None, false);
     let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
-    // Most adb commands end within milliseconds: check often at first, then less often, so a
-    // quick command is not held up and a long pull does not keep a core busy.
-    let mut nap = Duration::from_millis(1);
+    let mut nap = FIRST_NAP;
     loop {
         match child.try_wait() {
             Ok(None) => {
@@ -285,8 +297,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                     let _ = child.wait();
                     break;
                 }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
+                nap = wait(&mut ending, nap);
             }
             Ok(Some(status)) => {
                 code = status.code();
@@ -309,6 +320,40 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     }
 }
 
+/// The first wait between two looks at a running command. Most adb commands end within
+/// milliseconds: it is looked at often at first, then less often, so a long pull does not keep
+/// a core busy.
+const FIRST_NAP: Duration = Duration::from_millis(1);
+
+/// The longest wait between two looks at a running command.
+const LONGEST_NAP: Duration = Duration::from_millis(50);
+
+/// What a thread reading a command's output holds until that output closes, as it does when the
+/// command ends, and what [`wait`] hears that on.
+fn closing() -> (mpsc::Sender<()>, Option<mpsc::Receiver<()>>) {
+    let (closed, ending) = mpsc::channel();
+    (closed, Some(ending))
+}
+
+/// Waits `nap` before a command is looked at again, or less: until its output closes, so its end
+/// is seen at once instead of up to [`LONGEST_NAP`] late. Returns the next wait: twice as long,
+/// up to the longest, or the first again once the output closed, as the command is then
+/// ending. After that it waits on the timer alone, for a command that goes on with its output
+/// closed, or whose output a program it started still holds.
+fn wait(ending: &mut Option<mpsc::Receiver<()>>, nap: Duration) -> Duration {
+    let Some(closes) = ending else {
+        std::thread::sleep(nap);
+        return (nap * 2).min(LONGEST_NAP);
+    };
+    match closes.recv_timeout(nap) {
+        Err(mpsc::RecvTimeoutError::Timeout) => (nap * 2).min(LONGEST_NAP),
+        _ => {
+            *ending = None;
+            FIRST_NAP
+        }
+    }
+}
+
 /// The phone a command names with `-s`, if any.
 fn serial_of(c: &Command) -> Option<String> {
     let mut args = c.get_args();
@@ -319,14 +364,14 @@ fn serial_of(c: &Command) -> Option<String> {
 /// Phones that stopped answering during the running job.
 static STALLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn stall(serial: &str) {
+pub(super) fn stall(serial: &str) {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(serial.to_string());
 }
 
-fn stalled(serial: &str) -> bool {
+pub(super) fn stalled(serial: &str) -> bool {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -366,8 +411,23 @@ pub fn logged(c: &mut Command) -> std::io::Result<Output> {
 
 /// `logged`, given up after `limit`: the command is ended and the error is `TimedOut`.
 pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    logged_up_to(c, limit, MAX_QUICK_OUTPUT)
+}
+
+/// `logged_for`, for a command that may print as much as a listing of the whole phone: up to
+/// the same most as a backup's own listing.
+pub(crate) fn logged_listing(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    logged_up_to(c, limit, MAX_OUTPUT)
+}
+
+/// `logged_for`, ended once it prints more than `most` bytes to one output.
+pub(super) fn logged_up_to(
+    c: &mut Command,
+    limit: Duration,
+    most: usize,
+) -> std::io::Result<Output> {
     let started = Instant::now();
-    let out = output_within(c, limit, MAX_QUICK_OUTPUT);
+    let out = output_within(c, limit, most);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
     let err = out
         .as_ref()
@@ -382,7 +442,7 @@ pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Ou
 
 /// The most a quick adb command may print to each of its outputs. Quick commands answer in a few
 /// lines; a phone that floods one must not fill this computer's memory.
-const MAX_QUICK_OUTPUT: usize = 16 << 20;
+pub(crate) const MAX_QUICK_OUTPUT: usize = 16 << 20;
 
 /// Runs `c` and collects what it printed, ending it when it takes longer than `limit` or prints
 /// more than `most` bytes to one output (then the error is `InvalidData`).
@@ -393,11 +453,15 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    count_start(c);
     // Read in threads so a long answer cannot fill a pipe and stall the command.
     let too_long = Arc::new(AtomicBool::new(false));
+    // Both outputs closed: the command is ending.
+    let (closed, mut ending) = closing();
     let read_all = |pipe: Option<Box<dyn Read + Send>>| {
-        let too_long = too_long.clone();
+        let (too_long, closed) = (too_long.clone(), closed.clone());
         std::thread::spawn(move || {
+            let _closed = closed;
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
                 // One past the most marks the answer as too long.
@@ -421,7 +485,8 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
-    let mut nap = Duration::from_millis(1);
+    drop(closed);
+    let mut nap = FIRST_NAP;
     let status = loop {
         let waited = child.try_wait();
         match waited {
@@ -434,10 +499,7 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
                     "the answer was too long",
                 ));
             }
-            Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
-            }
+            Ok(None) if started.elapsed() < limit => nap = wait(&mut ending, nap),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -483,6 +545,44 @@ fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     }
 }
 
+/// [`log_adb`] for a command sent the direct way, or handed from there to adb.exe: the log
+/// names its program `adb-server`.
+pub(super) fn log_direct(args: &[String], code: Option<i32>, said: &str, started: Instant) {
+    if std::env::var_os("PB_LOG").is_some() {
+        let mut c = Command::new("adb-server");
+        c.args(args);
+        log_adb(&c, code, said, started);
+    }
+}
+
+/// adb.exe processes started for each phone, for tests that count them.
+#[cfg(test)]
+static STARTED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Counts a start of `c`, by the phone it names.
+fn count_start(c: &Command) {
+    #[cfg(test)]
+    if let Some(serial) = serial_of(c) {
+        *STARTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(serial)
+            .or_default() += 1;
+    }
+    let _ = c;
+}
+
+/// How many adb.exe processes were started for the phone `serial` so far. Tests only.
+#[cfg(test)]
+pub(crate) fn adb_started(serial: &str) -> usize {
+    STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(serial)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Stands in the log for a secret.
 const HIDDEN: &str = "***";
 
@@ -519,8 +619,7 @@ fn hide_extras(arg: &str) -> String {
 
 /// True while adb still sees the phone. Listing commands just return nothing when it is gone.
 pub fn connected(serial: &str) -> bool {
-    logged_for(adb().args(["-s", serial, "get-state"]), QUICK)
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
+    Link::local().connected(serial)
 }
 
 /// Why the running job must end now: Stop was pressed, the phone stopped answering or it is
@@ -561,12 +660,19 @@ pub fn storage_names(out: &str) -> Option<Vec<String>> {
 /// ro.serialno is the same over USB and Wi-Fi, unlike the adb serial.
 /// Not stoppable like `shell`: the phone list calls it too, and Stop stays set after a job ends.
 pub fn phone_id(serial: &str) -> String {
-    let out = logged_for(
-        adb().args(["-s", serial, "shell", "getprop ro.serialno"]),
-        QUICK,
-    )
-    .map(|o| o.stdout)
-    .unwrap_or_default();
+    id_in(serial, &Link::local())
+}
+
+/// `ro.serialno` of the phone `serial`, asked the way `link` goes; `serial` when it gives none.
+pub(super) fn id_in(serial: &str, link: &Link) -> String {
+    let out = link
+        .quick(
+            serial,
+            Line::Shell("getprop ro.serialno"),
+            QUICK,
+            MAX_QUICK_OUTPUT,
+        )
+        .unwrap_or_default();
     match String::from_utf8_lossy(&out).trim() {
         "" => serial.to_string(),
         s => s.to_string(),
@@ -1049,6 +1155,71 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut)
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// A command that prints the file at `path`.
+    fn print(path: &std::path::Path) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.arg("/c").arg("type").arg(path);
+            c
+        } else {
+            let mut c = Command::new("cat");
+            c.arg(path);
+            c
+        }
+    }
+
+    #[test]
+    fn a_listing_longer_than_a_quick_answer_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listing.txt");
+        // A phone of about 250,000 files prints this much.
+        let line = "1234 1767225600 /sdcard/DCIM/Camera/IMG_20260101_123456.jpg\n";
+        let text = line.repeat(MAX_QUICK_OUTPUT / line.len() + 1);
+        fs::write(&path, &text).unwrap();
+
+        let quick = logged_for(&mut print(&path), Duration::from_secs(60));
+        let listing = logged_listing(&mut print(&path), Duration::from_secs(60)).unwrap();
+
+        assert_eq!(
+            quick.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidData)
+        );
+        assert_eq!(listing.stdout.len(), text.len());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_ends_as_soon_as_its_output_closes() {
+        let (closed, mut ending) = closing();
+        std::thread::spawn(move || drop(closed)).join().unwrap();
+
+        // Without the close this would wait an hour.
+        let next = wait(&mut ending, Duration::from_secs(3600));
+
+        assert_eq!(next, FIRST_NAP);
+        assert!(ending.is_none());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_grows_while_its_output_is_open() {
+        let (_closed, mut ending) = closing();
+
+        let next = wait(&mut ending, FIRST_NAP);
+
+        assert_eq!(next, FIRST_NAP * 2);
+        assert!(ending.is_some());
+    }
+
+    #[test]
+    fn printed_text_keeps_utf8_where_it_is_and_mends_the_rest() {
+        let utf8 = "5 1700000000 /sdcard/café.jpg\n".as_bytes().to_vec();
+        let at = utf8.as_ptr();
+
+        let text = printed_text(utf8);
+
+        assert_eq!(text.as_ptr(), at);
+        assert_eq!(printed_text(vec![b'a', 0xff]), "a\u{fffd}");
     }
 
     #[test]

@@ -3,9 +3,10 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
-    Before, CARD_NAMES, CHECKSUMS, RENAMED, backup_rel, load_names_counted, load_renamed_counted,
-    load_sum_file, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
-    update_sums_before, write_sums,
+    Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Journal, RENAMED, RENAMED_JOURNAL,
+    backup_rel, load_names_counted, load_renamed_counted, load_sum_file, name_change_line,
+    read_sums, renamed_damage_note, save_names, save_renamed, unhashed, update_sums_before,
+    write_sums,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -15,8 +16,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, remove_stale_staging,
-    safe_name, stale_staging_note,
+    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, safe_name,
+    stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
@@ -157,11 +158,14 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     let damaged = sum_file.damage_note();
     let mut sums_damaged = damaged.is_some();
     let mut sums = sum_file.sums;
-    let stale = stale_staging_note(&remove_stale_staging(&root));
+    let mut journals = Journals::open(&root)
+        .map_err(|e| cannot(&format!("{RENAMED_JOURNAL} or {CARD_NAMES_JOURNAL}"), e))?;
     let exact = keeps_phone_times(&root);
     let rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
-    let mut disk = Disk::read(&root);
+    // The one walk of the backup also removes the copies other runs left half written.
+    let (mut disk, left) = Disk::read_and_clean(&root);
+    let stale = stale_staging_note(&left);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
@@ -178,7 +182,7 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         exact,
         &rec,
         (&mut names, &mut cards),
-        &mut sums,
+        (&mut sums, &mut journals),
         &mut w,
         report,
     )
@@ -190,6 +194,9 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         .chain(card_names_damage_note(cards_bad))
         .chain(stale)
         .collect();
+    // The journals first hold each list as it is saved whole now, so whatever they say if the
+    // app ends before they are removed is what the lists say.
+    let _ = journals.save_names(&root, &mut names, &mut cards);
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
@@ -441,12 +448,11 @@ async fn walk(
     exact: bool,
     rec: &Recorder,
     (names, cards): (&mut Names, &mut Names),
-    sums: &mut BTreeMap<BackupRel, String>,
+    (sums, journals): (&mut BTreeMap<BackupRel, String>, &mut Journals),
     w: &mut Walked,
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
-    let mut lists = NameLists::new(names, cards);
     let tops = walked_tops(pick);
     let storages = device.storages().await.map_err(|e| {
         if lost(&e) {
@@ -605,7 +611,9 @@ async fn walk(
                 });
             }
             // The sums of the folder's files about to be replaced go first, in one write, so a
-            // run cut off after a replace never leaves the old sum beside the new copy.
+            // run cut off after a replace never leaves the old sum beside the new copy, and
+            // `sha256sum -c` still passes. The walk lists a folder only once the one before is
+            // copied, so it cannot drop the sums of several folders in one write.
             let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
             if drop_sums(root, sums, &replacing)
                 .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
@@ -613,7 +621,7 @@ async fn walk(
                 w.sums_written = true;
             }
             if !wanted.is_empty() {
-                lists.save_first(root, names, cards)?;
+                journals.save_first(root, names, cards)?;
             }
             for f in wanted {
                 // The sum of a copy the quick check calls the same; with none, the download
@@ -668,43 +676,50 @@ async fn walk(
     Ok(())
 }
 
-/// The lists of renamed files as last saved during the walk.
-struct NameLists {
-    renamed: BTreeMap<String, String>,
-    cards: BTreeMap<String, String>,
+/// The journals of the two lists of renamed files, which the walk adds to before each folder's
+/// downloads (see `checksums::RENAMED_JOURNAL`).
+struct Journals {
+    renamed: Journal,
+    cards: Journal,
 }
 
-impl NameLists {
-    /// The lists as `names` (the phone's own storage) and `cards` give them now.
-    fn new(names: &Names, cards: &Names) -> Self {
-        NameLists {
-            renamed: names.renamed(),
-            cards: cards.renamed(),
-        }
+impl Journals {
+    /// The backup's journals, after what a run that did not end left in them.
+    fn open(root: &Path) -> io::Result<Self> {
+        Ok(Journals {
+            renamed: Journal::open(root, RENAMED)?,
+            cards: Journal::open(root, CARD_NAMES)?,
+        })
     }
-
-    /// Saves each list that changed since it was last saved, before a download may take a
-    /// name given since: a run cut off after the download still finds the name next time, and
-    /// the file is not copied again under another one.
-    fn save_new(&mut self, root: &Path, names: &Names, cards: &Names) -> io::Result<()> {
-        let renamed = names.renamed();
-        if renamed != self.renamed {
-            save_renamed(root, &renamed)?;
-            self.renamed = renamed;
-        }
-        let card_names = cards.renamed();
-        if card_names != self.cards {
-            save_names(root, CARD_NAMES, &card_names)?;
-            self.cards = card_names;
+    /// Adds the names given since last time to the journals of the lists of renamed files
+    /// (`names` for the phone's own storage, `cards` for the others), before a download may take
+    /// one: a run cut off after the download still finds the name next time, and the file is not
+    /// copied again under another one.
+    fn save_names(&mut self, root: &Path, names: &mut Names, cards: &mut Names) -> io::Result<()> {
+        for (journal, names) in [(&mut self.renamed, names), (&mut self.cards, cards)] {
+            let lines: String = names
+                .changes()
+                .into_iter()
+                .map(|(local, remote)| name_change_line(local, remote))
+                .collect();
+            if !lines.is_empty() {
+                journal.add(root, &lines)?;
+            }
+            names.saved();
         }
         Ok(())
     }
 
-    /// [`NameLists::save_new`], before a folder's files are copied. When it fails, the walk
+    /// [`Journals::save_names`], before a folder's files are copied. When it fails, the walk
     /// stops there: a copy whose name is not saved could come again under another name next
     /// time. The save after the walk then tries again.
-    fn save_first(&mut self, root: &Path, names: &Names, cards: &Names) -> Result<(), String> {
-        self.save_new(root, names, cards).map_err(|e| {
+    fn save_first(
+        &mut self,
+        root: &Path,
+        names: &mut Names,
+        cards: &mut Names,
+    ) -> Result<(), String> {
+        self.save_names(root, names, cards).map_err(|e| {
             format!(
                 "Cannot save the list of renamed files in {} ({e}). Close any program using it, then press Try again.",
                 root.display()
@@ -1078,7 +1093,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::checksums::{load_renamed, load_sums, sha256, update_sums};
+    use crate::backup::checksums::{load_sums, sha256, update_sums};
     use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
@@ -1289,6 +1304,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every line of the backup's checksum file that `sha256sum -c` would call FAILED: a file
+    /// that is not there, or whose SHA-256 is not the one the line gives.
+    fn sha256sum_c_fails(root: &Path) -> Vec<String> {
+        fs::read_to_string(root.join(CHECKSUMS))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                let (sum, path) = l.split_at(64);
+                let path = path.strip_prefix("  ").unwrap();
+                sha256(&root.join(path)).ok().as_deref() != Some(sum)
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_walk_cut_short_after_some_replaced_files_leaves_a_checksum_file_sha256sum_passes() {
+        // Four folders of three files each, all changed on the phone. The walk drops each
+        // folder's sums, then downloads its files, as `walk` does; it is cut off at every file.
+        let folders: Vec<Vec<String>> = (0..4)
+            .map(|f| (0..3).map(|n| format!("files/{f}/{n}.jpg")).collect())
+            .collect();
+        let all: Vec<&String> = folders.iter().flatten().collect();
+        for cut in 0..=all.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let paths: Vec<PathBuf> = all.iter().map(|p| root.join(p)).collect();
+            for p in &paths {
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "old").unwrap();
+            }
+            update_sums(root, &[], &paths, &|_| {}).unwrap();
+            let mut sums = load_sums(root).unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+            let mut placed = 0;
+
+            'walk: for folder in &folders {
+                let locals: Vec<PathBuf> = folder.iter().map(|p| root.join(p)).collect();
+                let replacing: Vec<&Path> = locals.iter().map(PathBuf::as_path).collect();
+                drop_sums(root, &mut sums, &replacing).unwrap();
+                for local in &locals {
+                    if placed == cut {
+                        break 'walk;
+                    }
+                    place(downloaded(local, b"new"), local, false, 3, false, &rec).unwrap();
+                    placed += 1;
+                }
+            }
+            // The app ends here, before the sums of the new copies are saved.
+            std::mem::forget(rec);
+
+            assert_eq!(
+                sha256sum_c_fails(root),
+                Vec::<String>::new(),
+                "cut at {cut}"
+            );
+            let listed = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
+            // Only the folders the walk never reached keep their lines, and those still hold.
+            let reached = (cut / 3 + 1).min(folders.len());
+            assert_eq!(
+                listed.lines().count(),
+                3 * (folders.len() - reached),
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn sums_are_dropped_in_one_write_for_each_folder_with_files_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files: Vec<PathBuf> = (0..5)
+            .map(|n| root.join(format!("files/{n}/a.jpg")))
+            .collect();
+        for f in &files {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "old").unwrap();
+        }
+        update_sums(root, &[], &files, &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+
+        let written: usize = files
+            .iter()
+            .map(|f| usize::from(drop_sums(root, &mut sums, &[f]).unwrap()))
+            .sum();
+        // A folder with nothing listed to replace writes nothing.
+        let none = drop_sums(root, &mut sums, &[&root.join("files/new.jpg")]).unwrap();
+
+        assert_eq!((written, none), (5, false));
+        assert!(load_sums(root).unwrap().is_empty());
     }
 
     #[test]
@@ -1605,27 +1712,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut names = Names::new(BTreeMap::new(), std::iter::empty());
-        let cards = Names::new(BTreeMap::new(), std::iter::empty());
-        let mut lists = NameLists::new(&names, &cards);
+        let mut cards = Names::new(BTreeMap::new(), std::iter::empty());
+        let mut lists = Journals::open(root).unwrap();
         names.claim(
             "/sdcard/Docs/CON.txt",
             "files/Docs/CON.txt",
             &natural("files", "Docs/CON.txt"),
         );
+        // A folder where the journal goes: it cannot be written.
+        fs::create_dir(root.join(RENAMED_JOURNAL)).unwrap();
 
-        crate::disk::fail_writes_at(Some(crate::disk::WriteStep::Reserve));
-        let failed = lists.save_first(root, &names, &cards);
-        crate::disk::fail_writes_at(None);
+        let failed = lists.save_first(root, &mut names, &mut cards);
 
         let why = failed.unwrap_err();
         assert!(
             why.starts_with("Cannot save the list of renamed files"),
             "{why}"
         );
-        assert!(load_renamed(root).unwrap().is_empty());
+        fs::remove_dir(root.join(RENAMED_JOURNAL)).unwrap();
+        assert!(load_renamed_counted(root).unwrap().0.is_empty());
         // Tried again, it saves the name it could not save before.
-        lists.save_first(root, &names, &cards).unwrap();
-        assert_eq!(load_renamed(root).unwrap().len(), 1);
+        lists.save_first(root, &mut names, &mut cards).unwrap();
+        assert_eq!(load_renamed_counted(root).unwrap().0.len(), 1);
     }
 
     #[test]
@@ -1654,12 +1762,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut names = Names::new(Default::default(), []);
-        let cards = Names::new(Default::default(), []);
-        let mut lists = NameLists::new(&names, &cards);
+        let mut cards = Names::new(Default::default(), []);
+        let mut lists = Journals::open(root).unwrap();
         let (phone, own) = ("/sdcard/Docs/CON.txt", "files/Docs/CON.txt");
         let local = names.claim(phone, own, &natural("files", "Docs/CON.txt"));
 
-        lists.save_new(root, &names, &cards).unwrap();
+        lists.save_names(root, &mut names, &mut cards).unwrap();
         // The copy takes its place, then the app ends before the walk does.
         fs::create_dir_all(root.join("files/Docs")).unwrap();
         fs::write(root.join(&local), "x").unwrap();
@@ -1950,6 +2058,68 @@ mod tests {
                 (copy_time - phone_time).abs() <= 2,
                 "copy {copy_time}, phone {phone_time}"
             );
+        }
+    }
+
+    /// Timing runs: `cargo speed`. Each prints its numbers.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A backup of 200,000 sums where 100 folders each replace 10 files, their sums
+        /// dropped before each folder's downloads as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_dropped_in_100_folders_of_200_000() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = |i: usize| format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+            let mut sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| (BackupRel::new(&path(i)).unwrap(), format!("{i:064x}")))
+                .collect();
+            write_sums(root, &sums).unwrap();
+            let folders: Vec<Vec<PathBuf>> = (0..100)
+                .map(|f| (0..10).map(|n| root.join(path(f * 1000 + n))).collect())
+                .collect();
+
+            let started = Instant::now();
+            for folder in &folders {
+                let replacing: Vec<&Path> = folder.iter().map(PathBuf::as_path).collect();
+                drop_sums(root, &mut sums, &replacing).unwrap();
+            }
+            let took = started.elapsed();
+
+            assert_eq!(sums.len(), 199_000);
+            println!("mtpsums: 1,000 sums dropped in 100 folders of 200,000 sums in {took:?}");
+        }
+
+        /// 150,000 phone files in 3,000 folders, one renamed in each, their names given and the
+        /// lists of renamed files saved before each folder's downloads as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn names_given_in_3_000_folders_of_150_000_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut names = Names::new(BTreeMap::new(), []);
+            let mut cards = Names::new(BTreeMap::new(), []);
+            let mut lists = Journals::open(root).unwrap();
+
+            let started = Instant::now();
+            for f in 0..3_000 {
+                for n in 0..50 {
+                    let file = match n {
+                        0 => format!("DCIM/{f:04}/a:{n}.jpg"),
+                        n => format!("DCIM/{f:04}/IMG_{n:02}.jpg"),
+                    };
+                    let own = format!("files/{file}");
+                    names.claim(&format!("/sdcard/{file}"), &own, &natural("files", &file));
+                }
+                lists.save_names(root, &mut names, &mut cards).unwrap();
+            }
+            let took = started.elapsed();
+
+            assert_eq!(load_renamed_counted(root).unwrap().0.len(), 3_000);
+            println!("mtpnames: 150,000 names in 3,000 folders, 3,000 renamed, in {took:?}");
         }
     }
 }

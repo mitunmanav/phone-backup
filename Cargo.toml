@@ -17,7 +17,6 @@ name = "phone-backup"
 path = "src/app/main.rs"
 
 [dependencies]
-eframe = { version = "0.37.0", features = ["persistence"] }
 mtp-rs = "0.38"
 # For saving Phone Backup's ID file over MTP: mtp-rs takes a file as a stream of bytes. Both
 # are already in the build through mtp-rs.
@@ -28,6 +27,9 @@ tokio = { version = "1", features = ["rt", "macros"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sha2 = "0.11"
 serde_json = "1"
+# For reading version records straight into their fields (no JSON tree); already in the build
+# through serde_json.
+serde = "1"
 qrcodegen = "1.8.0"
 zune-heic = "0.5"
 # Time zone rules for the calendar export, so a repeating meeting keeps its hour after a clock
@@ -43,7 +45,17 @@ zeroize = "1.9"
 zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# eframe's default features that matter on Windows, with only the graphics engines the window
+# uses (wgpu below): eframe's `wgpu` feature would build in every engine wgpu has.
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "persistence", "system_fonts", "wgpu_no_default_features"] }
+# The window draws with DX12, or OpenGL on a computer without it (see `graphics` in
+# src/app/main.rs). Already in the build through eframe; named here to leave Vulkan out.
+wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles", "parking_lot", "std", "wgsl"] }
+
+# Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.37.0", features = ["persistence"] }
 
 # Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 [features]

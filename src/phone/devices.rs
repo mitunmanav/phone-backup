@@ -1,6 +1,7 @@
 //! Spotting connected phones and reading their state, form and battery.
 
-use crate::phone::adb::{QUICK, adb, listed_id, logged_for};
+use crate::phone::adb::{MAX_QUICK_OUTPUT, QUICK, listed_id, logged_for};
+use crate::phone::link::{Line, Link};
 use crate::phone::setup::windows_tool;
 use crate::phone::{Form, Phone};
 use std::collections::BTreeMap;
@@ -9,10 +10,12 @@ use std::time::Instant;
 
 /// Phones on ADB; if none, phones in "File transfer" (MTP) mode.
 pub fn detect() -> Vec<Phone> {
-    let out = logged_for(adb().args(["devices", "-l"]), QUICK);
-    let mut phones = out
-        .map(|o| parse_adb_devices(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
+    detect_in(Link::local().devices())
+}
+
+/// [`detect`] with the list of devices adb gave (`adb devices -l`), None when it gave none.
+pub fn detect_in(list: Option<String>) -> Vec<Phone> {
+    let mut phones = list.map(|o| parse_adb_devices(&o)).unwrap_or_default();
     // Said only when no phone can be used: a stuck phone may still be in File transfer mode.
     let stuck = phones.contains(&Phone::Stuck);
     phones.retain(|p| p != &Phone::Stuck);
@@ -94,8 +97,8 @@ fn drop_wifi_twins(phones: &mut Vec<Phone>, id: impl Fn(&str) -> String) {
 /// so the app never guesses one.
 pub const TWO_MTP: &str = "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it, then press Try again.";
 
-/// Answers that change slowly, kept for a while so the phone list, which looks every 2 seconds,
-/// does not start a program on the phone or computer each time.
+/// Answers that change slowly, kept for a while so the phone list, which may look several times
+/// in a row as a phone is plugged in, does not start a program on the phone or computer each time.
 pub(crate) struct Kept<T> {
     at: Instant,
     value: T,
@@ -130,17 +133,14 @@ fn phone_state(serial: &str) -> String {
     static STATE: Mutex<BTreeMap<String, Kept<String>>> = Mutex::new(BTreeMap::new());
     kept(&STATE, &serial.to_string(), 20, || {
         // Not stoppable like `shell`, for the same reason as phone_id.
-        let out = logged_for(
-            adb().args([
-                "-s",
+        let out = Link::local()
+            .quick(
                 serial,
-                "shell",
-                "dumpsys battery; echo __pb_form=$(getprop ro.build.characteristics)",
-            ]),
-            QUICK,
-        )
-        .map(|o| o.stdout)
-        .unwrap_or_default();
+                Line::Shell("dumpsys battery; echo __pb_form=$(getprop ro.build.characteristics)"),
+                QUICK,
+                MAX_QUICK_OUTPUT,
+            )
+            .unwrap_or_default();
         String::from_utf8_lossy(&out).into_owned()
     })
 }

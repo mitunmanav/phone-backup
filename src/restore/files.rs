@@ -512,46 +512,62 @@ pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, Stri
         .map_err(|e| format!("Cannot read {e}"))
 }
 
-/// Files of the latest backup in `root` that have no checksum although the backup keeps them:
-/// a copy cut off by a Stop or a crash never gets one, so it may not be whole. Empty for a
-/// backup from before checksums. Copies from history were moved there whole. Err when the
-/// checksums are there but cannot be read.
-fn not_whole(root: &Path, jobs: &[Job]) -> Result<HashSet<PathBuf>, String> {
-    let Some(sums) = backup_sums(root)? else {
-        return Ok(HashSet::new());
+/// The checksums of the backup `root` as a restore uses them, read once: None for a backup from
+/// before checksums, and whether the file was changed since it was signed (a signed file that
+/// is gone counts as changed too). Err when the file is there but cannot be read: every file
+/// would then look cut off.
+fn restore_sums(root: &Path) -> Result<(Option<BTreeMap<BackupRel, String>>, bool), String> {
+    let file = load_sum_file(root);
+    let changed = file.as_ref().is_ok_and(|f| f.signed == ListCheck::Changed);
+    if !root.at(&BackupRel::fixed(CHECKSUMS)).exists() {
+        return Ok((None, changed));
+    }
+    let file = file.map_err(|e| format!("Cannot read {e}"))?;
+    Ok((Some(file.sums), changed))
+}
+
+/// Files of the latest backup in `root` that have no checksum in `sums` although the backup
+/// keeps them: a copy cut off by a Stop or a crash never gets one, so it may not be whole.
+/// Empty for a backup from before checksums (no `sums`). Copies from history were moved there
+/// whole.
+fn not_whole(
+    root: &Path,
+    sums: Option<&BTreeMap<BackupRel, String>>,
+    jobs: &[Job],
+) -> HashSet<PathBuf> {
+    let Some(sums) = sums else {
+        return HashSet::new();
     };
     let history = root.at(&BackupRel::fixed(HISTORY));
-    Ok(jobs
-        .iter()
+    jobs.iter()
         .map(|j| &j.local)
         .filter(|p| !p.starts_with(&history) && !sums.contains_key(rel(root, p).as_str()))
         .cloned()
-        .collect())
+        .collect()
 }
 
 /// The SHA-256 each plain file of `jobs` is checked against just before it is sent: its line
-/// in the backup's checksums, or for an older copy kept in history, the sum the run that
+/// in the backup's checksums `sums`, or for an older copy kept in history, the sum the run that
 /// replaced it recorded. Sealed files are left out, as opening one checks it. A file with no
-/// sum is not listed and goes as before. Err when the checksums cannot be read.
+/// sum is not listed and goes as before.
 fn expected_sums(
     root: &Path,
+    sums: Option<&BTreeMap<BackupRel, String>>,
     jobs: &[Job],
     version: Option<&AsOf>,
-) -> Result<HashMap<PathBuf, String>, String> {
-    let sums = backup_sums(root)?.unwrap_or_default();
+) -> HashMap<PathBuf, String> {
     let history = root.at(&BackupRel::fixed(HISTORY));
-    Ok(jobs
-        .iter()
+    jobs.iter()
         .filter_map(|j| {
             let listed = if j.local.starts_with(&history) {
                 version?.sum_of(&j.local)
             } else {
-                sums.get(rel(root, &j.local).as_str()).map(String::as_str)
+                sums?.get(rel(root, &j.local).as_str()).map(String::as_str)
             };
             let sum = own_listed_sum(&j.local, listed)?;
             Some((j.local.clone(), sum.to_string()))
         })
-        .collect())
+        .collect()
 }
 
 /// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read.
@@ -845,16 +861,17 @@ fn restore_files_as(
         return Err(JobError::Locked.into());
     }
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
-    let cut = not_whole(backup_root(folder), &jobs)?;
+    let (sums, sums_changed) = restore_sums(backup_root(folder))?;
+    let cut = not_whole(backup_root(folder), sums.as_ref(), &jobs);
     let (left_out, jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
     let mut left_out_said = left_out_lines(&scan, &left_out);
-    if load_sum_file(backup_root(folder)).is_ok_and(|f| f.signed == ListCheck::Changed) {
+    if sums_changed {
         left_out_said.push(SUMS_CHANGED.to_string());
     }
     let want = if pick.check_before_restore && !check {
-        expected_sums(backup_root(folder), &jobs, version)?
+        expected_sums(backup_root(folder), sums.as_ref(), &jobs, version)
     } else {
         HashMap::new()
     };
@@ -2031,7 +2048,8 @@ mod tests {
         )
         .unwrap();
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        let cut = not_whole(dir.path(), &jobs).unwrap();
+        let (sums, _) = restore_sums(dir.path()).unwrap();
+        let cut = not_whole(dir.path(), sums.as_ref(), &jobs);
         assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
     }
 
@@ -2048,7 +2066,8 @@ mod tests {
         .unwrap();
         fs::write(root.join("files/b.jpg"), "abd").unwrap();
         let (jobs, _) = saved_files(root, None).unwrap();
-        let want = expected_sums(root, &jobs, None).unwrap();
+        let (sums, _) = restore_sums(root).unwrap();
+        let want = expected_sums(root, sums.as_ref(), &jobs, None);
 
         let (changed, sent) = changed_since_backup(jobs.iter().collect(), &want);
 
@@ -2092,9 +2111,7 @@ mod tests {
     fn unreadable_checksums_are_an_error_not_every_file_cut_off() {
         let dir = backup(&["files/a.jpg"]);
         fs::write(dir.path().join(CHECKSUMS), [0xff, b'\n']).unwrap();
-        let (jobs, _) = saved_files(dir.path(), None).unwrap();
-
-        let e = not_whole(dir.path(), &jobs).unwrap_err();
+        let e = restore_sums(dir.path()).unwrap_err();
 
         assert!(e.starts_with("Cannot read") && e.contains(CHECKSUMS), "{e}");
     }
@@ -2110,10 +2127,35 @@ mod tests {
     }
 
     #[test]
+    fn checksums_changed_or_gone_since_they_were_signed_are_noted() {
+        use crate::password::{Scope, forget, set_password};
+        let dir = backup(&["files/a.jpg"]);
+        let root = dir.path();
+        set_password(root, "pw", Scope::All).unwrap();
+        let line = |sum: &str| format!("{}  files/a.jpg\n", sum.repeat(64));
+        fs::write(root.join(CHECKSUMS), line("0")).unwrap();
+        crate::backup::sign_sums(root).unwrap();
+
+        let signed = restore_sums(root).unwrap();
+        fs::write(root.join(CHECKSUMS), line("1")).unwrap();
+        let changed = restore_sums(root).unwrap();
+        fs::remove_file(root.join(CHECKSUMS)).unwrap();
+        let gone = restore_sums(root).unwrap();
+        forget(root);
+
+        assert_eq!(signed.0.map(|s| s.len()), Some(1));
+        assert!(!signed.1);
+        assert!(changed.1);
+        assert!(gone.0.is_none() && gone.1);
+    }
+
+    #[test]
     fn a_backup_from_before_checksums_is_trusted() {
         let dir = backup(&["files/a.jpg"]);
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        assert!(not_whole(dir.path(), &jobs).unwrap().is_empty());
+        let (sums, _) = restore_sums(dir.path()).unwrap();
+        assert!(sums.is_none());
+        assert!(not_whole(dir.path(), sums.as_ref(), &jobs).is_empty());
     }
 
     #[test]

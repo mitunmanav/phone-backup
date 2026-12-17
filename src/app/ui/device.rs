@@ -140,6 +140,7 @@ impl App {
             // Only while adb is missing: once found, checking again would show no change.
             if !self.adb_ok && quiet(ui, t, "Check again", true).clicked() {
                 self.adb_ok = phone::adb_installed();
+                self.lookout.look_again();
             }
             if quiet(ui, t, "Connect over Wi-Fi…", !busy)
                 .on_disabled_hover_text("Wait for the job to finish.")

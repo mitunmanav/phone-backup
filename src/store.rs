@@ -1,7 +1,7 @@
 //! Reading and writing files inside a backup, sealed or plain.
 
 use crate::backup::{rel, sha256_bytes};
-use crate::disk::{Staged, fold_case, same_file, write_whole};
+use crate::disk::{self, Staged, fold_case, same_file, write_whole};
 use crate::job::JobError;
 use crate::library::HISTORY;
 use crate::password::{
@@ -429,44 +429,60 @@ pub(crate) fn open_bytes(
     crypt::open_bytes(&LEAVE, key, &place_of(at)?, sealed)
 }
 
-/// A sealed copy of the plain file at `plain`, staged beside `sealed`, ready to commit. Read and
-/// sealed a chunk at a time.
-pub(crate) fn seal_staged(plain: &Path, sealed: &Path, key: &crypt::Key) -> io::Result<Staged> {
-    seal_staged_with(plain, sealed, key, false).map(|(staged, _)| staged)
+/// Flushes to the drive, up to `threads` at once, each pulled copy that takes its place as it is,
+/// given as (pulled copy, its place, the copy if it is still open), and says for each, in order, whether that worked. A copy
+/// whose place is sealed is not flushed, and is Ok: it is sealed into a new copy, which is
+/// flushed as it is committed ([`seal_staged_hashed`]).
+pub(crate) fn flush_unsealed(
+    copies: Vec<(&Path, &Path, Option<fs::File>)>,
+    threads: usize,
+) -> Vec<io::Result<()>> {
+    let sealed: Vec<bool> = copies
+        .iter()
+        .map(|(_, place, _)| is_sealed(place))
+        .collect();
+    // A copy still open from being written here is flushed through that handle; one to be
+    // sealed is closed, as the seal reads it by its path.
+    let plain: Vec<(&Path, Option<fs::File>)> = copies
+        .into_iter()
+        .filter(|(_, place, _)| !is_sealed(place))
+        .map(|(pulled, _, open)| (pulled, open))
+        .collect();
+    let mut flushed = disk::flush_all_open(plain, threads).into_iter();
+    sealed
+        .into_iter()
+        .map(|sealed| match sealed {
+            true => Ok(()),
+            false => flushed
+                .next()
+                .unwrap_or_else(|| Err(io::Error::other("it was not flushed to the drive"))),
+        })
+        .collect()
 }
 
-/// [`seal_staged`], with the SHA-256 of the sealed bytes, made as they are written: what
-/// `checksums.sha256` lists for the copy.
+/// A sealed copy of the plain file at `plain`, staged beside `sealed`, ready to commit, with the
+/// SHA-256 of the sealed bytes, made as they are written: what `checksums.sha256` lists for the
+/// copy. Read and sealed a chunk at a time.
 pub(crate) fn seal_staged_hashed(
     plain: &Path,
     sealed: &Path,
     key: &crypt::Key,
 ) -> io::Result<(Staged, String)> {
-    let (staged, sum) = seal_staged_with(plain, sealed, key, true)?;
-    Ok((
-        staged,
-        sum.ok_or_else(|| io::Error::other("no sum was made"))?,
-    ))
-}
-
-fn seal_staged_with(
-    plain: &Path,
-    sealed: &Path,
-    key: &crypt::Key,
-    hash: bool,
-) -> io::Result<(Staged, Option<String>)> {
     let mut staged = Staged::new(sealed)?;
     let sum = {
         let file = staged.file()?;
         let mut r = BufReader::new(fs::File::open(plain)?);
-        let mut w = Tee::new(BufWriter::new(&mut *file), hash);
+        let mut w = Tee::new(BufWriter::new(&mut *file), true);
         crypt::seal(&LEAVE, key, &place_of(sealed)?, &mut r, &mut w)?;
         w.flush()?;
         let Tee { inner, hash } = w;
         inner.into_inner().map_err(|e| e.into_error())?;
         hash.map(hex_sum)
     };
-    Ok((staged, sum))
+    Ok((
+        staged,
+        sum.ok_or_else(|| io::Error::other("no sum was made"))?,
+    ))
 }
 
 /// The place in backup `root` that a file sealed at `path` is bound to: its path there,
@@ -563,13 +579,13 @@ fn sealed_sha256(path: &Path, home: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// A reader or writer that hashes the bytes going through it, when asked to.
-struct Tee<T> {
+pub(crate) struct Tee<T> {
     inner: T,
     hash: Option<sha2::Sha256>,
 }
 
 impl<T> Tee<T> {
-    fn new(inner: T, hash: bool) -> Self {
+    pub(crate) fn new(inner: T, hash: bool) -> Self {
         Tee {
             inner,
             hash: hash.then(sha2::Digest::new),
@@ -577,6 +593,10 @@ impl<T> Tee<T> {
     }
     fn sum(self) -> Option<String> {
         self.hash.map(hex_sum)
+    }
+    /// What it wrote to, and the SHA-256 of what went through it when it hashes.
+    pub(crate) fn finish(self) -> (T, Option<String>) {
+        (self.inner, self.hash.map(hex_sum))
     }
 }
 
@@ -886,6 +906,25 @@ mod tests {
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
     use std::time::UNIX_EPOCH;
+
+    /// Only a copy that takes its place as it is gets flushed: a missing one then fails. One
+    /// to be sealed is left to its seal, so a missing one is not even looked at.
+    #[test]
+    fn only_copies_that_take_their_place_as_they_are_are_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (here, gone) = (dir.path().join("here"), dir.path().join("gone"));
+        fs::write(&here, "x").unwrap();
+        let place = |name: &str| dir.path().join(name);
+        let (a, b, c) = (place("a.jpg"), place("b.jpg.pbenc"), place("c.jpg"));
+
+        let done = flush_unsealed(
+            vec![(&here, &a, None), (&gone, &b, None), (&gone, &c, None)],
+            4,
+        );
+
+        let ok: Vec<bool> = done.iter().map(Result::is_ok).collect();
+        assert_eq!(ok, [true, true, false]);
+    }
 
     #[cfg(unix)]
     #[test]

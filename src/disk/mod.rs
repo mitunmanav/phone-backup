@@ -21,21 +21,19 @@ pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
 #[cfg(test)]
 pub(crate) use staging::{
-    After, Killable, Step as WriteStep, cut_here, cut_off, fail_at as fail_writes_at,
+    After, Killable, Step as WriteStep, count_walk, cut_here, cut_off, fail_at as fail_writes_at,
+    opened_under, walks,
 };
 pub use staging::{
-    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, delete, is_staging,
-    remove_stale_staging, rename_patiently, reserve, staging_path, stale_staging_note,
-    write_streamed, write_whole,
+    PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, create_copy, delete, flush_all,
+    flush_all_open, is_staging, remove_if_stale, remove_stale_staging, rename_patiently, reserve,
+    staging_path, stale_staging_note, write_in_unfinished, write_streamed, write_whole,
 };
 pub use walk::{Found, Walk, walk};
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Component, Path};
 
 /// Gives the file at `from` a second name `to` (a hard link), never over a file already
 /// named `to`. Fails on a drive without hard links (exFAT, FAT32); callers fall back to a copy.
@@ -110,6 +108,144 @@ pub fn is_fat(_: &Path) -> bool {
     false
 }
 
+/// How many files to flush at once ([`flush_all`]) on the drive holding `path`. A drive inside
+/// the computer with no seek penalty, an NVMe or SATA SSD, flushes several at once in a
+/// fraction of the time one by one takes (`cargo speed`, `psync`). Anything else gets one at a
+/// time, as before: a hard drive, a USB drive or memory card, or a drive that does not say what
+/// it is. Several at once were not measured on those.
+pub fn flush_threads(path: &Path) -> usize {
+    if internal_ssd(path) { SSD_FLUSHES } else { 1 }
+}
+
+/// How many files to read at once on the drive holding `path`, as Verify reads a backup. An
+/// internal SSD reads small files faster on more threads (`cargo speed`, `floor` and `verify`);
+/// anything else gets four, as before: a spinning drive slows down when many files are read
+/// at once.
+pub fn read_threads(path: &Path) -> usize {
+    if internal_ssd(path) {
+        std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, SSD_READS))
+    } else {
+        4
+    }
+}
+
+/// The most files read at once on an internal SSD.
+const SSD_READS: usize = 16;
+
+/// Files flushed at once on an internal SSD, chosen from `psync` timings on NVMe.
+const SSD_FLUSHES: usize = 16;
+
+/// True when the drive holding `path` (or the nearest folder of it that exists) says it is inside
+/// the computer, on NVMe, SATA, SAS or RAID, not removable, and has no seek penalty.
+#[cfg(windows)]
+fn internal_ssd(path: &Path) -> bool {
+    use std::mem::offset_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetVolumePathNameW,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageDeviceProperty,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    let Some(at) = path.ancestors().find(|p| p.exists()) else {
+        return false;
+    };
+    let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `volume` is as long as the length given with it.
+    let found =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if found == 0 {
+        return false;
+    }
+    let end = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+    let volume = String::from_utf16_lossy(volume.get(..end).unwrap_or_default());
+    // Only a drive letter names its device simply, as `\\.\C:`; a folder a drive is mounted on
+    // does not, and counts as a drive that does not say.
+    let Some(letter) = volume
+        .strip_suffix('\\')
+        .filter(|v| v.len() == 2 && v.ends_with(':'))
+    else {
+        return false;
+    };
+    // Asking a drive what it is needs no access to its data, nor an administrator.
+    let Ok(device) = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\{letter}"))
+    else {
+        return false;
+    };
+    let said = || -> Option<bool> {
+        let seek = storage_property(&device, StorageDeviceSeekPenaltyProperty)?;
+        let penalty = *seek.get(offset_of!(
+            DEVICE_SEEK_PENALTY_DESCRIPTOR,
+            IncursSeekPenalty
+        ))?;
+        let about = storage_property(&device, StorageDeviceProperty)?;
+        let removable = *about.get(offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia))?;
+        let bus = offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        let bus = i32::from_ne_bytes(about.get(bus..bus + 4)?.try_into().ok()?);
+        Some(
+            penalty == 0
+                && removable == 0
+                && [BusTypeNvme, BusTypeSata, BusTypeSas, BusTypeRAID].contains(&bus),
+        )
+    };
+    said().unwrap_or(false)
+}
+
+/// What the drive `device` answers to a standard query for its property `id`, as bytes: the
+/// descriptor Windows documents for it. None when it does not answer.
+#[cfg(windows)]
+fn storage_property(
+    device: &fs::File,
+    id: windows_sys::Win32::System::Ioctl::STORAGE_PROPERTY_ID,
+) -> Option<Vec<u8>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: id,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // Room for the descriptor and the text that may follow it.
+    let mut out = vec![0u8; 1024];
+    let mut returned = 0u32;
+    // SAFETY: the handle is open; `query`, `out` and `returned` outlive the call, and each
+    // buffer's length is given with it. The call is not overlapped.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    out.truncate(returned as usize);
+    Some(out)
+}
+
+/// Other systems are only used for tests and development: one at a time, as a drive that does
+/// not say.
+#[cfg(not(windows))]
+fn internal_ssd(_: &Path) -> bool {
+    false
+}
+
 /// Room a backup leaves free on the computer's drive, so Windows itself is not left with a full
 /// disk.
 pub const SPARE: u64 = 200_000_000;
@@ -151,11 +287,16 @@ pub fn safe_name(name: &str) -> String {
 /// dot.
 pub fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    // No device name is longer than 7 letters, and capitals are never fewer letters: most names
+    // are told apart here, without a copy in capitals.
+    if stem.chars().count() > 7 {
+        return false;
+    }
     let stem = stem.to_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {
             let mut c = n.chars();
-            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
+            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "Â¹Â²Â³".contains(d))
         })
     };
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
@@ -220,95 +361,167 @@ pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
     if no_link_below(root, path) {
         Ok(())
     } else {
-        Err("a link or junction is in its way in the backup folder, so it was not copied".into())
+        Err(LINK_IN_THE_WAY.into())
     }
+}
+
+/// What [`no_link_to_write`] says of a copy with a link in its way.
+pub const LINK_IN_THE_WAY: &str =
+    "a link or junction is in its way in the backup folder, so it was not copied";
+
+/// True when `path` lies inside `root` and climbs out nowhere on the way: the part of
+/// [`no_link_below`] that looks at the path's words, not at the drive.
+pub fn plainly_below(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|below| {
+        below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    })
 }
 
 /// Opens `path`, a file below `root`, to read, refusing a link or junction on the way. The
 /// file is opened without following a link, and the folders are looked at again once it is
 /// open, so a link swapped in after the first look is refused too.
 pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
-    Inside::new(root).open(path)
+    let refused = || io::Error::other("a link or junction is on its way");
+    if !no_link_below(root, path) {
+        return Err(refused());
+    }
+    let file = open_no_follow(path)?;
+    if !no_link_below(root, path) {
+        return Err(refused());
+    }
+    Ok(file)
 }
-
-/// [`open_inside`] for many files of one backup, such as every file one Verify reads. Before a
-/// file is opened, a folder already found to be no link is not looked at again; the file itself
-/// still is. Once a file is open, every part of its path is looked at again, as in
-/// [`open_inside`], so a folder swapped for a link meanwhile is still refused. Safe to use from
-/// several threads at once.
+/// Opens many files below one `root` to read, refusing a link or junction on the way, as
+/// [`open_inside`] does, at a fraction of its cost (`cargo speed`, `verify`). Each folder on the
+/// way is looked at once, not twice for every file in it. Once a file is open, the path Windows
+/// reached it by is compared with the one asked for, under the path it gives for `root`: a link
+/// swapped in after its folder was looked at leads elsewhere, so it is refused too. A file whose
+/// path does not compare, or whose folders were not all link-free, is looked at the slow way,
+/// as `open_inside` looks.
 pub struct Inside<'a> {
     root: &'a Path,
-    /// Folders below `root` found to be no link.
-    clear: Mutex<HashSet<PathBuf>>,
-    /// How many parts were looked at before opening, for the tests.
-    looked: AtomicUsize,
+    /// The path Windows gives for `root` itself, links followed, in lower case; None when it
+    /// gave none, and every file is then looked at the slow way.
+    real_root: Option<String>,
+    /// Folders below `root` already looked at, and whether each is free of links.
+    folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
 }
 
 impl<'a> Inside<'a> {
-    pub fn new(root: &'a Path) -> Self {
+    pub fn new(root: &'a Path) -> Inside<'a> {
         Inside {
             root,
-            clear: Mutex::new(HashSet::new()),
-            looked: AtomicUsize::new(0),
+            real_root: open_folder(root)
+                .and_then(|dir| real_path(&dir))
+                .map(|p| p.to_lowercase()),
+            folders: Default::default(),
         }
     }
 
-    /// Opens `path`, a file below the backup, to read; see [`open_inside`].
+    /// Opens `path`, a file below the root, to read: Err when a link or junction is on its way.
     pub fn open(&self, path: &Path) -> io::Result<fs::File> {
-        let refused = || io::Error::other("a link or junction is on its way");
-        if !self.no_link_before(path) {
-            return Err(refused());
+        let Ok(below) = path.strip_prefix(self.root) else {
+            return open_inside(self.root, path);
+        };
+        let plain = below
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+        if !plain || !path.parent().is_some_and(|dir| self.folder_free(dir)) {
+            return open_inside(self.root, path);
         }
         let file = open_no_follow(path)?;
-        if !no_link_below(self.root, path) {
-            // Something was swapped for a link: no folder is taken as clear any more.
-            if let Ok(mut clear) = self.clear.lock() {
-                clear.clear();
-            }
-            return Err(refused());
+        let reached = self.real_root.as_ref().zip(real_path(&file));
+        match reached {
+            Some((root, real)) if real.to_lowercase() == below_root(root, below) => Ok(file),
+            // Elsewhere, or not known where: the folders are looked at again, as by open_inside.
+            _ if no_link_below(self.root, path) => Ok(file),
+            _ => Err(io::Error::other("a link or junction is on its way")),
         }
-        Ok(file)
     }
 
-    /// [`no_link_below`], with the folders already found clear left out.
-    fn no_link_before(&self, path: &Path) -> bool {
-        let Ok(below) = path.strip_prefix(self.root) else {
-            return false;
-        };
-        if !below
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return false;
-        }
-        let mut parts = path.ancestors().take_while(|p| *p != self.root);
-        if parts.next().is_some_and(|file| self.is_link(file)) {
-            return false;
-        }
-        let fresh: Vec<&Path> = match self.clear.lock() {
-            // Every folder above a clear one was found clear with it.
-            Ok(clear) => parts.take_while(|dir| !clear.contains(*dir)).collect(),
-            Err(_) => parts.collect(),
-        };
-        if fresh.iter().any(|dir| self.is_link(dir)) {
-            return false;
-        }
-        if let Ok(mut clear) = self.clear.lock() {
-            clear.extend(fresh.into_iter().map(Path::to_path_buf));
-        }
-        true
+    /// True when no folder from the root down to `dir` is a link, looking at each only once.
+    fn folder_free(&self, dir: &Path) -> bool {
+        dir.ancestors().take_while(|p| *p != self.root).all(|p| {
+            let known = self
+                .folders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(p)
+                .copied();
+            known.unwrap_or_else(|| {
+                let free = !is_link(p);
+                self.folders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(p.to_path_buf(), free);
+                free
+            })
+        })
     }
+}
 
-    fn is_link(&self, path: &Path) -> bool {
-        self.looked.fetch_add(1, Ordering::Relaxed);
-        is_link(path)
+/// `below` under `root`, a path [`real_path`] gave in lower case, as `real_path` would give it.
+fn below_root(root: &str, below: &Path) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut out = root.trim_end_matches(sep).to_string();
+    for part in below.components() {
+        out.push(sep);
+        out.push_str(&part.as_os_str().to_string_lossy().to_lowercase());
     }
+    out
+}
 
-    /// How many parts of paths were looked at before opening.
-    #[cfg(test)]
-    fn looked(&self) -> usize {
-        self.looked.load(Ordering::Relaxed)
+/// The path Windows reached the open file or folder `file` by, every link on the way followed:
+/// the same file through a junction gives the junction's target. None when it does not say.
+#[cfg(windows)]
+fn real_path(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle is open while `file` is borrowed, and `buf` is as long as said.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_OPENED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n < buf.len() => return String::from_utf16(buf.get(..n)?).ok(),
+            // Too short: n is the length needed, with its ending zero.
+            n => buf.resize(n, 0),
+        }
     }
+}
+
+/// The folder `path` opened just to ask about it, links followed. None when it cannot be.
+#[cfg(windows)]
+fn open_folder(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn open_folder(path: &Path) -> Option<fs::File> {
+    fs::File::open(path).ok()
+}
+
+/// Elsewhere, where only tests run, the folders are always looked at again.
+#[cfg(not(windows))]
+fn real_path(_: &fs::File) -> Option<String> {
+    None
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one.
@@ -690,8 +903,8 @@ mod tests {
             ("nul.txt", "_nul.txt"),
             ("COM1", "_COM1"),
             ("lpt9.log", "_lpt9.log"),
-            ("COM¹", "_COM¹"),
-            ("LPT³.txt", "_LPT³.txt"),
+            ("COMÂ¹", "_COMÂ¹"),
+            ("LPTÂ³.txt", "_LPTÂ³.txt"),
             ("CONIN$", "_CONIN$"),
             ("conout$.txt", "_conout$.txt"),
             ("CON .txt", "_CON .txt"),
@@ -712,8 +925,8 @@ mod tests {
         let safe = safe_name(&long);
         assert_eq!(safe, format!("{}.jpg", "a".repeat(236)));
         // Windows counts UTF-16 units: an emoji is two.
-        let emoji = safe_name(&format!("{}.mp4", "😀".repeat(200)));
-        assert!(emoji.ends_with("😀.mp4"));
+        let emoji = safe_name(&format!("{}.mp4", "ðŸ˜€".repeat(200)));
+        assert!(emoji.ends_with("ðŸ˜€.mp4"));
         assert_eq!(emoji.encode_utf16().count(), 240);
         // No real extension: the name is just cut.
         assert_eq!(safe_name(&"b".repeat(300)), "b".repeat(240));
@@ -882,24 +1095,50 @@ mod tests {
         assert!(open_no_follow(&files.join("b.txt")).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn each_folder_is_looked_at_once_before_its_files_are_opened() {
-        let dir = tempfile::tempdir().unwrap();
-        let files: Vec<PathBuf> = (0..100)
-            .map(|i| dir.path().join(format!("files/{}/{i}.jpg", i % 2)))
-            .collect();
-        for f in &files {
-            fs::create_dir_all(f.parent().unwrap()).unwrap();
-            fs::write(f, "x").unwrap();
-        }
+    fn inside_reads_files_but_never_through_a_junction_even_one_swapped_in_later() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("a.txt"), "abc").unwrap();
+        fs::write(outside.path().join("a.txt"), "not the backup's").unwrap();
         let inside = Inside::new(dir.path());
 
-        for f in &files {
-            inside.open(f).unwrap();
-        }
+        let mut text = String::new();
+        inside
+            .open(&files.join("a.txt"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc");
+        assert!(inside.open(&files.join("b.txt")).is_err());
+        // The folder was looked at above; now it becomes a junction to elsewhere.
+        fs::remove_dir_all(&files).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&files)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
 
-        // Each file, then `files`, `files/0` and `files/1` once.
-        assert_eq!(inside.looked(), 100 + 3);
+        assert!(inside.open(&files.join("a.txt")).is_err());
+        assert!(Inside::new(dir.path()).open(&files.join("a.txt")).is_err());
+    }
+
+    #[test]
+    fn inside_reads_a_backup_kept_through_a_link_and_names_in_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("Photo.JPG"), "abc").unwrap();
+        let inside = Inside::new(dir.path());
+
+        assert!(inside.open(&files.join("Photo.JPG")).is_ok());
+        // Found the slow way where the name's case differs on a drive that ignores case.
+        let other = inside.open(&dir.path().join("FILES").join("photo.jpg"));
+        assert_eq!(other.is_ok(), cfg!(windows));
     }
 
     #[test]
@@ -916,13 +1155,10 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         link_folder(outside.path(), &folder);
 
-        // The folder was found clear before, so it is not looked at again before opening; the
-        // look after opening refuses it.
+        // The folder was found free of links before; the file reached through it now is not
+        // the one asked for, so it is refused, and so is the next.
         assert!(inside.open(&folder.join("a.jpg")).is_err());
-        // Then no folder is taken as clear: the next file is refused before it is opened.
-        let looked = inside.looked();
         assert!(inside.open(&folder.join("b.jpg")).is_err());
-        assert_eq!(inside.looked(), looked + 2);
     }
 
     #[test]
@@ -941,6 +1177,17 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    /// The drive of a path that does not exist, or that no drive letter names, gets one flush
+    /// at a time; any real drive gets one of the two counts.
+    #[test]
+    fn a_drive_that_does_not_say_gets_one_flush_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_eq!(flush_threads(Path::new("")), 1);
+        assert!([1, SSD_FLUSHES].contains(&flush_threads(dir.path())));
+        assert!([1, SSD_FLUSHES].contains(&flush_threads(&dir.path().join("not/made"))));
     }
 
     #[test]
@@ -997,7 +1244,7 @@ mod tests {
             let took = started.elapsed();
 
             println!(
-                "links: no_link_below {:.1} µs per call ({calls} calls)",
+                "links: no_link_below {:.1} Âµs per call ({calls} calls)",
                 took.as_secs_f64() * 1e6 / f64::from(calls)
             );
         }

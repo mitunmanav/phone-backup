@@ -3,6 +3,7 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
+use super::record::{Record, RecordOut, Want, parse_record, read_log_line};
 use crate::backup::{backup_rel, load_sums, rel, sha256};
 use crate::disk::{
     BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
@@ -27,9 +28,9 @@ pub(crate) fn record_name(name: &str) -> String {
     format!("{HISTORY}/{name}/{RUN}")
 }
 
-/// Beside `run.json` while a run goes on: one line per copy kept and per file added, each on
-/// the drive before the backup goes on, so a kill or a power cut between two saves of
-/// `run.json` loses none. Removed once `run.json` holds it all.
+/// The run's journal while it goes on: its place and start, then one line per copy kept and per
+/// file added, each on the drive before the backup goes on, so a kill or a power cut loses none.
+/// `run.json` is written once, when the run ends, and the log is removed once it holds it all.
 const LOG: &str = "run.log";
 
 /// The `run.json` that could not be read, kept as it was before its run's record is written
@@ -113,79 +114,67 @@ impl Run {
     }
 
     fn to_json(&self) -> String {
-        let replaced: Vec<_> = self
-            .replaced
-            .iter()
-            .map(
-                |r| serde_json::json!({ "path": r.path.as_str(), "size": r.size, "sha256": r.sum }),
-            )
-            .collect();
-        let added: Vec<_> = self
-            .added
-            .iter()
-            .map(|(p, s)| serde_json::json!({ "path": p.as_str(), "size": s }))
-            .collect();
-        let v = serde_json::json!({
-            "version": 1,
-            "started": self.when,
-            "seq": self.seq,
-            "how": self.how,
-            "finished": self.finished,
-            "phone_times": self.phone_times,
-            "added": added,
-            "replaced": replaced,
-            "gone": self.gone.iter().map(BackupRel::as_str).collect::<Vec<_>>(),
-        });
-        serde_json::to_string_pretty(&v).unwrap_or_default()
+        let out = RecordOut {
+            started: self.when,
+            seq: self.seq,
+            how: &self.how,
+            finished: self.finished,
+            phone_times: self.phone_times,
+            added: &self.added,
+            replaced: &self.replaced,
+            gone: &self.gone,
+        };
+        serde_json::to_string_pretty(&out).unwrap_or_default()
     }
 
-    /// Reads a run's record. An entry whose path is missing or would lead outside the backup
-    /// is left out and counted in `bad_paths`, so nothing reads or hashes a file elsewhere.
+    /// Reads a run's whole record from its text.
+    #[cfg(any(test, feature = "fuzzing"))]
     fn from_json(name: &str, text: &str) -> Option<Run> {
-        let v: serde_json::Value = serde_json::from_str(text).ok()?;
-        if !v.is_object() {
-            return None;
-        }
-        let bad = Cell::new(0);
-        let safe = |p: Option<&str>| match p.and_then(BackupRel::new) {
+        Some(Run::from_record(name, parse_record(text, Want::All)?))
+    }
+
+    /// The run a record read as `r` holds. An entry whose path is missing or would lead outside
+    /// the backup is left out and counted in `bad_paths`, so nothing reads or hashes a file
+    /// elsewhere.
+    fn from_record(name: &str, r: Record) -> Run {
+        let mut bad = 0;
+        let mut safe = |p: Option<String>| match p.and_then(BackupRel::from_string) {
             Some(p) => Some(p),
             None => {
-                bad.set(bad.get() + 1);
+                bad += 1;
                 None
             }
         };
-        let path = |e: &serde_json::Value| safe(e["path"].as_str());
-        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
-        let mut run = Run {
-            name: name.to_string(),
-            when: v["started"].as_i64().unwrap_or(0),
-            seq: v["seq"].as_u64().unwrap_or(0),
-            how: v["how"].as_str().unwrap_or_default().to_string(),
-            finished: v["finished"].as_bool().unwrap_or(false),
-            phone_times: v["phone_times"].as_bool().unwrap_or(false),
-            added: list("added")
-                .iter()
-                .filter_map(|e| Some((path(e)?, e["size"].as_u64().unwrap_or(0))))
-                .collect(),
-            replaced: list("replaced")
-                .iter()
-                .filter_map(|e| {
-                    Some(Replaced {
-                        path: path(e)?,
-                        size: e["size"].as_u64().unwrap_or(0),
-                        sum: e["sha256"].as_str().map(str::to_string),
-                    })
+        let added = r
+            .added
+            .into_iter()
+            .filter_map(|e| Some((safe(e.path)?, e.size.unwrap_or(0))))
+            .collect();
+        let replaced = r
+            .replaced
+            .into_iter()
+            .filter_map(|e| {
+                Some(Replaced {
+                    path: safe(e.path)?,
+                    size: e.size.unwrap_or(0),
+                    sum: e.sum,
                 })
-                .collect(),
-            gone: list("gone")
-                .iter()
-                .filter_map(|e| safe(e.as_str()))
-                .collect(),
-            bad_paths: 0,
+            })
+            .collect();
+        let gone = r.gone.into_iter().filter_map(|e| safe(e.str())).collect();
+        Run {
+            name: name.to_string(),
+            when: r.started.unwrap_or(0),
+            seq: r.seq.unwrap_or(0),
+            how: r.how.unwrap_or_default(),
+            finished: r.finished.unwrap_or(false),
+            phone_times: r.phone_times.unwrap_or(false),
+            added,
+            replaced,
+            gone,
+            bad_paths: bad,
             damaged: false,
-        };
-        run.bad_paths = bad.get();
-        Some(run)
+        }
     }
 }
 
@@ -204,6 +193,13 @@ pub fn fuzz_run(text: &str) {
 /// missing (the app was closed mid-run) counts every file in it as replaced.
 pub fn runs(root: &Path) -> Vec<Run> {
     runs_read(root, read_run)
+}
+
+/// True when `root` still keeps the run `name`: [`runs`] would list it. Only its folder is
+/// looked at, so nothing is read or walked.
+pub fn keeps_run(root: &Path, name: &str) -> bool {
+    // As `runs_read`: a real folder, never a link to one.
+    run_dir(root, name).is_some_and(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
 }
 
 /// [`runs`] from their records alone (`run.json` and `run.log`): a copy in a run's folder that
@@ -309,6 +305,23 @@ fn read_run(name: String, dir: &Path) -> Run {
 
 /// One run from its records alone: `run.json`, with what its `run.log` adds.
 fn read_record(name: String, dir: &Path) -> Run {
+    read_record_of(name, dir, Want::All)
+}
+
+/// One run's place, from its records alone, as [`read_record`] finds it; nothing else of the
+/// run is kept.
+fn read_seq(name: String, dir: &Path) -> Run {
+    read_record_of(name, dir, Want::Seq)
+}
+
+/// The files one run found gone from the phone, from its record, as [`read_record`] finds
+/// them; nothing else of the run is kept.
+fn read_gone(name: String, dir: &Path) -> Run {
+    read_record_of(name, dir, Want::Gone)
+}
+
+/// [`read_record`], keeping only what `want` names.
+fn read_record_of(name: String, dir: &Path, want: Want) -> Run {
     let rebuilt = |damaged| Run {
         when: fs::metadata(dir)
             .and_then(|m| m.modified())
@@ -322,11 +335,18 @@ fn read_record(name: String, dir: &Path) -> Run {
     // Only a run that never saved its record is rebuilt quietly; one whose record is there but
     // does not read is marked, so it is never written over unseen.
     let mut run = match fs::read_to_string(dir.at(&BackupRel::fixed(RUN))) {
-        Ok(text) => Run::from_json(&name, &text).unwrap_or_else(|| rebuilt(true)),
+        Ok(text) => parse_record(&text, want)
+            .map(|r| Run::from_record(&name, r))
+            .unwrap_or_else(|| rebuilt(true)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => rebuilt(false),
         Err(_) => rebuilt(true),
     };
-    add_logged(&mut run, dir);
+    match want {
+        Want::All => add_logged(&mut run, dir),
+        Want::Seq => seq_logged(&mut run, dir),
+        // A run's log lists no file gone from the phone.
+        Want::Gone => {}
+    }
     run
 }
 
@@ -339,34 +359,60 @@ fn add_logged(run: &mut Run, dir: &Path) {
     let mut added: HashSet<BackupRel> = run.added.iter().map(|(p, _)| p.clone()).collect();
     let mut replaced: HashSet<BackupRel> = run.replaced.iter().map(|r| r.path.clone()).collect();
     // A line cut short by a power cut does not read, and is left out.
-    for v in text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-    {
+    for l in text.lines().filter_map(read_log_line) {
         // A run with no record of its own takes its place and start from its log.
         if run.seq == 0
-            && let Some(seq) = v["seq"].as_u64()
+            && let Some(seq) = l.seq.u64()
         {
             run.seq = seq;
-            run.when = v["when"].as_i64().unwrap_or(run.when);
+            run.when = l.when.i64().unwrap_or(run.when);
+            // Logs of versions before 2.1.1 do not say it.
+            if let Some(how) = l.how.str() {
+                run.how = how;
+            }
             continue;
         }
-        let path = |e: &serde_json::Value| e["path"].as_str().and_then(BackupRel::new);
-        if let Some(path) = path(&v["added"]) {
+        if let Some(path) = l.added.path.as_deref().and_then(BackupRel::new) {
             if added.insert(path.clone()) {
-                run.added
-                    .push((path, v["added"]["size"].as_u64().unwrap_or(0)));
+                run.added.push((path, l.added.size.unwrap_or(0)));
             }
-        } else if let Some(path) = path(&v["replaced"])
+        } else if let Some(path) = l.replaced.path.as_deref().and_then(BackupRel::new)
             && fs::symlink_metadata(dir.at(&path)).is_ok()
             && replaced.insert(path.clone())
         {
-            let e = &v["replaced"];
             run.replaced.push(Replaced {
                 path,
-                size: e["size"].as_u64().unwrap_or(0),
-                sum: e["sha256"].as_str().map(str::to_string),
+                size: l.replaced.size.unwrap_or(0),
+                sum: l.replaced.sum,
             });
+        }
+    }
+}
+
+/// [`add_logged`] for the run's place alone: the log's lines are read only until it is found.
+/// The place leads the log, so this is most often its first line.
+fn seq_logged(run: &mut Run, dir: &Path) {
+    use std::io::BufRead as _;
+    if run.seq != 0 {
+        return;
+    }
+    let Ok(log) = fs::File::open(dir.at(&BackupRel::fixed(LOG))) else {
+        return;
+    };
+    // A line that is not text is passed over: a run numbered here is numbered at least as high
+    // as `add_logged` finds it, so a new run still follows it.
+    for line in std::io::BufReader::new(log).split(b'\n') {
+        let Ok(line) = line else { return };
+        let Some(seq) = std::str::from_utf8(&line)
+            .ok()
+            .and_then(|l| read_log_line(l.trim_end_matches('\r')))
+            .and_then(|l| l.seq.u64())
+        else {
+            continue;
+        };
+        run.seq = seq;
+        if seq != 0 {
+            return;
         }
     }
 }
@@ -618,8 +664,8 @@ pub fn rename_in_runs(
     Ok(())
 }
 
-/// How often a run's whole record is saved while it goes on. Between saves, each change is in
-/// the run's log.
+/// How often a run's whole record is saved while it goes on, once its log could not be written.
+/// While the log can be, each change is in the log and the record is saved only at the end.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// The details of the file at `path`, or None when there is no file there. Any other error is
@@ -634,9 +680,10 @@ fn existing(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
 }
 
 /// Records one run while it happens. Each copy kept and each file added goes into the run's
-/// log on the drive as it happens; `run.json` is saved soon after the first change, then at
-/// most every [`SAVE_EVERY`], and once more when the run ends, so a stopped, failed, crashed or
-/// powered-off run still lists the copies it moved aside and the files it added.
+/// log on the drive as it happens, and `run.json` is saved once, when the run ends, so a
+/// stopped, failed, crashed or powered-off run still lists the copies it moved aside and the
+/// files it added. Only when the log cannot be written is `run.json` saved while the run goes
+/// on: soon after the change the log missed, then at most every [`SAVE_EVERY`].
 pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
@@ -649,6 +696,8 @@ pub struct Recorder {
     saved: Cell<Option<Instant>>,
     /// The run's log, once open.
     log: RefCell<Option<fs::File>>,
+    /// A line could not be written to the log: from then on `run.json` is saved as the run goes.
+    log_failed: Cell<bool>,
     /// Why the record could not be saved, the first time it could not.
     failed: RefCell<Option<String>>,
     /// The last save is done.
@@ -656,6 +705,9 @@ pub struct Recorder {
     /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
     /// (true for a kept copy, false for a new file; its path inside the backup).
     logged: RefCell<HashSet<(bool, BackupRel)>>,
+    /// The paths of `run.replaced`, kept beside it so asking whether this run kept a copy of a
+    /// file does not search the whole list.
+    kept: RefCell<HashSet<BackupRel>>,
     /// Files this run moved out of the latest folder, and did not put back.
     removed: RefCell<HashSet<BackupRel>>,
 }
@@ -682,7 +734,7 @@ impl Recorder {
 
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
         // A damaged record can hold the largest number there is: one more would not fit.
-        let seq = read_runs_by(root, read_record)?
+        let seq = read_runs_by(root, read_seq)?
             .iter()
             .map(|r| r.seq)
             .max()
@@ -715,9 +767,11 @@ impl Recorder {
             }),
             saved: Cell::new(None),
             log: RefCell::new(None),
+            log_failed: Cell::new(false),
             failed: RefCell::new(None),
             ended: Cell::new(false),
             logged: RefCell::new(HashSet::new()),
+            kept: RefCell::new(HashSet::new()),
             removed: RefCell::new(HashSet::new()),
         })
     }
@@ -793,7 +847,7 @@ impl Recorder {
         let Some(key) = backup_rel(&self.root, path) else {
             return Ok(());
         };
-        if !self.run.borrow().replaced.iter().any(|r| r.path == key) {
+        if !self.kept.borrow().contains(&key) {
             return Ok(());
         }
         // The copy kept by `keep_old` can be a second name of the very file still at `path`;
@@ -802,10 +856,14 @@ impl Recorder {
         let _ = delete(path);
         rename_patiently(&self.dir.at(&key), path)?;
         self.removed.borrow_mut().remove(&key);
+        self.kept.borrow_mut().remove(&key);
         let mut run = self.run.borrow_mut();
         run.replaced.retain(|r| r.path != key);
-        // Saved now, so a record saved earlier never names a copy that is no longer there.
-        if let Err(e) = self.save(&run) {
+        // Saved now, so a record saved earlier never names a copy that is no longer there. The
+        // log needs nothing: it lists only copies still in the run's folder.
+        if self.saved.get().is_some()
+            && let Err(e) = self.save(&run)
+        {
             self.failed_with(&e);
         }
         Ok(())
@@ -854,8 +912,7 @@ impl Recorder {
 
     /// True when this run already keeps a copy of the file at `path` in history.
     fn keeps(&self, path: &Path) -> bool {
-        backup_rel(&self.root, path)
-            .is_some_and(|key| self.run.borrow().replaced.iter().any(|r| r.path == key))
+        backup_rel(&self.root, path).is_some_and(|key| self.kept.borrow().contains(&key))
     }
 
     /// The copy at `path` as this run keeps it, its place in this run's history and its
@@ -896,6 +953,7 @@ impl Recorder {
     }
 
     fn note_replaced(&self, kept: Replaced) {
+        self.kept.borrow_mut().insert(kept.path.clone());
         self.run.borrow_mut().replaced.push(kept);
         self.save_soon();
     }
@@ -976,7 +1034,7 @@ impl Recorder {
     /// Notes files the phone no longer has (paths inside the backup). Ones an earlier run
     /// already noted are left out, so each run lists only what went since.
     pub(crate) fn gone(&self, mut paths: Vec<BackupRel>) {
-        let before: HashSet<BackupRel> = run_records(&self.root)
+        let before: HashSet<BackupRel> = runs_read(&self.root, read_gone)
             .into_iter()
             .flat_map(|r| r.gone)
             .collect();
@@ -1025,7 +1083,7 @@ impl Recorder {
                     0,
                     &format!(
                         "{}\n",
-                        serde_json::json!({"seq": run.seq, "when": run.when})
+                        serde_json::json!({"seq": run.seq, "when": run.when, "how": run.how})
                     ),
                 );
             }
@@ -1035,14 +1093,19 @@ impl Recorder {
         match written {
             Ok(()) => true,
             Err(e) => {
+                self.log_failed.set(true);
                 self.failed_with(&e);
                 false
             }
         }
     }
 
-    /// Saves `run.json` when it was never saved, or not for [`SAVE_EVERY`].
+    /// Once the log could not be written: saves `run.json` when it was never saved, or not for
+    /// [`SAVE_EVERY`]. While the log works, it holds every change and nothing is saved here.
     fn save_soon(&self) {
+        if !self.log_failed.get() {
+            return;
+        }
         let due = self.saved.get().is_none_or(|t| t.elapsed() >= SAVE_EVERY);
         if due {
             if let Err(e) = self.save(&self.run.borrow()) {
@@ -1812,7 +1875,10 @@ mod tests {
         rec.added(&new, 3);
         // The run's place first, then one line for each file.
         assert_eq!(before.lines().count(), 3);
-        assert!(before.starts_with("{\"seq\":2,"), "{before}");
+        assert!(
+            before.starts_with("{\"how\":\"test\",\"seq\":2,"),
+            "{before}"
+        );
         assert!(before.contains("\"files/a.txt\"") && before.contains("\"files/new.txt\""));
         assert_eq!(lines(), before);
     }
@@ -1861,6 +1927,219 @@ mod tests {
         assert_eq!(r2.replaced.len(), 2);
         assert_eq!(r2.replaced[1].path, "files/b.txt");
         assert_eq!(r2.replaced[1].sum, None);
+    }
+
+    /// A run with every kind of entry, as a record holds it.
+    fn full_run() -> Run {
+        Run {
+            name: "r1".into(),
+            when: -5,
+            seq: 7,
+            how: "MTP \"quoted\" é".into(),
+            added: vec![
+                (BackupRel::fixed("files/a.jpg"), 3),
+                (BackupRel::fixed("files/ü/b c.jpg"), u64::MAX),
+            ],
+            replaced: vec![
+                Replaced {
+                    path: BackupRel::fixed("files/c.jpg"),
+                    size: 9,
+                    sum: Some("ab".repeat(32)),
+                },
+                Replaced {
+                    path: BackupRel::fixed("files/d.jpg"),
+                    size: 0,
+                    sum: None,
+                },
+            ],
+            gone: vec![BackupRel::fixed("files/e.jpg")],
+            finished: true,
+            phone_times: true,
+            bad_paths: 0,
+            damaged: false,
+        }
+    }
+
+    /// A record as versions before 2.1.1 wrote it: a JSON tree, printed.
+    fn tree_written(run: &Run) -> String {
+        let replaced: Vec<_> = run
+            .replaced
+            .iter()
+            .map(
+                |r| serde_json::json!({ "path": r.path.as_str(), "size": r.size, "sha256": r.sum }),
+            )
+            .collect();
+        let added: Vec<_> = run
+            .added
+            .iter()
+            .map(|(p, s)| serde_json::json!({ "path": p.as_str(), "size": s }))
+            .collect();
+        let v = serde_json::json!({
+            "version": 1,
+            "started": run.when,
+            "seq": run.seq,
+            "how": run.how,
+            "finished": run.finished,
+            "phone_times": run.phone_times,
+            "added": added,
+            "replaced": replaced,
+            "gone": run.gone.iter().map(BackupRel::as_str).collect::<Vec<_>>(),
+        });
+        serde_json::to_string_pretty(&v).unwrap()
+    }
+
+    /// A record as versions before 2.1.1 read it: through a JSON tree.
+    fn tree_read(name: &str, text: &str) -> Option<Run> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        if !v.is_object() {
+            return None;
+        }
+        let bad = Cell::new(0);
+        let safe = |p: Option<&str>| match p.and_then(BackupRel::new) {
+            Some(p) => Some(p),
+            None => {
+                bad.set(bad.get() + 1);
+                None
+            }
+        };
+        let path = |e: &serde_json::Value| safe(e["path"].as_str());
+        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let mut run = Run {
+            name: name.to_string(),
+            when: v["started"].as_i64().unwrap_or(0),
+            seq: v["seq"].as_u64().unwrap_or(0),
+            how: v["how"].as_str().unwrap_or_default().to_string(),
+            finished: v["finished"].as_bool().unwrap_or(false),
+            phone_times: v["phone_times"].as_bool().unwrap_or(false),
+            added: list("added")
+                .iter()
+                .filter_map(|e| Some((path(e)?, e["size"].as_u64().unwrap_or(0))))
+                .collect(),
+            replaced: list("replaced")
+                .iter()
+                .filter_map(|e| {
+                    Some(Replaced {
+                        path: path(e)?,
+                        size: e["size"].as_u64().unwrap_or(0),
+                        sum: e["sha256"].as_str().map(str::to_string),
+                    })
+                })
+                .collect(),
+            gone: list("gone")
+                .iter()
+                .filter_map(|e| safe(e.as_str()))
+                .collect(),
+            bad_paths: 0,
+            damaged: false,
+        };
+        run.bad_paths = bad.get();
+        Some(run)
+    }
+
+    #[test]
+    fn a_record_is_written_byte_for_byte_as_earlier_versions_wrote_it() {
+        let run = full_run();
+        assert_eq!(run.to_json(), tree_written(&run));
+        let empty = Run::default();
+        assert_eq!(empty.to_json(), tree_written(&empty));
+    }
+
+    #[test]
+    fn a_record_reads_as_earlier_versions_read_it_however_odd() {
+        let texts = [
+            tree_written(&full_run()),
+            "{}".into(),
+            "[]".into(),
+            "7".into(),
+            "".into(),
+            "{} x".into(),
+            "{\"seq\": 1".into(),
+            // Values of other kinds than the app writes.
+            r#"{"started": 1.5, "seq": -3, "how": 4, "finished": "yes", "phone_times": null,
+                "added": {"path": "files/a"}, "replaced": "files/b", "gone": 5, "version": [1]}"#
+                .into(),
+            r#"{"started": 18446744073709551615, "seq": 18446744073709551615}"#.into(),
+            r#"{"started": -9223372036854775808, "seq": 1e3}"#.into(),
+            // Entries of every odd shape, paths outside the backup among them.
+            r#"{"added": [{"path": "files/a", "size": -1}, {"path": "../x", "size": 2}, "files/b",
+                [], null, {"size": 3}, {"path": 5}, {"path": "files/c", "size": 2.0,
+                "extra": {"deep": [1, {"x": null}]}}],
+                "replaced": [{"path": "files/d", "sha256": 5}, {"path": "files/e", "sha256": null},
+                {"path": "/abs", "sha256": "ab"}, {"path": "files/f", "sha256": "ab", "size": 1}],
+                "gone": ["files/g", 1, null, "", "files/../h", {"path": "files/i"}]}"#
+                .into(),
+            // A key given twice takes its last value, an entry's keys too.
+            r#"{"seq": 1, "seq": 2, "added": [], "added": [{"path": "files/a", "path": "files/b",
+                "size": 1, "size": "x"}], "how": "a", "how": null}"#
+                .into(),
+            "{\"how\": \"\\u00e9\\n\\\"\", \"gone\": [\"files/\\u00fc\"]}".into(),
+        ];
+        for text in texts {
+            assert_eq!(Run::from_json("r", &text), tree_read("r", &text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_run_writes_its_record_once_at_its_end_and_its_log_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let a = root.join("files/a.txt");
+        let rec = Recorder::named(root, "r2", 2);
+        rec.keep_old(&a).unwrap();
+        replace(&a, "two");
+        fs::write(root.join("files/b.txt"), "bee").unwrap();
+        rec.added(&root.join("files/b.txt"), 3);
+
+        let record = root.join("history/r2/run.json");
+        assert!(!record.exists(), "the record was written before the end");
+        // Read meanwhile, the run is what its log says.
+        let r2 = &runs(root)[1];
+        assert_eq!((r2.seq, r2.added.len(), r2.replaced.len()), (2, 1, 1));
+
+        assert_eq!(rec.finish(), None);
+        assert!(record.exists());
+        assert!(!root.join("history/r2/run.log").exists());
+        assert_eq!(runs(root)[1], {
+            let mut r2 = r2.clone();
+            r2.finished = true;
+            r2
+        });
+    }
+
+    #[test]
+    fn a_run_whose_log_cannot_be_written_saves_its_record_as_it_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        // A folder where the log goes: it cannot be opened as a file.
+        fs::create_dir_all(root.join("history/r1/run.log")).unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+        fs::write(root.join("files/a.txt"), "one").unwrap();
+
+        rec.added(&root.join("files/a.txt"), 3);
+
+        let saved = fs::read_to_string(root.join("history/r1/run.json")).unwrap();
+        let run = Run::from_json("r1", &saved).unwrap();
+        assert_eq!(run.added, [(BackupRel::fixed("files/a.txt"), 3)]);
+        assert!(rec.finish().is_some());
+    }
+
+    #[test]
+    fn a_new_run_follows_a_run_numbered_only_in_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let crashed = Recorder::named(root, "r2", 1);
+        // Numbered past r1, as a run started after many others would be.
+        crashed.run.borrow_mut().seq = 9;
+        fs::write(root.join("files/b.txt"), "bee").unwrap();
+        crashed.added(&root.join("files/b.txt"), 3);
+        std::mem::forget(crashed);
+
+        let next = Recorder::named(root, "r3", 3);
+
+        assert_eq!(next.run.borrow().seq, 10);
     }
 
     #[test]
@@ -2436,6 +2715,53 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_kept_exactly_when_runs_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::write(root.join("history/r3"), "a file, not a run").unwrap();
+
+        let listed: Vec<String> = runs(root).into_iter().map(|r| r.name).collect();
+
+        assert_eq!(listed, ["r1", "r2"]);
+        for name in ["r1", "r2", "r3", "r4", "..", ""] {
+            assert_eq!(
+                keeps_run(root, name),
+                listed.iter().any(|n| n == name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_replaced_many_files_knows_which_copies_it_still_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<String> = (0..500).map(|i| format!("files/{i}.txt")).collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "old")).collect();
+        backup(root, "r1", 1, &files);
+        let paths: Vec<PathBuf> = names.iter().map(|n| root.join(n)).collect();
+
+        let rec = Recorder::named(root, "r2", 2);
+        for path in &paths {
+            rec.keep_old(path).unwrap();
+        }
+        for path in paths.iter().step_by(2) {
+            rec.put_back(path).unwrap();
+        }
+        // Replaced again: a copy put back is kept again, one still kept stays as it was.
+        rec.keep_old(&paths[0]).unwrap();
+        rec.keep_old(&paths[1]).unwrap();
+
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(rec.keeps(path), i < 2 || i % 2 == 1, "{i}");
+        }
+        rec.finish();
+        assert_eq!(runs(root).last().unwrap().replaced.len(), 251);
+    }
+
+    #[test]
     fn the_run_knows_which_files_it_moved_out_until_they_are_put_back() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2748,13 +3074,17 @@ mod tests {
 
             let started = Instant::now();
             let run = read_record("r1".into(), &run_dir);
+            let read = started.elapsed();
             rec.save(&run).unwrap();
+            let saved = started.elapsed() - read;
             let again = read_record("r1".into(), &run_dir);
             let took = started.elapsed();
+            let size = fs::metadata(run_dir.join(RUN)).unwrap().len();
 
             assert_eq!(again.added.len(), 200_000);
             println!(
-                "runjson: 200,000 files read, saved and read in {took:?}; {}",
+                "runjson: 200,000 files read, saved and read in {took:?} (read {read:?}, saved {saved:?}); record {:.1} MB; {}",
+                size as f64 / 1e6,
                 peak_memory()
             );
         }
@@ -2789,6 +3119,54 @@ mod tests {
             assert_eq!((listed.len(), counted), (20, 20));
             println!(
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
+                peak_memory()
+            );
+        }
+
+        /// A run of 200,000 new files recorded from its start to its end, in batches of 200 as
+        /// a backup announces them, in a backup with the 20 versions of the test above.
+        #[test]
+        #[ignore = "timing run"]
+        fn a_run_of_200_000_files_is_recorded() {
+            if !alone("a_run_of_200_000_files_is_recorded", "record") {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            put_run(root, "r01", 1, added(0, 200_000));
+            for n in 2..=20 {
+                put_run(
+                    root,
+                    &format!("r{n:02}"),
+                    n,
+                    added(200_000 + n as usize * 1000, 1000),
+                );
+            }
+            let files: Vec<(PathBuf, u64)> = added(300_000, 200_000)
+                .into_iter()
+                .map(|(p, size)| (root.at(&p), size))
+                .collect();
+
+            let started = Instant::now();
+            let rec = Recorder::start(root, "USB or Wi-Fi").unwrap();
+            let start = started.elapsed();
+            for batch in files.chunks(200) {
+                let ahead: Vec<(&Path, u64, bool)> =
+                    batch.iter().map(|(p, s)| (p.as_path(), *s, true)).collect();
+                rec.expect(&ahead);
+                for (path, size) in batch {
+                    rec.added(path, *size);
+                }
+            }
+            let during = started.elapsed() - start;
+            let ending = Instant::now();
+            rec.gone(Vec::new());
+            assert_eq!(rec.finish(), None);
+            let end = ending.elapsed();
+
+            assert_eq!(runs(root).len(), 21);
+            println!(
+                "record: 200,000 files: start {start:?}, during {during:?}, end {end:?}; {}",
                 peak_memory()
             );
         }

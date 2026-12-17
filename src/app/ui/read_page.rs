@@ -27,7 +27,8 @@ pub(crate) enum Part {
 /// The backup open on the Read page.
 pub(crate) struct Reading {
     name: String,
-    book: Book,
+    /// Shared with the worker that makes `lower`.
+    book: Arc<Book>,
     pub(crate) part: Part,
     query: String,
     /// What the search leaves of the current part: rows, or conversations on Messages.
@@ -56,9 +57,11 @@ pub(crate) struct Reading {
     preview_rx: mpsc::Receiver<(u64, PathBuf, Option<egui::ColorImage>)>,
     /// The one worker that makes previews, started at the first request.
     preview_ask: Option<mpsc::Sender<PreviewAsk>>,
-    /// Everything search looks in, in lower case, made at the first search instead of on
-    /// every key press.
+    /// Everything search looks in, in lower case, made once instead of on every key press.
     lower: Option<Lower>,
+    /// Where `lower` comes from: a worker starts making it when the backup opens, so the first
+    /// key press of a search finds it made instead of freezing the window on a big backup.
+    lower_made: Option<mpsc::Receiver<Lower>>,
 }
 
 /// Lower-case copies of what search compares, in the same order as the book.
@@ -95,6 +98,10 @@ impl Lower {
 impl Reading {
     pub(crate) fn new(name: String, book: Book) -> Self {
         let (preview_tx, preview_rx) = mpsc::channel();
+        let book = Arc::new(book);
+        let (made, lower_made) = mpsc::channel();
+        let of = book.clone();
+        thread::spawn(move || made.send(Lower::of(&of)));
         let mut r = Self {
             name,
             book,
@@ -114,6 +121,7 @@ impl Reading {
             preview_rx,
             preview_ask: None,
             lower: None,
+            lower_made: Some(lower_made),
         };
         r.refilter();
         r
@@ -136,7 +144,9 @@ impl Reading {
             .map(str::to_lowercase)
             .collect();
         if !words.is_empty() && self.lower.is_none() {
-            self.lower = Some(Lower::of(&self.book));
+            // Waits only for what the worker has left to do; made here if the worker failed.
+            let made = self.lower_made.take().and_then(|m| m.recv().ok());
+            self.lower = Some(made.unwrap_or_else(|| Lower::of(&self.book)));
         }
         // Every word is in one of the two texts.
         let hit = |a: &str, b: &str| words.iter().all(|w| a.contains(w) || b.contains(w));
@@ -684,6 +694,27 @@ impl App {
 mod tests {
     use super::*;
     use crate::export::Thread;
+
+    #[test]
+    fn search_uses_the_lower_case_copy_made_when_the_backup_opened() {
+        let row = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        let book = Book {
+            threads: Vec::new(),
+            contacts: vec![row("Ann Lee", "+1 555"), row("Bob", "bob@MAIL.example")],
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+        let mut r = Reading::new(String::new(), book);
+        assert!(r.lower.is_none() && r.lower_made.is_some());
+
+        r.part = Part::Contacts;
+        r.query = "mail BOB".into();
+        r.refilter();
+
+        assert_eq!(r.shown, [1]);
+        assert!(r.lower.is_some() && r.lower_made.is_none());
+    }
 
     #[test]
     fn previews_are_asked_again_for_new_search_words_and_old_ones_are_freed() {

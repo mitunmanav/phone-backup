@@ -32,8 +32,32 @@ Every phase keeps all of these. A change that needs to break one is dropped, not
 
 ## Targets
 
-"Now" is measured unless it says otherwise. "Stretch" is the goal. "Known floor" is the best
-a measurement already showed is possible, where there is one.
+"Now" is measured unless it says otherwise. "Phase 6" is the window measured after phase 6
+(`measure-window.ps1`, medians of three runs; a dash where phase 6 changed nothing). "Limits"
+is after the push for the stretch targets of 2026-12-16, which [17-speed-limits.md](17-speed-limits.md)
+explains target by target (a dash where it changed nothing). "Stretch" is the goal. "Known
+floor" is the best a measurement already showed is possible, where there is one.
+
+| What | Now | Phase 6 | Limits | Stretch | Known floor | Measured by |
+|---|---|---|---|---|---|---|
+| Computer work per small file in a backup | 3.7 to 4.0 ms | — | 1.0 to 1.07 ms (fake adb server) | 0.04 ms (100×) | 0.38 ms with 8 folders at once, about 0.6 ms a folder at a time; closing a new file alone 0.09 ms on any number of threads (`floor`) | `restore::speed` 20,000-file test, `direct`, `floor` |
+| 20,000 small files, fake phone: backup | 74.5 to 79.3 s | — | 34.9 to 35.7 s | under 1 s | about 7.6 s (20,000 × 0.38 ms) | same |
+| 20,000 small files, fake phone: restore | 55.9 to 60.1 s | — | 52.7 to 53.8 s | under 1 s | about 7.6 s, as for a backup | same |
+| Real phone, small files (files a second) | not measured | — | not measured: checklist step 112 | 25× version 2.1.1 | the phone's own cost per file (step 112) | phone run |
+| Real phone, big files (MB/s) | not measured | — | not measured: checklist step 112 | 25× version 2.1.1, or the cable's limit | the cable: USB 2 about 38 MB/s | phone run |
+| Wait added to each adb command | +6.5 to +54 ms | — | — | 0 | 0 (no command at all, phase 3) | `poll` speed test |
+| Idle memory (private) | 313 MB | 176 MB (phase 5 build: 310 MB) | 120 MB | 3 MB (100×) | an empty window: 101 MB with DX12, 46 MB with OpenGL | Task Manager / script |
+| GPU memory at idle | 400 MB | 158 MB committed, 157 MB shared (phase 5 build: 351 and 419 MB) | 101 MB committed | 4 MB | an empty window: 63 MB with DX12 | GPU counters |
+| Idle CPU, no phone | 0.84 % of a core | 0.00 % in two runs of three, 0.08 % in one (phase 5 build: 0.27 %) | 0.09 % | 0.01 % | 0 % | 60 s of process time |
+| GPU while a backup runs | 8.8 % | 7.3 % (phase 5 build: 10.2 %) | 7.4 % shown, 0 % minimized | 0.1 % | an empty window redrawn 60 times a second: 4.4 % | GPU counters |
+| Verify, 50,000 small files | 6.3 s | — | 1.6 to 1.9 s | 0.06 s | about 0.9 s: opening, reading and closing each file (`floor`) | speed test |
+| Version record of 200,000 files | 0.97 s, 375 MB peak | — | 0.17 to 0.22 s, 74 MB | 10 ms, 4 MB | the record is 16.4 MB and its paths alone over 4 MB | speed test |
+| MTP checksum writes per backup | one per changed folder (334 ms each at 200,000 lines) | — | — | one per folder with replaced files, as now: `sha256sum -c` must pass after a crash (phase 5) | one per folder with replaced files, while the walk lists a folder only after copying the last | counting test |
+| Phone-size reading on a big phone | fails, then rescans every 30 s | — | — | once | once | counting test |
+| Start to window | 29 to 445 ms | 30 ms (phase 5 build: 30 ms), timed to a hidden helper window | 47 ms to the window the user sees | 5 ms | not known | script |
+
+Phase 8 was built and measured on its own, from 2.1.1 (`abba181`), without phases 1 to 7 and the
+limits work. Its numbers, apart from the table above:
 
 | What | Now | Stretch | Known floor | Measured by | After phase 8 |
 |---|---|---|---|---|---|
@@ -63,6 +87,8 @@ on the same laptop, while other work was running on it. Both builds sat on the s
 the old code built under the temp folder ran up to 25 times slower on file writes, so the numbers
 in the phase 8 commit messages for the password, Verify, history and HEIC steps, which were measured
 against that copy, overstate the gain. The numbers above are the fair ones.
+
+The build that holds phases 1 to 9 and the review's changes together has not been measured yet.
 
 ## Where the big multiples can come from
 
@@ -131,6 +157,13 @@ window thread).
 - On phones that offer it (Android 11 and later), try compressed transfers for files that
   are not already compressed; media stays uncompressed.
 
+Built so far: the direct way for the device list, state, shell, exec, pull and push, with
+adb.exe taking over any command that fails; pulled bytes hashed as written and flushed through
+the same handle; one sync connection per job. Several connections are behind `PB_SYNC_LANES`
+(1 to 4, off by default) until a phone run measures them (checklist step 109). Compressed
+transfers are left out: adb compresses with Brotli, LZ4 or Zstd, and none of them is in
+`Cargo.lock`, so they need a new dependency first.
+
 ### Phase 4: small files in one stream
 
 - Where the phone has `tar`, send folders of small files as one stream and split it on the
@@ -138,13 +171,56 @@ window thread).
 - Phones without `tar`, and big files, keep the phase 3 way.
 - Restore the same way in the other direction where the phone can unpack.
 
+Built so far: every Android from 6 on ships toybox `tar`, but up to Android 9 at least it
+writes a file's header before it finds it cannot read the file, which puts the rest of the
+stream out of place (the sources are cited in `src/phone/tar.rs`). So the app never goes by the
+Android version: once a job it has the phone's `tar` make a small test archive (a file it may
+not read, a name that is not ASCII, one over 100 bytes) and streams only where that archive is
+exactly right. Then the files of a backup batch up to 256 KB each (at least 4 of them) come in
+one `tar -cf -` over the adb server's `exec:` service, a few streams for a folder whose names
+fill more than Android 6's command line. Each is split from the stream as it arrives into its
+own staging file, hashed as it is written, timed, flushed and placed as before. A file missing
+from the stream, cut short, with another size or time than the listing, a link, or whose data
+begins like a header or a block of zeros is copied alone by the phase 3 way; a stream that
+sends a name not asked for, a name that climbs out, a file twice, or breaks off is stopped
+there, and the rest are copied alone too. The "changed while copying" check stays. Counting
+test: 1,000 small files take 5 streams and the test instead of 1,000 copies. `cargo speed`
+before and after: 20,000 files through the fake adb server 21.9 s then 21.4 s (1.10 then 1.07
+ms a file). The fake server answers a request in microseconds, so that time is this
+computer's own work (writing, hashing, flushing, renaming); what the stream saves is a round
+trip over the cable for each file, which only a phone run measures. Phone runs:
+checklist steps 110 and 111. Restoring the same way is left out: it would have the phone's
+`tar` write straight into the target folders, with nothing like staging names or a check
+before each file takes its place, and how the pending `tar` of Android 6 to 13 unpacks (names
+that climb out, files already there, times, a stream cut short) cannot be shown without a
+phone.
+
 ### Phase 5: records and checksums
 
 - Version records read as typed data, not a JSON tree (F-09), and written as a journal while
   the backup runs; the full record is written once at the end.
 - MTP: checksum changes and renamed files kept in memory and in a journal; the checksum file
-  written once (F-07, F-08).
+  written once (F-07, F-08). F-07 gave way to "What must not change": see below.
 - Restore reads the checksum file once (F-18).
+
+Built so far: `run.json` and `run.log` are read straight into typed fields with serde (no JSON
+tree), as leniently as before and written byte for byte as before. A backup reads only each
+older run's number at its start and only the files gone from the phone at its end. While it
+runs, `run.log` is the journal and `run.json` is written once at the end; only when the log
+cannot be written is it saved every 30 s as before. File transfer keeps new names in memory and
+in `renamed.txt.journal` and `card-names.txt.journal`, one synced write before each folder's
+downloads; every reader applies them, and the lists are written whole once at the end. The
+checksum file has no journal: `sha256sum -c` must pass on it after a crash too, so the lines of
+copies about to be replaced must be gone from the file itself first. The walk lists a folder
+only once the one before is copied, so it never knows the next folders' replacements, and the
+file is still written once per folder that replaces files, as before (F-07 not done; the target
+gives way to the rule). F-18 was done in phase 1 and still holds. `cargo speed` before and
+after: version record of 200,000 files read, saved and read 885 ms and 353 MB then 295 ms and
+74 MB; 20 versions listed 389 ms and 355 MB then 156 ms and 76 MB; a run of 200,000 files
+recorded, start 311 ms then 17 ms, end 795 ms then 65 ms, peak 417 MB then 102 MB; 150,000 names
+in 3,000 folders 94.5 s then 4.4 s; sums dropped in 100 folders of a 200,000-line checksum file
+27.3 s then 26.6 s, unchanged: 100 writes, one a folder. The 30 s saves a long run no longer
+makes are not in these numbers: the timing run lasts under 30 s.
 
 ### Phase 6: the window
 
@@ -155,6 +231,37 @@ window thread).
 - Redraw the animation only when a pixel changes. It is pixel art placed on whole pixels, so
   most of the 60 frames a second draw the same picture; the look stays exactly the same.
 - Load only the fonts and glyphs in use.
+
+Built so far: the phone list follows the adb server's own news (`host:track-devices`) and
+Windows' news of each device added, started or removed (`CM_Register_Notification`), in
+`src/phone/track.rs`, and looks only then; a listed phone's battery is read every 20 s; while
+the server cannot be followed the list is asked for every 2 s as before. The window draws with
+DX12, and with OpenGL only where DX12 has no graphics card; Vulkan is no longer built; wgpu
+sets GPU memory aside in small blocks. A check for DX12 before the window opened, to leave
+OpenGL out, was tried and dropped: it made the window open 70 ms later (102 ms against 30 ms)
+and saved only 4 to 12 MB. The courier is moved in fixed steps of 1/60 s and the window is
+woken only for the next step that changes a pixel; a test shows the picture is the same at
+every step. It saves little: he walks fast enough that nearly every step moves a pixel, 56.6
+redraws a second against about 60, and fewer would change the look. The two weights of Segoe
+UI share one copy of its 1.85 MB file; egui 0.37 already parses a font and draws a glyph only
+when first needed, and looks up system fonts only for characters no loaded font has.
+
+`measure-window.ps1`, phase 5 build then phase 6 build, medians of three runs, both built
+without the helper app (release exe 23.7 MB then 22.6 MB):
+
+| Case | Private memory | GPU memory committed | CPU, % of a core | GPU load | Start to window |
+|---|---|---|---|---|---|
+| Release, idle, DX12 (the default) | 310 → 176 MB | 351 → 158 MB | 0.27 → 0.00 % | 0 → 0 % | 30 → 30 ms |
+| Release, idle, OpenGL | 83 → 82 MB | 160 → 160 MB | 0.17 → 0.00 % | 0 → 0 % | 30 → 30 ms |
+| Debug, backup running, DX12 | 311 → 168 MB | 351 → 150 MB | 9.66 → 6.56 % | 10.2 → 7.3 % | |
+| Debug, backup running, OpenGL | 59 → 57 MB | 137 → 137 MB | 9.78 → 8.54 % | 16.6 → 15.0 % | |
+| Debug, backup running, minimized | 311 → 168 MB | 351 → 150 MB | 8.55 → 6.78 % | 9.5 → 7.3 % | |
+
+DX12 stays the default: OpenGL uses about 95 MB less private memory, but the same GPU memory
+and twice the GPU load while the courier walks, through backups that run for hours. A minimized
+window still draws the courier (56.8 redraws a second): not looked into in this phase. (Wrong:
+the script minimized a hidden helper window, not the app. Measured on the real window, a
+minimized app draws nothing; see [17-speed-limits.md](17-speed-limits.md).)
 
 ### Phase 7: restore and personal data
 

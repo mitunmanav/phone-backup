@@ -3,6 +3,7 @@
 use crate::backup::adb::app_folder_denied;
 use crate::backup::is_junk;
 use crate::phone::{Device, sh_quote};
+use std::borrow::Cow;
 
 /// Parses a `stat -c '%s %Y %n'` line into (size, mtime, rest).
 pub(crate) fn parse_stat(line: &str) -> Option<(u64, i64, &str)> {
@@ -55,7 +56,7 @@ pub(super) fn listing_command(root: &str) -> String {
 
 /// What `listing_command` printed, split into the listing and the names with a line break, the
 /// lines those names made taken out of the listing; None when it was cut short.
-fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
+fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
     // The marker comes after the listing, whose file names may hold its text too.
     let (listed, rest) = out.rsplit_once(NAMES)?;
     let (names, _) = rest.rsplit_once(NAMES_END)?;
@@ -68,7 +69,8 @@ fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
         .filter(|n| !n.is_empty())
         .map(String::from)
         .collect();
-    let mut listed = listed.to_string();
+    // Copied only when a line is taken out: most phones have no such name.
+    let mut listed = Cow::Borrowed(listed);
     // Longest first: a name can begin another one ("a\nb" and "a\nb\nc"), and the shorter must
     // not be found inside the longer's line.
     let mut longest_first: Vec<&String> = names.iter().collect();
@@ -96,7 +98,7 @@ fn without_broken_names(out: &str) -> Option<(String, Vec<String>)> {
                 Some(None | Some('\n' | '\r'))
             );
             if numbers && whole {
-                listed.replace_range(start..end, "");
+                listed.to_mut().replace_range(start..end, "");
                 break;
             }
             from = end;
@@ -304,6 +306,21 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    fn a_listing_is_copied_only_to_take_out_a_name_with_a_line_break() {
+        let plain = printed("5 1700000000 /sdcard/a.jpg\n__pb_end=0\n", "");
+        let odd = printed(
+            "5 1700000000 /sdcard/a.jpg\n7 1700000000 /sdcard/odd\nname.jpg\n__pb_end=0\n",
+            "/sdcard/odd\nname.jpg\0",
+        );
+
+        let (plain, _) = without_broken_names(&plain).unwrap();
+        let (odd, _) = without_broken_names(&odd).unwrap();
+
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(odd, "5 1700000000 /sdcard/a.jpg\n\n__pb_end=0\n");
     }
 
     #[test]
