@@ -25,9 +25,9 @@ use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
 use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
-    backup, disk, export, job, library, password, phone, restore, store, tools, words,
+    backup, disk, estimate, export, job, library, password, phone, restore, store, tools, words,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,6 +185,9 @@ type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 type Measured = (Vec<(String, u64)>, u64);
 /// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
 type TopFolders = Result<Vec<String>, String>;
+/// The files a phone's backup folder holds (None before its first backup there), or why they
+/// could not be read.
+type HeldReading = Result<Option<estimate::Held>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -456,6 +459,15 @@ struct App {
     free: Option<(PathBuf, Option<u64>, Instant, bool)>,
     /// The number of the last free-space question; only its answer is taken.
     free_asked: u64,
+    /// The whole size of the drive holding the backup folder, with the folder it was read for.
+    drive_size: Option<(PathBuf, u64)>,
+    /// The files the connected phone's backup folder holds, for the estimate of what the next
+    /// backup copies: the phone's serial, the backup folder setting it was read for, and None
+    /// while it is read, then the files (None before the phone's first backup there) or why
+    /// they could not be read.
+    held: Option<(String, PathBuf, Option<HeldReading>)>,
+    /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
+    speeds: BTreeMap<String, u64>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -889,6 +901,9 @@ impl App {
             tiles: None,
             free: None,
             free_asked: 0,
+            drive_size: None,
+            held: None,
+            speeds: prefs.speeds,
             progress_from: Instant::now(),
             timed: false,
             counted: (0, 0),
@@ -982,6 +997,7 @@ impl App {
             keep: self.keep,
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
+            speeds: self.speeds.clone(),
         }
     }
 }

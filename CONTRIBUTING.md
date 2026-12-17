@@ -47,6 +47,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Folders of small files from the phone in one `tar` stream: the phone's `tar` tested, the stream read and split into files | `src/phone/tar.rs`, used by `src/phone/link.rs` |
 | Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |
 | Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
+| The estimate before a backup: what is new since the last one, how long it takes, the room left on the backup drive | `src/estimate/` (`size.rs`, `time.rs`, `room.rs`); its line on the Backup page in `src/app/ui/backup_tab.rs`, speeds learned per phone kept in `src/app/prefs.rs` |
 | Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
