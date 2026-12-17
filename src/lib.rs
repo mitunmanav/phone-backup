@@ -5,6 +5,7 @@
 
 pub mod backup;
 pub mod disk;
+pub mod estimate;
 pub mod export;
 pub mod job;
 pub mod library;
