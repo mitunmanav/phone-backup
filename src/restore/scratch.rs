@@ -32,7 +32,7 @@ const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A temporary folder, deleted with everything in it when dropped.
 #[derive(Debug)]
-pub(super) struct Scratch {
+pub(crate) struct Scratch {
     dir: PathBuf,
     next: usize,
 }
@@ -41,7 +41,7 @@ impl Scratch {
     /// A new, empty folder in the system's temp folder, or on Linux in the user's cache folder
     /// (see the module notes; the temp folder when that cannot be used). Old ones left behind
     /// are removed first.
-    pub(super) fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
         if let Some(cache) = cache_home(|key| std::env::var_os(key))
             && let Ok(made) = Self::new_private(&cache)
@@ -96,7 +96,7 @@ impl Scratch {
     }
 
     /// A new empty sub-folder, for one batch of files that must keep their own names.
-    pub(super) fn batch(&mut self) -> std::io::Result<PathBuf> {
+    pub(crate) fn batch(&mut self) -> std::io::Result<PathBuf> {
         self.next += 1;
         let dir = self
             .dir
@@ -146,7 +146,7 @@ impl Scratch {
     /// through a copy), whose bytes as stored must have the SHA-256 `sum`. They are hashed as the
     /// copy is made, so the file is read once. Ok(None), with no copy left, when they do not
     /// match: the file is damaged.
-    pub(super) fn opened_if_whole(
+    pub(crate) fn opened_if_whole(
         local: &Path,
         name: &str,
         into: Option<&Path>,
