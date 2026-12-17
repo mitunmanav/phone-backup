@@ -47,11 +47,12 @@ pub(super) fn temp_folders(dirs: &[&str]) -> Vec<String> {
 
 /// The shell step that moves the copy pushed to `temp` to its place `to`, when it has `size`
 /// bytes: it prints `OK:<i>` when moved, and `HAD:<i>` when a file was at `to` by then, which is
-/// left as it is. A copy of the wrong size prints nothing and stays in the temp folder.
+/// left as it is; a link there counts, even one that leads nowhere. A copy of the wrong size
+/// prints nothing and stays in the temp folder.
 pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> String {
     let (t, f) = (sh_quote(temp), sh_quote(to));
     format!(
-        "[ \"$(stat -c %s {t})\" = {size} ] && {{ [ -e {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }}"
+        "[ \"$(stat -c %s {t})\" = {size} ] && {{ [ -e {f} ] || [ -L {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }}"
     )
 }
 
@@ -425,7 +426,7 @@ mod tests {
                 let i = step.rsplit(':').next().unwrap();
                 if fs::metadata(&temp).map(|m| m.len()).ok() != size.parse().ok() {
                     String::new()
-                } else if to.exists() {
+                } else if to.symlink_metadata().is_ok() {
                     format!("HAD:{i}\n")
                 } else {
                     cut_here();
@@ -688,6 +689,26 @@ mod tests {
             fs::read_to_string(at("a.jpg")).unwrap(),
             "made by another app"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_step_never_moves_over_a_link_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("t")).unwrap();
+        fs::write(at("t/a.jpg"), "restored").unwrap();
+        std::os::unix::fs::symlink(at("gone.jpg"), at("a.jpg")).unwrap();
+        let temp = format!("{}/t/a.jpg", dir.path().display());
+
+        let said = run(
+            &publish_step(0, &temp, &at("a.jpg").display().to_string(), 8),
+            dir.path(),
+        );
+
+        assert_eq!(said, "HAD:0\n");
+        assert!(fs::symlink_metadata(at("a.jpg")).unwrap().is_symlink());
+        assert!(at("t/a.jpg").exists());
     }
 
     #[cfg(unix)]
