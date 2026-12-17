@@ -336,6 +336,9 @@ pub enum Msg {
     Restored(Result<(String, usize), String>),
     /// The backup folder checked and what the check found.
     Verified(PathBuf, Result<String, String>),
+    /// A test restore of a backup folder ended: Ok when it passed, Err when it did not, both in
+    /// words.
+    Drilled(PathBuf, Result<String, String>),
     /// An export ended: its folder, and what it made or why it stopped.
     Exported(PathBuf, Result<String, JobError>),
     /// A phone-to-phone check: the source phone's serial, its backup folder and the files and

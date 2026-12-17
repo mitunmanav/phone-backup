@@ -22,6 +22,8 @@ pub(crate) struct Prefs {
     pub(crate) auto_zoom: bool,
     /// Bytes a second that earlier backups reached, by connection and phone model.
     pub(crate) speeds: BTreeMap<String, u64>,
+    /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
+    pub(crate) drills: BTreeMap<PathBuf, (u64, bool)>,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -148,6 +150,21 @@ impl Prefs {
                     Some((key.to_string(), speed.parse().ok()?))
                 })
                 .collect(),
+            // "<when> <1 passed or 0 failed> <backup folder>", one per line; a line that does
+            // not read is dropped, and that backup reads as never tested.
+            drills: lines_of(&text("drills"))
+                .iter()
+                .filter_map(|line| {
+                    let (when, rest) = line.split_once(' ')?;
+                    let (passed, folder) = rest.split_once(' ')?;
+                    let passed = match passed {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    };
+                    Some((PathBuf::from(folder), (when.parse().ok()?, passed)))
+                })
+                .collect(),
         }
     }
 
@@ -191,6 +208,19 @@ impl Prefs {
                         .speeds
                         .iter()
                         .map(|(key, speed)| format!("{speed} {key}"))
+                        .collect(),
+                ),
+            ),
+            (
+                "drills",
+                as_lines(
+                    &self
+                        .drills
+                        .iter()
+                        .filter_map(|(folder, (when, passed))| {
+                            let folder = folder.to_str()?;
+                            Some(format!("{when} {} {folder}", bit(*passed)))
+                        })
                         .collect(),
                 ),
             ),
@@ -262,6 +292,7 @@ mod tests {
                 ("wifi Galaxy\nA14".into(), 4_500_000),
             ]
             .into(),
+            drills: [(env::temp_dir().join("Pixel 8"), (1_765_000_000, true))].into(),
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -302,6 +333,18 @@ mod tests {
         assert!(p.auto_zoom);
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
         assert!(p.speeds.is_empty());
+        assert!(p.drills.is_empty());
+    }
+
+    #[test]
+    fn a_test_restore_that_does_not_read_is_dropped_and_the_rest_kept() {
+        let p = read(&[(
+            "drills",
+            "1765000000 1 D:\\Backups\\Pixel 8\nyesterday 1 D:\\Old\n5 maybe D:\\A14\n",
+        )]);
+        let want: BTreeMap<PathBuf, (u64, bool)> =
+            [(PathBuf::from(r"D:\Backups\Pixel 8"), (1_765_000_000, true))].into();
+        assert_eq!(p.drills, want);
     }
 
     #[test]

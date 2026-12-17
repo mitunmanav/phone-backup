@@ -419,6 +419,25 @@ impl App {
         });
     }
 
+    /// Gives a backup a test restore in a worker: a sample read back to a temporary folder on
+    /// this computer and checked. A backup with a password is unlocked first.
+    pub(crate) fn drill(&mut self, folder: PathBuf) {
+        if self.ask_password(&folder, true) || !self.begin(Job::Drill) {
+            return;
+        }
+        self.drilled = None;
+        let failed = folder.clone();
+        let fail = |e| End::Msg(Msg::Drilled(failed, Err(e)));
+        // A new sample each time, so test after test covers more of the backup.
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        self.spawn_job(fail, move |report| {
+            let result = phone_backup::drill::drill(&folder, seed, report);
+            End::Msg(Msg::Drilled(folder, result))
+        });
+    }
+
     /// Exports the backup's contacts, calls, messages, calendar and photos to its exports folder,
     /// then opens that folder.
     pub(crate) fn export(&mut self, folder: PathBuf) {
