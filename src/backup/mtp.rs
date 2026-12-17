@@ -210,7 +210,8 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {
         problems.push(card_names_lost(&e));
     }
-    let mut known = w.kept.clone();
+    // Taken, not copied: nothing reads the kept list after this.
+    let mut known = std::mem::take(&mut w.kept);
     known.extend(w.copied.iter().cloned());
     let ready = std::mem::take(&mut w.sums);
     sums_damaged &= !w.sums_written;
@@ -236,17 +237,22 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     if stopped() {
         return Err(JobError::Stopped.into());
     }
-    // Only for the run's record: sums that cannot be read note nothing as gone.
+    // Only for the run's record: sums that cannot be read note nothing as gone. The saved sums
+    // are borrowed, not copied: a big backup's are tens of MB.
+    let read;
     let sums = match &saved_sums {
-        Some(sums) => sums.clone(),
-        None => read_sums(&root),
+        Some(sums) => sums,
+        None => {
+            read = read_sums(&root);
+            &read
+        }
     };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
     let everything = pick.limits().is_empty() && w.errors.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
-        rec.gone(gone_from(&root, &sums, &w.tops, &listed));
+        rec.gone(gone_from(&root, sums, &w.tops, &listed));
     }
     if exact || (everything && w.undated == 0) {
         rec.phone_times();
