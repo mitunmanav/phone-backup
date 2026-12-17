@@ -543,14 +543,20 @@ impl App {
                 move || restore::airplane_left_on(&phone::AdbDevice::new(serial), &marks),
                 move |app, r| {
                     if let Ok(Some(true)) = r {
-                        app.show_ask(Ask::Note(
-                            "Airplane mode is off again".into(),
-                            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
-                        ));
+                        app.airplane_turned_off(&model);
                     }
                 },
             );
         }
+    }
+
+    /// Says airplane mode was turned off on the phone `model`. It comes from a worker, so it
+    /// waits behind a dialog open then: a password or a name being typed is not lost.
+    fn airplane_turned_off(&mut self, model: &str) {
+        self.offer_ask(Ask::Note(
+            "Airplane mode is off again".into(),
+            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
+        ));
     }
 
     /// Puts back "stay awake while charging" on a connected phone that a job left changed (see
@@ -857,6 +863,17 @@ mod tests {
             egui::Context::default(),
             prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         )
+    }
+
+    #[test]
+    fn airplane_mode_turned_off_waits_behind_the_dialog_open_then() {
+        let mut app = app();
+        app.ask = Some(Ask::Rename("Pixel_1".into(), "Holiday".into(), None));
+
+        app.airplane_turned_off("Pixel 9");
+
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, typed, _)) if typed == "Holiday"));
+        assert!(matches!(&app.asks_waiting[..], [Ask::Note(..)]));
     }
 
     const UNKNOWN: &str = "Files: will copy 3 files (15 B) to the phone. The phone did not say how much space is free on the SD card, where the restore needs 5.2 GB. You will be asked before anything is copied.";
