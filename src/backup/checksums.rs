@@ -132,6 +132,9 @@ impl Journal {
             .create(true)
             .append(true)
             .open(list_at(root, self.list)?)?;
+        // A write that fails part way leaves a line cut short, so the next one starts on a line
+        // of its own; only a whole write ends on a line break.
+        self.cut = true;
         disk::append_synced(&mut file, &added)?;
         self.cut = false;
         Ok(())
@@ -1283,6 +1286,31 @@ mod tests {
         save_renamed(root, &read).unwrap();
         assert!(!root.join(RENAMED_JOURNAL).exists());
         assert_eq!(load_renamed_counted(root).unwrap(), (read, 0));
+    }
+
+    #[test]
+    fn a_journal_line_cut_off_by_a_failed_write_is_not_fused_with_the_next() {
+        use crate::disk::{WriteStep, fail_writes_at};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut journal = Journal::open(root, RENAMED).unwrap();
+        let line = name_change_line("files/_A.txt", Some("/sdcard/A:.txt"));
+
+        // Fails half way through: half the line is on the drive.
+        fail_writes_at(Some(WriteStep::Write));
+        assert!(journal.add(root, &line).is_err());
+        fail_writes_at(None);
+        journal.add(root, &line).unwrap();
+
+        let (read, bad) = load_renamed_counted(root).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!(
+            read,
+            BTreeMap::from([(
+                BackupRel::fixed("files/_A.txt"),
+                "/sdcard/A:.txt".to_string()
+            )])
+        );
     }
 
     #[test]
