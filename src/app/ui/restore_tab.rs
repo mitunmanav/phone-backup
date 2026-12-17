@@ -35,8 +35,9 @@ fn backup_card(
     locked: bool,
     many: bool,
     motion: bool,
+    tested: Option<(u64, bool)>,
 ) -> (bool, Option<usize>, f32) {
-    const ACTIONS: [(&str, &str, &str); 7] = [
+    const ACTIONS: [(&str, &str, &str); 8] = [
         ("\u{E838}", "Open", "Opens the backup's folder."),
         (
             "\u{E8AC}",
@@ -47,6 +48,11 @@ fn backup_card(
             "\u{E9D5}",
             "Verify",
             "Checks every file against its checksum. Nothing changes.",
+        ),
+        (
+            "\u{E777}",
+            "Test",
+            "Restores a sample of this backup to a temporary folder on this PC and checks that it came back whole. Nothing goes to the phone, and the backup is not changed.",
         ),
         (
             "\u{EDE1}",
@@ -124,7 +130,17 @@ fn backup_card(
         _ => "Apps",
     };
     let lock = if b.password { " · Password" } else { "" };
-    let line = format!("{}: {holds}{lock}", saved_when(b.age_days));
+    let test = tested.map_or(String::new(), |(when, passed)| {
+        let ago = days_since(when);
+        match (passed, ago) {
+            (true, Some(0)) => " · Tested today".into(),
+            (true, Some(1)) => " · Tested yesterday".into(),
+            (true, Some(d)) => format!(" · Tested {d} days ago"),
+            (true, None) => " · Tested".into(),
+            (false, _) => " · Test restore failed".into(),
+        }
+    });
+    let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
     let line_at = egui::pos2(tx, top.top() + 30.0);
     put(
         ui,
@@ -139,7 +155,7 @@ fn backup_card(
         let cell_w = (w - 12.0) / ACTIONS.len() as f32;
         for (k, (glyph, name, hint)) in ACTIONS.iter().enumerate() {
             // Copying needs another backup to copy into.
-            let live = !locked && (k != 4 || many);
+            let live = !locked && (k != 5 || many);
             let cell = Rect::from_min_size(
                 rect.min + vec2(6.0 + k as f32 * cell_w, 54.0),
                 vec2(cell_w, 46.0),
@@ -175,6 +191,29 @@ fn backup_card(
 }
 
 const ICON_FOLDER: &str = "\u{E8B7}";
+
+/// A backup not given a test restore for this many days is offered one.
+const TEST_EVERY_DAYS: u64 = 30;
+
+const TEST_DUE: &str = "This backup has not had a test restore in the last 30 days. Choose Test on it to check that it comes back whole; nothing goes to the phone.";
+
+/// Whole days since `when` (Unix seconds); None when the clock reads earlier than it.
+fn days_since(when: u64) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    now.checked_sub(when).map(|s| s / 86_400)
+}
+
+/// True when a backup last tested as `last` (when, passed) is offered a test restore: never
+/// tested, failed, or not tested in `TEST_EVERY_DAYS`.
+fn test_due(last: Option<(u64, bool)>) -> bool {
+    match last {
+        Some((when, true)) => days_since(when).is_none_or(|d| d >= TEST_EVERY_DAYS),
+        _ => true,
+    }
+}
 
 /// The Versions dialog: the latest and every older run, newest first, each with what it changed.
 /// A run that kept replaced copies offers to show them.
@@ -772,7 +811,9 @@ impl App {
             let on = self.chosen.as_ref() == Some(&b.path);
             let label = Self::label(&self.backups, b);
             let many = self.backups.len() > 1;
-            let (press, act, y) = backup_card(ui, t, b, &label, on, locked, many, self.motion);
+            let tested = self.drills.get(&b.path).copied();
+            let (press, act, y) =
+                backup_card(ui, t, b, &label, on, locked, many, self.motion, tested);
             if press {
                 pressed = Some(b.path.clone());
             }
@@ -799,9 +840,10 @@ impl App {
                 self.show_ask(Ask::Rename(path, name, None));
             }
             Some((2, path)) => self.verify(path),
-            Some((3, path)) => self.export(path),
-            Some((4, path)) => self.show_ask(Ask::Copy(path, None)),
-            Some((5, path)) => {
+            Some((3, path)) => self.drill(path),
+            Some((4, path)) => self.export(path),
+            Some((5, path)) => self.show_ask(Ask::Copy(path, None)),
+            Some((6, path)) => {
                 if !password::has_password(&path) {
                     self.show_ask(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
@@ -828,6 +870,7 @@ impl App {
             _ if busy => (
                 match self.job {
                     Job::Verify => format!("Checking the backup…{percent}"),
+                    Job::Drill => format!("Testing a restore…{percent}"),
                     Job::Copy => format!("Copying between backups…{percent}"),
                     Job::Delete => "Deleting the backup…".into(),
                     Job::Export => format!("Exporting…{percent}"),
@@ -938,6 +981,30 @@ impl App {
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
                 ui.label(text.as_str());
             });
+        }
+        if let Some((_, r)) = self
+            .drilled
+            .as_ref()
+            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
+            .filter(|_| !self.busy.load(Ordering::Relaxed))
+        {
+            ui.add_space(16.0);
+            result_box(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (title, color, text) = match r {
+                    Ok(m) => ("Test restore passed", t.ink, m),
+                    Err(e) => ("Test restore did not pass", t.error, e),
+                };
+                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
+                ui.label(text.as_str());
+            });
+        } else if restore
+            && !self.busy.load(Ordering::Relaxed)
+            && let Some(chosen) = &self.chosen
+            && test_due(self.drills.get(chosen).copied())
+        {
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(txt(TEST_DUE, 12.0, 400.0, t.muted)).wrap());
         }
         if self.tab == Tab::Restore
             && let Some(r) = &self.tidy_msg
@@ -1981,6 +2048,21 @@ fn password_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_is_offered_a_test_restore_when_never_tested_failed_or_tested_long_ago() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let days = |d: u64| now - d * 86_400;
+
+        assert!(test_due(None));
+        assert!(test_due(Some((days(1), false))));
+        assert!(test_due(Some((days(TEST_EVERY_DAYS), true))));
+        assert!(!test_due(Some((days(TEST_EVERY_DAYS - 1), true))));
+        assert!(!test_due(Some((now, true))));
+    }
 
     #[test]
     fn typing_kept_by_a_password_field_is_dropped() {

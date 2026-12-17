@@ -355,6 +355,12 @@ impl App {
                 stop,
                 "Keep checking",
             ),
+            Job::Drill => (
+                "Stop the test restore?",
+                "The backup is not changed, and the test copies made so far are deleted.",
+                stop,
+                "Keep testing",
+            ),
             Job::Export => (
                 "Stop exporting?",
                 "Files exported so far are kept. The backup itself is not changed.",

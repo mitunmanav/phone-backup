@@ -8,7 +8,7 @@ use crate::*;
 /// The bar never passes the end, even when files appear while the job runs.
 pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Option<f32>) {
     let (verb, past) = match job {
-        Job::Verify => ("Checking", "checked"),
+        Job::Verify | Job::Drill => ("Checking", "checked"),
         Job::Protect => ("Changing", "changed"),
         _ => ("Copying", "copied"),
     };
@@ -205,6 +205,20 @@ impl App {
                 self.finished(r.is_ok());
                 self.verified = Some((folder, r));
             }
+            Msg::Drilled(folder, r) => {
+                self.finished(r.is_ok());
+                // A test that was stopped or could not start says nothing about the backup.
+                let tested = r
+                    .as_ref()
+                    .map_or_else(|e| e.starts_with("Test restore failed"), |_| true);
+                if tested {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.drills.insert(folder.clone(), (now, r.is_ok()));
+                }
+                self.drilled = Some((folder, r));
+            }
         }
     }
 
@@ -219,6 +233,7 @@ impl App {
             // The backup copied into holds more now: an earlier check or verify no longer fits.
             (Job::Copy, Some(into)) => {
                 self.verified.take_if(|(f, _)| *f == into);
+                self.drilled.take_if(|(f, _)| *f == into);
                 self.preview.take_if(|(p, _)| p.1 == into);
             }
             _ => {}
@@ -231,6 +246,8 @@ impl App {
         self.only.take_if(|(f, ..)| f == path);
         self.version.take_if(|(f, _)| f == path);
         self.verified.take_if(|(f, _)| f == path);
+        self.drilled.take_if(|(f, _)| f == path);
+        self.drills.remove(path);
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);
@@ -418,6 +435,37 @@ mod tests {
         ));
         assert!(!app.running());
         assert!(app.verified.is_some());
+    }
+
+    #[test]
+    fn a_test_restore_that_ran_is_remembered_and_a_stopped_one_is_not() {
+        let mut app = app();
+        let (good, bad, stopped) = (
+            PathBuf::from("good"),
+            PathBuf::from("bad"),
+            PathBuf::from("stopped"),
+        );
+        let results = [
+            (good.clone(), Ok("Test restore passed.".to_string())),
+            (
+                bad.clone(),
+                Err("Test restore failed. 1 of the 50...".to_string()),
+            ),
+            (
+                stopped.clone(),
+                Err("You stopped the test restore.".to_string()),
+            ),
+        ];
+        for (id, (folder, result)) in (1..).zip(results) {
+            running(&mut app, Job::Drill, id);
+            app.on_event(Event::End(id, End::Msg(Msg::Drilled(folder, result))));
+        }
+
+        assert!(!app.running());
+        assert_eq!(app.drills.get(&good).map(|d| d.1), Some(true));
+        assert_eq!(app.drills.get(&bad).map(|d| d.1), Some(false));
+        assert!(!app.drills.contains_key(&stopped));
+        assert_eq!(app.drilled.as_ref().map(|d| &d.0), Some(&stopped));
     }
 
     #[test]

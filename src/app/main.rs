@@ -183,6 +183,8 @@ enum Job {
     Delete,
     /// Re-hashing a backup against its checksums.
     Verify,
+    /// Reading a sample of a backup back to a temporary folder to prove it comes back.
+    Drill,
     /// Exporting a backup to files other apps open.
     Export,
     /// Sealing or opening a backup's files after its password changed.
@@ -420,6 +422,8 @@ struct App {
     held: Option<(String, PathBuf, Option<HeldReading>)>,
     /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
     speeds: BTreeMap<String, u64>,
+    /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
+    drills: BTreeMap<PathBuf, (u64, bool)>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -476,6 +480,8 @@ struct App {
     job: Job,
     /// The backup last checked and what the check found.
     verified: Option<(PathBuf, Result<String, String>)>,
+    /// The backup last given a test restore and what it found.
+    drilled: Option<(PathBuf, Result<String, String>)>,
     /// The last restore or transfer: what it did and how many files and apps failed, or why it stopped.
     restore_msg: Option<Result<(String, usize), String>>,
     /// What the last export made, and its folder for the Open folder button.
@@ -807,6 +813,7 @@ impl App {
             drive_size: None,
             held: None,
             speeds: prefs.speeds,
+            drills: prefs.drills,
             progress_from: Instant::now(),
             timed: false,
             paused_at: None,
@@ -840,6 +847,7 @@ impl App {
             restore_report: None,
             job: Job::Backup,
             verified: None,
+            drilled: None,
             restore_msg: None,
             export_msg: None,
             checking: None,
@@ -900,6 +908,7 @@ impl App {
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
             speeds: self.speeds.clone(),
+            drills: self.drills.clone(),
         }
     }
 }
