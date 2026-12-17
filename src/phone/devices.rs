@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Phones on ADB; if none, phones in "File transfer" (MTP) mode.
+/// Phones on ADB and phones in "File transfer" (MTP) mode.
 pub fn detect() -> Vec<Phone> {
     detect_in(Link::local().devices())
 }
@@ -16,9 +16,6 @@ pub fn detect() -> Vec<Phone> {
 /// [`detect`] with the list of devices adb gave (`adb devices -l`), None when it gave none.
 pub fn detect_in(list: Option<String>) -> Vec<Phone> {
     let mut phones = list.map(|o| parse_adb_devices(&o)).unwrap_or_default();
-    // Said only when no phone can be used: a stuck phone may still be in File transfer mode.
-    let stuck = phones.contains(&Phone::Stuck);
-    phones.retain(|p| p != &Phone::Stuck);
     drop_wifi_twins(&mut phones, listed_id);
     for p in &mut phones {
         if let Phone::Adb {
@@ -35,30 +32,60 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             *form = form_in(&out);
         }
     }
-    if !phones.is_empty() {
-        return phones;
-    }
-    let mtp: Vec<Phone> = mtp_rs::mtp::MtpDevice::list_devices()
+    let mtp = mtp_rs::mtp::MtpDevice::list_devices()
         .unwrap_or_default()
         .into_iter()
         .filter(|d| is_phone(d.vendor_id))
-        .map(|d| Phone::Mtp {
+        .map(|d| Mtp {
+            serial: d.serial_number,
             name: d
                 .product
                 .or(d.manufacturer)
                 .unwrap_or_else(|| "Phone".into()),
         })
         .collect();
-    if !mtp.is_empty() {
-        return mtp;
-    }
-    if stuck {
-        vec![Phone::Stuck]
-    } else if usb_problem() {
+    let phones = with_mtp(phones, mtp);
+    if phones.is_empty() && usb_problem() {
         vec![Phone::UsbFailed]
     } else {
-        Vec::new()
+        phones
     }
+}
+
+/// A phone in File transfer mode, as Windows lists it.
+struct Mtp {
+    serial: Option<String>,
+    name: String,
+}
+
+/// The ADB devices with the phones in File transfer mode added. A device that cannot be used on
+/// ADB (not allowed yet, a TV, a watch) never hides a phone in File transfer mode; only a phone
+/// already listed on ADB by USB with the same serial is left out, as it is the same phone. A
+/// stuck ADB device is said only when nothing else is there: it may be in File transfer mode.
+fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
+    let stuck = phones.contains(&Phone::Stuck);
+    phones.retain(|p| p != &Phone::Stuck);
+    let on_adb: std::collections::HashSet<&str> = phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Adb {
+                serial,
+                wifi: false,
+                ..
+            } => Some(serial.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mtp: Vec<Phone> = mtp
+        .into_iter()
+        .filter(|m| !m.serial.as_deref().is_some_and(|s| on_adb.contains(s)))
+        .map(|m| Phone::Mtp { name: m.name })
+        .collect();
+    phones.extend(mtp);
+    if phones.is_empty() && stuck {
+        phones.push(Phone::Stuck);
+    }
+    phones
 }
 
 /// One phone on both USB and Wi-Fi is listed twice: keeps the faster USB entry. Two phones that
@@ -386,6 +413,53 @@ mod tests {
         let mut phones = vec![usb("192.168.1.5:5555"), usb("192.168.1.6:5555")];
         drop_wifi_twins(&mut phones, |_| "same".into());
         assert_eq!(serials(&phones), ["192.168.1.5:5555", "192.168.1.6:5555"]);
+    }
+
+    fn mtp(serial: &str) -> Mtp {
+        Mtp {
+            serial: Some(serial.into()),
+            name: serial.into(),
+        }
+    }
+
+    fn in_file_transfer(phones: &[Phone]) -> Vec<&str> {
+        phones
+            .iter()
+            .filter_map(|p| match p {
+                Phone::Mtp { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_device_not_usable_on_adb_does_not_hide_a_phone_in_file_transfer_mode() {
+        let tv = Phone::Adb {
+            serial: "TV1".into(),
+            model: "TV".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            form: Form::Tv,
+        };
+        for adb in [vec![Phone::Unauthorized], vec![tv], vec![Phone::Stuck]] {
+            let phones = with_mtp(adb, vec![mtp("R58M")]);
+            assert_eq!(in_file_transfer(&phones), ["R58M"]);
+            assert!(!phones.contains(&Phone::Stuck));
+        }
+    }
+
+    #[test]
+    fn a_phone_on_adb_by_usb_is_not_listed_again_in_file_transfer_mode() {
+        let phones = with_mtp(vec![usb("R58M")], vec![mtp("R58M"), mtp("OTHER")]);
+        assert_eq!(serials(&phones), ["R58M"]);
+        assert_eq!(in_file_transfer(&phones), ["OTHER"]);
+    }
+
+    #[test]
+    fn a_stuck_device_is_said_only_when_nothing_else_is_there() {
+        assert!(with_mtp(vec![Phone::Stuck], Vec::new()) == [Phone::Stuck]);
+        assert!(with_mtp(Vec::new(), Vec::new()).is_empty());
     }
 
     #[test]
