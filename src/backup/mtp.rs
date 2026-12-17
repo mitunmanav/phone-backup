@@ -3,10 +3,10 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
-    Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Journal, RENAMED, RENAMED_JOURNAL,
-    backup_rel, load_names_counted, load_renamed_counted, load_sum_file, name_change_line,
-    read_sums, renamed_damage_note, save_names, save_renamed, unhashed, update_sums_before,
-    write_sums,
+    Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Held, Journal, RENAMED, RENAMED_JOURNAL,
+    drop_sums, give_back_sums, load_names_counted, load_renamed_counted, load_sum_file,
+    name_change_line, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
+    update_sums_before,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
@@ -84,6 +84,56 @@ struct Walked {
     sums: HashMap<PathBuf, String>,
     /// The run has written the checksum file, which then holds no damaged lines any more.
     sums_written: bool,
+    /// The sums taken out of the checksum file before their files were downloaded; those of
+    /// files not replaced go back when the sums are saved, however the walk ended.
+    held: Held,
+}
+
+impl Walked {
+    /// Takes the sums of a folder's files about to be replaced out of the checksum file (see
+    /// `checksums::drop_sums`). With "check contents" on, that is every file of the folder.
+    fn drop_sums(
+        &mut self,
+        root: &Path,
+        sums: &mut BTreeMap<BackupRel, String>,
+        replacing: &[&Path],
+    ) -> Result<(), String> {
+        if drop_sums(root, sums, replacing, &mut self.held)
+            .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
+        {
+            self.sums_written = true;
+        }
+        Ok(())
+    }
+
+    /// Saves the checksums once the walk has ended, however it ended: the copies made, the
+    /// files kept, and `sums`, the checksum file as the walk left it (`damaged` when it has
+    /// lines that could not be used). Returns the sums as saved too.
+    fn save_sums(
+        &mut self,
+        root: &Path,
+        sums: BTreeMap<BackupRel, String>,
+        damaged: bool,
+        disk: &Disk,
+        rec: &Recorder,
+        report: &dyn Fn(Msg),
+    ) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+        // Taken, not copied: nothing reads the kept list after this.
+        let mut known = std::mem::take(&mut self.kept);
+        known.extend(self.copied.iter().cloned());
+        let mut ready = std::mem::take(&mut self.sums);
+        let copied: HashSet<&Path> = self.copied.iter().map(PathBuf::as_path).collect();
+        let held = std::mem::take(&mut self.held);
+        give_back_sums(held, |p| copied.contains(p), &mut ready, &mut known);
+        // What the run knows of the folder and its sums, so neither is read again to save them.
+        let before = Before {
+            sums,
+            damaged: damaged && !self.sums_written,
+            disk,
+            removed: rec.removed(),
+        };
+        update_sums_before(root, &self.copied, &known, ready, before, report)
+    }
 }
 
 /// Backs up the phone in File transfer mode, on the calling thread. Run by `futures`' own small
@@ -161,7 +211,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
-    let mut sums_damaged = damaged.is_some();
+    let sums_damaged = damaged.is_some();
     let mut sums = sum_file.sums;
     let mut journals = Journals::open(&root)
         .map_err(|e| cannot(&format!("{RENAMED_JOURNAL} or {CARD_NAMES_JOURNAL}"), e))?;
@@ -210,19 +260,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {
         problems.push(card_names_lost(&e));
     }
-    // Taken, not copied: nothing reads the kept list after this.
-    let mut known = std::mem::take(&mut w.kept);
-    known.extend(w.copied.iter().cloned());
-    let ready = std::mem::take(&mut w.sums);
-    sums_damaged &= !w.sums_written;
-    // What the run knows of the folder and its sums, so neither is read again to save them.
-    let before = Before {
-        sums,
-        damaged: sums_damaged,
-        disk: &disk,
-        removed: rec.removed(),
-    };
-    let saved_sums = match update_sums_before(&root, &w.copied, &known, ready, before, report) {
+    let saved_sums = match w.save_sums(&root, sums, sums_damaged, &disk, &rec, report) {
         Ok((0, sums)) => Some(sums),
         Ok((n, sums)) => {
             problems.push(unhashed(n));
@@ -629,11 +667,7 @@ async fn walk(
             // `sha256sum -c` still passes. The walk lists a folder only once the one before is
             // copied, so it cannot drop the sums of several folders in one write.
             let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
-            if drop_sums(root, sums, &replacing)
-                .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
-            {
-                w.sums_written = true;
-            }
+            w.drop_sums(root, sums, &replacing)?;
             if !wanted.is_empty() {
                 journals.save_first(root, names, cards)?;
             }
@@ -770,33 +804,6 @@ fn keep(
         w.undated = w.undated.saturating_add(1);
     }
     w.kept.push(local.to_path_buf());
-}
-
-/// Drops the checksum lines of the files `replacing` (and of a plain copy beside a sealed one)
-/// from `sums` and from the backup's checksum file, in one write. Nothing is written when none
-/// has a line; true when the file was written. When the write fails, `sums` stays as the file
-/// still is.
-fn drop_sums(
-    root: &Path,
-    sums: &mut BTreeMap<BackupRel, String>,
-    replacing: &[&Path],
-) -> io::Result<bool> {
-    let mut dropped = Vec::new();
-    for path in replacing {
-        for p in [path.to_path_buf(), plain_path(path)] {
-            if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
-                dropped.push((key, sum));
-            }
-        }
-    }
-    if dropped.is_empty() {
-        return Ok(false);
-    }
-    if let Err(e) = write_sums(root, sums) {
-        sums.extend(dropped);
-        return Err(e);
-    }
-    Ok(true)
 }
 
 /// The problem line for a phone file whose path has a line break, in its own name or a
@@ -1107,7 +1114,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::checksums::{load_sums, sha256, update_sums};
+    use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
     use crate::disk::{After, Killable, cut_off};
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
@@ -1229,8 +1236,56 @@ mod tests {
         // A folder where the checksum file goes: nothing can be written there.
         fs::create_dir_all(root.join(crate::backup::CHECKSUMS).join("x")).unwrap();
 
-        assert!(drop_sums(root, &mut sums, &[&local]).is_err());
+        assert!(drop_sums(root, &mut sums, &[&local], &mut Held::default()).is_err());
         assert!(sums.contains_key("files/a.jpg"));
+    }
+
+    #[test]
+    fn a_walk_stopped_after_the_first_file_of_a_folder_keeps_every_other_sum() {
+        // With "check contents" on, every file of the folder is listed to compare, so all their
+        // sums leave the checksum file before the first download. Stop comes after the first.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| root.join(format!("files/DCIM/{n}.jpg")))
+            .collect();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        for p in &paths {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &paths, &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let disk = Disk::read(root);
+        let rec = Recorder::named(root, "r1", 1);
+        let mut w = Walked::default();
+
+        let replacing: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        w.drop_sums(root, &mut sums, &replacing).unwrap();
+        place(
+            downloaded(&paths[0], b"new"),
+            &paths[0],
+            false,
+            3,
+            false,
+            &rec,
+        )
+        .unwrap();
+        w.sums.insert(paths[0].clone(), sha256(&paths[0]).unwrap());
+        w.copied.push(paths[0].clone());
+        // Stopped here: b and c were never downloaded.
+        let (_, saved) = w
+            .save_sums(root, sums, false, &disk, &rec, &|_| {})
+            .unwrap();
+
+        // A restore leaves out any file with no sum (`not_whole`), so each keeps one.
+        for p in &paths {
+            let key = backup_rel(root, p).unwrap();
+            assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+        }
+        assert_eq!(load_sums(root).unwrap(), saved);
+        let checked = crate::backup::checksums::verify(root, &|_| {});
+        assert!(checked.is_ok(), "{checked:?}");
     }
 
     #[test]
@@ -1244,7 +1299,7 @@ mod tests {
         let mut sums = load_sums(root).unwrap();
         let rec = Recorder::named(root, "r1", 1);
 
-        drop_sums(root, &mut sums, &[&local]).unwrap();
+        drop_sums(root, &mut sums, &[&local], &mut Held::default()).unwrap();
         place(downloaded(&local, b"new"), &local, false, 3, false, &rec).unwrap();
         // The app ends here. The next run finds the copy up to date, so it is only kept.
         drop(rec);
@@ -1300,7 +1355,7 @@ mod tests {
 
                 let (_, cut) = cut_off(n, after, || -> io::Result<()> {
                     let rec = Recorder::named(root, "r1", 1);
-                    drop_sums(root, &mut sums, &[&all[0], &all[1]])?;
+                    drop_sums(root, &mut sums, &[&all[0], &all[1]], &mut Held::default())?;
                     for path in &all {
                         let mut staged = Staged::new(path)?;
                         staged.file()?.write_all(b"new")?;
@@ -1359,7 +1414,7 @@ mod tests {
             'walk: for folder in &folders {
                 let locals: Vec<PathBuf> = folder.iter().map(|p| root.join(p)).collect();
                 let replacing: Vec<&Path> = locals.iter().map(PathBuf::as_path).collect();
-                drop_sums(root, &mut sums, &replacing).unwrap();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
                 for local in &locals {
                     if placed == cut {
                         break 'walk;
@@ -1404,10 +1459,16 @@ mod tests {
 
         let written: usize = files
             .iter()
-            .map(|f| usize::from(drop_sums(root, &mut sums, &[f]).unwrap()))
+            .map(|f| usize::from(drop_sums(root, &mut sums, &[f], &mut Held::default()).unwrap()))
             .sum();
         // A folder with nothing listed to replace writes nothing.
-        let none = drop_sums(root, &mut sums, &[&root.join("files/new.jpg")]).unwrap();
+        let none = drop_sums(
+            root,
+            &mut sums,
+            &[&root.join("files/new.jpg")],
+            &mut Held::default(),
+        )
+        .unwrap();
 
         assert_eq!((written, none), (5, false));
         assert!(load_sums(root).unwrap().is_empty());
@@ -2100,7 +2161,7 @@ mod tests {
             let started = Instant::now();
             for folder in &folders {
                 let replacing: Vec<&Path> = folder.iter().map(PathBuf::as_path).collect();
-                drop_sums(root, &mut sums, &replacing).unwrap();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
             }
             let took = started.elapsed();
 

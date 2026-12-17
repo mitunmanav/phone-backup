@@ -1,8 +1,9 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    Before, CHECKSUMS, Hasher, RENAMED, load_renamed_counted, load_sum_file, read_sums, rel,
-    renamed_damage_note, save_renamed, unhashed, update_sums_before, update_sums_with, write_sums,
+    Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
+    load_sum_file, read_sums, renamed_damage_note, save_renamed, unhashed, update_sums_before,
+    update_sums_with,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -917,6 +918,9 @@ struct Copied {
     arrived: Vec<Job>,
     /// Every file that needed a copy, arrived or not.
     tried: Vec<PathBuf>,
+    /// Files whose sums left the checksum file before the copy and were not replaced, so get
+    /// them back (see `checksums::give_back_sums`).
+    given_back: Vec<PathBuf>,
     errors: Vec<String>,
     /// Sums of arrived files, hashed while copying, and the sums from before the run of files
     /// that needed a copy but did not get one, so were not changed.
@@ -972,6 +976,7 @@ impl Copied {
         fresh.extend(written.iter().cloned());
         let mut known = known.to_vec();
         known.extend(self.tried.iter().cloned());
+        known.extend(self.given_back.iter().cloned());
         known.extend(written.iter().cloned());
         (fresh, known)
     }
@@ -995,15 +1000,12 @@ fn copy_files(
 ) -> Result<Copied, String> {
     let tried: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let mut sums = before.clone();
-    let dropped = tried
-        .iter()
-        .filter(|p| sums.remove(rel(root, p).as_str()).is_some())
-        .count();
-    if dropped > 0 {
-        write_sums(root, &sums).map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
-    }
+    let mut held = Held::default();
+    let refs: Vec<&Path> = tried.iter().map(PathBuf::as_path).collect();
+    let written = drop_sums(root, &mut sums, &refs, &mut held)
+        .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
     // Written again, the file has no damaged lines left.
-    let damaged = damaged && dropped == 0;
+    let damaged = damaged && !written;
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let tile = |j: &Job| {
@@ -1060,16 +1062,14 @@ fn copy_files(
             rec.added(&j.local, j.size);
         }
     }
-    let arrived: HashSet<&PathBuf> = pulled.arrived.iter().map(|j| &j.local).collect();
+    let arrived: HashSet<&Path> = pulled.arrived.iter().map(|j| j.local.as_path()).collect();
     let mut ready = hasher.finish();
     ready.extend(made.into_inner());
-    for p in tried.iter().filter(|p| !arrived.contains(p)) {
-        if let Some(sum) = before.get(rel(root, p).as_str()) {
-            ready.insert(p.clone(), sum.clone());
-        }
-    }
+    let mut given_back = Vec::new();
+    give_back_sums(held, |p| arrived.contains(p), &mut ready, &mut given_back);
     let copied = Copied {
         tried,
+        given_back,
         errors: pulled.errors,
         ready,
         arrived: pulled.arrived,
@@ -1375,7 +1375,7 @@ mod tests {
     fn at(root: &Path, path: &str) -> PathBuf {
         root.at(&BackupRel::new(path).unwrap())
     }
-    use crate::backup::checksums::sha256;
+    use crate::backup::checksums::{sha256, write_sums};
     use crate::backup::pull::tests::{FakePhone, job};
 
     /// A [`FakePhone`] that holds no ID file and keeps the one it is given.

@@ -613,6 +613,59 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
     })
 }
 
+/// Sums a backup run has taken out of the checksum file while their files may be replaced, by
+/// file. See [`drop_sums`] and [`give_back_sums`].
+pub(crate) type Held = HashMap<PathBuf, String>;
+
+/// Takes the sums of the `replacing` files, and of the plain copy beside each sealed one, out
+/// of `sums`, and saves the rest in one write, so a run cut off after a replace never leaves an
+/// old sum beside a new copy and `sha256sum -c` still passes. What it takes goes in `held`,
+/// for [`give_back_sums`]. True when it wrote; a failed write leaves `sums` and `held` as they
+/// were. The USB-debugging and File transfer backups both use it, so they cannot drift apart.
+pub(crate) fn drop_sums(
+    root: &Path,
+    sums: &mut BTreeMap<BackupRel, String>,
+    replacing: &[&Path],
+    held: &mut Held,
+) -> io::Result<bool> {
+    let mut taken = Vec::new();
+    for path in replacing {
+        for p in [path.to_path_buf(), crate::store::plain_path(path)] {
+            if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
+                taken.push((p, key, sum));
+            }
+        }
+    }
+    if taken.is_empty() {
+        return Ok(false);
+    }
+    if let Err(e) = write_sums(root, sums) {
+        sums.extend(taken.into_iter().map(|(_, key, sum)| (key, sum)));
+        return Err(e);
+    }
+    held.extend(taken.into_iter().map(|(p, _, sum)| (p, sum)));
+    Ok(true)
+}
+
+/// Gives back the sums [`drop_sums`] held for files the run did not replace, however the run
+/// ended: each goes in `ready`, unless that has a newer one, and its file in `known`, so saving
+/// the sums puts it back for each file still there. Without this, a file the run never reached
+/// would have no sum, and a restore would leave it out as possibly cut off.
+pub(crate) fn give_back_sums(
+    held: Held,
+    replaced: impl Fn(&Path) -> bool,
+    ready: &mut HashMap<PathBuf, String>,
+    known: &mut Vec<PathBuf>,
+) {
+    for (p, sum) in held {
+        if replaced(&p) {
+            continue;
+        }
+        known.push(p.clone());
+        ready.entry(p).or_insert(sum);
+    }
+}
+
 /// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
 /// which finds the file unsigned.
 pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
@@ -1674,6 +1727,39 @@ mod tests {
         });
         assert_eq!(from_start, fresh_look);
         assert!(from_start.contains("files/a.jpg"));
+    }
+
+    #[test]
+    fn held_sums_come_back_for_every_file_not_replaced_and_its_plain_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        // a.jpg is about to be sealed as a.jpg.pbenc; b.jpg and c.jpg are to be replaced.
+        let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|n| root.join("files").join(n));
+        for p in [&a, &b, &c] {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &[a.clone(), b.clone(), c.clone()], &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let sealed = crate::password::crypt::sealed_path(&a);
+        let mut held = Held::default();
+
+        let wrote = drop_sums(root, &mut sums, &[&sealed, &b, &c], &mut held).unwrap();
+        assert!(wrote);
+        assert!(load_sums(root).unwrap().is_empty());
+        // Only c.jpg was replaced before the run ended.
+        fs::write(&c, "new").unwrap();
+        let (mut ready, mut known) = (HashMap::new(), Vec::new());
+        give_back_sums(held, |p| p == c, &mut ready, &mut known);
+        known.push(c.clone());
+        update_sums_with(root, std::slice::from_ref(&c), &known, ready, &|_| {}).unwrap();
+
+        let saved = load_sums(root).unwrap();
+        for p in [&a, &b, &c] {
+            let key = backup_rel(root, p).unwrap();
+            assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+        }
+        assert!(verify(root, &|_| {}).is_ok());
     }
 
     mod big {
