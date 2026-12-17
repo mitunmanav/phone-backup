@@ -771,7 +771,9 @@ pub fn serve(personal: Arc<Mutex<Personal>>, inbox: Inbox, token: &str, proof: &
                 said[0]["ok"] != true
             };
             let said: String = said.iter().map(|answer| format!("{answer}\n")).collect();
-            if request["op"] == "insert" && lock(&personal).hang_up_after_insert {
+            if request["op"] == "insert"
+                && std::mem::take(&mut lock(&personal).hang_up_after_insert)
+            {
                 return;
             }
             if out.write_all(said.as_bytes()).is_err() {
