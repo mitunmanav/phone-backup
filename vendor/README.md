@@ -24,3 +24,10 @@ Changed: `src/decoder.rs`, the Exif. Its length came from the file and was given
 whole, so a damaged photo claiming a terabyte of Exif closed the app. An Exif longer than the
 rest of the file, or than 16 MiB, is now left out, and its place is added without overflowing.
 `src/tools/heic/damaged.rs` (`an_exif_claiming_a_terabyte_is_left_out`) checks it.
+
+Changed: `src/decoder.rs`, the image data (`mdat`). Its size came from the file and was given to
+the memory before it was read, so a tiny damaged file could ask for the whole limit, and a 64-bit
+size could overflow the limit's check. Image data longer than the rest of the file is now refused
+before any memory is given to it, data "to the end of the file" is checked before it is read, and
+the check cannot overflow. `src/tools/heic/damaged.rs`
+(`image_data_claiming_more_than_the_file_is_refused_before_it_is_read`) checks it.

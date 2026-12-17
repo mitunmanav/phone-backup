@@ -254,3 +254,24 @@ fn an_exif_claiming_a_terabyte_is_left_out() {
     assert!(d.decode().is_ok());
     assert_eq!(d.exif_data(), None);
 }
+
+/// `ftyp` and then an `mdat` box that says it holds `claimed` bytes, given as a 64-bit size,
+/// with 8 bytes in it.
+fn image_data_claiming(claimed: u64) -> Vec<u8> {
+    let mut b = part(0, 0x1c);
+    b.extend(1u32.to_be_bytes());
+    b.extend(b"mdat");
+    b.extend(claimed.to_be_bytes());
+    b.extend([0; 8]);
+    b
+}
+
+#[test]
+fn image_data_claiming_more_than_the_file_is_refused_before_it_is_read() {
+    for claimed in [100 << 20, u64::MAX] {
+        let bytes = image_data_claiming(claimed);
+        let e = decoder(&bytes).decode_headers().unwrap_err();
+
+        assert!(format!("{e:?}").contains("longer than the file"), "{e:?}");
+    }
+}

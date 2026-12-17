@@ -206,22 +206,23 @@ where
                     // the last one (the bytes between boxes are zero).
                     trace!("Found MDAT section :{:?}", header.get_total_size());
                     let payload_start_offset = self.stream.position()?;
-                    let payload = match header.get_total_size() {
-                        BoxSize::Absolute(total_size) => {
-                            let payload_size = total_size.saturating_sub(header.get_header_size());
-                            self.check_mdat_size(payload_start_offset, payload_size)?;
-                            let mut output = vec![0; payload_size as usize];
-                            self.stream.read_exact_bytes(&mut output)?;
-                            output
-                        }
-                        BoxSize::ToEnd => {
-                            // read to end of file/stream
-                            let mut output = Vec::with_capacity(1024);
-                            self.stream.read_all(&mut output)?;
-                            self.check_mdat_size(payload_start_offset, output.len() as u64)?;
-                            output
-                        }
+                    // Its size is checked before any memory is given to it:
+                    // a damaged size could otherwise ask for far more than
+                    // the file holds.
+                    let left = self.bytes_left()?;
+                    let payload_size = match header.get_total_size() {
+                        BoxSize::Absolute(total_size) => total_size.saturating_sub(header.get_header_size()),
+                        // to the end of the file
+                        BoxSize::ToEnd => left,
                     };
+                    if payload_size > left {
+                        return Err(HeicErrors::Generic {
+                            msg: format!("MDAT of {payload_size} bytes is longer than the file"),
+                        });
+                    }
+                    self.check_mdat_size(payload_start_offset, payload_size)?;
+                    let mut payload = vec![0; payload_size as usize];
+                    self.stream.read_exact_bytes(&mut payload)?;
                     match &mut self.mdat_section {
                         Some(mdat) if payload_start_offset >= mdat.start_offset + mdat.raw_data.len() as u64 => {
                             let gap = payload_start_offset - mdat.start_offset;
@@ -1048,12 +1049,20 @@ where
         Ok(())
     }
 
+    /// How many bytes of the file are after the reader.
+    fn bytes_left(&mut self) -> Result<u64, HeicErrors> {
+        let here = self.stream.position()?;
+        let end = self.stream.seek(ZSeekFrom::End(0))?;
+        self.stream.seek(ZSeekFrom::Start(here))?;
+        Ok(end.saturating_sub(here))
+    }
+
     /// Check that the image data, with an `mdat` payload of `payload_size`
     /// bytes at `payload_start` added, stays within
     /// [`hevc_max_mdat_size`](DecoderOptions::hevc_max_mdat_size).
     fn check_mdat_size(&self, payload_start: u64, payload_size: u64) -> Result<(), HeicErrors> {
         let start = self.mdat_section.as_ref().map_or(payload_start, |m| m.start_offset);
-        let total = (payload_start + payload_size).saturating_sub(start);
+        let total = payload_start.checked_add(payload_size).unwrap_or(u64::MAX).saturating_sub(start);
         if total > self.options.hevc_max_mdat_size() as u64 {
             return Err(HeicErrors::Generic {
                 msg: format!(
@@ -1164,10 +1173,8 @@ where
             trace!("Exif data length: ({exif_data_length} bytes)");
             // A damaged length must not ask for more memory than the file
             // could hold, or than any real Exif needs.
-            let here = self.stream.position()?;
-            let end = self.stream.seek(ZSeekFrom::End(0))?;
-            self.stream.seek(ZSeekFrom::Start(here))?;
-            if exif_data_length > MAX_EXIF_SIZE || exif_data_length as u64 > end.saturating_sub(here) {
+            let left = self.bytes_left()?;
+            if exif_data_length > MAX_EXIF_SIZE || exif_data_length as u64 > left {
                 return Err(HeicErrors::Generic {
                     msg: format!("Exif of {exif_data_length} bytes is longer than the file or {MAX_EXIF_SIZE} bytes"),
                 });
