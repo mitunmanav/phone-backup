@@ -629,10 +629,14 @@ fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
 
 impl App {
     /// Bigger windows get bigger everything, not just more empty space, up to 120%. Ctrl+plus
-    /// or minus turns this off for good: the user's own zoom always wins.
+    /// or minus turns this off: the user's own zoom always wins. Ctrl+0, back to 100%, turns
+    /// it on again.
     fn auto_zoom(&mut self, ctx: &egui::Context) {
-        let Some(set) = self.auto_zoom else { return };
         let z = ctx.zoom_factor();
+        if self.auto_zoom.is_none() && z == 1.0 {
+            self.auto_zoom = Some(z);
+        }
+        let Some(set) = self.auto_zoom else { return };
         if (z - set).abs() > 0.001 {
             self.auto_zoom = None;
             return;
@@ -1071,6 +1075,33 @@ mod tests {
 
         assert!(!app.running());
         assert!(app.verified.is_some());
+    }
+
+    #[test]
+    fn auto_zoom_comes_back_once_a_zoom_by_hand_is_reset() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        assert!(app.auto_zoom.is_some());
+        // A zoom set takes effect from the next frame.
+        let frame = |app: &mut App| {
+            let mut out = ctx.run_ui(Default::default(), |ui| app.auto_zoom(ui.ctx()));
+            out.textures_delta.clear();
+        };
+
+        // Ctrl and + zooms by hand: auto zoom stands aside.
+        ctx.set_zoom_factor(1.5);
+        frame(&mut app);
+        assert!(app.auto_zoom.is_none());
+        frame(&mut app);
+        assert!(app.auto_zoom.is_none());
+
+        // Ctrl and 0 puts the zoom back: auto zoom takes over again.
+        ctx.set_zoom_factor(1.0);
+        frame(&mut app);
+        assert!(app.auto_zoom.is_some());
     }
 
     #[test]
