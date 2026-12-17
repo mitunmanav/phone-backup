@@ -103,13 +103,13 @@ const GOOGLE: &str = "Google LLC";
 /// True when the program at `path` carries a valid code signature, from a certificate Windows
 /// trusts, made out to Google. Anything else, an unsigned file included, is false.
 #[cfg(windows)]
-fn signed_by_google(path: &Path) -> bool {
+pub(crate) fn signed_by_google(path: &Path) -> bool {
     windows::signer(path).as_deref() == Some(GOOGLE)
 }
 
 /// Code signatures are a Windows matter: elsewhere nothing is downloaded.
 #[cfg(not(windows))]
-fn signed_by_google(_: &Path) -> bool {
+pub(crate) fn signed_by_google(_: &Path) -> bool {
     false
 }
 

@@ -6,23 +6,59 @@ use crate::phone::link::{Line, Link};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
 /// default Android SDK folder. Most people never install the SDK, so the adb this app downloads
-/// is the normal case.
+/// is the normal case. Only an adb signed by Google counts: this app's folder or PATH may hold
+/// any program of that name.
 pub fn adb_path() -> Option<PathBuf> {
-    // Every adb command asks, so the last answer is kept while that file is still there.
-    static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
+    // Every adb command asks, so the last answer is kept while that file is still there,
+    // unchanged.
+    static FOUND: Mutex<Option<(PathBuf, SystemTime)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if found.as_ref().is_none_or(|p| !p.is_file()) {
-        *found = find_adb();
+    if found
+        .as_ref()
+        .is_none_or(|(p, time)| file_time(p) != Some(*time))
+    {
+        *found = find_adb().and_then(|p| Some((file_time(&p)?, p)).map(|(t, p)| (p, t)));
     }
-    found.clone()
+    found.as_ref().map(|(p, _)| p.clone())
+}
+
+/// When the file at `path` last changed; None when it is not a file.
+fn file_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+}
+
+/// `trusted` for each adb file once while it is unchanged: checking a signature takes a moment,
+/// and with no good adb found the search runs on every adb command.
+fn trusted_once(path: &Path) -> bool {
+    static SEEN: Mutex<BTreeMap<(PathBuf, SystemTime), bool>> = Mutex::new(BTreeMap::new());
+    let Some(time) = file_time(path) else {
+        return false;
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    *seen
+        .entry((path.to_path_buf(), time))
+        .or_insert_with(|| trusted(path))
+}
+
+/// Windows checks the code signature (see `setup::signed_by_google`). Elsewhere there is none to
+/// check, and this app downloads nothing.
+fn trusted(path: &Path) -> bool {
+    if cfg!(windows) {
+        crate::phone::setup::signed_by_google(path)
+    } else {
+        true
+    }
 }
 
 fn find_adb() -> Option<PathBuf> {
@@ -31,18 +67,24 @@ fn find_adb() -> Option<PathBuf> {
         .unwrap_or_default();
     let sdk = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
-    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk)
+    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once)
 }
 
-/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`.
-fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Option<PathBuf>) -> Option<PathBuf> {
+/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
+/// the first file there that `trusted` vouches for.
+fn find_adb_in(
+    tools: &[PathBuf],
+    on_path: Vec<PathBuf>,
+    sdk: Option<PathBuf>,
+    trusted: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
         .chain(on_path)
         .chain(sdk)
         .map(|d| d.join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file() && trusted(p))
 }
 
 /// The program `adb()` starts. With no adb found it is an empty name, which fails to start
@@ -844,7 +886,35 @@ mod tests {
         fs::write(&adb_exe, "").unwrap();
 
         let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(find_adb_in(&dirs, vec![], None), Some(adb_exe));
+        assert_eq!(find_adb_in(&dirs, vec![], None, &|_| true), Some(adb_exe));
+    }
+
+    #[test]
+    fn an_adb_not_signed_by_google_beside_the_app_is_skipped() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        fs::write(app.path().join(name), "MZ").unwrap();
+        let good = tools.path().join("platform-tools").join(name);
+        fs::create_dir(good.parent().unwrap()).unwrap();
+        fs::write(&good, "MZ").unwrap();
+
+        let dirs = [app.path().into(), tools.path().into()];
+        let only_good = |p: &Path| p == good;
+        assert_eq!(
+            find_adb_in(&dirs, vec![], None, &only_good),
+            Some(good.clone())
+        );
+        assert_eq!(find_adb_in(&dirs[..1], vec![], None, &only_good), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unsigned_adb_is_not_trusted() {
+        let app = tempfile::tempdir().unwrap();
+        let planted = app.path().join("adb.exe");
+        fs::write(&planted, "MZ").unwrap();
+        assert!(!trusted_once(&planted));
     }
 
     #[test]
