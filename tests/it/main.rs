@@ -23,3 +23,4 @@ mod password;
 mod phone;
 mod restore;
 mod tools;
+mod whatsapp;

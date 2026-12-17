@@ -16,4 +16,5 @@ pub mod phone;
 pub mod restore;
 pub mod store;
 pub mod tools;
+pub mod whatsapp;
 pub mod words;

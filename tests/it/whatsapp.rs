@@ -1,0 +1,93 @@
+//! WhatsApp's own chat backup: found on the phone, kept whole by a files backup, and found
+//! again in the backup.
+
+use crate::common::{FakePhone, back_up, folder};
+use phone_backup::whatsapp::{App, Lock, in_backup, on_phone};
+
+const CHATS: &str = "/sdcard/Android/media/com.whatsapp/WhatsApp/Databases";
+const BUSINESS: &str = "/sdcard/Android/media/com.whatsapp.w4b/WhatsApp Business/Databases";
+
+#[test]
+fn both_apps_chat_backups_are_found_on_the_phone_with_their_dates() {
+    let phone = FakePhone::new();
+    phone.put_at(
+        &format!("{CHATS}/msgstore.db.crypt15"),
+        "today",
+        1_765_900_000,
+    );
+    phone.put_at(
+        &format!("{CHATS}/msgstore-2026-12-15.1.db.crypt15"),
+        "older",
+        1_765_800_000,
+    );
+    phone.put_at(&format!("{CHATS}/wa.db.crypt15"), "contacts", 1_765_900_000);
+    phone.put_at(
+        &format!("{BUSINESS}/msgstore.db.crypt14"),
+        "shop",
+        1_765_700_000,
+    );
+
+    let found = on_phone(&phone).unwrap();
+
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].app, App::WhatsApp);
+    assert_eq!(found[0].name, "msgstore.db.crypt15");
+    assert_eq!(found[0].when, Some(1_765_900_000));
+    assert_eq!(found[0].size, "today".len() as u64);
+    assert_eq!(found[1].app, App::Business);
+    assert_eq!(found[1].lock, Lock::Crypt14);
+}
+
+#[test]
+fn a_phone_without_whatsapp_has_no_chat_backup() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+
+    assert_eq!(on_phone(&phone).unwrap(), Vec::new());
+}
+
+#[test]
+fn a_files_backup_keeps_the_chat_backup_and_finds_it_again() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    let whatsapp = "/sdcard/Android/media/com.whatsapp/WhatsApp";
+    phone.put(&format!("{CHATS}/msgstore.db.crypt15"), "chats");
+    phone.put(
+        &format!("{whatsapp}/Backups/settings.json.crypt15"),
+        "settings",
+    );
+    phone.put(
+        &format!("{whatsapp}/Media/WhatsApp Images/IMG-1.jpg"),
+        "photo",
+    );
+    phone.put(
+        &format!("{whatsapp}/Media/WhatsApp Stickers/s.webp"),
+        "sticker",
+    );
+    phone.put(&format!("{BUSINESS}/msgstore.db.crypt15"), "shop chats");
+
+    let root = back_up(&phone, dest.path());
+
+    let saved = root.join("files/Android/media/com.whatsapp/WhatsApp");
+    assert!(saved.join("Databases/msgstore.db.crypt15").is_file());
+    assert!(saved.join("Backups/settings.json.crypt15").is_file());
+    assert!(saved.join("Media/WhatsApp Images/IMG-1.jpg").is_file());
+    assert!(!saved.join("Media/WhatsApp Stickers/s.webp").exists());
+    let found = in_backup(&root);
+    let apps: Vec<(App, &str, u64)> = found
+        .iter()
+        .map(|(c, _)| (c.app, c.name.as_str(), c.size))
+        .collect();
+    assert_eq!(
+        apps,
+        [
+            (App::WhatsApp, "msgstore.db.crypt15", 5),
+            (App::Business, "msgstore.db.crypt15", 10)
+        ]
+    );
+    assert!(
+        found
+            .iter()
+            .all(|(c, path)| c.when.is_none() && path.is_file())
+    );
+}
