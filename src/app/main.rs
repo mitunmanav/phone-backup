@@ -921,6 +921,17 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Job news is read here, not in `ui`: eframe calls only this while the window is
+    /// minimized, so a job that ends then still plays its sound and flashes the taskbar.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.on_event(ev);
+        }
+        while let Ok(done) = self.tool_rx.try_recv() {
+            self.on_tool(done);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.auto_zoom(ui.ctx());
         // About a second first, so measured sizes and fading scroll bars have settled.
@@ -954,12 +965,6 @@ impl eframe::App for App {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis());
             eprintln!("PB_FIXTURE: frame {at}");
-        }
-        while let Ok(ev) = self.rx.try_recv() {
-            self.on_event(ev);
-        }
-        while let Ok(done) = self.tool_rx.try_recv() {
-            self.on_tool(done);
         }
         // A recovery key copied a minute ago leaves the clipboard.
         clip::clear_secret_when_due(ui.ctx());
@@ -1035,6 +1040,28 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_that_ends_while_the_window_is_minimized_is_taken_in_without_drawing() {
+        // Minimized, eframe calls only `logic`, never `ui`: the end must still be read, so the
+        // done sound plays and the taskbar flashes then, not when the window is shown again.
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        app.sound = false;
+        app.job_id = 4;
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let end = jobs::End::Msg(Msg::Verified("backup".into(), Ok("ok".into())));
+        app.tx.send(Event::End(4, end)).unwrap();
+
+        eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+
+        assert!(!app.running());
+        assert!(app.verified.is_some());
+    }
 
     #[test]
     fn the_window_draws_with_dx12_and_with_opengl_only_where_dx12_is_missing() {
