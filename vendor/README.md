@@ -74,3 +74,9 @@ Changed: `src/headers.rs`, the properties box (`ipco`). Every other list of entr
 100 MiB file could ask for about a gigabyte. More than 20,000 properties is now an error.
 `src/tools/heic/damaged.rs` (`a_properties_box_holding_more_than_20000_properties_is_refused`)
 checks it.
+
+Changed: `src/unci.rs`, padding in uncompressed (`unci`) pictures. The sizes worked out from
+row, tile and pixel padding were added and multiplied unchecked, so padding near 4 GiB on many
+components or tiles overflowed and panicked. Working out a size that overflows is now an error,
+as no data could hold it. `src/tools/heic/damaged.rs`
+(`uncompressed_padding_too_large_to_add_up_is_an_error`) checks it.

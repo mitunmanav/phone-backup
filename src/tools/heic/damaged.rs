@@ -475,3 +475,67 @@ fn a_properties_box_holding_more_than_20000_properties_is_refused() {
 
     assert!(e.contains("properties"), "{e}");
 }
+
+/// [`Photo::two_colors`] with an uncompressed (`unci`) picture of 1,024 by 1,024 one-pixel tiles
+/// instead, each compressed on its own: `padding` padding components, then its grey one, each
+/// tile's rows and the tile itself padded to `align` bytes.
+fn unci_padded(padding: u32, align: u32) -> Photo {
+    let mut photo = Photo::two_colors();
+    photo.items[0].1 = vec![0];
+    photo.iinf = full(
+        b"iinf",
+        0,
+        &[
+            &2u16.to_be_bytes()[..],
+            &infe(1, b"unci"),
+            &infe(2, b"Exif"),
+        ]
+        .concat(),
+    );
+    // Component types: grey, then padding.
+    let cmpd = [
+        &2u32.to_be_bytes()[..],
+        &0u16.to_be_bytes(),
+        &12u16.to_be_bytes(),
+    ]
+    .concat();
+    let mut uncc = [&[0u8; 8][..], &(padding + 1).to_be_bytes()].concat();
+    for _ in 0..padding {
+        uncc.extend([0, 1, 0, 0, 0]);
+    }
+    uncc.extend([0, 0, 7, 0, 0]);
+    // No subsampling, each component of all tiles in turn, no blocks or flags, no pixel size.
+    uncc.extend([0, 4, 0, 0]);
+    for n in [0, align, align, 1023, 1023] {
+        uncc.extend(u32::to_be_bytes(n));
+    }
+    photo.properties = vec![
+        full(
+            b"ispe",
+            0,
+            &[1024u32.to_be_bytes(), 1024u32.to_be_bytes()].concat(),
+        ),
+        boxed(b"cmpd", &cmpd),
+        boxed(b"uncC", &uncc),
+        // zlib, one unit per tile
+        full(b"cmpC", 0, b"zlib\x02"),
+        // One unit, its offset implied and its size in one byte.
+        full(
+            b"icef",
+            0,
+            &[&[0u8][..], &1u32.to_be_bytes(), &[1]].concat(),
+        ),
+    ];
+    photo.ipma = vec![(1, vec![1, 2, 3, 4, 5])];
+    photo
+}
+
+#[test]
+fn uncompressed_padding_too_large_to_add_up_is_an_error() {
+    // 5,000 padding components each take 2^32 - 1 bytes in each of 2^20 tiles.
+    let photo = unci_padded(5000, u32::MAX);
+
+    let e = decoded(&photo.bytes()).unwrap_err();
+
+    assert!(e.contains("padding is too large"), "{e}");
+}

@@ -158,8 +158,13 @@ fn align_up(x: u64, alignment: u32) -> u64 {
     if alignment == 0 || x.is_multiple_of(alignment) {
         x
     } else {
-        x + (alignment - x % alignment)
+        x.saturating_add(alignment - x % alignment)
     }
+}
+
+/// `size`, or an error if working it out overflowed: padding that large cannot fit in any data
+fn sized(size: Option<u64>) -> Result<u64, HeicErrors> {
+    size.ok_or_else(|| error("Uncompressed image padding is too large"))
 }
 
 impl UnciHeader {
@@ -966,10 +971,10 @@ impl TileDecoder<'_> {
                         (u64::from(e.padded_bits()) * u64::from(e.tile_w)).div_ceil(8),
                         h.row_align,
                     );
-                    tile_size += row * u64::from(e.tile_h);
+                    tile_size = sized(row.checked_mul(u64::from(e.tile_h)).and_then(|n| tile_size.checked_add(n)))?;
                 }
                 let tile_size = align_up(tile_size, h.tile_align);
-                let data = source.get(tile_index, tile_size * tile_index, tile_size)?;
+                let data = source.get(tile_index, sized(tile_size.checked_mul(tile_index))?, tile_size)?;
                 let mut bits = BitReader::new(&data);
                 for e in entries {
                     let (x0, y0) = (out_x0 / e.sub.0, out_y0 / e.sub.1);
@@ -990,7 +995,7 @@ impl TileDecoder<'_> {
                     let mut bits_per_pixel = 0u64;
                     for e in entries {
                         if e.align > 0 {
-                            bits_per_row = bits_per_row.next_multiple_of(8);
+                            bits_per_row = sized(bits_per_row.checked_next_multiple_of(8))?;
                         }
                         bits_per_pixel += u64::from(e.padded_bits());
                     }
@@ -999,13 +1004,13 @@ impl TileDecoder<'_> {
                         if bytes > u64::from(h.pixel_size) {
                             return Err(error("Uncompressed image: invalid 'pixel_size'"));
                         }
-                        bits_per_pixel = align_up(bytes, h.pixel_size) * 8;
+                        bits_per_pixel = sized(align_up(bytes, h.pixel_size).checked_mul(8))?;
                     }
-                    bits_per_row += bits_per_pixel;
+                    bits_per_row = sized(bits_per_row.checked_add(bits_per_pixel))?;
                 }
                 let row = align_up(bits_per_row.div_ceil(8), h.row_align);
-                let tile_size = align_up(row * u64::from(self.tile_h), h.tile_align);
-                let data = source.get(tile_index, tile_size * tile_index, tile_size)?;
+                let tile_size = align_up(sized(row.checked_mul(u64::from(self.tile_h)))?, h.tile_align);
+                let data = source.get(tile_index, sized(tile_size.checked_mul(tile_index))?, tile_size)?;
                 let mut bits = BitReader::new(&data);
                 for y in 0..self.tile_h {
                     bits.mark_row_start();
@@ -1028,19 +1033,19 @@ impl TileDecoder<'_> {
                 let mut bits_per_row = 0u64;
                 for e in entries {
                     if e.align > 0 {
-                        bits_per_row = bits_per_row.next_multiple_of(8);
+                        bits_per_row = sized(bits_per_row.checked_next_multiple_of(8))?;
                     }
                     let bits = u64::from(e.padded_bits()) * u64::from(self.tile_w);
-                    bits_per_row += if h.row_align != 0 {
-                        align_up(bits.div_ceil(8), h.row_align) * 8
+                    let bits = if h.row_align != 0 {
+                        sized(align_up(bits.div_ceil(8), h.row_align).checked_mul(8))?
                     } else {
                         bits
                     };
-                    bits_per_row = bits_per_row.next_multiple_of(8);
+                    bits_per_row = sized(bits_per_row.checked_add(bits).and_then(|n| n.checked_next_multiple_of(8)))?;
                 }
                 let row = align_up(bits_per_row.div_ceil(8), h.row_align);
-                let tile_size = align_up(row * u64::from(self.tile_h), h.tile_align);
-                let data = source.get(tile_index, tile_size * tile_index, tile_size)?;
+                let tile_size = align_up(sized(row.checked_mul(u64::from(self.tile_h)))?, h.tile_align);
+                let data = source.get(tile_index, sized(tile_size.checked_mul(tile_index))?, tile_size)?;
                 let mut bits = BitReader::new(&data);
                 for y in 0..self.tile_h {
                     for e in entries {
@@ -1065,10 +1070,10 @@ impl TileDecoder<'_> {
                         e.padded_bits()
                     };
                     let row = (u64::from(bits) * u64::from(e.tile_w)).div_ceil(8);
-                    tile_size += row * u64::from(e.tile_h);
+                    tile_size = sized(row.checked_mul(u64::from(e.tile_h)).and_then(|n| tile_size.checked_add(n)))?;
                 }
                 let tile_size = align_up(tile_size, h.tile_align);
-                let data = source.get(tile_index, tile_size * tile_index, tile_size)?;
+                let data = source.get(tile_index, sized(tile_size.checked_mul(tile_index))?, tile_size)?;
                 let mut bits = BitReader::new(&data);
                 let mut chroma_done = false;
                 for e in entries {
@@ -1111,10 +1116,10 @@ impl TileDecoder<'_> {
                         (u64::from(e.padded_bits()) * u64::from(self.tile_w)).div_ceil(8),
                         h.row_align,
                     );
-                    let size = align_up(row * u64::from(self.tile_h), h.tile_align);
+                    let size = align_up(sized(row.checked_mul(u64::from(self.tile_h)))?, h.tile_align);
                     if e.channel.is_some() {
-                        let data =
-                            source.get(tile_index, component_start + size * tile_index, size)?;
+                        let start = size.checked_mul(tile_index).and_then(|n| component_start.checked_add(n));
+                        let data = source.get(tile_index, sized(start)?, size)?;
                         let mut bits = BitReader::new(&data);
                         for y in 0..e.tile_h {
                             bits.mark_row_start();
@@ -1122,7 +1127,7 @@ impl TileDecoder<'_> {
                             bits.handle_row_alignment(h.row_align);
                         }
                     }
-                    component_start += size * self.num_tiles;
+                    component_start = sized(size.checked_mul(self.num_tiles).and_then(|n| component_start.checked_add(n)))?;
                 }
             }
             other => {
