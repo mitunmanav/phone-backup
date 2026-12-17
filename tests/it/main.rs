@@ -13,6 +13,7 @@
 mod backup;
 mod common;
 mod disk;
+mod estimate;
 mod export;
 mod layout;
 mod library;
