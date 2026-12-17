@@ -23,8 +23,10 @@ pub(crate) use files::{rescan, storage_of};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use items::fuzz_items;
+pub(crate) use personal::saved_counts;
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
 pub use preview::{EXAMPLES, Part, Row};
+pub(crate) use scratch::Scratch;
 pub use scratch::sweep as remove_old_push_copies;
 pub use takeover::{airplane_left_on, marked, marks_dir, take_over};
 pub use transfer::{transfer_check, transfer_now};

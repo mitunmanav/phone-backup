@@ -52,6 +52,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
+| Test restore: a sample of a backup read back to a temporary folder and checked, never sent to a phone | `src/drill/` (`sample.rs`, `check.rs`) |
 | The restore preview: per kind, what the backup holds, what the phone has, what a restore adds | `src/restore/preview.rs`, rows sent by each part's check; its table in `src/app/ui/restore_preview.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
 | Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`, the record read and written as typed data in `src/library/record.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |

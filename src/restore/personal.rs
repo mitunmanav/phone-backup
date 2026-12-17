@@ -50,6 +50,20 @@ pub fn has_personal(folder: &Path) -> [bool; 4] {
     ]
 }
 
+/// How many items each kind of personal data in the backup at `root` holds, read the way a
+/// restore reads them: (name, count), or None for a kind whose copy could not be read. Kinds
+/// the backup does not hold are left out.
+pub(crate) fn saved_counts(root: &Path) -> Vec<(&'static str, Option<usize>)> {
+    KINDS
+        .iter()
+        .filter_map(|(kind, name, _)| match saved_items(root, None, kind) {
+            None => Some((*name, None)),
+            Some((items, _)) if items.is_empty() => None,
+            Some((items, _)) => Some((*name, Some(items.len()))),
+        })
+        .collect()
+}
+
 /// Which line `line` gives.
 #[derive(Clone, Copy, PartialEq)]
 enum Said {
