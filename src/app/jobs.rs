@@ -335,6 +335,9 @@ impl App {
         self.restore_msg = None;
         self.preview = None;
         self.checking = check.then(|| plan.clone());
+        if check {
+            self.rows = Some((plan.clone(), Vec::new()));
+        }
         let (serial, folder, files, apps, only, personal) = plan;
         let phone = self.model_of(&serial);
         let version = self.version_of(&folder);

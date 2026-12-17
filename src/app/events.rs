@@ -79,8 +79,14 @@ impl App {
                 self.airplane_left_on();
                 self.awake_left_on();
             }
-            // The window does not show the preview rows yet.
-            Msg::Preview(_) => {}
+            // Rows only come from the check now running; a restore check collects them.
+            Msg::Preview(row) => {
+                if let (Some(checking), Some((checked, rows))) = (&self.checking, &mut self.rows)
+                    && checking == checked
+                {
+                    rows.push(row);
+                }
+            }
             Msg::Status(s) => {
                 self.status = s;
                 self.now.clear();

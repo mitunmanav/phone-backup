@@ -927,10 +927,17 @@ impl App {
     }
 
     /// What the last check found, while the choices still match it.
+    /// A plan that only leaves out kinds the check covered still has its check: the preview
+    /// table's ticks do that.
     pub(crate) fn preview_for(&self, plan: Option<&Plan>) -> Option<&Result<String, String>> {
         self.preview
             .as_ref()
-            .filter(|(p, _)| Some(p) == plan)
+            .filter(|(p, _)| {
+                Some(p) == plan
+                    || plan.is_some_and(|plan| {
+                        narrows(p, plan) && self.rows.as_ref().is_some_and(|(c, _)| c == p)
+                    })
+            })
             .map(|(_, r)| r)
     }
 
@@ -977,17 +984,36 @@ impl App {
         if let Some(r) = self
             .preview_for(plan)
             .filter(|_| !self.busy.load(Ordering::Relaxed))
+            .cloned()
         {
+            let rows = match (&r, plan) {
+                (Ok(_), Some(plan)) if restore => self
+                    .rows_for(Some(plan))
+                    .map(|rows| (rows.to_vec(), plan.clone())),
+                _ => None,
+            };
             ui.add_space(16.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let (title, color, text) = match r {
-                    Ok(m) => ("What will happen", t.ink, m),
-                    Err(e) if self.tab == Tab::Transfer => ("Cannot transfer", t.error, e),
-                    Err(e) => ("Cannot restore", t.error, e),
+                let (title, color, text) = match &r {
+                    Ok(m) => ("What will happen", t.ink, m.clone()),
+                    Err(e) if self.tab == Tab::Transfer => ("Cannot transfer", t.error, e.clone()),
+                    Err(e) => ("Cannot restore", t.error, e.clone()),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                match rows {
+                    Some((rows, plan)) if !rows.is_empty() => {
+                        self.preview_table(ui, t, &rows, &plan);
+                        ui.add_space(6.0);
+                        let rest = lines_kept(&text, &rows, &plan);
+                        if !rest.is_empty() {
+                            ui.label(rest);
+                        }
+                    }
+                    _ => {
+                        ui.label(text.as_str());
+                    }
+                }
             });
         }
         if let Some((folder, r)) = self.export_msg.as_ref().filter(|_| restore) {
