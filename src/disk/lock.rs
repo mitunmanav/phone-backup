@@ -89,18 +89,24 @@ fn lock_path(root: &Path) -> PathBuf {
     staging_path(root, "lock")
 }
 
-/// A backup folder this run holds; the lock goes when it is dropped.
+/// A backup folder this run holds; the lock goes when the last of this run's holds on it is
+/// dropped.
 #[derive(Debug)]
 #[must_use = "the folder is unlocked as soon as this is dropped"]
 pub struct BackupLock {
     path: PathBuf,
-    /// False when this process held the lock already: the first holder removes it.
-    own: bool,
+    /// The lock file's path, as Windows names it: its count of holds in [`HELD`].
+    key: PathBuf,
 }
+
+/// How many holds jobs of this run have on each lock file this run made.
+static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Locks the backup folder `root` for this run, making the folder when it is not there yet. Err,
 /// with what to do, while another run holds it. A lock left by a run that ended without
-/// removing it is taken over, and so is one this process holds already.
+/// removing it is taken over. A job of this run may take a folder another job of this run
+/// holds: the lock then stays until both are done.
 pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
     let cannot = |e: io::Error| {
         format!(
@@ -110,11 +116,18 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
     };
     fs::create_dir_all(root).map_err(cannot)?;
     let path = lock_path(root);
+    // The folder as Windows names it, so one folder named two ways counts as one.
+    let key = fs::canonicalize(root).map_or_else(|_| path.clone(), |r| lock_path(&r));
     let me = Holder::me();
+    // Held while the lock is looked at and made, so two jobs of this run take turns.
+    let mut held_here = HELD.lock().unwrap_or_else(|e| e.into_inner());
     // A few tries: another run may take or remove the lock between two steps.
     for _ in 0..5 {
         match make_whole(&path, &me.text()) {
-            Ok(()) => return Ok(BackupLock { path, own: true }),
+            Ok(()) => {
+                held_here.insert(key.clone(), 1);
+                return Ok(BackupLock { path, key });
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(cannot(e)),
         }
@@ -128,7 +141,14 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
             Err(e) => return Err(cannot(e)),
         };
         match held {
-            Some(h) if h.pid == me.pid && h.here() => return Ok(BackupLock { path, own: false }),
+            Some(h) if h.pid == me.pid && h.here() => match held_here.get_mut(&key) {
+                Some(holds) => {
+                    *holds = holds.saturating_add(1);
+                    return Ok(BackupLock { path, key });
+                }
+                // Left by an earlier process that had this number: no job here holds it.
+                None => take_over(&path).map_err(cannot)?,
+            },
             Some(h) if !h.ended(me.since) => return Err(in_use(root, &path, &h)),
             // Ended, or not a lock this app wrote whole: a crash cut it short.
             _ => take_over(&path).map_err(cannot)?,
@@ -210,18 +230,38 @@ fn in_use(root: &Path, lock: &Path, h: &Holder) -> String {
 impl BackupLock {
     /// The locked folder was renamed to `root`, and its lock went with it.
     pub fn moved_to(&mut self, root: &Path) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         self.path = lock_path(root);
+        let key = fs::canonicalize(root).map_or_else(|_| self.path.clone(), |r| lock_path(&r));
+        if let Some(holds) = held.remove(&self.key) {
+            held.insert(key.clone(), holds);
+        }
+        self.key = key;
     }
 }
 
 impl Drop for BackupLock {
     fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let last = match held.get_mut(&self.key) {
+            Some(holds) if *holds > 1 => {
+                *holds = holds.saturating_sub(1);
+                false
+            }
+            Some(_) => {
+                held.remove(&self.key);
+                true
+            }
+            None => false,
+        };
         // Only a lock that still names this run: one taken over as left behind is another's.
-        let mine = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|t| Holder::read(&t))
-            .is_some_and(|h| h.pid == std::process::id() && h.here());
-        if self.own && mine {
+        let mine = || {
+            fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|t| Holder::read(&t))
+                .is_some_and(|h| h.pid == std::process::id() && h.here())
+        };
+        if last && mine() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -281,10 +321,10 @@ mod tests {
         assert!(!Holder::me().ended(now()));
     }
 
-    /// Two runs taking the lock at the same moment: exactly one holds it. Here both are this
-    /// process, so the other finds it held by itself and does not own it.
+    /// Two jobs of this run taking the lock at the same moment: one makes it, the other counts
+    /// as a second hold on it, so neither takes it over from the other.
     #[test]
-    fn two_threads_taking_the_lock_at_once_give_it_one_owner() {
+    fn two_threads_taking_the_lock_at_once_hold_it_together() {
         for _ in 0..200 {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -297,12 +337,39 @@ mod tests {
                 let (a, b) = (s.spawn(take), s.spawn(take));
                 [a.join().unwrap(), b.join().unwrap()]
             });
-            let owned = owners
-                .iter()
-                .filter(|o| o.as_ref().is_ok_and(|l| l.own))
-                .count();
-            assert_eq!(owned, 1, "{owners:?}");
+            let holds = |l: &BackupLock| HELD.lock().unwrap().get(&l.key).copied();
+            let [Ok(a), Ok(b)] = &owners else {
+                panic!("{owners:?}")
+            };
+            assert_eq!((holds(a), holds(b)), (Some(2), Some(2)));
         }
+    }
+
+    /// Two jobs of this run on one folder: the lock stays until the last of them ends, whichever
+    /// took it first.
+    #[test]
+    fn the_lock_stays_while_any_job_of_this_run_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_backup(dir.path()).unwrap();
+        let second = lock_backup(dir.path()).unwrap();
+
+        drop(first);
+        assert!(lock_path(dir.path()).exists());
+        drop(second);
+        assert!(!lock_path(dir.path()).exists());
+    }
+
+    /// A lock naming this process that no job of this run holds was left by an earlier process
+    /// that had the same number: it is taken over, and goes when this run is done with it.
+    #[test]
+    fn a_lock_of_an_earlier_process_with_this_number_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(lock_path(dir.path()), Holder::me().text()).unwrap();
+
+        let lock = lock_backup(dir.path()).unwrap();
+        drop(lock);
+
+        assert!(!lock_path(dir.path()).exists());
     }
 
     #[test]
