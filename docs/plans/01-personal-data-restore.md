@@ -105,8 +105,9 @@ Where the build differs from the design above:
   go stale.
 - Event keys use title, start and repeat rule, not the end: a repeating event comes back
   with a duration instead of an end.
-- Contact photos, contact groups and event reminders are not in backups (the helper skips
-  blobs and does not read groups or reminders), so they do not come back yet.
+- Contact photos, contact groups and event reminders were left out at first. Since 2.2.0
+  the helper reads them: photos as small thumbnails, groups by title, up to five reminders
+  an event; see `docs/android-design.md`.
 - An MMS that arrives while the helper is the messages app is not kept; texts are.
 - Instrumented Kotlin tests are not set up; `e2e_personal_restore_adds_nothing_twice`
   (ignored, needs an emulator) covers contacts, calls and calendar from the PC side.

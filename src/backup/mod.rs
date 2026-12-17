@@ -44,7 +44,7 @@ pub use mtp::{mtp_backup, mtp_folders};
 #[doc(hidden)]
 pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
 pub use report::{
-    NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
+    CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
 pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
