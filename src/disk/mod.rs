@@ -403,8 +403,8 @@ pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
 /// as `open_inside` looks.
 pub struct Inside<'a> {
     root: &'a Path,
-    /// The path Windows gives for `root` itself, links followed, in lower case; None when it
-    /// gave none, and every file is then looked at the slow way.
+    /// The path Windows gives for `root` itself, links followed, case folded ([`fold_case`]);
+    /// None when it gave none, and every file is then looked at the slow way.
     real_root: Option<String>,
     /// Folders below `root` already looked at, and whether each is free of links.
     folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
@@ -416,7 +416,7 @@ impl<'a> Inside<'a> {
             root,
             real_root: open_folder(root)
                 .and_then(|dir| real_path(&dir))
-                .map(|p| p.to_lowercase()),
+                .map(|p| fold_case(&p)),
             folders: Default::default(),
         }
     }
@@ -440,7 +440,7 @@ impl<'a> Inside<'a> {
         let file = open_no_follow(path)?;
         let reached = self.real_root.as_ref().zip(real_path(&file));
         match reached {
-            Some((root, real)) if real.to_lowercase() == below_root(root, below) => Ok(file),
+            Some((root, real)) if fold_case(&real) == below_root(root, below) => Ok(file),
             // Reached elsewhere: refused even when the folders look free now, since a link
             // swapped in for the open may be gone again.
             Some(_) => Err(io::Error::other("a link or junction is on its way")),
@@ -471,13 +471,13 @@ impl<'a> Inside<'a> {
     }
 }
 
-/// `below` under `root`, a path [`real_path`] gave in lower case, as `real_path` would give it.
+/// `below` under `root`, a path [`real_path`] gave, case folded, as `real_path` would give it.
 fn below_root(root: &str, below: &Path) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let mut out = root.trim_end_matches(sep).to_string();
     for part in below.components() {
         out.push(sep);
-        out.push_str(&part.as_os_str().to_string_lossy().to_lowercase());
+        out.push_str(&fold_case(&part.as_os_str().to_string_lossy()));
     }
     out
 }
@@ -1170,6 +1170,20 @@ mod tests {
         assert!(inside.open(&folder.join("b.jpg")).is_err());
     }
 
+    /// Windows takes σ and Σ for one letter; `str::to_lowercase` makes a Σ at a word's end ς,
+    /// so the name Windows gives back must be folded letter by letter, as the one asked for is.
+    #[cfg(windows)]
+    #[test]
+    fn inside_reads_a_name_ending_in_sigma_asked_for_in_small_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("AΣ"), "abc").unwrap();
+        let inside = Inside::new(dir.path());
+
+        assert!(inside.open(&files.join("aσ")).is_ok());
+    }
+
     /// A link swapped in for the open and back out before the folders are looked at again
     /// leaves no trace on the path; only the path Windows reached the file by shows it.
     #[cfg(windows)]
@@ -1183,7 +1197,7 @@ mod tests {
         // As if the root had been reached through a link to elsewhere when the file was opened.
         inside.real_root = open_folder(elsewhere.path())
             .and_then(|d| real_path(&d))
-            .map(|p| p.to_lowercase());
+            .map(|p| fold_case(&p));
         assert!(inside.real_root.is_some());
 
         assert!(no_link_below(dir.path(), &files.join("a.txt")));
