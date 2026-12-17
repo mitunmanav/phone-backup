@@ -718,8 +718,9 @@ impl Link {
     }
 
     /// Runs `job` on the sync connection `conn`, opened when there is none. A connection kept
-    /// from before may have closed since, as when the server restarted: a failure on one is
-    /// tried once more on a new connection. After any error `conn` is dropped: the phone ends
+    /// from before may have closed since, as when the server restarted: a failure on one with no
+    /// answer from the phone is tried once more on a new connection. One the phone answered (no
+    /// such file, not a plain file) would fail the same way again, and is not. After any error `conn` is dropped: the phone ends
     /// sync mode after a failure.
     fn on_sync<T>(
         &self,
@@ -732,8 +733,10 @@ impl Link {
             Some(sync) => sync,
             None => conn.insert(SyncConn::open(&self.server, serial)?),
         };
+        let heard = sync.heard();
         let mut done = job(sync);
-        if kept && matches!(done, Err(Miss::Failed(_))) {
+        let answered = conn.as_ref().is_some_and(|sync| sync.heard() > heard);
+        if kept && !answered && matches!(done, Err(Miss::Failed(_))) {
             *conn = None;
             done = job(conn.insert(SyncConn::open(&self.server, serial)?));
         }
@@ -1343,6 +1346,20 @@ pub(crate) mod tests {
         assert_eq!(fs::read(dir.path().join("2.jpg")).unwrap(), b"a");
         assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_file_the_phone_refuses_is_not_asked_for_again_on_a_new_connection() {
+        let fake = FakeServer::start(&[("/sdcard/a.jpg", b"a")], true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        link.pull(SERIAL, &["/sdcard/a.jpg"], &dir.path().join("1.jpg"));
+
+        // The phone answers on the kept connection, but no: asking again cannot help.
+        link.pull(SERIAL, &["/sdcard/gone.jpg"], &dir.path().join("2.jpg"));
+
+        assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(link.took_over(), 1);
     }
 
     #[test]

@@ -349,6 +349,8 @@ impl Stat {
 #[derive(Debug)]
 pub(crate) struct SyncConn {
     socket: TcpStream,
+    /// Bytes the phone has sent on this connection.
+    heard: u64,
 }
 
 /// How often a copy waiting for the phone looks at Stop and whether the phone is still there.
@@ -358,7 +360,13 @@ impl SyncConn {
     pub(crate) fn open(server: &Server, serial: &str) -> Got<SyncConn> {
         let socket = server.open(serial, "sync:")?;
         socket.set_read_timeout(Some(LOOK))?;
-        Ok(SyncConn { socket })
+        Ok(SyncConn { socket, heard: 0 })
+    }
+
+    /// How many bytes the phone has sent on this connection: a request that failed with none
+    /// more heard failed on the connection, not on an answer from the phone.
+    pub(crate) fn heard(&self) -> u64 {
+        self.heard
     }
 
     /// A sync request: its id, its length in 4 little-endian bytes, then `text`.
@@ -380,7 +388,10 @@ impl SyncConn {
         while let Some(rest) = buf.get_mut(at..).filter(|r| !r.is_empty()) {
             match self.socket.read(rest) {
                 Ok(0) => return Err(failed("the connection closed")),
-                Ok(n) => at = at.saturating_add(n),
+                Ok(n) => {
+                    at = at.saturating_add(n);
+                    self.heard = self.heard.saturating_add(n as u64);
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     if !go_on() {
                         return Err(Miss::Halted);
@@ -1373,7 +1384,7 @@ mod tests {
         });
         let socket = TcpStream::connect(addr).unwrap();
         socket.set_read_timeout(Some(LOOK)).unwrap();
-        (SyncConn { socket }, kept)
+        (SyncConn { socket, heard: 0 }, kept)
     }
 
     /// A file that comes in reads of the sizes given; `None` is a read that was interrupted.
