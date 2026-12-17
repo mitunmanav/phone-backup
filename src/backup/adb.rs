@@ -456,6 +456,27 @@ pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, S
     Ok(safe_name(&format!("{model}_{id}")))
 }
 
+/// The backup folder in `dest` that the next backup of `phone`, of model `model`, goes to, when
+/// it is there already: None before the phone's first backup there. It is chosen the way a
+/// backup chooses it, and nothing is written.
+pub fn next_folder(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let name = backup_folder(phone, model)?;
+    let on_phone = phone.tag()?;
+    let chosen = tag::choose(
+        dest,
+        &name,
+        model,
+        on_phone.as_deref(),
+        phone.android_id().as_deref(),
+        shared_serial(&phone.id()),
+    )?;
+    Ok(crate::disk::is_plain_dir(&chosen.root).then_some(chosen.root))
+}
+
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
 fn mark(root: &Path, id: &str) -> std::io::Result<()> {
     let path = root.at(&BackupRel::fixed(PHONE_ID));
