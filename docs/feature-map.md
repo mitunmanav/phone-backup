@@ -237,8 +237,8 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Manual backup | You press a button | all | ✓ |
 | Scheduled backups | Daily, weekly, at a time | G1, SB (Paid), NB, TB (Paid), SBR, FS, WA, AD | Out of scope |
 | Unlimited schedules | Several schedules with different contents | NB, TB | Out of scope |
-| Back up on plug-in | Starts when the phone is connected | DT (continuous backup), Apple-style tools | — |
-| Only on Wi-Fi or while charging | Conditions for automatic runs | G1, GP, FS, SB, WA | — |
+| Back up on plug-in | Starts when the phone is connected | DT (continuous backup), Apple-style tools | ✓ (phones you choose, once a day, while the app is open) |
+| Only on Wi-Fi or while charging | Conditions for automatic runs | G1, GP, FS, SB, WA | Partly (a backup on plug-in waits when the battery is low and not charging) |
 | Continuous / instant upload | Each new photo uploads as taken | GP, AIR (Paid), FS (instant sync), ST | — |
 | Reminder to back up | Nudge after N days | Smart Switch-style prompts | Never (no reminder pop-ups) |
 
