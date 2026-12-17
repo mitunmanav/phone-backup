@@ -496,6 +496,9 @@ struct App {
     /// Phone to phone: the serials of the phone to copy from and the one to copy to.
     from: Option<String>,
     to: Option<String>,
+    /// Each phone's name as the Transfer page last showed it, by serial: a phone unplugged
+    /// after its transfer is still named.
+    pair_names: HashMap<String, String>,
     /// Back up the phone copied to before anything changes on it.
     safety: bool,
     /// The source phone's serial, the backup folder its last transfer check made and what that
@@ -845,6 +848,7 @@ impl App {
             version: None,
             picker: None,
             from: None,
+            pair_names: HashMap::new(),
             to: None,
             safety: true,
             source: None,
