@@ -140,19 +140,16 @@ pub(crate) fn pull(
         let mut arrived = Vec::new();
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
-        // Whether the folders on the way are free of links, looked at once for each folder:
-        // a unit's files mostly share one. Each file's own place is looked at as it is placed.
-        let mut folders: HashMap<&Path, bool> = HashMap::new();
         for (job, at, pulled_sum) in ready {
             let there = fs::symlink_metadata(&job.local);
             let existed = there.is_ok();
             let linked = there.is_ok_and(|m| m.file_type().is_symlink());
             let dir = job.local.parent().unwrap_or(root);
+            // The folders on the way are looked at again for every file, not once a batch: a
+            // link swapped in while the batch takes its place would lead the later files out.
             let free = crate::disk::plainly_below(root, &job.local)
                 && !linked
-                && *folders
-                    .entry(dir)
-                    .or_insert_with(|| crate::disk::no_link_below(root, dir));
+                && crate::disk::no_link_below(root, dir);
             let placed_now = match free {
                 true => take_place(&at, job, seal, keep),
                 false => Err(crate::disk::LINK_IN_THE_WAY.to_string()),
@@ -1140,6 +1137,46 @@ pub(crate) mod tests {
         assert!(!root.join("files/B/b.jpg").exists());
         assert!(phone.pulls.load(Ordering::Relaxed) <= 2);
         assert!(!pulling(root).exists() && !pulling_next(root).exists());
+    }
+
+    /// A junction swapped in for the batch's folder while the batch takes its place: each later
+    /// file looks at the folders on its way again, so none is written through it.
+    #[test]
+    fn a_junction_swapped_in_mid_batch_refuses_the_later_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names = ["a.jpg", "b.jpg", "c.jpg"];
+        let phone = FakePhone::new(&[
+            ("/sdcard/D/a.jpg", "x"),
+            ("/sdcard/D/b.jpg", "x"),
+            ("/sdcard/D/c.jpg", "x"),
+        ]);
+        let jobs = names
+            .iter()
+            .map(|n| job(root, &format!("/sdcard/D/{n}"), &format!("files/D/{n}"), 1))
+            .collect();
+        fs::create_dir_all(root.join("files/D")).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("b.jpg") && !swapped.replace(true) {
+                let folder = root.join("files").join("D");
+                fs::rename(&folder, root.join("files").join("D-moved")).unwrap();
+                crate::disk::link_folder(outside.path(), &folder);
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(!outside.path().join("c.jpg").exists());
+        assert!(
+            got.errors
+                .iter()
+                .any(|e| e.contains("c.jpg") && e.contains("link or junction")),
+            "{:?}",
+            got.errors
+        );
     }
 
     #[test]
