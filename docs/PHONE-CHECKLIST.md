@@ -508,3 +508,21 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      call it prints, with the Android version. Plan 17 tries adding items together on the phone
      only if these show the per-item time, not the round trip, is most of a restore of messages
      and calls; a restore keeps "one bad item fails alone" either way.
+115. [manual] Small files over Wi-Fi (plan 17, review change 3b): connect the owner's phone over
+     Wi-Fi, set `$env:PB_LOG = "1"`, start the app from that window and back up a folder of
+     1,000 small photos (100 to 500 KB) into an empty folder; then the same over USB. Open
+     `%TEMP%\phone-backup-adb.log`. Look for: Verify passes on both. Write down both backups'
+     files a second and how many `tar -cf -` streams each made. Plan 17 tries a 512 KB stream
+     limit for Wi-Fi only if the Wi-Fi backup is clearly slower a file than the USB one.
+116. [manual] adb burst mode (plan 17): over USB, run `adb kill-server`, back up one 1 GB video
+     and a folder of 1,000 small photos into an empty folder and note the time; then run
+     `adb kill-server` again, set `$env:ADB_BURST_MODE = "1"` in a new window, start the app from
+     it and back up the same into another empty folder. Look for: Verify passes on both. Write
+     down both times. AOSP calls burst mode experimental; plan 17 uses it only if it is faster on
+     this phone and cable.
+117. [manual] File transfer listing (plan 17): turn USB debugging off, set `$env:PB_LOG = "1"`,
+     start the app from that window and back up a folder of 10,000 small photos in File transfer
+     mode into an empty folder. Look for: Verify passes. Write down the time from Start until the
+     first file is copied, and the whole backup's time. The app asks the phone about each file on
+     its own; plan 17 tries one request per folder only if that first wait is a large part of the
+     time.

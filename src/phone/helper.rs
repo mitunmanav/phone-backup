@@ -799,11 +799,35 @@ fn sms_role_screen(key: &str, ask: &str) -> String {
 const MAX_REQUEST: usize = 60_000;
 
 fn insert_request(id: &str, kind: &str, items: &[&Value]) -> String {
-    let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
-    format!(
-        r#"{{"id":"{id}","op":"insert","kind":"{kind}","items":[{}]}}"#,
-        items.join(",")
-    )
+    use std::fmt::Write as _;
+    let mut out = format!(r#"{{"id":"{id}","op":"insert","kind":"{kind}","items":["#);
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{item}");
+    }
+    out.push_str("]}");
+    out
+}
+
+/// How many bytes `item` takes in a request, counted without writing it out.
+fn json_len(item: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Counting cannot fail, and a Value always turns into JSON.
+    let _ = serde_json::to_writer(&mut count, item);
+    count.0
 }
 
 /// `items` in batches of at most 200 (20 picture messages, whose files take long to copy) that
@@ -815,7 +839,7 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
     let (mut out, mut too_big) = (Vec::new(), 0usize);
     let (mut batch, mut size) = (Vec::new(), empty);
     for item in items {
-        let len = item.to_string().len().saturating_add(1);
+        let len = json_len(item).saturating_add(1);
         if empty.saturating_add(len) > MAX_REQUEST {
             too_big = too_big.saturating_add(1);
             continue;
@@ -861,7 +885,8 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
         };
     };
     let old_rows = crate::export::records(&old, keys);
-    let helper_rows = crate::export::records(&text_rows(&items, keys), keys);
+    let helper_text = text_rows(&items, keys);
+    let helper_rows = crate::export::records(&helper_text, keys);
     // A message or call that came in while the backup ran is newer than all `old` gave.
     let date_at = keys.iter().position(|k| *k == "date");
     let date = |row: &Vec<String>| date_at.and_then(|i| row.get(i)?.parse::<i64>().ok());
@@ -896,12 +921,31 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             plain = plain.saturating_add(1);
         }
     }
-    let json: Vec<String> = items.iter().map(Value::to_string).collect();
     Fuller {
-        text: text_rows(&items, keys),
-        json: Some(format!("[\n{}\n]\n", json.join(",\n"))),
+        // Rows added from `old` change the text; otherwise it is the helper's, made above.
+        text: if plain > 0 {
+            text_rows(&items, keys)
+        } else {
+            helper_text
+        },
+        json: Some(json_list(&items)),
         plain,
     }
+}
+
+/// `items` as a JSON list, one item a line, as `fuller` saves them.
+fn json_list(items: &[Value]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{item}");
+    }
+    out.push_str("\n]\n");
+    out
 }
 
 /// What the user hears when `plain` of a kind's items were saved with only their text fields.
@@ -969,13 +1013,18 @@ fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
 
 /// The helper's rows in the text form `content query` prints.
 pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for (n, item) in items.iter().enumerate() {
-        let fields: Vec<String> = keys
-            .iter()
-            .map(|key| format!("{key}={}", item[*key].as_str().unwrap_or("NULL")))
-            .collect();
-        out += &format!("Row: {n} {}\n", fields.join(", "));
+        // Writing to a String cannot fail.
+        let _ = write!(out, "Row: {n} ");
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{key}={}", item[*key].as_str().unwrap_or("NULL"));
+        }
+        out.push('\n');
     }
     out
 }
@@ -1744,6 +1793,30 @@ mod tests {
         assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [20, 20, 5]);
     }
 
+    #[test]
+    fn requests_and_lists_are_the_json_each_item_turns_into() {
+        let items = json!([
+            {"body": "Ann, \"Jr\" 日本\n\t\u{1}", "date": "1"},
+            {"n": 2, "x": null, "list": [true, 1.5]},
+            {},
+        ]);
+        let items = items.as_array().unwrap();
+        let refs: Vec<&Value> = items.iter().collect();
+        let each: Vec<String> = items.iter().map(Value::to_string).collect();
+        for (item, text) in items.iter().zip(&each) {
+            assert_eq!(json_len(item), text.len());
+        }
+        assert_eq!(
+            insert_request("insert-1", "sms", &refs),
+            format!(
+                r#"{{"id":"insert-1","op":"insert","kind":"sms","items":[{}]}}"#,
+                each.join(",")
+            )
+        );
+        assert_eq!(json_list(items), format!("[\n{}\n]\n", each.join(",\n")));
+        assert_eq!(json_list(&[]), "[\n\n]\n");
+    }
+
     /// Against a real phone or emulator, with the helper built first. They install and remove
     /// the helper and read the phone's own data; they change nothing else on it.
     mod on_phone {
@@ -1992,6 +2065,79 @@ mod tests {
                 "{text}"
             );
             assert_eq!(items.len(), sorted(&text).len());
+        }
+    }
+
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// 100,000 text messages as the helper gives them.
+        fn messages() -> Vec<Value> {
+            (0..100_000)
+                .map(|n| {
+                    json!({
+                        "_id": n.to_string(),
+                        "thread_id": (n % 300).to_string(),
+                        "address": format!("+4479460{:05}", n % 4_000),
+                        "date": (1_700_000_000_000_i64 + n * 60_000).to_string(),
+                        "type": "1",
+                        "read": "1",
+                        "body": format!("Message {n}: see you at the station at six, \"platform 2\""),
+                    })
+                })
+                .collect()
+        }
+
+        /// A backup's text and JSON of the messages, as all came from the helper and as 1 %
+        /// were hidden from it; and a restore's requests that add them back.
+        #[test]
+        #[ignore = "timing run"]
+        fn helper_items_to_text() {
+            let keys = [
+                "_id",
+                "thread_id",
+                "address",
+                "date",
+                "type",
+                "read",
+                "body",
+            ];
+            let items = messages();
+            let old = text_rows(&items, &keys);
+            let hidden: Vec<Value> = items.iter().skip(1_000).cloned().collect();
+            // The best of 5 runs, in ms; the copies each run takes in are made before its clock.
+            let saving = |given: &[Value], plain: usize| {
+                (0..5)
+                    .map(|_| {
+                        let (old, given) = (old.clone(), given.to_vec());
+                        let started = Instant::now();
+                        let saved = fuller(old, &keys, Some(given));
+                        let took = started.elapsed().as_secs_f64() * 1e3;
+                        assert_eq!(saved.plain, plain);
+                        took
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let all = saving(&items, 0);
+            let some = saving(&hidden, 1_000);
+            let refs: Vec<&Value> = items.iter().collect();
+            let sent = (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    let (parts, _) = batches("sms", &refs);
+                    let bytes: usize = parts
+                        .iter()
+                        .map(|b| insert_request("insert-1", "sms", b).len())
+                        .sum();
+                    let took = started.elapsed().as_secs_f64() * 1e3;
+                    assert!(bytes > 0);
+                    took
+                })
+                .fold(f64::MAX, f64::min);
+            println!(
+                "helper: 100,000 messages saved {all:.0} ms, with 1 % hidden {some:.0} ms; restore requests {sent:.0} ms (best of 5)"
+            );
         }
     }
 }

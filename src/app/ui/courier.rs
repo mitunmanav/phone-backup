@@ -484,12 +484,16 @@ impl App {
                 }
             }
         };
-        let picture = |s: &Walk, at: f64| {
-            let mut all = Vec::new();
+        // Worked out once: painted now, and compared below with the steps ahead.
+        let picture = |s: &Walk, at: f64, all: &mut Vec<Px>| {
+            all.clear();
             scene(s, at, &mut |r| all.push(r));
-            all
         };
-        scene(&s, now, &mut |(x, y, ww, hh, c)| px(x, y, ww, hh, c));
+        let mut shown = Vec::new();
+        picture(&s, now, &mut shown);
+        for &(x, y, ww, hh, c) in &shown {
+            px(x, y, ww, hh, c);
+        }
 
         // `since` counts only once a job is done; before that it stays 0, and an idle courier
         // standing by the phone must not keep the window drawing.
@@ -502,13 +506,14 @@ impl App {
         } else if moving {
             // Wake just for the next step that changes a pixel, as long as nothing else
             // changes meanwhile: a click, the mouse or the backup's news wake the window anyway.
-            let shown = picture(&s, now);
             let mut ahead = s.clone();
+            let mut later = Vec::with_capacity(shown.len());
             let mut at = s.clock + AHEAD as f64 * STEP + LATE;
             for n in 1..=AHEAD {
                 ahead.step(&st, STEP as f32);
                 let then = s.clock + n as f64 * STEP + LATE;
-                if picture(&ahead, then) != shown {
+                picture(&ahead, then, &mut later);
+                if later != shown {
                     at = then;
                     break;
                 }
@@ -586,5 +591,31 @@ mod tests {
         }
         // He walks 40 to 60 of his pixels a second, so most steps change one; not all do.
         assert!(drawn < steps, "{drawn} frames for {steps} steps");
+    }
+
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// The processor time of one frame of the courier walking, drawn when he asks.
+        #[test]
+        #[ignore = "timing run"]
+        fn courier_frame() {
+            let app = backing_up();
+            let mut time = 0.5;
+            for _ in 0..600 {
+                time = frame(&app, time).1.unwrap_or(time + STEP);
+            }
+            let frames = 6_000;
+            let started = Instant::now();
+            for _ in 0..frames {
+                time = frame(&app, time).1.unwrap_or(time + STEP);
+            }
+            let took = started.elapsed();
+            println!(
+                "courier: {:.1} µs a frame while he walks ({frames} frames)",
+                took.as_secs_f64() * 1e6 / f64::from(frames)
+            );
+        }
     }
 }

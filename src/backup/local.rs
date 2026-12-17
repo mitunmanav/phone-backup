@@ -241,7 +241,7 @@ pub(crate) fn phone_sums(out: &str) -> HashMap<&str, &str> {
 /// drive since its checksum was saved is seen. None when it cannot be read.
 pub(crate) fn backup_sum(local: &Path) -> Option<String> {
     let digest = plain_sha256(local).ok()?;
-    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    Some(crate::password::hex(&digest))
 }
 
 /// With "Check file contents" on: true when a file the quick check would skip must be copied

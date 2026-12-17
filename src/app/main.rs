@@ -95,6 +95,9 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
     use eframe::wgpu::{DeviceDescriptor, MemoryHints};
     let mut config = WgpuConfiguration::default();
+    // One frame waiting to be shown, not eframe's two: the window draws little, and DX12 then
+    // keeps one buffer fewer (docs/plans/17-speed.md).
+    config.surface.desired_maximum_frame_latency = Some(1);
     if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
         let device = new.device_descriptor.clone();
         new.device_descriptor = Arc::new(move |adapter| {

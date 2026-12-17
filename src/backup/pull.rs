@@ -304,9 +304,12 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     }
     let mut units = Vec::new();
     for (dir, jobs) in batches {
-        for batch in split(&jobs) {
+        // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
+        let sizes: Vec<usize> = split(&jobs).iter().map(|b| b.len()).collect();
+        let mut jobs = jobs.into_iter();
+        for size in sizes {
             units.push(Unit {
-                jobs: batch.to_vec(),
+                jobs: jobs.by_ref().take(size).collect(),
                 together: false,
                 now: shown(&dir),
             });
@@ -2014,5 +2017,38 @@ pub(crate) mod tests {
                 pulled.as_secs_f64() * 1000.0 / 20_000.0
             );
         }
+    }
+
+    #[test]
+    fn a_folders_files_go_in_batches_in_their_order() {
+        let root = Path::new("D:\\Backup");
+        let job = |name: String| Job {
+            remote: format!("/sdcard/DCIM/{name}"),
+            size: 1,
+            mtime: 1,
+            local: root.join("files").join("DCIM").join(&name),
+        };
+        let mut names: Vec<String> = (0..450).map(|i| format!("{i:04}.jpg")).collect();
+        // Long names end a batch early, by the characters its paths take.
+        names.extend((0..5).map(|i| format!("{i}{}", "x".repeat(9_000))));
+        let jobs: Vec<Job> = names.into_iter().map(job).collect();
+        let expected: Vec<Vec<String>> = split(&jobs)
+            .iter()
+            .map(|b| b.iter().map(|j| j.remote.clone()).collect())
+            .collect();
+
+        let units = group(jobs, root);
+
+        let got: Vec<Vec<String>> = units
+            .iter()
+            .map(|u| u.jobs.iter().map(|j| j.remote.clone()).collect())
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            got.iter().map(Vec::len).collect::<Vec<_>>(),
+            [200, 200, 52, 2, 1]
+        );
+        let shown = Path::new("files").join("DCIM").display().to_string();
+        assert!(units.iter().all(|u| !u.together && u.now == shown));
     }
 }
