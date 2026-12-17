@@ -515,7 +515,13 @@ fn update_sums_by(
         } else {
             !listed && !disk.complete
         };
-        if ask { root.at(key).is_file() } else { listed }
+        // Only a file the walk would have found: never one reached through a link or junction,
+        // which could lead out of the backup.
+        let found = || {
+            let path = root.at(key);
+            disk::no_link_below(root, &path) && path.is_file()
+        };
+        if ask { found() } else { listed }
     };
     sums.retain(|path, _| present(path));
     for p in fresh {
@@ -1286,6 +1292,27 @@ mod tests {
         save_renamed(root, &read).unwrap();
         assert!(!root.join(RENAMED_JOURNAL).exists());
         assert_eq!(load_renamed_counted(root).unwrap(), (read, 0));
+    }
+
+    #[test]
+    fn a_file_reached_through_a_link_in_the_backup_gets_no_sum() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let root = dir.path();
+        let outside = backup(&[("b.jpg", "abc")]);
+        crate::disk::link_folder(outside.path(), &root.join("files").join("Linked"));
+        let start = crate::backup::local::Disk::read(root);
+        let known = [root.join("files/a.jpg"), root.join("files/Linked/b.jpg")];
+        let before = Before {
+            sums: BTreeMap::new(),
+            damaged: false,
+            disk: &start,
+            removed: HashSet::new(),
+        };
+
+        let (_, saved) =
+            update_sums_before(root, &[], &known, HashMap::new(), before, &quiet).unwrap();
+
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
     }
 
     #[test]
