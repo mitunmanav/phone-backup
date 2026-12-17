@@ -7,6 +7,7 @@
 //! that moment is never the one deleted.
 
 use super::OnPhone;
+use crate::password::hex;
 use crate::phone::{Device, step_lines};
 use crate::words::{files, size};
 use crate::{backup, disk, job, phone, restore, store};
@@ -39,10 +40,6 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
         .zip(sums)
         .map(|(j, sum)| (j.remote, j.size, sum, j.local))
         .collect())
-}
-
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The wanted phone files that the phone has at exactly the backup's size, from

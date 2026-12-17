@@ -259,8 +259,16 @@ pub fn fuzz_lock(text: &str) {
     }
 }
 
+/// `b` as lower-case hex digits, two a byte, as `checksums.sha256` writes a sum.
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len().saturating_mul(2));
+    for byte in b {
+        for half in [byte >> 4, byte & 15] {
+            out.extend(DIGITS.get(usize::from(half)).map(|&d| char::from(d)));
+        }
+    }
+    out
 }
 
 pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -698,6 +706,15 @@ mod tests {
         fn drop(&mut self) {
             forget(self.path());
         }
+    }
+
+    #[test]
+    fn hex_writes_every_byte_as_two_lower_case_digits() {
+        let all: Vec<u8> = (0..=255).collect();
+        let expected: String = all.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex(&all), expected);
+        assert_eq!(unhex(&hex(&all)), Some(all));
+        assert_eq!(hex(&[]), "");
     }
 
     fn sample() -> Lock {
