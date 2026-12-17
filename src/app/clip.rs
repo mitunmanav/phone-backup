@@ -49,7 +49,8 @@ fn next((sequence, at): (u32, Instant), now: Instant) -> Next {
 }
 
 /// Takes a copied recovery key off the clipboard once [`KEEP_FOR`] has passed, and otherwise
-/// asks for a frame then. Called every frame.
+/// asks for a frame then. Called from `logic`, which runs before every frame and, while the
+/// window is minimized, when that frame is due.
 pub(crate) fn clear_secret_when_due(ctx: &eframe::egui::Context) {
     let mut copied = COPIED.lock().unwrap_or_else(PoisonError::into_inner);
     match copied.map(|c| next(c, Instant::now())) {
@@ -60,6 +61,22 @@ pub(crate) fn clear_secret_when_due(ctx: &eframe::egui::Context) {
             clear_if_still(sequence);
         }
     }
+}
+
+/// A recovery key copied at `at`, as `copy_secret` notes it, for tests: with a sequence number
+/// no clipboard reaches, so taking it off leaves the real clipboard alone.
+#[cfg(test)]
+pub(crate) fn copied_at(at: Instant) {
+    *COPIED.lock().unwrap_or_else(PoisonError::into_inner) = Some((u32::MAX, at));
+}
+
+/// Whether a copied recovery key is still to be taken off the clipboard.
+#[cfg(test)]
+pub(crate) fn secret_waiting() -> bool {
+    COPIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
 }
 
 /// Takes a copied recovery key off the clipboard now, as the app closes.
