@@ -1132,7 +1132,14 @@ fn copy_files(
     let mut ready = hasher.finish();
     ready.extend(made.into_inner());
     let mut given_back = Vec::new();
-    give_back_sums(held, |p| arrived.contains(p), &mut ready, &mut given_back);
+    // A piece of an app that could not be taken back may hold its new copy: it gets no old sum.
+    let not_put_back: HashSet<&Path> = pulled.not_put_back.iter().map(PathBuf::as_path).collect();
+    give_back_sums(
+        held,
+        |p| arrived.contains(p) || not_put_back.contains(p),
+        &mut ready,
+        &mut given_back,
+    );
     let copied = Copied {
         tried,
         given_back,
@@ -2040,6 +2047,67 @@ mod tests {
         assert_eq!(sums["files/A/a.txt"], sha256(&a).unwrap());
         assert_eq!(sums["files/B/b.txt"], before["files/B/b.txt"]);
         assert_eq!(sums["files/C/c.txt"], before["files/C/c.txt"]);
+    }
+
+    /// An app update cut off at each step on this computer, once a piece of it cannot take its
+    /// place, with nothing working after: a piece whose older copy could not come back has the
+    /// new one in its place, so it never gets the older copy's sum back.
+    #[test]
+    fn an_app_piece_not_put_back_never_gets_its_older_sum_back() {
+        use crate::disk::{After, cut_off};
+        let mut not_put_back = 0;
+        for n in 0.. {
+            let dir = summed(&[
+                ("apps/com.x/base.apk", "old base"),
+                ("apps/com.x/split.apk", "old split"),
+            ]);
+            let root = dir.path();
+            let before = read_sums(root);
+            let phone = FakePhone::new(&[
+                ("/data/app/com.x/base.apk", "new base!"),
+                ("/data/app/com.x/split.apk", "new split!"),
+            ]);
+            let jobs = vec![
+                job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 9),
+                job(
+                    root,
+                    "/data/app/com.x/split.apk",
+                    "apps/com.x/split.apk",
+                    10,
+                ),
+            ];
+            let rec = Recorder::start(root, "test").unwrap();
+
+            let (got, cut) = cut_off(n, After::Fails, || {
+                copy_files(
+                    &phone,
+                    root,
+                    jobs,
+                    (&before, false),
+                    &|_| true,
+                    &rec,
+                    None,
+                    &|_| {},
+                )
+            });
+
+            if let Ok(copy) = got {
+                not_put_back += copy
+                    .errors
+                    .iter()
+                    .filter(|e| e.contains("could not be put back"))
+                    .count();
+                copy.save_sums(root, &[], &|_| {});
+                for (key, sum) in read_sums(root) {
+                    let now = sha256(&root.at(&key)).unwrap();
+                    assert_eq!(sum, now, "step {n}: {key} has another file's sum");
+                }
+            }
+            if !cut {
+                break;
+            }
+        }
+        assert!(not_put_back > 0, "no step left a piece not put back");
     }
 
     #[test]

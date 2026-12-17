@@ -21,6 +21,9 @@ pub(crate) struct Pulled {
     pub(crate) arrived: Vec<Job>,
     /// Files tried that did not arrive, as "phone path -> path here: why".
     pub(crate) errors: Vec<String>,
+    /// Files that took their place and could not be taken back when another piece of their
+    /// app could not: the new copy may be there, so the older copy's sum is not.
+    pub(crate) not_put_back: Vec<PathBuf>,
     /// Set when the pull ended early: Stop, or the phone was unplugged.
     pub(crate) stop: Option<JobError>,
 }
@@ -175,6 +178,8 @@ pub(crate) fn pull(
                 let why = if undo_place(job, existed, keep) {
                     PIECE_PUT_BACK
                 } else {
+                    out.not_put_back.push(job.local.clone());
+                    out.not_put_back.push(crate::store::plain_path(&job.local));
                     PIECE_NOT_PUT_BACK
                 };
                 out.errors.push(failure(job, why));
