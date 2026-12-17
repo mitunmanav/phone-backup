@@ -77,6 +77,31 @@ the user has their key.
 - Terms: reading the user's own backup with the user's own key is the user's choice; no
   automation of WhatsApp's UI (android-design.md section 7.4).
 
+## Built in 2.2.0
+
+Built on a `claude/...` branch for 2.2.0. Where the build differs from the design above:
+
+- **Feature folder:** `src/whatsapp/` with `find.rs` (both apps on a phone and in a backup),
+  `crypt15.rs` (the key and the decryption), `db.rs` (the current schema and the old
+  `messages` table), `export.rs` (web pages) and `moving.rs` (the restore wording).
+- **Detection:** a line on the Backup page in place of a card: app, date, size and whether the
+  backup is end-to-end encrypted, with how to make a fresh one in WhatsApp first. The app
+  does not open WhatsApp on the phone and does not compare dates before and after.
+- **Backup:** nothing changed; `Databases/` and `Backups/` were already copied. A scenario
+  test keeps it that way.
+- **Move:** no separate WhatsApp tick. The chat backup goes back with the files, and the check
+  and the result of a restore or transfer say how to finish inside WhatsApp, and that a
+  WhatsApp already set up on the phone must be removed first. The app does not check whether
+  WhatsApp was opened on the new phone yet.
+- **Viewer:** a WhatsApp tool on the Tools page instead of a Read page tab. It asks for the
+  64-digit key, keeps it only in memory until the save starts, and saves every chat as a web
+  page in `exports/whatsapp/` (or `exports/whatsapp-business/`) with an `index.html`.
+  Pictures and stickers show when their files are in the backup. Search inside chats is the
+  browser's own.
+- **crypt14 and older:** said in words, as designed.
+- `rusqlite` with bundled SQLite opens the database in memory only; it is never written to
+  disk.
+
 ## Not in this group
 
 Android ↔ iPhone WhatsApp (out of scope), LINE/Viber/WeChat (no public local backup
