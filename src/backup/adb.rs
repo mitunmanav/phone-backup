@@ -590,11 +590,13 @@ pub fn adb_backup_run(
     copy.drop_sums(&root, &changing, &mut held)
         .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
     problems.extend(move_stale(&rec, &stale));
-    // An app whose new pieces did not all arrive keeps its older list too: still there, not gone.
+    // An app whose new pieces did not all arrive keeps its older list too, sealed or not: still
+    // there, not gone.
     let kept_lists: Vec<PathBuf> = pieces
         .keys()
         .filter(|dir| failed.iter().any(|f| f.parent() == Some(dir.as_path())))
         .map(|dir| dir.at(&BackupRel::fixed(PIECES)))
+        .flat_map(|list| [crypt::sealed_path(&list), list])
         .collect();
     let mut lists = Vec::new();
     for (path, text) in lists_to_save {

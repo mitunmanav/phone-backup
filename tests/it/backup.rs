@@ -778,6 +778,35 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
     );
 }
 
+#[test]
+fn a_sealed_app_list_kept_after_a_failed_piece_is_not_gone() {
+    let phone = FakePhone::new();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    assert!(root.join("apps/com.x/pieces.txt.pbenc").exists());
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.break_pull("/data/app/com.x/base.apk");
+
+    adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let kept = runs(&root).pop().unwrap();
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
+    forget(&root);
+}
+
 /// What a crash just before the checksums are saved leaves: an app updated without one of its
 /// pieces, a new piece list and new contacts are in place, and Verify finds no file changed or
 /// missing, only the new ones without a checksum yet.
