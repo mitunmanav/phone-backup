@@ -450,12 +450,7 @@ impl App {
                                 "Pause"
                             };
                             if quiet(ui, t, label, true).clicked() {
-                                match self.paused_at.take() {
-                                    // Time paused does not count towards the time left.
-                                    Some(at) => self.progress_from += at.elapsed(),
-                                    None => self.paused_at = Some(Instant::now()),
-                                }
-                                self.cancel.pause(self.paused_at.is_some());
+                                self.pause_or_resume();
                             }
                         }
                     } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {

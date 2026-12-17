@@ -87,6 +87,10 @@ impl App {
         if self.paused_at.is_some() {
             return Some("Paused".into());
         }
+        // No clock yet, or a check of file contents before the copy: no time left to guess.
+        if !self.timed {
+            return None;
+        }
         let spent = self.progress_from.elapsed().as_secs_f32();
         time_left_guess(self.tiles, self.fraction, spent)
     }

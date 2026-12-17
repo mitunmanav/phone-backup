@@ -389,6 +389,7 @@ impl App {
                     self.now = r"/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4".into();
                     self.fraction = Some(0.375);
                     self.progress_from = Instant::now() - Duration::from_secs(431);
+                    self.timed = true;
                     self.tiles = Some((
                         [19_200_000_000, 0, 0, 0, 0, 0],
                         [

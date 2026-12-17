@@ -38,6 +38,19 @@ fn uses_phone(job: Job) -> bool {
 }
 
 impl App {
+    /// Pause, or Resume: the job waits between batches while paused.
+    pub(crate) fn pause_or_resume(&mut self) {
+        match self.paused_at.take() {
+            // Time paused does not count towards the time left, but a clock that started during
+            // the pause starts no later than now.
+            Some(at) => {
+                self.progress_from = (self.progress_from + at.elapsed()).min(Instant::now());
+            }
+            None => self.paused_at = Some(Instant::now()),
+        }
+        self.cancel.pause(self.paused_at.is_some());
+    }
+
     /// A backup, a restore or another job of the command bar, or a Tools job, is running. Only
     /// one runs at a time: two could change the same backup or phone at once.
     pub(crate) fn running(&self) -> bool {
@@ -148,6 +161,7 @@ impl App {
         self.fraction = None;
         self.progress_from = Instant::now();
         self.timed = false;
+        self.counted = (0, 0);
         self.tiles = None;
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.

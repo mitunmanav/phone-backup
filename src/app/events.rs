@@ -82,8 +82,9 @@ impl App {
                 self.fraction = None;
             }
             Msg::Tiles(done, total) => self.tiles = Some((done, total)),
-            // Not a copy: the time left of the copy starts with its own first count.
+            // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {
+                self.timed = false;
                 self.now = now;
                 self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
@@ -92,7 +93,17 @@ impl App {
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
                 self.status = line;
-                // The clock starts at the job's first counted progress, once: a status line
+                // A count that starts over, as the next phone or the next phase of a transfer
+                // does, starts the time left over too. Bytes all copied belong to the phase
+                // before; a next phone's own bytes, none copied yet, came just before its count.
+                let (was_done, was_total) = std::mem::replace(&mut self.counted, (done, total));
+                if fraction.is_some() && (total != was_total || done < was_done) {
+                    self.timed = false;
+                    if self.tiles.is_some_and(|(d, t)| d == t) {
+                        self.tiles = None;
+                    }
+                }
+                // The clock starts at the phase's first counted progress, once: a status line
                 // between two counts must not start the time left over.
                 if fraction.is_some() && !self.timed {
                     self.progress_from = Instant::now();
@@ -579,6 +590,83 @@ mod tests {
         app.on_event(Event::Msg(id, progress(2)));
 
         assert!(app.progress_from.elapsed() >= Duration::from_secs(60));
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_second_phone_or_phase_starts_the_time_left_over() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        let progress = |done, total| Msg::Progress {
+            done,
+            total,
+            now: String::new(),
+        };
+        // The first phone: an hour for all its files and bytes.
+        let all = [1_000, 0, 0, 0, 0, 0];
+        app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
+        app.on_event(Event::Msg(id, progress(10, 10)));
+        app.progress_from -= Duration::from_secs(3600);
+
+        // The second phone starts from none of its own files.
+        app.on_event(Event::Msg(id, progress(0, 40)));
+        app.on_event(Event::Msg(id, progress(20, 40)));
+
+        assert!(app.progress_from.elapsed() < Duration::from_secs(60));
+        // The first phone's bytes, all copied, no longer stand for the second's.
+        assert_eq!(app.tiles, None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn checking_file_contents_shows_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 5,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+        app.progress_from -= Duration::from_secs(600);
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Checking {
+                done: 1,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_pause_before_the_first_count_never_moves_the_clock_past_now() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.pause_or_resume();
+        app.paused_at = app.paused_at.map(|at| at - Duration::from_secs(600));
+        // The batch under way when Pause was pressed still ends, and starts the clock.
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 1,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+
+        app.pause_or_resume();
+
+        assert!(app.progress_from <= Instant::now());
         app.busy.store(false, Ordering::Relaxed);
     }
 

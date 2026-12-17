@@ -416,6 +416,8 @@ struct App {
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
     timed: bool,
+    /// The last count of files done and to do, so a count that starts over is a new phase.
+    counted: (usize, usize),
     /// When Pause was pressed, while the job is paused.
     paused_at: Option<Instant>,
     /// The running job's Stop and Pause buttons; each job gets new ones.
@@ -796,6 +798,7 @@ impl App {
             free_asked: 0,
             progress_from: Instant::now(),
             timed: false,
+            counted: (0, 0),
             paused_at: None,
             cancel: job::Cancel::new(),
             result: None,
