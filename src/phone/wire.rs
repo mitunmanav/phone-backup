@@ -82,6 +82,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 /// ever.
 const WRITE_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long the last word on a sync connection (`QUIT`) may wait.
+const QUIT_WITHIN: Duration = Duration::from_secs(2);
+
 /// The longest text a host request may answer: the hex length allows no more.
 const MOST_TEXT: usize = 0xFFFF;
 
@@ -556,6 +559,12 @@ impl SyncConn {
 }
 
 impl SyncConn {
+    /// How long a send waits for a phone that takes no data. Tests only.
+    #[cfg(test)]
+    pub(crate) fn limit_sends(&self, limit: Duration) {
+        let _ = self.socket.set_write_timeout(Some(limit));
+    }
+
     /// Closes the connection under it, as a restarted server would. Tests only.
     #[cfg(test)]
     pub(crate) fn cut(&self) {
@@ -565,8 +574,10 @@ impl SyncConn {
 
 impl Drop for SyncConn {
     /// Ends sync mode politely, as adb.exe does; the phone also copes with a connection that
-    /// just closes.
+    /// just closes. Not waited on for long: a phone that stopped reading, which ended a send,
+    /// would hold Stop for another [`WRITE_WITHIN`].
     fn drop(&mut self) {
+        let _ = self.socket.set_write_timeout(Some(QUIT_WITHIN));
         let _ = self.socket.write_all(b"QUIT\0\0\0\0");
     }
 }
@@ -603,6 +614,8 @@ pub(crate) mod fake {
         BadPacket,
         /// Cuts a shell answer off half way.
         CutShell,
+        /// Takes a `SEND` and then reads no more of it, as a phone that stalled.
+        Stalls,
         /// Ends a connection following the list of devices as soon as it has sent the list.
         FollowEnds,
         /// `STAT` gives mode 0 for a file it has, as an old phone does for one of 4 GB or more.
@@ -1104,6 +1117,9 @@ pub(crate) mod fake {
                     status(&mut socket, b"DONE", "")?;
                 }
                 b"SEND" => {
+                    if fault == Fault::Stalls {
+                        std::thread::park();
+                    }
                     let (path, _mode) = text.rsplit_once(',').unwrap();
                     let mut bytes = Vec::new();
                     let mtime = loop {
@@ -1285,6 +1301,34 @@ mod tests {
 
         assert!(matches!(done, Err(Miss::Failed(_))), "{done:?}");
         assert!(got.is_empty(), "{} bytes read", got.len());
+    }
+
+    #[test]
+    fn closing_a_connection_the_phone_stopped_reading_does_not_wait_long() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::Stalls);
+        let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
+        // A send the phone stopped taking, which filled the connection.
+        sync.limit_sends(Duration::from_millis(200));
+        let bytes = vec![0u8; 256 << 20];
+        let said = sync.send(
+            "/sdcard/a.bin",
+            FILE | 0o644,
+            0,
+            &mut &bytes[..],
+            &mut go_on(),
+        );
+        assert!(matches!(said, Err(Miss::Failed(_))), "{said:?}");
+        sync.limit_sends(WRITE_WITHIN);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            drop(sync);
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("closing waited for the phone");
     }
 
     #[test]
