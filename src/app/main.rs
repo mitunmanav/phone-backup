@@ -424,6 +424,8 @@ struct App {
     speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
     drills: BTreeMap<PathBuf, (u64, bool)>,
+    /// Backup folders whose phone backs itself up when plugged in, with when it last did.
+    auto: BTreeMap<PathBuf, u64>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -814,6 +816,7 @@ impl App {
             held: None,
             speeds: prefs.speeds,
             drills: prefs.drills,
+            auto: prefs.auto,
             progress_from: Instant::now(),
             timed: false,
             paused_at: None,
@@ -909,6 +912,7 @@ impl App {
             auto_zoom: self.auto_zoom.is_some(),
             speeds: self.speeds.clone(),
             drills: self.drills.clone(),
+            auto: self.auto.clone(),
         }
     }
 }

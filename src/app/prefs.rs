@@ -24,6 +24,9 @@ pub(crate) struct Prefs {
     pub(crate) speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
     pub(crate) drills: BTreeMap<PathBuf, (u64, bool)>,
+    /// Backup folders whose phone backs itself up when plugged in, each with when (Unix
+    /// seconds) it last did, 0 for never. None are chosen at first.
+    pub(crate) auto: BTreeMap<PathBuf, u64>,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -158,6 +161,15 @@ impl Prefs {
                     Some((PathBuf::from(folder), (when.parse().ok()?, passed)))
                 })
                 .collect(),
+            // "<last> <backup folder>", one per line; a line that does not read is dropped, and
+            // that phone no longer backs itself up.
+            auto: lines_of(&text("auto"))
+                .iter()
+                .filter_map(|line| {
+                    let (last, folder) = line.split_once(' ')?;
+                    Some((PathBuf::from(folder), last.parse().ok()?))
+                })
+                .collect(),
         }
     }
 
@@ -213,6 +225,16 @@ impl Prefs {
                             let folder = folder.to_str()?;
                             Some(format!("{when} {} {folder}", bit(*passed)))
                         })
+                        .collect(),
+                ),
+            ),
+            (
+                "auto",
+                as_lines(
+                    &self
+                        .auto
+                        .iter()
+                        .filter_map(|(folder, last)| Some(format!("{last} {}", folder.to_str()?)))
                         .collect(),
                 ),
             ),
@@ -282,6 +304,11 @@ mod tests {
             ]
             .into(),
             drills: [(env::temp_dir().join("Pixel 8"), (1_765_000_000, true))].into(),
+            auto: [
+                (env::temp_dir().join("Pixel 8"), 1_765_000_000),
+                (env::temp_dir().join("Galaxy A14"), 0),
+            ]
+            .into(),
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -315,6 +342,21 @@ mod tests {
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
         assert!(p.speeds.is_empty());
         assert!(p.drills.is_empty());
+        assert!(p.auto.is_empty(), "no phone backs itself up until chosen");
+    }
+
+    #[test]
+    fn a_phone_chosen_to_back_itself_up_that_does_not_read_is_dropped() {
+        let p = read(&[(
+            "auto",
+            "1765000000 D:\\Backups\\Pixel 8\n0 D:\\Backups\\A14\nsoon D:\\Old\n",
+        )]);
+        let want: BTreeMap<PathBuf, u64> = [
+            (PathBuf::from(r"D:\Backups\Pixel 8"), 1_765_000_000),
+            (PathBuf::from(r"D:\Backups\A14"), 0),
+        ]
+        .into();
+        assert_eq!(p.auto, want);
     }
 
     #[test]

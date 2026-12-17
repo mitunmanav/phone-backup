@@ -248,6 +248,7 @@ impl App {
         self.verified.take_if(|(f, _)| f == path);
         self.drilled.take_if(|(f, _)| f == path);
         self.drills.remove(path);
+        self.auto.remove(path);
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);
