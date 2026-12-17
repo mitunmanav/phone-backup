@@ -125,29 +125,38 @@ pub(crate) fn choices(
         .frame(frame)
         .show(|ui| {
             ui.set_min_width(width);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut hit = None;
-            for (i, o) in options.iter().enumerate() {
-                let (rect, r) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::click());
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, o));
-                if r.hovered() || r.has_focus() {
-                    ui.painter().rect_filled(rect, 4, t.hover);
-                }
-                let shown = cut_middle(ui, o, 13.0, 400.0, rect.width() - 20.0);
-                put(
-                    ui,
-                    pos2(rect.left() + 10.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    txt(&shown, 13.0, 400.0, t.ink),
-                    rect.width() - 20.0,
-                );
-                let r = if shown == *o { r } else { r.on_hover_text(o) };
-                if r.clicked() {
-                    hit = Some(i);
-                }
-            }
-            hit
+            // A long list scrolls inside the window instead of running off it.
+            let most = (ui.ctx().content_rect().height() * 0.6).max(36.0 * 4.0);
+            egui::ScrollArea::vertical()
+                .max_height(most)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut hit = None;
+                    for (i, o) in options.iter().enumerate() {
+                        let (rect, r) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 36.0),
+                            egui::Sense::click(),
+                        );
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, o));
+                        if r.hovered() || r.has_focus() {
+                            ui.painter().rect_filled(rect, 4, t.hover);
+                        }
+                        let shown = cut_middle(ui, o, 13.0, 400.0, rect.width() - 20.0);
+                        put(
+                            ui,
+                            pos2(rect.left() + 10.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            txt(&shown, 13.0, 400.0, t.ink),
+                            rect.width() - 20.0,
+                        );
+                        let r = if shown == *o { r } else { r.on_hover_text(o) };
+                        if r.clicked() {
+                            hit = Some(i);
+                        }
+                    }
+                    hit
+                })
+                .inner
         })?
         .inner
 }
@@ -1015,6 +1024,34 @@ mod tests {
         cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left, typed_in,
     };
     use crate::egui;
+
+    #[test]
+    fn a_long_list_of_choices_fits_the_window_and_scrolls() {
+        let ctx = egui::Context::default();
+        let options: Vec<String> = (1..=60).map(|n| format!("Folder {n}")).collect();
+        let t = crate::tokens(false);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut popup = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input(), |ui| {
+                let r = ui.button("Choose");
+                let id = egui::Popup::default_response_id(&r);
+                egui::Popup::open_id(ui.ctx(), id);
+                let _ = super::choices(&r, &t, 200.0, &options);
+                popup = Some(id);
+            });
+            out.textures_delta.clear();
+        }
+
+        let shown = ctx.memory(|m| m.area_rect(popup.unwrap())).unwrap();
+        assert!(shown.height() < 600.0, "{shown:?}");
+    }
 
     /// One frame of a dialog with a text box and a button, given `keys`: whether Enter was
     /// pressed in the box, and whether the box then has the cursor.
