@@ -141,7 +141,7 @@ pub fn reserve(dest: &Path) -> io::Result<PathBuf> {
     reserve_beside(dest).map(|(path, _)| path)
 }
 
-fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
+pub(super) fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

@@ -4,7 +4,7 @@
 //! that names the process and computer holding it. Its staging name keeps it out of every walk,
 //! list and archive of the backup.
 
-use super::staging::{reserve, staging_path};
+use super::staging::{reserve, reserve_beside, staging_path};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,15 @@ impl Holder {
             since: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+        }
+    }
+
+    /// A run that has not said who it is yet.
+    fn unknown() -> Holder {
+        Holder {
+            pid: 0,
+            computer: String::new(),
+            since: 0,
         }
     }
 
@@ -104,22 +113,16 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
     let me = Holder::me();
     // A few tries: another run may take or remove the lock between two steps.
     for _ in 0..5 {
-        match File::create_new(&path) {
-            Ok(mut file) => {
-                let written = file
-                    .write_all(me.text().as_bytes())
-                    .and_then(|()| file.sync_all());
-                if let Err(e) = written {
-                    drop(file);
-                    let _ = fs::remove_file(&path);
-                    return Err(cannot(e));
-                }
-                return Ok(BackupLock { path, own: true });
-            }
+        match make_whole(&path, &me.text()) {
+            Ok(()) => return Ok(BackupLock { path, own: true }),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(cannot(e)),
         }
         let held = match fs::read_to_string(&path) {
+            // Being written by a run on a drive that cannot link files (see `make_whole`).
+            Ok(text) if text.is_empty() && just_made(&path) => {
+                return Err(in_use(root, &path, &Holder::unknown()));
+            }
             Ok(text) => Holder::read(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(cannot(e)),
@@ -132,6 +135,46 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
         }
     }
     Err(cannot(io::Error::other("its lock kept changing")))
+}
+
+/// Makes the lock file `path` holding `text`, whole from the moment it has its name: it is
+/// written under a name of its own first, then linked to `path`, which fails `AlreadyExists`
+/// when a lock is there. A drive that cannot link files (FAT, exFAT) gets it made, then
+/// written: for that moment it is empty, which [`just_made`] tells apart from a lock left
+/// empty by a crash.
+fn make_whole(path: &Path, text: &str) -> io::Result<()> {
+    let (aside, mut file) = reserve_beside(path)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let linked = written.and_then(|()| fs::hard_link(&aside, path));
+    let _ = fs::remove_file(&aside);
+    match linked {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists && !path.exists() => {
+            let mut file = File::create_new(path)?;
+            let written = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all());
+            if written.is_err() {
+                drop(file);
+                let _ = fs::remove_file(path);
+            }
+            written
+        }
+        linked => linked,
+    }
+}
+
+/// True when the file at `path` changed less than a minute ago: an empty lock that new is
+/// still being written.
+fn just_made(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| {
+            t.elapsed()
+                .map_or(true, |age| age < Duration::from_secs(60))
+        })
 }
 
 /// Removes a lock left by a run that ended. It is first renamed to a name of this run's own, so
@@ -148,7 +191,9 @@ fn take_over(path: &Path) -> io::Result<()> {
 
 /// The problem when another run holds the backup folder `root`.
 fn in_use(root: &Path, lock: &Path, h: &Holder) -> String {
-    let who = if h.here() {
+    let who = if h.pid == 0 {
+        "Phone Backup is starting to use".to_string()
+    } else if h.here() {
         "Phone Backup is already using".to_string()
     } else if h.computer.is_empty() {
         "Phone Backup on another computer is using".to_string()
@@ -227,6 +272,41 @@ mod tests {
 
         assert!(gone.ended(now()));
         assert!(!Holder::me().ended(now()));
+    }
+
+    /// Two runs taking the lock at the same moment: exactly one holds it. Here both are this
+    /// process, so the other finds it held by itself and does not own it.
+    #[test]
+    fn two_threads_taking_the_lock_at_once_give_it_one_owner() {
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let start = std::sync::Barrier::new(2);
+            let owners = std::thread::scope(|s| {
+                let take = || {
+                    start.wait();
+                    lock_backup(root)
+                };
+                let (a, b) = (s.spawn(take), s.spawn(take));
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            let owned = owners
+                .iter()
+                .filter(|o| o.as_ref().is_ok_and(|l| l.own))
+                .count();
+            assert_eq!(owned, 1, "{owners:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_lock_made_a_moment_ago_counts_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(lock_path(dir.path()), "").unwrap();
+
+        let refused = lock_backup(dir.path()).unwrap_err();
+
+        assert!(refused.contains("starting to use"), "{refused}");
+        assert_eq!(fs::read(lock_path(dir.path())).unwrap(), b"");
     }
 
     #[test]
