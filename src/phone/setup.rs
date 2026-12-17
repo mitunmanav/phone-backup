@@ -96,7 +96,7 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
     result
 }
 
-/// The publisher name on Google's code signature.
+/// The organization on Google's code signature, matched exactly.
 #[cfg_attr(not(windows), allow(dead_code))]
 const GOOGLE: &str = "Google LLC";
 
@@ -118,7 +118,7 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+        CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_ORGANIZATION_NAME,
     };
     use windows_sys::Win32::Security::WinTrust::{
         WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
@@ -158,7 +158,8 @@ mod windows {
         name
     }
 
-    /// The display name of the first signer's own certificate in a checked signature's state.
+    /// The organization (O) on the first signer's own certificate in a checked signature's
+    /// state. Not its display name: that is the common name, which says less about who it is.
     fn signer_name(state: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
         // SAFETY: `state` is open; each pointer is checked before it is read, and the name is
         // written into a buffer of the length given.
@@ -178,9 +179,9 @@ mod windows {
             let mut name = [0u16; 256];
             let len = CertGetNameStringW(
                 (*cert).pCert,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                CERT_NAME_ATTR_TYPE,
                 0,
-                std::ptr::null(),
+                szOID_ORGANIZATION_NAME.cast(),
                 name.as_mut_ptr(),
                 name.len() as u32,
             ) as usize;
@@ -274,10 +275,19 @@ fn install_adb(
             target.display()
         ));
     }
+    // Only the checked files go into place: the download holds other programs and DLLs, and
+    // a DLL beside adb.exe would be loaded by it.
+    let checked = part.join("checked");
+    let kept = checked.join("platform-tools");
+    fs::create_dir_all(&kept).map_err(|e| cannot_save(dir, &e))?;
+    for f in ["adb.exe"].iter().chain(&ADB_DLLS) {
+        crate::disk::rename_patiently(&unpacked.join(f), &kept.join(f))
+            .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))?;
+    }
     // A virus scanner may hold the new files for a moment while it looks at them.
     // On the same drive, a folder rename is all or nothing.
     let moved = retried(5, Duration::from_millis(500), || {
-        crate::disk::rename_patiently(&unpacked, &target)
+        crate::disk::rename_patiently(&kept, &target)
     });
     moved.map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
 }
@@ -413,6 +423,33 @@ mod tests {
         let refused = install_adb(&zip, &part, &dir, &unsigned_dll).unwrap_err();
         assert!(refused.contains("not signed by Google"), "{refused}");
         assert!(!dir.join("platform-tools").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_extra_unsigned_dll_in_the_download_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        let tools = src.join("platform-tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&part).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for file in ["adb.exe", "planted.dll", "fastboot.exe"]
+            .iter()
+            .chain(&ADB_DLLS)
+        {
+            fs::write(tools.join(file), "").unwrap();
+        }
+        let zip = zip_platform_tools(&src, &root.join("pt.zip"));
+        let not_planted = |f: &Path| f.file_name().is_none_or(|n| n != "planted.dll");
+
+        install_adb(&zip, &part, &dir, &not_planted).unwrap();
+        let installed = dir.join("platform-tools");
+        assert!(installed.join("adb.exe").is_file());
+        assert!(ADB_DLLS.iter().all(|f| installed.join(f).is_file()));
+        assert!(!installed.join("planted.dll").exists());
+        assert!(!installed.join("fastboot.exe").exists());
     }
 
     #[cfg(windows)]
