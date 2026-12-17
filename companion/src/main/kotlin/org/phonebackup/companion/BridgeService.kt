@@ -188,14 +188,18 @@ class BridgeService : Service() {
 
         override fun list(kind: String, each: (JSONObject) -> Unit): Boolean {
             when (kind) {
-                "contacts" -> rows(
-                    ContactsContract.Data.CONTENT_URI,
-                    arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") +
-                        (1..15).map { "data$it" },
-                    each,
-                )
-                "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
-                "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each)
+                "contacts" -> {
+                    val groups = userGroups()
+                    rows(
+                        ContactsContract.Data.CONTENT_URI,
+                        arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") +
+                            (1..15).map { "data$it" },
+                        // A photo row's thumbnail.
+                        bytes = setOf("data15"),
+                    ) { each(withGroupTitle(it, groups)) }
+                }
+                "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each = each)
+                "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each = each)
                 "calendar" -> rows(
                     CalendarContract.Events.CONTENT_URI,
                     EVENT_FIELDS + arrayOf(
@@ -204,7 +208,7 @@ class BridgeService : Service() {
                         // changed or cancelled occurrences of a repeating one.
                         "deleted", "eventStatus", "original_id", "original_sync_id",
                     ),
-                    each,
+                    each = each,
                 )
                 "mms" -> listMms(each)
                 else -> return false
@@ -242,8 +246,21 @@ class BridgeService : Service() {
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
-    private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
-        rowsOf(uri, columns).use { eachRow(it, each) }
+    private fun rows(uri: Uri, columns: Array<String>, bytes: Set<String> = emptySet(), each: (JSONObject) -> Unit) {
+        rowsOf(uri, columns).use { eachRow(it, bytes, each) }
+    }
+
+    /**
+     * The contact groups the user made, by id. A phone that will not tell is listed without
+     * them: the contacts themselves still matter more.
+     */
+    private fun userGroups(): Map<String, String> = try {
+        rowsOf(
+            ContactsContract.Groups.CONTENT_URI,
+            arrayOf("_id", "title", "system_id", "deleted"),
+        ).use { userGroups(it) }
+    } catch (_: Exception) {
+        emptyMap()
     }
 
     /**
@@ -312,11 +329,41 @@ class BridgeService : Service() {
         for (row in rows) {
             val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                 .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-            for ((key, value) in row) op.withValue(key, value)
+            val title = row[GROUP_TITLE] as? String
+            if (title != null) {
+                // A group the phone will not make leaves the contact out of it, not off the phone.
+                val group = try { groupId(title) } catch (_: Exception) { null } ?: continue
+                op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
+            } else {
+                for ((key, value) in row) op.withValue(key, value)
+            }
             ops += op.build()
         }
         contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
         return true
+    }
+
+    /**
+     * The id of the group called `title` in the phone's own (local) account, where restored
+     * contacts go: Android puts a contact only in a group of its own account. Made when missing.
+     */
+    private fun groupId(title: String): Long? {
+        val found = contentResolver.query(
+            ContactsContract.Groups.CONTENT_URI,
+            arrayOf("_id"),
+            "title=? AND account_type IS NULL AND account_name IS NULL AND deleted=0",
+            arrayOf(title),
+            null,
+        )?.use { if (it.moveToFirst()) it.getLong(0) else null }
+        return found ?: contentResolver.insert(
+            ContactsContract.Groups.CONTENT_URI,
+            ContentValues().apply {
+                put("title", title)
+                putNull("account_type")
+                putNull("account_name")
+                put("group_visible", 1)
+            },
+        )?.lastPathSegment?.toLongOrNull()
     }
 
     private var calendarId: Long? = null
