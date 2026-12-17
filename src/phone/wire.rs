@@ -592,6 +592,8 @@ pub(crate) mod fake {
         BadPacket,
         /// Cuts a shell answer off half way.
         CutShell,
+        /// Ends a connection following the list of devices as soon as it has sent the list.
+        FollowEnds,
         /// `STAT` gives mode 0 for a file it has, as an old phone does for one of 4 GB or more.
         NoMode,
     }
@@ -854,6 +856,9 @@ pub(crate) mod fake {
             return okay_with(&mut socket, &listed());
         }
         if request == "host:track-devices" {
+            if fault == Fault::FollowEnds {
+                return socket.write_all(format!("OKAY{}", list_block()).as_bytes());
+            }
             // Kept before the first list is read, so a change told after it reaches this one.
             let mut all = followers.lock().unwrap();
             socket.write_all(format!("OKAY{}", list_block()).as_bytes())?;

@@ -11,7 +11,7 @@ use crate::phone::wire::next_list;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Why the watcher looks again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,9 @@ enum Nudge {
 
 /// How often the list is asked for while there is no news to wait for: as often as before.
 const ASK_EVERY: Duration = Duration::from_secs(2);
+
+/// The least time between two starts of following the adb server's list.
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
 /// How often a listed phone's battery is read again, as `devices::phone_state` keeps it.
 const BATTERY_EVERY: Duration = Duration::from_secs(20);
@@ -88,26 +91,34 @@ pub fn watch_phones(
         // the server again. With no adb.exe nothing can start one, so only a device coming or
         // going brings a look, unless Windows gives no such news.
         let ask_every = move || adb_installed() || !device_news;
-        watch(&link, &tx, &nudges, ask_every, look);
+        watch(&link, &tx, &nudges, ask_every, &std::thread::sleep, look);
     });
 }
 
 /// The watcher's loop, until `look` says the window is gone or the app ended the adb server.
 /// `ask_every` says whether to ask for the list every [`ASK_EVERY`] while the server cannot be
-/// followed.
+/// followed. `pause` waits, between starts of following that came too fast.
 fn watch(
     link: &Link,
     tx: &Sender<Nudge>,
     nudges: &Receiver<Nudge>,
     ask_every: impl Fn() -> bool,
+    pause: &dyn Fn(Duration),
     mut look: impl FnMut(&dyn Fn() -> Option<String>) -> Option<bool>,
 ) {
     let mut following = false;
+    let mut followed: Option<Instant> = None;
     loop {
         if server_ended() {
             return;
         }
         if !following {
+            // A server that drops the connection as soon as it is followed is not followed again
+            // at once: that would ask for the list as fast as this computer can.
+            if let Some(wait) = followed.and_then(|at| FOLLOW_EVERY.checked_sub(at.elapsed())) {
+                pause(wait);
+            }
+            followed = Some(Instant::now());
             following = follow(link, tx.clone());
         }
         let Some(battery) = look(&|| link.devices()) else {
@@ -216,6 +227,18 @@ mod tests {
     /// A watcher of `fake`, with an adb.exe that lists one phone of its own and counts its
     /// starts. Each list it looks at comes on the receiver.
     fn watching(fake: &FakeServer) -> (Receiver<Option<String>>, Arc<AtomicUsize>) {
+        let (seen, starts, _) = watching_paused(fake);
+        (seen, starts)
+    }
+
+    /// [`watching`], with each pause the watcher asks for coming on the third receiver.
+    fn watching_paused(
+        fake: &FakeServer,
+    ) -> (
+        Receiver<Option<String>>,
+        Arc<AtomicUsize>,
+        Receiver<Duration>,
+    ) {
         let starts = Arc::new(AtomicUsize::new(0));
         let counted = starts.clone();
         let exe: Arc<FakeExe> = Arc::new(move |args: &[String]| {
@@ -225,6 +248,7 @@ mod tests {
         });
         let link = Link::faked(fake.server(), exe);
         let (seen_tx, seen) = mpsc::channel();
+        let (paused_tx, paused) = mpsc::channel();
         std::thread::spawn(move || {
             let (tx, nudges) = mpsc::channel();
             watch(
@@ -232,10 +256,13 @@ mod tests {
                 &tx,
                 &nudges,
                 || false,
+                &|wait| {
+                    let _ = paused_tx.send(wait);
+                },
                 |list: &dyn Fn() -> Option<String>| seen_tx.send(list()).ok().map(|_| false),
             );
         });
-        (seen, starts)
+        (seen, starts, paused)
     }
 
     #[test]
@@ -278,6 +305,19 @@ mod tests {
         let from_exe = seen.recv().unwrap().unwrap();
         assert!(from_exe.contains("from-exe device"), "{from_exe}");
         assert_eq!(starts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_server_that_drops_the_list_at_once_is_followed_again_after_a_second() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::FollowEnds);
+        let (seen, _, paused) = watching_paused(&fake);
+        assert_eq!(seen.recv().unwrap(), Some(listed()));
+
+        // Not following at once again, with no pause: that would ask as fast as it can.
+        let wait = paused.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(wait > Duration::from_millis(500), "{wait:?}");
+        assert!(wait <= Duration::from_secs(1), "{wait:?}");
     }
 
     #[test]
