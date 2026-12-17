@@ -200,16 +200,24 @@ class BridgeService : Service() {
                 }
                 "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each = each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each = each)
-                "calendar" -> rows(
-                    CalendarContract.Events.CONTENT_URI,
-                    EVENT_FIELDS + arrayOf(
-                        "hasAlarm", "calendar_id", "calendar_displayName", "account_name", "account_type",
-                        // So the PC can leave out deleted and cancelled events, and the single
-                        // changed or cancelled occurrences of a repeating one.
-                        "deleted", "eventStatus", "original_id", "original_sync_id",
-                    ),
-                    each = each,
-                )
+                "calendar" -> {
+                    val reminders = reminders()
+                    rows(
+                        CalendarContract.Events.CONTENT_URI,
+                        EVENT_FIELDS + arrayOf(
+                            "hasAlarm", "calendar_id", "calendar_displayName", "account_name", "account_type",
+                            // So the PC can leave out deleted and cancelled events, and the single
+                            // changed or cancelled occurrences of a repeating one.
+                            "deleted", "eventStatus", "original_id", "original_sync_id",
+                            // Only to find the event's reminders; another phone's ids mean nothing.
+                            "_id",
+                        ),
+                    ) { event ->
+                        val id = event.remove("_id")
+                        reminders[id]?.let { event.put("reminders", it) }
+                        each(event)
+                    }
+                }
                 "mms" -> listMms(each)
                 else -> return false
             }
@@ -259,6 +267,16 @@ class BridgeService : Service() {
             ContactsContract.Groups.CONTENT_URI,
             arrayOf("_id", "title", "system_id", "deleted"),
         ).use { userGroups(it) }
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+    /** Every event's reminders, by the event's id; none when the phone will not tell. */
+    private fun reminders(): Map<String, JSONArray> = try {
+        rowsOf(
+            CalendarContract.Reminders.CONTENT_URI,
+            arrayOf("event_id", "minutes", "method"),
+        ).use { tablesByKey(it, arrayOf("minutes", "method")) }
     } catch (_: Exception) {
         emptyMap()
     }
@@ -405,7 +423,20 @@ class BridgeService : Service() {
         val event = eventRow(item, TimeZone.getDefault().id) ?: return false
         val values = event.toValues()
         values.put("calendar_id", restoredCalendar())
-        return contentResolver.insert(CalendarContract.Events.CONTENT_URI, values).added()
+        val added = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+        if (!added.added()) return false
+        val id = added?.lastPathSegment ?: return true
+        for (reminder in eventReminders(item)) {
+            // A reminder the phone refuses leaves the event without it, not off the calendar.
+            try {
+                contentResolver.insert(
+                    CalendarContract.Reminders.CONTENT_URI,
+                    reminder.toValues().apply { put("event_id", id.toLong()) },
+                )
+            } catch (_: Exception) {
+            }
+        }
+        return true
     }
 
     /** A picture message, its people and its parts. Attachments wait in files/in, put there by the PC. */
