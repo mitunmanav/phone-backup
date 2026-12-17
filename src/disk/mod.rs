@@ -42,25 +42,31 @@ pub fn link(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Bytes the current user may still write on the drive holding `path`.
-#[cfg(windows)]
 pub fn free_space(path: &Path) -> Option<u64> {
+    space(path).map(|(free, _)| free)
+}
+
+/// The drive holding `path`: bytes the current user may still write on it, and its whole size.
+#[cfg(windows)]
+pub fn space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: `wide` is NUL-terminated and outlives the call; null pointers skip the other outputs.
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointer skips the output
+    // not wanted.
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
             wide.as_ptr(),
             &mut free,
-            std::ptr::null_mut(),
+            &mut total,
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then_some(free)
+    (ok != 0).then_some((free, total))
 }
 
 #[cfg(not(windows))]
-pub fn free_space(_: &Path) -> Option<u64> {
+pub fn space(_: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -259,6 +265,11 @@ pub fn fits(needed: u64, free: Option<u64>) -> bool {
 /// Free room for `path`, which may not exist yet: the nearest folder that does answers for it.
 pub fn free_on(path: &Path) -> Option<u64> {
     path.ancestors().find_map(free_space)
+}
+
+/// [`space`] for `path`, which may not exist yet: the nearest folder that does answers for it.
+pub fn space_on(path: &Path) -> Option<(u64, u64)> {
+    path.ancestors().find_map(space)
 }
 
 /// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
