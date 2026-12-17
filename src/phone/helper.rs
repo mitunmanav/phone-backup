@@ -93,7 +93,7 @@ impl Installed {
         // or an earlier restore cut short left it so.
         self.keep = true;
         if let Leave::Stay(note) = leave(sms_app(serial)) {
-            return note.map(str::to_string);
+            return Some(note.to_string());
         }
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
         let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
@@ -115,18 +115,19 @@ impl Drop for Installed {
 enum Leave {
     Uninstall,
     /// It stays on the phone, with what the user is told.
-    Stay(Option<&'static str>),
+    Stay(&'static str),
 }
 
 /// What happens to the helper at the end of a job, from whether it is the phone's messages app
 /// (None: the phone did not say). One still the messages app stays, as removing it leaves some
 /// phones with none, and the user is told to choose theirs again: a restore cut short by an
-/// unplug left it so, and Android hands it the picture messages it cannot keep.
+/// unplug left it so, and Android hands it the picture messages it cannot keep. One the phone
+/// said nothing about stays too, and the user is told it may still be there.
 fn leave(holder: Option<bool>) -> Leave {
     match holder {
         Some(false) => Leave::Uninstall,
-        Some(true) => Leave::Stay(Some(STILL_MESSAGES_APP)),
-        None => Leave::Stay(None),
+        Some(true) => Leave::Stay(STILL_MESSAGES_APP),
+        None => Leave::Stay(NOT_REMOVED),
     }
 }
 
@@ -1445,8 +1446,13 @@ mod tests {
     #[test]
     fn a_helper_left_as_the_messages_app_stays_and_says_so() {
         // A restore cut short by an unplug left it so: the next job must not keep it quietly.
-        assert_eq!(leave(Some(true)), Leave::Stay(Some(STILL_MESSAGES_APP)));
+        assert_eq!(leave(Some(true)), Leave::Stay(STILL_MESSAGES_APP));
         assert_eq!(leave(Some(false)), Leave::Uninstall);
+    }
+
+    #[test]
+    fn a_phone_that_did_not_say_may_still_have_the_helper() {
+        assert_eq!(leave(None), Leave::Stay(NOT_REMOVED));
     }
 
     #[test]
