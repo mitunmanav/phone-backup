@@ -86,6 +86,8 @@ pub struct Personal {
     pub sms: Vec<Value>,
     pub mms: Vec<Mms>,
     next_contact: u64,
+    /// The titles of the phone's contact groups; a group's id is its place here plus 100.
+    groups: Vec<String>,
     /// What hello says besides the proof: `app`, `sdk` and `perms`. A recent phone that has
     /// granted every permission, unless set.
     pub about: Option<Value>,
@@ -273,6 +275,34 @@ impl Personal {
             data.insert("contact_id".into(), id.clone().into());
             data.insert("raw_contact_id".into(), id.clone().into());
             data.insert("display_name".into(), name.clone().into());
+            let mimetype = row.get("mimetype").map(text).unwrap_or_default();
+            if mimetype == PHOTO {
+                // The thumbnail's bytes, which the helper lists as Base64 again.
+                let Some(photo) = row
+                    .get(PHOTO_BYTES)
+                    .map(text)
+                    .filter(|p| is_base64(p) && !p.is_empty())
+                else {
+                    continue;
+                };
+                data.insert("mimetype".into(), PHOTO.into());
+                data.insert(PHOTO_BYTES.into(), photo.into());
+                self.contacts.push(Value::Object(data));
+                continue;
+            }
+            if mimetype == GROUP {
+                // Found or made by its title; the listing names it again.
+                let title = row.get(GROUP_TITLE).map(text).unwrap_or_default();
+                let title = title.trim();
+                if title.is_empty() {
+                    continue;
+                }
+                data.insert("mimetype".into(), GROUP.into());
+                data.insert("data1".into(), self.group_id(title).into());
+                data.insert(GROUP_TITLE.into(), title.into());
+                self.contacts.push(Value::Object(data));
+                continue;
+            }
             for (key, value) in row {
                 if contact_column(key) && !value.is_null() {
                     data.insert(key.clone(), text(value).into());
@@ -280,6 +310,35 @@ impl Personal {
             }
             self.contacts.push(Value::Object(data));
         }
+    }
+
+    /// The id of the contact group called `title`, made when the phone has none.
+    pub fn group_id(&mut self, title: &str) -> String {
+        let at = match self.groups.iter().position(|g| g == title) {
+            Some(at) => at,
+            None => {
+                self.groups.push(title.to_string());
+                self.groups.len() - 1
+            }
+        };
+        (at + 100).to_string()
+    }
+
+    /// Adds a detail row, which `row` makes, to the contact called `name`.
+    pub fn add_detail(&mut self, name: &str, row: impl FnOnce(&mut Self) -> Value) {
+        let Some(contact) = self
+            .contacts
+            .iter()
+            .find(|c| c["display_name"] == name)
+            .cloned()
+        else {
+            return;
+        };
+        let mut detail = row(self);
+        for key in ["contact_id", "raw_contact_id", "display_name"] {
+            detail[key] = contact[key].clone();
+        }
+        self.contacts.push(detail);
     }
 
     /// The `content query` text of picture messages that backup reads first: messages, then
@@ -469,6 +528,23 @@ fn fields(item: &Value, keys: &[&str]) -> Map<String, Value> {
             Some((k.to_string(), text(value).into()))
         })
         .collect()
+}
+
+/// A contact's photo row, its thumbnail's bytes as Base64 text.
+const PHOTO: &str = "vnd.android.cursor.item/photo";
+const PHOTO_BYTES: &str = "data15_base64";
+/// A contact's group row, which the helper lists with its group's title.
+const GROUP: &str = "vnd.android.cursor.item/group_membership";
+const GROUP_TITLE: &str = "group_title";
+
+/// Whether `text` is standard Base64 with its padding, as the helper reads it.
+fn is_base64(text: &str) -> bool {
+    let body = text.trim_end_matches('=');
+    text.len().is_multiple_of(4)
+        && text.len() - body.len() <= 2
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// A column of a contact's detail row the helper writes: `data1` to `data15` (all Android has),
