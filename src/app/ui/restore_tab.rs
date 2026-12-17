@@ -1859,7 +1859,7 @@ fn password_dialog(
                 &format!("Password of {name}"),
                 "Change password…",
                 "Close",
-                true,
+                !busy,
                 |ui| {
                     ui.label(if all {
                         "The password protects everything copied from the phone."
@@ -1883,13 +1883,13 @@ fn password_dialog(
                             })
                             .color(t.error),
                         );
-                        if primary(ui, t, "Finish now", true) {
+                        if primary(ui, t, "Finish now", !busy) {
                             next = Some(PwStep::Finish);
                         }
                     }
                     ui.add_space(8.0);
                     let (go, words) = scope_choice(all);
-                    if quiet(ui, t, words, pending.is_none()).clicked() {
+                    if quiet(ui, t, words, pending.is_none() && !busy).clicked() {
                         next = Some(go);
                     }
                     let (words, hint) = if recovery {
@@ -1903,21 +1903,29 @@ fn password_dialog(
                             "A key that opens the backup if the password is forgotten.",
                         )
                     };
-                    if quiet(ui, t, words, true).on_hover_text(hint).clicked() {
+                    if quiet(ui, t, words, !busy).on_hover_text(hint).clicked() {
                         next = Some(if recovery {
                             PwStep::Rekey
                         } else {
                             PwStep::NewRecovery
                         });
                     }
-                    if quiet(ui, t, "Lock now", true)
+                    if quiet(ui, t, "Lock now", !busy)
                         .on_hover_text("Asks for the password again before the backup is read.")
                         .clicked()
                     {
                         next = Some(PwStep::Lock);
                     }
-                    if quiet(ui, t, "Remove password…", true).clicked() {
+                    if quiet(ui, t, "Remove password…", !busy).clicked() {
                         next = Some(PwStep::Remove);
+                    }
+                    // Only a recovery key being made keeps this page busy.
+                    if busy {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label(muted("Making the recovery key…"));
+                        });
                     }
                 },
             );
@@ -2224,6 +2232,61 @@ mod tests {
             app.ask,
             Some(Ask::Password(_, PwStep::Menu { .. }))
         ));
+    }
+
+    #[test]
+    fn while_a_recovery_key_is_made_no_menu_button_can_be_pressed() {
+        let t = tokens(false);
+        // The buttons of the menu as a screen reader is told of them: label, and whether on.
+        let buttons = |busy: bool| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut step = PwStep::Menu {
+                all: false,
+                pending: Some(password::Pending::Protect),
+                recovery: true,
+                finish: None,
+            };
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    password_dialog(ui.ctx(), &t, "Pixel", &mut step, busy);
+                });
+                out.textures_delta.clear();
+                if let Some(update) = out.platform_output.accesskit_update {
+                    nodes = update.nodes;
+                }
+            }
+            nodes
+                .into_iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+                .map(|(_, n)| (n.label().unwrap_or_default().to_string(), !n.is_disabled()))
+                .collect::<Vec<_>>()
+        };
+
+        let idle = buttons(false);
+        let busy = buttons(true);
+
+        let on = |list: &[(String, bool)], name: &str| {
+            list.iter().any(|(label, on)| label == name && *on)
+        };
+        let menu = [
+            "Change password…",
+            "Finish now",
+            "Protect everything",
+            "New recovery key…",
+            "Lock now",
+            "Remove password…",
+        ];
+        for name in menu {
+            // A change stopped part way is finished before the scope can change.
+            assert!(
+                on(&idle, name) || name == "Protect everything",
+                "{name}: {idle:?}"
+            );
+            assert!(!on(&busy, name), "{name}: {busy:?}");
+        }
+        assert!(busy.iter().any(|(label, _)| label == "Protect everything"));
     }
 
     #[test]
