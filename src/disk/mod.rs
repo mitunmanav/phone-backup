@@ -435,9 +435,12 @@ impl<'a> Inside<'a> {
         let reached = self.real_root.as_ref().zip(real_path(&file));
         match reached {
             Some((root, real)) if real.to_lowercase() == below_root(root, below) => Ok(file),
-            // Elsewhere, or not known where: the folders are looked at again, as by open_inside.
-            _ if no_link_below(self.root, path) => Ok(file),
-            _ => Err(io::Error::other("a link or junction is on its way")),
+            // Reached elsewhere: refused even when the folders look free now, since a link
+            // swapped in for the open may be gone again.
+            Some(_) => Err(io::Error::other("a link or junction is on its way")),
+            // Not known where: the folders are looked at again, as by open_inside.
+            None if no_link_below(self.root, path) => Ok(file),
+            None => Err(io::Error::other("a link or junction is on its way")),
         }
     }
 
@@ -1159,6 +1162,26 @@ mod tests {
         // the one asked for, so it is refused, and so is the next.
         assert!(inside.open(&folder.join("a.jpg")).is_err());
         assert!(inside.open(&folder.join("b.jpg")).is_err());
+    }
+
+    /// A link swapped in for the open and back out before the folders are looked at again
+    /// leaves no trace on the path; only the path Windows reached the file by shows it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_windows_reached_elsewhere_is_refused_though_its_folders_look_free() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let files = dir.path().join("files");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("a.txt"), "abc").unwrap();
+        let mut inside = Inside::new(dir.path());
+        // As if the root had been reached through a link to elsewhere when the file was opened.
+        inside.real_root = open_folder(elsewhere.path())
+            .and_then(|d| real_path(&d))
+            .map(|p| p.to_lowercase());
+        assert!(inside.real_root.is_some());
+
+        assert!(no_link_below(dir.path(), &files.join("a.txt")));
+        assert!(inside.open(&files.join("a.txt")).is_err());
     }
 
     #[test]
