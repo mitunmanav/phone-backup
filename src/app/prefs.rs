@@ -20,6 +20,8 @@ pub(crate) struct Prefs {
     /// How far dark mode's greys sit above black, at most `GREY_MAX`.
     pub(crate) grey: u8,
     pub(crate) auto_zoom: bool,
+    /// Bytes a second that earlier backups reached, by connection and phone model.
+    pub(crate) speeds: BTreeMap<String, u64>,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -130,6 +132,15 @@ impl Prefs {
             keep: index("keep", KEEP.len()),
             grey: text("grey").parse::<u8>().map_or(0, |g| g.min(GREY_MAX)),
             auto_zoom: text("auto_zoom") != "off",
+            // "<bytes a second> <connection> <model>", one per line; a line that does not read
+            // is dropped, and that phone gets the careful guess again.
+            speeds: lines_of(&text("speeds"))
+                .iter()
+                .filter_map(|line| {
+                    let (speed, key) = line.split_once(' ')?;
+                    Some((key.to_string(), speed.parse().ok()?))
+                })
+                .collect(),
         }
     }
 
@@ -165,6 +176,16 @@ impl Prefs {
                 p.max_size.map(|m| m.to_string()).unwrap_or_default(),
             ),
             ("check_contents", bit(p.check_contents).to_string()),
+            (
+                "speeds",
+                as_lines(
+                    &self
+                        .speeds
+                        .iter()
+                        .map(|(key, speed)| format!("{speed} {key}"))
+                        .collect(),
+                ),
+            ),
             (
                 "check_before_restore",
                 bit(p.check_before_restore).to_string(),
@@ -225,10 +246,25 @@ mod tests {
             keep: KEEP.len() - 1,
             grey: GREY_MAX,
             auto_zoom: false,
+            speeds: [
+                ("usb Pixel 8".into(), 31_000_000),
+                ("wifi Galaxy\nA14".into(), 4_500_000),
+            ]
+            .into(),
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(read(&pairs) == saved);
+    }
+
+    #[test]
+    fn a_speed_that_does_not_read_is_dropped_and_the_rest_kept() {
+        let p = read(&[(
+            "speeds",
+            "31000000 usb Pixel 8\nfast wifi Pixel 8\n9000000\n",
+        )]);
+        let want: BTreeMap<String, u64> = [("usb Pixel 8".to_string(), 31_000_000)].into();
+        assert_eq!(p.speeds, want);
     }
 
     #[test]
@@ -246,6 +282,7 @@ mod tests {
         assert!(p.pick == Pick::default());
         assert!(p.auto_zoom);
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
+        assert!(p.speeds.is_empty());
     }
 
     #[test]

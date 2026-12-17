@@ -55,6 +55,9 @@ impl App {
         {
             self.use_version(folder, None);
         }
+        self.learn_speed(&done);
+        // The backup added to the phone's folder: what it holds is read again.
+        self.held = None;
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
         self.finished(clean);
