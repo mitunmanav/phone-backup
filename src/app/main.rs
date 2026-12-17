@@ -484,6 +484,8 @@ struct App {
     checking: Option<Plan>,
     /// The last check and what it found. Restore now is offered only while the choices still match.
     preview: Option<(Plan, Result<String, String>)>,
+    /// The rows of the last restore check, for the preview table, with the plan checked.
+    rows: Option<(Plan, Vec<restore::Row>)>,
     backups: Vec<library::Saved>,
     /// The folder `backups` was read from.
     scanned: PathBuf,
@@ -842,6 +844,7 @@ impl App {
             export_msg: None,
             checking: None,
             preview: None,
+            rows: None,
             backups: Vec::new(),
             scanned: PathBuf::new(),
             chosen: None,
