@@ -296,7 +296,7 @@ pub fn is_device_name(name: &str) -> bool {
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix).is_some_and(|n| {
             let mut c = n.chars();
-            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "Â¹Â²Â³".contains(d))
+            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
         })
     };
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
@@ -903,8 +903,8 @@ mod tests {
             ("nul.txt", "_nul.txt"),
             ("COM1", "_COM1"),
             ("lpt9.log", "_lpt9.log"),
-            ("COMÂ¹", "_COMÂ¹"),
-            ("LPTÂ³.txt", "_LPTÂ³.txt"),
+            ("COM¹", "_COM¹"),
+            ("LPT³.txt", "_LPT³.txt"),
             ("CONIN$", "_CONIN$"),
             ("conout$.txt", "_conout$.txt"),
             ("CON .txt", "_CON .txt"),
@@ -925,8 +925,8 @@ mod tests {
         let safe = safe_name(&long);
         assert_eq!(safe, format!("{}.jpg", "a".repeat(236)));
         // Windows counts UTF-16 units: an emoji is two.
-        let emoji = safe_name(&format!("{}.mp4", "ðŸ˜€".repeat(200)));
-        assert!(emoji.ends_with("ðŸ˜€.mp4"));
+        let emoji = safe_name(&format!("{}.mp4", "😀".repeat(200)));
+        assert!(emoji.ends_with("😀.mp4"));
         assert_eq!(emoji.encode_utf16().count(), 240);
         // No real extension: the name is just cut.
         assert_eq!(safe_name(&"b".repeat(300)), "b".repeat(240));
@@ -1244,7 +1244,7 @@ mod tests {
             let took = started.elapsed();
 
             println!(
-                "links: no_link_below {:.1} Âµs per call ({calls} calls)",
+                "links: no_link_below {:.1} µs per call ({calls} calls)",
                 took.as_secs_f64() * 1e6 / f64::from(calls)
             );
         }

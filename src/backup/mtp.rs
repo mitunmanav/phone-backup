@@ -1370,7 +1370,8 @@ mod tests {
                 Vec::<String>::new(),
                 "cut at {cut}"
             );
-            let listed = fs::read_to_string(root.join(CHECKSUMS)).unwrap();
+            // With no line left the file is gone, since `sha256sum -c` refuses an empty one.
+            let listed = fs::read_to_string(root.join(CHECKSUMS)).unwrap_or_default();
             // Only the folders the walk never reached keep their lines, and those still hold.
             let reached = (cut / 3 + 1).min(folders.len());
             assert_eq!(
