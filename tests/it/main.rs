@@ -10,6 +10,7 @@
     clippy::panic
 )]
 
+mod auto;
 mod backup;
 mod common;
 mod disk;
