@@ -7,6 +7,7 @@ use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold, par_map, stopped};
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
+use crate::restore::preview::{Part, Row};
 use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
@@ -282,6 +283,17 @@ pub fn restore_apps(
     let left_out = unfit.len() + damaged.len() + unchecked.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
+        report(Msg::Preview(Row {
+            kind: "Apps",
+            part: Part::Apps,
+            in_backup: total,
+            already: total
+                .saturating_sub(packages.len())
+                .saturating_sub(left_out),
+            add: packages.len(),
+            bytes: None,
+            examples: names.iter().map(|n| (*n).to_string()).collect(),
+        }));
         let mut said = match (packages.len(), left_out) {
             (0, 0) => "Apps: every saved app is already on the phone.".to_string(),
             (0, _) => "Apps: none will be installed.".to_string(),
