@@ -25,7 +25,8 @@ use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
 use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
-    backup, disk, estimate, export, job, library, password, phone, restore, store, tools, words,
+    auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
+    words,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -484,6 +485,8 @@ struct App {
     verified: Option<(PathBuf, Result<String, String>)>,
     /// The backup last given a test restore and what it found.
     drilled: Option<(PathBuf, Result<String, String>)>,
+    /// What became of the last phone plugged in that backs itself up: it started, or why not.
+    auto_said: Option<String>,
     /// The last restore or transfer: what it did and how many files and apps failed, or why it stopped.
     restore_msg: Option<Result<(String, usize), String>>,
     /// What the last export made, and its folder for the Open folder button.
@@ -851,6 +854,7 @@ impl App {
             job: Job::Backup,
             verified: None,
             drilled: None,
+            auto_said: None,
             restore_msg: None,
             export_msg: None,
             checking: None,
