@@ -85,8 +85,10 @@ fn heic_until(
         let work = if bytes > MAX_FILE {
             Work::TooBig
         } else {
-            match store::read_file(src) {
-                Ok(data) => Work::Convert(data),
+            match read_at_most(src, MAX_FILE, bytes) {
+                Ok(Some(data)) => Work::Convert(data),
+                // It grew past the limit since it was listed.
+                Ok(None) => Work::TooBig,
                 Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => {
                     // The photos read before it are still saved.
                     let _ = photos.convert(std::mem::take(&mut batch), &mut t);
@@ -254,6 +256,22 @@ impl Photos<'_> {
         }
         Ok(())
     }
+}
+
+/// The photo at `src`, or None when it holds more than `limit` bytes: it may have grown since it
+/// was listed at `listed` bytes, so no more than `limit` is ever read.
+fn read_at_most(
+    src: &Path,
+    limit: u64,
+    listed: u64,
+) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+    let room = usize::try_from(listed.min(limit)).unwrap_or(0);
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(room));
+    store::open(src)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= limit).then_some(data))
 }
 
 /// The memory a photo's pixels take while it is converted (see [`MAX_PIXEL_BYTES`]), from its
@@ -892,6 +910,15 @@ mod tests {
             let jpg = root.join(format!("jpg/files/DCIM/p{i:02}.jpg"));
             assert!(ends_whole(&jpg), "{}", jpg.display());
         }
+    }
+
+    #[test]
+    fn a_photo_grown_past_the_limit_since_it_was_listed_is_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = put(dir.path(), "files/DCIM/p.heic", &[7; 20]);
+
+        assert!(read_at_most(&photo, 19, 10).unwrap().is_none());
+        assert_eq!(*read_at_most(&photo, 20, 10).unwrap().unwrap(), [7; 20]);
     }
 
     /// `photo` with an empty `mdat` box of `n` bytes added at its end: as much more image data
