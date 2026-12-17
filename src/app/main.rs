@@ -204,6 +204,8 @@ enum PwStep {
         all: bool,
         pending: Option<password::Pending>,
         recovery: bool,
+        /// What finishes protecting a backup from before 2.1.1, when something does.
+        finish: Option<&'static str>,
     },
     Change {
         pw: zeroize::Zeroizing<String>,
@@ -243,6 +245,7 @@ impl PwStep {
                 .is_some_and(|l| l.scope == password::Scope::All),
             pending: lock.as_ref().and_then(|l| l.pending),
             recovery: password::has_recovery(path),
+            finish: password::to_finish_signing(path),
         }
     }
 }

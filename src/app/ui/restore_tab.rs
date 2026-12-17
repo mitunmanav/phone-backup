@@ -1850,8 +1850,9 @@ fn password_dialog(
             all,
             pending,
             recovery,
+            finish,
         } => {
-            let (all, pending, recovery) = (*all, *pending, *recovery);
+            let (all, pending, recovery, finish) = (*all, *pending, *recovery, *finish);
             let mut next = None;
             let answer = confirm(
                 ctx,
@@ -1865,6 +1866,10 @@ fn password_dialog(
                     } else {
                         "The password protects contacts, calls, messages and calendar."
                     });
+                    if let Some(finish) = finish {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(finish).color(t.error));
+                    }
                     if let Some(p) = pending {
                         ui.add_space(4.0);
                         ui.label(

@@ -152,6 +152,29 @@ impl Lock {
         }
     }
 
+    /// Seals anew, the way 2.1.1 and later do, the key of this file that `with` opens when it
+    /// is sealed the old way, and returns what it holds now. None when there is no such key.
+    fn renew(&mut self, with: &Key, data: &Key) -> Option<Vec<u8>> {
+        let old = |w: &Vec<u8>| {
+            w.len() == crypt::WRAPPED_OLD
+                && matches!(crypt::unwrap(with, w), Some(crypt::Unwrapped::Old(_)))
+        };
+        let slot = match &mut self.recovery {
+            Some(r) if old(r) => r,
+            _ if old(&self.wrapped) => &mut self.wrapped,
+            _ => return None,
+        };
+        *slot = crypt::wrap(with, data);
+        Some(slot.clone())
+    }
+
+    /// True when `with` opens one of this file's keys.
+    fn opens(&self, with: &Key) -> bool {
+        std::iter::once(&self.wrapped)
+            .chain(&self.recovery)
+            .any(|w| crypt::unwrap(with, w).is_some())
+    }
+
     /// True when `data` may open what this file protects: its signature matches, or it is a
     /// file from before 2.1.1 that has none and was never seen signed (`was_signed`).
     fn holds(&self, data: &Key, was_signed: bool) -> bool {
@@ -297,11 +320,15 @@ pub(crate) fn settings() -> (u32, u32, u32) {
     }
 }
 
-/// The keys unlocked in this session, by backup id, each with whether its password file was
-/// signed then. Wiped when the app closes.
-static KEYS: Mutex<BTreeMap<String, (Key, bool)>> = Mutex::new(BTreeMap::new());
+/// What is kept of a backup unlocked in this session: its data key, whether its password file
+/// was signed then, and, for a file from before 2.1.1 that could not be signed yet, the key that
+/// opened it: the next change of its other key seals both anew, so the file can be signed.
+type Unlocked = (Key, bool, Option<Key>);
 
-pub(super) fn keys() -> std::sync::MutexGuard<'static, BTreeMap<String, (Key, bool)>> {
+/// The backups unlocked in this session, by id. Wiped when the app closes.
+static KEYS: Mutex<BTreeMap<String, Unlocked>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn keys() -> std::sync::MutexGuard<'static, BTreeMap<String, Unlocked>> {
     KEYS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -434,11 +461,11 @@ fn save_with(
     saved.map_err(|e| format!("Cannot save {LOCK}: {e}"))
 }
 
-/// Reads the backup's password file from the drive, lets `change` change it, and saves it,
-/// with no other change in between.
+/// Reads the backup's password file from the drive, lets `change` change it, given the data
+/// key, and saves it, with no other change in between.
 pub(super) fn update<T>(
     root: &Path,
-    change: impl FnOnce(&mut Lock) -> Result<T, String>,
+    change: impl FnOnce(&mut Lock, &Key) -> Result<T, String>,
 ) -> Result<T, String> {
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let mut lock = read_through(root, false)?.ok_or("This backup has no password.")?;
@@ -449,14 +476,33 @@ pub(super) fn update<T>(
         return Err("Unlock the backup first.".into());
     };
     let was_signed = lock.sig.is_some();
-    let out = change(&mut lock)?;
+    // In a file from before 2.1.1, the key that opened it this session is sealed anew first,
+    // so the key the change seals is sealed anew too (see `Lock::seal`) and the file can be
+    // signed. Should a key sealed the old way stay, it is put back as it was: half a file
+    // sealed anew and unsigned would not open.
+    let opener = keys().get(&lock.id).and_then(|held| held.2.clone());
+    let before = lock.clone();
+    let renewed = match &opener {
+        Some(with) if !was_signed => lock.renew(with, &data),
+        _ => None,
+    };
+    let out = change(&mut lock, &data)?;
+    if lock.holds_old() && renewed.is_some() {
+        if renewed.as_ref() == Some(&lock.wrapped) {
+            lock.wrapped = before.wrapped;
+        }
+        if renewed.as_ref() == lock.recovery.as_ref() {
+            lock.recovery = before.recovery;
+        }
+    }
     // A file from before 2.1.1 that still holds a key sealed the old way is left unsigned.
     let signed = was_signed || !lock.holds_old();
     if signed {
         lock.sign(&data);
     }
     save(root, &lock)?;
-    keys().insert(lock.id, (data, signed));
+    let opener = opener.filter(|with| !signed && lock.opens(with));
+    keys().insert(lock.id, (data, signed, opener));
     if signed && !was_signed {
         sign_lists(root);
     }
@@ -470,14 +516,30 @@ pub(super) fn signs_lists(root: &Path) -> bool {
     lock_of(root).is_ok_and(|l| l.is_some_and(|l| l.sig.is_some()))
 }
 
-/// Keeps `data`, the key `opened` gave, for this session; `signed` says whether the password
-/// file is signed now. One signed just now for the first time has its lists signed too.
-pub(super) fn unlocked(root: &Path, opened: Lock, data: Key, signed: bool) {
+/// Keeps `data`, the key `opened` gave when `with` opened it, for this session; `signed` says
+/// whether the password file is signed now. One signed just now for the first time has its
+/// lists signed too. For one left unsigned, `with` is kept until it can be: it opens only this
+/// backup, whose data key is kept anyway.
+pub(super) fn unlocked(root: &Path, opened: Lock, with: Key, data: Key, signed: bool) {
     let first = signed && opened.sig.is_none();
-    keys().insert(opened.id, (data, signed));
+    keys().insert(opened.id, (data, signed, (!signed).then_some(with)));
     if first {
         sign_lists(root);
     }
+}
+
+/// What the user can do to finish protecting a backup unlocked in this session whose password
+/// file is from before 2.1.1 and still unsigned, because its other key is sealed the old way:
+/// make a new recovery key when the password opened it, or change the password when the
+/// recovery key did. None for any other backup.
+pub fn to_finish_signing(root: &Path) -> Option<&'static str> {
+    let lock = lock_of(root).ok()??;
+    let (_, _, with) = keys().get(&lock.id).cloned()?;
+    let with = with.filter(|_| lock.sig.is_none() && lock.holds_old())?;
+    Some(match crypt::unwrap(&with, &lock.wrapped) {
+        Some(_) => "Make a new recovery key to finish protecting this backup.",
+        None => "Change the password to finish protecting this backup.",
+    })
 }
 
 /// Signs the backup's lists as they are now, once it is unlocked: for a password just set, or a
@@ -578,7 +640,7 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
     super::lists::forget_signatures(root)
         .map_err(|e| format!("Cannot remove {}: {e}", super::lists::SIGNED_LISTS))?;
     save(root, &lock)?;
-    keys().insert(lock.id, (data, true));
+    keys().insert(lock.id, (data, true, None));
     sign_lists(root);
     Ok(())
 }
@@ -595,7 +657,7 @@ pub fn unlock(root: &Path, password: &str) -> Result<(), String> {
         "That password does not open this backup.",
     )?;
     let signed = sign_old(root, &lock, &with, &data, |l| Some(&mut l.wrapped));
-    unlocked(root, lock, data, signed);
+    unlocked(root, lock, with, data, signed);
     Ok(())
 }
 
@@ -607,9 +669,8 @@ pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
     let (m, t, p) = settings();
     let salt: [u8; 16] = crypt::random();
     let with = crypt::from_password(password, &salt, m, t, p)?;
-    update(root, |lock| {
-        let data = key_of(lock).ok_or("Unlock the backup first.")?;
-        lock.wrapped = lock.seal(&with, &data, lock.recovery.as_ref());
+    update(root, |lock, data| {
+        lock.wrapped = lock.seal(&with, data, lock.recovery.as_ref());
         (lock.salt, lock.m, lock.t, lock.p) = (salt.to_vec(), m, t, p);
         Ok(())
     })
@@ -618,7 +679,7 @@ pub fn change_password(root: &Path, password: &str) -> Result<(), String> {
 /// Sets what the password protects. Callers convert the files to match; until then it is a change
 /// not finished.
 pub fn set_scope(root: &Path, scope: Scope) -> Result<(), String> {
-    update(root, |lock| {
+    update(root, |lock, _| {
         lock.scope = scope;
         lock.pending = Some(Pending::Protect);
         Ok(())
@@ -627,7 +688,7 @@ pub fn set_scope(root: &Path, scope: Scope) -> Result<(), String> {
 
 /// Marks a change to the backup's files as started (Some) or finished (None).
 pub(crate) fn set_pending(root: &Path, pending: Option<Pending>) -> Result<(), String> {
-    update(root, |lock| {
+    update(root, |lock, _| {
         lock.pending = pending;
         Ok(())
     })
@@ -659,7 +720,7 @@ pub(crate) fn drop_password(root: &Path) -> Result<(), String> {
 /// The data key unlocked for `lock` in this session, when its signature still matches. A file
 /// changed since, or another backup given the same id, asks for the password again.
 pub fn key_of(lock: &Lock) -> Option<Key> {
-    let (data, was_signed) = keys().get(&lock.id).cloned()?;
+    let (data, was_signed, _) = keys().get(&lock.id).cloned()?;
     lock.holds(&data, was_signed).then_some(data)
 }
 
@@ -667,7 +728,7 @@ pub fn key_of(lock: &Lock) -> Option<Key> {
 /// matches its signature: nothing it says can be trusted, not even which files go plain.
 pub fn changed_since_unlock(lock: &Lock) -> bool {
     let held = keys().get(&lock.id).cloned();
-    held.is_some_and(|(data, was_signed)| !lock.holds(&data, was_signed))
+    held.is_some_and(|(data, was_signed, _)| !lock.holds(&data, was_signed))
 }
 
 /// The backup's data key, when it has a password and is unlocked in this session.
@@ -884,6 +945,75 @@ mod tests {
             check_list(root, "checksums.sha256", sums.as_bytes()),
             ListCheck::Signed
         );
+    }
+
+    #[test]
+    fn an_old_file_opened_by_password_is_signed_once_a_new_recovery_key_is_made() {
+        let root = Folder::new();
+        let root = root.path();
+        let data = save_old(root, "pw", Some(&[5u8; 20]));
+        unlock(root, "pw").unwrap();
+        assert_eq!(
+            to_finish_signing(root),
+            Some("Make a new recovery key to finish protecting this backup.")
+        );
+
+        let text = make_recovery(root).unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_some() && !lock.holds_old());
+        assert_eq!(to_finish_signing(root), None);
+        forget(root);
+        unlock(root, "pw").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        forget(root);
+        unlock_with_recovery(root, &text).unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn an_old_file_opened_by_its_recovery_key_is_signed_once_the_password_is_changed() {
+        let root = Folder::new();
+        let root = root.path();
+        let bytes = [5u8; 20];
+        let data = save_old(root, "pw", Some(&bytes));
+        unlock_with_recovery(root, &recovery_text(&bytes)).unwrap();
+        assert_eq!(
+            to_finish_signing(root),
+            Some("Change the password to finish protecting this backup.")
+        );
+
+        change_password(root, "new pw").unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_some() && !lock.holds_old());
+        forget(root);
+        unlock(root, "new pw").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        forget(root);
+        unlock_with_recovery(root, &recovery_text(&bytes)).unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn another_change_to_an_old_file_opened_by_password_keeps_it_all_of_a_kind() {
+        let root = Folder::new();
+        let root = root.path();
+        let bytes = [5u8; 20];
+        let data = save_old(root, "pw", Some(&bytes));
+        unlock(root, "pw").unwrap();
+
+        set_scope(root, Scope::Data).unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_none());
+        assert_eq!(lock.wrapped.len(), crypt::WRAPPED_OLD);
+        forget(root);
+        unlock(root, "pw").unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        forget(root);
+        unlock_with_recovery(root, &recovery_text(&bytes)).unwrap();
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
     }
 
     #[test]

@@ -302,6 +302,7 @@ impl App {
                                 all: false,
                                 pending: None,
                                 recovery: false,
+                                finish: None,
                             },
                         ),
                         "unlock" => Ask::Unlock(
