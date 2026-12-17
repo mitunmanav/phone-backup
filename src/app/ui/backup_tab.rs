@@ -788,8 +788,9 @@ impl App {
             (None, true) => Some(HELPER_NOTE.into()),
             (Some(n), true) => Some(format!("{n}. {HELPER_NOTE}")),
         };
-        let report_saved =
-            matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
+        // A phone that failed has no report: its reason is on screen.
+        let report_saved = self.phones_failed.is_empty()
+            && matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
             Phase::Running if self.again => (
                 running_words(&self.status, &self.now).0,
@@ -1279,11 +1280,12 @@ impl App {
                     ui.add_space(16.0);
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Backup stopped")
-                                .font(semibold(16.0))
-                                .color(t.error),
-                        );
+                        // The others were backed up: this is not the whole backup stopping.
+                        let title = match self.phones_failed.len() {
+                            1 => "1 phone was not backed up".to_string(),
+                            n => format!("{n} phones were not backed up"),
+                        };
+                        ui.label(RichText::new(title).font(semibold(16.0)).color(t.error));
                         for e in &self.phones_failed {
                             ui.label(e);
                         }
@@ -1630,6 +1632,21 @@ mod tests {
         let app = after(s);
 
         assert!(app.phase() == Phase::Done(1));
+    }
+
+    #[test]
+    fn a_phone_that_failed_beside_one_backed_up_is_not_called_stopped_or_in_the_report() {
+        let mut app = after(backed_up(true));
+        app.phones_failed = vec!["Galaxy S25: the phone stopped answering.".into()];
+
+        let text = drawn_text(&mut app, |app, ui, t| app.backup_result(ui, t));
+        let mut note = String::new();
+        drawn_text(&mut app, |app, ui, t| note = app.backup_tab(ui, t).note);
+
+        assert!(!text.contains("Backup stopped"), "{text}");
+        assert!(text.contains("1 phone was not backed up"), "{text}");
+        // Its reason is on screen, in no report.
+        assert_eq!(note, "The list is below.");
     }
 
     #[test]
