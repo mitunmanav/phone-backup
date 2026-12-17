@@ -587,6 +587,9 @@ fn upright(exif: Vec<u8>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod damaged;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::password;

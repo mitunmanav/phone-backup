@@ -19,3 +19,8 @@ photo, the rows below it waited for that row forever, so converting the photo ne
 kept the processor busy. A row that panics now stops the other rows and lets the row below go
 on, and the panic reaches the app, which counts the photo as one it could not read.
 `tests/it/tools.rs` (`a_photo_damaged_partway_down_…`) checks it.
+
+Changed: `src/decoder.rs`, the Exif. Its length came from the file and was given to the memory
+whole, so a damaged photo claiming a terabyte of Exif closed the app. An Exif longer than the
+rest of the file, or than 16 MiB, is now left out, and its place is added without overflowing.
+`src/tools/heic/damaged.rs` (`an_exif_claiming_a_terabyte_is_left_out`) checks it.

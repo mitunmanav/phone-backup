@@ -20,6 +20,9 @@ use crate::transform::{self, CleanAperture, Transform};
 use crate::unci::{UnciColour, UnciHeader};
 use crate::utils::Lock;
 
+/// The longest Exif read from a file. Phones write a few tens of KB; this is
+/// far more, and keeps a damaged length from asking for all the memory.
+const MAX_EXIF_SIZE: usize = 16 << 20;
 
 /// One coded image (the primary image, or one grid tile) and what zune-heic
 /// decoded from it; see [`HeifDecoder::decode_tiles_yuv`].
@@ -1123,13 +1126,17 @@ where
         }
 
         // 3. Calculate absolute file offset
+        let past_end = || HeicErrors::Generic {
+            msg: "Exif offset past the end of the file".into(),
+        };
+        let item_offset = exif_iloc.base_offset.checked_add(position.offset).ok_or_else(past_end)?;
         let absolute_offset = match exif_iloc.construction_method {
-            0 => exif_iloc.base_offset + position.offset,
+            0 => item_offset,
             1 => {
                 let idat_off = meta.idat.as_ref().ok_or(HeicErrors::Generic {
                     msg: "idat offset required for EXIF but not found".into(),
                 })?;
-                idat_off.position + exif_iloc.base_offset + position.offset
+                idat_off.position.checked_add(item_offset).ok_or_else(past_end)?
             }
             _ => {
                 return Err(HeicErrors::Generic {
@@ -1155,10 +1162,18 @@ where
 
         if exif_data_length > 0 {
             trace!("Exif data length: ({exif_data_length} bytes)");
-            let mut exif_bytes = vec![0; exif_data_length];
-            for i in 0..exif_data_length {
-                exif_bytes[i] = self.stream.read_fixed_bytes_or_error::<1>()?[0];
+            // A damaged length must not ask for more memory than the file
+            // could hold, or than any real Exif needs.
+            let here = self.stream.position()?;
+            let end = self.stream.seek(ZSeekFrom::End(0))?;
+            self.stream.seek(ZSeekFrom::Start(here))?;
+            if exif_data_length > MAX_EXIF_SIZE || exif_data_length as u64 > end.saturating_sub(here) {
+                return Err(HeicErrors::Generic {
+                    msg: format!("Exif of {exif_data_length} bytes is longer than the file or {MAX_EXIF_SIZE} bytes"),
+                });
             }
+            let mut exif_bytes = vec![0; exif_data_length];
+            self.stream.read_exact_bytes(&mut exif_bytes)?;
             // STORE IT IN THE STRUCT!
             self.exif_data = Some(exif_bytes);
         }

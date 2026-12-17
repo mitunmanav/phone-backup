@@ -1,0 +1,256 @@
+//! Damaged and made-up HEIC photos, built from the parts of `two-colors.heic`, and what the
+//! decoder the app uses does with each: an error, never a panic or a crash.
+
+use super::decoder;
+
+const TWO_COLORS: &[u8] = include_bytes!("../../../tests/it/data/two-colors.heic");
+
+/// `len` bytes of `two-colors.heic` from `at`.
+fn part(at: usize, len: usize) -> Vec<u8> {
+    TWO_COLORS[at..at + len].to_vec()
+}
+
+/// A box of `kind` holding `body`.
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut b = u32::try_from(body.len() + 8)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    b.extend_from_slice(kind);
+    b.extend_from_slice(body);
+    b
+}
+
+/// A box of `kind` with a version (and no flags) before `body`.
+fn full(kind: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+    boxed(kind, &[&[version, 0, 0, 0], body].concat())
+}
+
+/// The parts of a HEIC photo, put together by [`Photo::bytes`].
+struct Photo {
+    /// Each item and its data, kept in the image data in this order.
+    items: Vec<(u16, Vec<u8>)>,
+    iinf: Vec<u8>,
+    pitm: Vec<u8>,
+    iref: Vec<u8>,
+    /// The boxes in `ipco`, numbered from 1.
+    properties: Vec<Vec<u8>>,
+    /// Each item and its properties, as `ipma` gives them.
+    ipma: Vec<(u16, Vec<u8>)>,
+    /// The `iloc` box; when none, it is made from `items`.
+    iloc: Option<Vec<u8>>,
+}
+
+/// Where the first item's data starts: the image data comes right after `ftyp`.
+const DATA_AT: u32 = 0x1c + 8;
+
+impl Photo {
+    /// `two-colors.heic`: item 1 the picture, item 2 its Exif.
+    fn two_colors() -> Self {
+        Photo {
+            items: vec![(1, part(0x1e1, 0xc7)), (2, part(0x2a8, 0x38))],
+            iinf: part(0x7d, 0x38),
+            pitm: part(0xb5, 0x0e),
+            iref: part(0x1bf, 0x1a),
+            properties: vec![
+                hvcc(&vps(), &sps(), &pps()),
+                part(0x148, 0x13), // colr
+                part(0x15b, 0x14), // ispe: 64 by 64
+                part(0x16f, 0x28), // clap: to 32 by 16
+                part(0x197, 0x10), // pixi
+            ],
+            ipma: vec![(1, vec![0x81, 2, 3, 5, 0x84])],
+            iloc: None,
+        }
+    }
+
+    /// Where each item is in [`Photo::bytes`], and how long.
+    fn places(&self) -> Vec<(u16, u32, u64)> {
+        let mut at = DATA_AT;
+        self.items
+            .iter()
+            .map(|(id, data)| {
+                let place = (*id, at, data.len() as u64);
+                at += u32::try_from(data.len()).unwrap();
+                place
+            })
+            .collect()
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let data: Vec<u8> = self.items.iter().flat_map(|(_, d)| d.clone()).collect();
+        let iloc = self.iloc.clone().unwrap_or_else(|| iloc(4, &self.places()));
+        let mut ipma = u32::try_from(self.ipma.len())
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        for (id, with) in &self.ipma {
+            ipma.extend(id.to_be_bytes());
+            ipma.push(u8::try_from(with.len()).unwrap());
+            ipma.extend(with);
+        }
+        let iprp = boxed(
+            b"iprp",
+            &[
+                boxed(b"ipco", &self.properties.concat()),
+                full(b"ipma", 0, &ipma),
+            ]
+            .concat(),
+        );
+        let hdlr = part(0x28, 0x21);
+        let meta = full(
+            b"meta",
+            0,
+            &[
+                hdlr,
+                self.pitm.clone(),
+                self.iinf.clone(),
+                iloc,
+                iprp,
+                self.iref.clone(),
+            ]
+            .concat(),
+        );
+        [part(0, 0x1c), boxed(b"mdat", &data), meta].concat()
+    }
+}
+
+/// An `iloc` box giving each item (its id, where its data starts and how long it is) one
+/// extent, its length in `length_size` bytes.
+fn iloc(length_size: u8, items: &[(u16, u32, u64)]) -> Vec<u8> {
+    let mut b = vec![0x40 | length_size, 0x40];
+    b.extend(u16::try_from(items.len()).unwrap().to_be_bytes());
+    for (id, at, len) in items {
+        b.extend(id.to_be_bytes());
+        b.extend([0, 0]);
+        b.extend(at.to_be_bytes());
+        b.extend(1u16.to_be_bytes());
+        b.extend([0; 4]);
+        b.extend(&len.to_be_bytes()[8 - usize::from(length_size)..]);
+    }
+    full(b"iloc", 0, &b)
+}
+
+fn vps() -> Vec<u8> {
+    part(0xf7, 24)
+}
+
+fn sps() -> Vec<u8> {
+    part(0x114, 41)
+}
+
+fn pps() -> Vec<u8> {
+    part(0x142, 6)
+}
+
+/// An `hvcC` box with the parameter sets `vps`, `sps` and `pps`.
+fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let mut b = part(0xdb, 22);
+    b.push(3);
+    for (kind, nal) in [(32, vps), (33, sps), (34, pps)] {
+        b.push(0x40 | kind);
+        b.extend(1u16.to_be_bytes());
+        b.extend(u16::try_from(nal.len()).unwrap().to_be_bytes());
+        b.extend(nal);
+    }
+    boxed(b"hvcC", &b)
+}
+
+/// The bits of a parameter set after its 2-byte header, without its stop bit and the bytes
+/// that keep start codes out of it.
+fn rbsp_bits(nal: &[u8]) -> Vec<bool> {
+    let mut bytes = Vec::new();
+    for &b in &nal[2..] {
+        if b == 3 && bytes.ends_with(&[0, 0]) {
+            continue;
+        }
+        bytes.push(b);
+    }
+    let mut bits: Vec<bool> = bytes
+        .iter()
+        .flat_map(|b| (0..8).rev().map(move |i| b >> i & 1 == 1))
+        .collect();
+    let stop = bits.iter().rposition(|&b| b).unwrap();
+    bits.truncate(stop);
+    bits
+}
+
+/// A parameter set with the header of `like` and the bits `bits`.
+fn nal_of(like: &[u8], bits: &[bool]) -> Vec<u8> {
+    let mut bits = bits.to_vec();
+    bits.push(true);
+    bits.resize(bits.len().div_ceil(8) * 8, false);
+    let mut out = like[..2].to_vec();
+    for byte in bits.chunks(8) {
+        let b = byte.iter().fold(0u8, |n, &bit| n << 1 | u8::from(bit));
+        if b <= 3 && out.len() >= 4 && out.ends_with(&[0, 0]) {
+            out.push(3);
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// `n` as an unsigned Exp-Golomb code.
+fn ue(n: u64) -> Vec<bool> {
+    let v = n + 1;
+    let len = 64 - v.leading_zeros() as usize;
+    let mut bits = vec![false; len - 1];
+    bits.extend((0..len).rev().map(|i| v >> i & 1 == 1));
+    bits
+}
+
+/// Reads an Exp-Golomb code from `bits` at `at`, moving past it.
+fn read_ue(bits: &[bool], at: &mut usize) -> u64 {
+    let zeros = bits[*at..].iter().take_while(|&&b| !b).count();
+    let end = *at + 2 * zeros + 1;
+    let v = bits[*at + zeros..end]
+        .iter()
+        .fold(0u64, |n, &b| n << 1 | u64::from(b));
+    *at = end;
+    v - 1
+}
+
+/// The SPS saying a picture of `w` by `h`.
+fn sps_sized(w: u64, h: u64) -> Vec<u8> {
+    let mut bits = rbsp_bits(&sps());
+    // After the VPS id, sub-layers and profile: 4 + 3 + 1 + 96 bits.
+    let mut at = 104;
+    read_ue(&bits, &mut at); // its id
+    read_ue(&bits, &mut at); // chroma format: not 3, so no flag follows
+    let start = at;
+    read_ue(&bits, &mut at);
+    read_ue(&bits, &mut at);
+    bits.splice(start..at, [ue(w), ue(h)].concat());
+    nal_of(&sps(), &bits)
+}
+
+#[test]
+fn a_photo_rebuilt_from_its_parts_decodes_as_the_photo_does() {
+    let rebuilt = Photo::two_colors().bytes();
+    assert_ne!(rebuilt, TWO_COLORS);
+    let mut a = decoder(TWO_COLORS);
+    let mut b = decoder(&rebuilt);
+
+    assert_eq!(a.decode().unwrap(), b.decode().unwrap());
+    assert_eq!(a.exif_data(), b.exif_data());
+    assert!(b.exif_data().is_some());
+    // Its parameter sets read back and made again are the same.
+    for nal in [vps(), sps(), pps()] {
+        assert_eq!(nal_of(&nal, &rbsp_bits(&nal)), nal);
+    }
+    assert_eq!(sps_sized(64, 64), sps());
+}
+
+#[test]
+fn an_exif_claiming_a_terabyte_is_left_out() {
+    let mut photo = Photo::two_colors();
+    let mut places = photo.places();
+    places[1].2 = 1 << 40;
+    photo.iloc = Some(iloc(8, &places));
+    let bytes = photo.bytes();
+    let mut d = decoder(&bytes);
+
+    assert!(d.decode().is_ok());
+    assert_eq!(d.exif_data(), None);
+}
