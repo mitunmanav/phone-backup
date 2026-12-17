@@ -966,10 +966,35 @@ fn picture_message_senders_are_saved_byte_for_byte_alike_with_or_without_the_hel
     let (with, without) = (mms_saved(&helped), mms_saved(&alone));
 
     assert_eq!(with, without);
-    assert_eq!(
-        (helped.mms_programs(), alone.mms_programs()),
-        (2, 2 + 1 + 4)
+    assert_eq!((helped.mms_programs(), alone.mms_programs()), (2, 2 + 4));
+}
+
+#[test]
+fn without_the_helper_picture_message_senders_are_read_by_the_ids_listed() {
+    // No second listing of the ids: one that failed without a word gave no senders at all.
+    let alone = with_picture_messages(FakePhone::new(), 2);
+
+    let mms = mms_saved(&alone);
+
+    assert_eq!(mms.matches(", address=").count(), 3);
+    assert_eq!(alone.mms_programs(), 2 + 3);
+}
+
+#[test]
+fn picture_messages_whose_senders_cannot_be_read_are_not_saved_as_whole() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 2);
+    helped.hide_picture_message_from_helper(3);
+    helped.fail_picture_message_senders();
+    let dest = folder();
+
+    let s = adb_backup(&helped, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Refused)),
+        "{:?}",
+        s.data
     );
+    assert!(!s.root.join("data/mms.txt").exists());
 }
 
 #[test]

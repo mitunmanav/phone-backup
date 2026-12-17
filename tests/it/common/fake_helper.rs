@@ -298,11 +298,10 @@ impl Personal {
     }
 
     /// The `content query` text of the senders of picture messages `ids` (numbered from 1),
-    /// one query for each, or of every message when `ids` is None.
-    pub fn senders_text(&self, ids: Option<&[usize]>) -> String {
-        let all: Vec<usize> = (1..=self.mms.len()).collect();
+    /// one query for each.
+    pub fn senders_text(&self, ids: &[usize]) -> String {
         let mut text = String::new();
-        for &id in ids.unwrap_or(&all) {
+        for &id in ids {
             let Some(m) = id.checked_sub(1).and_then(|i| self.mms.get(i)) else {
                 text += "No result found.\n";
                 continue;
@@ -314,11 +313,6 @@ impl Personal {
             );
         }
         text
-    }
-
-    /// How many picture messages the phone holds.
-    pub fn mms_count(&self) -> usize {
-        self.mms.len()
     }
 
     /// The `content query` text of every picture message part, without its text.

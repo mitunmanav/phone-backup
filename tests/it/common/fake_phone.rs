@@ -71,6 +71,8 @@ struct State {
     unstat: BTreeSet<String>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
+    /// Reading the senders of picture messages on the phone fails, as when its provider throws.
+    mms_senders_fail: bool,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
     push_only: bool,
     /// The direct way fails for every file, so each goes by push.
@@ -287,6 +289,12 @@ impl FakePhone {
     /// helper, as Android can hide rows from an app; `content query` still lists it.
     pub fn hide_picture_message_from_helper(&self, id: usize) {
         self.personal().hidden_mms.push(id);
+    }
+
+    /// Every read of picture message senders on the phone fails: `content query` of
+    /// `content://mms/<id>/addr` prints an exception, so the line ends badly.
+    pub fn fail_picture_message_senders(&self) {
+        self.state().mms_senders_fail = true;
     }
 
     pub fn add_picture_message(
@@ -829,11 +837,6 @@ impl FakePhone {
         }
         // Picture messages are read with `content query`, each answer ended as `ended` makes it;
         // each `content` the line runs is a program started on the phone.
-        if line.contains("for id in $(content query --uri content://mms --projection _id ") {
-            let personal = self.personal();
-            s.mms_programs += 1 + personal.mms_count();
-            return Ok(personal.senders_text(None) + "\n__pb_end=0\n");
-        }
         if line.contains("content://mms/$id/addr")
             && let Some(rest) = line.split("for id in ").nth(1)
         {
@@ -842,7 +845,10 @@ impl FakePhone {
                 .filter_map(|id| id.trim_matches('\'').parse().ok())
                 .collect();
             s.mms_programs += ids.len();
-            return Ok(self.personal().senders_text(Some(&ids)) + "\n__pb_end=0\n");
+            if s.mms_senders_fail {
+                return Ok("\n__pb_end=1\n".into());
+            }
+            return Ok(self.personal().senders_text(&ids) + "\n__pb_end=0\n");
         }
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
             s.mms_programs += 2;

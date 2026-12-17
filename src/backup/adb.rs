@@ -1129,12 +1129,9 @@ const QUERIES: [(&str, &str, &str); 5] = [
     ),
 ];
 
-/// The senders of every picture message, one `content query` for each message: `content` is a
-/// program of its own, started again each time, so this runs only where the helper does not
-/// give them.
-const ALL_SENDERS: &str = "f=0; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type || f=1; done; [ $f = 0 ]";
-
-/// The line that reads the senders of the picture messages `ids` as [`ALL_SENDERS`] does.
+/// The line that reads the senders of the picture messages `ids`, one `content query` for each
+/// message: `content` is a program of its own, started again each time, so this runs only for
+/// the messages the helper does not give. Any query that fails ends the line badly.
 fn senders_line(ids: &[&str]) -> String {
     let ids: Vec<String> = ids.iter().map(|id| sh_quote(id)).collect();
     format!(
@@ -1147,7 +1144,8 @@ fn senders_line(ids: &[&str]) -> String {
 /// `Addresses:`, followed by each message's senders as one `content query` of
 /// `content://mms/<id>/addr` for each message prints them. The helper reads those in its own
 /// process, not one phone program a message; the messages it did not give, all of them when it
-/// did not start, are read on the phone. None when that read failed or was cut short.
+/// did not start, are read on the phone, in batches, by the ids `listed` holds. None when that
+/// read failed or was cut short.
 fn with_senders(phone: &dyn Device, helper: Option<&Helper>, listed: String) -> Option<String> {
     let ids: Vec<String> = mms_tables(&listed)
         .map(|(list, ..)| list.into_iter().map(|[id, ..]| id).collect())
@@ -1176,14 +1174,10 @@ fn with_senders(phone: &dyn Device, helper: Option<&Helper>, listed: String) -> 
     if left.is_empty() {
         return Some(text);
     }
-    let lines: Vec<String> = match left.len() == ids.len() {
-        true => vec![ALL_SENDERS.to_string()],
-        false => batches(&ended(&senders_line(&[])), &left, LINE)
-            .into_iter()
-            .map(senders_line)
-            .collect(),
-    };
-    for line in lines {
+    for line in batches(&ended(&senders_line(&[])), &left, LINE)
+        .into_iter()
+        .map(senders_line)
+    {
         let said = phone.shell(&ended(&line)).unwrap_or_default();
         text += complete(&said)?;
     }
