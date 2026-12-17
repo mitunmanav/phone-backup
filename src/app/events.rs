@@ -79,6 +79,8 @@ impl App {
                 self.airplane_left_on();
                 self.awake_left_on();
             }
+            // The window does not show the preview rows yet.
+            Msg::Preview(_) => {}
             Msg::Status(s) => {
                 self.status = s;
                 self.now.clear();

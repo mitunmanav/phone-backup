@@ -12,6 +12,7 @@ use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
     unsendable,
 };
+use crate::restore::preview::{self, Part, Row};
 use crate::restore::scratch::Scratch;
 use crate::store::{first_locked, plain_path};
 use crate::words::{count, were};
@@ -269,6 +270,19 @@ pub(crate) fn restore_personal(
     }
     if check {
         for (kind, name, saved, new, lost) in &todo {
+            let part = KINDS
+                .iter()
+                .find(|(k, ..)| k == kind)
+                .map_or(0, |(.., i)| *i);
+            report(Msg::Preview(Row {
+                kind: name,
+                part: Part::Personal(part),
+                in_backup: *saved,
+                already: saved.saturating_sub(new.len() + lost),
+                add: new.len(),
+                bytes: None,
+                examples: preview::examples(kind, new.iter().copied()),
+            }));
             let mut l = line(name, *saved, new.len() + lost, 0, 0, Said::Check);
             if *lost > 0 {
                 l += &format!(

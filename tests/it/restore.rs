@@ -6,11 +6,12 @@ use crate::common::{
 };
 use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
+use phone_backup::job::Msg;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::{Device, LINE};
 use phone_backup::restore::{
-    SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
+    Part, Row, SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
     remove_old_push_copies, restore_apps, restore_files, restore_version, take_over,
     transfer_check, transfer_now,
 };
@@ -2647,4 +2648,83 @@ mod across_systems {
         assert_eq!(new.events(), old.events());
         assert_eq!(new.texts(), old.texts());
     }
+}
+
+/// Runs a restore check of `pick` from `root` to `phone` and keeps the preview rows it sends.
+fn preview(phone: &FakePhone, root: &std::path::Path, pick: Pick) -> Vec<Row> {
+    let rows = std::cell::RefCell::new(Vec::new());
+    let keep = |msg: Msg| {
+        if let Msg::Preview(row) = msg {
+            rows.borrow_mut().push(row);
+        }
+    };
+    restore_version(phone, "Pixel", root, pick, None, None, true, &keep).unwrap();
+    rows.into_inner()
+}
+
+#[test]
+fn a_restore_check_counts_what_each_kind_would_add_and_changes_nothing() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.add_contact(
+        "Asha Rao",
+        &[
+            ("phone_v2", "+91 98450 12345"),
+            ("email_v2", "asha@example.com"),
+        ],
+    );
+    let pick = Pick {
+        personal: [true, true, true, false],
+        ..personal_only()
+    };
+
+    let rows = preview(&new, &root, pick);
+
+    let contacts = rows.iter().find(|r| r.kind == "Contacts").unwrap();
+    assert_eq!(contacts.part, Part::Personal(0));
+    assert_eq!(
+        (contacts.in_backup, contacts.already, contacts.add),
+        (2, 1, 1)
+    );
+    assert_eq!(contacts.examples, ["Dev Menon"]);
+    let calls = rows.iter().find(|r| r.kind == "Call history").unwrap();
+    assert_eq!((calls.in_backup, calls.already, calls.add), (2, 0, 2));
+    let calendar = rows.iter().find(|r| r.kind == "Calendar").unwrap();
+    assert_eq!(calendar.add, 2);
+    assert!(
+        calendar.examples.contains(&"Dentist".to_string()),
+        "{calendar:?}"
+    );
+    assert_eq!(new.contacts().len(), 1);
+    assert!(new.calls().is_empty());
+    assert!(new.events().is_empty());
+}
+
+#[test]
+fn the_files_a_restore_check_counts_are_the_files_the_restore_copies() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+
+    let rows = preview(&new, &root, files_only());
+
+    let files = rows.iter().find(|r| r.part == Part::Files).unwrap();
+    assert_eq!((files.in_backup, files.already, files.add), (3, 1, 2));
+    assert_eq!(files.bytes, Some(("photo b".len() + "notes".len()) as u64));
+    assert_eq!(new.paths().len(), 1);
+
+    restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+    assert_eq!(new.paths().len(), 1 + files.add);
 }

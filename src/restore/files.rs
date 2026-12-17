@@ -16,6 +16,7 @@ use crate::phone::{
 };
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
+use crate::restore::preview::{self, EXAMPLES, Part, Row};
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{ReadSum, first_locked, locate, own_listed_sum, plain_path, plain_size};
@@ -1012,6 +1013,21 @@ fn restore_files_as(
     }
     let space_said = space_lines(unknown, check, pick.space_unknown_ok)?;
     if check {
+        let mut newest: Vec<&Job> = jobs.iter().collect();
+        newest.sort_by_key(|j| std::cmp::Reverse(j.mtime));
+        report(Msg::Preview(Row {
+            kind: "Files",
+            part: Part::Files,
+            in_backup: to_copy.saturating_add(already.len()),
+            already: already.len(),
+            add: to_copy,
+            bytes: Some(needed),
+            examples: newest
+                .iter()
+                .take(EXAMPLES)
+                .map(|j| preview::file_name(&j.remote))
+                .collect(),
+        }));
         let (same, other) = same_size(device, &already.iter().collect::<Vec<_>>());
         let msg = format!(
             "Files: will copy {} ({}) to the phone. {} already on the phone will be skipped; nothing is replaced.",

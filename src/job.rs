@@ -298,6 +298,8 @@ impl From<JobError> for String {
 /// What the backup reports back to the window while it runs.
 pub enum Msg {
     Status(String),
+    /// A restore check's count for one kind of thing: what a restore would add.
+    Preview(crate::restore::Row),
     Progress {
         done: usize,
         total: usize,
