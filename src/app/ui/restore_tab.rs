@@ -176,6 +176,13 @@ fn backup_card(
 
 const ICON_FOLDER: &str = "\u{E8B7}";
 
+/// Said when a change to what a password protects cannot change the files now: another job
+/// is running. The password file says the change is not finished, so the menu offers it.
+const PROTECT_WAITS: &str = "Another job is running, so the backup's files were not changed to match its password yet. When it ends, choose Lock on the backup, then Finish now.";
+
+/// Said when what a password protects is to change while another job runs: nothing changed.
+const SCOPE_WAITS: &str = "Another job is running, so what the password protects was not changed. Change it again once the job ends.";
+
 /// The Versions dialog: the latest and every older run, newest first, each with what it changed.
 /// A run that kept replaced copies offers to show them.
 fn history_list(
@@ -1493,27 +1500,44 @@ impl App {
                 };
                 self.show_ask(Ask::Password(path, step));
             }
-            // Both read or write the backup's password file: off the window's thread.
+            // Both read or write the backup's password file: off the window's thread, with the
+            // dialog held, so no job can start before the files are changed to match.
+            PwStep::Finish if self.running() => {
+                self.job = Job::Protect;
+                self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+            }
+            PwStep::Scope(_) if self.running() => {
+                self.job = Job::Protect;
+                self.tidy_msg = Some(Err(SCOPE_WAITS.into()));
+            }
             PwStep::Finish => {
                 let root = path.clone();
+                self.hold_password_dialog(&path);
                 self.later(
                     move || {
                         password::lock_of(&root).is_ok_and(|l| {
                             l.is_some_and(|l| l.pending == Some(password::Pending::Remove))
                         })
                     },
-                    move |app, r| app.protect(path, r.unwrap_or(false)),
+                    move |app, r| {
+                        app.release_password_dialog();
+                        app.protect_now(path, r.unwrap_or(false));
+                    },
                 );
             }
             PwStep::Scope(scope) => {
                 let root = path.clone();
+                self.hold_password_dialog(&path);
                 self.later(
                     move || password::set_scope(&root, scope),
-                    move |app, r| match r.and_then(|r| r) {
-                        Ok(()) => app.protect(path, false),
-                        Err(e) => {
-                            app.job = Job::Protect;
-                            app.tidy_msg = Some(Err(e));
+                    move |app, r| {
+                        app.release_password_dialog();
+                        match r.and_then(|r| r) {
+                            Ok(()) => app.protect_now(path, false),
+                            Err(e) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err(e));
+                            }
                         }
                     },
                 );
@@ -1525,15 +1549,11 @@ impl App {
                 // Until the key is made, the password dialog stays with its buttons waiting: a
                 // second click would make a second key and the first shown would stop working,
                 // and the window must not look free while the key is on its way.
-                self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
-                self.ask_busy = true;
+                self.hold_password_dialog(&path);
                 self.later(
                     move || password::make_recovery(&root),
                     |app, r| {
-                        app.ask_busy = false;
-                        if matches!(app.ask, Some(Ask::Password(..))) {
-                            app.ask = None;
-                        }
+                        app.release_password_dialog();
                         match r.and_then(|r| r) {
                             Ok(key) => app.offer_ask(Ask::Recovery(path, key, false)),
                             Err(e) => {
@@ -1544,6 +1564,32 @@ impl App {
                     },
                 );
             }
+        }
+    }
+
+    /// Keeps the password menu of `path` on screen with its buttons waiting while a change to
+    /// its password file is made off the window's thread.
+    fn hold_password_dialog(&mut self, path: &Path) {
+        self.show_ask(Ask::Password(path.to_path_buf(), PwStep::menu(path)));
+        self.ask_busy = true;
+    }
+
+    /// Closes the password menu [`Self::hold_password_dialog`] held, once the change is made.
+    fn release_password_dialog(&mut self) {
+        self.ask_busy = false;
+        if matches!(self.ask, Some(Ask::Password(..))) {
+            self.ask = None;
+        }
+    }
+
+    /// Changes the files of `folder` to match its password file, or says why it waits: a job
+    /// that started meanwhile would otherwise leave them unchanged without a word.
+    fn protect_now(&mut self, folder: PathBuf, remove: bool) {
+        if self.running() {
+            self.job = Job::Protect;
+            self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+        } else {
+            self.protect(folder, remove);
         }
     }
 
@@ -1919,12 +1965,12 @@ fn password_dialog(
                     if quiet(ui, t, "Remove password…", !busy).clicked() {
                         next = Some(PwStep::Remove);
                     }
-                    // Only a recovery key being made keeps this page busy.
+                    // A change to the password file being saved keeps this page busy.
                     if busy {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(16.0));
-                            ui.label(muted("Making the recovery key…"));
+                            ui.label(muted("Saving the change…"));
                         });
                     }
                 },
@@ -2232,6 +2278,43 @@ mod tests {
             app.ask,
             Some(Ask::Password(_, PwStep::Menu { .. }))
         ));
+    }
+
+    #[test]
+    fn a_scope_change_holds_the_dialog_and_says_so_when_a_job_took_its_turn() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        password::set_password(dir.path(), "pw", password::Scope::Data).unwrap();
+
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::All),
+        );
+        assert!(app.ask_busy);
+        assert!(matches!(
+            app.ask,
+            Some(Ask::Password(_, PwStep::Menu { .. }))
+        ));
+        // A job started before the new scope was saved: the files are not changed now.
+        app.busy.store(true, Ordering::Relaxed);
+        next_result(&mut app);
+
+        assert!(!app.ask_busy && app.ask.is_none());
+        assert_eq!(app.tidy_msg, Some(Err(PROTECT_WAITS.into())));
+        // Asked again while the job runs, nothing is changed and the user is told.
+        app.tidy_msg = None;
+        app.password_step(dir.path().to_path_buf(), PwStep::Finish);
+        assert!(!app.ask_busy);
+        assert_eq!(app.tidy_msg, Some(Err(PROTECT_WAITS.into())));
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::Data),
+        );
+        assert!(!app.ask_busy);
+        assert_eq!(app.tidy_msg, Some(Err(SCOPE_WAITS.into())));
+        let lock = password::lock_of(dir.path()).unwrap().unwrap();
+        assert_eq!(lock.scope, password::Scope::All);
+        password::forget(dir.path());
     }
 
     #[test]
