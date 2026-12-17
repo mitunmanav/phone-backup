@@ -314,7 +314,8 @@ impl Link {
     }
 
     /// What `line` printed, as `logged_up_to` gives it for adb.exe: `TimedOut` past `limit`,
-    /// `InvalidData` past `most` bytes. Stop does not end it.
+    /// `InvalidData` past `most` bytes, `UnexpectedEof` when it was cut off. Stop
+    /// does not end it.
     pub(crate) fn quick(
         &self,
         serial: &str,
@@ -339,6 +340,11 @@ impl Link {
                     End::TooLong => Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "the answer was too long",
+                    )),
+                    // Part of an answer must not pass for all of it.
+                    End::Cut => Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "the answer was cut off",
                     )),
                     _ => Ok(out),
                 }
@@ -1068,6 +1074,25 @@ pub(crate) mod tests {
             assert!(out.len() < 11, "{fault:?}: {out:?}");
             assert_eq!(link.took_over(), 0, "{fault:?}");
             assert_eq!(fake.lines.lock().unwrap().len(), 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_quick_answer_cut_off_before_its_end_is_an_error() {
+        for fault in [Fault::CutShell, Fault::BadPacket] {
+            let fake = FakeServer::start(&[], true);
+            fake.fail_with(fault);
+            let link = link(&fake);
+
+            let quick = link.quick(
+                SERIAL,
+                Line::Shell("echo 0123456789"),
+                QUICK,
+                MAX_QUICK_OUTPUT,
+            );
+
+            assert!(quick.is_err(), "{fault:?}: {quick:?}");
+            assert_eq!(link.took_over(), 0, "{fault:?}");
         }
     }
 
