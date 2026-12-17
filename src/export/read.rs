@@ -50,7 +50,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
         let Some(path) = library::file_in(root, version.as_ref(), &format!("data/{name}")) else {
             return Ok(String::new());
         };
-        Ok(read_data(&path)?.unwrap_or_default())
+        Ok(read_data(root, &path)?.unwrap_or_default())
     };
     let people = people(&read("contacts.txt")?);
     let names = names(&people);

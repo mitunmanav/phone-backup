@@ -1,6 +1,7 @@
 //! Sorting a backup's photos and videos into year and month folders.
 
 use super::time::local;
+use crate::disk::Inside;
 use crate::disk::{Staged, fold_case};
 use crate::job::Msg;
 use crate::store::StoredFile;
@@ -78,6 +79,9 @@ pub(crate) fn sort_photos(
         ..Sorted::default()
     };
     let mut taken = HashSet::new();
+    // Every photo is read never through a link or junction, even one swapped in after the
+    // listing.
+    let inside = Inside::new(root);
     for (i, (path, size, mtime)) in media.iter().enumerate() {
         if stop() {
             break;
@@ -91,7 +95,7 @@ pub(crate) fn sort_photos(
         }
         let month = EXIF
             .contains(&extension(path).as_str())
-            .then(|| photo_month(path))
+            .then(|| photo_month(&inside, path))
             .flatten()
             .or_else(|| file_month(*mtime));
         let dir = match month {
@@ -110,7 +114,8 @@ pub(crate) fn sort_photos(
                 }
             };
         if !there {
-            let copied = fs::create_dir_all(&dir).and_then(|()| copy_out(path, &target, time));
+            let copied =
+                fs::create_dir_all(&dir).and_then(|()| copy_out(&inside, path, &target, time));
             if let Err(e) = copied {
                 done.failed.push((path.clone(), e.to_string()));
                 continue;
@@ -217,12 +222,12 @@ fn same_photo(src: &Path, existing: &Path) -> bool {
 }
 
 /// Copies a backup file, opened if sealed, to `dest` under a side name first, with the file
-/// time `time`. A file is never linked to the backup's own copy.
-fn copy_out(src: &Path, dest: &Path, time: Option<SystemTime>) -> io::Result<()> {
+/// time `time`. A file is never linked to the backup's own copy, and never read through a link.
+fn copy_out(inside: &Inside, src: &Path, dest: &Path, time: Option<SystemTime>) -> io::Result<()> {
     let mut staged = Staged::new(dest)?;
     {
         let mut w = BufWriter::new(staged.file()?);
-        io::copy(&mut StoredFile::at(src).open()?, &mut w)?;
+        io::copy(&mut StoredFile::at(src).open_inside(inside)?, &mut w)?;
         w.flush()?;
     }
     if let Some(time) = time {
@@ -236,11 +241,12 @@ const EXIF_ITEM_MAX: u64 = 1 << 20;
 
 /// Year and month a photo was taken, from its Exif. A HEIC can keep its Exif anywhere in the
 /// file, so when its first bytes do not hold it, it is read from where the file says it is.
-fn photo_month(path: &Path) -> Option<(u16, u16)> {
-    let head = store::read_part(path, 0, HEAD)?;
+fn photo_month(inside: &Inside, path: &Path) -> Option<(u16, u16)> {
+    let head = store::read_part(inside, path, 0, HEAD)?;
     exif_month(&head).or_else(|| {
         let (at, len) = heif_exif_at(&head)?;
         exif_month(heif_tiff(&store::read_part(
+            inside,
             path,
             at,
             len.min(EXIF_ITEM_MAX),
@@ -443,6 +449,27 @@ mod tests {
         false
     }
 
+    /// A photo folder swapped for a link after the backup was listed: what is there is not
+    /// copied out, nor read for its date.
+    #[test]
+    fn a_photo_reached_through_a_link_is_not_copied_out() {
+        let (dir, outside, to) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let camera = dir.path().join("files").join("DCIM");
+        fs::create_dir_all(&camera).unwrap();
+        fs::write(outside.path().join("a.jpg"), "not the backup's").unwrap();
+        crate::disk::link_folder(outside.path(), &camera.join("Camera"));
+        let photo = camera.join("Camera").join("a.jpg");
+        let inside = crate::disk::Inside::new(dir.path());
+
+        assert!(photo_month(&inside, &photo).is_none());
+        assert!(copy_out(&inside, &photo, &to.path().join("a.jpg"), None).is_err());
+        assert!(!to.path().join("a.jpg").exists());
+    }
+
     /// A little-endian TIFF with DateTimeOriginal `date` in its Exif folder.
     fn exif(date: &str) -> Vec<u8> {
         let mut t = b"II*\0\x08\0\0\0".to_vec();
@@ -576,12 +603,13 @@ mod tests {
         fs::write(&plain, &heic).unwrap();
         assert_eq!(exif_month(&heic[..HEAD as usize]), None);
 
-        assert_eq!(photo_month(&plain), Some((2018, 7)));
+        let inside = crate::disk::Inside::new(root);
+        assert_eq!(photo_month(&inside, &plain), Some((2018, 7)));
 
         // A sealed one is opened only as far as the Exif item.
         password::set_password(root, "pw", password::Scope::All).unwrap();
         let sealed = store::write_file(root, &root.join("files/DCIM/sealed.heic"), &heic).unwrap();
-        assert_eq!(photo_month(&sealed), Some((2018, 7)));
+        assert_eq!(photo_month(&inside, &sealed), Some((2018, 7)));
         password::forget(root);
 
         // A file whose boxes say nothing sensible has no date.

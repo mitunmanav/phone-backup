@@ -68,9 +68,10 @@ pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, JobError> {
 }
 
 /// A data file of a backup as text, sealed or not. None when the backup does not have it;
-/// [`JobError::Locked`] when it is sealed and the password was not entered this session.
-pub(crate) fn read_data(path: &Path) -> Result<Option<String>, JobError> {
-    match store::read_file(path) {
+/// [`JobError::Locked`] when it is sealed and the password was not entered this session. It is
+/// read never through a link or junction below the backup folder `root`.
+pub(crate) fn read_data(root: &Path, path: &Path) -> Result<Option<String>, JobError> {
+    match store::read_file_inside(&crate::disk::Inside::new(root), path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => Err(JobError::Locked),
@@ -92,7 +93,7 @@ fn export_until(
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
     // Everything is read first: a locked backup stops here, before any file changes.
-    let data = |name: &str| read_data(&root.join("data").join(name));
+    let data = |name: &str| read_data(root, &root.join("data").join(name));
     let mut problems: Vec<String> = Vec::new();
     let mut unread = |name: &str| match data(name) {
         Ok(text) => Ok(Some(text.unwrap_or_default())),
@@ -286,7 +287,7 @@ mod tests {
     #[test]
     fn a_missing_data_file_is_no_data() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_data(&dir.path().join("sms.txt")), Ok(None));
+        assert_eq!(read_data(dir.path(), &dir.path().join("sms.txt")), Ok(None));
     }
 
     #[test]
@@ -295,9 +296,18 @@ mod tests {
         let path = dir.path().join("sms.txt");
         fs::write(&path, b"Row: 0 body=caf\xe9\n").unwrap();
         assert_eq!(
-            read_data(&path),
+            read_data(dir.path(), &path),
             Ok(Some("Row: 0 body=caf\u{fffd}\n".to_string()))
         );
+    }
+
+    #[test]
+    fn a_data_folder_that_is_a_link_is_not_read() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("sms.txt"), "not the backup's").unwrap();
+        crate::disk::link_folder(outside.path(), &dir.path().join("data"));
+        let path = dir.path().join("data").join("sms.txt");
+        assert!(read_data(dir.path(), &path).is_err());
     }
 
     #[test]

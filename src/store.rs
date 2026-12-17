@@ -286,18 +286,19 @@ pub fn open(path: &Path) -> io::Result<Box<dyn Read + Send>> {
 
 /// `len` of the own bytes of the file stored at `path` from byte `at`: fewer at the file's
 /// end. A plain file is read from `at`; a sealed one is opened from its start, and what was
-/// opened is kept when a later chunk will not open. None when it cannot be read at all.
-pub fn read_part(path: &Path, at: u64, len: u64) -> Option<Vec<u8>> {
+/// opened is kept when a later chunk will not open. None when it cannot be read at all. The file
+/// is opened through `inside`, never through a link or junction.
+pub fn read_part(inside: &disk::Inside, path: &Path, at: u64, len: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match StoredFile::at(path) {
         StoredFile::Plain(p) => {
             use std::io::Seek;
-            let mut file = fs::File::open(p).ok()?;
+            let mut file = inside.open(&p).ok()?;
             file.seek(io::SeekFrom::Start(at)).ok()?;
             file.take(len).read_to_end(&mut out).ok()?;
         }
         sealed => {
-            let mut r = sealed.open().ok()?;
+            let mut r = sealed.open_inside(inside).ok()?;
             io::copy(&mut (&mut r).take(at), &mut io::sink()).ok()?;
             let _ = r.take(len).read_to_end(&mut out);
         }
@@ -562,17 +563,31 @@ fn key_and_place(home: &Path) -> io::Result<(crypt::Key, String)> {
 /// opened with its backup's key. The bytes are wiped from memory when dropped: they may be a
 /// sealed file's messages or contacts.
 pub fn read_file(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    read_file_from(path, &|at| fs::File::open(at))
+}
+
+/// [`read_file`], the file opened through `inside`: never through a link or junction.
+pub fn read_file_inside(inside: &disk::Inside, path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    read_file_from(path, &|at| inside.open(at))
+}
+
+/// [`read_file`], the file kept at a path opened with `open`.
+fn read_file_from(
+    path: &Path,
+    open: &dyn Fn(&Path) -> io::Result<fs::File>,
+) -> io::Result<Zeroizing<Vec<u8>>> {
     let at = stored(path).ok_or(io::ErrorKind::NotFound)?;
+    let mut out = Zeroizing::new(Vec::new());
     if !is_sealed(&at) {
-        return fs::read(at).map(Zeroizing::new);
+        open(&at)?.read_to_end(&mut out)?;
+        return Ok(out);
     }
     let (k, place) = key_and_place(&at)?;
-    let mut out = Zeroizing::new(Vec::new());
     crypt::open(
         &LEAVE,
         &k,
         &place,
-        &mut BufReader::new(fs::File::open(&at)?),
+        &mut BufReader::new(open(&at)?),
         &mut *out,
     )?;
     Ok(out)
@@ -1369,11 +1384,22 @@ mod tests {
         for (at, len) in [(0, 16), (300_000, 70_000), (end - 10, 100), (end + 5, 10)] {
             let want = plain.get(at as usize..).unwrap_or_default();
             let want = &want[..want.len().min(len as usize)];
-            assert_eq!(read_part(&sealed, at, len).unwrap(), want, "sealed {at}");
+            let sealed_in = disk::Inside::new(root.path());
+            assert_eq!(
+                read_part(&sealed_in, &sealed, at, len).unwrap(),
+                want,
+                "sealed {at}"
+            );
             let plain_at = out.path().join("plain");
-            assert_eq!(read_part(&plain_at, at, len).unwrap(), want, "plain {at}");
+            let plain_in = disk::Inside::new(out.path());
+            assert_eq!(
+                read_part(&plain_in, &plain_at, at, len).unwrap(),
+                want,
+                "plain {at}"
+            );
         }
-        assert!(read_part(&out.path().join("none"), 0, 4).is_none());
+        let none_in = disk::Inside::new(out.path());
+        assert!(read_part(&none_in, &out.path().join("none"), 0, 4).is_none());
     }
 
     #[test]
