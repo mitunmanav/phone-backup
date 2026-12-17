@@ -69,6 +69,13 @@ Everything outside `src/app/` is the `phone_backup` library: it needs no window,
 
 To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a branch where `src/app/ui/shell.rs` picks the page.
 
+## Fail closed
+
+On a backup with a password, and for any list a backup trusts (checksums, version records,
+phone file listings), a file that is missing or cannot be read means "not trusted", never
+"empty" or "unsigned", and the user is told. A deleted signature must not be a way round the
+check. `check_list` in `src/password/lists.rs` is the example.
+
 ## Debugging
 
 - `PB_LOG=1` adds every adb command, with its exit code and time, to `phone-backup-adb.log` in the temp folder. It holds file names and the phone's serial number, so do not share it unredacted.
