@@ -167,8 +167,16 @@ fn with_twin_ends(same: Vec<(PathBuf, u64)>, ends: Vec<Option<[u8; 32]>>) -> Vec
 /// `folder`. While a copy is checked and deleted, the copy that stays is held open so that
 /// nothing can change or delete it (on Windows), and the copy itself is first moved to a
 /// private name, so the file compared is the very file deleted.
-pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result<String, String> {
-    delete_copies_with(folder, paths, &|_, _| {})
+/// A backup with a password that is locked is refused, whatever the password protects: the
+/// checksum list saved after cannot be signed, and would then count as changed.
+pub fn delete_copies(
+    folder: &Path,
+    paths: &[(PathBuf, u64, PathBuf)],
+) -> Result<String, job::JobError> {
+    if crate::password::locked(folder) {
+        return Err(job::JobError::Locked);
+    }
+    Ok(delete_copies_with(folder, paths, &|_, _| {})?)
 }
 
 /// What deleting one copy did.
@@ -412,6 +420,23 @@ mod tests {
         let (groups, _) = duplicates_until(dir.path(), &|_| {}, &|| false).unwrap();
 
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn copies_are_not_deleted_from_a_locked_backup() {
+        use crate::password::{Scope, forget, set_password};
+        // Its files are plain, so finding copies asks for no password, but deleting them
+        // saves the checksum list, which only an unlocked backup can sign.
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(dir.path(), "files/b.jpg", "same");
+        set_password(dir.path(), "pw", Scope::Data).unwrap();
+        forget(dir.path());
+
+        let e = delete_copies(dir.path(), &[(b.clone(), 4, a.clone())]).unwrap_err();
+
+        assert_eq!(e, job::JobError::Locked);
+        assert!(a.exists() && b.exists());
     }
 
     #[test]

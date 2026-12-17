@@ -950,7 +950,7 @@ impl App {
             Confirm::Copies(folder, list) if yes => {
                 self.dupes = None;
                 self.run_tool("dupes", move |_| {
-                    tools::Done::Text(tools::delete_copies(&folder, &list).map_err(Into::into))
+                    tools::Done::Text(tools::delete_copies(&folder, &list))
                 });
             }
             Confirm::Phone(..) if yes && self.many_phones() => {
