@@ -24,7 +24,7 @@ pub use adb::{
 pub(crate) use adb::{QUICK, logged_for, logged_listing, printed_text};
 pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
 pub use changed::{Changed, mark_of};
-pub use device::{AdbDevice, Device, Each, Landed, Listed};
+pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use devices::fuzz_devices;

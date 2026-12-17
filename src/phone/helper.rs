@@ -18,7 +18,9 @@
 
 use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
+use crate::phone::adb::{
+    NO_ADB, adb, interrupted, log_helper, logged, run_said, said_success, shell,
+};
 use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -713,13 +715,25 @@ impl Helper {
         // Adding a batch of contacts, or picture messages with videos, can take the phone a while.
         conn.timeout(600);
         let id = next_id("insert");
-        let reply = conn.reply(&insert_request(&id, kind, items), &id, true)?;
-        let n = |key: &str| {
-            field(&reply, key)
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
+        // Timed for the PB_LOG log: the phone adds each item on its own, and a phone run tells
+        // whether adding them together would be worth it (plan 17).
+        let started = Instant::now();
+        let added = conn
+            .reply(&insert_request(&id, kind, items), &id, true)
+            .and_then(|reply| {
+                let n = |key: &str| {
+                    field(&reply, key)
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                };
+                n("inserted").zip(n("failed")).ok_or(Failure::Lost)
+            });
+        let said = match &added {
+            Ok((inserted, failed)) => format!("{inserted} added, {failed} failed"),
+            Err(why) => format!("{why:?}"),
         };
-        n("inserted").zip(n("failed")).ok_or(Failure::Lost)
+        log_helper(&["insert", kind, &items.len().to_string()], &said, started);
+        added
     }
 
     /// The phone's messages app now; None when the phone did not answer. Not cut short by
@@ -1821,6 +1835,46 @@ mod tests {
 
             shell(&serial, &format!("pm enable {calendar}"));
             assert_eq!(listed, Err(Failure::Failed("query_failed".into())));
+        }
+
+        /// Checklist step 114: times one batch of 200 calls the helper adds, each on its own as
+        /// now, so plan 17 can tell whether adding them together would gain anything. The calls
+        /// are removed again.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_helper_adds_200_calls_and_says_how_long_it_took() {
+            let serial = serial();
+            let marker = "+1555987";
+            let calls: Vec<Value> = (0..200)
+                .map(|i| {
+                    serde_json::json!({
+                        "number": format!("{marker}{i:04}"),
+                        "date": (1_700_000_000_000u64 + i * 60_000).to_string(),
+                        "duration": "1",
+                        "type": "1",
+                    })
+                })
+                .collect();
+            let batch: Vec<&Value> = calls.iter().collect();
+            let helper = start(&serial, &|_| {}).unwrap();
+
+            let started = Instant::now();
+            let added = helper.insert("calllog", &batch);
+            let took = started.elapsed();
+
+            drop(helper);
+            shell(
+                &serial,
+                &format!(
+                    "content delete --uri content://call_log/calls --where \"number LIKE '{marker}%'\""
+                ),
+            );
+            println!(
+                "helper insert: 200 calls in {} ms, {:.2} ms a call",
+                took.as_millis(),
+                took.as_secs_f64() * 1000.0 / 200.0
+            );
+            assert_eq!(added, Ok((200, 0)));
         }
 
         /// What the helper reads must match what the old method reads, where a phone allows both.

@@ -94,6 +94,9 @@ pub struct Personal {
     /// The helper adds the next batch, then hangs up without answering, as when the wait for
     /// its answer runs out.
     pub hang_up_after_insert: bool,
+    /// Picture messages (numbered from 1) the phone hides from the helper, as Android can hide
+    /// rows from an app; `content query` still lists them.
+    pub hidden_mms: Vec<usize>,
     pub role: Role,
 }
 
@@ -267,9 +270,9 @@ impl Personal {
         }
     }
 
-    /// The `content query` text of picture messages that backup reads: messages, then
-    /// `Parts:`, then `Addresses:` with one query for each message.
-    pub fn mms_text(&self) -> String {
+    /// The `content query` text of picture messages that backup reads first: messages, then
+    /// `Parts:`, then the line `Addresses:`.
+    pub fn mms_list_text(&self) -> String {
         let mut text = query_rows(self.mms.iter().enumerate().map(|(i, m)| {
             format!(
                 "_id={}, date={}, msg_box={}, sub={}",
@@ -291,15 +294,31 @@ impl Personal {
                 p.ct, p.cl
             )
         }));
-        text += "\nAddresses:\n";
-        for (i, m) in self.mms.iter().enumerate() {
+        text + "\nAddresses:\n"
+    }
+
+    /// The `content query` text of the senders of picture messages `ids` (numbered from 1),
+    /// one query for each, or of every message when `ids` is None.
+    pub fn senders_text(&self, ids: Option<&[usize]>) -> String {
+        let all: Vec<usize> = (1..=self.mms.len()).collect();
+        let mut text = String::new();
+        for &id in ids.unwrap_or(&all) {
+            let Some(m) = id.checked_sub(1).and_then(|i| self.mms.get(i)) else {
+                text += "No result found.\n";
+                continue;
+            };
             text += &query_rows(
                 m.addresses
                     .iter()
-                    .map(|(a, t)| format!("msg_id={}, address={a}, type={t}", i + 1)),
+                    .map(|(a, t)| format!("msg_id={id}, address={a}, type={t}")),
             );
         }
         text
+    }
+
+    /// How many picture messages the phone holds.
+    pub fn mms_count(&self) -> usize {
+        self.mms.len()
     }
 
     /// The `content query` text of every picture message part, without its text.
@@ -334,7 +353,13 @@ impl Personal {
             "calllog" => self.calls.clone(),
             "calendar" => self.events.clone(),
             "sms" => self.sms.clone(),
-            "mms" => self.mms.iter().map(mms_item).collect(),
+            "mms" => self
+                .mms
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !self.hidden_mms.contains(&(i + 1)))
+                .map(|(i, m)| mms_item(i + 1, m))
+                .collect(),
             _ => return None,
         })
     }
@@ -581,9 +606,10 @@ fn mms(item: &Value, inbox: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Mms> {
     })
 }
 
-/// A picture message as the helper lists it: no attachment bytes.
-fn mms_item(m: &Mms) -> Value {
+/// Picture message number `id` as the helper lists it: no attachment bytes.
+fn mms_item(id: usize, m: &Mms) -> Value {
     json!({
+        "_id": id.to_string(),
         "date": m.date,
         "msg_box": m.msg_box,
         "sub": m.sub,

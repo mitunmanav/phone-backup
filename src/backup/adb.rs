@@ -16,14 +16,17 @@ use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
     BackupRel, BackupRoot, fits, free_on, lock_backup, safe_name, stale_staging_note, write_whole,
 };
+use crate::export::mms_tables;
 use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
-    Device, STORAGES, adb, helper, is_wifi, logged_for, logged_listing, printed_text, storage_names,
+    Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, logged_listing,
+    printed_text, sh_quote, storage_names,
 };
 use crate::store::plain_path;
 use crate::words::size;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1115,15 +1118,101 @@ const QUERIES: [(&str, &str, &str); 5] = [
         "calendar.txt",
         "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
     ),
-    // Senders live under each message (mms/<id>/addr), so one loop on the phone reads them all.
+    // Senders live under each message (mms/<id>/addr), so they follow this line: see
+    // `with_senders`.
     (
         "Picture messages",
         "mms.txt",
         // Several reads in one line: each failure is kept in `f`, so the line ends badly when
         // any read did, not only the last.
-        "f=0; content query --uri content://mms --projection _id:date:msg_box:sub || f=1; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text || f=1; echo; echo Addresses:; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type || f=1; done; [ $f = 0 ]",
+        "f=0; content query --uri content://mms --projection _id:date:msg_box:sub || f=1; echo; echo Parts:; content query --uri content://mms/part --projection _id:mid:ct:cl:text || f=1; echo; echo Addresses:; [ $f = 0 ]",
     ),
 ];
+
+/// The senders of every picture message, one `content query` for each message: `content` is a
+/// program of its own, started again each time, so this runs only where the helper does not
+/// give them.
+const ALL_SENDERS: &str = "f=0; for id in $(content query --uri content://mms --projection _id | grep _id= | sed 's/.*_id=//'); do content query --uri content://mms/$id/addr --projection msg_id:address:type || f=1; done; [ $f = 0 ]";
+
+/// The line that reads the senders of the picture messages `ids` as [`ALL_SENDERS`] does.
+fn senders_line(ids: &[&str]) -> String {
+    let ids: Vec<String> = ids.iter().map(|id| sh_quote(id)).collect();
+    format!(
+        "f=0; for id in {}; do content query --uri content://mms/$id/addr --projection msg_id:address:type || f=1; done; [ $f = 0 ]",
+        ids.join(" ")
+    )
+}
+
+/// `listed`, the picture messages and their parts as [`QUERIES`] reads them, ending with
+/// `Addresses:`, followed by each message's senders as one `content query` of
+/// `content://mms/<id>/addr` for each message prints them. The helper reads those in its own
+/// process, not one phone program a message; the messages it did not give, all of them when it
+/// did not start, are read on the phone. None when that read failed or was cut short.
+fn with_senders(phone: &dyn Device, helper: Option<&Helper>, listed: String) -> Option<String> {
+    let ids: Vec<String> = mms_tables(&listed)
+        .map(|(list, ..)| list.into_iter().map(|[id, ..]| id).collect())
+        .unwrap_or_default();
+    let given: HashMap<String, Vec<Value>> = helper
+        .and_then(|h| h.items("mms").ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|mut item| {
+            let id = item.get("_id")?.as_str()?.to_string();
+            let people = item
+                .get_mut("addresses")?
+                .as_array_mut()
+                .map(std::mem::take)?;
+            Some((id, people))
+        })
+        .collect();
+    let mut text = listed;
+    let mut left: Vec<&str> = Vec::new();
+    for id in &ids {
+        match given.get(id) {
+            Some(people) => text += &sender_rows(id, people),
+            None => left.push(id),
+        }
+    }
+    if left.is_empty() {
+        return Some(text);
+    }
+    let lines: Vec<String> = match left.len() == ids.len() {
+        true => vec![ALL_SENDERS.to_string()],
+        false => batches(&ended(&senders_line(&[])), &left, LINE)
+            .into_iter()
+            .map(senders_line)
+            .collect(),
+    };
+    for line in lines {
+        let said = phone.shell(&ended(&line)).unwrap_or_default();
+        text += complete(&said)?;
+    }
+    Some(text)
+}
+
+/// The senders `people` of picture message `id`, as `content query` prints them: a row each,
+/// numbered from 0, or "No result found." for none. An empty value prints as NULL: the helper
+/// gives both as empty, and a backup reads both as empty.
+fn sender_rows(id: &str, people: &[Value]) -> String {
+    if people.is_empty() {
+        return "No result found.\n".into();
+    }
+    let shown = |p: &Value, key: &str| match p.get(key).and_then(Value::as_str).unwrap_or("") {
+        "" => "NULL".to_string(),
+        value => value.to_string(),
+    };
+    people
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            format!(
+                "Row: {n} msg_id={id}, address={}, type={}\n",
+                shown(p, "address"),
+                shown(p, "type")
+            )
+        })
+        .collect()
+}
 
 /// The start of the last line [`ended`] prints: `0` follows when the phone printed no error
 /// and the query ended well.
@@ -1184,7 +1273,10 @@ fn save_personal(
         let said = phone.shell(&ended(query)).unwrap_or_default();
         // A list the phone broke off partway, or one cut short, must not replace the last full
         // copy: it is read as no answer.
-        let old = complete(&said).unwrap_or_default().to_string();
+        let mut old = complete(&said).unwrap_or_default().to_string();
+        if file == "mms.txt" && !old.is_empty() {
+            old = with_senders(phone, helper.as_ref(), old).unwrap_or_default();
+        }
         let keys = helper::kind_of(file).map_or(&[][..], |(_, keys)| keys);
         let fuller = helper::fuller(
             old.clone(),

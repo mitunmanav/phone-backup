@@ -927,6 +927,70 @@ fn picture_messages_saved_without_some_pictures_are_partly_saved() {
     );
 }
 
+/// `phone` with picture messages: one picture with its text, then `texts` with text only.
+fn with_picture_messages(phone: FakePhone, texts: i64) -> FakePhone {
+    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
+    for i in 0..texts {
+        phone.add_picture_text(&format!("+1555{i:07}"), TIME + 1 + i, "Hello");
+    }
+    phone
+}
+
+/// The `mms.txt` a personal data backup of `phone` saves.
+fn mms_saved(phone: &FakePhone) -> String {
+    let dest = folder();
+    let s = adb_backup(phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Saved)),
+        "{:?}",
+        s.data
+    );
+    text(&s.root, "data/mms.txt")
+}
+
+#[test]
+fn picture_message_senders_of_1000_messages_take_two_phone_programs_with_the_helper() {
+    let phone = with_picture_messages(FakePhone::with_helper(), 999);
+
+    let mms = mms_saved(&phone);
+
+    assert_eq!(phone.mms_programs(), 2);
+    assert_eq!(mms.matches(", address=").count(), 1000);
+}
+
+#[test]
+fn picture_message_senders_are_saved_byte_for_byte_alike_with_or_without_the_helper() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 3);
+    let alone = with_picture_messages(FakePhone::new(), 3);
+
+    let (with, without) = (mms_saved(&helped), mms_saved(&alone));
+
+    assert_eq!(with, without);
+    assert_eq!(
+        (helped.mms_programs(), alone.mms_programs()),
+        (2, 2 + 1 + 4)
+    );
+}
+
+#[test]
+fn a_picture_message_hidden_from_the_helper_has_its_senders_read_on_the_phone() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 3);
+    helped.hide_picture_message_from_helper(3);
+    let alone = with_picture_messages(FakePhone::new(), 3);
+
+    let (with, without) = (mms_saved(&helped), mms_saved(&alone));
+
+    assert_eq!(helped.mms_programs(), 2 + 1);
+    assert_eq!(with.matches(", address=").count(), 4);
+    // The senders read on the phone come after those the helper gave; each names its message.
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(sorted(&with), sorted(&without));
+}
+
 #[test]
 fn the_first_backup_saves_the_phones_id_on_it_and_in_its_folder_and_says_so() {
     let phone = phone_with_photos();

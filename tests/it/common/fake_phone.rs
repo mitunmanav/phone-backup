@@ -6,11 +6,12 @@
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 use phone_backup::job::{Cancel, JobError};
-use phone_backup::phone::{Device, Helper, Notice};
+use phone_backup::phone::{Device, Helper, Notice, Outgoing, Sent};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
@@ -68,6 +69,12 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
+    /// `content` programs started on the phone to read picture messages.
+    mms_programs: usize,
+    /// Files reach the phone only by push: it has no direct way (`Device::send`).
+    push_only: bool,
+    /// The direct way fails for every file, so each goes by push.
+    direct_fails: bool,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
@@ -87,7 +94,9 @@ struct State {
     pushed: Vec<String>,
     /// The computer's path of every file pushed, in order.
     pushed_from: Vec<PathBuf>,
-    /// For each push, how many files pushed before it were still on the computer then.
+    /// Plain copies pushed (files in a restore's temp folder) not yet seen gone from the computer.
+    copies_out: Vec<PathBuf>,
+    /// For each push, how many plain copies pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
     /// The next install fails because Stop is pressed while it runs.
@@ -258,6 +267,28 @@ impl FakePhone {
 
     /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
     /// them) with `text` and one picture, `name` holding `bytes`.
+    /// Adds a picture message from `address` dated `date` (seconds) with only `text` in it.
+    pub fn add_picture_text(&self, address: &str, date: i64, text: &str) {
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts: vec![Part {
+                ct: "text/plain".into(),
+                cl: "text_0.txt".into(),
+                text: text.into(),
+                bytes: Vec::new(),
+            }],
+        });
+    }
+
+    /// The phone hides picture message number `id` (from 1, in the order added) from the
+    /// helper, as Android can hide rows from an app; `content query` still lists it.
+    pub fn hide_picture_message_from_helper(&self, id: usize) {
+        self.personal().hidden_mms.push(id);
+    }
+
     pub fn add_picture_message(
         &self,
         address: &str,
@@ -559,6 +590,73 @@ impl FakePhone {
         self.state().unstat.insert(path.into());
     }
 
+    /// How many `content` programs were started on the phone to read picture messages.
+    pub fn mms_programs(&self) -> usize {
+        self.state().mms_programs
+    }
+
+    /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
+    pub fn push_only(&self) {
+        self.state().push_only = true;
+    }
+
+    /// The direct way fails for every file sent, as when the adb server refuses it: each one
+    /// goes by push after all.
+    pub fn fail_direct_sends(&self) {
+        self.state().direct_fails = true;
+    }
+
+    /// How many files were pushed from a file on this computer, not sent from the backup as
+    /// they were read.
+    pub fn files_pushed_from_disk(&self) -> usize {
+        self.state().pushed_from.len()
+    }
+
+    /// One push or send of `files` (phone path, bytes, time), from `locals` on this computer
+    /// when it is a push, with every fault the phone was told to show.
+    fn arrive(&self, locals: &[PathBuf], files: Vec<(String, Vec<u8>, i64)>) -> Result<(), String> {
+        let mut s = self.state();
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
+        s.pushes += 1;
+        let airplane = s.airplane == Some(true);
+        s.airplane_at_push.push(airplane);
+        s.copies_out.retain(|p| p.exists());
+        let left = s.copies_out.len();
+        s.left_at_push.push(left);
+        let copies = locals
+            .iter()
+            .filter(|p| p.to_string_lossy().contains("phone-backup-push-"));
+        s.copies_out.extend(copies.cloned());
+        s.pushed_from.extend_from_slice(locals);
+        let cut = s.push_cut.is_some_and(|n| s.pushes > n);
+        for (at, bytes, mtime) in files {
+            let mut bytes = match s.short_pushes || cut {
+                true => bytes[..bytes.len() / 2].to_vec(),
+                false => bytes,
+            };
+            if s.garbled_pushes
+                && let Some(first) = bytes.first_mut()
+            {
+                *first ^= 0xff;
+            }
+            s.pushed.push(at.clone());
+            if held(&s.read_only, &at) {
+                continue;
+            }
+            s.files.insert(at, (bytes, mtime));
+        }
+        for (path, bytes) in std::mem::take(&mut s.during_push) {
+            s.files.insert(path, (bytes, TIME));
+        }
+        if cut {
+            s.gone = true;
+            return Err("the phone is gone".into());
+        }
+        Ok(())
+    }
+
     /// From now on, each push copies only half of every file.
     pub fn break_pushes(&self) {
         self.state().short_pushes = true;
@@ -660,7 +758,7 @@ impl FakePhone {
         self.state().pushed.clone()
     }
 
-    /// For each push, how many files pushed before it were still on the computer then: the
+    /// For each push, how many plain copies pushed before it were still on the computer: the
     /// plain copies of a protected backup are deleted batch by batch.
     pub fn earlier_pushes_left(&self) -> Vec<usize> {
         self.state().left_at_push.clone()
@@ -729,9 +827,26 @@ impl FakePhone {
                 _ => "Bad argument\n".into(),
             });
         }
-        // Picture messages are read with `content query`, each answer ended as `ended` makes it.
+        // Picture messages are read with `content query`, each answer ended as `ended` makes it;
+        // each `content` the line runs is a program started on the phone.
+        if line.contains("for id in $(content query --uri content://mms --projection _id ") {
+            let personal = self.personal();
+            s.mms_programs += 1 + personal.mms_count();
+            return Ok(personal.senders_text(None) + "\n__pb_end=0\n");
+        }
+        if line.contains("content://mms/$id/addr")
+            && let Some(rest) = line.split("for id in ").nth(1)
+        {
+            let ids: Vec<usize> = (rest.split("; do").next().unwrap_or(""))
+                .split_whitespace()
+                .filter_map(|id| id.trim_matches('\'').parse().ok())
+                .collect();
+            s.mms_programs += ids.len();
+            return Ok(self.personal().senders_text(Some(&ids)) + "\n__pb_end=0\n");
+        }
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
-            return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
+            s.mms_programs += 2;
+            return Ok(self.personal().mms_list_text() + "\n__pb_end=0\n");
         }
         if line.contains("content://mms/part --projection _id:mid:ct:cl; ") {
             return Ok(self.personal().parts_text() + "\n__pb_end=0\n");
@@ -860,17 +975,7 @@ impl Device for FakePhone {
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
-        let mut s = self.state();
-        if s.gone {
-            return Err("the phone is gone".into());
-        }
-        s.pushes += 1;
-        let airplane = s.airplane == Some(true);
-        s.airplane_at_push.push(airplane);
-        let left = s.pushed_from.iter().filter(|p| p.exists()).count();
-        s.left_at_push.push(left);
-        s.pushed_from.extend_from_slice(locals);
-        let cut = s.push_cut.is_some_and(|n| s.pushes > n);
+        let mut files = Vec::new();
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;
             let mtime = fs::metadata(local)
@@ -885,29 +990,38 @@ impl Device for FakePhone {
                 ),
                 None => to.to_string(),
             };
-            let mut bytes = match s.short_pushes || cut {
-                true => bytes[..bytes.len() / 2].to_vec(),
-                false => bytes,
-            };
-            if s.garbled_pushes
-                && let Some(first) = bytes.first_mut()
-            {
-                *first ^= 0xff;
+            files.push((at, bytes, mtime));
+        }
+        self.arrive(locals, files)
+    }
+
+    /// Takes the files the way a push takes them, one batch a call; a file it could not read
+    /// goes by push. A phone gone, or unplugged during the batch, halts every file of it.
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        {
+            let s = self.state();
+            if s.push_only {
+                return None;
             }
-            s.pushed.push(at.clone());
-            if held(&s.read_only, &at) {
-                continue;
+            if s.direct_fails {
+                return Some(vec![Sent::Push; files.len()]);
             }
-            s.files.insert(at, (bytes, mtime));
         }
-        for (path, bytes) in std::mem::take(&mut s.during_push) {
-            s.files.insert(path, (bytes, TIME));
+        let (mut how, mut arriving) = (Vec::new(), Vec::new());
+        for file in files.iter_mut() {
+            let mut bytes = Vec::new();
+            match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
+                Ok(_) => {
+                    arriving.push((format!("{dir}{}", file.name), bytes, file.mtime));
+                    how.push(Sent::Done);
+                }
+                Err(_) => how.push(Sent::Push),
+            }
         }
-        if cut {
-            s.gone = true;
-            return Err("the phone is gone".into());
+        if !arriving.is_empty() && self.arrive(&[], arriving).is_err() {
+            how = vec![Sent::Halted; how.len()];
         }
-        Ok(())
+        Some(how)
     }
 
     fn install(&self, apks: &[PathBuf]) -> Result<(), String> {

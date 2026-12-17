@@ -495,3 +495,16 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      4 (step 109). Restore one folder of 1,000 small photos with each version. Look for: every
      backup passes Verify. Write down, for each, the small photos' files a second, the videos'
      MB a second and the total time, next to the two limits, in `docs/checklist-runs/`.
+113. [manual] Picture message senders from the helper (plan 17, phase 7): set `$env:PB_LOG = "1"`,
+     start the app from that window and back up personal data from a phone with about 1,000
+     picture messages, then again with the helper's SMS permission denied in the phone's
+     settings. Open `%TEMP%\phone-backup-adb.log`. Look for: with the helper, no line runs
+     `content query --uri content://mms/$id/addr`; without it, one line does, for every message.
+     Both backups' `data/mms.txt` name the same senders. Note how long "Saving contacts, calls,
+     messages and calendar…" took each time.
+114. [auto: `the_helper_adds_200_calls_and_says_how_long_it_took`] Helper inserts timed (plan 17,
+     phase 7), on the Android 6 and Android 14 emulators and a real phone. Look for: all 200 calls
+     added, none failed, and none left in the call log afterwards. Write down the milliseconds a
+     call it prints, with the Android version. Plan 17 tries adding items together on the phone
+     only if these show the per-item time, not the round trip, is most of a restore of messages
+     and calls; a restore keeps "one bad item fails alone" either way.

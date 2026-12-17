@@ -248,7 +248,8 @@ class BridgeService : Service() {
 
     /**
      * Picture messages in the shape the PC restores them, without attachment bytes: what tells a
-     * restored one from one already on the phone. {"date", "msg_box", "sub", "addresses":
+     * restored one from one already on the phone, and its `_id`, by which a backup files its
+     * senders. {"_id", "date", "msg_box", "sub", "addresses":
      * [{"address", "type"}], "parts": [{"ct", "cl", "text"}]}.
      */
     private fun listMms(each: (JSONObject) -> Unit) {
@@ -265,6 +266,7 @@ class BridgeService : Service() {
                 if (rows.getString(4) == PENDING) continue
                 val mid = rows.getString(0)
                 val item = JSONObject()
+                    .put("_id", mid)
                     .put("date", rows.getString(1) ?: "")
                     .put("msg_box", rows.getString(2) ?: "")
                     .put("sub", rows.getString(3) ?: "")

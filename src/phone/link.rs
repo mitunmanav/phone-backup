@@ -18,7 +18,7 @@ use crate::phone::adb::{
 };
 use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
-use crate::phone::{Landed, Listed};
+use crate::phone::{Landed, Listed, Outgoing, Sent};
 use crate::store::Tee;
 use std::collections::BTreeMap;
 use std::fs;
@@ -777,6 +777,46 @@ impl Link {
         }
         self.keep(serial, conn);
     }
+
+    /// [`crate::phone::Device::send`]: each of `files` into the phone folder `dir` (ending in
+    /// `/`) on the job's sync connection, read with its `open` as it goes. A file the direct way
+    /// fails for is left to `push`; Stop or an unplug ends the copies.
+    pub(crate) fn send(&self, serial: &str, files: &mut [Outgoing<'_>], dir: &str) -> Vec<Sent> {
+        let mut conn = self.take_kept(serial);
+        let mut go_on = self.go_on(serial);
+        let mut sent = Vec::with_capacity(files.len());
+        for file in files.iter_mut() {
+            if sent.last() == Some(&Sent::Halted) {
+                sent.push(Sent::Halted);
+                continue;
+            }
+            let started = Instant::now();
+            let target = format!("{dir}{}", file.name);
+            let args = words(&["-s", serial, "push", file.name, &target]);
+            let mtime = u32::try_from(file.mtime.max(0)).unwrap_or(u32::MAX);
+            let done = self.on_sync(&mut conn, serial, |sync| {
+                let mut from = (file.open)()?;
+                sync.send(&target, PUSHED_MODE, mtime, &mut from, &mut go_on)
+            });
+            sent.push(match done {
+                Ok(()) => {
+                    log_direct(&args, Some(0), "", started);
+                    Sent::Done
+                }
+                Err(Miss::Halted) => {
+                    log_direct(&args, None, "ended: stopped or the phone is gone", started);
+                    Sent::Halted
+                }
+                Err(Miss::Failed(why)) => {
+                    let said = format!("the direct way failed ({why}); it goes by push");
+                    log_direct(&args, None, &said, started);
+                    Sent::Push
+                }
+            });
+        }
+        self.keep(serial, conn);
+        sent
+    }
 }
 
 /// What one `tar` stream brought: each copy with its place in the pull, and whether Stop or an
@@ -1146,6 +1186,78 @@ pub(crate) mod tests {
         link.push(SERIAL, &[a], "/sdcard/a.txt");
 
         assert_eq!(link.took_over(), 1);
+    }
+
+    /// Files for `Link::send`, each made of `bytes` and dated `mtime`; each open is counted
+    /// in `opens`.
+    fn outgoing<'a>(
+        files: &'a [(&'a str, Option<&'a [u8]>)],
+        opens: &'a AtomicUsize,
+    ) -> Vec<Outgoing<'a>> {
+        files
+            .iter()
+            .map(|(name, bytes)| Outgoing {
+                name,
+                mtime: 1_500_000_000,
+                open: Box::new(move || {
+                    opens.fetch_add(1, Ordering::Relaxed);
+                    match bytes {
+                        Some(b) => {
+                            Ok(Box::new(io::Cursor::new(b.to_vec())) as Box<dyn Read + Send>)
+                        }
+                        None => Err(io::ErrorKind::PermissionDenied.into()),
+                    }
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_send_reads_each_file_once_as_it_goes_with_its_time() {
+        let fake = FakeServer::start(&[], true);
+        let link = link(&fake);
+        let opens = AtomicUsize::new(0);
+        let big = vec![9u8; 200_000];
+        let files = [("a.txt", Some(&b"aaa"[..])), ("b.bin", Some(&big[..]))];
+
+        let sent = link.send(SERIAL, &mut outgoing(&files, &opens), "/sdcard/pb/");
+
+        assert_eq!(sent, [Sent::Done, Sent::Done]);
+        assert_eq!(
+            fake.file("/sdcard/pb/a.txt"),
+            Some((b"aaa".to_vec(), 1_500_000_000))
+        );
+        assert_eq!(fake.file("/sdcard/pb/b.bin").unwrap().0, big);
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_send_the_phone_refuses_is_left_to_push_not_to_adb_exe() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::SyncFail);
+        let link = link(&fake);
+        let opens = AtomicUsize::new(0);
+        let files = [("a.txt", Some(&b"aaa"[..]))];
+
+        let sent = link.send(SERIAL, &mut outgoing(&files, &opens), "/sdcard/");
+
+        assert_eq!(sent, [Sent::Push]);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_file_this_computer_cannot_read_is_left_to_push_and_the_next_still_goes() {
+        let fake = FakeServer::start(&[], true);
+        let link = link(&fake);
+        let opens = AtomicUsize::new(0);
+        let files = [("a.txt", None), ("b.txt", Some(&b"bbb"[..]))];
+
+        let sent = link.send(SERIAL, &mut outgoing(&files, &opens), "/sdcard/");
+
+        assert_eq!(sent, [Sent::Push, Sent::Done]);
+        assert_eq!(fake.file("/sdcard/a.txt"), None);
+        assert_eq!(fake.file("/sdcard/b.txt").unwrap().0, b"bbb");
     }
 
     #[test]

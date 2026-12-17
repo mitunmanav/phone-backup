@@ -9,6 +9,7 @@ use crate::phone::adb::{
 };
 use crate::phone::helper::{self, Helper, Notice};
 use crate::phone::link::{Line, Link};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,6 +144,15 @@ pub trait Device: Send + Sync {
     /// copy ran; what arrived is checked on the phone afterwards.
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String>;
 
+    /// Sends `files` into the phone folder `dir` (ending in `/`), each read from the start with
+    /// its `open` as it goes, so a file kept sealed, or under a path too long for adb.exe, needs
+    /// no plain copy first. What arrived is checked on the phone afterwards, as after a push.
+    /// None when this phone has no such way: then every file goes by [`Device::push`].
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        let _ = (files, dir);
+        None
+    }
+
     /// Installs one app from its installer files (base and splits). Never replaces an app that
     /// is already there. Err with what the phone said when it did not install (see
     /// `helper::refused_why` for it in words for the user).
@@ -162,6 +172,28 @@ pub trait Device: Send + Sync {
             None
         }
     }
+}
+
+/// One file for [`Device::send`].
+pub struct Outgoing<'a> {
+    /// Its name in the phone folder it goes to.
+    pub name: &'a str,
+    /// Its time on the phone, in seconds since 1970.
+    pub mtime: i64,
+    /// Opens its bytes from the start. Asked again when a copy is tried once more.
+    pub open: Box<dyn FnMut() -> std::io::Result<Box<dyn Read + Send>> + 'a>,
+}
+
+/// How [`Device::send`] ended for one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// The phone took all of it.
+    Done,
+    /// It did not go this way, so it goes by [`Device::push`].
+    Push,
+    /// Stop or an unplug ended the copies with this one: what arrived of it, if anything, is
+    /// cut short, and the files after it were not sent.
+    Halted,
 }
 
 /// A file this app wrote itself as it came from the phone: still open and not yet flushed, with
@@ -311,6 +343,10 @@ impl Device for AdbDevice {
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
         self.link.push(&self.serial, locals, to);
         Ok(())
+    }
+
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        Some(self.link.send(&self.serial, files, dir))
     }
 
     fn install(&self, apks: &[PathBuf]) -> Result<(), String> {

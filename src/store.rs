@@ -194,6 +194,17 @@ impl StoredFile {
         Ok((Box::new(opened), ListedSum(Some(sum))))
     }
 
+    /// [`StoredFile::open`], with the SHA-256 of the file's own bytes as they are read: the bytes
+    /// a copy of it holds, known once all of it was read.
+    pub fn open_hashed(&self) -> io::Result<(Box<dyn Read + Send>, ReadSum)> {
+        let sum = Arc::new(Mutex::new(<sha2::Sha256 as sha2::Digest>::new()));
+        let r = SharedTee {
+            r: self.open()?,
+            sum: Arc::clone(&sum),
+        };
+        Ok((Box::new(r), ReadSum(sum)))
+    }
+
     /// SHA-256 of the file's own bytes. Read in chunks.
     pub fn hash(&self) -> io::Result<[u8; 32]> {
         match self.sealed_home() {
@@ -239,7 +250,7 @@ impl StoredFile {
 
     /// [`copy_plain`] of this file to `dst`.
     pub fn copy_to(&self, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-        copy_with(self, dst, seal, false).map(|c| c.at)
+        copy_with(self, dst, seal, false, false).map(|c| c.at)
     }
 }
 
@@ -345,6 +356,21 @@ impl ListedSum {
                 hex(&sha2::Digest::finalize(sum))
             }
         }
+    }
+}
+
+/// The SHA-256 of what was read so far through [`StoredFile::open_hashed`].
+pub struct ReadSum(Arc<Mutex<sha2::Sha256>>);
+
+impl ReadSum {
+    /// That SHA-256, as `checksums.sha256` writes one.
+    pub fn hex(&self) -> String {
+        hex_sum(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
     }
 }
 
@@ -641,22 +667,31 @@ pub(crate) struct Copied {
 /// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
 pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, false).map(|c| c.at)
+    copy_with(&src, dst, seal, false, false).map(|c| c.at)
 }
 
 /// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
 pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, true)
+    copy_with(&src, dst, seal, true, true)
 }
 
-/// [`copy_plain`] of the stored file `src`. A sealed copy is sealed for its own place, so a
-/// sealed file is only copied as it is when it goes to the same place with the same key.
+/// [`copy_plain`] that also hashes what it reads, in the same pass, and returns that SHA-256:
+/// the bytes as stored, which `checksums.sha256` lists.
+pub(crate) fn copy_read_hashed(src: &Path, dst: &Path) -> io::Result<String> {
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, None, true, false).map(|c| c.source_sum)
+}
+
+/// [`copy_plain`] of the stored file `src`, hashing what it reads with `hash_source` and what it
+/// writes with `hash_copy`. A sealed copy is sealed for its own place, so a sealed file is only
+/// copied as it is when it goes to the same place with the same key.
 fn copy_with(
     src: &StoredFile,
     dst: &Path,
     seal: Option<&crypt::Key>,
-    hash: bool,
+    hash_source: bool,
+    hash_copy: bool,
 ) -> io::Result<Copied> {
     let at = src.path();
     let target = match seal {
@@ -666,8 +701,8 @@ fn copy_with(
     let source = fs::File::open(at)?;
     let when = source.metadata()?.modified().ok();
     let mut staged = Staged::new(&target)?;
-    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash);
-    let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash);
+    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash_source);
+    let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash_copy);
     match (src.sealed_home(), seal) {
         (None, None) => io::copy(&mut r, &mut w).map(|_| ()),
         (Some((_, home)), None) => {
