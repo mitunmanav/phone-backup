@@ -1374,7 +1374,7 @@ where
         let iprp = self.meta_section.as_ref()?.iprp.as_ref()?;
 
         // 2. Iterate through the properties in 'ipco'
-        for item in &iprp.ipco.as_ref().unwrap().properties {
+        for item in &iprp.ipco.as_ref()?.properties {
             if let ItemProperty::Colr(c) = item {
                 if let ColourInformation::IccProfile {
                     profile_type: _,

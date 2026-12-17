@@ -56,3 +56,7 @@ photo's own size was checked; the size in each picture's parameter set (SPS) was
 unchecked, up to 65,536 by 65,536 for each tile. A picture larger than the whole image, plus 64
 pixels of padding, is now an error. `src/tools/heic/damaged.rs`
 (`a_picture_larger_inside_its_hevc_data_than_the_photo_says_is_refused`) checks it.
+
+Changed: `src/decoder.rs`, the colour profile. Reading it assumed the photo has a properties box
+(`ipco`) and panicked when a grid photo had none. It is now read only when there is one.
+`src/tools/heic/damaged.rs` (`a_grid_photo_with_no_properties_box_is_an_error`) checks it.

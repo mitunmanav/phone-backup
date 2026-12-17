@@ -89,14 +89,13 @@ impl Photo {
             ipma.push(u8::try_from(with.len()).unwrap());
             ipma.extend(with);
         }
-        let iprp = boxed(
-            b"iprp",
-            &[
-                boxed(b"ipco", &self.properties.concat()),
-                full(b"ipma", 0, &ipma),
-            ]
-            .concat(),
-        );
+        // With no properties, the photo has no `ipco` box at all.
+        let ipco = if self.properties.is_empty() {
+            Vec::new()
+        } else {
+            boxed(b"ipco", &self.properties.concat())
+        };
+        let iprp = boxed(b"iprp", &[ipco, full(b"ipma", 0, &ipma)].concat());
         let hdlr = part(0x28, 0x21);
         let meta = full(
             b"meta",
@@ -405,4 +404,39 @@ fn a_picture_larger_inside_its_hevc_data_than_the_photo_says_is_refused() {
     let e = decoder(&bytes).decode().unwrap_err();
 
     assert!(format!("{e:?}").contains("larger than the image"), "{e:?}");
+}
+
+/// Decodes `bytes` with the decoder the app uses, failing the test on a panic.
+fn decoded(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    decoder(bytes).decode().map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn a_grid_photo_with_no_properties_box_is_an_error() {
+    // A grid takes its size from its own data, so it gets as far as the colour profile.
+    let mut photo = Photo::two_colors();
+    photo.items.push((4, vec![0, 0, 0, 0, 0, 32, 0, 16]));
+    photo.iinf = full(
+        b"iinf",
+        0,
+        &[
+            &3u16.to_be_bytes()[..],
+            &infe(1, b"hvc1"),
+            &infe(2, b"Exif"),
+            &infe(4, b"grid"),
+        ]
+        .concat(),
+    );
+    photo.pitm = full(b"pitm", 0, &4u16.to_be_bytes());
+    let one =
+        |from: u16, to: u16| [from.to_be_bytes(), 1u16.to_be_bytes(), to.to_be_bytes()].concat();
+    photo.iref = full(
+        b"iref",
+        0,
+        &[boxed(b"cdsc", &one(2, 1)), boxed(b"dimg", &one(4, 1))].concat(),
+    );
+    photo.properties.clear();
+    photo.ipma.clear();
+
+    assert!(decoded(&photo.bytes()).is_err());
 }
