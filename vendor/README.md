@@ -64,3 +64,7 @@ Changed: `src/decoder.rs`, the colour profile. Reading it assumed the photo has 
 Changed: `src/hevc_decoder.rs`, picture data before any SPS. It panicked (`expect`); it is now
 an error. `src/tools/heic/damaged.rs` (`picture_data_with_no_sequence_parameters_is_an_error`)
 checks it.
+
+Changed: `src/hevc_decoder.rs`, the picture parameter sets (PPS). Their ids run from 0 to 63,
+but only 16 were kept, so a PPS numbered 16 or more panicked. All 64 are now kept.
+`src/tools/heic/damaged.rs` (`a_picture_parameter_set_numbered_above_15_is_kept`) checks it.

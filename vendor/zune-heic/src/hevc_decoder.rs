@@ -59,7 +59,7 @@ impl HevcDecoder {
         Self {
             vps_storage:              vec![None; 16],
             sps_storage:              vec![None; 16],
-            pps_storage:              vec![None; 16],
+            pps_storage:              vec![None; 64],
             width:                    0,
             height:                   0,
             pps_id:                   0,

@@ -449,3 +449,16 @@ fn picture_data_with_no_sequence_parameters_is_an_error() {
 
     assert!(decoded(&photo.bytes()).is_err());
 }
+
+#[test]
+fn a_picture_parameter_set_numbered_above_15_is_kept() {
+    // Ids run to 63; the slice still asks for PPS 0, which is not there.
+    let mut bits = rbsp_bits(&pps());
+    let mut at = 0;
+    read_ue(&bits, &mut at);
+    bits.splice(0..at, ue(20));
+    let mut photo = Photo::two_colors();
+    photo.properties[0] = hvcc(&vps(), &sps(), &nal_of(&pps(), &bits));
+
+    assert!(decoded(&photo.bytes()).is_err());
+}
