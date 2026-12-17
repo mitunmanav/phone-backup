@@ -793,7 +793,7 @@ impl App {
         else {
             return;
         };
-        if to.starts_with(&folder) {
+        if inside(&folder, &to) {
             self.tool_msg = Some((
                 "zip",
                 Err("Save the archive outside the backup's own folder.".into()),
@@ -1061,9 +1061,41 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
     r.clicked()
 }
 
+/// Whether `path` is `folder` or inside it. Windows names are the same whatever their
+/// capitals, so there they are compared with the case folded.
+fn inside(folder: &Path, path: &Path) -> bool {
+    let parts = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                if cfg!(windows) {
+                    s.to_lowercase()
+                } else {
+                    s.into_owned()
+                }
+            })
+            .collect()
+    };
+    parts(path).starts_with(&parts(folder))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zip_saved_in_the_backup_folder_spelled_with_other_capitals_is_refused() {
+        let p = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+        let folder = p(&["Backups", "Pixel_1"]);
+        assert!(inside(&folder, &p(&["Backups", "Pixel_1", "all.zip"])));
+        // Windows names are the same whatever their capitals.
+        assert_eq!(
+            inside(&folder, &p(&["backups", "PIXEL_1", "all.zip"])),
+            cfg!(windows)
+        );
+        assert!(!inside(&folder, &p(&["Backups", "Pixel_10.zip"])));
+        assert!(!inside(&folder, &p(&["Backups", "all.zip"])));
+    }
 
     #[test]
     fn free_up_space_shows_what_was_deleted_and_both_reasons_files_stayed() {
