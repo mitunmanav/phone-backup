@@ -961,6 +961,8 @@ impl eframe::App for App {
         while let Ok(done) = self.tool_rx.try_recv() {
             self.on_tool(done);
         }
+        // A recovery key copied a minute ago leaves the clipboard.
+        clip::clear_secret_when_due(ui.ctx());
 
         // Esc that closes a dialog must not also leave the page under it.
         let dialog_was_open = self.dialog_open();
@@ -1007,6 +1009,8 @@ impl eframe::App for App {
         // A copy a viewer still holds after a few tries goes at the next start.
         password::forget_keys();
         store::remove_open_copies();
+        // A recovery key still on the clipboard goes too, unless something was copied since.
+        clip::clear_secret_now();
         // An adb server the Store version started can keep its package "in use", so a Store
         // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
         if disk::is_packaged() {

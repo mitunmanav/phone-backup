@@ -1,22 +1,89 @@
-//! Putting a secret on the clipboard without Windows keeping a copy of it.
+//! Putting a secret on the clipboard without Windows keeping a copy of it, and taking it off
+//! again.
 
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Copies `text`, a recovery key, to the clipboard. On Windows it is marked so the clipboard
-/// history (Win+V) and the cloud clipboard leave it out, as password managers do. False when
+/// history (Win+V) and the cloud clipboard leave it out, as password managers do, and taken off
+/// again after [`KEEP_FOR`] or when the app closes (see [`clear_secret_when_due`]). False when
 /// it could not be copied so: the key is then not copied the ordinary way, where Windows would
 /// keep it, and the caller says the copy failed. Elsewhere it is copied the ordinary way.
 pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
     #[cfg(windows)]
     {
         let _ = ctx;
-        windows::copy_unkept(text)
+        let copied = windows::copy_unkept(text);
+        if copied {
+            *COPIED.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((windows::sequence(), Instant::now()));
+        }
+        copied
     }
     #[cfg(not(windows))]
     {
         ctx.copy_text(text.to_string());
         true
     }
+}
+
+/// How long a copied recovery key stays on the clipboard.
+const KEEP_FOR: Duration = Duration::from_secs(60);
+
+/// The clipboard's sequence number just after a recovery key was copied, and when. Windows
+/// counts every change of the clipboard, so the same number means it still holds the key.
+static COPIED: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// What to do with a key copied at `at`, now: take it off, or look again after the time left.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Clear(u32),
+    Wait(Duration),
+}
+
+fn next((sequence, at): (u32, Instant), now: Instant) -> Next {
+    match KEEP_FOR.checked_sub(now.saturating_duration_since(at)) {
+        Some(left) if !left.is_zero() => Next::Wait(left),
+        _ => Next::Clear(sequence),
+    }
+}
+
+/// Takes a copied recovery key off the clipboard once [`KEEP_FOR`] has passed, and otherwise
+/// asks for a frame then. Called every frame.
+pub(crate) fn clear_secret_when_due(ctx: &eframe::egui::Context) {
+    let mut copied = COPIED.lock().unwrap_or_else(PoisonError::into_inner);
+    match copied.map(|c| next(c, Instant::now())) {
+        None => {}
+        Some(Next::Wait(left)) => ctx.request_repaint_after(left),
+        Some(Next::Clear(sequence)) => {
+            *copied = None;
+            clear_if_still(sequence);
+        }
+    }
+}
+
+/// Takes a copied recovery key off the clipboard now, as the app closes.
+pub(crate) fn clear_secret_now() {
+    let copied = COPIED.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some((sequence, _)) = copied {
+        clear_if_still(sequence);
+    }
+}
+
+/// Empties the clipboard when it still holds what it held at `sequence`: anything copied since
+/// is kept.
+fn clear_if_still(sequence: u32) {
+    #[cfg(windows)]
+    windows::clear_if_still(sequence);
+    #[cfg(not(windows))]
+    let _ = sequence;
+}
+
+/// On the open clipboard: empties it with `empty` when `now`, its sequence number, is still
+/// `kept`. True when it was emptied.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn empty_if_still(kept: u32, now: u32, empty: impl FnOnce() -> bool) -> bool {
+    now == kept && empty()
 }
 
 /// The clipboard formats that ask Windows and clipboard tools not to keep a copy.
@@ -59,10 +126,11 @@ fn on_clipboard(
 
 #[cfg(windows)]
 mod windows {
-    use super::{OPEN_TRIES, OPEN_WAIT, UNKEPT, on_clipboard};
+    use super::{OPEN_TRIES, OPEN_WAIT, UNKEPT, empty_if_still, on_clipboard};
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
@@ -100,6 +168,29 @@ mod windows {
                 }
                 put
             },
+            // SAFETY: opened above.
+            || unsafe {
+                CloseClipboard();
+            },
+        )
+    }
+
+    /// The clipboard's sequence number: Windows adds one with every change of what it holds.
+    pub(super) fn sequence() -> u32 {
+        // SAFETY: takes nothing and only reads a counter.
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    /// Empties the clipboard when its sequence number is still `kept`. Checked with the
+    /// clipboard open, so nothing can be copied in between.
+    pub(super) fn clear_if_still(kept: u32) -> bool {
+        on_clipboard(
+            OPEN_TRIES,
+            OPEN_WAIT,
+            // SAFETY: as in `copy_unkept`.
+            || unsafe { OpenClipboard(std::ptr::null_mut()) } != 0,
+            // SAFETY: the clipboard is open.
+            || empty_if_still(kept, sequence(), || unsafe { EmptyClipboard() } != 0),
             // SAFETY: opened above.
             || unsafe {
                 CloseClipboard();
@@ -152,6 +243,35 @@ mod tests {
         assert!(names.contains(&"CanUploadToCloudClipboard"));
         assert!(names.contains(&"ExcludeClipboardContentFromMonitorProcessing"));
         assert!(UNKEPT.iter().all(|(_, v)| *v == 0));
+    }
+
+    #[test]
+    fn a_copied_key_is_taken_off_after_a_minute() {
+        let at = Instant::now();
+
+        assert_eq!(next((7, at), at), Next::Wait(KEEP_FOR));
+        assert_eq!(
+            next((7, at), at + Duration::from_secs(59)),
+            Next::Wait(Duration::from_secs(1))
+        );
+        assert_eq!(next((7, at), at + KEEP_FOR), Next::Clear(7));
+        assert_eq!(next((7, at), at + 2 * KEEP_FOR), Next::Clear(7));
+        assert_eq!(KEEP_FOR, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_clipboard_is_emptied_only_while_it_still_holds_the_key() {
+        let emptied = Cell::new(false);
+        let empty = || {
+            emptied.set(true);
+            true
+        };
+
+        // Something copied since moved the sequence number on: it is kept.
+        assert!(!empty_if_still(7, 9, empty));
+        assert!(!emptied.get());
+        assert!(empty_if_still(7, 7, empty));
+        assert!(emptied.get());
     }
 
     #[test]
