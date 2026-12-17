@@ -354,7 +354,7 @@ pub fn finished_lock_of(root: &Path) -> Result<Option<Lock>, String> {
 /// [`lock_of`], from the cache when `cached` and the file's size and time are unchanged. A
 /// change is always read from the drive: another program can save the file with the same size
 /// and, on a FAT drive, within the same 2 seconds, and saving a stale copy would undo it.
-fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, String> {
+pub(super) fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, String> {
     let main = root.join(LOCK);
     let stamp = fs::metadata(&main)
         .ok()
@@ -559,9 +559,10 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
 }
 
 /// Unlocks the backup for this session. Wrong passwords say so. Slow on purpose (Argon2id), so
-/// callers with a window run it away from the window's thread.
+/// callers with a window run it away from the window's thread. The password file is read from
+/// the drive, never the cache: an edit of the same size within one tick of its time must not open.
 pub fn unlock(root: &Path, password: &str) -> Result<(), String> {
-    let lock = lock_of(root)?.ok_or("This backup has no password.")?;
+    let lock = read_through(root, false)?.ok_or("This backup has no password.")?;
     let with = crypt::from_password(password, &lock.salt, lock.m, lock.t, lock.p)?;
     let (data, _) = lock.open(
         &with,
@@ -654,11 +655,12 @@ pub fn locked(root: &Path) -> bool {
     has_password(root) && key(root).is_none()
 }
 
-/// Forgets the backup's key, so the password is asked again.
+/// Forgets the backup's key, so the password is asked again, and its password file as read.
 pub fn forget(root: &Path) {
     if let Ok(Some(lock)) = lock_of(root) {
         keys().remove(&lock.id);
     }
+    forget_read(root);
 }
 
 /// Forgets every unlocked key; they are wiped from memory.
@@ -914,6 +916,34 @@ mod tests {
         });
 
         assert_eq!(unlock(root, "pw"), Err(CHANGED.into()));
+        assert!(key(root).is_none());
+    }
+
+    #[test]
+    fn a_same_size_change_with_the_old_time_put_back_is_refused() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::All).unwrap();
+        let text = make_recovery(root).unwrap();
+        forget(root);
+        lock_of(root).unwrap();
+        let main = root.join(LOCK);
+        let before = fs::metadata(&main).unwrap();
+
+        // "all" and "data" have the same length, so only the contents tell the files apart.
+        edit(root, |v| {
+            v.insert("scope".into(), "data".into());
+        });
+        fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert_eq!(fs::metadata(&main).unwrap().len(), before.len());
+
+        assert_eq!(unlock(root, "pw"), Err(CHANGED.into()));
+        assert_eq!(unlock_with_recovery(root, &text), Err(CHANGED.into()));
         assert!(key(root).is_none());
     }
 

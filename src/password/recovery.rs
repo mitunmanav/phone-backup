@@ -2,7 +2,7 @@
 //! made once and shown once.
 
 use crate::password::crypt::{self, Key};
-use crate::password::lock::{key_of, keys, lock_of, sign_old, update};
+use crate::password::lock::{key_of, keys, lock_of, read_through, sign_old, update};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -94,9 +94,10 @@ pub fn has_recovery(root: &Path) -> bool {
     lock_of(root).is_ok_and(|l| l.is_some_and(|l| l.recovery.is_some()))
 }
 
-/// Unlocks the backup for this session with its recovery key instead of the password.
+/// Unlocks the backup for this session with its recovery key instead of the password. Like
+/// `unlock`, it reads the password file from the drive, never the cache.
 pub fn unlock_with_recovery(root: &Path, text: &str) -> Result<(), String> {
-    let lock = lock_of(root)?.ok_or("This backup has no password.")?;
+    let lock = read_through(root, false)?.ok_or("This backup has no password.")?;
     let wrapped = lock
         .recovery
         .as_ref()
