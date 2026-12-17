@@ -68,3 +68,9 @@ checks it.
 Changed: `src/hevc_decoder.rs`, the picture parameter sets (PPS). Their ids run from 0 to 63,
 but only 16 were kept, so a PPS numbered 16 or more panicked. All 64 are now kept.
 `src/tools/heic/damaged.rs` (`a_picture_parameter_set_numbered_above_15_is_kept`) checks it.
+
+Changed: `src/headers.rs`, the properties box (`ipco`). Every other list of entries is held to
+20,000, but properties had no limit, so each 8-byte empty box in a damaged photo was kept, and a
+100 MiB file could ask for about a gigabyte. More than 20,000 properties is now an error.
+`src/tools/heic/damaged.rs` (`a_properties_box_holding_more_than_20000_properties_is_refused`)
+checks it.

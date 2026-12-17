@@ -773,6 +773,11 @@ pub fn decode_ipco<R: ZByteReaderTrait>(
     let mut ipco = IpcoSection::default();
 
     while bytes_left >= 8 {
+        if ipco.properties.len() >= MAX_ENTRIES as usize {
+            return Err(HeicErrors::Generic {
+                msg: format!("IPCO section has more than {MAX_ENTRIES} properties (possibly corrupt)")
+            });
+        }
         let child_header = BoxHeader::read(reader)?;
         let child_size = get_abs_length(&child_header)?;
 

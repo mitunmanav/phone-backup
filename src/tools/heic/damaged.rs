@@ -462,3 +462,16 @@ fn a_picture_parameter_set_numbered_above_15_is_kept() {
 
     assert!(decoded(&photo.bytes()).is_err());
 }
+
+#[test]
+fn a_properties_box_holding_more_than_20000_properties_is_refused() {
+    // The limit every other list of entries has; each empty box is only 8 bytes.
+    let mut photo = Photo::two_colors();
+    photo
+        .properties
+        .extend(std::iter::repeat_n(boxed(b"zzzz", &[]), 19_996));
+
+    let e = decoded(&photo.bytes()).unwrap_err();
+
+    assert!(e.contains("properties"), "{e}");
+}
