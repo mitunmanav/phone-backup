@@ -59,7 +59,8 @@ pub(super) struct Conn {
     pub(super) wait: Duration,
     /// The start of a line that had not ended when a read paused to look at Stop.
     pub(super) partial: Vec<u8>,
-    /// A line ran past `most` or the connection ended: whatever comes next is not a whole line.
+    /// A line ran past `most`, the connection ended or a request was not sent whole: whatever
+    /// comes next is not a whole line.
     pub(super) broken: bool,
     /// Whether Stop was pressed: `job::stopped`, but a test can give its own.
     pub(super) stopped: fn() -> bool,
@@ -98,12 +99,20 @@ impl Conn {
         self.wait = Duration::from_secs(secs);
     }
 
-    /// Sends `line` and its end in one write, as one packet where it fits.
+    /// Sends `line` and its end in one write, as one packet where it fits. A write that failed may
+    /// have sent part of the line, so the connection is broken from then on: a next request would
+    /// follow half a line.
     pub(super) fn send(&mut self, line: &str) -> Result<(), Failure> {
+        if self.broken {
+            return Err(Failure::Lost);
+        }
         let mut whole = Vec::with_capacity(line.len().saturating_add(1));
         whole.extend_from_slice(line.as_bytes());
         whole.push(b'\n');
-        self.writer.write_all(&whole).map_err(|_| Failure::Lost)
+        self.writer.write_all(&whole).map_err(|_| {
+            self.broken = true;
+            Failure::Lost
+        })
     }
 
     /// The next answer line, read by `until`. Lost at the end of the connection, when the time
@@ -199,5 +208,24 @@ mod tests {
         let mut line = String::new();
         BufReader::new(phone).read_line(&mut line).unwrap();
         assert_eq!(line, "{\"id\":\"list-1\",\"op\":\"list\"}\n");
+    }
+
+    #[test]
+    fn a_failed_send_breaks_the_connection() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (phone, _) = server.accept().unwrap();
+        let mut conn = Conn::new(ours).unwrap();
+        // A write that cannot go out, as when the helper stopped reading half way through a line.
+        conn.writer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        assert!(conn.send("{}").is_err());
+
+        assert!(conn.broken, "the next request would follow half a line");
+        assert!(matches!(
+            conn.next(deadline(Duration::from_secs(5)), false),
+            Err(Failure::Lost)
+        ));
+        drop(phone);
     }
 }
