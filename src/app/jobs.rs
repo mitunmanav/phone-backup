@@ -247,7 +247,8 @@ impl App {
     }
 
     /// What the check of `plan`, or its restore that stopped, said about storages whose free
-    /// space the phone did not say, or None.
+    /// space the phone did not say, and about lists of the backup changed since they were
+    /// signed, or None. The user is asked before a restore goes on despite either.
     fn space_unknown(&self, plan: &Plan) -> Option<Vec<String>> {
         let checked = match self.preview_for(Some(plan)) {
             Some(Ok(said)) => said.as_str(),
@@ -257,7 +258,9 @@ impl App {
             Some(Err(e)) => e.as_str(),
             _ => "",
         };
-        let said = space_unknown_lines(&format!("{checked}\n{stopped}"));
+        let both = format!("{checked}\n{stopped}");
+        let mut said = restore::changed_list_lines(&both);
+        said.extend(space_unknown_lines(&both));
         (!said.is_empty()).then_some(said)
     }
 
@@ -865,6 +868,24 @@ mod tests {
         app.restore(plan, false);
 
         assert!(matches!(app.ask, Some(Ask::SpaceUnknown(_, _, false))));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn restore_again_asks_first_when_the_last_one_stopped_for_a_changed_checksum_file() {
+        let mut app = app();
+        let plan: Plan = ("serial".into(), "b".into(), true, false, None, [false; 4]);
+        app.restore_msg = Some(Err(format!(
+            "{}\nNothing was copied.",
+            crate::backup::SUMS_CHANGED
+        )));
+
+        app.restore(plan, false);
+
+        let Some(Ask::SpaceUnknown(_, said, false)) = &app.ask else {
+            panic!("{:?}", app.ask.is_some());
+        };
+        assert_eq!(said, &[crate::backup::SUMS_CHANGED.to_string()]);
         assert!(!app.running());
     }
 

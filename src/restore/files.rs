@@ -1,15 +1,15 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied, load_renamed,
-    load_sum_file, load_sums, phone_sums, rel, report_lost, save_report, sha256, tag,
+    CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied, load_renamed, load_sums,
+    phone_sums, rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of, changed_records};
-use crate::password::ListCheck;
+use crate::password::{ListCheck, check_list};
 use crate::phone::{
     Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
 };
@@ -515,18 +515,17 @@ pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, Stri
         .map_err(|e| format!("Cannot read {e}"))
 }
 
-/// The checksums of the backup `root` as a restore uses them, read once: None for a backup from
-/// before checksums, and whether the file was changed since it was signed (a signed file that
-/// is gone counts as changed too). Err when the file is there but cannot be read: every file
-/// would then look cut off.
-fn restore_sums(root: &Path) -> Result<(Option<BTreeMap<BackupRel, String>>, bool), String> {
-    let file = load_sum_file(root);
-    let changed = file.as_ref().is_ok_and(|f| f.signed == ListCheck::Changed);
-    if !root.at(&BackupRel::fixed(CHECKSUMS)).exists() {
-        return Ok((None, changed));
-    }
-    let file = file.map_err(|e| format!("Cannot read {e}"))?;
-    Ok((Some(file.sums), changed))
+/// True when the checksum file of the backup `root` was changed since it was signed: a signed
+/// file that is gone, and on a backup whose lists are signed one with no signature, count as
+/// changed too (see `password::check_list`). A file that cannot be read is not: reading its
+/// checksums stops the restore instead.
+fn sums_changed(root: &Path) -> bool {
+    let bytes = match fs::read(root.at(&BackupRel::fixed(CHECKSUMS))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return false,
+        Ok(bytes) => bytes,
+    };
+    check_list(root, CHECKSUMS, &bytes) == ListCheck::Changed
 }
 
 /// Files of the latest backup in `root` that have no checksum in `sums` although the backup
@@ -936,15 +935,12 @@ fn restore_files_as(
         return Err(JobError::Locked.into());
     }
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
-    let (sums, sums_changed) = restore_sums(backup_root(folder))?;
+    let sums = backup_sums(backup_root(folder))?;
     let cut = not_whole(backup_root(folder), sums.as_ref(), &jobs);
     let (left_out, jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     let left_out: Vec<&Job> = left_out.iter().collect();
-    let mut left_out_said = left_out_lines(&scan, &left_out);
-    if sums_changed {
-        left_out_said.push(SUMS_CHANGED.to_string());
-    }
+    let left_out_said = left_out_lines(&scan, &left_out);
     let want = if pick.check_before_restore && !check {
         expected_sums(backup_root(folder), sums.as_ref(), &jobs, version)
     } else {
@@ -1404,6 +1400,33 @@ fn other_size_line(other: &[&Job], done: bool) -> Option<String> {
 /// A restore then copies nothing unless the user said to go on.
 pub const SPACE_UNKNOWN: &str = "The phone did not say how much space is free on";
 
+/// The start of the line a restore of an older version gives for each record of the versions
+/// it is made from that was changed since it was signed.
+const RECORD_CHANGED: &str = "The record of the version from";
+
+/// Said by a check whose backup has lists changed since they were signed.
+const CHANGED_ASKS: &str =
+    "You will be asked whether to go on before anything is copied to the phone.";
+
+/// The error of a restore whose backup has lists changed since they were signed, when the user
+/// was not asked yet.
+const CHANGED_STOPS: &str = "Nothing was copied. Restore again to choose whether to go on, if you trust this backup's files, or cancel.";
+
+/// The lines of `said`, what a restore or its check said, about lists of the backup changed
+/// since they were signed: a restore asks before it goes on despite them.
+pub fn changed_list_lines(said: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in said.lines() {
+        let line = line.trim().to_string();
+        if (line.starts_with(SUMS_CHANGED) || line.starts_with(RECORD_CHANGED))
+            && !out.contains(&line)
+        {
+            out.push(line);
+        }
+    }
+    out
+}
+
 /// The free space of the phone storage `root`, from `stat -f` or, on a phone without it, from
 /// `df -k`. None when neither says.
 fn free_space(device: &dyn Device, root: &str) -> Option<u64> {
@@ -1660,14 +1683,23 @@ pub(crate) fn restore_in(
     if !check {
         said.extend(stale_staging_note(&remove_stale_staging(root)));
     }
-    for title in version
+    // Fail closed: lists changed since they were signed stop the restore before anything is
+    // copied, until the user, asked, chooses to go on (the same choice as for unknown space).
+    let mut changed: Vec<String> = version
         .map(|n| changed_records(root, n))
         .unwrap_or_default()
-    {
-        said.push(format!(
-            "The record of the version from {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."
-        ));
+        .into_iter()
+        .map(|title| format!("{RECORD_CHANGED} {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."))
+        .collect();
+    if (pick.files || pick.apps) && sums_changed(root) {
+        changed.insert(0, SUMS_CHANGED.to_string());
     }
+    let asks = !changed.is_empty() && (pick.files || pick.apps) && !pick.space_unknown_ok;
+    if asks && check {
+        changed.push(CHANGED_ASKS.into());
+    }
+    let stop = (asks && !check).then(|| CHANGED_STOPS.to_string());
+    said.extend(changed);
     let mut keep = |(m, n)| {
         said.push(m);
         failed += n;
@@ -1675,7 +1707,10 @@ pub(crate) fn restore_in(
     // The history is read once for the whole restore. A version a later backup removed stops
     // it: it must not quietly become the latest.
     let found = version.map(|name| as_of(root, name)).transpose();
-    let mut result = found.as_ref().map(|_| ()).map_err(String::clone);
+    let mut result = match stop {
+        Some(e) => Err(e),
+        None => found.as_ref().map(|_| ()).map_err(String::clone),
+    };
     let version = found.ok().flatten();
     let version = version.as_ref();
     if pick.files && result.is_ok() {
@@ -2132,7 +2167,7 @@ mod tests {
         )
         .unwrap();
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        let (sums, _) = restore_sums(dir.path()).unwrap();
+        let sums = backup_sums(dir.path()).unwrap();
         let cut = not_whole(dir.path(), sums.as_ref(), &jobs);
         assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
     }
@@ -2150,7 +2185,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("files/b.jpg"), "abd").unwrap();
         let (jobs, _) = saved_files(root, None).unwrap();
-        let (sums, _) = restore_sums(root).unwrap();
+        let sums = backup_sums(root).unwrap();
         let want = expected_sums(root, sums.as_ref(), &jobs, None);
 
         let (changed, sent) = changed_since_backup(jobs.iter().collect(), &want);
@@ -2195,7 +2230,7 @@ mod tests {
     fn unreadable_checksums_are_an_error_not_every_file_cut_off() {
         let dir = backup(&["files/a.jpg"]);
         fs::write(dir.path().join(CHECKSUMS), [0xff, b'\n']).unwrap();
-        let e = restore_sums(dir.path()).unwrap_err();
+        let e = backup_sums(dir.path()).unwrap_err();
 
         assert!(e.starts_with("Cannot read") && e.contains(CHECKSUMS), "{e}");
     }
@@ -2220,24 +2255,27 @@ mod tests {
         fs::write(root.join(CHECKSUMS), line("0")).unwrap();
         crate::backup::sign_sums(root).unwrap();
 
-        let signed = restore_sums(root).unwrap();
+        let signed = sums_changed(root);
         fs::write(root.join(CHECKSUMS), line("1")).unwrap();
-        let changed = restore_sums(root).unwrap();
+        let changed = sums_changed(root);
         fs::remove_file(root.join(CHECKSUMS)).unwrap();
-        let gone = restore_sums(root).unwrap();
+        let gone = sums_changed(root);
+        fs::write(root.join(CHECKSUMS), line("0")).unwrap();
+        fs::remove_file(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        let unsigned = sums_changed(root);
         forget(root);
 
-        assert_eq!(signed.0.map(|s| s.len()), Some(1));
-        assert!(!signed.1);
-        assert!(changed.1);
-        assert!(gone.0.is_none() && gone.1);
+        assert!(!signed);
+        assert!(changed);
+        assert!(gone);
+        assert!(unsigned);
     }
 
     #[test]
     fn a_backup_from_before_checksums_is_trusted() {
         let dir = backup(&["files/a.jpg"]);
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        let (sums, _) = restore_sums(dir.path()).unwrap();
+        let sums = backup_sums(dir.path()).unwrap();
         assert!(sums.is_none());
         assert!(not_whole(dir.path(), sums.as_ref(), &jobs).is_empty());
     }

@@ -276,6 +276,14 @@ impl SumFile {
             )
         })
     }
+
+    /// The problem note for a checksum file changed since it was signed, or None. A backup
+    /// says it before it saves and signs the file again, so the change is not passed over.
+    pub(crate) fn changed_note(&self) -> Option<String> {
+        (self.signed == ListCheck::Changed).then(|| {
+            format!("{SUMS_CHANGED} This backup saved it again with checksums of the files as they are now: verify the backup and check the files you care about.")
+        })
+    }
 }
 
 /// For the fuzz targets in fuzz/: reads any text as a checksum file.
@@ -676,13 +684,11 @@ pub(crate) fn give_back_sums(
 }
 
 /// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
-/// which finds the file unsigned.
+/// which finds the file unsigned. With no file, the empty list it stands for is signed, as
+/// [`write_sums`] signs it, so a backup with no checksums yet does not count as changed.
 pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
-    match fs::read(root.at(&BackupRel::fixed(CHECKSUMS))) {
-        Ok(text) => crate::password::save_signed(root, CHECKSUMS, &text, || Ok(())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+    let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
+    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || Ok(()))
 }
 
 /// The checksum file as it is saved; [`parse_sums`] reads it back.

@@ -1217,13 +1217,19 @@ impl App {
                 )
             }
             Ask::SpaceUnknown(_, said, transfer) => {
-                let (title, go, what) = match transfer {
-                    true => (
+                let space = said.iter().any(|l| l.starts_with(restore::SPACE_UNKNOWN));
+                let (title, go, what) = match (transfer, space) {
+                    (_, false) => (
+                        "Restore from a backup that was changed?",
+                        "Restore anyway",
+                        "restore",
+                    ),
+                    (true, true) => (
                         "Transfer without knowing the free space?",
                         "Transfer anyway",
                         "transfer",
                     ),
-                    false => (
+                    (false, true) => (
                         "Restore without knowing the free space?",
                         "Restore anyway",
                         "restore",
@@ -1233,10 +1239,12 @@ impl App {
                     for line in said.iter() {
                         ui.add(egui::Label::new(line.as_str()).wrap());
                     }
-                    ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
-                    ui.label(muted(
-                        "The phone shows its free space in Settings, under Storage.",
-                    ));
+                    if space {
+                        ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
+                        ui.label(muted(
+                            "The phone shows its free space in Settings, under Storage.",
+                        ));
+                    }
                 })
             }
             Ask::TakeOver(plan, transfer, _) => {

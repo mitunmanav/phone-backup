@@ -113,8 +113,9 @@ pub struct Pick {
     pub check_contents: bool,
     /// Restore only: which of `PERSONAL` to put back, when `data` is on.
     pub personal: [bool; 4],
-    /// Restore only: copy files even though the phone did not say how much space is free, as
-    /// the user chose after being asked.
+    /// Restore only: copy files even though the phone did not say how much space is free, or
+    /// the backup's lists were changed since they were signed, as the user chose after being
+    /// asked.
     pub space_unknown_ok: bool,
     /// Restore only: each file is checked against the backup's checksum just before it is sent,
     /// and one that changed on this computer since the backup is left out. On by default.

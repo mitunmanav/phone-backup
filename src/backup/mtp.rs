@@ -223,6 +223,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
+    let changed = sum_file.changed_note();
     let sums_damaged = damaged.is_some();
     let mut sums = sum_file.sums;
     let mut journals = Journals::open(&root)
@@ -257,6 +258,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     // Whatever ended the walk, the names given and the copies made are saved.
     let mut problems: Vec<String> = damaged
         .into_iter()
+        .chain(changed)
         .chain(renamed_damage_note(renamed_bad))
         .chain(card_names_damage_note(cards_bad))
         .chain(stale)

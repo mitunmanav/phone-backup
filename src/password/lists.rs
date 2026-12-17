@@ -3,13 +3,18 @@
 //! backup's data key, kept in [`SIGNED_LISTS`], so a list changed by someone without the
 //! password (to match files they swapped or changed) is caught once the backup is unlocked.
 //!
-//! A list with no signature is accepted as it is: older versions of this app sign nothing, and
-//! a list saved while the backup was locked cannot be signed. Saving a list while locked
-//! takes its old signature away rather than leave one that no longer matches.
+//! Fail closed: once a backup's password file is signed (2.1.1 and later sign it, and refuse
+//! one whose signature was taken off), every list it keeps is signed too. There, a list with
+//! no signature, or a signature file that is gone or cannot be read, counts as
+//! [`ListCheck::Changed`], so deleting the signature is no way round it. A list with no
+//! signature is taken as it is only in a backup whose password file is not signed yet: one
+//! from before 2.1.1, whose lists are signed the first time its password file is. Saving a
+//! list while locked takes its old signature away rather than leave one that no longer
+//! matches; no job does that (a backup asks for the password first).
 
 use crate::disk::{BackupRel, BackupRoot, delete, write_whole};
 use crate::password::crypt;
-use crate::password::lock::{has_password, hex, key, unhex};
+use crate::password::lock::{has_password, hex, key, signs_lists, unhex};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -23,22 +28,26 @@ pub const SIGNED_LISTS: &str = "checksums.sig";
 pub enum ListCheck {
     /// Signed, and the signature matches.
     Signed,
-    /// No signature: from an older version, saved while locked, or a backup without a password.
+    /// No signature, in a backup without a password or one whose password file is from before
+    /// 2.1.1 and not signed yet.
     #[default]
     Unsigned,
     /// Signed, but the backup is locked, so the signature cannot be checked.
     Locked,
-    /// Signed, and the list was changed since.
+    /// Signed, and the list was changed since; or not signed, in a backup whose password file
+    /// is signed.
     Changed,
 }
 
 /// One read-change-write of the signatures at a time.
 static SAVING: Mutex<()> = Mutex::new(());
 
-/// Saves the list `name` of the backup `root` with `write`, then signs `bytes`, what it saved,
-/// when the backup is unlocked. Its old signature goes first, so a crash in between leaves the
-/// list unsigned rather than signed for what it held before. A backup that is locked keeps the
-/// list unsigned.
+/// Saves the list `name` of the backup `root` with `write`, and signs `bytes`, what it saves,
+/// when the backup is unlocked. The new signature is added beside the old one before the list
+/// is written, and the old one goes after, so a crash in between leaves a list that one of them
+/// still matches: never one that counts as changed for a save this app made. A backup that is
+/// locked cannot sign: its old signature goes first, so the list is not taken as signed for
+/// what it held before, and it then counts as changed (see the top of this file).
 pub(crate) fn save_signed(
     root: &Path,
     name: &str,
@@ -47,26 +56,38 @@ pub(crate) fn save_signed(
 ) -> io::Result<()> {
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sigs = read_sigs(root);
-    if sigs.remove(name).is_some() {
+    let Some(key) = has_password(root).then(|| key(root)).flatten() else {
+        if sigs.remove(name).is_some() {
+            save_sigs(root, &sigs)?;
+        }
+        return write();
+    };
+    let new = hex(&crypt::sign_list(&key, name, bytes));
+    let held = sigs.entry(name.to_string()).or_default();
+    if !held.contains(&new) {
+        held.push(new.clone());
         save_sigs(root, &sigs)?;
     }
     write()?;
-    let Some(key) = has_password(root).then(|| key(root)).flatten() else {
-        return Ok(());
-    };
-    sigs.insert(name.to_string(), hex(&crypt::sign_list(&key, name, bytes)));
-    save_sigs(root, &sigs)
+    if sigs.get(name).is_some_and(|held| held.len() > 1) {
+        sigs.insert(name.to_string(), vec![new]);
+        save_sigs(root, &sigs)?;
+    }
+    Ok(())
 }
 
 /// Checks `bytes`, the list `name` of the backup `root` as read now, against its signature.
 pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
-    let Some(sig) = read_sigs(root).remove(name) else {
+    let sigs = read_sigs(root).remove(name);
+    if sigs.is_none() && !signs_lists(root) {
         return ListCheck::Unsigned;
-    };
+    }
     let Some(key) = key(root) else {
         return ListCheck::Locked;
     };
-    match unhex(&sig).is_some_and(|sig| crypt::signed_list(&key, name, bytes, &sig)) {
+    let matches =
+        |sig: &String| unhex(sig).is_some_and(|sig| crypt::signed_list(&key, name, bytes, &sig));
+    match sigs.is_some_and(|sigs| sigs.iter().any(matches)) {
         true => ListCheck::Signed,
         false => ListCheck::Changed,
     }
@@ -81,22 +102,26 @@ pub(crate) fn forget_signatures(root: &Path) -> io::Result<()> {
     }
 }
 
-/// The signatures saved for `root`, by list. A line that does not read is left out, so the list
-/// it was for counts as unsigned.
-fn read_sigs(root: &Path) -> BTreeMap<String, String> {
+/// The signatures saved for `root`, by list: one each, or two while a list is saved. A line
+/// that does not read is left out.
+fn read_sigs(root: &Path) -> BTreeMap<String, Vec<String>> {
     let text = std::fs::read(root.at(&BackupRel::fixed(SIGNED_LISTS))).unwrap_or_default();
-    String::from_utf8_lossy(&text)
-        .lines()
-        .filter_map(|line| {
-            let (sig, name) = line.split_once("  ")?;
-            (sig.len() == 64 && unhex(sig).is_some() && !name.is_empty())
-                .then(|| (name.to_string(), sig.to_string()))
-        })
-        .collect()
+    let mut sigs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&text).lines() {
+        let Some((sig, name)) = line.split_once("  ") else {
+            continue;
+        };
+        if sig.len() == 64 && unhex(sig).is_some() && !name.is_empty() {
+            sigs.entry(name.to_string())
+                .or_default()
+                .push(sig.to_string());
+        }
+    }
+    sigs
 }
 
 /// Saves `sigs` whole, or removes the file when there are none.
-fn save_sigs(root: &Path, sigs: &BTreeMap<String, String>) -> io::Result<()> {
+fn save_sigs(root: &Path, sigs: &BTreeMap<String, Vec<String>>) -> io::Result<()> {
     let path = root.at(&BackupRel::fixed(SIGNED_LISTS));
     if sigs.is_empty() {
         return match delete(&path) {
@@ -106,7 +131,7 @@ fn save_sigs(root: &Path, sigs: &BTreeMap<String, String>) -> io::Result<()> {
     }
     let text: String = sigs
         .iter()
-        .map(|(name, sig)| format!("{sig}  {name}\n"))
+        .flat_map(|(name, sigs)| sigs.iter().map(move |sig| format!("{sig}  {name}\n")))
         .collect();
     write_whole(&path, text.as_bytes())
 }
@@ -148,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_saved_while_locked_is_left_unsigned() {
+    fn a_list_saved_while_locked_counts_as_changed() {
         let dir = tempfile::tempdir().unwrap();
         set_password(dir.path(), "pw", Scope::All).unwrap();
         saved(dir.path(), "checksums.sha256", b"one");
@@ -159,7 +184,69 @@ mod tests {
         unlock(dir.path(), "pw").unwrap();
         assert_eq!(
             check_list(dir.path(), "checksums.sha256", b"two"),
-            ListCheck::Unsigned
+            ListCheck::Changed
+        );
+        forget(dir.path());
+    }
+
+    #[test]
+    fn a_save_cut_off_after_the_list_is_written_does_not_count_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        set_password(dir.path(), "pw", Scope::All).unwrap();
+        saved(dir.path(), "checksums.sha256", b"one");
+
+        let cut = save_signed(dir.path(), "checksums.sha256", b"two", || {
+            write_whole(&dir.path().join("checksums.sha256"), b"two")?;
+            Err(io::Error::other("the app was closed"))
+        });
+
+        assert!(cut.is_err());
+        for list in [&b"one"[..], b"two"] {
+            assert_eq!(
+                check_list(dir.path(), "checksums.sha256", list),
+                ListCheck::Signed
+            );
+        }
+        saved(dir.path(), "checksums.sha256", b"three");
+        assert_eq!(
+            check_list(dir.path(), "checksums.sha256", b"two"),
+            ListCheck::Changed
+        );
+        forget(dir.path());
+    }
+
+    #[test]
+    fn a_deleted_or_unreadable_signature_file_counts_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        set_password(dir.path(), "pw", Scope::All).unwrap();
+        saved(dir.path(), "checksums.sha256", b"one");
+        std::fs::remove_file(dir.path().join(SIGNED_LISTS)).unwrap();
+
+        assert_eq!(
+            check_list(dir.path(), "checksums.sha256", b"one"),
+            ListCheck::Changed
+        );
+        // A folder in its place cannot be read as a file.
+        std::fs::create_dir(dir.path().join(SIGNED_LISTS)).unwrap();
+        assert_eq!(
+            check_list(dir.path(), "checksums.sha256", b"one"),
+            ListCheck::Changed
+        );
+        forget(dir.path());
+        assert_eq!(
+            check_list(dir.path(), "checksums.sha256", b"one"),
+            ListCheck::Locked
+        );
+    }
+
+    #[test]
+    fn a_new_password_signs_a_backup_with_no_checksums_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        set_password(dir.path(), "pw", Scope::All).unwrap();
+
+        assert_eq!(
+            check_list(dir.path(), "checksums.sha256", b""),
+            ListCheck::Signed
         );
         forget(dir.path());
     }

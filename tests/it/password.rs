@@ -1,11 +1,14 @@
 //! A password on a backup made from a phone: sealing every file and opening them again.
 
 use crate::common::{FakePhone, back_up, files_only, folder};
+use phone_backup::backup::Pick;
 use phone_backup::backup::verify;
 use phone_backup::disk::walk;
 use phone_backup::library::runs;
-use phone_backup::password::{Scope, forget, protect, set_password, unlock, unprotect};
-use phone_backup::restore::{restore_files, restore_version};
+use phone_backup::password::{
+    SIGNED_LISTS, Scope, forget, protect, set_password, unlock, unprotect,
+};
+use phone_backup::restore::restore_version;
 use phone_backup::store::{is_sealed, plain_path, read_file};
 use std::path::Path;
 
@@ -79,13 +82,26 @@ fn a_backup_sealed_by_an_older_version_still_opens_verifies_and_restores() {
     let (_dest, root) = backup_sealed_by_2_1();
     unlock(&root, "pw").unwrap();
 
-    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    // Its password file is signed but its lists never were (a build from before lists were
+    // signed): they cannot be told from changed ones, so Verify says so of the lists alone, and
+    // a restore asks first. Every file still opens and matches.
+    let said = verify(&root, &quiet).unwrap_err();
+    assert!(said.starts_with("The checksum file was changed"), "{said}");
+    assert!(
+        !said.contains(" are changed") && !said.contains(" is changed"),
+        "{said}"
+    );
     assert_eq!(
         *read_file(&root.join("files/Documents/note.txt")).unwrap(),
         *b"a note"
     );
+    let go_on = || Pick {
+        space_unknown_ok: true,
+        ..files_only()
+    };
     let new = FakePhone::new();
-    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, go_on(), None, None, false, &quiet).unwrap();
     assert_eq!(failed, 0, "{said}");
     assert_eq!(
         new.file("/sdcard/DCIM/a.jpg").as_deref(),
@@ -97,7 +113,7 @@ fn a_backup_sealed_by_an_older_version_still_opens_verifies_and_restores() {
         &older,
         "Pixel",
         &root,
-        files_only(),
+        go_on(),
         None,
         Some(&first),
         false,
@@ -153,13 +169,78 @@ fn two_sealed_files_swapped_while_locked_are_not_restored_as_each_other() {
     unlock(&root, "pw").unwrap();
 
     let new = FakePhone::new();
-    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    let stopped = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap_err();
+    assert!(stopped.contains("checksum file was changed"), "{stopped}");
+    assert!(new.pushed().is_empty(), "{stopped}");
+    // Told, the user goes on: the swapped files are still refused.
+    let go_on = Pick {
+        space_unknown_ok: true,
+        ..files_only()
+    };
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, go_on, None, None, false, &quiet).unwrap();
 
     assert_eq!(failed, 2, "{said}");
     assert!(new.file("/sdcard/DCIM/a.jpg").is_none(), "{said}");
     assert!(new.file("/sdcard/DCIM/b.jpg").is_none(), "{said}");
     assert!(said.contains("could not be copied"), "{said}");
     assert!(said.contains("checksum file was changed"), "{said}");
+    forget(&root);
+}
+
+/// A backup with a password whose signature file, `checksums.sig`, was deleted: what it keeps
+/// can no longer be told from a changed one, so verify, restore and app restore say so, and a
+/// restore asks before it copies anything.
+#[test]
+fn a_deleted_signature_file_is_reported_and_a_restore_asks_first() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    set_password(&root, "pw", Scope::Data).unwrap();
+    std::fs::remove_file(root.join(SIGNED_LISTS)).unwrap();
+
+    let verified = verify(&root, &quiet).unwrap_err();
+    assert!(verified.contains("checksum file was changed"), "{verified}");
+
+    let new = FakePhone::new();
+    let (check, _) =
+        restore_version(&new, "Pixel", &root, files_only(), None, None, true, &quiet).unwrap();
+    assert!(check.contains("checksum file was changed"), "{check}");
+    assert!(check.contains("You will be asked"), "{check}");
+    let apps = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    for pick in [files_only(), apps] {
+        let e = restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap_err();
+        assert!(e.contains("checksum file was changed"), "{e}");
+        assert!(e.contains("Nothing was copied"), "{e}");
+    }
+    assert!(new.pushed().is_empty());
+
+    let go_on = Pick {
+        space_unknown_ok: true,
+        ..files_only()
+    };
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, go_on, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/a.jpg").as_deref(),
+        Some(&b"photo a"[..])
+    );
     forget(&root);
 }
 
@@ -251,7 +332,7 @@ fn an_older_copy_and_its_record_changed_while_locked_are_caught_once_unlocked() 
     assert!(said.contains("its record"), "{said}");
     assert!(said.contains("was changed since"), "{said}");
     let older = FakePhone::new();
-    let (said, _) = restore_version(
+    let said = restore_version(
         &older,
         "Pixel",
         &root,
@@ -261,7 +342,9 @@ fn an_older_copy_and_its_record_changed_while_locked_are_caught_once_unlocked() 
         false,
         &quiet,
     )
-    .unwrap();
+    .unwrap_err();
     assert!(said.contains("The record of the version from"), "{said}");
+    assert!(said.contains("Nothing was copied"), "{said}");
+    assert!(older.pushed().is_empty(), "{said}");
     forget(&root);
 }

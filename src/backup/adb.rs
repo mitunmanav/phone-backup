@@ -419,6 +419,7 @@ pub fn adb_backup_run(
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
+    let changed = sum_file.changed_note();
     let sums_damaged = damaged.is_some();
     let sums_before = sum_file.sums;
     // Left by a backup that crashed; only this app writes there.
@@ -508,6 +509,7 @@ pub fn adb_backup_run(
         mut problems,
     } = plan;
     problems.extend(damaged);
+    problems.extend(changed);
     problems.extend(renamed_damage_note(renamed_bad));
     problems.extend(stale);
     // With scope "all", files are kept sealed as X.pbenc; the names above stay the plain ones.

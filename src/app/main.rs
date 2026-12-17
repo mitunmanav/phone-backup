@@ -298,11 +298,12 @@ enum Ask {
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.
     Note(String, String),
-    /// A restore, or a transfer when true, whose phone did not say how much space is free: the
-    /// plan to run if the user goes on, and what the check said of each storage.
+    /// A restore, or a transfer when true, whose phone did not say how much space is free, or
+    /// whose backup has lists changed since they were signed: the plan to run if the user goes
+    /// on, and what the check said of each storage and changed list.
     SpaceUnknown(Plan, Vec<String>, bool),
     /// A restore, or a transfer when true, about to take over the phone: the plan, and whether
-    /// the user already chose to go on without knowing the free space.
+    /// the user already chose to go on without knowing the free space or despite changed lists.
     TakeOver(Plan, bool, bool),
 }
 

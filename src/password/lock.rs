@@ -457,7 +457,35 @@ pub(super) fn update<T>(
     }
     save(root, &lock)?;
     keys().insert(lock.id, (data, signed));
+    if signed && !was_signed {
+        sign_lists(root);
+    }
     Ok(out)
+}
+
+/// True when the lists of the backup `root` must be signed: its password file is, so the lists
+/// were signed with it (see `lists`). A password file that cannot be read cannot be unlocked
+/// either, so nothing is checked against it.
+pub(super) fn signs_lists(root: &Path) -> bool {
+    lock_of(root).is_ok_and(|l| l.is_some_and(|l| l.sig.is_some()))
+}
+
+/// Keeps `data`, the key `opened` gave, for this session; `signed` says whether the password
+/// file is signed now. One signed just now for the first time has its lists signed too.
+pub(super) fn unlocked(root: &Path, opened: Lock, data: Key, signed: bool) {
+    let first = signed && opened.sig.is_none();
+    keys().insert(opened.id, (data, signed));
+    if first {
+        sign_lists(root);
+    }
+}
+
+/// Signs the backup's lists as they are now, once it is unlocked: for a password just set, or a
+/// password file from before 2.1.1 signed for the first time, which find them unsigned. One
+/// that cannot be signed stays unsigned, and then counts as changed.
+fn sign_lists(root: &Path) {
+    let _ = crate::backup::sign_sums(root);
+    let _ = crate::library::sign_records(root);
 }
 
 /// Seals the key `with` opened the way 2.1.1 and later do, when it was sealed the old way, and
@@ -551,10 +579,7 @@ pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), Str
         .map_err(|e| format!("Cannot remove {}: {e}", super::lists::SIGNED_LISTS))?;
     save(root, &lock)?;
     keys().insert(lock.id, (data, true));
-    // The lists the backup has now are signed for the new key. One that cannot be signed
-    // stays unsigned, which is taken as it is.
-    let _ = crate::backup::sign_sums(root);
-    let _ = crate::library::sign_records(root);
+    sign_lists(root);
     Ok(())
 }
 
@@ -570,7 +595,7 @@ pub fn unlock(root: &Path, password: &str) -> Result<(), String> {
         "That password does not open this backup.",
     )?;
     let signed = sign_old(root, &lock, &with, &data, |l| Some(&mut l.wrapped));
-    keys().insert(lock.id, (data, signed));
+    unlocked(root, lock, data, signed);
     Ok(())
 }
 
@@ -840,6 +865,25 @@ mod tests {
         forget(root);
         unlock(root, "pw").unwrap();
         assert_eq!(key(root).unwrap().bytes(), data.bytes());
+    }
+
+    #[test]
+    fn an_old_backups_unsigned_lists_are_taken_until_its_file_is_signed_then_signed() {
+        use crate::password::{ListCheck, check_list};
+        let root = Folder::new();
+        let root = root.path();
+        save_old(root, "pw", None);
+        let sums = format!("{}  files/a.jpg\n", "0".repeat(64));
+        fs::write(root.join("checksums.sha256"), &sums).unwrap();
+        let unsigned = check_list(root, "checksums.sha256", sums.as_bytes());
+
+        unlock(root, "pw").unwrap();
+
+        assert_eq!(unsigned, ListCheck::Unsigned);
+        assert_eq!(
+            check_list(root, "checksums.sha256", sums.as_bytes()),
+            ListCheck::Signed
+        );
     }
 
     #[test]
@@ -1329,7 +1373,8 @@ mod tests {
             fs::read(root.join(LOCK)).unwrap(),
             fs::read(root.join(LOCK_COPY)).unwrap()
         );
-        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        // With the signature of the empty checksum list a backup with no files yet stands for.
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
     }
 
     #[test]

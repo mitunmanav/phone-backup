@@ -2,7 +2,7 @@
 //! made once and shown once.
 
 use crate::password::crypt::{self, Key};
-use crate::password::lock::{key_of, keys, lock_of, read_through, sign_old, update};
+use crate::password::lock::{key_of, lock_of, read_through, sign_old, unlocked, update};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -110,7 +110,7 @@ pub fn unlock_with_recovery(root: &Path, text: &str) -> Result<(), String> {
         "That recovery key does not open this backup.",
     )?;
     let signed = sign_old(root, &lock, &with, &data, |l| l.recovery.as_mut());
-    keys().insert(lock.id, (data, signed));
+    unlocked(root, lock, data, signed);
     Ok(())
 }
 
