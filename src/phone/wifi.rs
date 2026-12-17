@@ -2,6 +2,7 @@
 
 use crate::job::{Clock, Waited, poll_until};
 use crate::phone::adb::{NO_ADB, QUICK, adb, adb_installed, logged_for};
+use crate::phone::link::Link;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -95,8 +96,8 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
             || {
                 // One adb call that fails or hangs is tried again on the next round, not taken
                 // as "no phone".
-                let out = logged_for(adb().args(["mdns", "services"]), QUICK).ok()?;
-                find_service(&String::from_utf8_lossy(&out.stdout), service, want)
+                let list = Link::local().mdns_services()?;
+                find_service(&list, service, want)
             },
         );
         match waited {

@@ -395,6 +395,26 @@ impl Link {
         }
     }
 
+    /// The services the adb server sees on the Wi-Fi, as `adb mdns services` lists them, or None
+    /// when it could not be asked. Asked the direct way, so waiting for a phone to show up does
+    /// not start adb.exe once a second.
+    pub(crate) fn mdns_services(&self) -> Option<String> {
+        let started = Instant::now();
+        let args = words(&["mdns", "services"]);
+        match self.server.query("host:mdns:services") {
+            Ok(list) => {
+                log_direct(&args, Some(0), "", started);
+                Some(list)
+            }
+            Err(miss) => {
+                self.hand_over(&args, &miss, started);
+                self.exe_quick(&args, QUICK, MAX_QUICK_OUTPUT)
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o).into_owned())
+            }
+        }
+    }
+
     /// A connection on which the adb server tells of each change to its list of devices, or
     /// None when it cannot be followed. adb.exe has no such thing to take over: until the server
     /// can be followed again, the list is asked for with [`Link::devices`].
@@ -1291,6 +1311,17 @@ pub(crate) mod tests {
         let list = link(&fake).devices().unwrap();
 
         assert!(list.contains("model:Fake_Phone"), "{list}");
+    }
+
+    #[test]
+    fn the_phones_on_the_wifi_come_the_direct_way() {
+        let fake = FakeServer::start(&[], true);
+        let link = link(&fake);
+
+        let list = link.mdns_services().unwrap();
+
+        assert_eq!(list, crate::phone::wire::fake::MDNS);
+        assert_eq!(link.took_over(), 0);
     }
 
     #[test]

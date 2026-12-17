@@ -851,6 +851,9 @@ pub(crate) mod fake {
         )
     }
 
+    /// What the server answers `host:mdns:services`: one phone waiting to pair.
+    pub(crate) const MDNS: &str = "adb-R58M-x\t_adb-tls-pairing._tcp\t192.168.1.5:37145\n";
+
     /// The list `host:track-devices` sends, serial and state only, in hex-length form.
     fn list_block() -> String {
         let list = format!("{SERIAL}\tdevice\n");
@@ -878,6 +881,9 @@ pub(crate) mod fake {
         }
         if request == "host:devices-l" {
             return okay_with(&mut socket, &listed());
+        }
+        if request == "host:mdns:services" {
+            return okay_with(&mut socket, MDNS);
         }
         if request == "host:track-devices" {
             if fault == Fault::FollowEnds {
