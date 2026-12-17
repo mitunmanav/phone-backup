@@ -1322,7 +1322,8 @@ impl App {
                 return;
             }
         };
-        p.copies.push(dir.clone());
+        // The folder joins the picker's copies when the copy ends, so closing the picker
+        // meanwhile never deletes a folder the copy is still writing to.
         let to = copy_path(&dir, &key);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         p.fetch = Some(Fetch {
@@ -1339,19 +1340,23 @@ impl App {
         let into = to.clone();
         self.later(
             move || backup::pull_one(&serial, &rel, &into, &stop),
-            move |app, r| app.fetched(&key, &to, r.and_then(|r| r)),
+            move |app, r| app.fetched(&to, r.and_then(|r| r)),
         );
     }
 
     /// A copy from the phone to `to` ended: its file is opened, or why not is said. A copy
-    /// cancelled, or ended for a newer one, says nothing. If the picker closed meanwhile, the
-    /// copy goes.
-    fn fetched(&mut self, key: &Path, to: &Path, r: Result<(), String>) {
+    /// cancelled, or ended for a newer one, says nothing. Its folder goes with the picker's
+    /// other copies, or now if the picker closed meanwhile.
+    fn fetched(&mut self, to: &Path, r: Result<(), String>) {
+        let dir = to.parent().map(Path::to_path_buf);
         let Some(p) = &mut self.picker else {
-            self.remove_copies(to.parent().map(Path::to_path_buf).into_iter().collect());
+            self.remove_copies(dir.into_iter().collect());
             return;
         };
-        let Some(f) = p.fetch.take_if(|f| f.key == key) else {
+        p.copies.extend(dir);
+        // By where it went, not which file: after A, B, A the first copy of A, ended by B,
+        // is not the copy of A now running.
+        let Some(f) = p.fetch.take_if(|f| f.to == to) else {
             return;
         };
         match r {
@@ -1628,6 +1633,43 @@ mod tests {
         app.on_event(done.expect("the copy was never removed"));
 
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_quick_a_b_a_shows_a_and_each_copy_goes_with_the_picker_once_it_ends() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let a = PathBuf::from("a.jpg");
+        let mut p = picker_of(vec![(a.clone(), 1, 0), ("b.jpg".into(), 1, 0)]);
+        // A was asked for, then B, then A again: the third copy runs into a folder of its own.
+        let (first, third) = (
+            Path::new("slot1").join("a.jpg"),
+            Path::new("slot3").join("a.jpg"),
+        );
+        p.fetch = Some(Fetch {
+            key: a.clone(),
+            to: third.clone(),
+            total: 1,
+            large: true,
+            stop: Arc::default(),
+        });
+        p.big = Some((a.clone(), None));
+        app.picker = Some(p);
+
+        // The first copy of A, stopped by B, ends now.
+        app.fetched(&first, Err("Stopped".into()));
+
+        let p = app.picker.as_ref().unwrap();
+        assert!(
+            p.big.as_ref().is_some_and(|(k, _)| *k == a),
+            "A is still shown"
+        );
+        assert!(p.said.is_none());
+        assert!(p.fetch.as_ref().is_some_and(|f| f.to == third));
+        // Its folder was left alone while it ran, and goes when the picker closes.
+        assert_eq!(p.copies, [PathBuf::from("slot1")]);
     }
 
     #[test]
