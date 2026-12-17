@@ -2335,3 +2335,65 @@ fn plain_copies_a_crash_left_go_at_the_next_start() {
         .collect();
     assert_eq!(left, ["other"]);
 }
+
+/// Makes `link` a link to the folder `to`: a junction on Windows, which needs no special right.
+fn link_folder(to: &std::path::Path, link: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
+/// A backup folder swapped for a junction to elsewhere after the restore listed it: nothing
+/// from elsewhere reaches the phone, by the direct way or by push.
+#[test]
+fn a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere() {
+    for push_only in [false, true] {
+        let dest = folder();
+        let outside = folder();
+        let (_, root) = backed_up(dest.path());
+        // As long as the backup's photos, so a size check alone cannot tell them apart.
+        put(
+            outside.path(),
+            &[("a.jpg", "secret!"), ("b.jpg", "secret!")],
+        );
+        let new = FakePhone::new();
+        new.drop_sha256sum();
+        if push_only {
+            new.push_only();
+        }
+        let camera = root.join("files").join("DCIM").join("Camera");
+        let elsewhere = outside.path().to_path_buf();
+        new.before_sending(move || {
+            fs::rename(&camera, camera.with_file_name("Camera-moved")).unwrap();
+            link_folder(&elsewhere, &camera);
+        });
+
+        // With the check before a restore off, and a phone that cannot hash, only sizes are
+        // checked.
+        let pick = Pick {
+            apps: false,
+            data: false,
+            check_before_restore: false,
+            ..Pick::default()
+        };
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+        for photo in ["a.jpg", "b.jpg"] {
+            let got = new.file(&format!("/sdcard/DCIM/Camera/{photo}"));
+            assert_ne!(
+                got.as_deref(),
+                Some(&b"secret!"[..]),
+                "push only: {push_only}"
+            );
+        }
+    }
+}

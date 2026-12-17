@@ -420,6 +420,11 @@ impl<'a> Inside<'a> {
         }
     }
 
+    /// The folder every file is opened below.
+    pub fn root(&self) -> &'a Path {
+        self.root
+    }
+
     /// Opens `path`, a file below the root, to read: Err when a link or junction is on its way.
     pub fn open(&self, path: &Path) -> io::Result<fs::File> {
         let Ok(below) = path.strip_prefix(self.root) else {

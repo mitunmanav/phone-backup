@@ -166,7 +166,26 @@ impl StoredFile {
     /// The file's own bytes, a chunk at a time: a sealed file is opened with its backup's key,
     /// and a read fails where it was changed or cut short. Err when its backup is locked.
     pub fn open(&self) -> io::Result<Box<dyn Read + Send>> {
-        let r = BufReader::with_capacity(1 << 18, fs::File::open(self.path())?);
+        self.open_file(fs::File::open(self.path())?)
+    }
+
+    /// [`StoredFile::open`], the file opened through `inside`: never through a link or junction
+    /// on its way, even one swapped in after the backup was listed.
+    pub fn open_inside(&self, inside: &crate::disk::Inside) -> io::Result<Box<dyn Read + Send>> {
+        self.open_file(inside.open(self.path())?)
+    }
+
+    /// [`StoredFile::open_hashed`], the file opened through `inside`.
+    pub fn open_hashed_inside(
+        &self,
+        inside: &crate::disk::Inside,
+    ) -> io::Result<(Box<dyn Read + Send>, ReadSum)> {
+        self.hashed(self.open_inside(inside)?)
+    }
+
+    /// The own bytes of this file, already open as `file`.
+    fn open_file(&self, file: fs::File) -> io::Result<Box<dyn Read + Send>> {
+        let r = BufReader::with_capacity(1 << 18, file);
         Ok(match self.sealed_home() {
             None => Box::new(r),
             Some((_, home)) => {
@@ -197,9 +216,14 @@ impl StoredFile {
     /// [`StoredFile::open`], with the SHA-256 of the file's own bytes as they are read: the bytes
     /// a copy of it holds, known once all of it was read.
     pub fn open_hashed(&self) -> io::Result<(Box<dyn Read + Send>, ReadSum)> {
+        self.hashed(self.open()?)
+    }
+
+    /// `opened`, the file's own bytes, hashed as they are read.
+    fn hashed(&self, opened: Box<dyn Read + Send>) -> io::Result<(Box<dyn Read + Send>, ReadSum)> {
         let sum = Arc::new(Mutex::new(<sha2::Sha256 as sha2::Digest>::new()));
         let r = SharedTee {
-            r: self.open()?,
+            r: opened,
             sum: Arc::clone(&sum),
         };
         Ok((Box::new(r), ReadSum(sum)))

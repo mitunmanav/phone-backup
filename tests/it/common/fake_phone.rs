@@ -77,6 +77,8 @@ struct State {
     push_only: bool,
     /// The direct way fails for every file, so each goes by push.
     direct_fails: bool,
+    /// Runs once, as the first file is sent or pushed to the phone.
+    before_sending: Option<Box<dyn FnOnce() + Send>>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
@@ -614,6 +616,20 @@ impl FakePhone {
         self.state().direct_fails = true;
     }
 
+    /// `then` runs once, after the restore has listed the backup and just before the first
+    /// file is sent or pushed: someone changing the backup folder mid-restore.
+    pub fn before_sending(&self, then: impl FnOnce() + Send + 'static) {
+        self.state().before_sending = Some(Box::new(then));
+    }
+
+    /// Runs what [`FakePhone::before_sending`] was given, once.
+    fn sending_starts(&self) {
+        let then = self.state().before_sending.take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
     /// How many files were pushed from a file on this computer, not sent from the backup as
     /// they were read.
     pub fn files_pushed_from_disk(&self) -> usize {
@@ -981,6 +997,7 @@ impl Device for FakePhone {
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+        self.sending_starts();
         let mut files = Vec::new();
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;
@@ -1004,6 +1021,7 @@ impl Device for FakePhone {
     /// Takes the files the way a push takes them, one batch a call; a file it could not read
     /// goes by push. A phone gone, or unplugged during the batch, halts every file of it.
     fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        self.sending_starts();
         {
             let s = self.state();
             if s.push_only {

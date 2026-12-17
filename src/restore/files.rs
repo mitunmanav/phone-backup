@@ -5,7 +5,8 @@ use crate::backup::{
     phone_sums, rel, report_lost, save_report, sha256, tag,
 };
 use crate::disk::{
-    BackupRel, BackupRoot, PhonePath, no_link_below, remove_stale_staging, stale_staging_note, walk,
+    BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
+    stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{AsOf, HISTORY, as_of, changed_records};
@@ -798,6 +799,7 @@ struct Direct<'a> {
 /// its sum in `want`, which is then that of the bytes sent.
 fn send_direct<'a>(
     device: &dyn Device,
+    inside: &Inside,
     batch: &[&'a Job],
     temp: &str,
     sums: bool,
@@ -816,9 +818,9 @@ fn send_direct<'a>(
                 open: Box::new(move || {
                     let stored = locate(&job.local).ok_or(std::io::ErrorKind::NotFound)?;
                     if !hash {
-                        return stored.open();
+                        return stored.open_inside(inside);
                     }
-                    let (bytes, sum) = stored.open_hashed()?;
+                    let (bytes, sum) = stored.open_hashed_inside(inside)?;
                     *slot.borrow_mut() = Some(sum);
                     Ok(bytes)
                 }),
@@ -1058,6 +1060,9 @@ fn restore_files_as(
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
+    // Each file is opened never through a link or junction, even one swapped in after the
+    // backup was listed.
+    let inside = Inside::new(backup_root(folder));
     let mut tried: Vec<&Job> = Vec::new();
     let (mut copied, mut broken) = (0, Vec::new());
     // The storages files reached, so each is rescanned for the Gallery.
@@ -1120,12 +1125,18 @@ fn restore_files_as(
         // The direct way sends each file straight from the backup, opened if sealed and hashed
         // as it goes. What it did not take goes by `adb push`, through a plain copy where
         // adb.exe needs one; a file that cannot be opened is not sent and counts as failed.
-        let direct = send_direct(device, &batch, temp, check_after, &want);
+        let direct = send_direct(device, &inside, &batch, temp, check_after, &want);
         let (mut sending, mut sent_sums) = (direct.sent, direct.sums);
         if !direct.left.is_empty() {
             let into = scratch.as_mut().and_then(|s| s.batch().ok());
             let (mut sources, mut pushing) = (Vec::new(), Vec::new());
             for job in direct.left {
+                // adb.exe opens what it pushes by path, so the folders on its way are looked
+                // at again just before: one may have become a link since the backup was listed.
+                if !no_link_below(inside.root(), &job.local) {
+                    broken.push(job);
+                    continue;
+                }
                 let name = plain_path(&job.local);
                 let name = name.file_name().unwrap_or_default().to_string_lossy();
                 let local = &job.local;
