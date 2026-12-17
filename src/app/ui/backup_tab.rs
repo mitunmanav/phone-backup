@@ -63,6 +63,12 @@ const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
+/// The switch that lets the connected phone back itself up when plugged in.
+const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
+
+/// What the switch does, on hover.
+const AUTO_HOW: &str = "Once a day, while Phone Backup is open, with the choices on this page. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
+
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
     if file_transfer {
@@ -660,6 +666,10 @@ impl App {
         } else {
             24.0
         };
+        // The switch for a phone that backs itself up, and what became of the last plug-in.
+        let auto_folder = if busy { None } else { self.auto_folder() };
+        let auto_rows = f32::from(u8::from(auto_folder.is_some()))
+            + f32::from(u8::from(self.auto_said.is_some()));
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
             - ui.cursor().top()
@@ -668,7 +678,8 @@ impl App {
             - HIT
             - 3.0 * ui.spacing().item_spacing.y
             - low * 28.0
-            - limits_row;
+            - limits_row
+            - auto_rows * 24.0;
         let min = if width < 560.0 { 136.0 } else { 148.0 };
         let hero = (rest - block).clamp(min, 300.0);
         self.hero(ui, t, hero);
@@ -679,6 +690,9 @@ impl App {
         }
         if let Some(warning) = &room_warning {
             ui.add(egui::Label::new(RichText::new(warning).color(t.warning)).wrap());
+        }
+        if let Some(said) = &self.auto_said {
+            ui.add(egui::Label::new(muted(said)).wrap());
         }
 
         let phase = self.phase();
@@ -702,6 +716,17 @@ impl App {
             let limits = self.pick.limits();
             if !limits.is_empty() {
                 ui.add(egui::Label::new(txt(&limits, 12.0, 400.0, t.muted)).wrap());
+            }
+            if let Some(folder) = auto_folder {
+                let mut on = self.auto.contains_key(&folder);
+                let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
+                if switch.changed() {
+                    if on {
+                        self.auto.insert(folder, 0);
+                    } else {
+                        self.auto.remove(&folder);
+                    }
+                }
             }
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));
@@ -942,6 +967,21 @@ impl App {
         }
     }
 
+    /// The backup folder of the one USB-debugging phone, once read: only a phone backed up
+    /// here before can back itself up.
+    fn auto_folder(&self) -> Option<PathBuf> {
+        let (serial, _) = self.adb_phone()?;
+        if self.connected().0.len() != 1 {
+            return None;
+        }
+        match &self.held {
+            Some((s, d, Some(Ok(Some((root, _)))))) if *s == serial && *d == self.dest => {
+                Some(root.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// The first USB-debugging phone's serial and model.
     pub(crate) fn adb_phone(&self) -> Option<(String, String)> {
         self.phones.iter().flatten().find_map(|p| match p {
@@ -1016,7 +1056,7 @@ impl App {
             move || {
                 let phone = phone::AdbDevice::new(asked.as_str());
                 match backup::next_folder(&phone, &model, &at)? {
-                    Some(root) => estimate::held_files(&root).map(Some),
+                    Some(root) => estimate::held_files(&root).map(|held| Some((root, held))),
                     None => Ok(None),
                 }
             },
@@ -1055,7 +1095,7 @@ impl App {
         }
         let none = estimate::Held::new();
         let mut new = if files_on {
-            estimate::new_since(list, held.as_ref().unwrap_or(&none), &self.pick)
+            estimate::new_since(list, held.as_ref().map_or(&none, |(_, h)| h), &self.pick)
         } else {
             estimate::New::default()
         };
@@ -1588,7 +1628,7 @@ mod tests {
             for (rel, size) in files {
                 h.entry(rel.to_string()).or_default().insert(*size);
             }
-            h
+            (app.dest.join("Galaxy A14_R58M"), h)
         });
         app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
         app
@@ -1641,6 +1681,28 @@ mod tests {
                 .unwrap()
                 .contains("only 5.0 GB free after this backup")
         );
+    }
+
+    #[test]
+    fn only_a_phone_backed_up_here_before_offers_to_back_itself_up() {
+        let page = |app: &mut App| drawn_text(app, |app, ui, t| _ = app.backup_tab(ui, t));
+        let mut before = estimating(&[("DCIM/a.jpg", GB)], Some(&[]));
+        let mut never = estimating(&[("DCIM/a.jpg", GB)], None);
+
+        assert!(page(&mut before).contains(AUTO_SWITCH));
+        assert!(!page(&mut never).contains(AUTO_SWITCH));
+    }
+
+    #[test]
+    fn what_became_of_a_plug_in_shows_on_the_page() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], Some(&[]));
+        let said =
+            "Galaxy A14 already backed up by itself today. Press Back up now for another backup.";
+        app.auto_said = Some(said.into());
+
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+
+        assert!(text.contains(said), "{text}");
     }
 
     #[test]
