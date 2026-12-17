@@ -73,11 +73,13 @@ impl App {
     }
 
     /// Opens a page, reading the backup folder for the pages that list its backups. While a job
-    /// runs, only Help and Settings open (and lead back): the job's Stop is on its own page.
+    /// runs, only Help, Settings and its pages open (and lead back): the job's Stop is on its
+    /// own page.
     pub(crate) fn go(&mut self, tab: Tab) {
         if self.running() {
-            // Help and Settings are the only ways off the job's page, so it is the page left.
-            if !matches!(self.tab, Tab::Help | Tab::Settings) {
+            // Help, Settings and its pages are the only ways off the job's page, so it is the
+            // page left.
+            if !side_page(self.tab) {
                 self.job_page = self.tab;
             }
             if !open_while_running(self.tab, tab, self.job_page) {
@@ -539,25 +541,21 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-/// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help and
-/// Settings (read-only) open, and lead back to the job's page with its Stop.
 /// Help, Settings and the pages opened from Settings: they hold no result of their own.
 fn side_page(tab: Tab) -> bool {
     matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
 }
 
+/// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help,
+/// Settings (read-only) and its pages open, and lead back to the job's page with its Stop.
 fn open_while_running(from: Tab, to: Tab, job_page: Tab) -> bool {
-    to == from || matches!(to, Tab::Help | Tab::Settings) || to == job_page
+    to == from || side_page(to) || to == job_page
 }
 
 /// Whether the bar's item for `to` opens while a job runs, from page `from`; `job_page` is the
 /// job's page as last left for Help or Settings.
 fn nav_open(from: Tab, to: Tab, job_page: Tab) -> bool {
-    let job_page = if matches!(from, Tab::Help | Tab::Settings) {
-        job_page
-    } else {
-        from
-    };
+    let job_page = if side_page(from) { job_page } else { from };
     open_while_running(from, to, job_page)
 }
 
