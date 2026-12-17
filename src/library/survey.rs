@@ -14,6 +14,8 @@ pub(super) struct Survey {
     pub(super) encrypted: bool,
     /// Bytes once unpacked.
     pub(super) unpacked: u64,
+    /// Bytes of the biggest file once unpacked.
+    pub(super) largest: u64,
 }
 
 /// How much an archive's list of entries may hold before it is read in full.
@@ -122,7 +124,7 @@ fn survey_within<R: Read + io::Seek>(
     // Each name in lower case, and whether it is a folder: two folders may share a name, but
     // a file may share it with nothing.
     let (mut names, mut seen) = (Vec::new(), HashMap::<String, bool>::new());
-    let (mut with, mut without, mut unpacked) = (0, 0, 0u64);
+    let (mut with, mut without, mut unpacked, mut largest) = (0, 0, 0u64, 0u64);
     let mut twice = |key: String, folder: bool| match seen.insert(key, folder) {
         Some(before) => !(before && folder),
         None => false,
@@ -187,6 +189,7 @@ fn survey_within<R: Read + io::Seek>(
             without += 1;
         }
         unpacked = unpacked.saturating_add(f.size());
+        largest = largest.max(f.size());
         if twice(parts.join("/"), false) {
             return Err(format!(
                 "This archive holds {name} twice, so it was not opened."
@@ -203,6 +206,7 @@ fn survey_within<R: Read + io::Seek>(
         names,
         encrypted: with > 0,
         unpacked,
+        largest,
     })
 }
 

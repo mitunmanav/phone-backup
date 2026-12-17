@@ -472,12 +472,13 @@ pub fn open_archive(
     if survey.encrypted && pw.is_empty() {
         return Err("This archive has a password. Type it to open it.".into());
     }
+    let needed = room_needed(&survey);
     if let Some(free) = free_on(dest)
-        && free < survey.unpacked
+        && free < needed
     {
         return Err(format!(
             "This archive needs {} free, and the drive has {}. Free some space or choose another place.",
-            size(survey.unpacked),
+            size(needed),
             size(free)
         ));
     }
@@ -633,6 +634,23 @@ fn seal_again(
     }
     sealed?;
     Ok(Some((make_recovery(staging), marked)))
+}
+
+/// How many files are sealed at once ([`crate::job::par_map`]'s most threads), each beside its
+/// plain copy until it is whole.
+const SEALED_AT_ONCE: u64 = 4;
+
+/// Free room an unpack needs: its files, the room every job leaves Windows ([`disk::SPARE`]),
+/// and for an archive with a password, room to seal its biggest files again side by side.
+fn room_needed(survey: &Survey) -> u64 {
+    let again = match survey.encrypted {
+        true => SEALED_AT_ONCE.saturating_mul(crypt::sealed_len(survey.largest)),
+        false => 0,
+    };
+    survey
+        .unpacked
+        .saturating_add(disk::SPARE)
+        .saturating_add(again)
 }
 
 /// Removes unpacks that a crash or a power cut cut short in the backups folder `dest`: staging
@@ -1804,6 +1822,24 @@ mod tests {
             Some("key")
         );
         assert!(!said.contains("No recovery key"), "{said}");
+    }
+
+    #[test]
+    fn an_unpack_needs_room_for_its_files_the_spare_and_a_seal_again() {
+        let plain = Survey {
+            names: Vec::new(),
+            encrypted: false,
+            unpacked: 1_000,
+            largest: 600,
+        };
+        assert_eq!(room_needed(&plain), 1_000 + disk::SPARE);
+        // Sealed again on four threads at once, each beside its plain copy.
+        let sealed = Survey {
+            encrypted: true,
+            ..plain
+        };
+        let again = 4 * crypt::sealed_len(600);
+        assert_eq!(room_needed(&sealed), 1_000 + disk::SPARE + again);
     }
 
     #[test]
