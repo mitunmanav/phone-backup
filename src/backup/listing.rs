@@ -54,16 +54,32 @@ pub(super) fn listing_command(root: &str) -> String {
     )
 }
 
+/// What `listing_command` printed, split into the listing, which ends with the line of the exit
+/// code, and the names with a line break, each ending in NUL; None when it was cut short. The
+/// names end the output. File names may hold the marker's text, in the listing and among the
+/// names, so the marker taken is the first that starts a line right after the exit code's line
+/// and is followed by nothing but whole names.
+fn split_at_names(out: &str) -> Option<(&str, &str)> {
+    let body = out.trim_end_matches(['\r', '\n']).strip_suffix(NAMES_END)?;
+    body.match_indices(NAMES).find_map(|(at, _)| {
+        let listed = body.get(..at)?;
+        let last = listed.strip_suffix('\n')?.trim_end_matches('\r');
+        let last = last.rsplit_once('\n').map_or(last, |(_, l)| l);
+        last.strip_prefix(END)?.trim().parse::<i32>().ok()?;
+        let rest = body.get(at.saturating_add(NAMES.len())..)?;
+        let names = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))?;
+        let whole = names.is_empty()
+            || (names.ends_with('\0') && !names.starts_with('\0') && !names.contains("\0\0"));
+        whole.then_some((listed, names))
+    })
+}
+
 /// What `listing_command` printed, split into the listing and the names with a line break, the
 /// lines those names made taken out of the listing; None when it was cut short.
 fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
-    // The marker comes after the listing, whose file names may hold its text too.
-    let (listed, rest) = out.rsplit_once(NAMES)?;
-    let (names, _) = rest.rsplit_once(NAMES_END)?;
-    let names = names
-        .strip_prefix("\r\n")
-        .or_else(|| names.strip_prefix('\n'))
-        .unwrap_or(names);
+    let (listed, names) = split_at_names(out)?;
     let names: Vec<String> = names
         .split('\0')
         .filter(|n| !n.is_empty())
@@ -109,29 +125,28 @@ fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
 
 /// Reads what `listing_command` printed; None when it was cut short. "Permission denied" is
 /// how Android keeps apps' private folders shut and does not make a listing incomplete; any
-/// other folder refused does.
+/// other folder refused, any other line that is not a file, and any exit code but 0, or 1 with
+/// only such folders refused, does: a file missing from it is then never taken as gone.
 pub(super) fn parse_listing(out: &str) -> Option<Listing> {
     let (out, broken_names) = without_broken_names(out)?;
-    let (mut rows, mut code, mut denied, mut failed) = (Vec::new(), None, false, false);
-    for line in out.lines().map(|l| l.trim_end_matches('\r')) {
-        if let Some(rc) = line.strip_prefix(END) {
-            code = rc.trim().parse::<i32>().ok();
-        } else if let Some((size, mtime, path)) = parse_stat(line) {
+    let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let (last, files) = lines.split_last()?;
+    let code = last.strip_prefix(END)?.trim().parse::<i32>().ok()?;
+    let (mut rows, mut denied, mut failed) = (Vec::new(), false, false);
+    for line in files {
+        if let Some((size, mtime, path)) = parse_stat(line) {
             if !is_junk(path) {
                 rows.push((size, mtime, path.to_string()));
             }
-        } else if line.starts_with("find:") || line.starts_with("stat:") {
-            if app_folder_denied(line) {
-                denied = true;
-            } else {
-                failed = true;
-            }
+        } else if app_folder_denied(line) {
+            denied = true;
+        } else if !line.is_empty() {
+            failed = true;
         }
     }
-    let code = code?;
     Some(Listing {
         rows,
-        complete: !failed && (code == 0 || denied),
+        complete: !failed && (code == 0 || (code == 1 && denied)),
         broken_names: broken_names.into_iter().filter(|n| !is_junk(n)).collect(),
     })
 }
@@ -306,6 +321,43 @@ mod tests {
                 "{out}"
             );
         }
+    }
+
+    #[test]
+    fn a_listing_that_failed_is_not_complete_even_with_an_app_folder_denied() {
+        let denied = "find: '/sdcard/Android/data/com.x': Permission denied\n";
+        let cases = [
+            // `find` killed, or not found, after an app folder was refused.
+            format!("5 1700000000 /sdcard/a.jpg\n{denied}__pb_end=137\n"),
+            format!("5 1700000000 /sdcard/a.jpg\n{denied}__pb_end=127\n"),
+            format!("5 1700000000 /sdcard/a.jpg\n{denied}__pb_end=2\n"),
+            // An error line from another tool than find or stat.
+            format!("5 1700000000 /sdcard/a.jpg\n{denied}toybox: out of memory\n__pb_end=1\n"),
+            "5 1700000000 /sdcard/a.jpg\nsh: find: inaccessible or not found\n__pb_end=0\n"
+                .to_string(),
+        ];
+        for out in cases {
+            assert_eq!(
+                parse_listing(&printed(&out, "")).map(|l| l.complete),
+                Some(false),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_holding_the_names_marker_is_still_named() {
+        let name = "/sdcard/a\n__pb_names_start";
+        let out = printed(
+            &format!("5 1700000000 /sdcard/z.jpg\n7 1700000000 {name}\n__pb_end=0\n"),
+            &format!("{name}\0"),
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(list.rows, [(5, 1_700_000_000, "/sdcard/z.jpg".to_string())]);
+        assert_eq!(list.broken_names, [name]);
+        assert!(list.complete);
     }
 
     #[test]
