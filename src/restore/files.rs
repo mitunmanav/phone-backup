@@ -58,7 +58,7 @@ struct Scan {
 }
 
 /// The backup folder for `folder`: the `files` folder itself works as well as its parent.
-fn backup_root(folder: &Path) -> &Path {
+pub fn backup_root(folder: &Path) -> &Path {
     if folder.file_name().is_some_and(|n| n == "files") {
         folder.parent().unwrap_or(folder)
     } else {

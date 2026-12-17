@@ -467,6 +467,8 @@ pub(super) fn update<T>(
     root: &Path,
     change: impl FnOnce(&mut Lock, &Key) -> Result<T, String>,
 ) -> Result<T, String> {
+    // Never while another run uses the backup: it may be changing its files to match.
+    let _only_run = crate::disk::lock_backup(root)?;
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let mut lock = read_through(root, false)?.ok_or("This backup has no password.")?;
     // What the password protects is changed only by someone who can open the backup, even in
@@ -612,6 +614,7 @@ fn no_sealed_files(walk: &crate::disk::Walk) -> Result<(), String> {
 /// changed here: when it protects any, it is saved as a change not finished, so an app that
 /// closes before they are sealed offers to finish it and never takes them for protected.
 pub fn set_password(root: &Path, password: &str, scope: Scope) -> Result<(), String> {
+    let _only_run = crate::disk::lock_backup(root)?;
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if has_password(root) {
         return Err("This backup already has a password.".into());

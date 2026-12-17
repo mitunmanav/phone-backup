@@ -303,7 +303,8 @@ impl App {
                 check_after_restore,
                 ..Pick::default()
             };
-            let _only_run = match disk::lock_backup(&folder) {
+            // The backup folder itself, also when the `files` folder inside it was chosen.
+            let _only_run = match disk::lock_backup(restore::backup_root(&folder)) {
                 Ok(lock) => lock,
                 Err(e) => return End::Msg(Msg::Restored(Err(e))),
             };

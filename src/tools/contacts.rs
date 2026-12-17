@@ -9,6 +9,7 @@ use std::path::Path;
 /// Writes `data/contacts-merged.vcf` with contacts of the same name that share a phone number
 /// or email merged into one. `contacts.vcf` is left as it is, so deleting the merged file undoes it.
 pub fn merge_contacts(folder: &Path) -> Result<String, String> {
+    let _only_run = crate::disk::lock_backup(folder)?;
     let src = folder.join("data").join("contacts.vcf");
     let text = match store::read_file(&src) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -49,6 +50,7 @@ pub const MERGED: &str = "contacts-merged.vcf";
 
 /// Removes the merged contacts file, plain and sealed.
 pub fn unmerge_contacts(folder: &Path) -> Result<String, String> {
+    let _only_run = crate::disk::lock_backup(folder)?;
     let out = folder.join("data").join(MERGED);
     let mut removed = false;
     for at in [out.clone(), password::crypt::sealed_path(&out)] {

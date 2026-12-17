@@ -207,6 +207,13 @@ fn in_use(root: &Path, lock: &Path, h: &Holder) -> String {
     )
 }
 
+impl BackupLock {
+    /// The locked folder was renamed to `root`, and its lock went with it.
+    pub fn moved_to(&mut self, root: &Path) {
+        self.path = lock_path(root);
+    }
+}
+
 impl Drop for BackupLock {
     fn drop(&mut self) {
         // Only a lock that still names this run: one taken over as left behind is another's.

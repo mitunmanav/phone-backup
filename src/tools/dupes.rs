@@ -173,6 +173,7 @@ pub fn delete_copies(
     folder: &Path,
     paths: &[(PathBuf, u64, PathBuf)],
 ) -> Result<String, job::JobError> {
+    let _only_run = crate::disk::lock_backup(folder)?;
     if crate::password::locked(folder) {
         return Err(job::JobError::Locked);
     }

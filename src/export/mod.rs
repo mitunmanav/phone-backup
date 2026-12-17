@@ -64,6 +64,8 @@ const KINDS: [(&str, &[&str]); 4] = [
 /// Writes every export the backup has data for into `<root>/exports` and says what was made.
 /// Stops when the Stop button is pressed.
 pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, JobError> {
+    // Never while another run uses the backup: the export would read files it is changing.
+    let _only_run = crate::disk::lock_backup(root)?;
     export_until(root, report, &job::stopped)
 }
 

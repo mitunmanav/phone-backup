@@ -1359,11 +1359,14 @@ mod tests {
 
     /// The copies left half written anywhere in the backup.
     fn half_copies(dir: &Path) -> Vec<PathBuf> {
+        // The lock of the folder is no copy: a killed app leaves it, and the next run that
+        // locks the folder takes it over (`disk::lock_backup`).
+        let lock = crate::disk::staging_path(dir, "lock");
         let mut left = Vec::new();
         for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
             if e.file_type().unwrap().is_dir() {
                 left.extend(half_copies(&e.path()));
-            } else if is_staging(&e.file_name().to_string_lossy()) {
+            } else if is_staging(&e.file_name().to_string_lossy()) && e.path() != lock {
                 left.push(e.path());
             }
         }

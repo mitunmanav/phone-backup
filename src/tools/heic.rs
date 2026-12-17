@@ -30,6 +30,8 @@ const TOO_LARGE: &str = "too large";
 /// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
 /// the Tools page's Stop button is pressed.
 pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, JobError> {
+    // The JPGs go into the backup, which no other run may change meanwhile.
+    let _only_run = crate::disk::lock_backup(folder)?;
     heic_until(folder, say, &crate::job::stopped)
 }
 

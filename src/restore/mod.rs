@@ -15,8 +15,8 @@ mod transfer;
 
 pub use apps::{restore_apps, saved_apps};
 pub use files::{
-    FLAGS, Listing, SPACE_UNKNOWN, backup_files, backup_listing, changed_list_lines, flags,
-    no_files_saved, restore_files, restore_version, saved_files,
+    FLAGS, Listing, SPACE_UNKNOWN, backup_files, backup_listing, backup_root, changed_list_lines,
+    flags, no_files_saved, restore_files, restore_version, saved_files,
 };
 pub(crate) use files::{rescan, storage_of};
 #[cfg(feature = "fuzzing")]

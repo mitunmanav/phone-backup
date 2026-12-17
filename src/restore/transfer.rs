@@ -268,6 +268,8 @@ pub fn transfer_now(
 ) -> Result<(String, usize), String> {
     // A backup or a password change since the check moves or seals what it named, and a file
     // changed on this computer is not what it showed: what moves would no longer be that.
+    // The restore writes its report into the backup, which no other run may change meanwhile.
+    let _only_run = crate::disk::lock_backup(super::backup_root(folder))?;
     if !as_checked(folder, ran) {
         return Err(CHANGED.into());
     }

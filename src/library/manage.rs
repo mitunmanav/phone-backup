@@ -44,10 +44,13 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     if new.exists() && !itself {
         return Err("A folder with that name is already there.".into());
     }
+    // Never while another run uses the backup: it would go on writing under the old name.
+    let mut only_run = crate::disk::lock_backup(path)?;
     // A folder rename is all or nothing.
     crate::disk::rename_patiently(path, &new).map_err(|e| {
         format!("Windows could not rename it: {e}. Close any window showing files from it and try again.")
     })?;
+    only_run.moved_to(&new);
     Ok(new)
 }
 
