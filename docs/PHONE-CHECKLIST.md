@@ -559,3 +559,16 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 125. [manual] Plug in a phone that backs itself up while its battery is under 15% and not
      charging, and once while a Verify runs. Look for: no backup starts, and the Backup page
      says why and that Back up now still works.
+126. [manual] On a real phone with a WhatsApp test account, turn on end-to-end encrypted backup
+     with a 64-digit key and tap Back up in WhatsApp. Plug the phone in. Look for: the Backup
+     page names the chat backup with today's date and says it is end-to-end encrypted. Back up,
+     then open the WhatsApp tool on the Tools page, type the key and save. Look for: every chat
+     shows in index.html with its messages in order, pictures show, and a wrong key says so and
+     saves nothing.
+127. [manual] Restore or transfer that backup to a second phone that has never had WhatsApp,
+     then install WhatsApp and verify the same number. Look for: WhatsApp offers the local
+     backup, asks for the 64-digit key and brings the chats back; the restore's own message
+     said these steps.
+128. [manual] Do steps 126 and 127 once more with WhatsApp Business, and once with both apps on
+     the same phone. Look for: the Tools page lets you pick which app's chats to save, and each
+     app's pages go to their own folder.

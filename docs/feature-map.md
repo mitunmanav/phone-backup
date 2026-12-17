@@ -180,8 +180,8 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Samsung Health, Samsung Pass and other maker data | Maker app data | SS (Samsung only) | — |
 | Emails | Locally stored mail | SS (only with encryption on) | — |
 | WhatsApp media | Photos, videos, voice notes in WhatsApp folders | most file tools | ✓ (as files) |
-| WhatsApp chats | Chat database with history | MT, DF, IC, UD, WA | Idea (read with user's own key) |
-| WhatsApp Business | Same for the Business app | MT, DF, IC | — |
+| WhatsApp chats | Chat database with history | MT, DF, IC, UD, WA | ✓ (WhatsApp's own chat backup, read with the user's own key) |
+| WhatsApp Business | Same for the Business app | MT, DF, IC | ✓ |
 | LINE, Viber, Kik, WeChat | Other chat apps | MT (mostly iPhone), DF | — |
 | Signal, Telegram | Chat apps with their own backups | none (they rely on in-app backup) | — |
 | Phone and system info | Model, Android version, storage, security patch | DF, SY, AIR | ✓ (phone report) |
@@ -301,7 +301,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Resume a restore after a break | Continue where it stopped | none found | Planned (for personal data) |
 | Count of what arrived | "1,203 messages restored" | PB (files), SS | ~ |
 | Restore during phone setup | From the setup screen | G1, SC, SS | — |
-| Restore WhatsApp | Put chats back | MT, DF, IC, WA | Planned (Android to Android, guided) |
+| Restore WhatsApp | Put chats back | MT, DF, IC, WA | ✓ (Android to Android: the chat backup goes back, then WhatsApp's own Restore) |
 | Restore from another app's backup | iTunes, iCloud, Google contacts, Smart Switch | MT, AD, SY | Idea |
 | Verify before restore | Check files are intact first | PB (Verify on Restore page) | ✓ |
 
@@ -337,13 +337,13 @@ About 35 apps in nine groups. Codes are used in the catalog.
 
 | Feature | What it means | Who has it | PB |
 |---|---|---|---|
-| Back up WhatsApp chats to PC | Database and media | MT, DF, IC | ~ (media folders only) |
-| Read WhatsApp chats on the PC | View conversations | MT, DF, IC, UD | Idea (with the user's own key) |
-| Export WhatsApp chats to HTML or PDF | Printable copy | DF, MT, IC | — |
-| Restore WhatsApp to a phone | Put chats back | MT, DF, IC, WA | Planned (guided, Android only) |
-| Move WhatsApp Android to Android | Same platform | WA (QR transfer, Drive, local), MT, DF | Planned |
+| Back up WhatsApp chats to PC | Database and media | MT, DF, IC | ✓ (WhatsApp's own local backup and media, as files) |
+| Read WhatsApp chats on the PC | View conversations | MT, DF, IC, UD | ✓ (end-to-end encrypted backups, with the user's 64-digit key) |
+| Export WhatsApp chats to HTML or PDF | Printable copy | DF, MT, IC | ✓ (web pages; print one to PDF) |
+| Restore WhatsApp to a phone | Put chats back | MT, DF, IC, WA | ✓ (guided, Android only) |
+| Move WhatsApp Android to Android | Same platform | WA (QR transfer, Drive, local), MT, DF | ✓ (guided) |
 | Move WhatsApp across platforms | Android and iPhone | WA, MT, DF, IC | Out of scope |
-| WhatsApp Business | Same features | MT, DF, IC | — |
+| WhatsApp Business | Same features | MT, DF, IC | ✓ |
 | Extract a WhatsApp Google Drive backup | Download and read it | UD, DF | — |
 | LINE, Viber, Kik, WeChat backup | Other chat apps | MT (mostly iPhone), DF | — |
 
