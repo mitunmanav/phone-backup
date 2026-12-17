@@ -188,7 +188,7 @@ type Measured = (Vec<(String, u64)>, u64);
 type TopFolders = Result<Vec<String>, String>;
 /// The files a phone's backup folder holds (None before its first backup there), or why they
 /// could not be read.
-type HeldReading = Result<Option<estimate::Held>, String>;
+type HeldReading = Result<Option<(PathBuf, estimate::Held)>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -466,8 +466,8 @@ struct App {
     drive_size: Option<(PathBuf, u64)>,
     /// The files the connected phone's backup folder holds, for the estimate of what the next
     /// backup copies: the phone's serial, the backup folder setting it was read for, and None
-    /// while it is read, then the files (None before the phone's first backup there) or why
-    /// they could not be read.
+    /// while it is read, then the backup folder and its files (None before the phone's first
+    /// backup there) or why they could not be read.
     held: Option<(String, PathBuf, Option<HeldReading>)>,
     /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
     speeds: BTreeMap<String, u64>,
