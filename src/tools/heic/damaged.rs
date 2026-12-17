@@ -378,3 +378,20 @@ fn more_tiles_than_the_picture_has_room_for_are_refused() {
     refused_for_its_tiles(&pps_tiled((1 << 32) - 1, 1, &[], &[]));
     refused_for_its_tiles(&pps_tiled(1, (1 << 32) - 1, &[], &[]));
 }
+
+#[test]
+fn more_item_pieces_than_the_location_box_can_hold_are_refused() {
+    // Pieces with no offset or length take no bytes, so a short box could list
+    // 65,535 of them for each of thousands of items.
+    let mut item = vec![0, 0x40, 0, 1];
+    item.extend([0, 1, 0, 0]);
+    item.extend(DATA_AT.to_be_bytes());
+    item.extend(u16::MAX.to_be_bytes());
+    let mut photo = Photo::two_colors();
+    photo.iloc = Some(full(b"iloc", 0, &item));
+    let bytes = photo.bytes();
+
+    let e = decoder(&bytes).decode_headers().unwrap_err();
+
+    assert!(format!("{e:?}").contains("extents"), "{e:?}");
+}

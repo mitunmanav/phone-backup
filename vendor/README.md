@@ -44,3 +44,9 @@ reaching past the picture made the decoder panic. More tiles than the picture ha
 sizes that leave no room for the last tile, are now an error. `src/tools/heic/damaged.rs`
 (`more_tiles_than_the_picture_has_room_for_are_refused`,
 `tiles_wider_or_taller_than_the_picture_are_refused`) checks it.
+
+Changed: `src/headers.rs`, item locations (`iloc`). An item's extent count was not checked
+against the bytes left in the box, and extents whose fields take no bytes let a short box list
+65,535 for each of thousands of items, asking for tens of gigabytes. An item listing more
+extents than its box can hold is now an error. `src/tools/heic/damaged.rs`
+(`more_item_pieces_than_the_location_box_can_hold_are_refused`) checks it.

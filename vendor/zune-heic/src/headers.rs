@@ -435,6 +435,18 @@ pub fn decode_iloc<R: ZByteReaderTrait>(
 
         bytes_left = subtract_value(bytes_left, base_offset_size.saturating_add(4) as usize)?;
 
+        // Extents whose fields take no bytes would let a short box list
+        // 65,535 of them for each item, asking for gigabytes; one such
+        // extent (the whole file) is all that makes sense.
+        let extent_size = usize::from(offset_size) + usize::from(length_size)
+            + if version >= 1 { usize::from(index_size) } else { 0 };
+        let room = if extent_size == 0 { 1 } else { bytes_left / extent_size };
+        if usize::from(extent_count) > room {
+            return Err(HeicErrors::Generic {
+                msg: format!("ILOC item {item_id} lists {extent_count} extents but has room for {room}"),
+            });
+        }
+
         let mut extents = Vec::with_capacity(extent_count as usize);
 
         for _ in 0..extent_count {
