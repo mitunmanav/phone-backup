@@ -335,3 +335,46 @@ fn an_alpha_image_too_large_before_cropping_is_left_out() {
     assert!(d.decode().is_ok());
     assert_eq!(d.colorspace().map(|c| c.num_components()), Some(3));
 }
+
+/// The PPS with tiles: `cols` by `rows`, of the given widths and heights in CTBs (all but the
+/// last of each), or spread evenly when none are given.
+fn pps_tiled(cols: u64, rows: u64, widths: &[u64], heights: &[u64]) -> Vec<u8> {
+    let mut bits = rbsp_bits(&pps());
+    // Tiles on; after it, the wavefront flag at 23.
+    bits[22] = true;
+    let even = widths.is_empty() && heights.is_empty();
+    let mut tiles = [ue(cols - 1), ue(rows - 1), vec![even]].concat();
+    for n in widths.iter().chain(heights) {
+        tiles.extend(ue(n - 1));
+    }
+    tiles.push(true);
+    bits.splice(24..24, tiles);
+    nal_of(&pps(), &bits)
+}
+
+/// [`Photo::two_colors`] with the PPS `pps`.
+fn with_pps(pps: &[u8]) -> Vec<u8> {
+    let mut photo = Photo::two_colors();
+    photo.properties[0] = hvcc(&vps(), &sps(), pps);
+    photo.bytes()
+}
+
+/// Decodes the photo with `pps` and checks it fails on its tiles.
+fn refused_for_its_tiles(pps: &[u8]) {
+    let bytes = with_pps(pps);
+    let e = decoder(&bytes).decode().unwrap_err();
+
+    assert!(format!("{e:?}").contains("tile"), "{e:?}");
+}
+
+#[test]
+fn tiles_wider_or_taller_than_the_picture_are_refused() {
+    refused_for_its_tiles(&pps_tiled(2, 1, &[1000], &[]));
+    refused_for_its_tiles(&pps_tiled(1, 2, &[], &[1000]));
+}
+
+#[test]
+fn more_tiles_than_the_picture_has_room_for_are_refused() {
+    refused_for_its_tiles(&pps_tiled((1 << 32) - 1, 1, &[], &[]));
+    refused_for_its_tiles(&pps_tiled(1, (1 << 32) - 1, &[], &[]));
+}

@@ -37,3 +37,10 @@ size before cropping is what is given memory, so a damaged photo with a huge alp
 the app. An alpha image over the colour image's size limits is now left out, as one that cannot
 be read already was. `src/tools/heic/damaged.rs`
 (`an_alpha_image_too_large_before_cropping_is_left_out`) checks it.
+
+Changed: `src/hevc_decoder/nal_unit_parsers/pps.rs`, the tiles. Their count came from the file
+unchecked, so a damaged photo could ask for gigabytes for billions of tiles, and tile sizes
+reaching past the picture made the decoder panic. More tiles than the picture has CTBs, or tile
+sizes that leave no room for the last tile, are now an error. `src/tools/heic/damaged.rs`
+(`more_tiles_than_the_picture_has_room_for_are_refused`,
+`tiles_wider_or_taller_than_the_picture_are_refused`) checks it.

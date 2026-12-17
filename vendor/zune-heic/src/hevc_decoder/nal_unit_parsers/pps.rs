@@ -114,6 +114,18 @@ pub fn decode_pps(nal: &NalUnit, sps: &[Option<Sps>]) -> Result<Pps, NalError> {
         pps.num_tile_rows = r.read_ue()? + 1;
         pps.uniform_spacing_flag = r.read_flag()?;
 
+        // 7.4.3.3.1: at most one tile per CTB, and the tiles given a size
+        // leave room for the last one. A damaged count could otherwise ask
+        // for far more memory than the picture needs, and a damaged size
+        // reach past the picture.
+        let (ctb_cols, ctb_rows) = (sps.pic_width_in_ctbs_y, sps.pic_height_in_ctbs_y);
+        if pps.num_tile_columns > ctb_cols || pps.num_tile_rows > ctb_rows {
+            return Err(NalError::Generic(format!(
+                "{} by {} tiles in a picture of {ctb_cols} by {ctb_rows} CTBs",
+                pps.num_tile_columns, pps.num_tile_rows
+            )));
+        }
+
         if !pps.uniform_spacing_flag {
             pps.column_width.reserve(pps.num_tile_columns as _);
             pps.row_height.reserve(pps.num_tile_rows as _);
@@ -123,6 +135,11 @@ pub fn decode_pps(nal: &NalUnit, sps: &[Option<Sps>]) -> Result<Pps, NalError> {
             }
             for _ in 0..(pps.num_tile_rows - 1) {
                 pps.row_height.push(r.read_ue()? + 1);
+            }
+            if pps.column_width.iter().sum::<u64>() >= ctb_cols || pps.row_height.iter().sum::<u64>() >= ctb_rows {
+                return Err(NalError::Generic(format!(
+                    "tile sizes reach past a picture of {ctb_cols} by {ctb_rows} CTBs"
+                )));
             }
         }
         pps.loop_filter_across_tiles_enabled_flag = r.read_flag()?;
