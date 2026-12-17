@@ -200,7 +200,7 @@ fn delete_copies_with(
         match delete_one(inside.as_deref(), path, keep, between) {
             Deleted::Gone => {
                 gone += 1;
-                bytes += n;
+                bytes = u64::saturating_add(bytes, *n);
             }
             Deleted::Differs => differ += 1,
             Deleted::SetAside(at) => aside.push(at),

@@ -90,7 +90,8 @@ pub(super) fn time_left_guess(
 ) -> Option<String> {
     file_fraction?;
     let bytes = tiles.and_then(|(done, total)| {
-        let (done, total): (u64, u64) = (done.iter().sum(), total.iter().sum());
+        let sum = |t: &[u64]| t.iter().copied().sum::<phone_backup::disk::Bytes>().0;
+        let (done, total) = (sum(&done[..]), sum(&total[..]));
         (total > 0).then(|| done as f32 / total as f32)
     });
     bytes

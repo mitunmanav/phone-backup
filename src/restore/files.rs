@@ -986,7 +986,7 @@ fn restore_files_as(
         .partition(|j| on_phone.contains(&j.remote.to_lowercase()));
 
     let to_copy = jobs.len();
-    let needed: u64 = jobs.iter().map(|j| j.size).sum();
+    let needed = jobs.iter().map(|j| j.size).sum::<crate::disk::Bytes>().0;
     // Each storage (the phone, an SD card) has its own free space.
     let mut unknown = Vec::new();
     for root in &roots {
@@ -994,7 +994,8 @@ fn restore_files_as(
             .iter()
             .filter(|j| storage_of(&j.remote) == *root)
             .map(|j| j.size)
-            .sum();
+            .sum::<crate::disk::Bytes>()
+            .0;
         if here == 0 {
             continue;
         }

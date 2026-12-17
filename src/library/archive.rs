@@ -223,7 +223,7 @@ pub fn save_archive(
     let mut sums = String::new();
     // What each file holds, by its name in the archive, for the marker's check.
     let mut contents = BTreeMap::new();
-    let (mut total, mut changed) = (0, 0);
+    let (mut total, mut changed) = (0u64, 0);
     for (n, f) in list.iter().enumerate() {
         if stop() {
             return Err(STOPPED_SAVE.into());
@@ -268,7 +268,7 @@ pub fn save_archive(
             };
             sums += &format!("{kept}  {name}\n");
         }
-        total += size;
+        total = total.saturating_add(size);
     }
     let mut opts = zip::write::SimpleFileOptions::default();
     if let Some(pw) = password {

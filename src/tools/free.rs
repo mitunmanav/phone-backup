@@ -301,7 +301,11 @@ pub fn delete_from_phone(
         .map(|&i| restore::storage_of(&safe[i].0))
         .collect();
     let rescanned = restore::rescan(phone, &storages);
-    let bytes: u64 = gone.iter().map(|&i| safe[i].1).sum();
+    let bytes = gone
+        .iter()
+        .map(|&i| safe[i].1)
+        .sum::<crate::disk::Bytes>()
+        .0;
     let mut msg = format!(
         "Deleted {} from the phone, freeing {}.",
         files(gone.len()),

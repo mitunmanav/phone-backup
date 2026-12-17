@@ -15,7 +15,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, fits, free_on, lock_backup, safe_name, stale_staging_note, write_whole,
+    BackupRel, BackupRoot, Bytes, fits, free_on, lock_backup, safe_name, stale_staging_note,
+    write_whole,
 };
 use crate::export::mms_tables;
 use crate::job::{JobError, Msg, par_map, stopped};
@@ -183,7 +184,17 @@ pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
         )?);
     }
     let apps = parse_apps(&ask(APPS)).ok_or(NOT_MEASURED)?;
-    Ok((files, apps.0.iter().map(|a| a.0).sum()))
+    Ok((files, apps_size(&apps.0)))
+}
+
+/// The size of all the app installers `apks`.
+fn apps_size(apks: &[Apk]) -> u64 {
+    apks.iter().map(|a| a.0).sum::<Bytes>().0
+}
+
+/// The size of the files `jobs` copy.
+fn jobs_size(jobs: &[Job]) -> u64 {
+    jobs.iter().map(|j| j.size).sum::<Bytes>().0
 }
 
 /// The files of one storage's listing, as (path inside it, size). A listing the phone did not
@@ -519,7 +530,7 @@ pub fn adb_backup_run(
         HashSet::new()
     };
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
-    let needed: u64 = jobs.iter().map(|j| j.size).sum();
+    let needed = jobs_size(&jobs);
     // The drive the backup folder is on, which may be another one than `dest`'s when the
     // folder is a link to it.
     if let Some(free) = free_on(&root)
@@ -1748,6 +1759,23 @@ mod tests {
             parse_apps("__pb_end=0\n"),
             Some((Vec::new(), BTreeSet::new()))
         );
+    }
+
+    #[test]
+    fn sizes_near_the_largest_number_add_up_without_a_crash() {
+        let huge = u64::MAX - 1;
+        let out = format!(
+            "{huge} 1700000000 com.x /data/app/x/base.apk\n{huge} 1700000000 com.x /data/app/x/split.apk\n__pb_end=0\n"
+        );
+        let (apks, _) = parse_apps(&out).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = vec![job(dir.path(), "/sdcard/a", "files/a", 0); 2];
+        for j in &mut jobs {
+            j.size = huge;
+        }
+
+        assert_eq!(apps_size(&apks), u64::MAX);
+        assert_eq!(jobs_size(&jobs), u64::MAX);
     }
 
     /// Runs `APPS` on this computer's shell, with a stand-in for the phone's `pm` that names an

@@ -902,14 +902,24 @@ impl App {
                 format!("Delete {} from the backup?", files(list.len())),
                 format!(
                     "This frees {} on this computer. One copy of each file stays in the backup. While the phone still has these files, the next backup copies them again.",
-                    size(list.iter().map(|(_, n, _)| n).sum())
+                    size(
+                        list.iter()
+                            .map(|(_, n, _)| *n)
+                            .sum::<phone_backup::disk::Bytes>()
+                            .0
+                    )
                 ),
                 format!("Delete {}", files(list.len())),
             ),
             Confirm::Phone(_, _, list, left) => {
                 let mut body = format!(
                     "This frees {} on the phone. Their copies in the backup are exactly the same and stay on this computer. Deleted files cannot be brought back on the phone except by restoring them.",
-                    size(list.iter().map(|(_, n, _, _)| n).sum())
+                    size(
+                        list.iter()
+                            .map(|(_, n, _, _)| *n)
+                            .sum::<phone_backup::disk::Bytes>()
+                            .0
+                    )
                 );
                 if *left > 0 {
                     body += &format!(
