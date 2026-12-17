@@ -2,7 +2,7 @@
 //! opened sealed files, and files whose path is too long for it. App installers always go this
 //! way; restored files only when the direct way (`Device::send`, which sends them as they are
 //! read) is missing or fails. Each is deleted when dropped; folders left by a crash or a killed
-//! app are deleted by a later restore once they are a day old.
+//! app are deleted by a later restore once that app is gone, or once they are a day old.
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
@@ -39,15 +39,16 @@ impl Scratch {
         Self::new_in(&std::env::temp_dir())
     }
 
+    /// The folder's name holds this app's process number, so a later sweep knows when its
+    /// owner is gone, and a random part, so no other program can guess it and make it first.
     fn new_in(temp: &Path) -> std::io::Result<Self> {
         sweep(temp, SystemTime::now());
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let name = format!("{PREFIX}{}-{stamp}", std::process::id());
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("{PREFIX}{}-{random}", std::process::id());
         let dir = temp.at(&BackupRel::new(&name).ok_or(std::io::ErrorKind::InvalidInput)?);
-        fs::create_dir_all(&dir)?;
+        make_new_folder(&dir)?;
         Ok(Self { dir, next: 0 })
     }
 
@@ -124,16 +125,36 @@ impl Drop for Scratch {
     }
 }
 
-/// Removes scratch folders in `temp` not changed for a day before `now`. Runs before each
-/// restore and at app start, so plain copies a crash left never wait for the next restore.
+/// Makes the folder `dir`, which must not be there yet: one already there may be another
+/// program's. On Unix only its owner may open it.
+fn make_new_folder(dir: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Removes scratch folders in `temp` whose app is no longer running, and any not changed for a
+/// day before `now`. Runs before each restore and at app start, so plain copies a crash left
+/// never wait for the next restore.
 pub fn sweep(temp: &Path, now: SystemTime) {
+    let me = std::process::id();
     for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STALE));
-        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
-        if ours && old && entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let owner_gone = rest
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid != me && !crate::disk::process_alive(pid));
+        if (owner_gone || old) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -174,9 +195,48 @@ mod tests {
     #[test]
     fn a_folder_in_use_today_is_kept() {
         let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join("phone-backup-push-1-1")).unwrap();
+        let name = format!("phone-backup-push-{}-1", std::process::id());
+        fs::create_dir(temp.path().join(&name)).unwrap();
         sweep(temp.path(), SystemTime::now());
-        assert_eq!(names(temp.path()), ["phone-backup-push-1-1"]);
+        assert_eq!(names(temp.path()), [name]);
+    }
+
+    #[test]
+    fn a_folder_of_a_process_no_longer_running_is_swept_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        // No process has this number: Windows numbers them in fours, and Linux's stop far lower.
+        let gone = format!("phone-backup-push-{}-1", u32::MAX - 2);
+        fs::create_dir(temp.path().join(gone)).unwrap();
+        sweep(temp.path(), SystemTime::now());
+        assert_eq!(names(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_scratch_folder_is_new_and_hard_to_guess() {
+        let temp = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Scratch::new_in(temp.path()).unwrap(),
+            Scratch::new_in(temp.path()).unwrap(),
+        );
+        assert_ne!(a.dir, b.dir);
+        let name = a.dir.file_name().unwrap().to_string_lossy().into_owned();
+        let random = name.rsplit('-').next().unwrap();
+        assert!(
+            random.len() >= 32 && random.chars().all(|c| c.is_ascii_hexdigit()),
+            "{name}"
+        );
+        // A folder already there under a name is never taken over.
+        assert!(make_new_folder(&a.dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_folder_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let s = Scratch::new_in(temp.path()).unwrap();
+        let mode = fs::metadata(&s.dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
