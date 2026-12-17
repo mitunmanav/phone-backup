@@ -817,10 +817,13 @@ where
                 // conversions built so far, shared by all tiles (usually just one)
                 let conversions: Lock<Vec<(ColourInfo, Conversion)>> = Lock::new(Vec::new());
                 let row_threads = Self::row_threads(layout);
+                // A picture (or tile) is no larger than the whole image, padded
+                // to its coding blocks of at most 64 pixels.
+                let max_size = (w.saturating_add(64), h.saturating_add(64));
 
                 self.for_each_picture(layout, |sample: HevcSample| -> Result<(), HeicErrors> {
                     let (frame, tile_w, tile_h, colour) =
-                        Self::decode_picture(&sample, row_threads, &item_nclx)?;
+                        Self::decode_picture(&sample, row_threads, max_size, &item_nclx)?;
                     let conv = conversions.with(|built| {
                         if let Some((_, conv)) = built.iter().find(|(info, _)| *info == colour) {
                             return conv.clone();
@@ -958,9 +961,9 @@ where
 
     /// Decode one coded picture in software. Returns it with its size and
     /// its colour description (like libheif: the item's nclx box, else the
-    /// HEVC VUI).
+    /// HEVC VUI). Its parameter sets may give a picture of at most `max_size`.
     fn decode_picture(
-        sample: &HevcSample, row_threads: usize, item_nclx: &BTreeMap<u32, ColourInfo>,
+        sample: &HevcSample, row_threads: usize, max_size: (usize, usize), item_nclx: &BTreeMap<u32, ColourInfo>,
     ) -> Result<(crate::hevc_decoder::RawFrame, usize, usize, ColourInfo), HeicErrors> {
         fn parameter_set<'a>(set: Option<&'a [u8]>, name: &str) -> Result<&'a [u8], HeicErrors> {
             set.ok_or(HeicErrors::Generic { msg: format!("{name} not found") })
@@ -968,6 +971,7 @@ where
 
         let mut decoder: HevcDecoder = HevcDecoder::new();
         decoder.set_max_threads(row_threads);
+        decoder.set_max_size(max_size.0, max_size.1);
         decoder.parse_extradata(parameter_set(sample.vps.as_deref(), "vps")?, NalFraming::RawBytes)?;
         decoder.parse_extradata(parameter_set(sample.sps.as_deref(), "sps")?, NalFraming::RawBytes)?;
         decoder.parse_extradata(parameter_set(sample.pps.as_deref(), "pps")?, NalFraming::RawBytes)?;

@@ -41,7 +41,10 @@ pub struct HevcDecoder {
     pub(crate) neighbor_tracker: Option<BlockMap>,
     pub(crate) dependent_slice_contexts: Option<[u8; NUM_CABAC_CONTEXTS]>,
     /// Maximum number of threads used to decode CTU rows in parallel (WPP)
-    pub(crate) max_threads: usize
+    pub(crate) max_threads: usize,
+    /// The largest picture, width and height, a sequence parameter set may
+    /// give; see [`set_max_size`](Self::set_max_size).
+    max_size: (usize, usize)
 }
 
 impl Default for HevcDecoder {
@@ -63,7 +66,8 @@ impl HevcDecoder {
             sps_id:                   0,
             neighbor_tracker:         None,
             dependent_slice_contexts: None,
-            max_threads:              1
+            max_threads:              1,
+            max_size:                 (usize::MAX, usize::MAX)
         }
     }
 
@@ -71,6 +75,29 @@ impl HevcDecoder {
     /// picture in parallel. Only streams coded with wavefront parallel
     /// processing (`entropy_coding_sync_enabled_flag`) can use more than one.
     /// Defaults to 1.
+    /// Refuse a sequence parameter set giving a picture wider than `width` or
+    /// taller than `height`: its frame is given memory before any picture
+    /// data is read, so a damaged size could otherwise ask for gigabytes.
+    pub fn set_max_size(&mut self, width: usize, height: usize) {
+        self.max_size = (width, height);
+    }
+
+    /// Keep `sps`, if its picture is within [`set_max_size`](Self::set_max_size).
+    fn store_sps(&mut self, sps: Sps) -> Result<usize, NalError> {
+        let (w, h) = (sps.pic_width_in_luma_samples as usize, sps.pic_height_in_luma_samples as usize);
+        if w > self.max_size.0 || h > self.max_size.1 {
+            return Err(NalError::Generic(format!(
+                "SPS picture of {w}x{h} is larger than the image, at most {}x{}",
+                self.max_size.0, self.max_size.1
+            )));
+        }
+        let sps_id = sps.sps_id as usize;
+        self.width = w;
+        self.height = h;
+        self.sps_storage[sps_id] = Some(sps);
+        Ok(sps_id)
+    }
+
     pub fn set_max_threads(&mut self, threads: usize) {
         self.max_threads = threads.max(1);
     }
@@ -119,12 +146,7 @@ impl HevcDecoder {
                     self.vps_storage[vps_id] = Some(vps);
                 }
                 NalUnitType::SpsNut => {
-                    let sps = decode_sps(&nal)?;
-                    let sps_id = sps.sps_id as usize;
-                    self.width = sps.pic_width_in_luma_samples as usize;
-                    self.height = sps.pic_height_in_luma_samples as usize;
-                    self.sps_id = sps_id;
-                    self.sps_storage[sps_id] = Some(sps);
+                    self.sps_id = self.store_sps(decode_sps(&nal)?)?;
                 }
                 NalUnitType::PpsNut => {
                     let pps = decode_pps(&nal, &self.sps_storage)?;
@@ -189,11 +211,7 @@ impl HevcDecoder {
                     self.vps_storage[vps_id] = Some(vps);
                 }
                 NalUnitType::SpsNut => {
-                    let sps = decode_sps(&nal)?;
-                    let sps_id = sps.sps_id as usize;
-                    self.width = sps.pic_width_in_luma_samples as usize;
-                    self.height = sps.pic_height_in_luma_samples as usize;
-                    self.sps_storage[sps_id] = Some(sps);
+                    self.store_sps(decode_sps(&nal)?)?;
                 }
                 NalUnitType::PpsNut => {
                     let pps = decode_pps(&nal, &self.sps_storage)?;

@@ -50,3 +50,9 @@ against the bytes left in the box, and extents whose fields take no bytes let a 
 65,535 for each of thousands of items, asking for tens of gigabytes. An item listing more
 extents than its box can hold is now an error. `src/tools/heic/damaged.rs`
 (`more_item_pieces_than_the_location_box_can_hold_are_refused`) checks it.
+
+Changed: `src/hevc_decoder.rs` and `src/decoder.rs`, the picture size in the HEVC data. Only the
+photo's own size was checked; the size in each picture's parameter set (SPS) was given memory
+unchecked, up to 65,536 by 65,536 for each tile. A picture larger than the whole image, plus 64
+pixels of padding, is now an error. `src/tools/heic/damaged.rs`
+(`a_picture_larger_inside_its_hevc_data_than_the_photo_says_is_refused`) checks it.

@@ -395,3 +395,14 @@ fn more_item_pieces_than_the_location_box_can_hold_are_refused() {
 
     assert!(format!("{e:?}").contains("extents"), "{e:?}");
 }
+
+#[test]
+fn a_picture_larger_inside_its_hevc_data_than_the_photo_says_is_refused() {
+    let mut photo = Photo::two_colors();
+    photo.properties[0] = hvcc(&vps(), &sps_sized(4096, 4096), &pps());
+    let bytes = photo.bytes();
+
+    let e = decoder(&bytes).decode().unwrap_err();
+
+    assert!(format!("{e:?}").contains("larger than the image"), "{e:?}");
+}
