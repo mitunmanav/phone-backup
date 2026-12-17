@@ -14,6 +14,7 @@ mod staging;
 mod walk;
 
 pub use bytes::Bytes;
+pub(crate) use lock::computer_name;
 pub use lock::{BackupLock, lock_backup};
 pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
 #[cfg(test)]

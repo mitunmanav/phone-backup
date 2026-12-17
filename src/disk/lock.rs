@@ -67,7 +67,7 @@ impl Holder {
 }
 
 /// The name of this computer, as Windows gives it; "" when it does not say.
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))

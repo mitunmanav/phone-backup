@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 /// Says what the archive was made from, so opening it can protect the backup again.
@@ -657,36 +657,74 @@ fn room_needed(survey: &Survey) -> u64 {
 /// folders whose run has ended. Their files may be plain copies of protected ones, so they go
 /// at the app's start, not only before the next unpack.
 pub fn remove_stale_unpacks(dest: &Path) {
-    let me = std::process::id();
+    remove_stale_unpacks_at(dest, SystemTime::now());
+}
+
+/// After this long untouched, an unpack folder counts as left by a run that ended, on any
+/// computer: one on a shared drive may belong to another computer, whose process numbers mean
+/// nothing here.
+const UNPACK_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// [`remove_stale_unpacks`] as at `now`. An unpack of this computer goes once its process has
+/// ended; any unpack goes once it was untouched for [`UNPACK_KEPT`].
+fn remove_stale_unpacks_at(dest: &Path, now: SystemTime) {
+    let (me, here) = (std::process::id(), this_computer());
     for entry in fs::read_dir(dest).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ended = is_staging(&name)
-            && unpacked_by(&name).is_some_and(|pid| pid != me && !process_alive(pid))
-            && entry.file_type().is_ok_and(|t| t.is_dir());
-        if ended {
+        let Some((pid, computer)) = is_staging(&name).then(|| unpack_owner(&name)).flatten() else {
+            continue;
+        };
+        let mine = computer.is_some_and(|c| c.eq_ignore_ascii_case(&here));
+        let ended_here = mine && pid != me && !process_alive(pid);
+        let untouched = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > UNPACK_KEPT));
+        if (ended_here || untouched) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// The process that reserved an unpack folder, from its name.
-fn unpacked_by(name: &str) -> Option<u32> {
-    name.strip_prefix(STAGING_PREFIX)?
-        .split_once(UNPACKING)?
-        .0
-        .parse()
-        .ok()
+/// The process and computer that reserved an unpack folder, from its name. An older app's
+/// folder names no computer.
+fn unpack_owner(name: &str) -> Option<(u32, Option<String>)> {
+    let (pid, rest) = name.strip_prefix(STAGING_PREFIX)?.split_once(UNPACKING)?;
+    let computer = rest
+        .split_once(ON)
+        .and_then(|(_, c)| c.split('.').next())
+        .map(str::to_string);
+    Some((pid.parse().ok()?, computer))
 }
 
 /// Marks a staging folder that holds an archive being unpacked.
 const UNPACKING: &str = "-open-";
+
+/// Comes before the computer's name in an unpack folder's name.
+const ON: &str = "-on-";
+
+/// This computer's name as it can be part of a folder name: its letters and digits.
+fn this_computer() -> String {
+    disk::computer_name()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// The name of the unpack folder of process `pid` on this computer, with `id` to tell it apart.
+fn unpack_name(pid: u32, id: &str) -> String {
+    let label = format!("{pid}{UNPACKING}{id}{ON}{}", this_computer());
+    disk::staging_path(Path::new(""), &label)
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// Reserves a new, empty staging folder in `dest` for an unpack.
 fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dest)?;
     for _ in 0..16 {
         let id = hex(&crypt::random::<8>());
-        let at = disk::staging_path(dest, &format!("{}{UNPACKING}{id}", std::process::id()));
+        let at = dest.join(unpack_name(std::process::id(), &id));
         match fs::create_dir(&at) {
             Ok(()) => return Ok(at),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -1712,12 +1750,45 @@ mod tests {
             .unwrap()
     }
 
-    /// An unpack folder in `dest` as process `pid` reserves it, holding a plain file.
+    /// An unpack folder in `dest` as process `pid` on this computer reserves it, holding a
+    /// plain file.
     fn unpack_of(dest: &Path, pid: u32) -> PathBuf {
-        let at = dest.join(format!("{STAGING_PREFIX}{pid}{UNPACKING}aa.part"));
+        unpack_on(dest, &unpack_name(pid, "aa"))
+    }
+
+    /// An unpack folder named `name` in `dest`, holding a plain file.
+    fn unpack_on(dest: &Path, name: &str) -> PathBuf {
+        let at = dest.join(name);
         fs::create_dir_all(at.join("data")).unwrap();
         fs::write(at.join("data/sms.txt"), "Row: 0 body=hello\n").unwrap();
         at
+    }
+
+    #[test]
+    fn an_unpack_of_another_computer_is_left_alone_for_a_day() {
+        let out = tempfile::tempdir().unwrap();
+        let mut ended = waiting_process();
+        drop(ended.stdin.take());
+        ended.wait().unwrap();
+        // Its number means nothing here: on the other computer it may still run.
+        let name = format!(
+            "{STAGING_PREFIX}{}{UNPACKING}bb-on-OTHERPC.part",
+            ended.id()
+        );
+        let theirs = unpack_on(out.path(), &name);
+
+        remove_stale_unpacks_at(out.path(), SystemTime::now());
+        assert!(theirs.exists());
+
+        remove_stale_unpacks_at(out.path(), SystemTime::now() + 2 * UNPACK_KEPT);
+        assert!(!theirs.exists());
+    }
+
+    #[test]
+    fn an_unpack_folder_names_this_computer() {
+        let name = unpack_name(42, "ab12");
+        assert_eq!(unpack_owner(&name), Some((42, Some(this_computer()))));
+        assert!(is_staging(&name), "{name}");
     }
 
     #[test]
