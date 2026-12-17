@@ -679,3 +679,29 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Look for: the laptop stays awake until the backup ends and suspends about a minute after.
      `the_desktop_is_asked_when_the_first_job_starts_and_let_go_when_the_last_ends` checks the
      request with a stand-in desktop.
+
+## Version 2.2.0
+
+154. [manual] Before a backup, look at the estimate under the Start button for a real phone,
+     then run the backup. Look for: the size is close to what the backup copied; the time is
+     within a few minutes after the first backup of that phone; picking a drive that is too
+     small shows the low space warning before Start.
+155. [manual] Check a restore to a real phone. Look for: the table shows each kind with what the
+     backup holds, what is already on the phone and what would be added, with a few examples;
+     leaving a kind out in the table leaves it out of the restore; nothing on the phone changes
+     during the check.
+156. [manual] Run Test on a backup card, once on a plain backup and once on a backup with a
+     password, on Windows. Look for: it asks for the password only for the sealed one, says it
+     passed with the counts, and the card then says "Tested today". At the smallest window width
+     the eight buttons on the card still fit.
+157. [manual] On a real phone, give a contact a photo and put it in a group you made, and give a
+     calendar event two reminders. Back up, then restore contacts and the calendar to another
+     phone. Look for: the contact shows its photo and is in the group of the same name (in the
+     phone's own, not Google, contacts); the event in "Restored by Phone Backup" rings at both
+     reminder times; a second restore adds nothing.
+158. [manual] Restore contacts, calls and messages, and pull the cable while they are being
+     added; plug it back in and restore again. Look for: the second restore adds only what was
+     missing, and every contact, call and message shows once.
+159. [manual] While the helper is the messages app during a restore, send a text to the phone
+     from another phone. Look for: the text shows in the usual messages app once the restore is
+     done and that app is picked again.
