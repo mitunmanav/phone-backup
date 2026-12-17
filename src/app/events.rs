@@ -20,6 +20,17 @@ pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Op
     }
 }
 
+/// The serials of the USB-debugging phones in `phones`.
+fn adb_serials(phones: &[Phone]) -> Vec<String> {
+    phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Adb { serial, .. } => Some(serial.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 impl App {
     /// Takes in one piece of news from a worker. Messages of a job other than the one running
     /// (or last run) are dropped: they would land on the wrong job's page.
@@ -74,10 +85,18 @@ impl App {
         match msg {
             Msg::Phones(_) if self.fixture != Fixture::Real => {}
             Msg::Phones(p) => {
+                let before = self.phones.as_deref().map(adb_serials);
+                let now = adb_serials(&p);
+                let plugged = auto::arrived(before.as_deref(), &now);
+                // What became of a plug-in is about a phone that is gone.
+                if now.is_empty() {
+                    self.auto_said = None;
+                }
                 self.phones = Some(p);
                 self.adb_ok = phone::adb_installed();
                 self.airplane_left_on();
                 self.awake_left_on();
+                self.plugged_in(&plugged);
             }
             // Rows only come from the check now running; a restore check collects them.
             Msg::Preview(row) => {

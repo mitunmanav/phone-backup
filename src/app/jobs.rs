@@ -67,6 +67,7 @@ impl App {
         self.forget_transfer_check();
         self.result = None;
         self.phones_failed.clear();
+        self.auto_said = None;
         let fail = |e| End::Backup(Vec::new(), vec![e]);
         self.spawn_job(fail, move |report| {
             let adb: Vec<_> = phones
@@ -132,6 +133,91 @@ impl App {
             }
             End::Backup(done, failed)
         });
+    }
+
+    /// Starts a backup by itself when the one USB-debugging phone was just plugged in (its
+    /// serial among `plugged`) and its backup folder is one chosen to back itself up. The folder
+    /// and the room on the backup drive are read off the window's thread first.
+    pub(crate) fn plugged_in(&mut self, plugged: &[String]) {
+        if self.auto.is_empty() || self.fixture != Fixture::Real {
+            return;
+        }
+        // With two phones, which one backs up is the user's choice.
+        let adb: Vec<_> = self
+            .phones
+            .iter()
+            .flatten()
+            .filter_map(|p| match p {
+                Phone::Adb {
+                    serial,
+                    model,
+                    battery,
+                    ..
+                } => Some((serial.clone(), model.clone(), *battery)),
+                _ => None,
+            })
+            .collect();
+        let [(serial, model, battery)] = adb.as_slice() else {
+            return;
+        };
+        if !plugged.contains(serial) {
+            return;
+        }
+        let (serial, model, battery) = (serial.clone(), model.clone(), *battery);
+        let (dest, pick, asked, named) = (
+            self.dest.clone(),
+            self.pick.clone(),
+            serial.clone(),
+            model.clone(),
+        );
+        self.later(
+            move || {
+                let phone = phone::AdbDevice::new(asked.as_str());
+                auto::look(&phone, &named, &dest, &pick, || {
+                    backup::read_sizes(&phone).map(|(list, _)| list)
+                })
+            },
+            move |app, r| {
+                if let Ok(Ok(Some(look))) = r {
+                    app.back_up_by_itself(&serial, &model, battery, &look);
+                }
+            },
+        );
+    }
+
+    /// Backs up the phone `serial` of `model` into `look.root`, as Back up now would, when that
+    /// folder backs itself up and the rules allow it now; otherwise says why it did not.
+    fn back_up_by_itself(
+        &mut self,
+        serial: &str,
+        model: &str,
+        battery: Option<u8>,
+        look: &auto::Look,
+    ) {
+        let Some(&last) = self.auto.get(&look.root) else {
+            return;
+        };
+        // Unplugged, or another phone plugged in, while the folder was read.
+        if self.adb_phone().is_none_or(|(s, _)| s != serial) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = (last > 0).then_some(last);
+        match auto::check(self.running(), last, now, battery, &look.room) {
+            Ok(()) => {
+                self.go(Tab::Backup);
+                self.start();
+                if self.running() {
+                    self.auto.insert(look.root.clone(), now);
+                    self.auto_said = Some(format!(
+                        "{model} started a backup by itself when it was plugged in."
+                    ));
+                }
+            }
+            Err(wait) => self.auto_said = Some(wait.words(model)),
+        }
     }
 
     /// Seals or opens a backup's files to match its password; `remove` opens them all and
@@ -908,6 +994,106 @@ pub(crate) fn new_look<T: PartialEq + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window with one phone plugged in by USB, whose backup folder is `root`, chosen to
+    /// back itself up and last backed up by itself at `last` (0 for never).
+    fn plugged(battery: Option<u8>, root: &Path, last: u64) -> App {
+        let mut app = App::with(
+            egui::Context::default(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        app.phones = Some(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            wifi: false,
+            battery,
+            level: battery,
+            charging: Some(false),
+            form: phone::Form::Phone,
+        }]);
+        app.auto.insert(root.to_path_buf(), last);
+        app
+    }
+
+    fn look(root: &Path) -> auto::Look {
+        auto::Look {
+            root: root.to_path_buf(),
+            room: estimate::Room::Unknown,
+        }
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    #[test]
+    fn a_phone_plugged_in_during_another_job_says_it_waited() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.busy.store(true, Ordering::Relaxed);
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("Galaxy A14 was plugged in during another job"),
+            "{said}"
+        );
+        assert_eq!(
+            app.auto[&root], 0,
+            "a skipped backup is not counted as done"
+        );
+    }
+
+    #[test]
+    fn a_phone_that_backed_itself_up_today_waits_for_tomorrow() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, now());
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        assert!(!app.running());
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(said.contains("already backed up by itself today"), "{said}");
+    }
+
+    #[test]
+    fn a_phone_low_on_battery_waits() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(Some(8), &root, 0);
+
+        app.back_up_by_itself("R58M", "Galaxy A14", Some(8), &look(&root));
+
+        assert!(!app.running());
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(said.contains("battery is at 8%"), "{said}");
+    }
+
+    #[test]
+    fn a_folder_not_chosen_or_a_phone_unplugged_meanwhile_does_nothing() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let other = env::temp_dir().join("Pixel 8_X1");
+        let mut app = plugged(Some(8), &root, 0);
+
+        app.back_up_by_itself("R58M", "Galaxy A14", Some(8), &look(&other));
+        app.back_up_by_itself("X1", "Pixel 8", Some(8), &look(&root));
+
+        assert!(!app.running());
+        assert_eq!(app.auto_said, None);
+    }
+
+    #[test]
+    fn unplugging_the_phone_clears_what_its_plug_in_said() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.auto_said = Some("Galaxy A14 already backed up by itself today.".into());
+
+        app.on_msg(Msg::Phones(Vec::new()));
+
+        assert_eq!(app.auto_said, None);
+    }
 
     /// The file counts among `out`.
     fn counts(out: &[Msg]) -> Vec<usize> {
