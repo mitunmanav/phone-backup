@@ -193,43 +193,15 @@ pub(crate) fn utc_of_local(local: i64, offset_at: impl Fn(i64) -> Option<i16>) -
     local.checked_sub(i64::from(offset_at(near)?).checked_mul(60)?)
 }
 
+/// This computer's offset from UTC in minutes at the UTC second `utc_seconds`, with the clock
+/// rules of that moment's own year, as [`local`] reads them.
 #[cfg(windows)]
 pub(crate) fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
     use mtp_rs::mtp::{DateTime, UtcOffset};
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-
-    let ticks = u64::try_from(
-        utc_seconds
-            .checked_add(11_644_473_600)?
-            .checked_mul(10_000_000)?,
-    )
-    .ok()?;
-    let file_time = FILETIME {
-        dwLowDateTime: u32::try_from(ticks & u64::from(u32::MAX)).ok()?,
-        dwHighDateTime: u32::try_from(ticks >> 32).ok()?,
-    };
-    // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
-    let local = unsafe {
-        let mut utc = std::mem::zeroed();
-        if FileTimeToSystemTime(&file_time, &mut utc) == 0 {
-            return None;
-        }
-        let mut local = utc;
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
-            return None;
-        }
-        local
-    };
-    let local_as_utc = DateTime::new(
-        local.wYear,
-        u8::try_from(local.wMonth).ok()?,
-        u8::try_from(local.wDay).ok()?,
-        u8::try_from(local.wHour).ok()?,
-        u8::try_from(local.wMinute).ok()?,
-        u8::try_from(local.wSecond).ok()?,
-    )?
-    .to_unix_seconds_with_fallback(UtcOffset::UTC)?;
+    let [y, mo, d, h, mi, s] = local(utc_seconds.checked_mul(1000)?)?;
+    let part = |n: u16| u8::try_from(n).ok();
+    let local_as_utc = DateTime::new(y, part(mo)?, part(d)?, part(h)?, part(mi)?, part(s)?)?
+        .to_unix_seconds_with_fallback(UtcOffset::UTC)?;
     let offset_seconds = local_as_utc.checked_sub(utc_seconds)?;
     i16::try_from(offset_seconds / 60).ok()
 }
@@ -253,6 +225,34 @@ mod tests {
             assert!(y.abs_diff(uy) <= 1 && (1..=12).contains(&mo) && (1..=31).contains(&d));
             assert!(h < 24 && mi < 60);
         }
+    }
+
+    /// The offset an MTP file time is read with follows the clock rules of the time's own year:
+    /// the United States moved its spring change from April to March in 2007.
+    #[cfg(windows)]
+    #[test]
+    fn a_utc_offset_follows_the_rules_of_its_own_year() {
+        use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
+        let eastern = (0..)
+            .map_while(|i| {
+                // SAFETY: the call only fills the struct it is given.
+                unsafe {
+                    let mut zone = std::mem::zeroed();
+                    (EnumDynamicTimeZoneInformation(i, &mut zone) == 0).then_some(zone)
+                }
+            })
+            .find(|z| {
+                String::from_utf16_lossy(&z.TimeZoneKeyName).starts_with("Eastern Standard Time\0")
+            })
+            .unwrap();
+        let _held = ZoneHeld {
+            before: HELD.with(|h| h.borrow_mut().replace(Some(eastern))),
+        };
+
+        // 15 March 2006, 12:00 UTC: New York was still on winter time, UTC-5.
+        assert_eq!(pc_utc_offset_minutes_at(1_142_424_000), Some(-300));
+        // 15 March 2026, 12:00 UTC: summer time, UTC-4.
+        assert_eq!(pc_utc_offset_minutes_at(1_773_576_000), Some(-240));
     }
 
     #[cfg(windows)]
