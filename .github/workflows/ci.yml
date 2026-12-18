@@ -190,12 +190,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # The window program and the library, with every test, as the Windows job runs it.
+      # The window program and the library, with every test, as the Windows job checks them.
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run library and scenario tests
-        run: cargo test --locked --no-fail-fast --no-default-features --lib --test it
+      - name: Run tests
+        run: cargo test --locked --no-fail-fast
 
       # How many of the library's lines the tests reach, on this run's page. A report, never a
       # gate: the tests above decide, so a problem here leaves the job green. A run of its own,
