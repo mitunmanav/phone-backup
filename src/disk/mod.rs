@@ -295,7 +295,31 @@ pub fn free_on(path: &Path) -> Option<u64> {
 }
 
 /// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
+/// On Linux it is bytes too: see [`name_len`].
 const NAME_MOST: usize = 240;
+
+/// Most a name may grow after `safe_name` made it: the app's own endings, such as " (kept)",
+/// " (2)" and `.pbenc`.
+#[cfg(test)]
+const NAME_GROWS: usize = 15;
+
+/// How long `name` is, as the drives it may be saved on count. Windows counts UTF-16 units. The
+/// drives Linux keeps its own files on (ext4, btrfs, XFS) count bytes, and a letter of Hindi or
+/// Chinese is three bytes, but one unit: there bytes are counted, which are never fewer.
+fn name_len(name: &str) -> usize {
+    #[cfg(target_os = "linux")]
+    return name.len();
+    #[cfg(not(target_os = "linux"))]
+    return name.encode_utf16().count();
+}
+
+/// How much one letter adds to [`name_len`].
+fn letter_len(c: char) -> usize {
+    #[cfg(target_os = "linux")]
+    return c.len_utf8();
+    #[cfg(not(target_os = "linux"))]
+    return c.len_utf16();
+}
 
 /// Makes a phone file name legal on Windows: no character in [`FORBIDDEN`], no trailing dot or
 /// space, no device names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can
@@ -345,23 +369,22 @@ pub fn is_device_name(name: &str) -> bool {
         || numbered("LPT")
 }
 
-/// `name` cut to `NAME_MOST` UTF-16 units, as Windows counts them, keeping a short extension.
+/// `name` cut to `NAME_MOST` as [`name_len`] counts (UTF-16 units on Windows, bytes on Linux),
+/// keeping a short extension.
 fn shortened(name: String) -> String {
-    if name.encode_utf16().count() <= NAME_MOST {
+    if name_len(&name) <= NAME_MOST {
         return name;
     }
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ext.encode_utf16().count() <= 16 => {
-            (stem, format!(".{ext}"))
-        }
+        Some((stem, ext)) if !stem.is_empty() && name_len(ext) <= 16 => (stem, format!(".{ext}")),
         _ => (name.as_str(), String::new()),
     };
-    let mut room = NAME_MOST - ext.encode_utf16().count();
+    let mut room = NAME_MOST - name_len(&ext);
     let mut out: String = stem
         .chars()
         .take_while(|c| {
-            let fits = c.len_utf16() <= room;
-            room = room.saturating_sub(c.len_utf16());
+            let fits = letter_len(*c) <= room;
+            room = room.saturating_sub(letter_len(*c));
             fits
         })
         .collect();
@@ -878,6 +901,7 @@ pub(crate) fn link_folder(to: &Path, link: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[cfg(windows)]
     #[test]
@@ -965,10 +989,13 @@ mod tests {
         let long = format!("{}.jpg", "a".repeat(300));
         let safe = safe_name(&long);
         assert_eq!(safe, format!("{}.jpg", "a".repeat(236)));
-        // Windows counts UTF-16 units: an emoji is two.
+        // Windows counts UTF-16 units: an emoji is two. Linux counts bytes: it is four.
         let emoji = safe_name(&format!("{}.mp4", "😀".repeat(200)));
         assert!(emoji.ends_with("😀.mp4"));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(emoji.encode_utf16().count(), 240);
+        #[cfg(target_os = "linux")]
+        assert_eq!(emoji.len(), 240);
         // No real extension: the name is just cut.
         assert_eq!(safe_name(&"b".repeat(300)), "b".repeat(240));
         // A cut that ends in a dot or space still ends legally.
@@ -979,6 +1006,49 @@ mod tests {
         // A device name gets its `_` within the most, so " (2)" still fits after it.
         let device = safe_name(&format!("CON.{}", "e".repeat(300)));
         assert_eq!(device, format!("_CON.{}", "e".repeat(235)));
+    }
+
+    /// A name of 85 Chinese letters is 85 UTF-16 units but 255 bytes: Windows takes it, and
+    /// with `.pbenc` added a Linux drive would not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuts_long_names_to_what_a_linux_drive_can_create() {
+        let chinese = safe_name(&format!("{}.jpg", "名".repeat(85)));
+
+        assert!(chinese.ends_with("名.jpg"));
+        assert_eq!(chinese, format!("{}.jpg", "名".repeat(78)));
+        assert!(chinese.len() + NAME_GROWS <= 255);
+    }
+
+    /// Every name `safe_name` makes, with the most the app adds to it, can be made on every drive
+    /// a backup may be kept on: 255 UTF-16 units on Windows, 255 bytes on Linux.
+    fn made_names_fit_every_drive(name: &str) -> Result<(), TestCaseError> {
+        let safe = safe_name(name);
+        prop_assert!(safe.encode_utf16().count() + NAME_GROWS <= 255, "{safe}");
+        #[cfg(target_os = "linux")]
+        prop_assert!(safe.len() + NAME_GROWS <= 255, "{safe}");
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn any_made_name_fits_every_drive(name in odd::name()) {
+            made_names_fit_every_drive(&name)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn any_made_name_fits_every_drive(name in odd::name()) {
+                made_names_fit_every_drive(&name)?;
+            }
+        }
     }
 
     #[test]

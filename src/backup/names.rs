@@ -415,8 +415,8 @@ mod tests {
             .any(|(at, _)| same_on_windows(&file[..at], path))
     }
 
-    /// The rules every run keeps: each name is one Windows can create, no two are one file to
-    /// Windows, none is another's folder, and the list gives each file its phone name back.
+    /// The rules every run keeps: each name is one Windows and Linux can create, no two are one
+    /// file to Windows, none is another's folder, and the list gives each file its phone name back.
     fn check_names(ran: &Ran) -> Result<(), TestCaseError> {
         let (renamed, _) = names_in(&ran.list);
         let all: Vec<(&String, &String)> = ran.paths.iter().collect();
@@ -424,6 +424,9 @@ mod tests {
             prop_assert!(BackupRel::new(local).is_some(), "{rel:?} went to {local:?}");
             for part in local.split('/') {
                 prop_assert!(part.encode_utf16().count() <= 255, "{part:?} is too long");
+                // Linux drives count bytes.
+                #[cfg(target_os = "linux")]
+                prop_assert!(part.len() <= 255, "{part:?} is too long in bytes");
             }
             prop_assert!(!local.to_lowercase().ends_with(".pbenc"));
             for (other_rel, other) in &all[n + 1..] {
