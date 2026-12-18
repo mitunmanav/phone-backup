@@ -272,9 +272,58 @@ fn storage_property(
     Some(out)
 }
 
+/// True when the drive holding `path` (or the nearest folder of it that exists) is inside the
+/// computer, not removable and does not spin, as the system describes it in /sys. A drive the
+/// system does not describe there, such as a btrfs volume or a network share, counts as one that
+/// does not say.
+#[cfg(target_os = "linux")]
+fn internal_ssd(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dev) = path
+        .ancestors()
+        .find_map(|p| fs::metadata(p).ok())
+        .map(|m| m.dev())
+    else {
+        return false;
+    };
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    block_is_internal_ssd(
+        &Path::new("/sys/dev/block").join(format!("{major}:{minor}")),
+        0,
+    )
+}
+
+/// True when the block device whose folder in /sys is `block` (or a link to it) is an internal
+/// SSD. A partition answers for its disk; a drive made of others (LVM, an encrypted drive, RAID)
+/// only when every drive under it is one, at most `UNDER_MOST` levels down.
+#[cfg(target_os = "linux")]
+fn block_is_internal_ssd(block: &Path, depth: usize) -> bool {
+    const UNDER_MOST: usize = 4;
+    let Ok(real) = block.canonicalize() else {
+        return false;
+    };
+    let disk = match real.join("partition").exists() {
+        true => real.parent().unwrap_or(&real),
+        false => &real,
+    };
+    let under: Vec<std::path::PathBuf> = fs::read_dir(disk.join("slaves"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    if !under.is_empty() {
+        return depth < UNDER_MOST && under.iter().all(|u| block_is_internal_ssd(u, depth + 1));
+    }
+    // USB drives and memory cards sit under their bus; memory drives (zram, loop) are virtual.
+    let outside = disk.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c == "virtual" || c == "mmc_host" || c.starts_with("usb")
+    });
+    let says = |name: &str| fs::read_to_string(disk.join(name)).is_ok_and(|t| t.trim() == "0");
+    !outside && says("queue/rotational") && says("removable")
+}
+
 /// Other systems are only used for tests and development: one at a time, as a drive that does
 /// not say.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn internal_ssd(_: &Path) -> bool {
     false
 }
@@ -902,6 +951,8 @@ pub(crate) fn link_folder(to: &Path, link: &Path) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
 
     #[cfg(windows)]
     #[test]
@@ -1302,6 +1353,123 @@ mod tests {
 
         assert!(!is_fat(dir.path()));
         assert!(!is_fat(&dir.path().join("not/made/yet")));
+    }
+
+    /// A small copy of the system's /sys: each drive's folder with what it says about itself,
+    /// and the links /sys/dev/block keeps to them.
+    #[cfg(target_os = "linux")]
+    struct Sys(tempfile::TempDir);
+
+    #[cfg(target_os = "linux")]
+    impl Sys {
+        fn new() -> Sys {
+            Sys(tempfile::tempdir().unwrap())
+        }
+
+        /// A drive at `at` under devices/, saying whether it spins and whether it can be taken out.
+        fn drive(&self, at: &str, spins: bool, removable: bool) -> PathBuf {
+            let dir = self.0.path().join("devices").join(at);
+            fs::create_dir_all(dir.join("queue")).unwrap();
+            fs::write(
+                dir.join("queue/rotational"),
+                if spins { "1\n" } else { "0\n" },
+            )
+            .unwrap();
+            fs::write(dir.join("removable"), if removable { "1\n" } else { "0\n" }).unwrap();
+            dir
+        }
+
+        fn partition(&self, disk: &Path, name: &str) -> PathBuf {
+            let dir = disk.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("partition"), "1\n").unwrap();
+            dir
+        }
+
+        /// A drive made of `under`, as LVM and encrypted drives are.
+        fn made_of(&self, name: &str, under: &[&Path]) -> PathBuf {
+            let dir = self.drive(&format!("virtual/block/{name}"), false, false);
+            fs::create_dir_all(dir.join("slaves")).unwrap();
+            for (n, u) in under.iter().enumerate() {
+                std::os::unix::fs::symlink(u, dir.join("slaves").join(n.to_string())).unwrap();
+            }
+            dir
+        }
+
+        /// The /sys/dev/block entry for `dir`, as the system finds a drive by its number.
+        fn number(&self, dir: &Path) -> PathBuf {
+            let numbers = self.0.path().join("dev/block");
+            fs::create_dir_all(&numbers).unwrap();
+            let link = numbers.join(dir.file_name().unwrap());
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+            link
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const NVME: &str = "pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_internal_ssd_is_found_through_its_partition() {
+        let sys = Sys::new();
+        let disk = sys.drive(NVME, false, false);
+        let part = sys.partition(&disk, "nvme0n1p2");
+        assert!(block_is_internal_ssd(&sys.number(&part), 0));
+        assert!(block_is_internal_ssd(&sys.number(&disk), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spinning_removable_usb_and_card_drives_are_one_at_a_time() {
+        let sys = Sys::new();
+        let spins = sys.drive("pci0000:00/0000:00:17.0/ata1/host0/block/sda", true, false);
+        let removable = sys.drive("pci0000:00/0000:00:17.0/ata2/host1/block/sdb", false, true);
+        let usb = sys.drive(
+            "pci0000:00/0000:00:14.0/usb2/2-1/host2/block/sdc",
+            false,
+            false,
+        );
+        let card = sys.drive(
+            "pci0000:00/0000:00:1a.0/mmc_host/mmc0/block/mmcblk0",
+            false,
+            false,
+        );
+        let memory = sys.drive("virtual/block/zram0", false, false);
+        for drive in [spins, removable, usb, card, memory] {
+            assert!(!block_is_internal_ssd(&sys.number(&drive), 0), "{drive:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drive_made_of_others_is_as_quick_as_the_slowest() {
+        let sys = Sys::new();
+        let ssd = sys.drive(NVME, false, false);
+        let part = sys.partition(&ssd, "nvme0n1p3");
+        let spins = sys.drive("pci0000:00/0000:00:17.0/ata1/host0/block/sda", true, false);
+        let encrypted = sys.made_of("dm-0", &[&part]);
+        assert!(block_is_internal_ssd(&sys.number(&encrypted), 0));
+        // LVM on top of the encrypted drive.
+        let lvm = sys.made_of("dm-1", &[&encrypted]);
+        assert!(block_is_internal_ssd(&sys.number(&lvm), 0));
+        let mixed = sys.made_of("dm-2", &[&part, &spins]);
+        assert!(!block_is_internal_ssd(&sys.number(&mixed), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drive_the_system_does_not_describe_does_not_say() {
+        let sys = Sys::new();
+        assert!(!block_is_internal_ssd(
+            &sys.0.path().join("dev/block/0:42"),
+            0
+        ));
+        let silent = sys.0.path().join("devices").join(NVME);
+        fs::create_dir_all(&silent).unwrap();
+        assert!(!block_is_internal_ssd(&sys.number(&silent), 0));
+        // A missing folder, as for a network share, is not an internal SSD either.
+        assert!(!internal_ssd(Path::new("/proc/self")));
     }
 
     /// The numbers Linux gives FAT, exFAT and FUSE drives count as FAT; those of ext4, btrfs,
