@@ -1,7 +1,10 @@
 //! Pruning a backup's history: deleting its oldest versions by count or by age.
 
-use crate::disk::{BackupRel, BackupRoot, walk};
-use crate::library::history::{HISTORY, Run, in_order, run_dir, try_runs};
+use crate::disk::{
+    BackupRel, BackupRoot, STAGING_PREFIX, is_staging, rename_patiently, staging_path, walk,
+};
+use crate::library::history::{HISTORY, Run, in_order, record_name, run_dir, try_runs};
+use crate::password::{SIGNED_LISTS, forget_signature};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -44,20 +47,46 @@ pub(super) fn prune_at(
     now: i64,
 ) -> Result<usize, String> {
     let runs = try_runs(root)?;
+    let history = root.at(&BackupRel::fixed(HISTORY));
+    // Folders an earlier prune renamed but could not finish deleting: no run lists them.
+    for left in fs::read_dir(&history).into_iter().flatten().flatten() {
+        let name = left.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{STAGING_PREFIX}{PRUNING}")) && is_staging(&name) {
+            let _ = remove_run_folder(&left.path());
+        }
+    }
     let mut gone = 0;
     for run in &runs[..to_prune(&runs, keep, months, now)] {
         let Some(dir) = run_dir(root, &run.name) else {
             continue;
         };
-        remove_run_folder(&dir).map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
+        // Renamed out of the list first, all or nothing, so a delete that fails part way never
+        // leaves a run listed with some of its copies gone.
+        let staged = staging_path(&history, &format!("{PRUNING}{}", run.name));
+        if staged.exists() {
+            remove_run_folder(&staged)
+                .map_err(|e| format!("Could not delete {}: {e}", staged.display()))?;
+        }
+        rename_patiently(&dir, &staged)
+            .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
         gone += 1;
+        forget_signature(root, &record_name(&run.name))
+            .map_err(|e| format!("Could not update {SIGNED_LISTS}: {e}"))?;
+        remove_run_folder(&staged).map_err(|e| {
+            format!(
+                "Could not finish deleting the older version {}: {e}. It is no longer listed; the next tidy-up tries again.",
+                run.name
+            )
+        })?;
     }
-    let history = root.at(&BackupRel::fixed(HISTORY));
     if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&history);
     }
     Ok(gone)
 }
+
+/// What the staging name of a run folder being deleted starts with, after [`PREFIX`].
+const PRUNING: &str = "pruning-";
 
 /// How many of `runs`, oldest first, [`prune`] removes.
 pub(super) fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, now: i64) -> usize {

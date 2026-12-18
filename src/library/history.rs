@@ -2271,6 +2271,84 @@ mod tests {
     }
 
     #[test]
+    fn a_prune_that_fails_part_way_leaves_no_half_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [("files/a.txt", "one"), ("files/b.txt", "bee")];
+        backup(root, "r1", 1, &files);
+        backup(
+            root,
+            "r2",
+            2,
+            &[("files/a.txt", "two"), ("files/b.txt", "be")],
+        );
+        backup(root, "r3", 3, &[("files/a.txt", "three")]);
+        let listed = |runs: Vec<Run>| -> Vec<(String, Vec<String>)> {
+            let mut runs: Vec<_> = runs
+                .into_iter()
+                .map(|r| {
+                    let mut kept: Vec<String> =
+                        r.replaced.iter().map(|k| k.path.to_string()).collect();
+                    kept.sort();
+                    (r.name, kept)
+                })
+                .collect();
+            runs.sort();
+            runs
+        };
+        let before = listed(runs(root));
+        // One copy in r2 cannot be deleted: held open on Windows, its folder read-only elsewhere.
+        let held = root.join("history/r2/files/b.txt");
+        #[cfg(windows)]
+        let _hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&held)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = held.parent().unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        assert!(prune(root, Some(1), None).is_err());
+
+        // Each run left is listed as it was, never with part of its copies gone.
+        let after = listed(runs(root));
+        assert!(
+            after.iter().all(|run| before.contains(run)),
+            "{before:?}\n{after:?}"
+        );
+        assert!(after.iter().any(|(name, _)| name == "r3"));
+        // And every copy it lists is still there.
+        for (name, kept) in &after {
+            for path in kept {
+                let copy = root.join("history").join(name).join(path);
+                assert!(copy.exists(), "{name} lists {path}, which is gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pruned_run_leaves_no_signature_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+        let sigs = || fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        assert!(sigs().contains("  history/r1/run.json\n"));
+
+        assert_eq!(prune(root, Some(2), None), Ok(1));
+
+        assert!(!sigs().contains("history/r1/"), "{}", sigs());
+        assert!(sigs().contains("  history/r2/run.json\n"));
+    }
+
+    #[test]
     fn pruning_by_age_keeps_the_newest_run() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

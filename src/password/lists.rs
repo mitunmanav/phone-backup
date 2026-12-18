@@ -93,6 +93,16 @@ pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
     }
 }
 
+/// Removes the signature of the list `name`, as when the run whose record it is was deleted.
+pub(crate) fn forget_signature(root: &Path, name: &str) -> io::Result<()> {
+    let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sigs = read_sigs(root);
+    if sigs.remove(name).is_some() {
+        save_sigs(root, &sigs)?;
+    }
+    Ok(())
+}
+
 /// Removes every signature, as when the backup's password is removed or set anew.
 pub(crate) fn forget_signatures(root: &Path) -> io::Result<()> {
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
