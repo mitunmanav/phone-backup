@@ -509,15 +509,15 @@ pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
 }
 /// Opens many files below one `root` to read, refusing a link or junction on the way, as
 /// [`open_inside`] does, at a fraction of its cost (`cargo speed`, `verify`). Each folder on the
-/// way is looked at once, not twice for every file in it. Once a file is open, the path Windows
+/// way is looked at once, not twice for every file in it. Once a file is open, the path the system
 /// reached it by is compared with the one asked for, under the path it gives for `root`: a link
 /// swapped in after its folder was looked at leads elsewhere, so it is refused too. A file whose
 /// path does not compare, or whose folders were not all link-free, is looked at the slow way,
 /// as `open_inside` looks.
 pub struct Inside<'a> {
     root: &'a Path,
-    /// The path Windows gives for `root` itself, links followed, case folded ([`fold_case`]);
-    /// None when it gave none, and every file is then looked at the slow way.
+    /// The path the system gives for `root` itself, links followed, through [`as_compared`]; None
+    /// when it gave none, and every file is then looked at the slow way.
     real_root: Option<String>,
     /// Folders below `root` already looked at, and whether each is free of links.
     folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
@@ -529,7 +529,7 @@ impl<'a> Inside<'a> {
             root,
             real_root: open_folder(root)
                 .and_then(|dir| real_path(&dir))
-                .map(|p| fold_case(&p)),
+                .map(|p| as_compared(&p)),
             folders: Default::default(),
         }
     }
@@ -553,7 +553,7 @@ impl<'a> Inside<'a> {
         let file = open_no_follow(path)?;
         let reached = self.real_root.as_ref().zip(real_path(&file));
         match reached {
-            Some((root, real)) if fold_case(&real) == below_root(root, below) => Ok(file),
+            Some((root, real)) if as_compared(&real) == below_root(root, below) => Ok(file),
             // Reached elsewhere: refused even when the folders look free now, since a link
             // swapped in for the open may be gone again.
             Some(_) => Err(io::Error::other("a link or junction is on its way")),
@@ -584,13 +584,14 @@ impl<'a> Inside<'a> {
     }
 }
 
-/// `below` under `root`, a path [`real_path`] gave, case folded, as `real_path` would give it.
+/// `below` under `root`, a path [`real_path`] gave and [`as_compared`] made comparable, as
+/// `real_path` would give it.
 fn below_root(root: &str, below: &Path) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let mut out = root.trim_end_matches(sep).to_string();
     for part in below.components() {
         out.push(sep);
-        out.push_str(&fold_case(&part.as_os_str().to_string_lossy()));
+        out.push_str(&as_compared(&part.as_os_str().to_string_lossy()));
     }
     out
 }
@@ -640,10 +641,33 @@ fn open_folder(path: &Path) -> Option<fs::File> {
     fs::File::open(path).ok()
 }
 
+/// The path Linux keeps for the open file or folder `file`, every link on the way followed, as
+/// /proc/self/fd shows it. None when it does not say, or the path is not valid UTF-8.
+#[cfg(target_os = "linux")]
+fn real_path(file: &fs::File) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let shown = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    // A file deleted since it was opened is shown with " (deleted)" after its path.
+    shown
+        .into_os_string()
+        .into_string()
+        .ok()
+        .filter(|p| p.starts_with('/'))
+}
+
 /// Elsewhere, where only tests run, the folders are always looked at again.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn real_path(_: &fs::File) -> Option<String> {
     None
+}
+
+/// `path` as it is compared with another: case folded ([`fold_case`]) on Windows, whose drives ignore case,
+/// as it is elsewhere, where `Photos` and `photos` are two folders.
+fn as_compared(path: &str) -> String {
+    match cfg!(windows) {
+        true => fold_case(path),
+        false => path.to_string(),
+    }
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one.
@@ -1383,6 +1407,36 @@ mod tests {
 
         assert!(no_link_below(dir.path(), &files.join("a.txt")));
         assert!(inside.open(&files.join("a.txt")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_gives_the_path_a_file_was_reached_by_with_links_followed() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("a.jpg"), "photo").unwrap();
+        link_folder(outside.path(), &dir.path().join("linked"));
+        let file = fs::File::open(dir.path().join("linked/a.jpg")).unwrap();
+        let real = outside.path().canonicalize().unwrap().join("a.jpg");
+        assert_eq!(real_path(&file).as_deref(), real.to_str());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_swapped_for_a_link_to_its_own_name_in_capitals_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, capitals) = (dir.path().join("dcim"), dir.path().join("DCIM"));
+        for at in [&folder, &capitals] {
+            fs::create_dir_all(at).unwrap();
+            fs::write(at.join("a.jpg"), "photo").unwrap();
+        }
+        let inside = Inside::new(dir.path());
+        inside.open(&folder.join("a.jpg")).unwrap();
+
+        fs::remove_dir_all(&folder).unwrap();
+        link_folder(&capitals, &folder);
+
+        // On a drive that tells capitals apart, DCIM is another folder than dcim.
+        assert!(inside.open(&folder.join("a.jpg")).is_err());
     }
 
     #[test]
