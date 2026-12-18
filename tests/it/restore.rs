@@ -2397,3 +2397,42 @@ fn a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere() {
         }
     }
 }
+
+/// Two phones of one model with the same generic serial share one backup folder, so the new
+/// phone's safety backup writes over what the check showed. The transfer looks again after the
+/// safety backup and moves nothing.
+#[test]
+fn a_backup_changed_by_the_safety_backup_makes_the_transfer_ask_for_a_new_check() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::new();
+    new.put("/sdcard/DCIM/Camera/a.jpg", "the new phone's own a");
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (root, ran) = made.unwrap();
+
+    let r = transfer_now(
+        (&new, "Old"),
+        dest.path(),
+        &root,
+        &ran,
+        files_only(),
+        true,
+        &quiet,
+    );
+
+    assert!(
+        r.as_ref().is_err_and(
+            |e| e.ends_with("The backup changed since the check. Press Check transfer again.")
+        ),
+        "{r:?}"
+    );
+    assert!(new.pushed().is_empty());
+}

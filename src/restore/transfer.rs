@@ -285,6 +285,11 @@ pub fn transfer_now(
             ));
         }
         (said, missed) = safety_said(&s);
+        // The safety backup can take a long time, and it may share this folder (two phones of
+        // one model with the same generic serial): look again before anything moves.
+        if !as_checked(folder, ran) {
+            return Err(format!("{said}{CHANGED}"));
+        }
     }
     // As the check said: what the old phone did not show this time does not move.
     for (k, off) in recall_unread(folder).into_iter().enumerate() {
