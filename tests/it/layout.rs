@@ -1394,7 +1394,7 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
     let linux = job(&ci, "linux-tests");
     let has = |want: &str| linux.iter().any(|l| l.trim() == want);
     assert!(
-        has("run: cargo test --locked --no-fail-fast --no-default-features --lib --test it"),
+        has("run: cargo test --locked --no-fail-fast"),
         "ci.yml: the Linux tests must also run without coverage, so a problem with the coverage tool never hides a failed test."
     );
 
