@@ -79,6 +79,18 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-fail-fast
 
+      # For the Linux side of "Backups across systems" below to read.
+      - name: Make a backup for Linux to read
+        env:
+          PB_ACROSS_OUT: ${{ runner.temp }}/across
+        run: cargo test --locked --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backup-from-windows-${{ github.sha }}
+          path: ${{ runner.temp }}/across/
+          retention-days: 1
+
       # Downloads Google's adb the way the app does, so the signature check is tried on the
       # real file.
       - name: Check the adb download
@@ -197,6 +209,18 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-fail-fast
 
+      # For the Windows side of "Backups across systems" below to read.
+      - name: Make a backup for Windows to read
+        env:
+          PB_ACROSS_OUT: ${{ runner.temp }}/across
+        run: cargo test --locked --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backup-from-linux-${{ github.sha }}
+          path: ${{ runner.temp }}/across/
+          retention-days: 1
+
       # How many of the library's lines the tests reach, on this run's page. A report, never a
       # gate: the tests above decide, so a problem here leaves the job green. A run of its own,
       # as it needs a build that counts lines. Without the gui feature the window program is not
@@ -217,6 +241,45 @@ jobs:
           rustup component add llvm-tools
           cargo llvm-cov --locked --ignore-run-fail --no-default-features --lib --test it --lcov --output-path lcov.info --ignore-filename-regex '/src/(app/|disk/odd\.rs$)'
           awk -f .github/coverage.awk lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A backup made on Windows is checked and restored to a fake phone on Linux, and the other way
+  # round, so a backup drive moved between the two works. Each side reads the backup the other
+  # system's job made (tests/it/restore.rs, across_systems).
+  across-systems:
+    name: Backups across systems (${{ matrix.reads }})
+    needs: [checks, linux-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - reads: Windows backup on Linux
+            os: ubuntu-latest
+            from: windows
+          - reads: Linux backup on Windows
+            os: windows-latest
+            from: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: backup-from-${{ matrix.from }}-${{ github.sha }}
+          path: ${{ runner.temp }}/across
+
+      - name: Check and restore the other system's backup
+        shell: bash
+        env:
+          PB_ACROSS_IN: ${{ runner.temp }}/across
+        run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was
 
   # The fuzz targets still build against the parsers. Not --locked: the app's own version in
   # fuzz/Cargo.lock moves with every release; cargo keeps every other locked version. The Fuzz
