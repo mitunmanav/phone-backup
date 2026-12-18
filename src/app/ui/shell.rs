@@ -157,7 +157,9 @@ impl App {
                         .show(ui, |ui| {
                             // Says the job in plain words, so nobody has to guess the page.
                             let head = match self.tab {
-                                Tab::Backup => "Copy this phone to your PC",
+                                Tab::Backup => {
+                                    concat!("Copy this phone to ", phone_backup::your_pc!())
+                                }
                                 Tab::Restore => "Put a backup back on a phone",
                                 Tab::Transfer => "Copy one phone straight to another",
                                 Tab::Tools => "Small jobs for your backups",

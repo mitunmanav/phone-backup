@@ -38,7 +38,11 @@ impl App {
             t,
             USB,
             "Turn on USB debugging",
-            "A switch on the phone that lets this PC read apps, contacts and messages. Pick your phone's brand.",
+            concat!(
+                "A switch on the phone that lets ",
+                phone_backup::this_pc!(),
+                " read apps, contacts and messages. Pick your phone's brand."
+            ),
         );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -265,7 +269,13 @@ impl App {
                     Stroke::new(3.0, t.border),
                 );
                 ui.add_space(20.0);
-                ui.add(egui::Label::new(big("Back up your Android phone to this PC")).wrap());
+                ui.add(
+                    egui::Label::new(big(concat!(
+                        "Back up your Android phone to ",
+                        phone_backup::this_pc!()
+                    )))
+                    .wrap(),
+                );
                 ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
                 ui.add(
                     egui::Label::new(muted(

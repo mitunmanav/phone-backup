@@ -74,6 +74,14 @@ macro_rules! this_pc {
     };
 }
 
+/// "your PC" on Windows, "your computer" on Linux.
+#[macro_export]
+macro_rules! your_pc {
+    () => {
+        $crate::by_system!("your PC", "your computer")
+    };
+}
+
 /// Where a deleted backup goes and can be brought back from: "the Recycle Bin", "the Trash".
 #[macro_export]
 macro_rules! the_trash {
@@ -178,6 +186,7 @@ mod tests {
     #[test]
     fn windows_keeps_its_own_words() {
         assert_eq!(crate::this_pc!(), "this PC");
+        assert_eq!(crate::your_pc!(), "your PC");
         assert_eq!(crate::the_trash!(), "the Recycle Bin");
         assert_eq!(crate::file_manager!(), "Explorer");
         assert_eq!(crate::system_name!(), "Windows");
@@ -188,6 +197,7 @@ mod tests {
     #[test]
     fn linux_names_the_parts_of_a_linux_computer() {
         assert_eq!(crate::this_pc!(), "this computer");
+        assert_eq!(crate::your_pc!(), "your computer");
         assert_eq!(crate::the_trash!(), "the Trash");
         assert_eq!(crate::file_manager!(), "your file manager");
         assert_eq!(crate::system_name!(), "Linux");

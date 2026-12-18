@@ -543,7 +543,9 @@ impl App {
 
         // What each end says.
         let free = self.free_space();
-        let free_words = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
+        let free_words = free.map_or(String::new(), |f| {
+            format!(concat!("{} free on ", phone_backup::this_pc!()), size(f))
+        });
         let dest_name = self.dest.file_name().map_or_else(
             || self.dest.display().to_string(),
             |n| n.to_string_lossy().into(),

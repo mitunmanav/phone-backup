@@ -79,7 +79,9 @@ impl App {
     fn settings_rows(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.running();
         let free = self.free_space();
-        let free = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
+        let free = free.map_or(String::new(), |f| {
+            format!(concat!("{} free on ", phone_backup::this_pc!()), size(f))
+        });
         let full = self.dest.display().to_string();
         // Under 400 inside its frame a plate wraps its words, so only the wide one needs a cut.
         let room = ui.available_width() - 150.0;
