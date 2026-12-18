@@ -112,8 +112,32 @@ pub fn is_fat(path: &Path) -> bool {
         .contains("FAT")
 }
 
+/// True when the drive holding `path` is FAT or exFAT, as on Windows. Linux names the kind of
+/// drive by a number (statfs). A drive run by a helper program (FUSE: exFAT and NTFS drives on
+/// older systems) does not say which kind it is, and counts as FAT, as does a drive that cannot
+/// be asked: its allowances stay.
+#[cfg(target_os = "linux")]
+pub fn is_fat(path: &Path) -> bool {
+    let Some(at) = path.ancestors().find(|p| p.exists()) else {
+        return true;
+    };
+    rustix::fs::statfs(at).map_or(true, |stat| fat_kind(stat.f_type as u64))
+}
+
+/// True for the number Linux gives a FAT or exFAT drive, or a FUSE drive, which does not say.
+#[cfg(target_os = "linux")]
+fn fat_kind(kind: u64) -> bool {
+    /// FAT12, FAT16 and FAT32 (the vfat and msdos drivers).
+    const MSDOS: u64 = 0x4d44;
+    /// The exfat driver in the kernel.
+    const EXFAT: u64 = 0x2011_bab0;
+    /// A drive run by a helper program: exfat-fuse, ntfs-3g and others.
+    const FUSE: u64 = 0x6573_5546;
+    [MSDOS, EXFAT, FUSE].contains(&kind)
+}
+
 /// Other systems are only used for tests and development: their drives keep exact times.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_fat(_: &Path) -> bool {
     false
 }
@@ -1245,6 +1269,30 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    /// The folder of the app's own tests sits on the build machine's own drive: ext4, btrfs,
+    /// XFS or the like, never FAT.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_build_drive_is_not_fat() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(!is_fat(dir.path()));
+        assert!(!is_fat(&dir.path().join("not/made/yet")));
+    }
+
+    /// The numbers Linux gives FAT, exFAT and FUSE drives count as FAT; those of ext4, btrfs,
+    /// XFS, tmpfs and the NTFS driver in the kernel (ntfs3) do not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drive_kinds_that_count_as_fat() {
+        for fat in [0x4d44, 0x2011_bab0, 0x6573_5546] {
+            assert!(fat_kind(fat), "{fat:#x}");
+        }
+        for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
+            assert!(!fat_kind(exact), "{exact:#x}");
+        }
     }
 
     /// The drive of a path that does not exist, or that no drive letter names, gets one flush
