@@ -172,7 +172,7 @@ pub(crate) fn ics(events: &[Event]) -> String {
             continue;
         };
         let end = end_ms(e, start);
-        let rrule = plain(&e.rrule);
+        let rrule = repeat_rule(&plain(&e.rrule), e.all_day);
         // A repeating timed event is written in its own zone, so it keeps its hour on both
         // sides of a clock change. A single time is the same moment in UTC.
         let zone = (!e.all_day && !rrule.is_empty())
@@ -380,6 +380,22 @@ fn left_out(token: &str) -> Option<Left> {
     }
 }
 
+/// The repeat rule as an ICS writes it. An all-day event starts on a date, so its UNTIL must be
+/// a date too: Android saves it with a time ("UNTIL=20260301T000000Z"), which strict calendars
+/// refuse and others read as the wrong last day.
+fn repeat_rule(rule: &str, all_day: bool) -> String {
+    if !all_day {
+        return rule.to_string();
+    }
+    rule.split(';')
+        .map(|part| match part.strip_prefix("UNTIL=") {
+            Some(until) if until.len() > 8 && until.is_char_boundary(8) => &part[..14],
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// Text without line breaks or other control characters, which would start a new line.
 fn plain(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
@@ -541,6 +557,25 @@ mod tests {
         let found = events(text, Some(json));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Now");
+    }
+
+    #[test]
+    fn an_all_day_repeat_rule_ends_on_a_date() {
+        let e = Event {
+            all_day: true,
+            rrule: "FREQ=WEEKLY;UNTIL=20260301T000000Z;BYDAY=TH".into(),
+            ..event("1767225600000")
+        };
+        assert!(
+            ics(&[e]).contains("\r\nRRULE:FREQ=WEEKLY;UNTIL=20260301;BYDAY=TH\r\n"),
+            "an all-day event's UNTIL has no time"
+        );
+        // A timed event keeps its time.
+        let timed = Event {
+            rrule: "FREQ=WEEKLY;UNTIL=20260301T000000Z".into(),
+            ..event("1767225600000")
+        };
+        assert!(ics(&[timed]).contains("\r\nRRULE:FREQ=WEEKLY;UNTIL=20260301T000000Z\r\n"));
     }
 
     #[test]
