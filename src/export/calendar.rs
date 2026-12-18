@@ -165,8 +165,8 @@ pub(crate) fn ics(events: &[Event]) -> String {
     let stamp = utc_stamp(now).unwrap_or_else(|| "19700101T000000Z".into());
     let mut uids = HashSet::new();
     let mut body = String::new();
-    // The years each zone's events start in, for the zone's VTIMEZONE block.
-    let mut zones: BTreeMap<&'static str, (Tz, i32, i32)> = BTreeMap::new();
+    // The first year each zone's events start in, for the zone's VTIMEZONE block.
+    let mut zones: BTreeMap<&'static str, (Tz, i32)> = BTreeMap::new();
     for e in events.iter().filter(|e| !e.hidden) {
         let Ok(start) = e.start.parse::<i64>() else {
             continue;
@@ -223,18 +223,17 @@ pub(crate) fn ics(events: &[Event]) -> String {
         }
         if let Some(tz) = zone {
             let year = start_year(start);
-            let span = zones.entry(tz.name()).or_insert((tz, year, year));
-            span.1 = span.1.min(year);
-            span.2 = span.2.max(year);
+            let first = zones.entry(tz.name()).or_insert((tz, year));
+            first.1 = first.1.min(year);
         }
     }
     let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
-    // Each zone's clock changes from its first event's year until 20 years after the later of
-    // its last event and today: a series with no end goes on, and so must its rules. Zone
-    // rules before 1900 are local sun times, so an older first year starts there.
-    let this_year = start_year(now);
-    for (tz, from, to) in zones.into_values() {
-        let to = to.max(this_year).saturating_add(20).min(9999);
+    // Each zone's clock changes from its first event's year until 20 years after today, whatever
+    // the events say: a series with no end goes on, and so must its rules, but a date far ahead
+    // would make a block of thousands of years. Calendars carry the last rule on past the block.
+    // Zone rules before 1900 are local sun times, so an older first year starts there.
+    let to = start_year(now).saturating_add(20).min(9999);
+    for (tz, from) in zones.into_values() {
         for line in zone::vtimezone(tz, from.clamp(1900, to), to) {
             out += &fold(&line);
         }
@@ -659,6 +658,21 @@ mod tests {
         assert!(!ics.contains("Asia/Tokyo"));
         // The Berlin rules reach back to the earlier series, which starts in 2025.
         assert!(ics.contains("DTSTART:20250330T020000"));
+    }
+
+    #[test]
+    fn a_far_future_event_adds_no_clock_changes_past_20_years_from_today() {
+        let weekly = |start: &str| Event {
+            rrule: "FREQ=WEEKLY".into(),
+            zone: "Europe/Berlin".into(),
+            ..event(start)
+        };
+        let zone_block = |ics: String| ics[..ics.find("BEGIN:VEVENT").unwrap()].to_string();
+        // A weekly meeting from 2026, then with another that starts on 1 January 9000.
+        let near = zone_block(ics(&[weekly("1767254400000")]));
+        let both = zone_block(ics(&[weekly("1767254400000"), weekly("221845392000000")]));
+        assert!(near.contains("TZID:Europe/Berlin\r\n"));
+        assert_eq!(both, near);
     }
 
     #[test]
