@@ -850,11 +850,15 @@ impl Recorder {
         if !self.kept.borrow().contains(&key) {
             return Ok(());
         }
+        // Renamed over the file, so a rename that fails leaves the file at `path` where it is.
         // The copy kept by `keep_old` can be a second name of the very file still at `path`;
         // renaming one name of a file over another does nothing on Linux and macOS, so both
-        // would stay. With `path` gone first, the kept copy moves back on every system.
-        let _ = delete(path);
-        rename_patiently(&self.dir.at(&key), path)?;
+        // stay, and then the kept name, a second name of what `path` holds, goes.
+        let kept = self.dir.at(&key);
+        rename_patiently(&kept, path)?;
+        if existing(&kept)?.is_some() {
+            delete(&kept)?;
+        }
         self.removed.borrow_mut().remove(&key);
         self.kept.borrow_mut().remove(&key);
         let mut run = self.run.borrow_mut();
@@ -2792,6 +2796,31 @@ mod tests {
             rec.removed(),
             HashSet::from([BackupRel::fixed("files/a.txt")])
         );
+    }
+
+    #[test]
+    fn a_put_back_that_fails_leaves_the_live_file_in_place() {
+        for n in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            backup(root, "r1", 1, &[("files/a.txt", "one")]);
+            let a = root.join("files/a.txt");
+
+            let rec = Recorder::named(root, "r2", 2);
+            rec.keep_old(&a).unwrap();
+            replace(&a, "new");
+            let (put, _) = cut_off(n, After::Fails, || rec.put_back(&a));
+
+            if put.is_err() {
+                // The file stays in the latest folder, and the kept copy in history.
+                assert_eq!(fs::read_to_string(&a).unwrap(), "new", "step {n}");
+                let kept = root.join("history/r2/files/a.txt");
+                assert_eq!(fs::read_to_string(kept).unwrap(), "one", "step {n}");
+            } else {
+                assert_eq!(fs::read_to_string(&a).unwrap(), "one", "step {n}");
+            }
+            rec.finish();
+        }
     }
 
     #[test]
