@@ -354,7 +354,7 @@ pub enum Msg {
 }
 
 /// Keeps Windows from sleeping while this thread runs a job; `false` lets it sleep again.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub fn keep_awake(on: bool) {
     // SAFETY: only sets a flag for the calling thread; no pointers involved.
     #[cfg(windows)]
@@ -366,6 +366,76 @@ pub fn keep_awake(on: bool) {
             ES_CONTINUOUS
         });
     }
+    #[cfg(target_os = "linux")]
+    awake::AWAKE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set(on, awake::inhibit);
+}
+
+/// Keeping Linux awake. The system's login manager (logind) holds off sleep for as long as a
+/// program it was asked by runs: `systemd-inhibit` here, which in turn runs `cat` on a pipe this
+/// app holds. Ending the hold closes the pipe; if the app closes or crashes, the system closes it,
+/// so sleep is never held off after the app is gone. One hold serves every job running at once.
+#[cfg(target_os = "linux")]
+mod awake {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+
+    pub(super) static AWAKE: Mutex<Awake> = Mutex::new(Awake {
+        jobs: 0,
+        hold: None,
+    });
+
+    /// How many jobs want the computer awake, and the program holding off sleep for them.
+    pub(super) struct Awake {
+        pub(super) jobs: usize,
+        pub(super) hold: Option<Child>,
+    }
+
+    impl Awake {
+        /// One more job wants the computer awake (`on`), or one fewer. The first starts a hold
+        /// with `start`; the last one out ends it.
+        pub(super) fn set(&mut self, on: bool, start: fn() -> Option<Child>) {
+            if on {
+                self.jobs += 1;
+                if self.jobs == 1 {
+                    self.hold = start();
+                }
+            } else {
+                self.jobs = self.jobs.saturating_sub(1);
+                if self.jobs == 0
+                    && let Some(mut hold) = self.hold.take()
+                {
+                    drop(hold.stdin.take());
+                    let _ = hold.kill();
+                    let _ = hold.wait();
+                }
+            }
+        }
+    }
+
+    /// Asks logind to hold off sleep until the pipe to `cat` closes. None when the system has
+    /// no logind (a computer without systemd): it then sleeps as it would.
+    pub(super) fn inhibit() -> Option<Child> {
+        Command::new("systemd-inhibit")
+            .args(INHIBIT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    }
+
+    /// What `systemd-inhibit` is told: sleep only, as Windows is told (the screen may still turn
+    /// off), and refused, not just put off, while the hold lasts.
+    pub(super) const INHIBIT: [&str; 5] = [
+        "--what=sleep",
+        "--who=Phone Backup",
+        "--why=A phone backup or restore is running",
+        "--mode=block",
+        "cat",
+    ];
 }
 
 #[cfg(test)]
@@ -614,6 +684,76 @@ mod tests {
                 "parnone: par_map_on of an empty list {:.2} µs per call ({calls} calls)",
                 took.as_secs_f64() * 1e6 / f64::from(calls)
             );
+        }
+    }
+
+    /// Keeping Linux awake, with a stand-in for systemd-inhibit.
+    #[cfg(target_os = "linux")]
+    mod awake {
+        use crate::job::awake::*;
+        use std::process::{Child, Command, Stdio};
+
+        /// A stand-in for systemd-inhibit that runs until its pipe closes, as the real one does.
+        fn held() -> Option<Child> {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .ok()
+        }
+
+        #[test]
+        fn one_hold_serves_every_job_and_ends_with_the_last() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+            };
+
+            awake.set(true, held);
+            let first = awake.hold.as_ref().map(Child::id);
+            awake.set(true, held);
+            assert_eq!(awake.hold.as_ref().map(Child::id), first);
+            awake.set(false, held);
+            assert!(awake.hold.is_some());
+            awake.set(false, held);
+
+            assert!(awake.hold.is_none());
+            assert_eq!(awake.jobs, 0);
+        }
+
+        #[test]
+        fn a_job_ending_twice_does_not_end_another_jobs_hold() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+            };
+
+            awake.set(false, held);
+            awake.set(true, held);
+
+            assert_eq!(awake.jobs, 1);
+            assert!(awake.hold.is_some());
+            awake.set(false, held);
+        }
+
+        #[test]
+        fn a_computer_without_logind_runs_the_job_awake_or_not() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+            };
+
+            awake.set(true, || None);
+            awake.set(false, || None);
+
+            assert_eq!(awake.jobs, 0);
+        }
+
+        #[test]
+        fn logind_is_asked_to_refuse_sleep_and_to_wait_on_the_pipe() {
+            assert!(INHIBIT.contains(&"--what=sleep"));
+            assert!(INHIBIT.contains(&"--mode=block"));
+            assert_eq!(INHIBIT.last(), Some(&"cat"));
         }
     }
 }
