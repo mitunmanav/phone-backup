@@ -1,6 +1,7 @@
 //! Sorting a backup's photos and videos into year and month folders.
 
 use super::time::local;
+use crate::backup::rel;
 use crate::disk::Inside;
 use crate::disk::{Staged, fold_case};
 use crate::job::Msg;
@@ -52,7 +53,8 @@ impl Sorted {
 /// own date, or else the date the phone gave the file. The backup's own files are only read:
 /// changing an exported copy never changes the backup. A copy already there from an earlier
 /// export is kept; a same-named file that is not this photo gets " (2)", " (3)"... instead.
-/// Err when the backup's files cannot be listed: that is not a backup without photos.
+/// A photo that does not match its checksum is not copied: it was damaged after the backup.
+/// Err when the backup's files or checksums cannot be read: that is not a backup without photos.
 pub(crate) fn sort_photos(
     root: &Path,
     to: &Path,
@@ -78,6 +80,9 @@ pub(crate) fn sort_photos(
         unread: listing.note(),
         ..Sorted::default()
     };
+    // Each plain photo is checked against its checksum as it is copied, so one damaged since the
+    // backup is not exported as if it were whole. Sealed photos are checked by opening them.
+    let sums = restore::backup_sums(root)?;
     let mut taken = HashSet::new();
     // Every photo is read never through a link or junction, even one swapped in after the
     // listing.
@@ -114,8 +119,10 @@ pub(crate) fn sort_photos(
                 }
             };
         if !there {
-            let copied =
-                fs::create_dir_all(&dir).and_then(|()| copy_out(&inside, path, &target, time));
+            let listed = sums.as_ref().and_then(|s| s.get(rel(root, path).as_str()));
+            let want = store::own_listed_sum(path, listed.map(String::as_str));
+            let copied = fs::create_dir_all(&dir)
+                .and_then(|()| copy_out(&inside, path, &target, time, want));
             if let Err(e) = copied {
                 done.failed.push((path.clone(), e.to_string()));
                 continue;
@@ -223,12 +230,27 @@ fn same_photo(src: &Path, existing: &Path) -> bool {
 
 /// Copies a backup file, opened if sealed, to `dest` under a side name first, with the file
 /// time `time`. A file is never linked to the backup's own copy, and never read through a link.
-fn copy_out(inside: &Inside, src: &Path, dest: &Path, time: Option<SystemTime>) -> io::Result<()> {
+/// With `want`, the file's SHA-256 in the backup's checksums, a copy that does not match it is
+/// not kept: the file was damaged after the backup.
+fn copy_out(
+    inside: &Inside,
+    src: &Path,
+    dest: &Path,
+    time: Option<SystemTime>,
+    want: Option<&str>,
+) -> io::Result<()> {
     let mut staged = Staged::new(dest)?;
     {
         let mut w = BufWriter::new(staged.file()?);
-        io::copy(&mut StoredFile::at(src).open_inside(inside)?, &mut w)?;
+        let (mut from, sum) = StoredFile::at(src).open_hashed_inside(inside)?;
+        io::copy(&mut from, &mut w)?;
         w.flush()?;
+        if want.is_some_and(|want| !sum.hex().eq_ignore_ascii_case(want)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "it does not match its checksum, so it was damaged after the backup; Verify tells more",
+            ));
+        }
     }
     if let Some(time) = time {
         staged.file()?.set_modified(time)?;
@@ -466,7 +488,7 @@ mod tests {
         let inside = crate::disk::Inside::new(dir.path());
 
         assert!(photo_month(&inside, &photo).is_none());
-        assert!(copy_out(&inside, &photo, &to.path().join("a.jpg"), None).is_err());
+        assert!(copy_out(&inside, &photo, &to.path().join("a.jpg"), None, None).is_err());
         assert!(!to.path().join("a.jpg").exists());
     }
 
@@ -696,6 +718,30 @@ mod tests {
         let e = found.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(e.to_string().contains("a.jpg"), "{e}");
+    }
+
+    #[test]
+    fn a_photo_damaged_since_the_backup_is_not_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let camera = root.path().join("files/DCIM");
+        fs::create_dir_all(&camera).unwrap();
+        let (bad, good) = (camera.join("a.jpg"), camera.join("b.jpg"));
+        fs::write(&bad, "one").unwrap();
+        fs::write(&good, "two").unwrap();
+        let both = [bad.clone(), good.clone()];
+        crate::backup::update_sums(root.path(), &both, &both, &|_| {}).unwrap();
+        // The disk changed a byte of a.jpg after the backup checked it.
+        fs::write(&bad, "onE").unwrap();
+        let to = root.path().join("exports/photos");
+
+        let done = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert_eq!(done.sorted, 1);
+        assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+        assert_eq!(done.failed[0].0, bad);
+        assert!(done.failed[0].1.contains("checksum"), "{:?}", done.failed);
+        let exported: Vec<_> = crate::disk::walk(&to, |_| false).files;
+        assert_eq!(exported.len(), 1, "only b.jpg is exported");
     }
 
     #[test]

@@ -507,7 +507,7 @@ fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
 
 /// The checksums of the backup `root`, or None for a backup from before checksums. Err when the
 /// file is there but cannot be read: every file would then look cut off.
-pub(super) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, String>>, String> {
+pub(crate) fn backup_sums(root: &Path) -> Result<Option<BTreeMap<BackupRel, String>>, String> {
     if !root.at(&BackupRel::fixed(CHECKSUMS)).exists() {
         return Ok(None);
     }
