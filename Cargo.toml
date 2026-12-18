@@ -57,6 +57,11 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 # src/app/main.rs). Already in the build through eframe; named here to leave Vulkan out.
 wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles", "parking_lot", "std", "wgsl"], optional = true }
 
+# Linux asks the system about its drives (free space, what kind of drive) through rustix, a
+# safe wrapper of the system calls. Already in the build through nusb, which mtp-rs uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 # Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.37.0", features = ["persistence"], optional = true }
