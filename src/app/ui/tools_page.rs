@@ -84,11 +84,18 @@ const TOOLS: [Tool; 7] = [
         id: "scrcpy",
         short: "See screen",
         name: "See the phone's screen",
-        note: "Shows and controls the phone from this PC, using scrcpy, a free app by Genymobile.",
+        note: concat!(
+            "Shows and controls the phone from ",
+            phone_backup::this_pc!(),
+            ", using scrcpy, a free app by Genymobile."
+        ),
         glyph: "\u{E7F4}",
         safe: "",
         input: (ICON_PHONE, "The phone's screen"),
-        output: ("\u{E7F4}", "A window on this PC"),
+        output: (
+            "\u{E7F4}",
+            concat!("A window on ", phone_backup::this_pc!()),
+        ),
     },
 ];
 
