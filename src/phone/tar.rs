@@ -117,6 +117,8 @@ pub(crate) struct Reader<R> {
     pad: u64,
     /// Set once the two blocks of zeros came: the archive is over.
     ended: bool,
+    /// Where each chunk of data is read, one for every entry of the stream.
+    buf: Vec<u8>,
 }
 
 impl<R: Read> Reader<R> {
@@ -126,6 +128,7 @@ impl<R: Read> Reader<R> {
             left: 0,
             pad: 0,
             ended: false,
+            buf: vec![0u8; CHUNK],
         }
     }
 
@@ -220,12 +223,11 @@ impl<R: Read> Reader<R> {
         let mut first = [0u8; BLOCK];
         let mut have = 0usize;
         let had_data = self.left > 0;
-        let mut buf = vec![0u8; CHUNK];
         while self.left > 0 || self.pad > 0 {
             let from_data = self.left > 0;
             let want = if from_data { self.left } else { self.pad };
             let n = usize::try_from(want).map_or(CHUNK, |w| w.min(CHUNK));
-            let part = buf.get_mut(..n).ok_or_else(|| bad("wrong length"))?;
+            let part = self.buf.get_mut(..n).ok_or_else(|| bad("wrong length"))?;
             self.from.read_exact(part).map_err(cut)?;
             if from_data {
                 out.write_all(part)?;
@@ -655,6 +657,24 @@ mod tests {
         assert_eq!(got[0].1, b"hello");
         assert_eq!(got[3].1, big);
         assert!(got.iter().all(|(e, _, odd)| e.kind == Kind::File && !odd));
+    }
+
+    #[test]
+    fn a_small_file_after_a_big_one_comes_with_only_its_own_bytes() {
+        let big: Vec<u8> = (0..150_000u32).map(|i| (i % 253) as u8).collect();
+        let mut tar = file("big.bin", &big, 7);
+        tar.extend(file("small.txt", b"hi", 8));
+        // A file whose bytes start with zeros, read after others into the same buffer.
+        tar.extend(file("zeros", &[0; 600], 9));
+        tar.extend(file("after.txt", b"after", 10));
+        tar.extend(end());
+
+        let got = all(&tar).unwrap();
+
+        let data: Vec<&[u8]> = got.iter().map(|(_, d, _)| d.as_slice()).collect();
+        assert_eq!(data, [&big[..], b"hi", &[0; 600], b"after"]);
+        let odd: Vec<bool> = got.iter().map(|(.., odd)| *odd).collect();
+        assert_eq!(odd, [false, false, true, false]);
     }
 
     #[test]
