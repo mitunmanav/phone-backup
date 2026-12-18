@@ -1,9 +1,10 @@
 //! The calendar: the backup's events, and an ICS file that Google Calendar, Outlook and phones
 //! can import.
 
-use super::text::{EVENT_KEYS, rows};
+use super::text::{EVENT_KEYS, records, rows};
 use super::time::{utc_date, utc_stamp};
 use super::zone;
+use crate::phone::helper::text_rows;
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use serde_json::Value;
@@ -39,22 +40,29 @@ pub(crate) struct Event {
 }
 
 /// The events of calendar.txt, each file read once. The helper app's calendar.json adds what
-/// the text does not have: lengths, left-out times, and which are cancelled. It fits when it
-/// reads as a list with one item for each row; one that is damaged or left from another
-/// backup cannot tell which events were deleted or cancelled, so then there are none: None.
-/// Without calendar.json (None or empty), the text alone.
+/// the text does not have: lengths, left-out times, and which are cancelled. It fits when its
+/// items, written as text rows, are the very rows of calendar.txt, as the restore checks it:
+/// the text of a run that wrote a JSON is that JSON's own rows. One that is damaged or left
+/// from another backup cannot tell which events were deleted or cancelled, so then there are
+/// none: None. Without calendar.json (None or empty), the text alone.
 pub(crate) fn checked_events(text: &str, json: Option<&str>) -> Option<Vec<Event>> {
-    let rows = rows(text, &EVENT_KEYS);
     match json.filter(|j| !j.is_empty()) {
-        Some(json) => items(json, rows.len()).map(|items| items.iter().map(from_item).collect()),
-        None => Some(rows.iter().map(|r| from_row(r)).collect()),
+        Some(json) => items(json, text).map(|items| items.iter().map(from_item).collect()),
+        None => Some(
+            rows(text, &EVENT_KEYS)
+                .iter()
+                .map(|r| from_row(r))
+                .collect(),
+        ),
     }
 }
 
-fn items(json: &str, rows: usize) -> Option<Vec<Value>> {
+fn items(json: &str, text: &str) -> Option<Vec<Value>> {
     serde_json::from_str::<Vec<Value>>(json)
         .ok()
-        .filter(|items| items.len() == rows)
+        .filter(|items| {
+            records(&text_rows(items, &EVENT_KEYS), &EVENT_KEYS) == records(text, &EVENT_KEYS)
+        })
 }
 
 fn from_row(row: &[String]) -> Event {
@@ -452,7 +460,7 @@ mod tests {
     #[test]
     fn a_calendar_json_that_does_not_fit_gives_no_events() {
         let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
-        let fits = r#"[{"title":"Now","dtstart":"5","eventStatus":"2"}]"#;
+        let fits = r#"[{"title":"Now","dtstart":"5","allDay":"0","eventStatus":"2"}]"#;
         assert_eq!(checked_events(text, Some("[]")), None);
         assert_eq!(checked_events(text, Some("[{")), None);
         let from_json = checked_events(text, Some(fits)).unwrap();
@@ -531,9 +539,11 @@ mod tests {
             {"title":"Old","dtstart":"9","deleted":"1"},
             {"title":"Called off","dtstart":"9","eventStatus":"2"}
         ]"#;
-        let text = (0..5)
-            .map(|i| format!("Row: {i} title=x, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n"))
-            .collect::<String>();
+        // The text the backup wrote from that JSON.
+        let text = text_rows(
+            &serde_json::from_str::<Vec<Value>>(json).unwrap(),
+            &EVENT_KEYS,
+        );
         let ics = ics(&events(&text, Some(json)));
         assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2, "{ics}");
         assert!(ics.contains("SUMMARY:Gym\r\n"));
@@ -543,7 +553,10 @@ mod tests {
     #[test]
     fn only_a_calendar_json_with_an_item_for_each_row_fits() {
         let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
-        assert!(json_fits(text, r#"[{"title":"Now","dtstart":"5"}]"#));
+        assert!(json_fits(
+            text,
+            r#"[{"title":"Now","dtstart":"5","allDay":"0"}]"#
+        ));
         assert!(!json_fits(text, r#"[{"title":"Now","dtstart":"5"}"#));
         assert!(!json_fits(text, "[]"));
         assert!(!json_fits(text, "not json"));
@@ -576,6 +589,15 @@ mod tests {
             ..event("1767225600000")
         };
         assert!(ics(&[timed]).contains("\r\nRRULE:FREQ=WEEKLY;UNTIL=20260301T000000Z\r\n"));
+    }
+
+    #[test]
+    fn a_calendar_json_with_as_many_rows_but_other_events_is_not_used() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        let other = r#"[{"title":"Stale","dtstart":"1","allDay":"0","deleted":"1"}]"#;
+        assert_eq!(checked_events(text, Some(other)), None);
+        let found = events(text, Some(other));
+        assert_eq!((found[0].title.as_str(), found[0].hidden), ("Now", false));
     }
 
     #[test]

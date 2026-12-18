@@ -408,7 +408,7 @@ fn the_read_page_leaves_out_cancelled_events() {
             ("data/calendar.txt", &(row(0, "Gym") + &row(1, "Gym off"))),
             (
                 "data/calendar.json",
-                r#"[{"title":"Gym","dtstart":"1767225600000"},{"title":"Gym off","dtstart":"1767225600000","eventStatus":"2"}]"#,
+                r#"[{"title":"Gym","dtstart":"1767225600000","allDay":"0"},{"title":"Gym off","dtstart":"1767225600000","allDay":"0","eventStatus":"2"}]"#,
             ),
         ],
     );
