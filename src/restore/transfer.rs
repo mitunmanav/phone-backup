@@ -122,15 +122,15 @@ fn recall_unread(root: &Path) -> [bool; 4] {
 }
 
 /// True when every file of `ran` is still a plain file, of the size and time the check of
-/// `root` saw (when it saw the file).
+/// `root` saw. A file the check did not see, or a folder no check of this session saw, is not
+/// as checked: what moves must be what the check showed.
 fn as_checked(root: &Path, ran: &HashSet<PathBuf>) -> bool {
     let map = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     let stamps = map.as_ref().and_then(|m| m.get(root)).map(|c| &c.stamps);
     ran.iter()
         .all(|f| match (stamp(f), stamps.and_then(|s| s.get(f))) {
-            (None, _) => false,
             (Some(now), Some(then)) => now == *then,
-            (Some(_), None) => true,
+            _ => false,
         })
 }
 
@@ -334,6 +334,23 @@ mod tests {
 
         assert!(before);
         assert!(!as_checked(dir.path(), &ran));
+    }
+
+    #[test]
+    fn a_file_the_check_did_not_see_is_not_as_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jpg");
+        let ran = HashSet::from([file.clone()]);
+        // The check could not see the file, then it was put there.
+        remember_check(dir.path(), &summary(&[], &[], &[]), &ran);
+        std::fs::write(&file, "a").unwrap();
+        // And a folder never checked at all.
+        let other = tempfile::tempdir().unwrap();
+        let unchecked = other.path().join("b.jpg");
+        std::fs::write(&unchecked, "b").unwrap();
+
+        assert!(!as_checked(dir.path(), &ran));
+        assert!(!as_checked(other.path(), &HashSet::from([unchecked])));
     }
 
     #[test]
