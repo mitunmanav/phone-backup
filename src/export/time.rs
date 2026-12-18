@@ -87,6 +87,13 @@ fn read_zone() -> Zone {
     }
 }
 
+/// For tests elsewhere: local times on this thread are in the zone `name` (such as
+/// "Asia/Kolkata"; UTC for a name chrono-tz does not know) until the answer is dropped.
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn hold_zone_named(name: &str) -> ZoneHeld {
+    hold(name.parse().ok())
+}
+
 /// The zone named by `TZ`, else by the file `/etc/localtime` links to, else by `/etc/timezone`
 /// (Debian and Ubuntu keep one), as the C library reads them.
 #[cfg(target_os = "linux")]

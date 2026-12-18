@@ -1240,8 +1240,26 @@ fn stamp_now() -> String {
     )
 }
 
+/// The local date and time as a folder name, in the zone Linux names; UTC when it names none.
+#[cfg(target_os = "linux")]
+fn stamp_now() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    local_stamp(ms)
+}
+
+/// Unix time in ms as a folder name in local time: "2026-11-10_143205".
+#[cfg(target_os = "linux")]
+fn local_stamp(ms: i64) -> String {
+    crate::export::time::local(ms).map_or_else(
+        || stamp(ms.div_euclid(1000)),
+        |[y, mo, d, h, mi, s]| format!("{y}-{mo:02}-{d:02}_{h:02}{mi:02}{s:02}"),
+    )
+}
+
 /// The UTC date and time as a folder name, where the local time zone is not read.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn stamp_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1504,6 +1522,15 @@ mod tests {
         assert_eq!(*read(None).unwrap(), "two");
         assert_eq!(file_as_of(root, None, "data/none.txt"), Ok(None));
         forget(root);
+    }
+
+    /// A Linux user in India sees the clock on their wall in the folder name, not UTC.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_runs_by_local_time_on_linux() {
+        let _india = crate::export::time::hold_zone_named("Asia/Kolkata");
+        assert_eq!(local_stamp(1_794_407_525_000), "2026-11-11_200205");
+        assert_eq!(local_stamp(0), "1970-01-01_053000");
     }
 
     #[test]
