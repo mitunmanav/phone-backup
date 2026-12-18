@@ -372,8 +372,20 @@ fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
 
 /// The phone side failed, so the advice is about the phone.
 fn phone(e: mtp_rs::Error) -> String {
+    #[cfg(target_os = "linux")]
+    if e.is_exclusive_access() {
+        return HELD.to_string();
+    }
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
 }
+
+/// Linux file managers open a phone in File transfer mode the moment it is plugged in, and hold it
+/// until it is ejected; no other program can reach it meanwhile. The app never closes the other
+/// program itself: the user may be copying files in it.
+#[cfg(target_os = "linux")]
+const HELD: &str = "Another program is using the phone, most likely your file manager. \
+    Close the phone's window there and press Eject next to the phone, keep the cable in, then press \
+    Try again.";
 
 /// Saves the ID `id` at the top of the phone's own storage (see `tag`). True only when the phone
 /// then gives it back. A file of that name already there, which is not a valid ID, is left as it
@@ -1974,6 +1986,24 @@ mod tests {
     #[test]
     fn the_serial_of_a_phone_without_one_is_shared() {
         assert!(shared_serial("????????"));
+    }
+
+    /// On Linux the file manager may hold the phone; the user is told how to let it go, and the
+    /// app never closes the other program itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_phone_held_by_the_file_manager_asks_for_an_eject() {
+        let told = phone(mtp_rs::Error::ExclusiveAccess);
+        assert!(told.contains("file manager"), "{told}");
+        assert!(told.contains("Eject"), "{told}");
+        assert!(told.ends_with("Try again."), "{told}");
+    }
+
+    #[test]
+    fn other_phone_failures_name_the_cable_and_the_lock() {
+        let told = phone(mtp_rs::Error::Timeout);
+        assert!(told.contains("Check the cable"), "{told}");
+        assert!(!told.contains("Eject"), "{told}");
     }
 
     #[test]
