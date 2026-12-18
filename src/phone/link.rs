@@ -573,8 +573,10 @@ impl Link {
                 folders.entry(dir).or_default().push(i);
             }
         }
-        let small = folders.values().map(Vec::len).sum::<usize>();
-        if small >= STREAM_LEAST && self.streams(serial) {
+        // Each folder is a stream of its own, so one with fewer small files than a stream is
+        // worth has them copied alone.
+        folders.retain(|_, all| all.len() >= STREAM_LEAST);
+        if !folders.is_empty() && self.streams(serial) {
             let mut go_on = self.go_on(serial);
             for (dir, all) in &folders {
                 for part in stream_parts(dir, all, files) {
@@ -862,8 +864,8 @@ struct Streamed {
 /// little to send again. A run on a real phone (checklist) is where this is tuned.
 pub(crate) const STREAM_MOST: u64 = 256 * 1024;
 
-/// The fewest small files worth a stream: starting `tar` on an old phone costs about as much as
-/// a few requests.
+/// The fewest small files of one phone folder worth a stream: starting `tar` on an old phone costs
+/// about as much as a few requests, and each folder starts its own.
 pub(crate) const STREAM_LEAST: usize = 4;
 
 /// The `tar` line that sends the files `names` of the phone folder `dir`, its error output
@@ -1653,6 +1655,33 @@ pub(crate) mod tests {
         // Three names tar could take, fewer than a stream is worth.
         assert_eq!(streams_run(&fake), 0);
         assert!(fake.lines.lock().unwrap().is_empty());
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn a_folder_with_fewer_small_files_than_a_stream_is_worth_copies_them_alone() {
+        use crate::phone::wire::fake::Tar;
+        // Five folders of one small file each, and one of four.
+        let mut files: Vec<(String, Vec<u8>)> = (0..5)
+            .map(|f| (format!("/sdcard/F{f}/one{f}.jpg"), vec![b'a' + f as u8; 10]))
+            .collect();
+        files.extend((0..4).map(|n| (format!("/sdcard/G/four{n}.jpg"), vec![b'k' + n as u8; 20])));
+        let fake = fake_with(&files, Tar::Good);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        let landed = link.pull_listed(SERIAL, &listed(&files), dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            assert_eq!(
+                copy.as_ref().unwrap().sum,
+                crate::backup::sha256(&at).unwrap()
+            );
+        }
+        // Only the folder of four is worth a stream; each lone file is one request.
+        assert_eq!(streams_run(&fake), 1);
         assert_eq!(fake.recvs.load(Ordering::Relaxed), 5);
     }
 
