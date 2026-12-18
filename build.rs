@@ -38,13 +38,19 @@ fn main() {
         },
     };
     if let Some(problem) = problem {
+        // The commands of the system the build runs on: the Windows ones, or their Linux twins.
+        let (gradle, script) = if cfg!(windows) {
+            (r"companion\gradlew.bat", "build-helper.ps1")
+        } else {
+            ("companion/gradlew", "./build-helper.sh")
+        };
         if required {
             panic!(
-                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
+                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: {gradle} -p companion assembleRelease"
             );
         }
         println!(
-            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
+            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run {script} (or {gradle} -p companion assembleRelease) first."
         );
         std::fs::write(&embedded, b"").unwrap();
     }

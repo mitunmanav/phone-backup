@@ -272,6 +272,14 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
   fake phone's `stop_after_pulls` stands in for Stop.
 - A password test calls `password::forget(root)` at the end.
 
+## Linux build
+
+The Linux version is still being built. On Linux, `./build-helper.sh` builds the phone helper and
+then the release program with it inside, as `build-helper.ps1` does on Windows: it makes
+`target/release/phone-backup`. It needs the same Java and Android SDK, from Android Studio for
+Linux. Checking the Windows code from Linux (see the start of this file) also needs the MinGW
+compiler for the program's icon: `sudo apt install gcc-mingw-w64-x86-64` on Ubuntu or Debian.
+
 ## Store package
 
 To check the Microsoft Store package on Windows (needs the Windows SDK, and the Android SDK for
