@@ -40,7 +40,7 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     }
     let new = path.with_file_name(name);
     // On Windows a name that differs only in capitals finds the backup itself.
-    let itself = fs::canonicalize(&new).ok() == fs::canonicalize(path).ok();
+    let itself = same_folder(&new, path);
     if new.exists() && !itself {
         return Err("A folder with that name is already there.".into());
     }
@@ -52,6 +52,11 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     })?;
     only_run.moved_to(&new);
     Ok(new)
+}
+
+/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
@@ -904,6 +909,16 @@ mod tests {
         assert_eq!(moved, root.path().join("Mum's old phone"));
         assert_eq!(folder_size(&moved), 5);
         assert!(!a.exists() && b.exists());
+    }
+
+    #[test]
+    fn two_folders_that_cannot_be_looked_at_are_not_known_to_be_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("gone a"), root.path().join("gone b"));
+        assert!(!same_folder(&a, &b));
+        fs::create_dir(&a).unwrap();
+        assert!(same_folder(&a, &a));
+        assert!(!same_folder(&a, &b));
     }
 
     #[test]
