@@ -2335,3 +2335,86 @@ fn plain_copies_a_crash_left_go_at_the_next_start() {
         .collect();
     assert_eq!(left, ["other"]);
 }
+
+/// A backup made on one system and read on the other: the Windows and Linux CI jobs each make one
+/// and read the other's ("Backups across systems" in .github/workflows/ci.yml). Names Windows
+/// cannot hold, a name longer in bytes than in letters, contacts, calls, calendar and texts must
+/// all come back to a phone as they were, whichever system made the backup.
+mod across_systems {
+    use super::quiet;
+    use crate::common::{FakePhone, TIME, all_but_apps};
+    use phone_backup::backup::{Pick, adb_backup, verify};
+    use phone_backup::library::saved_backups;
+    use phone_backup::restore::restore_version;
+    use std::path::PathBuf;
+
+    /// The same phone on both systems, built afresh each time.
+    fn phone() -> FakePhone {
+        let ms = TIME * 1000;
+        let phone = FakePhone::with_helper();
+        phone.put("/sdcard/DCIM/Camera/IMG_0001.jpg", "photo");
+        phone.put("/sdcard/Download/CON.txt", "a device name on Windows");
+        phone.put("/sdcard/Download/what?.txt", "a character Windows refuses");
+        phone.put(
+            "/sdcard/Download/a:b/inside.txt",
+            "inside a folder Windows refuses",
+        );
+        phone.put("/sdcard/Download/draft.", "a name ending in a dot");
+        phone.put(
+            // Three bytes a letter: within what both systems' drives hold, so the folder copies
+            // across as it is.
+            &format!("/sdcard/Documents/{}.txt", "名".repeat(80)),
+            "long",
+        );
+        phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+        phone.add_call("+919845012345", ms, 42, 1);
+        phone.add_event("Dentist", ms, ms + 3_600_000, "");
+        phone.add_text("+919845012345", ms, 1, "Running late");
+        phone
+    }
+
+    fn folder_in(var: &str) -> PathBuf {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("set {var} to the folder of backups"))
+    }
+
+    #[test]
+    #[ignore = "makes a backup for the other system's CI job: set PB_ACROSS_OUT to a new folder"]
+    fn makes_a_backup_for_the_other_system() {
+        let out = folder_in("PB_ACROSS_OUT");
+        std::fs::create_dir_all(&out).unwrap();
+        let s = adb_backup(&phone(), "Pixel", &out, all_but_apps(), &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+    }
+
+    #[test]
+    #[ignore = "reads the other system's CI backup: set PB_ACROSS_IN to its folder of backups"]
+    fn a_backup_made_on_the_other_system_restores_as_it_was() {
+        let found = saved_backups(&folder_in("PB_ACROSS_IN"));
+        assert_eq!(found.len(), 1, "one backup, from the other system");
+        let root = &found[0].path;
+        assert_eq!(found[0].personal, [true; 4]);
+
+        let checked = verify(root, &quiet).unwrap();
+        assert!(checked.starts_with("All "), "{checked}");
+
+        let old = phone();
+        let new = FakePhone::with_helper();
+        let pick = Pick {
+            data: true,
+            ..all_but_apps()
+        };
+        let (said, failed) =
+            restore_version(&new, "Pixel", root, pick, None, None, false, &quiet).unwrap();
+        assert_eq!(failed, 0, "{said}");
+        assert_eq!(new.paths(), old.paths(), "{said}");
+        for path in old.paths() {
+            assert_eq!(new.file(&path), old.file(&path), "{path}");
+        }
+        assert_eq!(new.contacts(), old.contacts());
+        assert_eq!(new.calls(), old.calls());
+        assert_eq!(new.events(), old.events());
+        assert_eq!(new.texts(), old.texts());
+    }
+}
