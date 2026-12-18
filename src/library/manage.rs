@@ -963,6 +963,36 @@ mod tests {
         assert!(!a.exists() && b.exists());
     }
 
+    /// Windows' Recycle Bin takes paths of at most 260 characters. A backup with a longer path
+    /// inside goes whole or stays whole, never half moved.
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_with_a_long_path_inside_is_deleted_whole_or_left_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        let deep = format!("files/{}/{}/x.jpg", "d".repeat(120), "e".repeat(120));
+        put(
+            &a,
+            &[
+                ("files/a.jpg", "a"),
+                (deep.as_str(), "x"),
+                ("files/z.jpg", "z"),
+            ],
+        );
+        assert!(a.join(&deep).as_os_str().len() > 260);
+
+        let deleted = delete_backup(&a);
+
+        match deleted {
+            Ok(_) => assert!(!a.exists()),
+            Err(e) => {
+                assert!(a.join("files/a.jpg").exists(), "{e}");
+                assert!(a.join(&deep).exists(), "{e}");
+                assert!(a.join("files/z.jpg").exists(), "{e}");
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_deleted_backup_does_not_keep_its_key_in_memory() {
