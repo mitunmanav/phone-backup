@@ -4,7 +4,7 @@
 //! that names the process and computer holding it. Its staging name keeps it out of every walk,
 //! list and archive of the backup.
 
-use super::staging::{reserve, reserve_beside, staging_path};
+use super::staging::{patiently, reserve, reserve_beside, staging_path};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -169,7 +169,8 @@ fn make_whole(path: &Path, text: &str) -> io::Result<()> {
         .and_then(|()| file.sync_all());
     drop(file);
     let linked = written.and_then(|()| fs::hard_link(&aside, path));
-    let _ = fs::remove_file(&aside);
+    // A virus scanner may hold the new file for a moment while it looks at it.
+    let _ = patiently(Duration::from_millis(50), || fs::remove_file(&aside));
     match linked {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists && !path.exists() => {
             let mut file = File::create_new(path)?;

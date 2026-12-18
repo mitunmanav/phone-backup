@@ -560,7 +560,7 @@ pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Runs `step` again, `wait` apart and up to ten more times, while another program holds a
 /// file it needs.
-fn patiently<T>(
+pub(super) fn patiently<T>(
     wait: std::time::Duration,
     mut step: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
