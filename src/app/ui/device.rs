@@ -238,8 +238,9 @@ impl App {
         }
         if let Some(e) = &self.adb_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
-            if disk::is_packaged() {
-                // The Store version cannot change its own folder: name the one it can.
+            if disk::is_packaged() || cfg!(target_os = "linux") {
+                // The Store version cannot change its own folder, and Linux never looks beside
+                // the program: name the folder that is looked in.
                 ui.add(
                     egui::Label::new("Or put Google's platform-tools folder here yourself:").wrap(),
                 );

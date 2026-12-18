@@ -41,7 +41,10 @@ fn run_tool(c: &mut Command) -> Result<(), String> {
 /// Downloads Google's Platform Tools into this app's tools folder, where `adb_path` looks. The
 /// caller has the user's agreement to Google's terms.
 pub fn get_adb() -> Result<(), String> {
-    let dir = crate::disk::tools_dir().ok_or("This app's folder cannot be found.")?;
+    let dir = crate::disk::tools_dir().ok_or(crate::by_system!(
+        "This app's folder cannot be found.",
+        "Your home folder cannot be found."
+    ))?;
     make_tools_dir(&dir)?;
     get_adb_into(&dir)
 }
@@ -52,9 +55,9 @@ fn make_tools_dir(dir: &Path) -> Result<(), String> {
 
 /// The tools folder could not be made. For a download that is already its second choice,
 /// after this app's own folder, so moving the app is the way out. The Store version has
-/// nowhere else to go.
+/// nowhere else to go, and neither does Linux, where the tools folder is always in the home folder.
 fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
-    if crate::disk::is_packaged() {
+    if crate::disk::is_packaged() || cfg!(target_os = "linux") {
         format!("Cannot save to {}: {e}. Try again.", dir.display())
     } else {
         format!(
@@ -305,6 +308,16 @@ fn retried<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tools_folder_that_cannot_be_made_names_the_way_out() {
+        let e = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = cannot_save(Path::new("tools"), &e);
+        assert!(text.starts_with("Cannot save to tools: "), "{text}");
+        // Moving the program helps only where the tools folder can sit beside it.
+        let moving_helps = cfg!(not(target_os = "linux")) && !crate::disk::is_packaged();
+        assert_eq!(text.contains("Move this app"), moving_helps, "{text}");
+    }
 
     /// Zips the `platform-tools` folder inside `src` into `zip`, as Google ships it.
     #[cfg(windows)]
