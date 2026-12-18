@@ -1753,10 +1753,10 @@ mod tests {
     #[test]
     fn files_sort_by_name_date_size_and_type() {
         let list = [
-            (PathBuf::from(r"b\Zed.jpg"), 300, 10),
-            (PathBuf::from(r"a\apple.mp4"), 900, 30),
-            (PathBuf::from(r"a\Mango.jpg.pbenc"), 100, 20),
-            (PathBuf::from(r"c\kiwi.pdf"), 300, 30),
+            (Path::new("b").join("Zed.jpg"), 300, 10),
+            (Path::new("a").join("apple.mp4"), 900, 30),
+            (Path::new("a").join("Mango.jpg.pbenc"), 100, 20),
+            (Path::new("c").join("kiwi.pdf"), 300, 30),
         ];
         let order = |by| {
             let mut rows = vec![0, 1, 2, 3];
@@ -1853,13 +1853,15 @@ mod tests {
 
     #[test]
     fn the_folder_list_counts_each_folders_own_files_and_one_shows_only_those() {
-        let backup = PathBuf::from(r"E:\b");
-        let file = |p: &str| (backup.join("files").join(p), 1, 0);
+        let backup = PathBuf::from(if cfg!(windows) { r"E:\b" } else { "/media/b" });
+        // A path inside the backup's files, one folder at a time, as each system writes it.
+        let inside = |p: &str| p.split('/').collect::<PathBuf>();
+        let file = |p: &str| (backup.join("files").join(inside(p)), 1, 0);
         let list = [
-            file(r"DCIM\Camera\a.jpg"),
-            file(r"Download\x.pdf"),
-            file(r"DCIM\Camera\b.jpg"),
-            file(r"DCIM\c.jpg"),
+            file("DCIM/Camera/a.jpg"),
+            file("Download/x.pdf"),
+            file("DCIM/Camera/b.jpg"),
+            file("DCIM/c.jpg"),
             file("loose.txt"),
         ];
 
@@ -1872,12 +1874,12 @@ mod tests {
             names,
             [
                 ("Not in a folder".to_string(), 1),
-                (r"DCIM".into(), 1),
-                (r"DCIM\Camera".into(), 2),
-                (r"Download".into(), 1),
+                ("DCIM".into(), 1),
+                (inside("DCIM/Camera").display().to_string(), 2),
+                ("Download".into(), 1),
             ]
         );
-        let camera = backup.join(r"files\DCIM\Camera");
+        let camera = backup.join("files").join(inside("DCIM/Camera"));
         assert_eq!(files_in(&list, Some(&camera)), [0, 2]);
         assert_eq!(files_in(&list, None), [0, 1, 2, 3, 4]);
     }
