@@ -305,14 +305,22 @@ pub fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| if refused(c) { '_' } else { c })
         .collect();
-    let mut s = shortened(s);
-    if s.ends_with(['.', ' ']) {
-        s = s.trim_end_matches(['.', ' ']).to_string() + "_";
-    }
+    let mut s = no_trailing_dot(shortened(s));
     if is_device_name(&s) || s.is_empty() {
         s.insert(0, '_');
+        // The `_` may take a long name one past the most: cut it again.
+        s = no_trailing_dot(shortened(s));
     }
     s
+}
+
+/// `name` with a trailing dot or space, which Windows drops, turned into `_`.
+fn no_trailing_dot(name: String) -> String {
+    if name.ends_with(['.', ' ']) {
+        name.trim_end_matches(['.', ' ']).to_string() + "_"
+    } else {
+        name
+    }
 }
 
 /// True for a name Windows takes for a device, such as CON, NUL, COM1 or CONIN$, with any
@@ -968,6 +976,9 @@ mod tests {
         assert_eq!(spaced, format!("{}_", "c".repeat(239)));
         // Short names are left alone.
         assert_eq!(safe_name(&"d".repeat(240)), "d".repeat(240));
+        // A device name gets its `_` within the most, so " (2)" still fits after it.
+        let device = safe_name(&format!("CON.{}", "e".repeat(300)));
+        assert_eq!(device, format!("_CON.{}", "e".repeat(235)));
     }
 
     #[test]
