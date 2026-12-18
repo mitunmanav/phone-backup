@@ -1,7 +1,8 @@
 //! Phone times as dates: in this computer's time zone, or in UTC.
 //!
-//! UTC is worked out here, the same on every system. Only the local time asks Windows, which
-//! knows the computer's time zone and its daylight saving rules; elsewhere local time is UTC.
+//! UTC is worked out here, the same on every system. The local time asks Windows, which knows the
+//! computer's time zone and its daylight saving rules; on Linux the zone's name comes from the
+//! system and its rules from chrono-tz. Elsewhere, or when Linux names no zone, local time is UTC.
 
 /// [year, month, day, hour, minute, second].
 pub(crate) type Parts = [u16; 6];
@@ -22,13 +23,18 @@ pub(crate) fn when_ms(ms: i64) -> String {
 #[cfg(windows)]
 type Zone = Option<windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>;
 
-#[cfg(windows)]
+/// This computer's time zone as Linux names it, with chrono-tz's rules for it; None when the
+/// system names none that chrono-tz knows.
+#[cfg(target_os = "linux")]
+type Zone = Option<chrono_tz::Tz>;
+
+#[cfg(any(windows, target_os = "linux"))]
 thread_local! {
     /// The zone [`hold_zone`] read for this thread, while it is held.
     static HELD: std::cell::RefCell<Option<Zone>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(windows, test))]
+#[cfg(all(any(windows, target_os = "linux"), test))]
 thread_local! {
     static ZONE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -36,25 +42,30 @@ thread_local! {
 /// Keeps the time zone read by [`hold_zone`] until it is dropped.
 #[must_use]
 pub(crate) struct ZoneHeld {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     before: Option<Zone>,
 }
 
 /// Reads this computer's time zone once for every local time this thread works out until the
-/// answer is dropped, so a long list of times does not ask Windows for each one.
+/// answer is dropped, so a long list of times does not ask the system for each one.
 pub(crate) fn hold_zone() -> ZoneHeld {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
-        let zone = read_zone();
-        ZoneHeld {
-            before: HELD.with(|h| h.borrow_mut().replace(zone)),
-        }
+        hold(read_zone())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     ZoneHeld {}
 }
 
-#[cfg(windows)]
+/// Uses `zone` for every local time this thread works out until the answer is dropped.
+#[cfg(any(windows, target_os = "linux"))]
+fn hold(zone: Zone) -> ZoneHeld {
+    ZoneHeld {
+        before: HELD.with(|h| h.borrow_mut().replace(zone)),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for ZoneHeld {
     fn drop(&mut self) {
         HELD.with(|h| *h.borrow_mut() = self.before.take());
@@ -74,6 +85,43 @@ fn read_zone() -> Zone {
         let answer = GetDynamicTimeZoneInformation(&mut zone);
         zone_found(answer, &zone).copied()
     }
+}
+
+/// The zone named by `TZ`, else by the file `/etc/localtime` links to, else by `/etc/timezone`
+/// (Debian and Ubuntu keep one), as the C library reads them.
+#[cfg(target_os = "linux")]
+fn read_zone() -> Zone {
+    #[cfg(test)]
+    ZONE_READS.with(|n| n.set(n.get().saturating_add(1)));
+    zone_named(
+        std::env::var("TZ").ok().as_deref(),
+        std::fs::read_link("/etc/localtime").ok().as_deref(),
+        std::fs::read_to_string("/etc/timezone").ok().as_deref(),
+    )
+}
+
+/// The zone the first of `tz`, `link` and `file` names that chrono-tz knows. An empty `TZ`
+/// means UTC. A `TZ` written as rules ("IST-5:30") names no zone, so the next is tried.
+#[cfg(target_os = "linux")]
+fn zone_named(tz: Option<&str>, link: Option<&std::path::Path>, file: Option<&str>) -> Zone {
+    let named = |s: &str| {
+        s.trim()
+            .trim_start_matches(':')
+            .parse::<chrono_tz::Tz>()
+            .ok()
+    };
+    if tz.is_some_and(|t| t.trim().is_empty()) {
+        return Some(chrono_tz::UTC);
+    }
+    let linked = || {
+        // "/usr/share/zoneinfo/Asia/Kolkata", or "../usr/share/zoneinfo/posix/Asia/Kolkata".
+        let (_, name) = link?.to_str()?.split_once("zoneinfo/")?;
+        let name = name.strip_prefix("posix/").unwrap_or(name);
+        named(name)
+    };
+    tz.and_then(named)
+        .or_else(linked)
+        .or_else(|| file.and_then(named))
 }
 
 /// Phone time in ms as "20260131T140500Z"; None for a year outside 1 to 9999.
@@ -179,8 +227,30 @@ fn zone_found<T>(answer: u32, zone: &T) -> Option<&T> {
     (answer != TIME_ZONE_ID_INVALID).then_some(zone)
 }
 
-/// A Unix time in ms in this computer's time zone: UTC off Windows, where the app does not run.
-#[cfg(not(windows))]
+/// A Unix time in ms in this computer's time zone; UTC when Linux names no zone.
+#[cfg(target_os = "linux")]
+pub(crate) fn local(ms: i64) -> Option<Parts> {
+    use chrono::{Datelike, Timelike};
+    let Some(zone) = HELD.with(|h| *h.borrow()).unwrap_or_else(read_zone) else {
+        return utc(ms);
+    };
+    let t = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&zone);
+    let year = u16::try_from(t.year())
+        .ok()
+        .filter(|y| (1..=9999).contains(y))?;
+    let part = |n: u32| u16::try_from(n).ok();
+    Some([
+        year,
+        part(t.month())?,
+        part(t.day())?,
+        part(t.hour())?,
+        part(t.minute())?,
+        part(t.second())?,
+    ])
+}
+
+/// A Unix time in ms in UTC, on systems where the app does not read the time zone.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn local(ms: i64) -> Option<Parts> {
     utc(ms)
 }
@@ -234,7 +304,17 @@ pub(crate) fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
     i16::try_from(offset_seconds / 60).ok()
 }
 
-#[cfg(not(windows))]
+/// This computer's offset from UTC in minutes at a moment; None when Linux names no zone.
+#[cfg(target_os = "linux")]
+pub(crate) fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
+    use chrono::{Offset, TimeZone};
+    let zone = HELD.with(|h| *h.borrow()).unwrap_or_else(read_zone)?;
+    let at = chrono::DateTime::from_timestamp(utc_seconds, 0)?.naive_utc();
+    let seconds = zone.offset_from_utc_datetime(&at).fix().local_minus_utc();
+    i16::try_from(seconds / 60).ok()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
     None
 }
@@ -264,6 +344,86 @@ mod tests {
         // Unknown, standard time and daylight saving time: the zone was read.
         for answer in [0, 1, 2] {
             assert_eq!(zone_found(answer, &zone), Some(&zone));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::super::*;
+        use chrono_tz::Tz;
+        use std::path::Path;
+
+        const INDIA: Option<Tz> = Some(chrono_tz::Asia::Kolkata);
+
+        #[test]
+        fn the_zone_is_read_where_the_c_library_reads_it() {
+            let link = Path::new("../usr/share/zoneinfo/Asia/Kolkata");
+            let debian = "Asia/Kolkata\n";
+            assert_eq!(zone_named(Some(":Asia/Kolkata"), None, None), INDIA);
+            assert_eq!(zone_named(Some("Asia/Kolkata"), None, None), INDIA);
+            assert_eq!(zone_named(None, Some(link), None), INDIA);
+            assert_eq!(zone_named(None, None, Some(debian)), INDIA);
+            // TZ comes first, then the link, then the file.
+            let berlin = Some(chrono_tz::Europe::Berlin);
+            assert_eq!(zone_named(Some("Europe/Berlin"), Some(link), None), berlin);
+            assert_eq!(zone_named(None, Some(link), Some("Europe/Berlin")), INDIA);
+        }
+
+        #[test]
+        fn a_zone_the_system_names_oddly_is_still_found() {
+            let posix = Path::new("/usr/share/zoneinfo/posix/Asia/Kolkata");
+            assert_eq!(zone_named(None, Some(posix), None), INDIA);
+            // Rules in place of a name: the link names the zone instead.
+            let link = Path::new("/usr/share/zoneinfo/Asia/Kolkata");
+            assert_eq!(zone_named(Some("IST-5:30"), Some(link), None), INDIA);
+            // An empty TZ is UTC, as the C library reads it.
+            assert_eq!(zone_named(Some(""), Some(link), None), Some(chrono_tz::UTC));
+        }
+
+        /// Nothing names a zone: times stay in UTC, and the offset is not guessed.
+        #[test]
+        fn without_a_zone_times_are_utc() {
+            assert_eq!(
+                zone_named(None, Some(Path::new("/etc/elsewhere")), None),
+                None
+            );
+            assert_eq!(zone_named(Some("Mars/Base"), None, Some("\n")), None);
+            let _utc = hold(None);
+            assert_eq!(local(0), utc(0));
+            assert_eq!(pc_utc_offset_minutes_at(0), None);
+        }
+
+        #[test]
+        fn local_time_follows_the_zone() {
+            let _india = hold(INDIA);
+            assert_eq!(local(0), Some([1970, 1, 1, 5, 30, 0]));
+            assert_eq!(when_ms(1_767_225_600_000), "2026-01-01 05:30");
+            assert_eq!(pc_utc_offset_minutes_at(0), Some(330));
+        }
+
+        /// An old summer time gets that year's clock change, an hour on from winter.
+        #[test]
+        fn local_time_keeps_each_dates_daylight_saving() {
+            let _berlin = hold(Some(chrono_tz::Europe::Berlin));
+            // 2026-01-15 and 2026-07-15, both 12:00 UTC.
+            assert_eq!(local(1_768_478_400_000), Some([2026, 1, 15, 13, 0, 0]));
+            assert_eq!(local(1_784_116_800_000), Some([2026, 7, 15, 14, 0, 0]));
+            assert_eq!(pc_utc_offset_minutes_at(1_784_116_800), Some(120));
+        }
+
+        /// The zone is asked for once while it is held, so an export does not ask for each time.
+        #[test]
+        fn the_zone_is_read_once_while_it_is_held() {
+            let reads = || ZONE_READS.with(std::cell::Cell::get);
+            let before = reads();
+            let held = hold_zone();
+            for ms in [0, 1_767_225_600_000] {
+                local(ms);
+            }
+            assert_eq!(reads() - before, 1);
+            drop(held);
+            local(0);
+            assert_eq!(reads() - before, 2);
         }
     }
 
