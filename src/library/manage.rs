@@ -48,7 +48,13 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     let mut only_run = crate::disk::lock_backup(path)?;
     // A folder rename is all or nothing.
     crate::disk::rename_patiently(path, &new).map_err(|e| {
-        format!("Windows could not rename it: {e}. Close any window showing files from it and try again.")
+        format!(
+            concat!(
+                crate::system_name!(),
+                " could not rename it: {}. Close any window showing files from it and try again."
+            ),
+            e
+        )
     })?;
     only_run.moved_to(&new);
     Ok(new)

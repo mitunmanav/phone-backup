@@ -110,7 +110,7 @@ impl App {
                 for (value, name, kinds) in [
                     (
                         egui::ThemePreference::System,
-                        "Follow Windows",
+                        phone_backup::by_system!("Follow Windows", "Follow the system"),
                         &[false, true][..],
                     ),
                     (egui::ThemePreference::Light, "Light", &[false][..]),

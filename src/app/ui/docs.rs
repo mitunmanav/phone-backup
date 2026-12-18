@@ -153,7 +153,14 @@ impl App {
                     (
                         "\u{E74D}",
                         "Removing your data",
-                        "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
+                        concat!(
+                            "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in ",
+                            phone_backup::by_system!(
+                                "your Windows user folder (AppData)",
+                                "your home folder"
+                            ),
+                            "."
+                        ),
                     ),
                 ],
             )

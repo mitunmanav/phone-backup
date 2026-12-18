@@ -44,7 +44,10 @@ const TOOLS: [Tool; 7] = [
         id: "heic",
         short: "HEIC to JPG",
         name: "HEIC photos to JPG",
-        note: "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
+        note: phone_backup::by_system!(
+            "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
+            "Makes a JPG copy of each photo, with its date and location, for apps that cannot open HEIC."
+        ),
         glyph: "\u{E8B9}",
         safe: "Your HEIC photos stay as they are.",
         input: ("\u{E8B9}", "HEIC photos"),
