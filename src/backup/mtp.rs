@@ -103,7 +103,7 @@ struct Walked {
 
 impl Walked {
     /// Takes the sums of a folder's files about to be replaced out of the checksum file (see
-    /// `checksums::drop_sums`). With "check contents" on, that is every file of the folder.
+    /// `checksums::drop_sums`): those of `replacing` it still has.
     fn drop_sums(
         &mut self,
         root: &Path,
@@ -115,6 +115,36 @@ impl Walked {
         {
             self.sums_written = true;
         }
+        Ok(())
+    }
+
+    /// Puts the download `ready`, with checksum `sum`, in the place of `f`'s copy. A copy the
+    /// quick check called the same was only to be compared, so its sum is still in the checksum
+    /// file: it goes first, in its own write, so a run cut off after the replace never leaves the
+    /// old sum beside the new copy. A copy that cannot take its place is a problem of the run;
+    /// only a sum that cannot be dropped stops the walk.
+    fn replace(
+        &mut self,
+        root: &Path,
+        sums: &mut BTreeMap<BackupRel, String>,
+        f: Wanted<'_>,
+        ready: Staged,
+        sum: String,
+        rec: &Recorder,
+    ) -> Result<(), String> {
+        if f.same.is_some() {
+            self.drop_sums(root, sums, &[&f.local])?;
+        }
+        let new = f.had.is_none();
+        if let Err(e) = place(ready, &f.local, f.seal.is_some(), f.obj.size, new, rec) {
+            self.errors.push(format!("{}: {e}", f.local.display()));
+            return Ok(());
+        }
+        if new {
+            rec.added(&f.local, f.obj.size);
+        }
+        self.sums.insert(f.local.clone(), sum);
+        self.copied.push(f.local);
         Ok(())
     }
 
@@ -679,12 +709,11 @@ async fn walk(
                     same,
                 });
             }
-            // The sums of the folder's files about to be replaced go first, in one write, so a
+            // The sums of the folder's files sure to be replaced go first, in one write, so a
             // run cut off after a replace never leaves the old sum beside the new copy, and
             // `sha256sum -c` still passes. The walk lists a folder only once the one before is
             // copied, so it cannot drop the sums of several folders in one write.
-            let replacing: Vec<&Path> = wanted.iter().map(|f| f.local.as_path()).collect();
-            w.drop_sums(root, sums, &replacing)?;
+            w.drop_sums(root, sums, &sure_to_change(&wanted))?;
             if !wanted.is_empty() {
                 journals.save_first(root, names, cards)?;
             }
@@ -714,8 +743,6 @@ async fn walk(
                     &f.local,
                     f.seal,
                     same_as.as_deref(),
-                    f.had.is_none(),
-                    rec,
                 );
                 match got.await {
                     Ok(Got::Kept(sum)) => {
@@ -724,13 +751,7 @@ async fn walk(
                         }
                         keep(&f.local, f.same, f.phone_time, disk.fat, w);
                     }
-                    Ok(Got::Placed(sum)) => {
-                        if f.had.is_none() {
-                            rec.added(&f.local, f.obj.size);
-                        }
-                        w.sums.insert(f.local.clone(), sum);
-                        w.copied.push(f.local);
-                    }
+                    Ok(Got::Ready(ready, sum)) => w.replace(root, sums, f, ready, sum, rec)?,
                     Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
                     Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
                     Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", f.local.display())),
@@ -804,6 +825,18 @@ struct Wanted<'k> {
     phone_time: Option<i64>,
     /// `had`, when the quick check calls the copy the same as the phone's file.
     same: Option<(u64, i64)>,
+}
+
+/// The copies of a folder's `wanted` files sure to be replaced, whose sums leave the checksum
+/// file before the folder's downloads. A copy the quick check calls the same is only compared
+/// ("check contents"): its sum stays unless its download differs (see `Walked::replace`), so a
+/// folder in which nothing changed leaves the checksum file alone.
+fn sure_to_change<'a>(wanted: &'a [Wanted<'_>]) -> Vec<&'a Path> {
+    wanted
+        .iter()
+        .filter(|f| f.same.is_none())
+        .map(|f| f.local.as_path())
+        .collect()
 }
 
 /// Notes the backup's copy at `local` as up to date, first giving it the phone's time when
@@ -893,12 +926,10 @@ impl From<mtp_rs::Error> for Fail {
     }
 }
 
-/// Downloads one file beside its place and, once it is whole, puts it there after the older
-/// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
-/// keeps `phone_time`, the file's time on the phone, when the phone gave one. When the download
-/// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays.
-/// `new` when the backup has no copy yet.
-#[allow(clippy::too_many_arguments)]
+/// Downloads one file beside its place and, once it is whole, hands it back ready to take it
+/// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`. The copy keeps
+/// `phone_time`, the file's time on the phone, when the phone gave one. When the download has
+/// the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays.
 async fn download(
     storage: &Storage,
     handle: ObjectHandle,
@@ -907,8 +938,6 @@ async fn download(
     local: &Path,
     seal: Option<&crypt::Key>,
     same_as: Option<&str>,
-    new: bool,
-    rec: &Recorder,
 ) -> Result<Got, Fail> {
     let plain = plain_path(local);
     if let Some(dir) = plain.parent() {
@@ -954,8 +983,7 @@ async fn download(
         return Ok(Got::Kept(seal.is_none().then_some(plain_sum)));
     }
     let (ready, sum) = ready_copy(staged, &plain_sum, local, seal, phone_time)?;
-    place(ready, local, seal.is_some(), size, new, rec)?;
-    Ok(Got::Placed(sum))
+    Ok(Got::Ready(ready, sum))
 }
 
 /// What became of a whole download, with the checksum of the copy the backup keeps, as
@@ -963,8 +991,8 @@ async fn download(
 enum Got {
     /// It held what the backup's copy holds, so that copy stays.
     Kept(Option<String>),
-    /// It took the copy's place.
-    Placed(String),
+    /// It differs, and waits beside the copy to take its place (see `Walked::replace`).
+    Ready(Staged, String),
 }
 
 /// Puts the whole download `ready` in its place at `local`, `size` bytes on the phone, after
@@ -1303,6 +1331,99 @@ mod tests {
         assert_eq!(load_sums(root).unwrap(), saved);
         let checked = crate::backup::checksums::verify(root, &|_| {});
         assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    /// A folder's three files `a`, `b` and `c` in the backup at `root`, with their sums, each
+    /// listed to download as a copy the quick check calls the same: "check contents" is on.
+    fn compared_folder(root: &Path) -> (Vec<PathBuf>, BTreeMap<BackupRel, String>) {
+        let paths: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| root.join(format!("files/DCIM/{n}.jpg")))
+            .collect();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        for p in &paths {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &paths, &|_| {}).unwrap();
+        (paths, load_sums(root).unwrap())
+    }
+
+    fn compared(local: &Path) -> Wanted<'static> {
+        let mut obj = mtp_rs::mtp::ObjectInfo::default();
+        obj.size = 3;
+        let had = Some((3, PHONE_TIME));
+        Wanted {
+            obj,
+            local: local.to_path_buf(),
+            seal: None,
+            had,
+            phone_time: Some(PHONE_TIME),
+            same: had,
+        }
+    }
+
+    #[test]
+    fn a_folder_only_compared_for_its_contents_leaves_the_checksum_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (paths, mut sums) = compared_folder(root);
+        let before = fs::read(root.join(CHECKSUMS)).unwrap();
+        let wanted: Vec<Wanted> = paths.iter().map(|p| compared(p)).collect();
+        let mut w = Walked::default();
+
+        w.drop_sums(root, &mut sums, &sure_to_change(&wanted))
+            .unwrap();
+
+        // Each download may match its copy, so no sum is taken out before one differs.
+        assert!(w.held.is_empty());
+        assert!(!w.sums_written);
+        assert_eq!(fs::read(root.join(CHECKSUMS)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_compared_copy_that_differs_loses_its_sum_just_before_it_is_replaced() {
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let (paths, mut sums) = compared_folder(root);
+                let disk = Disk::read(root);
+                let mut w = Walked::default();
+
+                let (_, cut) = cut_off(n, after, || -> io::Result<()> {
+                    let rec = Recorder::named(root, "r1", 1);
+                    let wanted: Vec<Wanted> = paths.iter().map(|p| compared(p)).collect();
+                    w.drop_sums(root, &mut sums, &sure_to_change(&wanted))
+                        .map_err(io::Error::other)?;
+                    for (n, f) in wanted.into_iter().enumerate() {
+                        // b differs on the phone; a and c match their copies and are kept.
+                        if n != 1 {
+                            w.kept.push(f.local);
+                            continue;
+                        }
+                        let mut staged = Staged::new(&f.local)?;
+                        staged.file()?.write_all(b"new")?;
+                        let sum = hex(&sha2::Sha256::digest(b"new"));
+                        w.replace(root, &mut sums, f, staged, sum, &rec)
+                            .map_err(io::Error::other)?;
+                    }
+                    w.save_sums(root, sums.clone(), false, &disk, &rec, &|_| {})?;
+                    Ok(())
+                });
+
+                assert_eq!(refused_by_sha256sum(root), None, "step {n}, {after:?}");
+                if !cut {
+                    assert!(w.errors.is_empty(), "{:?}", w.errors);
+                    let saved = load_sums(root).unwrap();
+                    for p in &paths {
+                        let key = backup_rel(root, p).unwrap();
+                        assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+                    }
+                    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "new");
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
@@ -2193,6 +2314,41 @@ mod tests {
 
             assert_eq!(sums.len(), 199_000);
             println!("mtpsums: 1,000 sums dropped in 100 folders of 200,000 sums in {took:?}");
+        }
+
+        /// A backup of 200,000 sums with "check contents" on, where 100 folders of 1,000 files
+        /// each are compared and none differs: the sums dropped before each folder's downloads
+        /// as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_kept_in_100_folders_compared_for_contents_of_200_000() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = |i: usize| format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+            let mut sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| (BackupRel::new(&path(i)).unwrap(), format!("{i:064x}")))
+                .collect();
+            write_sums(root, &sums).unwrap();
+            let folders: Vec<Vec<Wanted>> = (0..100)
+                .map(|f| {
+                    (0..1000)
+                        .map(|n| compared(&root.join(path(f * 1000 + n))))
+                        .collect()
+                })
+                .collect();
+            let mut w = Walked::default();
+
+            let started = Instant::now();
+            for wanted in &folders {
+                w.drop_sums(root, &mut sums, &sure_to_change(wanted))
+                    .unwrap();
+            }
+            let took = started.elapsed();
+
+            println!(
+                "mtpcompared: 100 folders of 1,000 compared in 200,000 sums, {} sums left, in {took:?}",
+                sums.len()
+            );
         }
 
         /// 150,000 phone files in 3,000 folders, one renamed in each, their names given and the

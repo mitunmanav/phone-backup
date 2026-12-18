@@ -297,7 +297,9 @@ checksum file has no journal: `sha256sum -c` must pass on it after a crash too, 
 copies about to be replaced must be gone from the file itself first. The walk lists a folder
 only once the one before is copied, so it never knows the next folders' replacements, and the
 file is still written once per folder that replaces files, as before (F-07 not done; the target
-gives way to the rule). F-18 was done in phase 1 and still holds. `cargo speed` before and
+gives way to the rule). With "check contents" on, a copy the quick check calls the same keeps
+its line until its download differs, so a folder in which nothing changed writes nothing (fix
+plan 8.1). F-18 was done in phase 1 and still holds. `cargo speed` before and
 after: version record of 200,000 files read, saved and read 885 ms and 353 MB then 295 ms and
 74 MB; 20 versions listed 389 ms and 355 MB then 156 ms and 76 MB; a run of 200,000 files
 recorded, start 311 ms then 17 ms, end 795 ms then 65 ms, peak 417 MB then 102 MB; 150,000 names
