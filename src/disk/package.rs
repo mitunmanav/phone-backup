@@ -1,7 +1,6 @@
 //! Whether this app runs as the Microsoft Store version, and the folder it keeps its tools in.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// True when Windows runs this app from a Microsoft Store package.
@@ -51,6 +50,7 @@ fn pick_state_dir(env: impl Fn(&str) -> Option<OsString>, temp: &Path) -> PathBu
 }
 
 /// The folder this app may keep adb and scrcpy in, or None when no folder is known.
+#[cfg(not(target_os = "linux"))]
 pub fn tools_dir() -> Option<PathBuf> {
     let exe_dir = exe_dir();
     let packaged = is_packaged();
@@ -60,12 +60,36 @@ pub fn tools_dir() -> Option<PathBuf> {
     pick_tools_dir(packaged, exe_dir.as_deref(), writable, local.as_deref())
 }
 
+/// The folder this app keeps adb and scrcpy in on Linux: the user's data folder. Never beside the
+/// program, which sits in a folder only the system changes, such as /usr/bin.
+#[cfg(target_os = "linux")]
+pub fn tools_dir() -> Option<PathBuf> {
+    pick_data_tools_dir(|key| std::env::var_os(key))
+}
+
 /// The folders to look for adb and scrcpy in, in order: beside this app (not for the Store
 /// version), then the tools folder.
+#[cfg(not(target_os = "linux"))]
 pub fn tool_dirs() -> Vec<PathBuf> {
     pick_tool_dirs(is_packaged(), exe_dir(), tools_dir())
 }
 
+/// The folders to look for adb and scrcpy in on Linux: the tools folder alone.
+#[cfg(target_os = "linux")]
+pub fn tool_dirs() -> Vec<PathBuf> {
+    tools_dir().into_iter().collect()
+}
+
+/// `$XDG_DATA_HOME/Phone Backup/tools`, or `~/.local/share/Phone Backup/tools` when that is not
+/// set. A relative setting depends on where the app was started from, so it is not used.
+#[cfg(any(target_os = "linux", test))]
+fn pick_data_tools_dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let data = set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("share")));
+    data.map(|d| d.join("Phone Backup").join("tools"))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 /// The Store version may not change its own folder; a download may, unless it sits somewhere
 /// only an administrator can change, such as Program Files.
 fn pick_tools_dir(
@@ -80,6 +104,7 @@ fn pick_tools_dir(
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn pick_tool_dirs(
     packaged: bool,
     exe_dir: Option<PathBuf>,
@@ -92,19 +117,23 @@ fn pick_tool_dirs(
     dirs
 }
 
+#[cfg(not(target_os = "linux"))]
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
+#[cfg(not(target_os = "linux"))]
 /// True when a small file can be made and removed in `dir`.
 fn can_write_in(dir: &Path) -> bool {
+    use std::fs::{self, OpenOptions};
     let probe = dir.join(probe_name());
     let made = OpenOptions::new().write(true).create_new(true).open(&probe);
     made.is_ok() && fs::remove_file(&probe).is_ok()
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 /// A file name no other check, in this app or another copy of it, uses at the same time.
 fn probe_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -210,5 +239,43 @@ mod tests {
         assert_eq!(same, [PathBuf::from(EXE)]);
         let store = pick_tool_dirs(true, Some(exe), Some(local_tools()));
         assert_eq!(store, [local_tools()]);
+    }
+
+    #[test]
+    fn linux_keeps_tools_in_the_user_data_folder() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let (data, home) = (format!("{root}home/ann/data"), format!("{root}home/ann"));
+        let both = [("XDG_DATA_HOME", data.as_str()), ("HOME", home.as_str())];
+        let tools = |dir: PathBuf| Some(dir.join("Phone Backup").join("tools"));
+        assert_eq!(
+            pick_data_tools_dir(env_of(&both)),
+            tools(PathBuf::from(&data))
+        );
+        let in_home = Path::new(&home).join(".local").join("share");
+        assert_eq!(
+            pick_data_tools_dir(env_of(&[("HOME", &home)])),
+            tools(in_home.clone())
+        );
+        // A relative setting is not a place to trust.
+        let relative = [("XDG_DATA_HOME", "data"), ("HOME", home.as_str())];
+        assert_eq!(pick_data_tools_dir(env_of(&relative)), tools(in_home));
+        assert_eq!(pick_data_tools_dir(env_of(&[("HOME", "ann")])), None);
+        assert_eq!(pick_data_tools_dir(env_of(&[])), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_never_looks_for_tools_beside_the_program() {
+        let beside = exe_dir_for_test();
+        assert!(tool_dirs().iter().all(|d| Some(d) != beside.as_ref()));
+        assert_eq!(tool_dirs(), tools_dir().into_iter().collect::<Vec<_>>());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exe_dir_for_test() -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(Path::to_path_buf)
     }
 }
