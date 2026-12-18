@@ -60,7 +60,16 @@ pub fn free_space(path: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
+/// Bytes the current user may still write on the drive holding `path`: the blocks free to an
+/// ordinary user, not those kept back for the system.
+#[cfg(target_os = "linux")]
+pub fn free_space(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+/// Other systems are only used for tests and development: they do not say.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
@@ -1273,7 +1282,7 @@ mod tests {
         assert_eq!(size, 7);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn reads_free_space() {
         let dir = tempfile::tempdir().unwrap();
