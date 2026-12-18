@@ -549,7 +549,7 @@ pub fn adb_backup_run(
         phone,
         &root,
         jobs,
-        (&sums_before, sums_damaged),
+        (sums_before, sums_damaged),
         &existed,
         &rec,
         seal.as_ref(),
@@ -655,12 +655,16 @@ pub fn adb_backup_run(
         .filter(|top| top == "apps" || pick.limits().is_empty())
         .collect();
     // Only for the run's record: sums that cannot be read note nothing as gone.
+    let read;
     let sums = match &saved_sums {
-        Some(sums) => sums.clone(),
-        None => read_sums(&root),
+        Some(sums) => sums,
+        None => {
+            read = read_sums(&root);
+            &read
+        }
     };
     let everything: HashSet<PathBuf> = listed.into_iter().chain(kept_lists).collect();
-    rec.gone(gone_from(&root, &sums, &tops, &everything));
+    rec.gone(gone_from(&root, sums, &tops, &everything));
     problems.extend(rec.finish());
 
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
@@ -1018,9 +1022,10 @@ impl Copied {
 
     /// `save_sums_known` at the end of a run, from the folder as it was at the start (`start`)
     /// and the files `rec` moved away since, so neither the folder nor the checksum file is
-    /// read again. Returns the sums as saved too.
+    /// read again. Returns the sums as saved too. The step's tables of sums are taken, not
+    /// copied: nothing saves them again after this.
     fn save_sums_after(
-        &self,
+        &mut self,
         root: &Path,
         written: &[PathBuf],
         known: &[PathBuf],
@@ -1030,12 +1035,19 @@ impl Copied {
     ) -> std::io::Result<(usize, BTreeMap<BackupRel, String>)> {
         let (fresh, known) = self.touched(written, known);
         let before = Before {
-            sums: self.sums.0.clone(),
+            sums: std::mem::take(&mut self.sums.0),
             damaged: self.sums.1,
             disk: start,
             removed: rec.removed(),
         };
-        update_sums_before(root, &fresh, &known, self.ready.clone(), before, report)
+        update_sums_before(
+            root,
+            &fresh,
+            &known,
+            std::mem::take(&mut self.ready),
+            before,
+            report,
+        )
     }
 
     /// The files that are new this run (copies and `written`), and every file to give a sum.
@@ -1060,14 +1072,13 @@ fn copy_files(
     phone: &dyn Device,
     root: &Path,
     jobs: Vec<Job>,
-    (before, damaged): (&BTreeMap<BackupRel, String>, bool),
+    (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
     existed: &dyn Fn(&Path) -> bool,
     rec: &Recorder,
     seal: Option<&crypt::Key>,
     report: &dyn Fn(Msg),
 ) -> Result<Copied, String> {
     let tried: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-    let mut sums = before.clone();
     let mut held = Held::default();
     let refs: Vec<&Path> = tried.iter().map(PathBuf::as_path).collect();
     let written = drop_sums(root, &mut sums, &refs, &mut held)
@@ -1520,7 +1531,7 @@ mod tests {
             &phone,
             root,
             vec![sealed.clone(), plain.clone()],
-            (&BTreeMap::new(), false),
+            (BTreeMap::new(), false),
             &|_| false,
             &rec,
             Some(&key),
@@ -2036,7 +2047,7 @@ mod tests {
             &phone,
             root,
             jobs,
-            (&before, false),
+            (before.clone(), false),
             &|_| true,
             &rec,
             None,
@@ -2085,7 +2096,7 @@ mod tests {
                     &phone,
                     root,
                     jobs,
-                    (&before, false),
+                    (before.clone(), false),
                     &|_| true,
                     &rec,
                     None,
@@ -2128,7 +2139,7 @@ mod tests {
             &phone,
             root,
             jobs,
-            (&before, false),
+            (before.clone(), false),
             &existed,
             &rec,
             None,
@@ -2141,6 +2152,57 @@ mod tests {
         assert_eq!(runs[0].replaced.len(), 1);
         assert_eq!(runs[0].replaced[0].path, "files/A/a.txt");
         assert_eq!(runs[0].added, [(BackupRel::fixed("files/A/b.txt"), 2)]);
+    }
+
+    #[test]
+    fn the_sums_saved_at_the_end_are_those_of_every_file_as_it_is() {
+        let dir = summed(&[
+            ("files/A/a.txt", "old"),
+            ("files/A/c.txt", "kept"),
+            ("files/B/d.txt", "not copied"),
+        ]);
+        let root = dir.path();
+        let before = read_sums(root);
+        let disk = Disk::read(root);
+        let phone = FakePhone::new(&[("/sdcard/A/a.txt", "newer"), ("/sdcard/A/b.txt", "bb")]);
+        let jobs = vec![
+            job(root, "/sdcard/A/a.txt", "files/A/a.txt", 5),
+            job(root, "/sdcard/A/b.txt", "files/A/b.txt", 2),
+        ];
+        let rec = Recorder::start(root, "test").unwrap();
+        let mut copy = copy_files(
+            &phone,
+            root,
+            jobs,
+            (before, false),
+            &|p: &Path| p.ends_with("a.txt"),
+            &rec,
+            None,
+            &|_| {},
+        )
+        .unwrap();
+        let known: Vec<PathBuf> = ["files/A/a.txt", "files/A/b.txt", "files/A/c.txt"]
+            .iter()
+            .map(|p| at(root, p))
+            .collect();
+
+        let (unread, saved) = copy
+            .save_sums_after(root, &[], &known, &disk, &rec, &|_| {})
+            .unwrap();
+
+        assert_eq!(unread, 0);
+        assert_eq!(saved, read_sums(root));
+        // d.txt was not looked at this run, and keeps its sum.
+        let want: BTreeMap<BackupRel, String> = [
+            "files/A/a.txt",
+            "files/A/b.txt",
+            "files/A/c.txt",
+            "files/B/d.txt",
+        ]
+        .iter()
+        .map(|p| (BackupRel::new(p).unwrap(), sha256(&at(root, p)).unwrap()))
+        .collect();
+        assert_eq!(saved, want);
     }
 
     #[test]
