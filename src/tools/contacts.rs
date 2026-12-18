@@ -203,7 +203,8 @@ pub fn fuzz_vcards(text: &str) {
     assert!(after <= before, "{before} cards became {after}");
 }
 
-/// The property lines of each card in a vCard file, unfolded, without BEGIN, END and VERSION.
+/// The property lines of each card in a vCard file, unfolded, without BEGIN, END and VERSION,
+/// and without lines outside a card.
 fn cards(text: &str) -> Vec<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
@@ -213,11 +214,16 @@ fn cards(text: &str) -> Vec<Vec<String>> {
         }
     }
     let mut cards: Vec<Vec<String>> = Vec::new();
+    // END:VCARD closes the card: blank or stray lines before the next BEGIN belong to none.
+    let mut open = false;
     for line in lines {
         let upper = line.to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
             cards.push(Vec::new());
-        } else if upper != "END:VCARD"
+            open = true;
+        } else if upper == "END:VCARD" {
+            open = false;
+        } else if open
             && !upper.starts_with("VERSION:")
             && let Some(card) = cards.last_mut()
         {
@@ -657,5 +663,23 @@ mod tests {
         let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nNOTE:a long\r\n  note\r\nEND:VCARD\r\n";
         let (out, ..) = merge_vcards(vcf);
         assert!(out.contains("NOTE:a long note\r\n"), "{out}");
+    }
+
+    #[test]
+    fn lines_between_cards_join_no_card() {
+        let vcf = format!(
+            "{}\r\n\r\nNOTE:stray\r\n{}",
+            card("FN:Ann|TEL:5551234567"),
+            card("FN:Ann|EMAIL:ann@example.com")
+        );
+        assert_eq!(
+            cards(&vcf),
+            [
+                vec!["FN:Ann".to_string(), "TEL:5551234567".into()],
+                vec!["FN:Ann".to_string(), "EMAIL:ann@example.com".into()]
+            ]
+        );
+        let (out, ..) = merge_vcards(&vcf);
+        assert!(!out.contains("stray") && !out.contains("\r\n\r\n"), "{out}");
     }
 }
