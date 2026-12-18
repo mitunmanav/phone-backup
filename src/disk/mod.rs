@@ -807,20 +807,26 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     let (Ok(fa), Ok(fb)) = (fs::File::open(a), fs::File::open(b)) else {
         return false;
     };
-    if fa.metadata().map(|m| m.len()).ok() != fb.metadata().map(|m| m.len()).ok() {
+    // Two sizes that could not be read are not known to match: the bytes decide.
+    if let (Ok(x), Ok(y)) = (fa.metadata(), fb.metadata())
+        && x.len() != y.len()
+    {
         return false;
     }
-    let (mut ra, mut rb) = (BufReader::new(fa), BufReader::new(fb));
+    same_bytes(BufReader::new(fa), BufReader::new(fb))
+}
+
+/// True when `a` and `b` give the same bytes to their ends.
+fn same_bytes(mut a: impl Read, mut b: impl Read) -> bool {
     let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
     loop {
-        let Ok(n) = ra.read(&mut ba) else {
+        let Ok(n) = a.read(&mut ba) else {
             return false;
         };
-        // The sizes match, so the end of one file is the end of both.
         if n == 0 {
-            return true;
+            return b.read(&mut bb[..1]).is_ok_and(|m| m == 0);
         }
-        if rb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+        if b.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
             return false;
         }
     }
@@ -961,6 +967,16 @@ mod tests {
         assert!(!same_file(&at("a"), &at("c")));
         assert!(!same_file(&at("a"), &at("short")));
         assert!(!same_file(&at("a"), &at("missing")));
+    }
+
+    /// When neither size could be read, the bytes alone decide: a file that is the start of
+    /// another is not the same file.
+    #[test]
+    fn bytes_of_unknown_size_differ_when_one_is_the_start_of_the_other() {
+        let big: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        assert!(same_bytes(&big[..], &big[..]));
+        assert!(!same_bytes(&big[..10], &big[..]));
+        assert!(!same_bytes(&big[..], &big[..10]));
     }
 
     #[test]
