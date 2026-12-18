@@ -31,7 +31,66 @@ fn find_adb() -> Option<PathBuf> {
         .unwrap_or_default();
     let sdk = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
-    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk)
+    let found = find_adb_in(&crate::disk::tool_dirs(), on_path, sdk);
+    #[cfg(target_os = "linux")]
+    if let Some(running) = running_server_adb(std::path::Path::new("/proc"), &server_port()) {
+        return Some(running);
+    }
+    found
+}
+
+/// The adb whose server already runs for this user on this computer, found in `proc` (the
+/// system's list of running programs, `/proc`). On Linux an adb server is often running before
+/// the app starts: Android Studio's, the system's own `adb` package or scrcpy's. When two adb
+/// versions meet, the newer start kills the other's server, and a backup or transfer running
+/// through it is cut off. Using the very adb that started the running server keeps both. None
+/// when no server of this user's runs on `port`, or its program cannot be read.
+#[cfg(target_os = "linux")]
+fn running_server_adb(proc: &std::path::Path, port: &str) -> Option<PathBuf> {
+    std::fs::read_dir(proc).ok()?.flatten().find_map(|entry| {
+        let pid = entry.file_name();
+        if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+        if !is_adb_server(&cmdline, port) {
+            return None;
+        }
+        // Only this user's own programs can be read; another's server is left alone.
+        let exe = entry.path().join("exe");
+        let program = std::fs::read_link(&exe).ok()?;
+        // A program replaced since it started (an update) is still reached through `exe`.
+        Some(if program.is_file() { program } else { exe }).filter(|p| p.is_file())
+    })
+}
+
+/// True when `cmdline` (as `/proc/<pid>/cmdline` gives it, words ended by NUL) is an adb
+/// server listening on `port`: `adb -L tcp:5037 fork-server server --reply-fd 4`, as adb starts
+/// it. `-L` left out means adb's own port, 5037.
+#[cfg(target_os = "linux")]
+fn is_adb_server(cmdline: &[u8], port: &str) -> bool {
+    let words: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+    let named_adb = words
+        .first()
+        .is_some_and(|w| w.rsplit(|&b| b == b'/').next() == Some(b"adb"));
+    let serves = words
+        .windows(2)
+        .any(|w| w[0] == b"fork-server" && w[1] == b"server");
+    let listens = words
+        .windows(2)
+        .find(|w| w[0] == b"-L")
+        .map_or(port == "5037", |w| w[1] == format!("tcp:{port}").as_bytes());
+    named_adb && serves && listens
+}
+
+/// The port adb uses for its server: 5037 unless `ANDROID_ADB_SERVER_PORT` says another.
+#[cfg(target_os = "linux")]
+fn server_port() -> String {
+    std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "5037".into())
 }
 
 /// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`.
@@ -844,6 +903,61 @@ mod tests {
 
         let dirs = [app.path().into(), tools.path().into()];
         assert_eq!(find_adb_in(&dirs, vec![], None), Some(adb_exe));
+    }
+
+    /// adb's own words when it starts its server, and words that only look like it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adb_server_is_told_by_its_command_line() {
+        let server = b"/opt/android-sdk/platform-tools/adb\0-L\0tcp:5037\0fork-server\0server\0--reply-fd\x004\0";
+        assert!(is_adb_server(server, "5037"));
+        assert!(!is_adb_server(server, "5038"));
+        assert!(is_adb_server(b"adb\0fork-server\0server\0", "5037"));
+        assert!(!is_adb_server(b"adb\0devices\0", "5037"));
+        assert!(!is_adb_server(
+            b"/usr/bin/vim\0fork-server\0server\0",
+            "5037"
+        ));
+        assert!(!is_adb_server(
+            b"/usr/bin/notadb\0fork-server\0server\0",
+            "5037"
+        ));
+        assert!(!is_adb_server(b"", "5037"));
+    }
+
+    /// A made-up `/proc` with a shell, a client and a server: the server's program is used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_adb_that_runs_the_server_is_used() {
+        let proc = tempfile::tempdir().unwrap();
+        let sdk = tempfile::tempdir().unwrap();
+        let theirs = sdk.path().join("adb");
+        fs::write(&theirs, "").unwrap();
+        let process = |pid: &str, cmdline: &[u8], exe: &std::path::Path| {
+            let dir = proc.path().join(pid);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("cmdline"), cmdline).unwrap();
+            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+        };
+        process("12", b"/bin/sh\0", std::path::Path::new("/bin/sh"));
+        process("40", b"adb\0devices\0", &theirs);
+        process("41", b"adb\0-L\0tcp:5037\0fork-server\0server\0", &theirs);
+        fs::create_dir(proc.path().join("self")).unwrap();
+
+        assert_eq!(running_server_adb(proc.path(), "5037"), Some(theirs));
+        assert_eq!(running_server_adb(proc.path(), "6000"), None);
+    }
+
+    /// A server whose program cannot be read (another user's) is not taken.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_whose_program_cannot_be_read_is_left_alone() {
+        let proc = tempfile::tempdir().unwrap();
+        let dir = proc.path().join("77");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cmdline"), b"adb\0fork-server\0server\0").unwrap();
+
+        assert_eq!(running_server_adb(proc.path(), "5037"), None);
     }
 
     #[test]
