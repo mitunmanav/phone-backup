@@ -313,7 +313,10 @@ pub fn save_archive(
         );
     }
     said += if password.is_some() {
-        " Windows cannot open an archive with a password; 7-Zip can, or open it here."
+        crate::by_system!(
+            " Windows cannot open an archive with a password; 7-Zip can, or open it here.",
+            " Some file managers cannot open an archive with a password; 7-Zip can, or open it here."
+        )
     } else {
         " Anyone with the file can open it."
     };

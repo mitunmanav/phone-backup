@@ -1813,7 +1813,7 @@ fn archive_dialog(
             if let Some(e) = err {
                 ui.label(RichText::new(e).color(t.error));
             }
-            ui.label(RichText::new("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup.").color(t.muted));
+            ui.label(RichText::new(concat!("With a password, 7-Zip opens the archive and asks for it; ", phone_backup::by_system!("Windows' own zip folders cannot", "some file managers cannot"), ". Photos and videos are stored as they are, so the file is about as big as the backup.")).color(t.muted));
         },
     )
     .or((entered && ready).then_some(true))
@@ -1865,15 +1865,17 @@ fn password_dialog(
                 ui.add_space(6.0);
                 ui.label("What it protects:");
                 ui.radio_value(all, false, "Contacts, calls, messages and calendar");
-                ui.label(muted(
-                    "Photos, videos and files stay ordinary files that open in Explorer.",
-                ));
+                ui.label(muted(concat!(
+                    "Photos, videos and files stay ordinary files that open in ",
+                    phone_backup::file_manager!(),
+                    "."
+                )));
                 ui.radio_value(all, true, "Everything copied from the phone");
-                ui.label(muted("Photos, videos and files then open only through Phone Backup, not with a double-click in Explorer."));
+                ui.label(muted(concat!("Photos, videos and files then open only through Phone Backup, not with a double-click in ", phone_backup::file_manager!(), ".")));
                 ui.add_space(6.0);
                 ui.checkbox(sure, "I understand that without the password or the recovery key shown next, nobody can open this backup, not even Phone Backup.");
                 ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
-                ui.label(muted("To open a protected file in another program, Phone Backup puts an unprotected copy of it in Windows' temporary folder until Phone Backup closes."));
+                ui.label(muted(concat!("To open a protected file in another program, Phone Backup puts an unprotected copy of it in ", phone_backup::by_system!("Windows'", "the computer's"), " temporary folder until Phone Backup closes.")));
             })
             .or(enter(ready))
         }
