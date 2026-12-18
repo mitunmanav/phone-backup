@@ -213,6 +213,26 @@ impl Staged {
         result
     }
 
+    /// [`Staged::commit`] for a destination that must not be there: when a file has the name,
+    /// even one that took it a moment ago, it is left as it is and this fails with
+    /// `AlreadyExists`. On any error the staging file is removed.
+    pub fn commit_new(mut self) -> io::Result<()> {
+        let result = reach(Step::Sync)
+            .and_then(|()| self.sync())
+            .and_then(|()| reach(Step::Rename))
+            .and_then(|()| {
+                patiently(std::time::Duration::from_millis(100), || {
+                    rename_new(&self.part, &self.dest)
+                })
+            });
+        if result.is_err() {
+            self.file = None;
+            let _ = fs::remove_file(&self.part);
+        }
+        self.part = PathBuf::new();
+        result
+    }
+
     /// Syncs the staging file, opening it first when an outside tool wrote it by path.
     fn sync(&mut self) -> io::Result<()> {
         match self.file.take() {
@@ -556,6 +576,42 @@ pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
     patiently(std::time::Duration::from_millis(100), || {
         fs::rename(from, to)
     })
+}
+
+/// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both names are NUL-terminated and outlive the call. Without
+    // MOVEFILE_REPLACE_EXISTING, Windows refuses a name that is taken.
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A second name is made, which fails on a taken name, and the first removed. A
+/// drive without second names (FAT) falls back to a rename once `to` is found free.
+#[cfg(not(windows))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        // The copy is in place under `to`; a staging name left over is swept later.
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if fs::symlink_metadata(to).is_ok() => {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        }
+        Err(_) => fs::rename(from, to),
+    }
 }
 
 /// Runs `step` again, `wait` apart and up to ten more times, while another program holds a
@@ -1240,5 +1296,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_new_copy_never_takes_a_name_that_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (taken, free) = (dir.path().join("taken.txt"), dir.path().join("free.txt"));
+        fs::write(&taken, "theirs").unwrap();
+        let staged = |dest: &Path| {
+            let mut s = Staged::new(dest).unwrap();
+            s.file().unwrap().write_all(b"ours").unwrap();
+            s
+        };
+
+        let e = staged(&taken).commit_new().unwrap_err();
+        staged(&free).commit_new().unwrap();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&free).unwrap(), "ours");
+        // No staging file is left beside them.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

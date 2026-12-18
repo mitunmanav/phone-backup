@@ -110,23 +110,28 @@ pub(crate) fn sort_photos(
         let time = Some(*mtime)
             .filter(|&secs| secs > 0)
             .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs())));
-        let (target, there) =
-            match target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)) {
-                Ok(found) => found,
-                Err(e) => {
-                    done.failed.push((path.clone(), e.to_string()));
-                    continue;
-                }
-            };
-        if !there {
-            let listed = sums.as_ref().and_then(|s| s.get(rel(root, path).as_str()));
-            let want = store::own_listed_sum(path, listed.map(String::as_str));
-            let copied = fs::create_dir_all(&dir)
-                .and_then(|()| copy_out(&inside, path, &target, time, want));
-            if let Err(e) = copied {
-                done.failed.push((path.clone(), e.to_string()));
-                continue;
+        let listed = sums.as_ref().and_then(|s| s.get(rel(root, path).as_str()));
+        let want = store::own_listed_sum(path, listed.map(String::as_str));
+        // A file that takes the name between the look and the copy, as a sync app can drop one
+        // in, is left as it is: the photo goes under the next free name.
+        let mut tries: u8 = 0;
+        let copied = loop {
+            tries = tries.saturating_add(1);
+            let one = target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)).and_then(
+                |(target, there)| match there {
+                    true => Ok(()),
+                    false => fs::create_dir_all(&dir)
+                        .and_then(|()| copy_out(&inside, path, &target, time, want)),
+                },
+            );
+            match one {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 3 => {}
+                done_one => break done_one,
             }
+        };
+        if let Err(e) = copied {
+            done.failed.push((path.clone(), e.to_string()));
+            continue;
         }
         done.sorted = done.sorted.saturating_add(1);
     }
@@ -229,7 +234,8 @@ fn same_photo(src: &Path, existing: &Path) -> bool {
 }
 
 /// Copies a backup file, opened if sealed, to `dest` under a side name first, with the file
-/// time `time`. A file is never linked to the backup's own copy, and never read through a link.
+/// time `time`, never over a file that has the name. A file is never linked to the backup's own
+/// copy, and never read through a link.
 /// With `want`, the file's SHA-256 in the backup's checksums, a copy that does not match it is
 /// not kept: the file was damaged after the backup.
 fn copy_out(
@@ -255,7 +261,7 @@ fn copy_out(
     if let Some(time) = time {
         staged.file()?.set_modified(time)?;
     }
-    staged.commit()
+    staged.commit_new()
 }
 
 /// The most of a HEIC's Exif item that is read: far more than a date needs.
@@ -742,6 +748,25 @@ mod tests {
         assert!(done.failed[0].1.contains("checksum"), "{:?}", done.failed);
         let exported: Vec<_> = crate::disk::walk(&to, |_| false).files;
         assert_eq!(exported.len(), 1, "only b.jpg is exported");
+    }
+
+    /// A file that took the name after it was found free, as a sync app can drop one in, is
+    /// never written over.
+    #[test]
+    fn an_export_never_writes_over_a_file_that_took_its_name() {
+        let (dir, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let photo = dir.path().join("files/DCIM/a.jpg");
+        fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        fs::write(&photo, "the backup's").unwrap();
+        let theirs = to.path().join("a.jpg");
+        fs::write(&theirs, "someone else's").unwrap();
+        let inside = crate::disk::Inside::new(dir.path());
+
+        let e = copy_out(&inside, &photo, &theirs, None, None).unwrap_err();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "someone else's");
+        assert_eq!(names_in(to.path()), ["a.jpg"]);
     }
 
     #[test]
