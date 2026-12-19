@@ -68,11 +68,21 @@ fn find_adb() -> Option<PathBuf> {
     let sdk = sdk_dirs(|key| std::env::var_os(key));
     let found = find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once);
     #[cfg(target_os = "linux")]
-    if let Some(running) = running_server_adb(std::path::Path::new("/proc"), &server_port()) {
-        return Some(running);
+    {
+        let running = running_server_adb(std::path::Path::new("/proc"), &server_port());
+        // Only the first look can tell: this app has started no server before it.
+        let _ = SHARED_SERVER.set(running.is_some());
+        if running.is_some() {
+            return running;
+        }
     }
     found
 }
+
+/// True when another program's adb server was already running the first time this app looked
+/// for adb. That server is theirs: the app uses it and leaves it running when it closes.
+#[cfg(target_os = "linux")]
+static SHARED_SERVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The adb whose server already runs for this user on this computer, found in `proc` (the
 /// system's list of running programs, `/proc`). On Linux an adb server is often running before
@@ -189,10 +199,17 @@ pub fn adb() -> Command {
 static SERVER_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
-/// nothing to do about it while the app closes.
+/// nothing to do about it while the app closes. On Linux a server another program started (see
+/// `SHARED_SERVER`) is left running, so its own work goes on.
 pub fn stop_server() {
     SERVER_ENDED.store(true, Ordering::Relaxed);
-    stop_server_if(adb_installed());
+    // Looking for adb first: on Linux that first look is what tells whose server runs.
+    let installed = adb_installed();
+    #[cfg(target_os = "linux")]
+    let ours = !SHARED_SERVER.get().copied().unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let ours = true;
+    stop_server_if(installed && ours);
 }
 
 /// True once [`stop_server`] ran: the phone list stops looking, as asking adb.exe for the list
@@ -201,12 +218,13 @@ pub(crate) fn server_ended() -> bool {
     SERVER_ENDED.load(Ordering::Relaxed)
 }
 
-/// `stop_server` when adb is `installed`; true when adb was asked.
-fn stop_server_if(installed: bool) -> bool {
-    if installed {
+/// `stop_server` when adb is installed and the server is this app's to end (`ends`); true when
+/// adb was asked.
+fn stop_server_if(ends: bool) -> bool {
+    if ends {
         let _ = logged_for(adb().arg("kill-server"), Duration::from_secs(5));
     }
-    installed
+    ends
 }
 
 pub(crate) const NO_ADB: &str =
