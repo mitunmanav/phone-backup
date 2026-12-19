@@ -78,6 +78,10 @@ phone-backup = { path = ".", default-features = false, features = ["cheap-test-p
 tempfile = "3"
 # Made-up inputs by the thousand for the rules every backup rests on (TESTING.md, "Property tests").
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+# A pretend phone in File transfer mode: folders on disk that the MTP library lists and opens as
+# a phone, for the MTP scenario tests. Cargo turns the feature on only in test builds; the app
+# itself is built without it.
+mtp-rs = { version = "0.38", features = ["virtual-device"] }
 
 [build-dependencies]
 winresource = "0.1.34"

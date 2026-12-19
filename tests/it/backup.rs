@@ -1,10 +1,12 @@
 //! Backing up a phone, and a backup folder as the other features read it: checksums and
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
-use crate::common::{FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put};
+use crate::common::{
+    FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put,
+};
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
-    load_renamed, load_sums, sha256, update_sums, verify, write_sums,
+    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
+    load_renamed, load_sums, mtp_backup, sha256, update_sums, verify, write_sums,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -1363,4 +1365,31 @@ fn two_files_whose_names_differ_only_in_case_are_both_kept_and_one_goes_back_wit
         new.file("/sdcard/DCIM/IMG.jpg").as_deref(),
         Some(&b"upper"[..])
     );
+}
+
+// File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).
+
+#[test]
+fn a_backup_in_file_transfer_mode_copies_every_file_and_checks_out() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(0, &[("DCIM/a.jpg", "photo"), ("Documents/n.txt", "notes")]);
+    let dest = folder();
+
+    let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!((s.files, s.copied), (2, 2));
+    assert_eq!(text(&s.root, "files/DCIM/a.jpg"), "photo");
+    assert_eq!(text(&s.root, "files/Documents/n.txt"), "notes");
+    let sums = load_sums(&s.root).unwrap();
+    assert!(sums.contains_key("files/DCIM/a.jpg"), "{sums:?}");
+    assert!(sums.contains_key("files/Documents/n.txt"), "{sums:?}");
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+    // The phone now holds the backup's ID, and the backup knows it.
+    assert!(phone.storage(0).join(ON_PHONE).is_file());
+    assert!(s.root.join(PHONE_TAG).is_file());
+
+    // Nothing changed on the phone, so the next run copies nothing.
+    let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+    assert_eq!((again.root, again.files, again.copied), (s.root, 2, 0));
 }
