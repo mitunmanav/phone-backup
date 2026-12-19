@@ -56,6 +56,9 @@ for size in 16 32 48 64 128 256; do
 done
 install -Dm644 "$root/LICENSE" "$tree/usr/share/doc/phone-backup/copyright"
 install -Dm644 "$root/README.md" "$tree/usr/share/doc/phone-backup/README.md"
+# The fonts built into the program, and their licenses.
+install -Dm644 "$root/assets/fonts/OFL-Inter.txt" "$tree/usr/share/doc/phone-backup/OFL-Inter.txt"
+install -Dm644 "$root/assets/fonts/MIT-Fluent-icons.txt" "$tree/usr/share/doc/phone-backup/MIT-Fluent-icons.txt"
 strip --strip-unneeded "$tree/usr/bin/phone-backup"
 mkdir -p "$out"
 
