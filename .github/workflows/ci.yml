@@ -349,6 +349,69 @@ jobs:
         # SKIP is left unquoted so that each of its words is passed on by itself.
         run: cargo test --locked --no-fail-fast --no-default-features --test it -- $SKIP
 
+  # The Linux packages, made from a release build on the oldest supported system (Ubuntu 24.04),
+  # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
+  linux-packages:
+    name: Linux packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Make the packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
+          cargo build --locked --release
+          bash packaging/linux/build.sh --allow-no-helper
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-packages-${{ github.sha }}
+          path: dist/
+          retention-days: 7
+
+  # Each package installed on a clean system it is made for, checked and removed again.
+  linux-install:
+    name: Install on ${{ matrix.system }}
+    needs: linux-packages
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Ubuntu 24.04
+            image: ubuntu:24.04
+            kind: deb
+          - system: Debian 13
+            image: debian:13
+            kind: deb
+          - system: Fedora
+            image: fedora:latest
+            kind: rpm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-packages-${{ github.sha }}
+          path: dist
+
+      - name: Install, check and remove the package
+        env:
+          KIND: ${{ matrix.kind }}
+        run: bash packaging/linux/test-install.sh "$KIND"
+
   # The fuzz targets still build against the parsers. Not --locked: the app's own version in
   # fuzz/Cargo.lock moves with every release; cargo keeps every other locked version. The Fuzz
   # workflow runs them.
