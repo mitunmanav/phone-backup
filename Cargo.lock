@@ -2924,6 +2924,7 @@ dependencies = [
  "hmac",
  "image",
  "mtp-rs",
+ "nusb",
  "phone-backup",
  "proptest",
  "qrcodegen",
