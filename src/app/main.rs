@@ -680,6 +680,17 @@ impl App {
 
     fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = &cc.egui_ctx;
+        // When the window system does not say whether the desktop is dark, its settings may.
+        #[cfg(target_os = "linux")]
+        if let Some(dark) = desktop_dark() {
+            ctx.options_mut(|o| {
+                o.fallback_theme = if dark {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                };
+            });
+        }
 
         let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
             .join("Fonts");
