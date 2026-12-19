@@ -1,4 +1,5 @@
-//! Files and folders on this computer: free space, safe names, sizes, the Recycle Bin and safe writes.
+//! Files and folders on this computer: free space, safe names, sizes, the Recycle Bin (the Trash
+//! on Linux) and safe writes.
 #![expect(
     clippy::disallowed_methods,
     reason = "src/disk is where the plain file writes live, wrapped so the rest of the app cannot leave a half file"
@@ -11,6 +12,8 @@ pub(crate) mod odd;
 mod package;
 mod path;
 mod staging;
+#[cfg(target_os = "linux")]
+mod trash;
 mod walk;
 
 pub use bytes::Bytes;
@@ -864,9 +867,16 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// Moves `path` to the Trash, home or the drive's own. When it cannot go there it is left as it
+/// is: never deleted for good.
+#[cfg(target_os = "linux")]
+pub fn recycle(path: &Path) -> Result<(), String> {
+    trash::put(path).map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn recycle(_: &Path) -> Result<(), String> {
-    Err("Deleting backups works on Windows only.".into())
+    Err("Deleting backups works on Windows and Linux only.".into())
 }
 
 /// Opens `path` so that, on Windows, no other program can change, move or delete it until the
