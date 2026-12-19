@@ -45,14 +45,28 @@ pub(super) fn printed(listed: &str, names: &str) -> String {
 /// Lists every file under `root` with its size and time, then the exit code, then the files
 /// whose path holds a line break (LF or CR), in their own name or a folder's, which split their
 /// line of the listing. Errors go into the listing too, so a folder that could not be read is
-/// seen. Android 6's `find` runs nothing for `-exec ... +`, so a phone whose `find` does not
-/// pass a test file that way runs `stat` once per file instead.
+/// seen.
+///
+/// `find` hands the files to `xargs`, which runs `stat` on at most `BATCH` bytes of names at a
+/// time. A newer `find -exec stat {} +` fills its batches up to the kernel's limit without
+/// counting `stat -c '%s %Y %n'` itself, so a big folder made one too long, and `find` gave up
+/// on the rest of the storage. A pipe hides how `find` ended, so `find` and `xargs` each write
+/// their exit code to a third stream, and the listing's exit code is `find`'s, or `xargs`'s when
+/// `find` ended well. `stat` runs through `sh` so that a storage with no files runs nothing: an
+/// older `xargs` runs its command once even on empty input. A phone whose `find` and `xargs` do
+/// not pass a test file that way runs `stat` once per file instead.
 pub(super) fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"x=+; [ "$(find /system/bin/sh -exec echo {{}} + 2>/dev/null)" = /system/bin/sh ] || x=';'; find {root}/ -type f -exec stat -c '%s %Y %n' {{}} "$x" 2>&1; echo {END}$?; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&4; echo f$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&4; echo x$? >&3; }} 3>&1 ); }} 4>&1; f=${{s#*f}}; f=${{f%%[!0-9]*}}; e=${{s#*x}}; e=${{e%%[!0-9]*}}; [ "$f" = 0 ] || e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
+
+/// The most bytes of file names one `stat` of the listing gets. Every phone's kernel takes far
+/// more (Linux takes a quarter of the stack limit, at least 128 KiB, for the whole command and
+/// its environment): even with toybox 0.6's `xargs`, which counts each name and its NUL but not
+/// the 8-byte pointer to it, the names and pointers of one command stay under 120 KiB.
+const BATCH: u32 = 65536;
 
 /// What `listing_command` printed, split into the listing, which ends with the line of the exit
 /// code, and the names with a line break, each ending in NUL; None when it was cut short. The
@@ -213,8 +227,8 @@ mod tests {
     }
 
     /// Runs the listing on this computer's shell, with the phone's test file at `probe`: a
-    /// `find` that passes it as `-exec ... +` does lists in batches, one that does not lists
-    /// file by file. Both must list the same.
+    /// `find` and `xargs` that pass it through lists in batches, ones that do not list file by
+    /// file. Both must list the same.
     #[cfg(unix)]
     #[test]
     fn a_listing_is_the_same_whether_find_runs_stat_in_batches_or_file_by_file() {
@@ -275,6 +289,114 @@ mod tests {
             list.rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
             [format!("{root}/a.jpg")]
         );
+    }
+
+    /// Runs the listing on this computer's shell, its `stat` swapped for one that refuses more
+    /// than `limit` bytes of arguments, as a phone's kernel refuses a command line over its
+    /// limit, and exits with `exit` after a run it did not refuse. The phone's test file is
+    /// `a.jpg` in `root`, so its tools are taken to run commands in batches.
+    #[cfg(unix)]
+    fn listed_with_a_strict_stat(root: &std::path::Path, limit: usize, exit: i32) -> Listing {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let stat = bin.path().join("stat");
+        fs::write(
+            &stat,
+            "#!/bin/sh\nn=0; for a; do n=$((n+${#a}+1)); done\n\
+             [ \"$n\" -le \"$PB_LIMIT\" ] || { echo 'stat: Argument list too long' >&2; exit 1; }\n\
+             PATH=$PB_REAL_PATH stat \"$@\" || exit\nexit \"$PB_EXIT\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let root = root.to_str().unwrap();
+        let line = listing_command(root).replace("/system/bin/sh", &format!("{root}/a.jpg"));
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(line)
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .env("PB_REAL_PATH", path)
+            .env("PB_LIMIT", limit.to_string())
+            .env("PB_EXIT", exit.to_string())
+            .output()
+            .unwrap();
+        parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap()
+    }
+
+    /// A phone's `find -exec stat {} +` once made a batch longer than its kernel allows, and
+    /// gave up on the rest of the storage. Every command the listing runs stays far below any
+    /// phone's limit, so a big folder is listed whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_thousands_of_files_is_listed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+        for i in 0..3000 {
+            fs::write(
+                root.join(format!("IMG_20261219_{i:06}_long_enough_name.jpg")),
+                "x",
+            )
+            .unwrap();
+        }
+
+        let list = listed_with_a_strict_stat(&root, 100_000, 0);
+
+        assert_eq!(list.rows.len(), 3001);
+        assert!(list.complete);
+    }
+
+    /// A `stat` that failed without a word still makes the listing incomplete.
+    #[cfg(unix)]
+    #[test]
+    fn a_stat_that_failed_silently_makes_the_listing_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+
+        let list = listed_with_a_strict_stat(&root, 100_000, 1);
+
+        assert_eq!(list.rows.len(), 1);
+        assert!(!list.complete);
+    }
+
+    /// `find` that could not read a folder makes the listing incomplete, though its files go
+    /// on to `stat` through a pipe, which hides how `find` ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_find_could_not_read_makes_the_listing_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("Private")).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+        fs::write(root.join("Private/b.jpg"), "x").unwrap();
+        let locked = root.join("Private");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, every folder can be read: nothing to show.
+        let readable = fs::read_dir(&locked).is_ok();
+
+        let list = listed_with_a_strict_stat(&root, 100_000, 0);
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert_eq!(list.rows.len(), 1);
+            assert!(!list.complete);
+        }
+    }
+
+    /// What a phone with toybox 0.8.13 printed when its `find -exec stat {} +` made a batch
+    /// longer than its kernel allows: the files before it, then `find` gave up on the rest.
+    #[test]
+    fn a_find_that_gave_up_on_a_batch_too_long_is_not_complete() {
+        let out = "5 1700000000 /sdcard/Big/1.jpg\n6 1700000000 /sdcard/Big/2.jpg\nfind: exec stat: Argument list too long\n__pb_end=127\n";
+
+        let list = parse_listing(&printed(out, "")).unwrap();
+
+        assert_eq!(list.rows.len(), 2);
+        assert!(!list.complete);
     }
 
     #[test]
