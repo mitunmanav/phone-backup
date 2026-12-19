@@ -1393,3 +1393,40 @@ fn a_backup_in_file_transfer_mode_copies_every_file_and_checks_out() {
     let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
     assert_eq!((again.root, again.files, again.copied), (s.root, 2, 0));
 }
+
+#[test]
+fn stop_in_file_transfer_mode_keeps_the_checksums_of_files_it_did_not_copy() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(
+        0,
+        &[
+            ("Docs/a.txt", "one"),
+            ("Docs/b.txt", "two"),
+            ("Music/c.mp3", "song"),
+        ],
+    );
+    let dest = folder();
+    let root = mtp_backup(dest.path(), &files_only(), &quiet).unwrap().root;
+    let before = load_sums(&root).unwrap();
+    assert_eq!(before.len(), 3, "{before:?}");
+    // Both files of Docs change, so their sums leave the checksum file before their downloads.
+    phone.put(
+        0,
+        &[("Docs/a.txt", "one, longer"), ("Docs/b.txt", "two, longer")],
+    );
+    let cancel = Cancel::new();
+    let job = cancel.enter();
+
+    // Stop is pressed as Docs is listed, so the walk stops before its first download.
+    let ended = mtp_backup(dest.path(), &files_only(), &|m| {
+        if matches!(&m, Msg::Progress { now, .. } if now == "files/Docs") {
+            cancel.stop();
+        }
+    });
+
+    drop(job);
+    assert_eq!(ended.err(), Some(JobError::Stopped.to_string()));
+    assert_eq!(load_sums(&root).unwrap(), before);
+    assert_eq!(text(&root, "files/Docs/a.txt"), "one");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
