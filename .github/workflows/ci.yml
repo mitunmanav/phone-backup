@@ -221,6 +221,23 @@ jobs:
           path: ${{ runner.temp }}/across/
           retention-days: 1
 
+      # The window opens and draws on Linux: under X11 (Xvfb), with Mesa's software drawing, on
+      # made-up test data (PB_FIXTURE, see src/app/fixture.rs). It saves a picture of itself and
+      # closes; the picture is kept on the run's page.
+      - name: Start the window
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends xvfb libegl-mesa0 libgl1-mesa-dri libxkbcommon-x11-0
+          cargo build --locked
+          PB_FIXTURE="one shot=$RUNNER_TEMP/window.png" timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/phone-backup
+          test -s "$RUNNER_TEMP/window.png"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-window-${{ github.sha }}
+          path: ${{ runner.temp }}/window.png
+          retention-days: 7
+
       # How many of the library's lines the tests reach, on this run's page. A report, never a
       # gate: the tests above decide, so a problem here leaves the job green. A run of its own,
       # as it needs a build that counts lines. Without the gui feature the window program is not
