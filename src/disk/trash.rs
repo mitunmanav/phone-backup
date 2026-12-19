@@ -1,0 +1,331 @@
+//! The Trash on Linux, as the freedesktop.org Trash specification sets it out, so a deleted
+//! backup can be brought back from the file manager. A folder on the home drive goes to the
+//! home Trash; one on another drive, such as a USB drive, to that drive's own Trash. A folder is
+//! only ever moved, never copied and deleted, so when it cannot go to a Trash it stays where it
+//! is.
+
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Moves `path` to the Trash it belongs in and gives the place it now has there.
+pub fn put(path: &Path) -> Result<PathBuf, String> {
+    let home = home_trash(|key| std::env::var_os(key))
+        .ok_or("Your home folder cannot be found, so there is no Trash to move it to.")?;
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
+    put_with(path, &home, uid, &deletion_date())
+}
+
+/// [`put`], with the home Trash, the user's number and the time to note given.
+pub(super) fn put_with(
+    path: &Path,
+    home: &Path,
+    uid: u32,
+    deleted: &str,
+) -> Result<PathBuf, String> {
+    let cannot = |e: &dyn std::fmt::Display| {
+        format!(
+            "Could not move {} to the Trash: {e}. Nothing was deleted.",
+            path.display()
+        )
+    };
+    let path = path.canonicalize().map_err(|e| cannot(&e))?;
+    let (trash, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&e))?;
+    let name = path.file_name().ok_or_else(|| cannot(&"it has no name"))?;
+    for dir in ["files", "info"] {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(trash.join(dir))
+            .map_err(|e| cannot(&e))?;
+    }
+    // The note is made first, and never over another: it holds the name in the Trash.
+    let (mut file, info, place) = reserve(&trash, name).map_err(|e| cannot(&e))?;
+    let written = file
+        .write_all(trash_info(&noted, deleted).as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        let _ = fs::remove_file(&info);
+        return Err(cannot(&e));
+    }
+    // Moved within its own drive, never copied: a folder that cannot be moved stays whole.
+    if let Err(e) = fs::rename(&path, &place) {
+        let _ = fs::remove_file(&info);
+        return Err(cannot(&e));
+    }
+    Ok(place)
+}
+
+/// Makes the note for `name` in `trash`, under the first name free both for the note and in
+/// the Trash: `name`, then `name.2`, `name.3` and so on. Gives the note, its path, and the place
+/// the item is to be moved to.
+fn reserve(trash: &Path, name: &std::ffi::OsStr) -> io::Result<(fs::File, PathBuf, PathBuf)> {
+    for n in 1..10_000 {
+        let mut taken = name.to_os_string();
+        if n > 1 {
+            taken.push(format!(".{n}"));
+        }
+        let mut note = taken.clone();
+        note.push(".trashinfo");
+        let (info, place) = (
+            trash.join("info").join(note),
+            trash.join("files").join(taken),
+        );
+        let made = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&info);
+        match made {
+            Ok(_) if place.exists() => {
+                let _ = fs::remove_file(&info);
+            }
+            Ok(file) => return Ok((file, info, place)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("the Trash has no free name for it"))
+}
+
+/// The Trash for `path`, and the path its note gives: the full path in the home Trash, the path
+/// below the drive's top folder in a drive's own Trash.
+fn trash_for(path: &Path, home: &Path, uid: u32) -> io::Result<(PathBuf, Vec<u8>)> {
+    let drive = fs::symlink_metadata(path)?.dev();
+    let home_drive = home
+        .ancestors()
+        .find_map(|p| fs::metadata(p).ok())
+        .map(|m| m.dev());
+    if home_drive == Some(drive) {
+        return Ok((home.to_path_buf(), path.as_os_str().as_bytes().to_vec()));
+    }
+    let top = path
+        .ancestors()
+        .skip(1)
+        .take_while(|p| fs::metadata(p).is_ok_and(|m| m.dev() == drive))
+        .last()
+        .ok_or_else(|| io::Error::other("it is the top folder of its drive"))?;
+    let below = path.strip_prefix(top).map_err(io::Error::other)?;
+    Ok((
+        drive_trash(top, uid)?,
+        below.as_os_str().as_bytes().to_vec(),
+    ))
+}
+
+/// A drive's own Trash: `.Trash/<uid>` when the drive's owner made a shared `.Trash` folder as
+/// the specification asks (a real folder, not a link, with the sticky bit), else `.Trash-<uid>`.
+fn drive_trash(top: &Path, uid: u32) -> io::Result<PathBuf> {
+    let shared = top.join(".Trash");
+    let usable = fs::symlink_metadata(&shared)
+        .is_ok_and(|m| m.file_type().is_dir() && m.mode() & 0o1000 != 0);
+    let trash = match usable {
+        true => shared.join(uid.to_string()),
+        false => top.join(format!(".Trash-{uid}")),
+    };
+    // A Trash that is a link could lead anywhere: it is not used.
+    match fs::symlink_metadata(&trash) {
+        Ok(m) if !m.file_type().is_dir() => {
+            Err(io::Error::other("its Trash folder is not a folder"))
+        }
+        _ => Ok(trash),
+    }
+}
+
+/// The home Trash: `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` when that is not set.
+pub(super) fn home_trash(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let data = set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("share")));
+    data.map(|d| d.join("Trash"))
+}
+
+/// The note the specification keeps beside each item in the Trash, so the file manager can
+/// put it back where it was.
+fn trash_info(path: &[u8], deleted: &str) -> String {
+    format!(
+        "[Trash Info]\nPath={}\nDeletionDate={deleted}\n",
+        encode(path)
+    )
+}
+
+/// `path` with every byte but letters, digits, `/` and `-_.~` written as `%XX`, as a URL is.
+fn encode(path: &[u8]) -> String {
+    path.iter()
+        .map(|&b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Now, in this computer's local time, as the note gives it: `2026-12-18T09:30:00`.
+fn deletion_date() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let parts = crate::export::time::local(now).or_else(|| crate::export::time::utc(now));
+    parts.map_or_else(String::new, |[y, mo, d, h, mi, s]| {
+        format!("{y}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    const WHEN: &str = "2026-12-18T09:30:00";
+
+    fn backup_in(dir: &Path) -> PathBuf {
+        let backup = dir.join("Pixel 8");
+        fs::create_dir_all(backup.join("files/DCIM")).unwrap();
+        fs::write(backup.join("files/DCIM/a.jpg"), "photo").unwrap();
+        backup
+    }
+
+    #[test]
+    fn a_backup_on_the_home_drive_goes_to_the_home_trash_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backup, home) = (backup_in(dir.path()), dir.path().join("data/Trash"));
+
+        let place = put_with(&backup, &home, 1000, WHEN).unwrap();
+
+        assert_eq!(place, home.join("files/Pixel 8"));
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read_to_string(place.join("files/DCIM/a.jpg")).unwrap(),
+            "photo"
+        );
+        let note = fs::read_to_string(home.join("info/Pixel 8.trashinfo")).unwrap();
+        let was = encode(
+            backup
+                .canonicalize()
+                .unwrap_or(backup)
+                .as_os_str()
+                .as_bytes(),
+        );
+        assert_eq!(
+            note,
+            format!("[Trash Info]\nPath={was}\nDeletionDate={WHEN}\n")
+        );
+    }
+
+    #[test]
+    fn a_second_backup_of_the_same_name_takes_the_next_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data/Trash");
+        put_with(&backup_in(dir.path()), &home, 1000, WHEN).unwrap();
+
+        let place = put_with(&backup_in(dir.path()), &home, 1000, WHEN).unwrap();
+
+        assert_eq!(place, home.join("files/Pixel 8.2"));
+        assert!(home.join("info/Pixel 8.2.trashinfo").exists());
+        assert!(home.join("files/Pixel 8/files/DCIM/a.jpg").exists());
+    }
+
+    #[test]
+    fn the_trash_folders_are_for_this_user_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data/Trash");
+        put_with(&backup_in(dir.path()), &home, 1000, WHEN).unwrap();
+        for at in [home.join("files"), home.join("info")] {
+            assert_eq!(fs::metadata(&at).unwrap().mode() & 0o777, 0o700, "{at:?}");
+        }
+        let note = home.join("info/Pixel 8.trashinfo");
+        assert_eq!(fs::metadata(note).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_moved_stays_whole_and_leaves_no_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = backup_in(dir.path());
+        // A Trash whose files folder is a file cannot take anything.
+        let home = dir.path().join("Trash");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("files"), "not a folder").unwrap();
+
+        let error = put_with(&backup, &home, 1000, WHEN).unwrap_err();
+
+        assert!(error.ends_with("Nothing was deleted."), "{error}");
+        assert!(backup.join("files/DCIM/a.jpg").exists());
+        assert!(fs::read_dir(home.join("info")).map_or(true, |mut d| d.next().is_none()));
+    }
+
+    #[test]
+    fn a_missing_backup_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = put_with(&dir.path().join("gone"), &dir.path().join("T"), 1000, WHEN);
+        assert!(error.unwrap_err().starts_with("Could not move "));
+    }
+
+    #[test]
+    fn a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = tempfile::tempdir().unwrap();
+        assert_eq!(
+            drive_trash(top.path(), 1000).unwrap(),
+            top.path().join(".Trash-1000")
+        );
+        let shared = top.path().join(".Trash");
+        fs::create_dir(&shared).unwrap();
+        // Without the sticky bit any user could empty another's Trash: it is not used.
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            drive_trash(top.path(), 1000).unwrap(),
+            top.path().join(".Trash-1000")
+        );
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(drive_trash(top.path(), 1000).unwrap(), shared.join("1000"));
+    }
+
+    #[test]
+    fn a_drive_trash_that_is_a_file_is_refused() {
+        let top = tempfile::tempdir().unwrap();
+        fs::write(top.path().join(".Trash-1000"), "x").unwrap();
+        assert!(drive_trash(top.path(), 1000).is_err());
+    }
+
+    #[test]
+    fn the_home_trash_is_in_the_user_data_folder() {
+        fn env(set: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+            move |key| {
+                set.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        }
+        let trash = |at: &str| Some(PathBuf::from(at));
+        let both = env(&[("XDG_DATA_HOME", "/home/ann/data"), ("HOME", "/home/ann")]);
+        assert_eq!(home_trash(both), trash("/home/ann/data/Trash"));
+        let home = env(&[("HOME", "/home/ann")]);
+        assert_eq!(home_trash(home), trash("/home/ann/.local/share/Trash"));
+        // A relative setting is not a place to trust.
+        let relative = env(&[("XDG_DATA_HOME", "data"), ("HOME", "/home/ann")]);
+        assert_eq!(home_trash(relative), trash("/home/ann/.local/share/Trash"));
+        assert_eq!(home_trash(env(&[])), None);
+    }
+
+    #[test]
+    fn a_note_writes_unusual_letters_as_a_url_does() {
+        let note = trash_info("/home/ann/Pixel 8 (100%)/名".as_bytes(), WHEN);
+        assert_eq!(
+            note,
+            format!(
+                "[Trash Info]\nPath=/home/ann/Pixel%208%20%28100%25%29/%E5%90%8D\nDeletionDate={WHEN}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn the_deletion_date_has_the_shape_the_specification_gives() {
+        let date = deletion_date();
+        let shape: String = date
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect();
+        assert_eq!(shape, "9999-99-99T99:99:99");
+    }
+}

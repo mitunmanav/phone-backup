@@ -954,7 +954,8 @@ mod tests {
         assert!(other.join("keep.txt").exists());
     }
 
-    /// The Recycle Bin is Windows' own.
+    /// The Recycle Bin is Windows' own. On Linux a test here would fill the user's own Trash;
+    /// the Trash is tested in `disk::trash`, with a Trash folder of the test's own.
     #[cfg(windows)]
     #[test]
     fn deletes_only_the_chosen_backup() {
