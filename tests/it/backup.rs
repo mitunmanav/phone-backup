@@ -1259,3 +1259,50 @@ fn a_backup_cut_short_after_some_replaced_files_leaves_checksums_sha256sum_passe
     assert_eq!(text(&root, "files/A/f.txt"), "second");
     assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
 }
+
+#[test]
+fn a_folder_of_small_files_comes_in_one_stream_and_a_big_file_alone() {
+    let phone = FakePhone::new();
+    for name in ["a", "b", "c", "d"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    let big = vec![7u8; 300 * 1024];
+    phone.put("/sdcard/DCIM/big.mp4", big.clone());
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+
+    assert_eq!(phone.streams(), 1);
+    for name in ["a", "b", "c", "d"] {
+        let saved = fs::read_to_string(root.join(format!("files/DCIM/{name}.jpg"))).unwrap();
+        assert_eq!(saved, format!("photo {name}"));
+    }
+    assert_eq!(fs::read(root.join("files/DCIM/big.mp4")).unwrap(), big);
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn a_file_changed_after_the_listing_is_left_out_of_the_stream_named_and_the_rest_saved() {
+    let phone = FakePhone::new();
+    for name in ["a", "b", "c", "d"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    phone.change_before_stream("/sdcard/DCIM/a.jpg", "photo a, edited");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(phone.streams(), 1);
+    assert_eq!(s.errors.len(), 1, "{:?}", s.errors);
+    assert!(
+        s.errors[0].starts_with("/sdcard/DCIM/a.jpg -> "),
+        "{:?}",
+        s.errors
+    );
+    let saved = |name: &str| fs::read_to_string(s.root.join(format!("files/DCIM/{name}"))).ok();
+    assert_eq!(saved("a.jpg"), None);
+    for name in ["b", "c", "d"] {
+        assert_eq!(saved(&format!("{name}.jpg")), Some(format!("photo {name}")));
+    }
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+}

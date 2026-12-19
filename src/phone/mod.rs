@@ -35,6 +35,8 @@ pub use devices::{TWO_MTP, detect, detect_in};
 #[doc(hidden)]
 pub use helper::fuzz_helper;
 pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice, SMS_APP};
+#[doc(hidden)]
+pub use link::pull_listed_by_streams;
 pub use setup::{check_update, explorer, get_adb, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

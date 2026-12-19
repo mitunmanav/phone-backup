@@ -560,22 +560,7 @@ impl Link {
         let count = files.len();
         let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
         landed.resize_with(count, || None);
-        // The files a stream may carry, by their phone folder: small, and with a name that is
-        // a file name here and that `tar` cannot take for one of its options.
-        let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, file) in files.iter().enumerate() {
-            if let Some((dir, name)) = file.remote.rsplit_once('/')
-                && file.size <= STREAM_MOST
-                && !dir.is_empty()
-                && !name.starts_with('-')
-                && destination(count, file.remote, to).is_some()
-            {
-                folders.entry(dir).or_default().push(i);
-            }
-        }
-        // Each folder is a stream of its own, so one with fewer small files than a stream is
-        // worth has them copied alone.
-        folders.retain(|_, all| all.len() >= STREAM_LEAST);
+        let folders = stream_folders(files, to);
         if !folders.is_empty() && self.streams(serial) {
             let mut go_on = self.go_on(serial);
             for (dir, all) in &folders {
@@ -622,24 +607,7 @@ impl Link {
         go_on: &mut dyn FnMut() -> bool,
     ) -> Streamed {
         let started = Instant::now();
-        let mut wants = Vec::with_capacity(part.len());
-        let mut at = Vec::with_capacity(part.len());
-        for &i in part {
-            let Some(file) = files.get(i) else { continue };
-            let (Some(dest), Some((_, name))) = (
-                destination(count, file.remote, to),
-                file.remote.rsplit_once('/'),
-            ) else {
-                continue;
-            };
-            wants.push(tar::Want {
-                name: name.as_bytes().to_vec(),
-                size: file.size,
-                mtime: file.mtime,
-                dest,
-            });
-            at.push(i);
-        }
+        let (wants, at) = tar_wants(part, files, count, to);
         let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
         let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
         copies.resize_with(wants.len(), || None);
@@ -848,6 +816,99 @@ impl Link {
         self.keep(serial, conn);
         sent
     }
+}
+
+/// The files of `files` (all bound for the folder `to`) a stream may carry, by their phone
+/// folder: small, with a name that is a file name here and that `tar` cannot take for one of
+/// its options, in a folder with enough of them to be worth a stream of its own.
+fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<usize>> {
+    let count = files.len();
+    let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, file) in files.iter().enumerate() {
+        if let Some((dir, name)) = file.remote.rsplit_once('/')
+            && file.size <= STREAM_MOST
+            && !dir.is_empty()
+            && !name.starts_with('-')
+            && destination(count, file.remote, to).is_some()
+        {
+            folders.entry(dir).or_default().push(i);
+        }
+    }
+    // Each folder is a stream of its own, so one with fewer small files than a stream is
+    // worth has them copied alone.
+    folders.retain(|_, all| all.len() >= STREAM_LEAST);
+    folders
+}
+
+/// What a stream of the files `part` of `files` (one of `count`) asks for, each with where its
+/// copy goes in `to`, and each one's place in `files`.
+fn tar_wants(
+    part: &[usize],
+    files: &[Listed<'_>],
+    count: usize,
+    to: &Path,
+) -> (Vec<tar::Want>, Vec<usize>) {
+    let mut wants = Vec::with_capacity(part.len());
+    let mut at = Vec::with_capacity(part.len());
+    for &i in part {
+        let Some(file) = files.get(i) else { continue };
+        let (Some(dest), Some((_, name))) = (
+            destination(count, file.remote, to),
+            file.remote.rsplit_once('/'),
+        ) else {
+            continue;
+        };
+        wants.push(tar::Want {
+            name: name.as_bytes().to_vec(),
+            size: file.size,
+            mtime: file.mtime,
+            dest,
+        });
+        at.push(i);
+    }
+    (wants, at)
+}
+
+/// Gives what a phone's `tar` sends for some names of a phone folder, or None.
+type OpenTar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn Read>> + 'a;
+
+/// For made-up phones in tests: the streams of [`Link::pull_listed`], with `open` standing in
+/// for the phone's `tar`. It is given a phone folder and the names asked for, and gives what
+/// `tar` would send, or None for a stream that could not start. The same files go in the same
+/// streams, and each is split, checked against the listing and landed by the same code as on a
+/// phone. Gives each file's copy, in order; None for one the caller is to copy alone.
+#[doc(hidden)]
+pub fn pull_listed_by_streams(
+    files: &[Listed<'_>],
+    to: &Path,
+    open: &mut OpenTar<'_>,
+) -> Vec<Option<Landed>> {
+    let count = files.len();
+    let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
+    landed.resize_with(count, || None);
+    for (dir, all) in &stream_folders(files, to) {
+        for part in stream_parts(dir, all, files) {
+            let (wants, at) = tar_wants(part, files, count, to);
+            let names: Vec<String> = wants
+                .iter()
+                .map(|w| String::from_utf8_lossy(&w.name).into_owned())
+                .collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let Some(stream) = open(dir, &names) else {
+                continue;
+            };
+            let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
+            copies.resize_with(wants.len(), || None);
+            // A stream that breaks keeps what came whole before the break, as on a phone.
+            let _ = tar::split(stream, &wants, &mut copies);
+            for (i, copy) in at.into_iter().zip(copies) {
+                if let Some(slot) = landed.get_mut(i) {
+                    *slot = copy;
+                }
+            }
+        }
+    }
+    landed
 }
 
 /// What one `tar` stream brought: each copy with its place in the pull, and whether Stop or an

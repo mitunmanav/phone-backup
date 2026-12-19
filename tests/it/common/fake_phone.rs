@@ -5,8 +5,11 @@
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
+use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
-use phone_backup::phone::{Device, Helper, Notice, Outgoing, Sent};
+use phone_backup::phone::{
+    Device, Helper, Landed, Listed, Notice, Outgoing, Sent, pull_listed_by_streams,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -120,6 +123,10 @@ struct State {
     before_line: Option<(usize, String, Vec<u8>)>,
     /// Commands Free up space's delete lines may still run before the phone switches off.
     delete_commands: Option<usize>,
+    /// `tar` streams the phone sent, as for a folder of small files.
+    streams: usize,
+    /// Files another app changes on the phone as the next stream starts: (contents, time).
+    before_stream: BTreeMap<String, (Vec<u8>, i64)>,
 }
 
 pub struct FakePhone {
@@ -590,6 +597,20 @@ impl FakePhone {
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
+    /// Another app saves `bytes` at `path`, a minute later than the file there, as the next
+    /// `tar` stream starts: the backup listed the old file, and the stream sends the new one.
+    pub fn change_before_stream(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        let mut s = self.state();
+        let mtime = s.files.get(path).map_or(TIME, |(_, t)| *t) + 60;
+        s.before_stream
+            .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+    }
+
+    /// How many `tar` streams the phone sent.
+    pub fn streams(&self) -> usize {
+        self.state().streams
+    }
+
     /// From now on, each pull of `path` copies only half of it, as when that one file fails.
     pub fn break_pull(&self, path: &str) {
         self.state().half_pulls.insert(path.into());
@@ -963,37 +984,58 @@ impl Device for FakePhone {
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        let mut s = self.state();
-        if s.gone || s.stopped {
-            return;
+        self.copy_out(remotes, to);
+    }
+
+    /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
+    /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.copy_out(remotes, to)
+            .into_iter()
+            .map(|whole| {
+                let at = whole?;
+                let sum = sha256(&at).expect("hash a pulled file");
+                let file = fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .expect("open a pulled file");
+                Some(Landed { file, sum })
+            })
+            .collect()
+    }
+
+    /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
+    /// `tar` stream made of the phone's files as they are when it starts. The rest are copied
+    /// alone. A phone set up to cut, stop or change a pull copies every file alone, as before.
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        let streams = {
+            let s = self.state();
+            !s.gone
+                && !s.stopped
+                && s.cut.is_none()
+                && remotes
+                    .iter()
+                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
+        };
+        if !streams {
+            return self.pull_landed(&remotes, to);
         }
-        s.pulls += 1;
-        let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
-        for remote in remotes {
-            let Some((bytes, mtime)) = s.files.get(*remote) else {
-                continue;
-            };
-            let bytes = match cut.is_some() || s.half_pulls.contains(*remote) {
-                true => &bytes[..bytes.len() / 2],
-                false => &bytes[..],
-            };
-            let at = match remotes {
-                [_] => to.to_path_buf(),
-                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
-            };
-            fs::write(&at, bytes).expect("write a pulled file");
-            set_time(&at, *mtime);
-        }
-        for remote in remotes {
-            if let Some(file) = s.during_pull.remove(*remote) {
-                s.files.insert(remote.to_string(), file);
+        let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
+            let mut s = self.state();
+            s.streams += 1;
+            let changed = std::mem::take(&mut s.before_stream);
+            s.files.extend(changed);
+            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
+        });
+        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
+        if !rest.is_empty() {
+            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+            for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
+                landed[i] = copy;
             }
         }
-        match cut {
-            Some(Cut::Unplug) => s.gone = true,
-            Some(Cut::Stop) => s.stopped = true,
-            None => {}
-        }
+        landed
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
@@ -1096,6 +1138,95 @@ fn lines(items: &[Value], keys: &[&str]) -> Vec<String> {
         })
         .collect();
     out.sort();
+    out
+}
+
+impl FakePhone {
+    /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
+    /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
+    /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
+    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
+        let mut s = self.state();
+        if s.gone || s.stopped {
+            return remotes.iter().map(|_| None).collect();
+        }
+        s.pulls += 1;
+        let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
+        let mut whole = Vec::with_capacity(remotes.len());
+        for remote in remotes {
+            let Some((bytes, mtime)) = s.files.get(*remote) else {
+                whole.push(None);
+                continue;
+            };
+            let half = cut.is_some() || s.half_pulls.contains(*remote);
+            let bytes = match half {
+                true => &bytes[..bytes.len() / 2],
+                false => &bytes[..],
+            };
+            let at = match remotes {
+                [_] if !to.is_dir() => to.to_path_buf(),
+                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
+            };
+            fs::write(&at, bytes).expect("write a pulled file");
+            set_time(&at, *mtime);
+            whole.push((!half).then_some(at));
+        }
+        for remote in remotes {
+            if let Some(file) = s.during_pull.remove(*remote) {
+                s.files.insert(remote.to_string(), file);
+            }
+        }
+        match cut {
+            Some(Cut::Unplug) => s.gone = true,
+            Some(Cut::Stop) => s.stopped = true,
+            None => {}
+        }
+        whole
+    }
+}
+
+/// What `tar -cf - -C dir names...` sends from the phone's `files`: a ustar entry for each name
+/// there, with a GNU long-name entry before a name too long for its header, as Android's
+/// `tar` writes them. A name not there is left out, as `tar` skips a file it cannot read.
+fn tar_of(files: &BTreeMap<String, (Vec<u8>, i64)>, dir: &str, names: &[&str]) -> Vec<u8> {
+    fn header(name: &[u8], size: usize, mtime: i64, kind: u8) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+        let octal = |h: &mut [u8; 512], at: usize, len: usize, n: u64| {
+            let text = format!("{n:0w$o}\0", w = len - 1);
+            h[at..at + len].copy_from_slice(text.as_bytes());
+        };
+        octal(&mut h, 100, 8, 0o644);
+        octal(&mut h, 108, 8, 0);
+        octal(&mut h, 116, 8, 0);
+        octal(&mut h, 124, 12, size as u64);
+        octal(&mut h, 136, 12, mtime.max(0) as u64);
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+    fn entry(out: &mut Vec<u8>, name: &[u8], data: &[u8], mtime: i64, kind: u8) {
+        out.extend_from_slice(&header(name, data.len(), mtime, kind));
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let Some((bytes, mtime)) = files.get(&format!("{dir}/{name}")) else {
+            continue;
+        };
+        if name.len() > 100 {
+            let mut long = name.as_bytes().to_vec();
+            long.push(0);
+            entry(&mut out, b"././@LongLink", &long, 0, b'L');
+        }
+        entry(&mut out, name.as_bytes(), bytes, *mtime, b'0');
+    }
+    out.extend_from_slice(&[0; 1024]);
     out
 }
 

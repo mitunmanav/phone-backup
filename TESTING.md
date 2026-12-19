@@ -228,6 +228,7 @@ phone.push_only();             // no direct way: files go by push, through plain
 phone.fail_direct_sends();     // the direct way fails for each file sent, so each goes by push
 phone.break_pull("/sdcard/DCIM/a.jpg");    // pulls of that file copy half, until mend()
 phone.save_during_pull("/sdcard/DCIM/a.jpg", "new", TIME + 60);  // changes while it is pulled
+phone.change_before_stream("/sdcard/DCIM/a.jpg", "new");  // changes as a tar stream starts
 phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
 phone.cut_answers("stat -f"); phone.cut_answers("df -k");  // free space not said
 phone.read_only("/storage/1234-AB");  // nothing can be made or saved there
@@ -242,6 +243,9 @@ free space by `stat -f` and `df -k`, `sha256sum`, the delete line, `rm`, `pm lis
 `time(path)`, `paths()`.
 A line it does not know prints nothing. A restore sends files to it the direct way (`Device::send`),
 as to a phone through the adb server, unless `push_only` or `fail_direct_sends` says otherwise.
+A backup pulls from it as from a phone the adb server reaches: each copy with its checksum,
+and a folder's small files in one `tar` stream, split by the app's own code (`streams()` counts
+them). A phone set up to cut, stop, break or change a pull copies each file alone.
 
 `FakePhone::with_helper()` also runs the helper app: `tests/it/common/fake_helper.rs` answers
 on this computer the way `companion/` answers on a phone (same lines, same fields, same
