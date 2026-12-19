@@ -21,7 +21,7 @@ use crate::password::{crypt, hex};
 use crate::phone::adb::{
     NO_ADB, adb, interrupted, log_helper, logged, run_said, said_success, shell,
 };
-use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO};
+use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO, Wire};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1004,7 +1004,7 @@ pub fn note(file: &str, old: &str, out: &str, saved: bool, why: Option<&str>) ->
 /// Reads one list to its end line, whose count must match. Its own id keeps late lines of an
 /// earlier list out of this one. Each of its lines must come within the wait, however many
 /// lines of other requests come between them.
-fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
+fn list_all<W: Write, R: Wire>(conn: &mut Conn<W, R>, kind: &str) -> Result<Vec<Value>, Failure> {
     let id = next_id("list");
     let request = format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#);
     if (conn.stopped)() {
@@ -1058,7 +1058,7 @@ pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
 
 /// For the fuzz targets in fuzz/: reads any text as what `content query` gave for a data file,
 /// the line `@HELPER`, then all the helper sent when asked for the same (`@ID` stands for the
-/// request's own id), over a real connection, and puts the two together as a backup does.
+/// request's own id), over a connection in memory, and puts the two together as a backup does.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_helper(text: &str) {
     let _ = read_sms_app(Some(text));
@@ -1066,18 +1066,7 @@ pub fn fuzz_helper(text: &str) {
     // One input at a time, so the list asked for below gets the id after this one.
     let last: u64 = next_id("").trim_start_matches('-').parse().unwrap_or(0);
     let sent = sent.replace("@ID", &format!("list-{}", last.saturating_add(1)));
-    let connected = || -> std::io::Result<(Conn, TcpStream)> {
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let ours = TcpStream::connect(server.local_addr()?)?;
-        let (mut phone, _) = server.accept()?;
-        phone.write_all(sent.as_bytes())?;
-        phone.shutdown(std::net::Shutdown::Write)?;
-        Ok((Conn::new(ours)?, phone))
-    };
-    // The phone's end stays open until the list is read, as closing it could lose some.
-    let Ok((mut conn, _phone)) = connected() else {
-        return;
-    };
+    let mut conn = Conn::over(std::io::sink(), std::io::Cursor::new(sent.into_bytes()));
     let items = list_all(&mut conn, "contacts").ok();
     for file in ["contacts.txt", "sms.txt", "call_log.txt", "calendar.txt"] {
         if let Some((_, keys)) = kind_of(file) {

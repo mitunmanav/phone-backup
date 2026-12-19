@@ -48,11 +48,29 @@ impl Failure {
     }
 }
 
+/// Where answers are read from: the phone's socket, or bytes in memory for the fuzz target.
+pub(super) trait Wire: Read {
+    /// Lets the next read wait no longer than `most` for the phone.
+    fn wait_at_most(&self, most: Duration);
+}
+
+impl Wire for TcpStream {
+    fn wait_at_most(&self, most: Duration) {
+        let _ = self.set_read_timeout(Some(most));
+    }
+}
+
+/// Bytes in memory never keep a read waiting.
+#[cfg(any(test, feature = "fuzzing"))]
+impl Wire for std::io::Cursor<Vec<u8>> {
+    fn wait_at_most(&self, _: Duration) {}
+}
+
 /// One open connection: lines are written to `writer` and read through one `reader` that lives
 /// as long as the connection, so nothing read ahead is ever thrown away.
-pub(super) struct Conn {
-    pub(super) writer: TcpStream,
-    pub(super) reader: BufReader<TcpStream>,
+pub(super) struct Conn<W = TcpStream, R = TcpStream> {
+    pub(super) writer: W,
+    pub(super) reader: BufReader<R>,
     /// The longest answer line taken, in bytes.
     pub(super) most: u64,
     /// How long a request may wait for its own answer, however many other lines come.
@@ -84,15 +102,23 @@ impl Conn {
         // A request goes out at once: it is one write, so nothing waits for the phone to
         // acknowledge an earlier packet.
         socket.set_nodelay(true)?;
-        Ok(Self {
-            reader: BufReader::new(socket.try_clone()?),
-            writer: socket,
+        let reader = socket.try_clone()?;
+        Ok(Self::over(socket, reader))
+    }
+}
+
+impl<W: Write, R: Wire> Conn<W, R> {
+    /// A connection that writes requests to `writer` and reads answers from `reader`.
+    pub(super) fn over(writer: W, reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            writer,
             most: MAX_LINE,
             wait: Duration::from_secs(60),
             partial: Vec::new(),
             broken: false,
             stopped,
-        })
+        }
     }
 
     pub(super) fn timeout(&mut self, secs: u64) {
@@ -132,7 +158,7 @@ impl Conn {
                 return Err(Failure::Lost);
             }
             // On the socket that reads: on Windows a cloned socket may not share it.
-            let _ = self.reader.get_ref().set_read_timeout(Some(left.min(LOOK)));
+            self.reader.get_ref().wait_at_most(left.min(LOOK));
             let room = self
                 .most
                 .saturating_add(1)
@@ -208,6 +234,21 @@ mod tests {
         let mut line = String::new();
         BufReader::new(phone).read_line(&mut line).unwrap();
         assert_eq!(line, "{\"id\":\"list-1\",\"op\":\"list\"}\n");
+    }
+
+    #[test]
+    fn the_protocol_runs_over_bytes_in_memory() {
+        let answers = b"{\"id\":\"old\",\"ok\":true}\n{\"id\":\"a\",\"ok\":true,\"n\":1}\n";
+        let mut conn = Conn::over(Vec::new(), std::io::Cursor::new(answers.to_vec()));
+
+        let answer = conn.reply("{}", "a", false).unwrap();
+
+        assert_eq!(answer["n"], 1);
+        assert_eq!(conn.writer, b"{}\n");
+        assert!(matches!(
+            conn.next(deadline(Duration::from_secs(5)), false),
+            Err(Failure::Lost)
+        ));
     }
 
     #[test]
