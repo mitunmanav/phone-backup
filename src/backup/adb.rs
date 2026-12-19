@@ -1552,7 +1552,7 @@ mod tests {
         ));
     }
 
-    /// A Windows command standing in for one `adb pull`.
+    /// A shell command standing in for one `adb pull`: cmd's on Windows, sh's elsewhere.
     #[cfg(windows)]
     fn cmd(line: &str) -> std::io::Result<std::process::Child> {
         use std::os::windows::process::CommandExt;
@@ -1563,7 +1563,29 @@ mod tests {
             .spawn()
     }
 
-    #[cfg(windows)]
+    #[cfg(not(windows))]
+    fn cmd(line: &str) -> std::io::Result<std::process::Child> {
+        std::process::Command::new("sh")
+            .args(["-c", line])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+    }
+
+    /// The line that writes `text` into `to`, in the shell [`cmd`] runs.
+    fn write_line(text: &str, to: &Path) -> String {
+        match cfg!(windows) {
+            true => format!("echo {text}> \"{}\"", to.display()),
+            false => format!("echo {text} > '{}'", to.display()),
+        }
+    }
+
+    /// The line that waits half a minute, in the shell [`cmd`] runs.
+    const HALF_A_MINUTE: &str = if cfg!(windows) {
+        "ping -n 30 127.0.0.1"
+    } else {
+        "sleep 30"
+    };
+
     #[test]
     fn one_phone_file_comes_from_the_sd_card_when_the_phone_lacks_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1578,7 +1600,7 @@ mod tests {
             if remote.starts_with("/sdcard") {
                 cmd("exit 1")
             } else {
-                cmd(&format!("echo video> \"{}\"", to.display()))
+                cmd(&write_line("video", &to))
             }
         });
 
@@ -1586,7 +1608,6 @@ mod tests {
         assert!(to.is_file());
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_phone_file_on_no_storage_is_said_and_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1595,14 +1616,17 @@ mod tests {
 
         // Half a file came, then the copy failed.
         let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, STALL, |_| {
-            cmd(&format!("echo half> \"{}\" & exit 1", to.display()))
+            cmd(&format!(
+                "{} {} exit 1",
+                write_line("half", &to),
+                if cfg!(windows) { "&" } else { ";" }
+            ))
         });
 
         assert_eq!(r, Err(NOT_PULLED.to_string()));
         assert!(!to.exists());
     }
 
-    #[cfg(windows)]
     #[test]
     fn cancel_ends_a_phone_copy_and_removes_what_came() {
         let dir = tempfile::tempdir().unwrap();
@@ -1613,7 +1637,7 @@ mod tests {
         // A copy that would take half a minute.
         let r = pull_from_first(&["/sdcard/clip.mp4".into()], &to, &stop, STALL, |_| {
             fs::write(&to, "part").unwrap();
-            cmd("ping -n 30 127.0.0.1")
+            cmd(HALF_A_MINUTE)
         });
 
         assert_eq!(r, Err(JobError::Stopped.to_string()));
@@ -1636,10 +1660,7 @@ mod tests {
             Duration::from_secs(1),
             |_| {
                 fs::write(&to, "part").unwrap();
-                #[cfg(windows)]
-                return cmd("ping -n 30 127.0.0.1");
-                #[cfg(not(windows))]
-                return std::process::Command::new("sleep").arg("30").spawn();
+                cmd(HALF_A_MINUTE)
             },
         );
 
