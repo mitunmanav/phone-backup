@@ -2436,3 +2436,73 @@ fn a_backup_changed_by_the_safety_backup_makes_the_transfer_ask_for_a_new_check(
     );
     assert!(new.pushed().is_empty());
 }
+
+#[test]
+fn lines_that_climb_out_of_a_backups_lists_are_never_followed() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/DCIM/a.jpg", "photo a, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    // A file beside the backup, which no list may lead to.
+    fs::write(dest.path().join("secret.txt"), "secret").unwrap();
+    let secret_sum = phone_backup::backup::sha256(&dest.path().join("secret.txt")).unwrap();
+    let append = |name: &str, more: &str| {
+        let path = root.join(name);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        fs::write(&path, text + more).unwrap();
+    };
+    append(
+        "checksums.sha256",
+        &format!("{secret_sum}  ../secret.txt\n{secret_sum}  files/../../secret.txt\n"),
+    );
+    append(
+        "renamed.txt",
+        "../secret.txt\t/sdcard/secret.txt\nfiles/DCIM/a.jpg\t/sdcard/../../data/a.jpg\n",
+    );
+    let run = runs(&root).last().unwrap().name.clone();
+    let record = root.join("history").join(&run).join("run.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    json["replaced"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"path": "../../secret.txt", "size": 6, "sha256": secret_sum}));
+    fs::write(&record, json.to_string()).unwrap();
+
+    let new = FakePhone::new();
+    let (said, _) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    let older = FakePhone::new();
+    let first = runs(&root)[0].name.clone();
+    restore_version(
+        &older,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    for phone in [&new, &older] {
+        assert!(
+            phone.paths().iter().all(|p| p.starts_with("/sdcard/")),
+            "{:?}",
+            phone.paths()
+        );
+        for path in phone.paths() {
+            assert_ne!(phone.file(&path).as_deref(), Some(&b"secret"[..]), "{path}");
+        }
+    }
+    assert!(
+        said.contains("not safe to write to, for example /sdcard/../../data/a.jpg"),
+        "{said}"
+    );
+    assert_eq!(runs(&root).last().unwrap().bad_paths, 1);
+    let verified = phone_backup::backup::verify(&root, &quiet);
+    let verified = verified.unwrap_or_else(|e| e);
+    assert!(!verified.starts_with("All "), "{verified}");
+}
