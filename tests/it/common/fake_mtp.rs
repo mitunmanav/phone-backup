@@ -52,6 +52,11 @@ impl FakeMtp {
                     read_only: false,
                 })
                 .collect(),
+            // File times carry their zone, so they read the same on every computer. A time with
+            // none is clock time where the computer is, which the app works out only on Windows;
+            // elsewhere (the Linux tests) such a time counts as unknown and every file is copied
+            // again on every run.
+            dates_include_offset: true,
             // No watcher thread, and no wait when the phone has nothing to tell.
             watch_backing_dirs: false,
             event_poll_interval: Duration::ZERO,
