@@ -1545,6 +1545,8 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }
 
+    /// Windows only: Linux lets a file be moved or removed while another program has it open,
+    /// so nothing is held there.
     #[cfg(windows)]
     #[test]
     fn a_staging_file_held_open_fails_the_batch_instead_of_being_reused() {
