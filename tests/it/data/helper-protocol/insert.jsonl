@@ -32,6 +32,11 @@
 {"get": {"id": "insert-4", "ok": false, "error": "unknown_kind"}}
 {"send": {"id": "insert-5", "op": "insert", "kind": "sms"}}
 {"get": {"id": "insert-5", "ok": true, "inserted": 0, "failed": 0}}
+{"send": {"id": "insert-mms", "op": "insert", "kind": "mms", "items": [{"date": "1700000002", "msg_box": "4", "sub": "Hi", "addresses": [{"address": "+15550103", "type": "151"}, {"address": "insert-address-token", "type": "137"}], "parts": [{"ct": "text/plain", "cl": "text_0.txt", "text": "a picture message"}]}, {"date": "soon", "addresses": [{"address": "+15550103", "type": "151"}], "parts": []}, {"date": "1700000003", "addresses": [{"address": "insert-address-token", "type": "137"}], "parts": []}, {"date": "1700000004", "addresses": [{"address": "+15550103", "type": "151"}], "parts": [{"ct": "image/jpeg", "cl": "a.jpg", "file": "a.jpg"}]}]}}
+{"get": {"id": "insert-mms", "ok": true, "inserted": 1, "failed": 3}}
+{"send": {"id": "list-mms", "op": "list", "kind": "mms"}}
+{"get": {"id": "list-mms", "item": {"_id": "1", "date": "1700000002", "msg_box": "5", "sub": "Hi", "addresses": [{"address": "+15550103", "type": "151"}], "parts": [{"ct": "text/plain", "cl": "text_0.txt", "text": "a picture message"}]}}}
+{"get": {"id": "list-mms", "end": true, "count": 1}}
 {"send": {"id": "role-1", "op": "sms_role"}}
 {"get": {"id": "role-1", "ok": true, "default": true, "package": "org.phonebackup.companion", "name": "Phone Backup Helper", "request": ""}}
 {"send": {"id": "bye-1", "op": "bye"}}

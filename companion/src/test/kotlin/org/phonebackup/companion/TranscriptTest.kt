@@ -183,6 +183,7 @@ class TranscriptTest {
         override fun add(kind: String, item: JSONObject): Boolean {
             val row = when (kind) {
                 "contacts" -> return addContact(item)
+                "mms" -> return addMms(item)
                 "calllog" -> callRow(item)
                 "sms" -> smsRow(item)
                 // Android names the calendar the helper made.
@@ -203,6 +204,42 @@ class TranscriptTest {
                 val ids = mapOf("contact_id" to "$contacts", "raw_contact_id" to "$contacts", "display_name" to name)
                 kept.getValue("contacts") += text(ids + row)
             }
+            return true
+        }
+
+        /**
+         * As the helper adds a picture message (BridgeService.addMms): it needs a date and someone
+         * to come from or go to, and an outbox one comes back as failed. Its files would be read
+         * from the helper's inbox, which a phone in memory has none of, as the PC's stand-in has
+         * none: a message with a file is not added. Listed as Android lists it, without the bytes.
+         */
+        private fun addMms(item: JSONObject): Boolean {
+            val addresses = item.optJSONArray("addresses") ?: JSONArray()
+            val people = JSONArray()
+            for (i in 0 until addresses.length()) {
+                val person = addresses.optJSONObject(i) ?: JSONObject()
+                val address = person.optString("address")
+                if (address.isEmpty() || address == "insert-address-token") continue
+                people.put(JSONObject().put("address", address).put("type", person.optString("type")))
+            }
+            if (item.optString("date").toLongOrNull() == null) return false
+            if (people.length() == 0) return false
+            val parts = item.optJSONArray("parts") ?: JSONArray()
+            val listed = JSONArray()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: JSONObject()
+                if (part.optString("file").isNotEmpty()) return false
+                listed.put(JSONObject().put("ct", part.optString("ct")).put("cl", part.optString("cl")).put("text", part.optString("text")))
+            }
+            val box = item.optString("msg_box").let { if (it == "4") "5" else it }
+            val messages = kept.getValue("mms")
+            messages += JSONObject()
+                .put("_id", "${messages.size + 1}")
+                .put("date", item.optString("date"))
+                .put("msg_box", box)
+                .put("sub", item.optString("sub"))
+                .put("addresses", people)
+                .put("parts", listed)
             return true
         }
 
