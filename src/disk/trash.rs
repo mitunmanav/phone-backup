@@ -150,7 +150,7 @@ fn trash_info(path: &[u8], deleted: &str) -> String {
 }
 
 /// `path` with every byte but letters, digits, `/` and `-_.~` written as `%XX`, as a URL is.
-fn encode(path: &[u8]) -> String {
+pub(super) fn encode(path: &[u8]) -> String {
     path.iter()
         .map(|&b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
@@ -317,6 +317,12 @@ mod tests {
                 "[Trash Info]\nPath=/home/ann/Pixel%208%20%28100%25%29/%E5%90%8D\nDeletionDate={WHEN}\n"
             )
         );
+    }
+
+    #[test]
+    fn a_file_address_has_no_comma_or_space_left() {
+        let url = super::super::file_url(Path::new("/home/ann/Pixel 8, Jo/a.jpg"));
+        assert_eq!(url, "file:///home/ann/Pixel%208%2C%20Jo/a.jpg");
     }
 
     #[test]

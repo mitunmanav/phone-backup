@@ -867,6 +867,14 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
+/// `path` as a `file://` address, as the desktop's file manager takes it: every byte but letters,
+/// digits, `/` and `-_.~` written as `%XX`, so no comma or space is left in it.
+#[cfg(target_os = "linux")]
+pub fn file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    format!("file://{}", trash::encode(path.as_os_str().as_bytes()))
+}
+
 /// Moves `path` to the Trash, home or the drive's own. When it cannot go there it is left as it
 /// is: never deleted for good.
 #[cfg(target_os = "linux")]
