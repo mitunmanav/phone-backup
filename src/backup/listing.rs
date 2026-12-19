@@ -51,14 +51,15 @@ pub(super) fn printed(listed: &str, names: &str) -> String {
 /// time. A newer `find -exec stat {} +` fills its batches up to the kernel's limit without
 /// counting `stat -c '%s %Y %n'` itself, so a big folder made one too long, and `find` gave up
 /// on the rest of the storage. A pipe hides how `find` ended, so `find` and `xargs` each write
-/// their exit code to a third stream, and the listing's exit code is `find`'s, or `xargs`'s when
-/// `find` ended well. `stat` runs through `sh` so that a storage with no files runs nothing: an
+/// their exit code to a third stream, and the listing's exit code is `xargs`'s, or `find`'s when
+/// `xargs` ended well: `find` often ends with 1 for the app folders Android keeps shut, which
+/// leaves the listing complete, and must not hide a `stat` that failed without a word. `stat` runs through `sh` so that a storage with no files runs nothing: an
 /// older `xargs` runs its command once even on empty input. A phone whose `find` and `xargs` do
 /// not pass a test file that way runs `stat` once per file instead.
 pub(super) fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&4; echo f$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&4; echo x$? >&3; }} 3>&1 ); }} 4>&1; f=${{s#*f}}; f=${{f%%[!0-9]*}}; e=${{s#*x}}; e=${{e%%[!0-9]*}}; [ "$f" = 0 ] || e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&4; echo f$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&4; echo x$? >&3; }} 3>&1 ); }} 4>&1; f=${{s#*f}}; f=${{f%%[!0-9]*}}; e=${{s#*x}}; e=${{e%%[!0-9]*}}; [ "$e" = 0 ] && e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
 
@@ -384,6 +385,33 @@ mod tests {
         if !readable {
             assert_eq!(list.rows.len(), 1);
             assert!(!list.complete);
+        }
+    }
+
+    /// `find` ends with 1 when an app's folder is kept shut, which alone leaves the listing
+    /// complete; a `stat` that then failed without a word still makes it incomplete.
+    #[cfg(unix)]
+    #[test]
+    fn a_stat_that_failed_silently_beside_a_shut_app_folder_makes_the_listing_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        let app = root.join("Android/data/com.x");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+        fs::write(app.join("b.jpg"), "x").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, every folder can be read: nothing to show.
+        let readable = fs::read_dir(&app).is_ok();
+
+        let stat_ok = listed_with_a_strict_stat(&root, 100_000, 0);
+        let stat_failed = listed_with_a_strict_stat(&root, 100_000, 1);
+
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(stat_ok.complete);
+            assert_eq!(stat_failed.rows.len(), 1);
+            assert!(!stat_failed.complete);
         }
     }
 
