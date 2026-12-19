@@ -119,7 +119,8 @@ pub(crate) fn visuals(dark: bool) -> egui::Visuals {
     v
 }
 
-/// Windows' "Animation effects" setting. Off: pages and the page marker change at once.
+/// Windows' "Animation effects" setting, or the Linux desktop's (see [`desktop_setting`]). Off:
+/// pages and the page marker change at once.
 pub(crate) fn motion_on() -> bool {
     #[cfg(windows)]
     {
@@ -138,8 +139,62 @@ pub(crate) fn motion_on() -> bool {
         };
         on != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return desktop_setting("org.gnome.desktop.interface", "enable-animations")
+        .and_then(|reply| portal_bool(&reply))
+        .unwrap_or(true);
+    #[cfg(not(any(windows, target_os = "linux")))]
     true
+}
+
+/// Whether the Linux desktop asks for dark, as its settings say (the desktop's standard
+/// `org.freedesktop.appearance color-scheme`). None when it has no wish or does not say; the
+/// window then follows what the window system says, or stays dark.
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_dark() -> Option<bool> {
+    let reply = desktop_setting("org.freedesktop.appearance", "color-scheme")?;
+    // 1 asks for dark, 2 for light, 0 says nothing.
+    match portal_number(&reply)? {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// One of the desktop's settings, as the settings portal (the desktop's own service for apps)
+/// answers for `namespace` and `key`: its whole printed reply. None when no portal answers
+/// within a second.
+#[cfg(target_os = "linux")]
+fn desktop_setting(namespace: &str, key: &str) -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/dbus-send")
+        .args(["--session", "--print-reply", "--reply-timeout=1000"])
+        .arg("--dest=org.freedesktop.portal.Desktop")
+        .arg("/org/freedesktop/portal/desktop")
+        .arg("org.freedesktop.portal.Settings.Read")
+        .arg(format!("string:{namespace}"))
+        .arg(format!("string:{key}"))
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The number in a printed settings reply: `variant variant uint32 1`.
+#[cfg(any(target_os = "linux", test))]
+fn portal_number(reply: &str) -> Option<u32> {
+    let mut words = reply.split_whitespace().skip_while(|w| *w != "uint32");
+    words.next()?;
+    words.next()?.parse().ok()
+}
+
+/// The yes or no in a printed settings reply: `variant variant boolean false`.
+#[cfg(any(target_os = "linux", test))]
+fn portal_bool(reply: &str) -> Option<bool> {
+    let mut words = reply.split_whitespace().skip_while(|w| *w != "boolean");
+    words.next()?;
+    words.next()?.parse().ok()
 }
 
 pub(crate) fn semibold(size: f32) -> FontId {
@@ -149,6 +204,19 @@ pub(crate) fn semibold(size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktops_settings_are_read_from_its_printed_reply() {
+        let head =
+            "method return time=1.2 sender=:1.4 -> destination=:1.9 serial=7 reply_serial=2\n";
+        let dark = format!("{head}   variant       variant          uint32 1\n");
+        assert_eq!(portal_number(&dark), Some(1));
+        let still = format!("{head}   variant       variant          boolean false\n");
+        assert_eq!(portal_bool(&still), Some(false));
+        assert_eq!(portal_number(&still), None);
+        assert_eq!(portal_bool(&dark), None);
+        assert_eq!(portal_number("uint32"), None);
+    }
 
     fn contrast(a: Color32, b: Color32) -> f32 {
         let lum = |c: Color32| {
