@@ -45,6 +45,11 @@ pub(crate) fn tool_can_stop(tool: &str) -> bool {
 /// The name that lets only one Phone Backup window run at a time.
 pub(crate) const ONE_WINDOW: &str = "PhoneBackup-one-window";
 
+/// The app's name on Linux desktops, reversed from its website's address: the window's app id
+/// and the name of its desktop file and icon, so the dock shows the app's own icon.
+#[cfg(target_os = "linux")]
+pub(crate) const APP_ID: &str = "in.oddlybuilt.phonebackup";
+
 /// What a second window says before it closes.
 pub(crate) const ALREADY_OPEN: &str = "Phone Backup is already open. Only one window can run at a time, so two never change the same backup at once: use the window that is open.";
 
@@ -159,12 +164,8 @@ pub(crate) fn say_already_open() {
     // Started from the app menu there is no terminal to read: the desktop shows a notification.
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("/usr/bin/notify-send")
-        .args([
-            "--app-name=Phone Backup",
-            "--icon=phone-backup",
-            "Phone Backup",
-            ALREADY_OPEN,
-        ])
+        .args(["--app-name=Phone Backup", &format!("--icon={APP_ID}")])
+        .args(["Phone Backup", ALREADY_OPEN])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

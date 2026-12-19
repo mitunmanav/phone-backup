@@ -1357,6 +1357,33 @@ fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debuggin
 }
 
 #[test]
+fn the_linux_menu_entry_starts_the_app_under_the_windows_own_app_id() {
+    let lifecycle = read("src/app/lifecycle.rs");
+    let id = lifecycle
+        .lines()
+        .find_map(|l| l.strip_prefix("pub(crate) const APP_ID: &str = \""))
+        .and_then(|l| l.strip_suffix("\";"))
+        .expect("src/app/lifecycle.rs names the app id in APP_ID");
+    let entry = read(&format!("packaging/linux/{id}.desktop"));
+    let lines: Vec<&str> = entry.lines().collect();
+    for wanted in [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Phone Backup",
+        "Exec=phone-backup",
+        &format!("Icon={id}"),
+        &format!("StartupWMClass={id}"),
+        "Terminal=false",
+    ] {
+        assert!(
+            lines.contains(&wanted),
+            "packaging/linux/{id}.desktop must have the line `{wanted}`: the dock matches the \
+             window to its menu entry and icon by the app id."
+        );
+    }
+}
+
+#[test]
 fn the_store_app_check_passes_only_on_an_explicit_pass() {
     let wack = read("packaging/msix/wack.ps1");
     assert!(
