@@ -8,6 +8,9 @@ pub fn whole_apk(bytes: &[u8]) -> bool {
     // The end record is 22 bytes, then a comment of up to 65,535 bytes that must reach exactly
     // to the end of the file.
     const END: usize = 22;
+    if bytes.len() < END {
+        return false;
+    }
     let from = bytes.len().saturating_sub(END + usize::from(u16::MAX));
     let ends_whole = (from..=bytes.len().saturating_sub(END)).rev().any(|at| {
         bytes[at..].starts_with(b"PK\x05\x06")
@@ -62,5 +65,15 @@ mod tests {
     fn a_file_that_is_no_zip_is_refused() {
         assert!(!whole_apk(b""));
         assert!(!whole_apk(b"<html>Not found</html>"));
+    }
+
+    #[test]
+    fn a_file_shorter_than_an_end_record_is_refused() {
+        // An end record's start with less than its 22 bytes after it.
+        for len in 4..22 {
+            let mut short = b"PK\x05\x06".to_vec();
+            short.resize(len, 0);
+            assert!(!whole_apk(&short), "{len} bytes");
+        }
     }
 }
