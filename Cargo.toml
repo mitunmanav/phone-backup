@@ -100,6 +100,9 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 # a phone, for the MTP scenario tests. Cargo turns the feature on only in test builds; the app
 # itself is built without it.
 mtp-rs = { version = "0.38", features = ["virtual-device"] }
+# Reads the fonts the Linux app carries, to check they hold every icon and weight it uses.
+# Already in the build through eframe.
+ttf-parser = "0.25"
 
 [build-dependencies]
 winresource = "0.1.34"

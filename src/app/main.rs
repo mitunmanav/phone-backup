@@ -609,6 +609,23 @@ enum Confirm {
 /// older Segoe UI files, or egui's built-in font when both are missing. Every family the app
 /// names ("semibold", "icons") exists whatever is missing, because egui panics on one that does
 /// not.
+/// The fonts the Linux app carries (assets/fonts), in place of the Windows fonts `app_fonts`
+/// asks for by file name: Inter for Segoe UI Variable, whose weight and size settings it has too,
+/// and the Fluent icons for Segoe Fluent Icons, under the same characters.
+#[cfg(target_os = "linux")]
+fn linux_font(file: &str) -> Option<Vec<u8>> {
+    match file {
+        "SegUIVar.ttf" => Some(LINUX_TEXT_FONT.to_vec()),
+        "SegoeIcons.ttf" => Some(LINUX_ICON_FONT.to_vec()),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_TEXT_FONT: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
+#[cfg(any(target_os = "linux", test))]
+const LINUX_ICON_FONT: &[u8] = include_bytes!("../../assets/fonts/linux-icons.ttf");
+
 fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let weight = |bytes: &'static [u8], wght: f32| {
@@ -697,9 +714,15 @@ impl App {
             });
         }
 
-        let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
-            .join("Fonts");
-        ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let font_dir =
+                PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
+                    .join("Fonts");
+            ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
+        }
+        #[cfg(target_os = "linux")]
+        ctx.set_fonts(app_fonts(linux_font));
 
         ctx.all_styles_mut(|s| {
             s.text_styles = [
@@ -1206,6 +1229,76 @@ mod tests {
         assert_eq!(
             fonts.families[&FontFamily::Name("icons".into())],
             fonts.families[&FontFamily::Proportional]
+        );
+    }
+
+    /// Every icon character written anywhere in the window's code.
+    fn icons_the_app_uses() -> std::collections::BTreeSet<char> {
+        let mut found = std::collections::BTreeSet::new();
+        let mut folders = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app")];
+        while let Some(dir) = folders.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let text = fs::read_to_string(&path).unwrap();
+                for (at, _) in text.match_indices("\\u{E") {
+                    // Four hex digits, as every icon is written; this search's own text is not.
+                    let hex = text[at + 3..].split('}').next().unwrap_or_default();
+                    let icon = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+                    found.extend(icon.filter(|_| hex.len() == 4));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_linux_icon_font_holds_every_icon_the_app_uses() {
+        let face = ttf_parser::Face::parse(LINUX_ICON_FONT, 0).unwrap();
+        let icons = icons_the_app_uses();
+        assert!(icons.len() > 30, "{icons:?}");
+        let missing: Vec<String> = icons
+            .iter()
+            .filter(|c| face.glyph_index(**c).is_none())
+            .map(|c| format!("{:X}", *c as u32))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "assets/fonts/linux-icons.ttf has no icon for {missing:?}: add each to the table in \
+             assets/fonts/make-linux-icons.py and run it again."
+        );
+    }
+
+    #[test]
+    fn the_linux_text_font_has_the_weights_and_size_the_app_asks_for() {
+        let face = ttf_parser::Face::parse(LINUX_TEXT_FONT, 0).unwrap();
+        let axis = |tag: &[u8; 4]| {
+            let tag = ttf_parser::Tag::from_bytes(tag);
+            face.variation_axes()
+                .into_iter()
+                .find(|a| a.tag == tag)
+                .unwrap()
+        };
+        let (weight, size) = (axis(b"wght"), axis(b"opsz"));
+        assert!(weight.min_value <= 400.0 && 600.0 <= weight.max_value);
+        assert!(size.min_value <= 14.0 && 14.0 <= size.max_value);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_draws_with_the_fonts_it_carries() {
+        let fonts = app_fonts(linux_font);
+        assert_eq!(fonts.families[&FontFamily::Proportional][0], "segoe");
+        assert_eq!(
+            fonts.families[&FontFamily::Name("semibold".into())][0],
+            "segoe-sb"
+        );
+        assert_eq!(
+            fonts.families[&FontFamily::Name("icons".into())][0],
+            "icons"
         );
     }
 

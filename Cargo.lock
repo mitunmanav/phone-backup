@@ -3027,6 +3027,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tempfile",
+ "ttf-parser",
  "wgpu",
  "windows-sys 0.61.2",
  "winresource",
