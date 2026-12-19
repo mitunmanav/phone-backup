@@ -96,8 +96,11 @@ impl App {
                 ),
                 (
                     "\u{E896}",
-                    "USB driver",
-                    "Some phones need one on Windows. Get it from the phone maker's website.",
+                    phone_backup::by_system!("USB driver", "USB access"),
+                    phone_backup::by_system!(
+                        "Some phones need one on Windows. Get it from the phone maker's website.",
+                        "Linux needs a rule to let you use a phone's USB debugging. Phone Backup's package adds it."
+                    ),
                 ),
             ],
         );
