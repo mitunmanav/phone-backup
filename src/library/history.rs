@@ -2970,6 +2970,34 @@ mod tests {
         rec.finish();
     }
 
+    /// The same on Linux, where a file in a folder this user may not open gives an error other
+    /// than "not found".
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_folder_that_cannot_be_opened_is_not_taken_for_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/Locked/a.txt", "one")]);
+        let locked = root.join("files/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = locked.join("a.txt");
+        if fs::metadata(&unreadable).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("this user opens any folder: nothing checked");
+            return;
+        }
+
+        let rec = Recorder::named(root, "r2", 2);
+        let (kept, moved) = (rec.keep_old(&unreadable), rec.move_old(&unreadable));
+        rec.finish();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(kept.is_err());
+        assert!(moved.is_err());
+        assert_eq!(fs::read_to_string(&unreadable).unwrap(), "one");
+    }
+
     mod big {
         use super::*;
 
