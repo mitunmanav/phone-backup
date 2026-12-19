@@ -1,0 +1,5 @@
+1234567 1700000000 com.example.app /data/app/~~abc==/com.example.app-1/base.apk
+204800 1700000100 com.example.app /data/app/~~abc==/com.example.app-1/split_config.en.apk
+__pb_app_failed com.example.locked
+99 1700000200 com.example.space /data/app/a b/base.apk
+__pb_end=0

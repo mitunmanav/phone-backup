@@ -1,0 +1,3 @@
+Row: 0 address=+15550100, date=1700000000000, body=hello, world, rrule=NULL
+Row: 1 address=+15550101, date=1700000001000, body=line one
+line two, rrule=FREQ=WEEKLY;BYDAY=MO
