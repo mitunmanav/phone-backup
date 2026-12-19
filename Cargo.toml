@@ -59,8 +59,11 @@ wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles
 
 # Linux asks the system about its drives (free space, what kind of drive) through rustix, a
 # safe wrapper of the system calls. Already in the build through nusb, which mtp-rs uses.
+# sha1 checks Google's adb download against the SHA-1 sum Google's SDK list gives for it; it is
+# in the build already, through zip.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+sha1 = "0.11"
 
 # Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
 [target.'cfg(not(windows))'.dependencies]
