@@ -227,7 +227,7 @@ jobs:
       - name: Start the window
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb libegl-mesa0 libgl1-mesa-dri libxkbcommon-x11-0
+          sudo apt-get install -y -q --no-install-recommends xvfb libegl1 libegl-mesa0 libgl1-mesa-dri libxkbcommon-x11-0
           cargo build --locked
           PB_FIXTURE="one shot=$RUNNER_TEMP/window.png" timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/phone-backup
           test -s "$RUNNER_TEMP/window.png"
