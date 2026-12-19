@@ -17,6 +17,9 @@ pub struct Found {
     pub rel: String,
     /// Size in bytes.
     pub len: u64,
+    /// Seconds since 1970 of its last change, or 0 when unknown: what the folder listing
+    /// gave, so the file is not asked again.
+    pub mtime: i64,
 }
 
 /// What [`walk`] found, and the folders it could not read, so a caller can tell an empty
@@ -77,6 +80,7 @@ pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
                         path: entry.path(),
                         rel: child,
                         len: meta.len(),
+                        mtime: seconds(&meta),
                     }),
                     Err(e) => out.errors.push((entry.path(), e)),
                 }
@@ -85,6 +89,14 @@ pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
     }
     out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
+}
+
+/// Seconds since 1970 of the last change `meta` gives, or 0 when unknown.
+fn seconds(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -106,6 +118,29 @@ mod tests {
         assert_eq!(rels(&walk), ["a/.hidden/x", "a/clip.mp4.part"]);
         assert_eq!(walk.files[1].len, 2);
         assert!(walk.errors.is_empty());
+    }
+
+    #[test]
+    fn each_file_comes_with_its_time_as_the_file_itself_gives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/x.jpg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "1").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+
+        let walk = walk(dir.path(), |_| false);
+
+        assert_eq!(walk.files[0].mtime, 1_600_000_000);
+        assert_eq!(
+            walk.files[0].mtime,
+            super::seconds(&fs::metadata(&path).unwrap())
+        );
     }
 
     #[test]

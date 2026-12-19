@@ -206,7 +206,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
             out.jobs.push(Job {
                 remote,
                 size: len,
-                mtime: mtime_of(&f.path),
+                mtime: f.mtime,
                 local: f.path,
             });
         }
@@ -1947,10 +1947,11 @@ mod tests {
             ]
         );
         assert_eq!(jobs[0].size, 3);
-        assert!(
-            jobs[0].mtime > 0,
-            "file times are read for the restore filter"
-        );
+        // File times are read for the restore filter: each job has its own file's.
+        for job in &jobs {
+            assert_eq!(job.mtime, mtime_of(&job.local), "{}", job.remote);
+        }
+        assert!(jobs[0].mtime > 0);
         assert_eq!(missing, ["9999-ZZ"]);
     }
 
