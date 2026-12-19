@@ -16,3 +16,11 @@
   own icon for its window. The packages install it in `/usr/share/applications/`.
 - `in.oddlybuilt.phonebackup.metainfo.xml`: what software centres show for the app
   (AppStream). The packages install it in `/usr/share/metainfo/`.
+- `build.sh`: turns `target/release/phone-backup` into `dist/phone-backup_<version>_amd64.deb`
+  and `dist/phone-backup-<version>-1.x86_64.rpm`, with the rule, the menu entry, the software
+  centre description and the icons made from `assets/icon.svg`. Build the program with
+  `./build-helper.sh` first: the script refuses a program without its phone helper. Needs
+  `dpkg-deb`, `rpmbuild` and `rsvg-convert` (on Ubuntu: `sudo apt install rpm librsvg2-bin`).
+  The one command, after that build: `bash packaging/linux/build.sh`
+- The packages need curl (to download adb and check for updates), xdg-utils (to open folders)
+  and the display libraries; dbus, libnotify and a sound player only add to the app.
