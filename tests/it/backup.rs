@@ -1306,3 +1306,61 @@ fn a_file_changed_after_the_listing_is_left_out_of_the_stream_named_and_the_rest
     }
     assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
 }
+
+#[test]
+fn files_with_names_in_any_script_back_up_and_come_back_byte_for_byte() {
+    let names = [
+        "/sdcard/DCIM/Café crème.jpg",
+        "/sdcard/DCIM/日本の写真.jpg",
+        "/sdcard/DCIM/Фото 🎉.jpg",
+        "/sdcard/Documents/ελληνικά/σημειώσεις.txt",
+    ];
+    let phone = FakePhone::new();
+    for (i, name) in names.iter().enumerate() {
+        phone.put(name, format!("file {i}"));
+    }
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(
+            new.file(name).as_deref(),
+            Some(format!("file {i}").as_bytes()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn two_files_whose_names_differ_only_in_case_are_both_kept_and_one_goes_back_with_the_other_named()
+{
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/IMG.jpg", "upper");
+    phone.put("/sdcard/DCIM/img.jpg", "lower");
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    // Both are in the backup, one under another name; the phone's storage, which does not
+    // tell capitals apart, gets one and the other is named.
+    assert!(verify(&root, &quiet).unwrap().starts_with("All 2 "));
+    assert_eq!(fs::read_dir(root.join("files/DCIM")).unwrap().count(), 2);
+    assert_eq!(failed, 1, "{said}");
+    assert!(
+        said.contains("the same name apart from capital letters, and the phone cannot keep both, for example /sdcard/DCIM/img.jpg"),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/sdcard/DCIM/IMG.jpg").as_deref(),
+        Some(&b"upper"[..])
+    );
+}
