@@ -711,10 +711,18 @@ fn this_computer() -> String {
         .collect()
 }
 
-/// The name of the unpack folder of process `pid` on this computer, with `id` to tell it apart.
+/// The unpack folder in `dest` of process `pid` on this computer, with `id` to tell it apart.
+fn unpack_path(dest: &Path, pid: u32, id: &str) -> PathBuf {
+    disk::staging_path(
+        dest,
+        &format!("{pid}{UNPACKING}{id}{ON}{}", this_computer()),
+    )
+}
+
+/// The name of that folder.
+#[cfg(test)]
 fn unpack_name(pid: u32, id: &str) -> String {
-    let label = format!("{pid}{UNPACKING}{id}{ON}{}", this_computer());
-    disk::staging_path(Path::new(""), &label)
+    unpack_path(Path::new(""), pid, id)
         .to_string_lossy()
         .into_owned()
 }
@@ -724,7 +732,7 @@ fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dest)?;
     for _ in 0..16 {
         let id = hex(&crypt::random::<8>());
-        let at = dest.join(unpack_name(std::process::id(), &id));
+        let at = unpack_path(dest, std::process::id(), &id);
         match fs::create_dir(&at) {
             Ok(()) => return Ok(at),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
