@@ -224,7 +224,13 @@ impl App {
             );
         });
         let get = ui
-            .add_enabled(self.adb_agreed, egui::Button::new("Get adb (8 MB)"))
+            .add_enabled(
+                self.adb_agreed,
+                egui::Button::new(phone_backup::by_system!(
+                    "Get adb (8 MB)",
+                    "Get adb (10 MB)"
+                )),
+            )
             .on_disabled_hover_text("Agree to Google's terms first");
         if get.clicked() {
             self.adb_working = true;
