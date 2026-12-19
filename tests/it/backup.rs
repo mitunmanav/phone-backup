@@ -913,6 +913,10 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    as_root,
+    ignore = "root reads any file or folder, so none can be made unreadable"
+)]
 #[test]
 fn a_backup_with_an_unhashable_file_says_so() {
     use std::os::unix::fs::PermissionsExt;
@@ -923,10 +927,10 @@ fn a_backup_with_an_unhashable_file_says_so() {
     fs::remove_file(root.join(CHECKSUMS)).unwrap();
     let photo = root.join("files/DCIM/a.jpg");
     fs::set_permissions(&photo, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&photo).is_ok() {
-        eprintln!("this user reads any file: nothing checked");
-        return;
-    }
+    assert!(
+        fs::read(&photo).is_err(),
+        "this user reads any file, as root does, so the test cannot run"
+    );
 
     let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
 

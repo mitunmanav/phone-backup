@@ -48,6 +48,18 @@ fn main() {
         );
         std::fs::write(&embedded, b"").unwrap();
     }
+    // A test that makes a file unreadable cannot run as root, who reads any file: there it is
+    // skipped with that reason (`cfg_attr(as_root, ignore = ...)`) rather than passing unchecked.
+    println!("cargo::rustc-check-cfg=cfg(as_root)");
+    println!("cargo::rerun-if-env-changed=USER");
+    #[cfg(unix)]
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0")
+    {
+        println!("cargo::rustc-cfg=as_root");
+    }
     println!("cargo::rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()

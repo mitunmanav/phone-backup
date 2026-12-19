@@ -1550,6 +1550,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn verify_does_not_say_all_match_when_a_folder_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
@@ -1558,10 +1562,10 @@ mod tests {
         update_sums(dir.path(), &[], &[a], &quiet).unwrap();
         let locked = dir.path().join("files/Locked");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&locked).is_ok() {
-            eprintln!("this user reads any folder: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read_dir(&locked).is_err(),
+            "this user reads any folder, as root does, so the test cannot run"
+        );
 
         let said = verify(dir.path(), &quiet);
 

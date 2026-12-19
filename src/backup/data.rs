@@ -842,6 +842,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn a_copy_that_could_not_be_read_is_replaced_not_added() {
         use std::os::unix::fs::PermissionsExt;
@@ -851,10 +855,10 @@ mod tests {
         fs::create_dir_all(root.join("data")).unwrap();
         fs::write(&sms, "old").unwrap();
         fs::set_permissions(&sms, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&sms).is_ok() {
-            eprintln!("this user reads any file: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read(&sms).is_err(),
+            "this user reads any file, as root does, so the test cannot run"
+        );
         let rec = Recorder::start(root, "test").unwrap();
 
         keep_data(&rec, &sms, "new").unwrap();

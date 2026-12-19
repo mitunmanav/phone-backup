@@ -2611,6 +2611,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn an_unreadable_history_folder_is_an_error_for_versions() {
         use std::os::unix::fs::PermissionsExt;
@@ -2619,11 +2623,10 @@ mod tests {
         three_runs(root);
         let history = root.join(HISTORY);
         fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&history).is_ok() {
-            fs::set_permissions(&history, fs::Permissions::from_mode(0o755)).unwrap();
-            eprintln!("this user reads any folder: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read_dir(&history).is_err(),
+            "this user reads any folder, as root does, so the test cannot run"
+        );
 
         let found = as_of(root, "r1").map(|_| ());
 

@@ -2148,16 +2148,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn the_listing_counts_folders_it_could_not_read() {
         use std::os::unix::fs::PermissionsExt;
         let dir = backup(&["files/a.jpg", "files/Locked/b.jpg"]);
         let locked = dir.path().join("files/Locked");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&locked).is_ok() {
-            eprintln!("this user reads any folder: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read_dir(&locked).is_err(),
+            "this user reads any folder, as root does, so the test cannot run"
+        );
 
         let listing = backup_listing(dir.path(), None);
 
