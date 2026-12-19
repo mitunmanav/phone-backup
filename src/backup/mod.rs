@@ -38,6 +38,8 @@ pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
+#[doc(hidden)]
+pub use mtp::mtp_shows_no_storage;
 pub use mtp::{mtp_backup, mtp_folders};
 pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,

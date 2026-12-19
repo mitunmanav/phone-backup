@@ -74,6 +74,26 @@ fn some_storage<T>(storages: Vec<T>) -> Result<Vec<T>, String> {
     }
 }
 
+thread_local! {
+    /// Set only by a scenario test (see [`mtp_shows_no_storage`]).
+    static NO_STORAGE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the phone in File transfer mode show no storage to backups on this thread, as a locked
+/// phone does. For the scenario tests only: the app never calls it.
+#[doc(hidden)]
+pub fn mtp_shows_no_storage(on: bool) {
+    NO_STORAGE_SHOWN.with(|s| s.set(on));
+}
+
+/// The phone's storages, or none while [`mtp_shows_no_storage`] is on.
+async fn storages(device: &MtpDevice) -> Result<Vec<Storage>, mtp_rs::Error> {
+    if NO_STORAGE_SHOWN.with(|s| s.get()) {
+        return Ok(Vec::new());
+    }
+    device.storages().await
+}
+
 /// End of the name an older version gave unfinished downloads.
 const OLD_PART: &str = ".part-download";
 
@@ -494,7 +514,7 @@ async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
             phone(e)
         }
     };
-    let storages = some_storage(device.storages().await.map_err(failed)?)?;
+    let storages = some_storage(storages(device).await.map_err(failed)?)?;
     let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
     let Some(storage) = storages.get(main_storage(&types)) else {
         return Ok(None);
@@ -553,7 +573,7 @@ async fn walk(
     let tops = walked_tops(pick);
     // Locked since the start: a walk of no storage would find nothing and say every copy keeps
     // the phone's time.
-    let storages = some_storage(device.storages().await.map_err(|e| {
+    let storages = some_storage(storages(device).await.map_err(|e| {
         if lost(&e) {
             JobError::Disconnected.to_string()
         } else {

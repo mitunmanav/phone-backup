@@ -6,7 +6,8 @@ use crate::common::{
 };
 use phone_backup::backup::{
     CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
-    load_renamed, load_sums, mtp_backup, sha256, update_sums, verify, write_sums,
+    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, sha256, update_sums, verify,
+    write_sums,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -1461,4 +1462,24 @@ fn two_sd_cards_with_one_name_each_keep_their_own_files_in_file_transfer_mode() 
     // Each card keeps its folder from run to run, so nothing is copied again.
     let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
     assert_eq!((again.files, again.copied), (3, 0), "{:?}", again.errors);
+}
+
+#[test]
+fn a_locked_phone_in_file_transfer_mode_is_asked_to_be_unlocked_not_backed_up_empty() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(0, &[("DCIM/a.jpg", "photo")]);
+    let dest = folder();
+    // A locked phone opens but lists no storage.
+    mtp_shows_no_storage(true);
+
+    let ended = mtp_backup(dest.path(), &files_only(), &quiet);
+
+    mtp_shows_no_storage(false);
+    let said = ended
+        .err()
+        .expect("a locked phone is never a backup of 0 files");
+    assert!(said.contains("Unlock the phone"), "{said}");
+    // Nothing was chosen or written for it.
+    assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
 }
