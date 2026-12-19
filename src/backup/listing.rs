@@ -47,21 +47,33 @@ pub(super) fn printed(listed: &str, names: &str) -> String {
 /// line of the listing. Errors go into the listing too, so a folder that could not be read is
 /// seen.
 ///
-/// `find` hands the files to `xargs`, which runs `stat` on at most `BATCH` bytes of names at a
-/// time. A newer `find -exec stat {} +` fills its batches up to the kernel's limit without
-/// counting `stat -c '%s %Y %n'` itself, so a big folder made one too long, and `find` gave up
-/// on the rest of the storage. A pipe hides how `find` ended, so `find` and `xargs` each write
-/// their exit code to a third stream, and the listing's exit code is `xargs`'s, or `find`'s when
-/// `xargs` ended well: `find` often ends with 1 for the app folders Android keeps shut, which
-/// leaves the listing complete, and must not hide a `stat` that failed without a word.
+/// How it lists, step by step:
 ///
-/// `find` runs while `stat` prints, and `stat` prints its lines in chunks that may end inside a
-/// line, so an error written to the same stream could land inside a file's line. Every error of
-/// the pipe goes to the third stream with the exit codes, each code on its own line
-/// (`__f=` for `find`, `__x=` for `xargs`), and the errors are printed after the pipe ended.
-/// `stat` runs through `sh` so that a storage with no files runs nothing: an older `xargs` runs
-/// its command once even on empty input. A phone whose `find` and `xargs` do not pass a test
-/// file that way runs `stat` once per file instead, which `find` waits for.
+/// - Batches. `find -print0` hands the files to `xargs -0 -s BATCH`, which runs `stat` on at
+///   most `BATCH` bytes of names at a time. It used `find -exec stat {} +`, but a newer toybox
+///   `find` fills a batch up to the kernel's limit without counting `stat -c '%s %Y %n'`
+///   itself: on a real phone a big folder made one batch too long, `find` printed "exec stat:
+///   Argument list too long" and gave up on the rest of the storage.
+/// - Errors on their own stream. `find` walks the storage while `stat` prints, and `stat`
+///   prints its lines in chunks that may end inside a line. When their errors shared the stream
+///   of `stat`'s lines, a real phone's test found a `find` error about an app's folder spliced
+///   into a file's line in 1 run of 6: the listing read as incomplete and that file was missing.
+///   So every error of the pipe, from `find`, `xargs`, `sh` and `stat`, goes to a third stream
+///   (fd 3), saved in the shell while the pipe runs; only `stat`'s lines go to the output (fd
+///   4). After the pipe ended, the saved errors are printed to the output, each a whole line,
+///   before the exit code's line.
+/// - Exit code. A pipe hides how `find` ended, so `find` and `xargs` write their exit codes to
+///   the third stream too, each on a line of its own (`__f=` for `find`, `__x=` for `xargs`),
+///   and those lines are not printed. The listing's exit code is `xargs`'s, or `find`'s when
+///   `xargs` ended well: `find` often ends with 1 for the app folders Android keeps shut, which
+///   leaves the listing complete, and must not hide a `stat` that failed without a word. A code
+///   not found leaves the exit code's line empty, and the listing is taken as cut short.
+/// - Empty storage. `stat` runs through `sh`, so that a storage with no files runs nothing: an
+///   older `xargs` runs its command once even on empty input.
+/// - Older phones. A phone whose `find` and `xargs` do not pass a test file through this way
+///   (`-print0`, `-0` and `-s`, with nothing said on the error stream) runs `stat` once per file
+///   instead, with `find -exec stat {} ';'`. There `find` waits for each `stat`, so its errors
+///   and `stat`'s lines never overlap and share the output.
 pub(super) fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
@@ -69,10 +81,13 @@ pub(super) fn listing_command(root: &str) -> String {
     )
 }
 
-/// The most bytes of file names one `stat` of the listing gets. Every phone's kernel takes far
-/// more (Linux takes a quarter of the stack limit, at least 128 KiB, for the whole command and
-/// its environment): even with toybox 0.6's `xargs`, which counts each name and its NUL but not
-/// the 8-byte pointer to it, the names and pointers of one command stay under 120 KiB.
+/// The most bytes of file names one `stat` of the listing gets, given to `xargs -s` in the
+/// listing and in its test of the phone's tools. Set by the listing rather than left to the
+/// tools, since a newer toybox `find` that chose its own batch size made one too long. Every
+/// phone's kernel takes far more (Linux takes a quarter of the stack limit, at least 128 KiB,
+/// for the whole command and its environment): even with toybox 0.6's `xargs` (Android 6),
+/// which counts each name and its NUL but not the 8-byte pointer to it, the names and pointers
+/// of one command stay under 120 KiB.
 const BATCH: u32 = 65536;
 
 /// What `listing_command` printed, split into the listing, which ends with the line of the exit
