@@ -75,8 +75,11 @@ pub enum Phone {
     },
     /// Plugged in with USB debugging on, but "Allow" not tapped yet.
     Unauthorized,
-    /// Plugged in by USB, but adb cannot talk to it: "offline" or "no permissions".
+    /// Plugged in by USB, but adb cannot talk to it: "offline".
     Stuck,
+    /// Plugged in by USB with USB debugging on, but this user may not open it ("no permissions"):
+    /// on Linux, the udev rule in packaging/linux is missing.
+    NoPermission,
     Mtp {
         name: String,
     },

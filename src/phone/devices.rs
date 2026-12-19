@@ -63,10 +63,12 @@ struct Mtp {
 /// The ADB devices with the phones in File transfer mode added. A device that cannot be used on
 /// ADB (not allowed yet, a TV, a watch) never hides a phone in File transfer mode; only a phone
 /// already listed on ADB by USB with the same serial is left out, as it is the same phone. A
-/// stuck ADB device is said only when nothing else is there: it may be in File transfer mode.
+/// stuck ADB device, or one Linux gives this user no USB access to, is said only when nothing
+/// else is there: it may be in File transfer mode. No access is said before stuck.
 fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
     let stuck = phones.contains(&Phone::Stuck);
-    phones.retain(|p| p != &Phone::Stuck);
+    let refused = phones.contains(&Phone::NoPermission);
+    phones.retain(|p| p != &Phone::Stuck && p != &Phone::NoPermission);
     let on_adb: std::collections::HashSet<&str> = phones
         .iter()
         .filter_map(|p| match p {
@@ -84,7 +86,9 @@ fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
         .map(|m| Phone::Mtp { name: m.name })
         .collect();
     phones.extend(mtp);
-    if phones.is_empty() && stuck {
+    if phones.is_empty() && refused {
+        phones.push(Phone::NoPermission);
+    } else if phones.is_empty() && stuck {
         phones.push(Phone::Stuck);
     }
     phones
@@ -278,7 +282,9 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
             // "authorizing" is the moment the Allow prompt is on screen.
             "unauthorized" | "authorizing" => phones.push(Phone::Unauthorized),
             // A Wi-Fi phone that left the network stays offline in the list for a while.
-            "offline" | "no" if !is_wifi(serial) => phones.push(Phone::Stuck),
+            "offline" if !is_wifi(serial) => phones.push(Phone::Stuck),
+            // "no permissions", the first word of it.
+            "no" if !is_wifi(serial) => phones.push(Phone::NoPermission),
             _ => {}
         }
     }
@@ -395,10 +401,10 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_adb_has_no_permission_for_is_listed_as_stuck() {
+    fn a_phone_adb_has_no_permission_for_is_listed_as_such() {
         let text = "List of devices attached\n\
             R58M  no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n";
-        assert!(parse_adb_devices(text) == [Phone::Stuck]);
+        assert!(parse_adb_devices(text) == [Phone::NoPermission]);
     }
 
     #[test]

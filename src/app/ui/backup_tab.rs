@@ -833,10 +833,11 @@ impl App {
                 self.connect_help(ui, t, false);
             }
         } else if let Some(phones) = &self.phones {
-            let (allow, bad_usb, stuck) = (
+            let (allow, bad_usb, stuck, refused) = (
                 phones.contains(&Phone::Unauthorized),
                 phones.contains(&Phone::UsbFailed),
                 phones.contains(&Phone::Stuck),
+                phones.contains(&Phone::NoPermission),
             );
             if allow {
                 ui.add(
@@ -870,6 +871,24 @@ impl App {
                             .color(t.error),
                         )
                         .wrap(),
+                    );
+                }
+                if refused {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
+                            )
+                            .color(t.error),
+                        )
+                        .wrap(),
+                    );
+                    ui.hyperlink_to(
+                        "Add the rule by hand",
+                        concat!(
+                            env!("CARGO_PKG_REPOSITORY"),
+                            "/blob/main/packaging/linux/README.md"
+                        ),
                     );
                 }
                 steps(
