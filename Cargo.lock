@@ -2912,6 +2912,7 @@ name = "phone-backup"
 version = "2.1.1"
 dependencies = [
  "aes-gcm",
+ "arboard",
  "argon2",
  "bytes",
  "chrono",

@@ -67,6 +67,14 @@ rustix = { version = "1", features = ["fs"] }
 sha1 = "0.11"
 nusb = "0.2"
 
+# The window's own clipboard crate, named here to mark a recovery key so Linux clipboard
+# managers leave it out of their history. Already in the build through eframe.
+[target.'cfg(target_os = "linux")'.dependencies.arboard]
+version = "3.7"
+default-features = false
+features = ["wayland-data-control"]
+optional = true
+
 # Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.37.0", features = ["persistence"], optional = true }
@@ -74,7 +82,7 @@ eframe = { version = "0.37.0", features = ["persistence"], optional = true }
 [features]
 default = ["gui"]
 # The window program and the crates only it uses. Off for the fuzz targets and the Linux tests.
-gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen"]
+gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen", "dep:arboard"]
 # Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 fuzzing = []
 # Tiny Argon2id settings for new passwords, so tests run fast. Turned on only by the

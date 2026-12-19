@@ -1,21 +1,53 @@
-//! Putting a secret on the clipboard without Windows keeping a copy of it.
+//! Putting a secret on the clipboard without Windows, or a Linux clipboard manager, keeping a
+//! copy of it.
 
 use std::time::Duration;
 
 /// Copies `text`, a recovery key, to the clipboard. On Windows it is marked so the clipboard
-/// history (Win+V) and the cloud clipboard leave it out, as password managers do. False when
-/// it could not be copied so: the key is then not copied the ordinary way, where Windows would
-/// keep it, and the caller says the copy failed. Elsewhere it is copied the ordinary way.
+/// history (Win+V) and the cloud clipboard leave it out, as password managers do; on Linux it
+/// carries the mark KDE's Klipper and GNOME's clipboard tools read for the same
+/// (`x-kde-passwordManagerHint`). False when it could not be copied so: the key is then not
+/// copied the ordinary way, where a clipboard history would keep it, and the caller says the copy
+/// failed. Elsewhere it is copied the ordinary way.
 pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
     #[cfg(windows)]
     {
         let _ = ctx;
         windows::copy_unkept(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ctx;
+        linux::copy_unkept(text)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         ctx.copy_text(text.to_string());
         true
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use arboard::{Clipboard, SetExtLinux};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Kept for as long as the app runs: on Linux the copy is served by the program that made
+    /// it, for as long as it holds the clipboard.
+    static CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
+
+    /// True once `text` is on the clipboard with the mark that keeps it out of histories.
+    pub(super) fn copy_unkept(text: &str) -> bool {
+        let Some(clipboard) = CLIPBOARD.get_or_init(|| Clipboard::new().ok().map(Mutex::new))
+        else {
+            return false;
+        };
+        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        clipboard
+            .set()
+            .exclude_from_history()
+            .text(text.to_string())
+            .is_ok()
     }
 }
 
