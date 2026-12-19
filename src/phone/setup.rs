@@ -425,9 +425,15 @@ pub fn check_update() -> Result<Option<String>, String> {
     let reach = |e: String| {
         format!("Could not reach GitHub ({e}). Check the internet connection, then try again.")
     };
-    let out = windows_tool("curl.exe")
+    #[cfg(windows)]
+    let (mut curl, nowhere) = (windows_tool("curl.exe"), "NUL");
+    #[cfg(target_os = "linux")]
+    let (mut curl, nowhere) = (Command::new(linux::CURL), "/dev/null");
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let (mut curl, nowhere) = (Command::new("/usr/bin/curl"), "/dev/null");
+    let out = curl
         .args(["--silent", "--show-error", "--proto", "=https"])
-        .args(["--max-time", "30", "--output", "NUL"])
+        .args(["--max-time", "30", "--output", nowhere])
         .args(["--write-out", "%{redirect_url}"])
         .arg(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"))
         .output()
@@ -1035,7 +1041,6 @@ mod tests {
             assert!(!dir.join("platform-tools.part").exists());
         }
 
-        #[cfg(windows)]
         #[test]
         #[ignore = "needs internet"]
         fn github_update_address_answers() {
