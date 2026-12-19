@@ -369,7 +369,10 @@ impl App {
             ),
             Job::Delete => (
                 "Close when the delete ends?",
-                "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
+                phone_backup::by_system!(
+                    "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
+                    "The backup is being moved to the Trash. The window closes when it has finished."
+                ),
                 "Close when done",
                 "Keep open",
             ),

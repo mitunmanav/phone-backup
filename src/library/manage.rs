@@ -58,7 +58,8 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 /// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
-/// drive has none, Windows asks before deleting it for good.
+/// drive has none, Windows asks before deleting it for good. On Linux it goes to the Trash, and
+/// stays where it is when it cannot.
 pub fn delete_backup(path: &Path) -> Result<String, String> {
     // Never anything but a backup, whatever the caller passes.
     if saved(path).is_none() {
@@ -76,7 +77,10 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    Ok(format!("Moved {} to the Recycle Bin.", path.display()))
+    Ok(format!(
+        concat!("Moved {} to ", crate::the_trash!(), "."),
+        path.display()
+    ))
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
