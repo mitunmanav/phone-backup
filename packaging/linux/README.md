@@ -11,3 +11,6 @@
   ```
 
   then unplug the phone and plug it in again.
+- `in.oddlybuilt.phonebackup.desktop`: the app menu entry. Its name, the icon's name and the
+  window's app id (`APP_ID` in `src/app/lifecycle.rs`) are the same, so the dock shows the app's
+  own icon for its window. The packages install it in `/usr/share/applications/`.

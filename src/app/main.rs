@@ -62,8 +62,13 @@ fn main() -> eframe::Result {
         lifecycle::say_already_open();
         return Ok(());
     };
+    let viewport = egui::ViewportBuilder::default();
+    // Linux only: eframe also names the folder of the saved window size after it, which on
+    // Windows would lose the size saved so far.
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id(lifecycle::APP_ID);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("Phone Backup")
             .with_inner_size([960.0, 700.0])
             .with_min_inner_size([360.0, 540.0])
