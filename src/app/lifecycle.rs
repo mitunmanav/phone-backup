@@ -92,7 +92,8 @@ impl OneWindow {
     /// system cannot tell, the window runs anyway: refusing to start would help no one.
     #[cfg(not(windows))]
     pub(crate) fn claim(name: &str) -> Option<OneWindow> {
-        let path = env::temp_dir().join(format!("{name}.lock"));
+        let dir = lock_dir(|key| env::var_os(key), &env::temp_dir());
+        let path = dir.join(format!("{name}.lock"));
         let Ok(file) = fs::File::options()
             .create(true)
             .truncate(false)
@@ -125,6 +126,17 @@ impl Drop for OneWindow {
     }
 }
 
+/// The folder the one-window lock is kept in off Windows: the user's own runtime folder
+/// (`XDG_RUNTIME_DIR`), which no other user can reach and which the system empties at sign-out.
+/// The temporary folder, shared by every user, only when that is not set.
+#[cfg(not(windows))]
+fn lock_dir(env: impl Fn(&str) -> Option<std::ffi::OsString>, temp: &Path) -> std::path::PathBuf {
+    env("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| temp.to_path_buf())
+}
+
 /// Tells the user a window is already open, for a second window that will not start.
 pub(crate) fn say_already_open() {
     #[cfg(windows)]
@@ -144,6 +156,18 @@ pub(crate) fn say_already_open() {
     }
     #[cfg(not(windows))]
     eprintln!("{ALREADY_OPEN}");
+    // Started from the app menu there is no terminal to read: the desktop shows a notification.
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("/usr/bin/notify-send")
+        .args([
+            "--app-name=Phone Backup",
+            "--icon=phone-backup",
+            "Phone Backup",
+            ALREADY_OPEN,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
@@ -412,6 +436,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_one_window_lock_is_kept_in_the_users_own_runtime_folder() {
+        let temp = Path::new("/tmp");
+        let runtime =
+            |set: &'static str| move |key: &str| (key == "XDG_RUNTIME_DIR").then(|| set.into());
+        assert_eq!(
+            lock_dir(runtime("/run/user/1000"), temp),
+            Path::new("/run/user/1000")
+        );
+        // A relative folder would depend on where the app was started from.
+        assert_eq!(lock_dir(runtime("run"), temp), temp);
+        assert_eq!(lock_dir(|_| None, temp), temp);
+    }
 
     /// A name no real window and no other test uses.
     fn test_name(what: &str) -> String {
