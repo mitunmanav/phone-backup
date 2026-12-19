@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Turns the release program into Linux packages: a .deb (Ubuntu, Linux Mint, Debian) and an
+# .rpm (Fedora), both in dist/.
+#   bash packaging/linux/build.sh [--allow-no-helper]
+# Needs dpkg-deb, rpmbuild and rsvg-convert (packages dpkg, rpm and librsvg2-bin on Ubuntu).
+# The version comes from Cargo.toml. Build the program first with ./build-helper.sh.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+program="$root/target/release/phone-backup"
+out="$root/dist"
+id="in.oddlybuilt.phonebackup"
+
+# Only to try the packaging with a program built without Android tools. A release must carry
+# the helper.
+allow_no_helper=false
+case "${1:-}" in
+  --allow-no-helper) allow_no_helper=true ;;
+  "") ;;
+  *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
+if [ ! -f "$program" ]; then
+  echo "No program at $program. Build it first: ./build-helper.sh" >&2
+  exit 1
+fi
+# The phone helper is an APK (a zip) inside the program; every APK holds classes.dex, and
+# nothing else in the program names it. A program built without Android tools has an empty
+# helper instead.
+if ! $allow_no_helper && ! grep -q --binary-files=binary 'classes.dex' "$program"; then
+  echo "$program was built without its phone helper. Run ./build-helper.sh first." >&2
+  exit 1
+fi
+
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n 1)"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Version '$version' in Cargo.toml is not like 2.1.0 (three numbers with dots)." >&2
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+
+# The files both packages install, laid out as on the computer.
+tree="$work/tree"
+install -Dm755 "$program" "$tree/usr/bin/phone-backup"
+install -Dm644 "$here/70-phone-backup.rules" "$tree/usr/lib/udev/rules.d/70-phone-backup.rules"
+install -Dm644 "$here/$id.desktop" "$tree/usr/share/applications/$id.desktop"
+install -Dm644 "$here/$id.metainfo.xml" "$tree/usr/share/metainfo/$id.metainfo.xml"
+install -Dm644 "$root/assets/icon.svg" "$tree/usr/share/icons/hicolor/scalable/apps/$id.svg"
+for size in 16 32 48 64 128 256; do
+  dir="$tree/usr/share/icons/hicolor/${size}x${size}/apps"
+  mkdir -p "$dir"
+  rsvg-convert --width "$size" --height "$size" "$root/assets/icon.svg" --output "$dir/$id.png"
+done
+install -Dm644 "$root/LICENSE" "$tree/usr/share/doc/phone-backup/copyright"
+install -Dm644 "$root/README.md" "$tree/usr/share/doc/phone-backup/README.md"
+strip --strip-unneeded "$tree/usr/bin/phone-backup"
+mkdir -p "$out"
+
+# .deb: the same tree with its control file. curl downloads adb and checks for updates;
+# xdg-utils opens folders; the display libraries are loaded when the window opens. The rest
+# only adds to the app: the file manager's "show in folder", notifications and sounds.
+deb="$work/deb"
+cp -a "$tree" "$deb"
+mkdir -p "$deb/DEBIAN"
+size_kb="$(du -sk "$deb/usr" | cut -f1)"
+cat > "$deb/DEBIAN/control" <<CONTROL
+Package: phone-backup
+Version: $version
+Architecture: amd64
+Maintainer: Mitun Manav <238927830+mitunmanav@users.noreply.github.com>
+Installed-Size: $size_kb
+Depends: libc6 (>= 2.39), curl, xdg-utils, libegl1, libgl1-mesa-dri, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1
+Recommends: dbus-bin | dbus, libnotify-bin, pipewire-bin | pulseaudio-utils | alsa-utils
+Section: utils
+Priority: optional
+Homepage: https://phonebackup.oddlybuilt.in
+Description: Back up an Android phone to this computer
+ Photos, videos, files, contacts, messages, call log and apps, over USB, Wi-Fi or File
+ transfer. Restore them, export them, and keep older versions. Free and open source; no
+ account, and none of your data is sent online.
+CONTROL
+# The udev rule takes effect for the next phone plugged in, without a restart.
+cat > "$deb/DEBIAN/postinst" <<'SCRIPT'
+#!/bin/sh
+set -e
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+  udevadm trigger --subsystem-match=usb --action=add || true
+fi
+SCRIPT
+chmod 755 "$deb/DEBIAN/postinst"
+dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/phone-backup_${version}_amd64.deb"
+
+# .rpm: the same tree, described by a spec file rpmbuild reads.
+rpmtop="$work/rpm"
+mkdir -p "$rpmtop"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+files="$(cd "$tree" && find . -type f | sed 's|^\.||' | sort)"
+cat > "$rpmtop/SPECS/phone-backup.spec" <<SPEC
+Name: phone-backup
+Version: $version
+Release: 1
+Summary: Back up an Android phone to this computer
+License: GPL-3.0-or-later
+URL: https://phonebackup.oddlybuilt.in
+BuildArch: x86_64
+AutoReqProv: no
+Requires: glibc >= 2.39, curl, xdg-utils, libglvnd-egl, mesa-dri-drivers, libxkbcommon, libxkbcommon-x11, libwayland-client, libwayland-egl
+Recommends: dbus-tools, libnotify, pipewire-utils
+
+%description
+Photos, videos, files, contacts, messages, call log and apps, over USB, Wi-Fi or File
+transfer. Restore them, export them, and keep older versions. Free and open source; no
+account, and none of your data is sent online.
+
+%install
+cp -a "$tree/." %{buildroot}/
+
+%post
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || :
+  udevadm trigger --subsystem-match=usb --action=add || :
+fi
+
+%files
+$files
+SPEC
+rpmbuild --quiet --define "_topdir $rpmtop" --define "_build_id_links none" \
+  --define "__strip /bin/true" -bb "$rpmtop/SPECS/phone-backup.spec"
+cp "$rpmtop"/RPMS/x86_64/*.rpm "$out/"
+
+ls -l "$out"/phone-backup*"$version"*
