@@ -18,7 +18,8 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
     let mut phones = list.map(|o| parse_adb_devices(&o)).unwrap_or_default();
     // Said only when no phone can be used: a stuck phone may still be in File transfer mode.
     let stuck = phones.contains(&Phone::Stuck);
-    phones.retain(|p| p != &Phone::Stuck);
+    let refused = phones.contains(&Phone::NoPermission);
+    phones.retain(|p| p != &Phone::Stuck && p != &Phone::NoPermission);
     drop_wifi_twins(&mut phones, listed_id);
     for p in &mut phones {
         if let Phone::Adb {
@@ -52,7 +53,9 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
     if !mtp.is_empty() {
         return mtp;
     }
-    if stuck {
+    if refused {
+        vec![Phone::NoPermission]
+    } else if stuck {
         vec![Phone::Stuck]
     } else if usb_problem() {
         vec![Phone::UsbFailed]
@@ -225,7 +228,9 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
             // "authorizing" is the moment the Allow prompt is on screen.
             "unauthorized" | "authorizing" => phones.push(Phone::Unauthorized),
             // A Wi-Fi phone that left the network stays offline in the list for a while.
-            "offline" | "no" if !is_wifi(serial) => phones.push(Phone::Stuck),
+            "offline" if !is_wifi(serial) => phones.push(Phone::Stuck),
+            // "no permissions", the first word of it.
+            "no" if !is_wifi(serial) => phones.push(Phone::NoPermission),
             _ => {}
         }
     }
@@ -326,10 +331,10 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_adb_has_no_permission_for_is_listed_as_stuck() {
+    fn a_phone_adb_has_no_permission_for_is_listed_as_such() {
         let text = "List of devices attached\n\
             R58M  no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n";
-        assert!(parse_adb_devices(text) == [Phone::Stuck]);
+        assert!(parse_adb_devices(text) == [Phone::NoPermission]);
     }
 
     #[test]
