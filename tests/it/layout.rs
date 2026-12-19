@@ -1220,6 +1220,52 @@ fn nothing_is_published_until_every_release_check_passed() {
     );
 }
 
+/// What goes into the released files besides `src/`: each change to one must start a release.
+const RELEASE_INPUTS: [&str; 10] = [
+    "src/**",
+    "companion/**",
+    "assets/**",
+    "vendor/**",
+    "build/**",
+    "packaging/**",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/config.toml",
+];
+
+#[test]
+fn a_change_to_anything_the_release_is_built_from_starts_a_release() {
+    let release = read(".github/workflows/release.yml");
+    let trigger = push_trigger(&release);
+    for input in RELEASE_INPUTS {
+        assert!(
+            trigger.iter().any(|l| *l == format!("- \"{input}\"")),
+            "release.yml: `push: paths:` leaves out \"{input}\", so a merge that changes only it publishes nothing."
+        );
+    }
+}
+
+#[test]
+fn a_release_runs_every_check_ci_runs_on_the_code() {
+    let release = read(".github/workflows/release.yml");
+    let build = job(&release, "release");
+    assert!(
+        build
+            .iter()
+            .any(|l| l.trim() == "CLIPPY_CONF_DIR: clippy/backup-paths"),
+        "release.yml must run the check of paths inside backups (CLIPPY_CONF_DIR: clippy/backup-paths), as ci.yml does."
+    );
+    for rel in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+        assert!(
+            read(rel)
+                .lines()
+                .any(|l| l.trim() == "run: cargo audit --file fuzz/Cargo.lock"),
+            "{rel} must check fuzz/Cargo.lock for advisories too: `run: cargo audit --file fuzz/Cargo.lock`."
+        );
+    }
+}
+
 #[test]
 fn the_gradle_download_is_checked_against_its_checksum() {
     // validateDistributionUrl only checks the address. Without the checksum, whatever that address

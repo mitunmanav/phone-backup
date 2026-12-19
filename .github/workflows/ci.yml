@@ -294,3 +294,7 @@ jobs:
 
       - name: Check dependencies for advisories
         run: cargo audit
+
+      # The fuzz targets have their own lock file, with versions of their own.
+      - name: Check fuzz dependencies for advisories
+        run: cargo audit --file fuzz/Cargo.lock

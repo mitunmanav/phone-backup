@@ -12,9 +12,13 @@ on:
       - "src/**"
       - "companion/**"
       - "assets/**"
+      - "vendor/**"
+      - "build/**"
+      - "packaging/**"
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
@@ -118,6 +122,13 @@ jobs:
           cargo test --locked
           cargo build --locked --release
 
+      # As in ci.yml: Path::join is banned where a path inside a backup is made.
+      - name: Check paths inside backups
+        if: steps.version.outputs.new == 'true'
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+
       # The made-up phones and backups for layout checks are built into test builds only.
       - name: Check the release has no test data
         if: steps.version.outputs.new == 'true'
@@ -206,6 +217,10 @@ jobs:
 
       - name: Check dependencies for advisories
         run: cargo audit
+
+      # The fuzz targets have their own lock file, with versions of their own.
+      - name: Check fuzz dependencies for advisories
+        run: cargo audit --file fuzz/Cargo.lock
 
   # The emulator tests (Android 6 and 14) on the commit being published, not only on the push.
   phone:
