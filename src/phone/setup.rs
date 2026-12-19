@@ -15,9 +15,19 @@ fn system_root() -> PathBuf {
     std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), PathBuf::from)
 }
 
-/// Windows' own Explorer, by full path for the same reason as `windows_tool`.
+/// Windows' own Explorer, by full path for the same reason as `windows_tool`. Given a folder it
+/// shows it, given a file it opens it in the app chosen for it.
+#[cfg(not(target_os = "linux"))]
 pub fn explorer() -> Command {
     Command::new(system_root().join("explorer.exe"))
+}
+
+/// On Linux, xdg-open does what Explorer does: a folder opens in the file manager, a file in the
+/// app chosen for it. From the system's own folder, never searched for; the app's package needs
+/// xdg-utils, which holds it.
+#[cfg(target_os = "linux")]
+pub fn explorer() -> Command {
+    Command::new("/usr/bin/xdg-open")
 }
 
 /// curl or tar from Windows itself. Never searched for: this app's folder may hold anything,
