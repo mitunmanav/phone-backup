@@ -262,6 +262,7 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
 
 ## Rules for every test
 
+- A bug fix starts with a test that fails because of the bug; the fix then makes it pass.
 - One behaviour per test. The name says it in plain words, as a snake_case sentence:
   `a_restore_never_replaces_a_file_already_on_the_phone`.
 - Arrange, act, assert, with a blank line between; no comments that repeat the code.
