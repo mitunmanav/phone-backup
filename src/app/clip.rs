@@ -1,14 +1,16 @@
-//! Putting a secret on the clipboard without Windows keeping a copy of it, and taking it off
-//! again.
+//! Putting a secret on the clipboard without Windows, or a Linux clipboard manager, keeping a
+//! copy of it, and taking it off again.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Copies `text`, a recovery key, to the clipboard. On Windows it is marked so the clipboard
 /// history (Win+V) and the cloud clipboard leave it out, as password managers do, and taken off
-/// again after [`KEEP_FOR`] or when the app closes (see [`clear_secret_when_due`]). False when
-/// it could not be copied so: the key is then not copied the ordinary way, where Windows would
-/// keep it, and the caller says the copy failed. Elsewhere it is copied the ordinary way.
+/// again after [`KEEP_FOR`] or when the app closes (see [`clear_secret_when_due`]). On Linux it
+/// carries the mark KDE's Klipper and GNOME's clipboard tools read for the same
+/// (`x-kde-passwordManagerHint`). False when it could not be copied so: the key is then not
+/// copied the ordinary way, where a clipboard history would keep it, and the caller says the copy
+/// failed. Elsewhere it is copied the ordinary way.
 pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
     #[cfg(windows)]
     {
@@ -20,7 +22,12 @@ pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
         }
         copied
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ctx;
+        linux::copy_unkept(text)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         ctx.copy_text(text.to_string());
         true
@@ -101,6 +108,30 @@ fn clear_if_still(sequence: u32) {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn empty_if_still(kept: u32, now: u32, empty: impl FnOnce() -> bool) -> bool {
     now == kept && empty()
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use arboard::{Clipboard, SetExtLinux};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Kept for as long as the app runs: on Linux the copy is served by the program that made
+    /// it, for as long as it holds the clipboard.
+    static CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
+
+    /// True once `text` is on the clipboard with the mark that keeps it out of histories.
+    pub(super) fn copy_unkept(text: &str) -> bool {
+        let Some(clipboard) = CLIPBOARD.get_or_init(|| Clipboard::new().ok().map(Mutex::new))
+        else {
+            return false;
+        };
+        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        clipboard
+            .set()
+            .exclude_from_history()
+            .text(text.to_string())
+            .is_ok()
+    }
 }
 
 /// The clipboard formats that ask Windows and clipboard tools not to keep a copy.
