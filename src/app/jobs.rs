@@ -615,7 +615,7 @@ impl App {
         }
         self.tidying = Some((from.clone(), into.clone()));
         if job == Job::Delete {
-            self.status = "Moving the backup to the Recycle Bin…".into();
+            self.status = concat!("Moving the backup to ", phone_backup::the_trash!(), "…").into();
         }
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {

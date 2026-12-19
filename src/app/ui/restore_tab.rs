@@ -63,7 +63,11 @@ fn backup_card(
             "Lock",
             "Protects the backup with a password, or changes or removes its password.",
         ),
-        ("\u{E74D}", "Delete", "Moves the backup to the Recycle Bin."),
+        (
+            "\u{E74D}",
+            "Delete",
+            concat!("Moves the backup to ", phone_backup::the_trash!(), "."),
+        ),
     ];
     let w = ui.available_width();
     let id = egui::Id::unique(("backup", &b.path));
@@ -1109,7 +1113,11 @@ impl App {
                     "Cancel",
                     true,
                     |ui| {
-                        ui.label("This moves the whole folder to the Recycle Bin:");
+                        ui.label(concat!(
+                            "This moves the whole folder to ",
+                            phone_backup::the_trash!(),
+                            ":"
+                        ));
                         ui.label(RichText::new(full).font(semibold(14.0)));
                         if older > 0 {
                             ui.label(format!(
@@ -1118,7 +1126,10 @@ impl App {
                                 if older == 1 { "version" } else { "versions" }
                             ));
                         }
-                        ui.label(muted("You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good."));
+                        ui.label(muted(phone_backup::by_system!(
+                            "You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good.",
+                            "You can bring it back from the Trash. If it cannot go to the Trash, it is left where it is, never deleted for good."
+                        )));
                     },
                 )
             }

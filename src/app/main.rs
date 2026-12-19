@@ -195,7 +195,7 @@ enum Job {
     Restore,
     /// Copying files from one backup into another.
     Copy,
-    /// Moving a backup to the Recycle Bin; it cannot be stopped.
+    /// Moving a backup to the Recycle Bin (the Trash on Linux); it cannot be stopped.
     Delete,
     /// Re-hashing a backup against its checksums.
     Verify,
