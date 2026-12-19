@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Checks every commit in the range given ($1, like main..HEAD). A commit passes when:
-#   - the owner wrote it, and its message names no co-author or tool; or
+#   - the owner wrote it, told by the address in OWNER alone (GitHub's "Squash and merge" signs
+#     with the profile's own name), and its message names no co-author or tool, Dependabot
+#     aside: a squash of its commits names it as co-author; or
 #   - Dependabot wrote it, and it changes nothing but dependency versions: lock files in full,
 #     and in Cargo.toml, package.json, the helper's Gradle files and workflow `uses:` pins, only
 #     numbers and commit hashes. Anything else from Dependabot is redone as the owner's commit.
@@ -11,6 +13,8 @@ set -euo pipefail
 
 : "${OWNER:?set OWNER to the name and email of the owner}"
 DEPENDABOT='dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
+OWNER_ADDRESS="${OWNER##*<}"
+OWNER_ADDRESS="${OWNER_ADDRESS%>}"
 range="$1"
 shift
 
@@ -49,11 +53,11 @@ for c in $(git rev-list "$range" "$@"); do
         bad=1
       fi
     done
-  elif [ "$author" != "$OWNER" ]; then
+  elif [ "$(git log -1 --format=%ae "$c")" != "$OWNER_ADDRESS" ]; then
     echo "::error::Commit $c is by $author, not $OWNER."
     bad=1
   fi
-  if git log -1 --format=%B "$c" | grep -iqE '^co-authored-by:|noreply@anthropic\.com|generated (with|by) .*claude'; then
+  if git log -1 --format=%B "$c" | grep -vxF "Co-authored-by: $DEPENDABOT" | grep -iqE '^co-authored-by:|noreply@anthropic\.com|generated (with|by) .*claude'; then
     echo "::error::Commit $c names a co-author or a tool in its message."
     bad=1
   fi

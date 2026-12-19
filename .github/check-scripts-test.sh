@@ -48,6 +48,21 @@ printf 'fn main() { println!("y"); }\n' >src/main.rs
 git -c user.name=Stranger -c user.email=s@example.com commit -qam "Print y"
 expect fail "a stranger's commit"
 
+# GitHub's "Squash and merge" signs with the account's profile name, which may be longer, and the
+# private address the owner set. The address is the account's own; the name is not checked.
+printf 'fn main() { println!("w"); }\n' >src/main.rs
+git -c user.name="Owner Full Name" -c user.email=owner@example.com commit -qam "Version 2 (#2)"
+expect pass "the owner's address under the profile's longer name"
+
+printf 'fn main() { println!("v"); }\n' >src/main.rs
+git -c user.name=Owner -c user.email=other@example.com commit -qam "Print v"
+expect fail "the owner's name with another address"
+
+# A squash of a branch that holds Dependabot's commits names Dependabot as co-author.
+printf 'fn main() { println!("u"); }\n' >src/main.rs
+git "${owner[@]}" commit -qam "Version 3 (#3)" -m "Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+expect pass "a squash naming Dependabot as co-author"
+
 sed -i 's/1\.9\.1/1.9.2/' Cargo.toml Cargo.lock
 commit dependabot "Bump zeroize from 1.9.1 to 1.9.2"
 expect pass "Dependabot bumping a crate"
