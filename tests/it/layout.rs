@@ -315,6 +315,54 @@ fn workflow_scripts_take_step_values_from_env_not_their_text() {
     }
 }
 
+#[test]
+fn every_workflow_names_its_rust_version() {
+    // `stable` and `nightly` move under the project: a new Clippy lint or a broken nightly fails
+    // a release that changed nothing. A named version moves only when a commit moves it.
+    for (rel, path) in fs::read_dir(repo().join(".github/workflows"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .map(|p| (p.strip_prefix(repo()).unwrap().display().to_string(), p))
+    {
+        for (n, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let Some(toolchain) = line.trim().strip_prefix("toolchain:") else {
+                continue;
+            };
+            assert!(
+                names_a_rust_version(toolchain.trim()),
+                "{rel}:{}: `toolchain: {}` moves by itself. Name a version, such as 1.100.0, or a dated nightly, such as nightly-2026-12-01.",
+                n + 1,
+                toolchain.trim()
+            );
+        }
+    }
+}
+
+/// Whether a toolchain is a fixed version (`1.100.0`) or a dated nightly (`nightly-2026-12-01`).
+fn names_a_rust_version(toolchain: &str) -> bool {
+    let numbers = |s: &str, parts: usize| {
+        let split: Vec<&str> = s.split(['.', '-']).collect();
+        split.len() == parts
+            && split
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numbers(toolchain, 3)
+        || toolchain
+            .strip_prefix("nightly-")
+            .is_some_and(|date| numbers(date, 3))
+}
+
+#[test]
+fn a_moving_toolchain_is_told_from_a_named_one() {
+    for named in ["1.100.0", "nightly-2026-12-01"] {
+        assert!(names_a_rust_version(named), "{named}");
+    }
+    for moving in ["stable", "nightly", "beta", "1.100", "nightly-2026-12"] {
+        assert!(!names_a_rust_version(moving), "{moving}");
+    }
+}
+
 /// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
 /// matrix value is no safer: the list can change, and `env:` costs one line.
 fn pastes_a_value(line: &str) -> bool {
