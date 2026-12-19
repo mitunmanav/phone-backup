@@ -4,12 +4,15 @@
 #   - Dependabot wrote it, and it changes nothing but dependency versions: lock files in full,
 #     and in Cargo.toml, package.json, the helper's Gradle files and workflow `uses:` pins, only
 #     numbers and commit hashes. Anything else from Dependabot is redone as the owner's commit.
-# Prints one error per problem and exits 1 if any commit fails. Tested by check-scripts-test.sh.
+# Any further arguments go to git rev-list with the range, such as ^origin/main to leave out
+# commits already on main. Prints one error per problem and exits 1 if any commit fails. Tested by
+# check-scripts-test.sh.
 set -euo pipefail
 
 : "${OWNER:?set OWNER to the name and email of the owner}"
 DEPENDABOT='dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
 range="$1"
+shift
 
 # A line with every version number and hash taken out, so two lines that differ only in those
 # read the same.
@@ -36,7 +39,7 @@ not_a_version_bump() {
 }
 
 bad=0
-for c in $(git rev-list "$range"); do
+for c in $(git rev-list "$range" "$@"); do
   author="$(git log -1 --format='%an <%ae>' "$c")"
   if [ "$author" = "$DEPENDABOT" ]; then
     for f in $(git diff --name-only "$c~1" "$c"); do
@@ -55,5 +58,5 @@ for c in $(git rev-list "$range"); do
     bad=1
   fi
 done
-echo "Checked $(git rev-list --count "$range") commits in $range."
+echo "Checked $(git rev-list --count "$range" "$@") commits in $range."
 exit "$bad"

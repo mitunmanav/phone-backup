@@ -77,6 +77,20 @@ sed -i 's/1\.9\.2/1.9.3/' Cargo.lock
 commit dependabot "Bump zeroize from 1.9.2 to 1.9.3"
 expect fail "Dependabot changing app code with a bump"
 
+# A merge of main brings main's own commits in again, and the squash GitHub makes on main is
+# signed with the account's own address. Left out when the caller names main (^main), they pass.
+git checkout -q -b squashed
+printf 'squashed\n' >notes.txt
+git add notes.txt
+git -c user.name=Stranger -c user.email=s@example.com commit -qm "Version 1 (#1)"
+git checkout -q -
+git "${owner[@]}" merge -q -s ours --no-edit squashed
+if OWNER="$OWNER" bash "$here/check-commits.sh" HEAD~1..HEAD ^squashed >/dev/null; then :; else
+  echo "FAILED: a commit already on main, left out, still failed the check"
+  failures=1
+fi
+expect fail "a commit already on main, when main is not left out"
+
 for name in main dev/2.1.1 dev/10.0.12 claude/project-thread-abc dependabot/cargo/zeroize-1.9.2; do
   bash "$here/check-branch.sh" "$name" >/dev/null || { echo "FAILED: branch $name refused"; failures=1; }
 done

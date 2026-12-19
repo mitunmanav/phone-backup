@@ -266,6 +266,7 @@ jobs:
           AFTER: ${{ github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if [ -n "$HEAD_SHA" ]; then
@@ -276,7 +277,14 @@ jobs:
             # A new branch, or a push that replaced history: everything not on main.
             range="origin/main..$AFTER"
           fi
-          bash .github/check-commits.sh "$range"
+          # Commits already on main are main's history. A merge of main into a branch brings
+          # them in again, and the squash GitHub makes on main is signed with the account's own
+          # address, so they are left out. On main itself every new commit is checked.
+          if [ "$BRANCH" = main ]; then
+            bash .github/check-commits.sh "$range"
+          else
+            bash .github/check-commits.sh "$range" ^origin/main
+          fi
 
   # Fails when a crate in Cargo.lock has a published security advisory (RustSec database). An
   # exception goes in .cargo/audit.toml, with the reason beside it.
