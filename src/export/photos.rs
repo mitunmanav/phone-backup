@@ -233,6 +233,9 @@ fn same_photo(src: &Path, existing: &Path) -> bool {
     )
 }
 
+/// How much of a file is read and written at a time when it is copied out.
+const COPY_BUFFER: usize = 256 * 1024;
+
 /// Copies a backup file, opened if sealed, to `dest` under a side name first, with the file
 /// time `time`, never over a file that has the name. A file is never linked to the backup's own
 /// copy, and never read through a link.
@@ -247,7 +250,7 @@ fn copy_out(
 ) -> io::Result<()> {
     let mut staged = Staged::new(dest)?;
     {
-        let mut w = BufWriter::new(staged.file()?);
+        let mut w = BufWriter::with_capacity(COPY_BUFFER, staged.file()?);
         let (mut from, sum) = StoredFile::at(src).open_hashed_inside(inside)?;
         io::copy(&mut from, &mut w)?;
         w.flush()?;
@@ -945,6 +948,35 @@ mod tests {
 
         assert_eq!(done.sorted, 0);
         assert!(!root.path().join("out").exists());
+    }
+
+    /// A file bigger than the copy buffer, plain or sealed, comes out byte for byte, and
+    /// passes its checksum.
+    #[test]
+    fn a_big_photo_is_copied_out_byte_for_byte() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        let bytes: Vec<u8> = (0..COPY_BUFFER as u64 * 3 + 7)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let want: String = <sha2::Sha256 as sha2::Digest>::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let plain = root.join("files/DCIM/plain.jpg");
+        fs::write(&plain, &bytes).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let sealed = store::write_file(root, &root.join("files/DCIM/sealed.jpg"), &bytes).unwrap();
+        assert!(store::is_sealed(&sealed));
+        let inside = crate::disk::Inside::new(root);
+
+        for (src, name) in [(&plain, "plain.jpg"), (&sealed, "sealed.jpg")] {
+            let dest = root.join(name);
+            copy_out(&inside, src, &dest, None, Some(&want)).unwrap();
+            assert!(fs::read(&dest).unwrap() == bytes, "{name}");
+        }
+        password::forget(root);
     }
 
     #[test]
