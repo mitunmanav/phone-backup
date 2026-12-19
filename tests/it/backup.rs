@@ -1430,3 +1430,35 @@ fn stop_in_file_transfer_mode_keeps_the_checksums_of_files_it_did_not_copy() {
     assert_eq!(text(&root, "files/Docs/a.txt"), "one");
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
+
+#[test]
+fn two_sd_cards_with_one_name_each_keep_their_own_files_in_file_transfer_mode() {
+    let phone = FakeMtp::new(&["Internal shared storage", "SD card", "SD card"]);
+    phone.put(0, &[("DCIM/own.jpg", "phone")]);
+    phone.put(1, &[("DCIM/x.jpg", "first card")]);
+    phone.put(2, &[("DCIM/x.jpg", "second card")]);
+    let dest = folder();
+
+    let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!((s.files, s.copied), (3, 3));
+    assert_eq!(text(&s.root, "files/DCIM/own.jpg"), "phone");
+    let mut cards: Vec<String> = fs::read_dir(&s.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("storage_"))
+        .collect();
+    cards.sort();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    let held: Vec<String> = cards
+        .iter()
+        .map(|card| text(&s.root, &format!("{card}/DCIM/x.jpg")))
+        .collect();
+    assert_eq!(held, ["first card", "second card"], "{cards:?}");
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+
+    // Each card keeps its folder from run to run, so nothing is copied again.
+    let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+    assert_eq!((again.files, again.copied), (3, 0), "{:?}", again.errors);
+}
