@@ -84,10 +84,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.target }}
+          # Only this branch's inputs: another branch's parsers may differ.
+          BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           run="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus-$TARGET&per_page=100" \
-            --jq '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .workflow_run.id // empty')"
+            --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == env.BRANCH)] | max_by(.created_at) | .workflow_run.id // empty')"
           if [ -n "$run" ]; then
             gh run download "$run" --name "fuzz-corpus-$TARGET" --dir "fuzz/corpus/$TARGET"
           fi
@@ -104,14 +106,29 @@ jobs:
           # A weekly run has no inputs.
           SECONDS_EACH: ${{ inputs.seconds || '600' }}
           TARGET: ${{ matrix.target }}
-          # What `cargo fuzz run` sets for a target built with address checks.
-          ASAN_OPTIONS: detect_odr_violation=0
+          # What `cargo fuzz run` sets for a target built with address checks, and stack traces
+          # with names in them.
+          ASAN_OPTIONS: detect_odr_violation=0:symbolize=1
+          RUST_BACKTRACE: 1
         # The arguments `cargo fuzz run` gives a target; libFuzzer needs the trailing slash.
         run: |
           set -euo pipefail
+          case "$SECONDS_EACH" in
+            ''|*[!0-9]*) echo "::error::Seconds must be a whole number, not '$SECONDS_EACH'."; exit 1 ;;
+          esac
+          if [ "$SECONDS_EACH" -lt 1 ] || [ "$SECONDS_EACH" -gt 3600 ]; then
+            echo "::error::Seconds must be from 1 to 3600 (an hour), not $SECONDS_EACH."; exit 1
+          fi
+          # Names the functions in a crash's stack trace. The runner has LLVM under a versioned name.
+          ASAN_SYMBOLIZER_PATH="$(command -v llvm-symbolizer || ls /usr/bin/llvm-symbolizer-* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$ASAN_SYMBOLIZER_PATH" ]; then export ASAN_SYMBOLIZER_PATH; else echo "::warning::No llvm-symbolizer: crash traces will show addresses only."; fi
+          # A photo's pixels may take 600 MB (MAX_PIXEL_BYTES in src/tools/heic.rs). One block
+          # past 1 GB, or 2 GB in all, is a header the decoder believed: an out-of-memory crash.
+          limits=()
+          if [ "$TARGET" = heic ]; then limits=(-rss_limit_mb=2048 -malloc_limit_mb=1024); fi
           chmod +x "built/$TARGET"
           mkdir -p "fuzz/artifacts/$TARGET"
-          "built/$TARGET" -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_EACH" "fuzz/corpus/$TARGET"
+          "built/$TARGET" -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_EACH" "${limits[@]}" "fuzz/corpus/$TARGET"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
