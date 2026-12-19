@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
-/// default Android SDK folder. Most people never install the SDK, so the adb this app downloads
-/// is the normal case.
+/// adb (adb.exe on Windows) in this app's tools folders (see `disk::tool_dirs`), then on PATH,
+/// then in the Android SDK folders (see [`sdk_dirs`]). Most people never install the SDK, so the
+/// adb this app downloads is the normal case.
 pub fn adb_path() -> Option<PathBuf> {
     // Every adb command asks, so the last answer is kept while that file is still there.
     static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -29,8 +29,7 @@ fn find_adb() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
-    let sdk = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
+    let sdk = sdk_dirs(|key| std::env::var_os(key));
     let found = find_adb_in(&crate::disk::tool_dirs(), on_path, sdk);
     #[cfg(target_os = "linux")]
     if let Some(running) = running_server_adb(std::path::Path::new("/proc"), &server_port()) {
@@ -93,8 +92,29 @@ fn server_port() -> String {
         .unwrap_or_else(|| "5037".into())
 }
 
+/// The `platform-tools` folders of the Android SDKs this computer may have, where Android
+/// Studio puts adb: on Windows the default one in the user's AppData. On Linux the SDK the
+/// standard settings name (`ANDROID_HOME`, then the older `ANDROID_SDK_ROOT`), then Android
+/// Studio's default, `~/Android/Sdk`. A relative setting is not used.
+fn sdk_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let sdks: Vec<PathBuf> = if cfg!(target_os = "linux") {
+        let home = set("HOME").map(|h| h.join("Android").join("Sdk"));
+        [set("ANDROID_HOME"), set("ANDROID_SDK_ROOT"), home]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        env("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Android").join("Sdk"))
+            .into_iter()
+            .collect()
+    };
+    sdks.into_iter().map(|s| s.join("platform-tools")).collect()
+}
+
 /// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`.
-fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Option<PathBuf>) -> Option<PathBuf> {
+fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Vec<PathBuf>) -> Option<PathBuf> {
     tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
@@ -902,7 +922,50 @@ mod tests {
         fs::write(&adb_exe, "").unwrap();
 
         let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(find_adb_in(&dirs, vec![], None), Some(adb_exe));
+        assert_eq!(find_adb_in(&dirs, vec![], vec![]), Some(adb_exe));
+    }
+
+    /// The settings `set`, as `std::env::var_os` would give them.
+    fn settings(set: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |key| {
+            set.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_looks_for_adb_in_the_sdk_the_settings_name_then_android_studios() {
+        let tools = |sdk: &str| PathBuf::from(sdk).join("platform-tools");
+        let all = settings(&[
+            ("ANDROID_HOME", "/opt/android-sdk"),
+            ("ANDROID_SDK_ROOT", "/usr/lib/android-sdk"),
+            ("HOME", "/home/ann"),
+        ]);
+        assert_eq!(
+            sdk_dirs(all),
+            [
+                tools("/opt/android-sdk"),
+                tools("/usr/lib/android-sdk"),
+                tools("/home/ann/Android/Sdk")
+            ]
+        );
+        // A relative setting depends on where the app was started from.
+        let relative = settings(&[("ANDROID_HOME", "sdk"), ("HOME", "/home/ann")]);
+        assert_eq!(sdk_dirs(relative), [tools("/home/ann/Android/Sdk")]);
+        assert!(sdk_dirs(settings(&[])).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_looks_for_adb_only_where_android_studio_puts_it() {
+        let all = settings(&[
+            ("ANDROID_HOME", r"D:\Sdk"),
+            ("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"),
+        ]);
+        let studio = PathBuf::from(r"C:\Users\Ann\AppData\Local\Android\Sdk\platform-tools");
+        assert_eq!(sdk_dirs(all), [studio]);
     }
 
     /// adb's own words when it starts its server, and words that only look like it.
