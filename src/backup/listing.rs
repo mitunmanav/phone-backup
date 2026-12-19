@@ -53,13 +53,19 @@ pub(super) fn printed(listed: &str, names: &str) -> String {
 /// on the rest of the storage. A pipe hides how `find` ended, so `find` and `xargs` each write
 /// their exit code to a third stream, and the listing's exit code is `xargs`'s, or `find`'s when
 /// `xargs` ended well: `find` often ends with 1 for the app folders Android keeps shut, which
-/// leaves the listing complete, and must not hide a `stat` that failed without a word. `stat` runs through `sh` so that a storage with no files runs nothing: an
-/// older `xargs` runs its command once even on empty input. A phone whose `find` and `xargs` do
-/// not pass a test file that way runs `stat` once per file instead.
+/// leaves the listing complete, and must not hide a `stat` that failed without a word.
+///
+/// `find` runs while `stat` prints, and `stat` prints its lines in chunks that may end inside a
+/// line, so an error written to the same stream could land inside a file's line. Every error of
+/// the pipe goes to the third stream with the exit codes, each code on its own line
+/// (`__f=` for `find`, `__x=` for `xargs`), and the errors are printed after the pipe ended.
+/// `stat` runs through `sh` so that a storage with no files runs nothing: an older `xargs` runs
+/// its command once even on empty input. A phone whose `find` and `xargs` do not pass a test
+/// file that way runs `stat` once per file instead, which `find` waits for.
 pub(super) fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&4; echo f$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&4; echo x$? >&3; }} 3>&1 ); }} 4>&1; f=${{s#*f}}; f=${{f%%[!0-9]*}}; e=${{s#*x}}; e=${{e%%[!0-9]*}}; [ "$e" = 0 ] && e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&3; echo __f=$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&3; echo __x=$? >&3; }} 3>&1 ); }} 4>&1; printf '%s\n' "$s" | while IFS= read -r l; do case $l in __f=*|__x=*) ;; *) printf '%s\n' "$l" ;; esac; done; t=$nl$s; f=${{t##*"$nl"__f=}}; f=${{f%%[!0-9]*}}; e=${{t##*"$nl"__x=}}; e=${{e%%[!0-9]*}}; [ "$e" = 0 ] && e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
     )
 }
 
@@ -298,6 +304,19 @@ mod tests {
     /// `a.jpg` in `root`, so its tools are taken to run commands in batches.
     #[cfg(unix)]
     fn listed_with_a_strict_stat(root: &std::path::Path, limit: usize, exit: i32) -> Listing {
+        parse_listing(&printed_with_a_strict_stat(root, limit, exit, "")).unwrap()
+    }
+
+    /// What the listing printed with `listed_with_a_strict_stat`'s `stat`, which also writes
+    /// `say` as an error when it is not empty, and complains when its errors would go into the
+    /// stream of its lines.
+    #[cfg(unix)]
+    fn printed_with_a_strict_stat(
+        root: &std::path::Path,
+        limit: usize,
+        exit: i32,
+        say: &str,
+    ) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
         let stat = bin.path().join("stat");
@@ -305,6 +324,8 @@ mod tests {
             &stat,
             "#!/bin/sh\nn=0; for a; do n=$((n+${#a}+1)); done\n\
              [ \"$n\" -le \"$PB_LIMIT\" ] || { echo 'stat: Argument list too long' >&2; exit 1; }\n\
+             if [ /dev/fd/1 -ef /dev/fd/2 ]; then echo 'stat: errors share the listing' >&2; fi\n\
+             [ -z \"$PB_SAY\" ] || echo \"$PB_SAY\" >&2\n\
              PATH=$PB_REAL_PATH stat \"$@\" || exit\nexit \"$PB_EXIT\"\n",
         )
         .unwrap();
@@ -319,9 +340,64 @@ mod tests {
             .env("PB_REAL_PATH", path)
             .env("PB_LIMIT", limit.to_string())
             .env("PB_EXIT", exit.to_string())
+            .env("PB_SAY", say)
             .output()
             .unwrap();
-        parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap()
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// `find` and `stat` run at once, and `stat` prints in chunks that may end inside a line:
+    /// their errors never go into the stream of its lines, where one could split a file's line.
+    #[cfg(unix)]
+    #[test]
+    fn errors_of_the_listing_never_share_the_stream_of_stats_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+
+        let out = printed_with_a_strict_stat(&root, 100_000, 0, "");
+
+        assert!(!out.contains("errors share the listing"), "{out}");
+        assert!(parse_listing(&out).unwrap().complete, "{out}");
+    }
+
+    /// Errors of `find` and of `stat` still reach the listing whole, each on its own line, and
+    /// count as they did: an app's folder kept shut does not make it incomplete, other errors do.
+    #[cfg(unix)]
+    #[test]
+    fn errors_of_find_and_stat_reach_the_listing_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        let app = root.join("Android/data/com.x");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, every folder can be read: find has nothing to say.
+        let readable = fs::read_dir(&app).is_ok();
+        let said = "stat: '/sdcard/x': I/O error";
+
+        let quiet = printed_with_a_strict_stat(&root, 100_000, 0, "");
+        let failed = printed_with_a_strict_stat(&root, 100_000, 0, said);
+
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        // GNU find may quote the path with curly quotes.
+        let denied = |l: &str| {
+            l.starts_with("find: ")
+                && (l.ends_with("Android/data/com.x': Permission denied")
+                    || l.ends_with("Android/data/com.x\u{2019}: Permission denied"))
+        };
+        assert!(failed.lines().any(|l| l == said), "{failed}");
+        assert!(!parse_listing(&failed).unwrap().complete, "{failed}");
+        if !readable {
+            for out in [&quiet, &failed] {
+                assert!(out.lines().any(denied), "{out}");
+            }
+            let list = parse_listing(&quiet).unwrap();
+            assert_eq!(list.rows.len(), 1);
+            assert!(list.complete, "{quiet}");
+        }
     }
 
     /// A phone's `find -exec stat {} +` once made a batch longer than its kernel allows, and
