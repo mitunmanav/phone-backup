@@ -291,18 +291,20 @@ jobs:
       fail-fast: false
       matrix:
         fs: [vfat, exfat, ntfs, btrfs]
-        # FAT32 and exFAT drives hold no links of either kind and keep a file's time in local
-        # time, two seconds apart. The tests that make links, or need exact times, test what
-        # such a drive cannot do; the app's own FAT rules are tested by the rest.
+        # FAT32 and exFAT drives hold no links of either kind, keep no record of who may read a
+        # file, and keep a file's time in local time, two seconds apart. The tests that need
+        # those test what such a drive cannot do; the app's own FAT rules are tested by the rest.
         include:
           - fs: vfat
             skip: >-
+              --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
               --skip backup::a_backup_never_writes_through_a_linked_folder
               --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
           - fs: exfat
             skip: >-
+              --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
               --skip backup::a_backup_never_writes_through_a_linked_folder
               --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own

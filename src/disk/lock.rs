@@ -103,6 +103,31 @@ pub struct BackupLock {
 static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Makes the backup folder `root` when it is not there yet. Off Windows it is for this user
+/// alone: there a backup on a second internal drive can otherwise be read by every account on
+/// the computer. A backup folder made before this is closed to others too, where the drive
+/// allows it (FAT32 and exFAT drives do not keep who may read what); a link is left alone.
+fn make_backup_folder(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Some(parent) = root.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(root) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => made?,
+        }
+        let there = fs::symlink_metadata(root)?;
+        if there.is_dir() && there.mode() & 0o077 != 0 {
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(there.mode() & 0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(root)
+}
+
 /// Locks the backup folder `root` for this run, making the folder when it is not there yet. Err,
 /// with what to do, while another run holds it. A lock left by a run that ended without
 /// removing it is taken over. A job of this run may take a folder another job of this run
@@ -114,7 +139,7 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
             root.display()
         )
     };
-    fs::create_dir_all(root).map_err(cannot)?;
+    make_backup_folder(root).map_err(cannot)?;
     let path = lock_path(root);
     // The folder as Windows names it, so one folder named two ways counts as one.
     let key = fs::canonicalize(root).map_or_else(|_| path.clone(), |r| lock_path(&r));
@@ -297,6 +322,40 @@ mod tests {
         assert!(lock_path(&root).exists(), "the first holder keeps it");
         drop(lock);
         assert!(!lock_path(&root).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_folder_is_made_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = dir.path().join("Backups").join("Pixel_1");
+
+        drop(lock_backup(&root).unwrap());
+        assert_eq!(mode(&root), 0o700);
+
+        // One made before, open to everyone, is closed to others.
+        let older = dir.path().join("Pixel_2");
+        fs::create_dir(&older).unwrap();
+        fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(lock_backup(&older).unwrap());
+        assert_eq!(mode(&older), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_folder_that_is_a_link_leaves_its_target_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("Pixel_1");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+        make_backup_folder(&link).unwrap();
+
+        let mode = fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 
     #[test]

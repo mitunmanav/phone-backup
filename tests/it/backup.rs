@@ -223,6 +223,19 @@ fn a_lock_left_a_day_ago_by_another_computer_is_taken_over() {
 
 #[cfg(unix)]
 #[test]
+fn a_backup_can_be_opened_by_no_other_account_on_the_computer() {
+    use std::os::unix::fs::PermissionsExt;
+    let phone = phone_with_photos();
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+
+    let mode = fs::metadata(&root).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_backup_never_writes_through_a_linked_folder() {
     let phone = FakePhone::new();
     phone.put("/sdcard/DCIM/a.jpg", "photo");
