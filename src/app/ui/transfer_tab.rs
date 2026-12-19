@@ -1,4 +1,5 @@
-use super::backup_tab::{Cord, Phase, finished_with};
+use super::backup_tab::{Cord, Phase};
+use super::progress::finished_with;
 use super::restore_tab::restore_done_note;
 use crate::*;
 use egui::Pos2;
@@ -13,6 +14,15 @@ impl App {
         } else {
             self.restore_phase()
         }
+    }
+
+    /// The name the Transfer page gives the phone with this serial, plugged in or not.
+    pub(crate) fn pair_name(&self, serial: &Option<String>) -> String {
+        serial
+            .as_ref()
+            .and_then(|s| self.pair_names.get(s))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Phone to phone: which phone to copy from and to, and what to copy.
@@ -35,23 +45,28 @@ impl App {
                 _ => format!("{m} ({s})"),
             })
             .collect();
-        // Keep both choices on connected, different phones as phones come and go.
+        for ((serial, _), name) in adb.iter().zip(&names) {
+            self.pair_names.insert(serial.clone(), name.clone());
+        }
+        let phase = self.transfer_phase();
+        // Keep both choices on connected, different phones as phones come and go, except while
+        // a transfer runs and after it ends: what it copied from and to stays named.
         let here = |s: &Option<String>| adb.iter().any(|p| Some(&p.0) == s.as_ref());
+        let fixed = matches!(phase, Phase::Running | Phase::Done(_));
         // Never the "to" phone: an unplugged source must not come back as the destination.
-        if !here(&self.from) {
+        if !fixed && !here(&self.from) {
             self.from = adb
                 .iter()
                 .find(|p| Some(&p.0) != self.to.as_ref())
                 .map(|p| p.0.clone());
         }
-        if !here(&self.to) || self.to == self.from {
+        if !fixed && (!here(&self.to) || self.to == self.from) {
             self.to = adb
                 .iter()
                 .find(|p| Some(&p.0) != self.from.as_ref())
                 .map(|p| p.0.clone());
         }
         let ready = adb.len() >= 2;
-        let phase = self.transfer_phase();
 
         let picked =
             self.restore_files || self.restore_apps || self.restore_personal.contains(&true);
@@ -107,12 +122,7 @@ impl App {
             });
         });
 
-        let name = |serial: &Option<String>| {
-            adb.iter()
-                .position(|p| Some(&p.0) == serial.as_ref())
-                .map_or(String::new(), |i| names[i].clone())
-        };
-        let (from_name, to_name) = (name(&self.from), name(&self.to));
+        let (from_name, to_name) = (self.pair_name(&self.from), self.pair_name(&self.to));
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let (title, note): (String, String) = match phase {
             Phase::Running if self.checking.is_some() => (
@@ -123,6 +133,7 @@ impl App {
                 format!("Copying to {to_name}…"),
                 "Keep both phones plugged in and unlocked.".into(),
             ),
+            _ if busy => self.other_job_words(),
             Phase::Done(n) if n > 0 => (
                 finished_with(n),
                 restore_done_note(n, self.restore_report.is_some()).into(),
@@ -239,7 +250,8 @@ impl App {
         small(egui::pos2(tx, top.y - 19.0), "Copy from");
         small(egui::pos2(tx, bot.y - 19.0), "Copy to");
         let at = |y: f32| egui::pos2(tx, y - 3.0);
-        if !ready {
+        // A running or finished transfer names its own two phones, plugged in or not.
+        if !ready && !matches!(phase, Phase::Running | Phase::Done(_)) {
             let first = names.first().map_or("First phone", |n| n.as_str());
             let big = |y: f32, s: &str| {
                 put(ui, at(y), Align2::LEFT_TOP, txt(s, 15.0, 600.0, t.ink), max);
@@ -266,16 +278,11 @@ impl App {
             }
             return;
         }
-        let shown = |s: &Option<String>| {
-            adb.iter()
-                .position(|p| Some(&p.0) == s.as_ref())
-                .map_or("", |i| names[i].as_str())
-        };
         let first = chooser(
             ui,
             t,
             at(top.y),
-            shown(&self.from),
+            &self.pair_name(&self.from),
             (15.0, max),
             free,
             "from",
@@ -285,7 +292,7 @@ impl App {
             ui,
             t,
             at(bot.y),
-            shown(&self.to),
+            &self.pair_name(&self.to),
             (15.0, max),
             free,
             "to",
@@ -402,5 +409,71 @@ impl App {
         ] {
             ui.add(egui::Label::new(txt(fact, 12.0, 400.0, t.muted)).wrap());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adb(serial: &str, model: &str) -> Phone {
+        Phone::Adb {
+            serial: serial.into(),
+            model: model.into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            form: Default::default(),
+        }
+    }
+
+    fn frame(app: &mut App) -> Cmd {
+        let t = tokens(false);
+        let mut cmd = None;
+        let mut out = app.ctx.clone().run_ui(Default::default(), |ui| {
+            cmd = Some(app.transfer_tab(ui, &t));
+        });
+        out.textures_delta.clear();
+        cmd.unwrap()
+    }
+
+    #[test]
+    fn a_phone_unplugged_after_a_transfer_is_still_the_one_it_names() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.phones = Some(vec![adb("1", "Pixel 9"), adb("2", "Galaxy S25")]);
+        app.from = Some("1".into());
+        app.to = Some("2".into());
+        frame(&mut app);
+        app.restore_msg = Some(Ok(("Done".into(), 0)));
+
+        // The phone copied from is unplugged; a third is plugged in.
+        app.phones = Some(vec![adb("2", "Galaxy S25"), adb("3", "Moto G")]);
+        frame(&mut app);
+
+        assert_eq!(app.from.as_deref(), Some("1"));
+        assert_eq!(app.to.as_deref(), Some("2"));
+        assert_eq!(app.pair_name(&app.from), "Pixel 9");
+    }
+
+    #[test]
+    fn while_another_job_runs_the_bar_says_what_it_is() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let t = tokens(false);
+        let mut title = String::new();
+        let mut out = app.ctx.clone().run_ui(Default::default(), |ui| {
+            title = app.transfer_tab(ui, &t).title;
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(title, "Checking the backup…");
+        app.busy.store(false, Ordering::Relaxed);
     }
 }

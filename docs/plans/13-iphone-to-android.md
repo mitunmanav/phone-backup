@@ -1,12 +1,12 @@
 # 13 iPhone to Android
 
-**Branch:** `plan/13-iphone-to-android` · **Depends on:** 01 (restore personal data) · **Size:** large
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 (restore personal data) · **Size:** large
 
 ## Why
 
 Moving from iPhone to Android is a core selling point of MobileTrans, Dr.Fone, AnyDroid,
 Syncios, EaseUS, Smart Switch, Clone Phone and HiSuite. Google's own setup copies some of
-it, but only during setup and only with a cable. PLAN.md lists "iPhone backups and iPhone
+it, but only during setup and only with a cable. The 1.0 plan listed "iPhone backups and iPhone
 to Android" as an idea. The safe, offline route needs no iPhone driver code of our own:
 the user makes a normal backup with Apple's app on Windows, and we read that backup.
 

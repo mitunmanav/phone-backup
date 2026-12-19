@@ -1,6 +1,6 @@
 # 02 Complete phone move
 
-**Branch:** `plan/02-complete-phone-move` · **Depends on:** 01 · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 · **Size:** medium
 
 ## Why
 

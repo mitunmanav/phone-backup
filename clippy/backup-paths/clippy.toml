@@ -1,0 +1,13 @@
+# A second set of rules, for src/backup, src/restore and src/library only (each turns the lint
+# on for itself). There a path inside a backup is made from a checked BackupRel with
+# BackupRoot::at, never by joining text that came from a phone, a list or an archive.
+# CI runs it as: CLIPPY_CONF_DIR=clippy/backup-paths cargo clippy -- -A clippy::disallowed_methods
+disallowed-methods = [
+    { path = "std::path::Path::join", reason = "a path inside a backup is made with BackupRoot::at from a checked BackupRel" },
+]
+
+# The same as the main clippy.toml, which this file replaces while it is in use.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+arithmetic-side-effects-allowed = ["disk::bytes::Bytes"]

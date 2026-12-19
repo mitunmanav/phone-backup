@@ -1,9 +1,9 @@
 //! Where each phone file goes in the backup. A phone file keeps the same path in the backup on
 //! every run, whatever was picked, so its older copies and its entry in `renamed.txt` stay its own.
 
-use crate::disk::{is_staging, safe_name};
+use crate::disk::{BackupRel, fold_case, is_staging, safe_name};
 use crate::password::crypt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A phone file's name as it is saved on this computer: legal on Windows, never ending in
@@ -69,46 +69,84 @@ pub(crate) struct Names {
     before: BTreeMap<String, String>,
     /// The same, phone path to path in the backup.
     given: HashMap<String, String>,
-    /// Paths in `renamed.txt`, in lower case, to their phone path.
+    /// Paths in `renamed.txt`, in folded case, to their phone path.
     reserved: HashMap<String, String>,
-    /// Files in the backup, in lower case, to their own spelling.
+    /// Files in the backup, in folded case, to their own spelling.
     on_disk: HashMap<String, String>,
-    /// Paths handed out this run, in lower case.
+    /// Paths handed out this run, in folded case.
     taken: HashSet<String>,
-    /// Folders in the backup, in lower case: those of the files in it and of the paths handed
+    /// Folders in the backup, in folded case: those of the files in it and of the paths handed
     /// out or held with [`Names::hold_folders`]. A file never gets a folder's path.
     folders: HashSet<String>,
+    /// Files in the backup held for the phone file with exactly their name.
+    held: HashSet<String>,
     /// This run's choices: phone path to (path in the backup, the phone's own name as a path).
     chosen: BTreeMap<String, (String, String)>,
+    /// The paths of `before`'s entries by their phone path, and by their own path in folded
+    /// case: a choice of this run drops the entries it finds there.
+    before_by_remote: HashMap<String, Vec<String>>,
+    before_by_fold: HashMap<String, Vec<String>>,
+    /// The entries of `before` that `renamed.txt` keeps after this run so far: those whose phone
+    /// file was not named this run, and whose path, in any letter case, went to no other.
+    kept: BTreeMap<String, String>,
+    /// This run's choices that differ from the phone's own name: path in the backup to phone path.
+    renamed_now: BTreeMap<String, String>,
+    /// The paths handed out this run, in folded case: those of `chosen`.
+    handed: HashSet<String>,
+    /// Paths whose entry in `renamed.txt` may have changed since [`Names::saved`].
+    touched: BTreeSet<String>,
 }
 
 impl Names {
     /// `before` is `renamed.txt`; `on_disk` the files now in the backup, without `.pbenc`.
     pub(crate) fn new<'a>(
-        before: BTreeMap<String, String>,
+        before: BTreeMap<BackupRel, String>,
         on_disk: impl IntoIterator<Item = &'a str>,
     ) -> Self {
+        let before: BTreeMap<String, String> = before
+            .into_iter()
+            .map(|(local, remote)| (local.to_string(), remote))
+            .collect();
         let on_disk: HashMap<String, String> = on_disk
             .into_iter()
-            .map(|p| (p.to_lowercase(), p.to_string()))
+            .map(|p| (fold_case(p), p.to_string()))
             .collect();
         let mut folders = HashSet::new();
         for path in on_disk.keys() {
             add_folders(&mut folders, path);
         }
+        let mut before_by_remote: HashMap<String, Vec<String>> = HashMap::new();
+        let mut before_by_fold: HashMap<String, Vec<String>> = HashMap::new();
+        for (local, remote) in &before {
+            before_by_remote
+                .entry(remote.clone())
+                .or_default()
+                .push(local.clone());
+            before_by_fold
+                .entry(fold_case(local))
+                .or_default()
+                .push(local.clone());
+        }
         Names {
+            before_by_remote,
+            before_by_fold,
+            kept: before.clone(),
+            renamed_now: BTreeMap::new(),
+            handed: HashSet::new(),
+            touched: BTreeSet::new(),
             given: before
                 .iter()
                 .map(|(local, remote)| (remote.clone(), local.clone()))
                 .collect(),
             reserved: before
                 .iter()
-                .map(|(local, remote)| (local.to_lowercase(), remote.clone()))
+                .map(|(local, remote)| (fold_case(local), remote.clone()))
                 .collect(),
             on_disk,
             before,
             taken: HashSet::new(),
             folders,
+            held: HashSet::new(),
             chosen: BTreeMap::new(),
         }
     }
@@ -117,15 +155,24 @@ impl Names {
     /// claimed before it never takes one of their paths. Folder names are never numbered, so a
     /// listing holds every folder before it claims any file.
     pub(crate) fn hold_folders(&mut self, natural: &str) {
-        add_folders(&mut self.folders, &natural.to_lowercase());
+        add_folders(&mut self.folders, &fold_case(natural));
+    }
+
+    /// Holds a file already in the backup under `own`, the name of a phone file that
+    /// [`claim`](Names::claim) will be given, for that phone file: one listed before it whose
+    /// name differs only in letter case does not take it.
+    pub(crate) fn hold_own(&mut self, own: &str) {
+        if self.on_disk.get(&fold_case(own)).is_some_and(|p| p == own) {
+            self.held.insert(own.to_string());
+        }
     }
 
     /// The path in the backup for the phone file `remote`. `own` is the phone's name as a path
     /// in the backup (such as "files/x:y/p.jpg"), `natural` the same made legal on Windows.
     pub(crate) fn claim(&mut self, remote: &str, own: &str, natural: &str) -> String {
         if let Some(local) = self.given.get(remote).cloned()
-            && !self.folders.contains(&local.to_lowercase())
-            && self.taken.insert(local.to_lowercase())
+            && !self.folders.contains(&fold_case(&local))
+            && self.taken.insert(fold_case(&local))
         {
             return self.record(remote, local, own);
         }
@@ -134,14 +181,16 @@ impl Names {
                 1 => natural.to_string(),
                 n => numbered(natural, n),
             };
-            let key = candidate.to_lowercase();
+            let key = fold_case(&candidate);
             let reserved_for_other = self.reserved.get(&key).is_some_and(|r| r != remote);
             let unlisted_file = self
                 .on_disk
                 .get(&key)
                 .filter(|_| !self.reserved.contains_key(&key));
-            // Only the phone file with exactly this name may take a file renamed.txt does not list.
-            let its_own = n == 1 && natural == own;
+            // Only the phone file with exactly this name may take a file renamed.txt does not
+            // list, or one with this name in other letter case when the phone has no such file.
+            let its_own = candidate == own
+                && unlisted_file.is_none_or(|had| had == own || !self.held.contains(had));
             if self.taken.contains(&key)
                 || self.folders.contains(&key)
                 || reserved_for_other
@@ -158,9 +207,50 @@ impl Names {
     }
 
     fn record(&mut self, remote: &str, local: String, own: &str) -> String {
-        add_folders(&mut self.folders, &local.to_lowercase());
-        self.chosen
+        let folded = fold_case(&local);
+        add_folders(&mut self.folders, &folded);
+        let earlier = self
+            .chosen
             .insert(remote.to_string(), (local.clone(), own.to_string()));
+        if let Some((was, _)) = earlier {
+            // A phone file named twice in one run, which a phone that lists a file twice can
+            // cause: what renamed.txt keeps is worked out again whole.
+            self.touched.insert(was);
+            self.touched.extend(self.kept.keys().cloned());
+            self.touched.extend(self.renamed_now.keys().cloned());
+            self.handed = self.chosen.values().map(|(l, _)| fold_case(l)).collect();
+            self.renamed_now = self
+                .chosen
+                .iter()
+                .filter(|(_, (l, own))| l != own)
+                .map(|(remote, (l, _))| (l.clone(), remote.clone()))
+                .collect();
+            self.kept = self
+                .before
+                .iter()
+                .filter(|(l, r)| {
+                    !self.chosen.contains_key(*r) && !self.handed.contains(&fold_case(l))
+                })
+                .map(|(l, r)| (l.clone(), r.clone()))
+                .collect();
+        } else {
+            // The entries of the phone file named now go, and those of a path now its, in any
+            // letter case.
+            let dropped = [
+                self.before_by_remote.get(remote),
+                self.before_by_fold.get(&folded),
+            ];
+            for l in dropped.into_iter().flatten().flatten() {
+                if self.kept.remove(l).is_some() {
+                    self.touched.insert(l.clone());
+                }
+            }
+            self.handed.insert(folded);
+        }
+        if local != own {
+            self.renamed_now.insert(local.clone(), remote.to_string());
+            self.touched.insert(local.clone());
+        }
         local
     }
 
@@ -169,25 +259,27 @@ impl Names {
     /// to another phone file is dropped, and the rest are kept, so a file the phone no longer has
     /// still goes back under its real name.
     pub(crate) fn renamed(&self) -> BTreeMap<String, String> {
-        let handed_out: HashSet<String> = self
-            .chosen
-            .values()
-            .map(|(local, _)| local.to_lowercase())
-            .collect();
-        let mut map: BTreeMap<String, String> = self
-            .before
-            .iter()
-            .filter(|(local, remote)| {
-                !self.chosen.contains_key(*remote) && !handed_out.contains(&local.to_lowercase())
-            })
-            .map(|(l, r)| (l.clone(), r.clone()))
-            .collect();
-        for (remote, (local, own)) in &self.chosen {
-            if local != own {
-                map.insert(local.clone(), remote.clone());
-            }
-        }
+        let mut map = self.kept.clone();
+        map.extend(self.renamed_now.iter().map(|(l, r)| (l.clone(), r.clone())));
         map
+    }
+
+    /// The entries of `renamed.txt` that may have changed since [`Names::saved`]: each path,
+    /// with its phone path now, or None when it has no entry any more. Only the paths named
+    /// since are looked at, so this costs nothing for a run that renames nothing.
+    pub(crate) fn changes(&self) -> Vec<(&str, Option<&str>)> {
+        self.touched
+            .iter()
+            .map(|l| {
+                let now = self.renamed_now.get(l).or_else(|| self.kept.get(l));
+                (l.as_str(), now.map(String::as_str))
+            })
+            .collect()
+    }
+
+    /// The [`changes`](Names::changes) are saved: none is listed again.
+    pub(crate) fn saved(&mut self) {
+        self.touched.clear();
     }
 }
 
@@ -210,10 +302,10 @@ pub(crate) fn unclashed(seen: &mut HashSet<String>, path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut n = 1;
+    let mut n: usize = 1;
     let mut local = path.to_path_buf();
-    while !seen.insert(local.to_string_lossy().to_lowercase()) {
-        n += 1;
+    while !seen.insert(fold_case(&local.to_string_lossy())) {
+        n = n.saturating_add(1);
         local = path.with_file_name(numbered(&name, n));
     }
     local
@@ -222,11 +314,228 @@ pub(crate) fn unclashed(seen: &mut HashSet<String>, path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::checksums::{names_in, names_text};
+    use crate::disk::{odd, same_on_windows};
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    /// What one phone file is called by a backup run, and what the backup holds after it.
+    struct Ran {
+        paths: BTreeMap<String, String>,
+        list: String,
+        on_disk: BTreeSet<String>,
+    }
+
+    /// One backup of the phone files `rels`, after the run `before`: names them as a listing
+    /// does, and reads and saves the list of renamed files as a backup does.
+    fn next_run(before: &Ran, rels: &BTreeSet<String>) -> Ran {
+        let (renamed, bad) = names_in(&before.list);
+        assert_eq!(bad, 0, "{:?}", before.list);
+        // The list as a File transfer backup's journal keeps it, a change at a time.
+        let mut journaled: BTreeMap<String, String> = renamed
+            .iter()
+            .map(|(l, r)| (l.to_string(), r.clone()))
+            .collect();
+        let mut names = Names::new(renamed, before.on_disk.iter().map(String::as_str));
+        for rel in rels {
+            names.hold_folders(&natural("files", rel));
+            names.hold_own(&format!("files/{rel}"));
+        }
+        let paths: BTreeMap<String, String> = rels
+            .iter()
+            .map(|rel| {
+                let own = format!("files/{rel}");
+                let local = names.claim(&format!("/sdcard/{rel}"), &own, &natural("files", rel));
+                for (l, r) in names.changes() {
+                    match r {
+                        Some(r) => journaled.insert(l.to_string(), r.to_string()),
+                        None => journaled.remove(l),
+                    };
+                }
+                names.saved();
+                (rel.clone(), local)
+            })
+            .collect();
+        assert_eq!(names.renamed(), renamed_whole(&names));
+        assert_eq!(journaled, names.renamed());
+        let mut on_disk = before.on_disk.clone();
+        on_disk.extend(paths.values().cloned());
+        Ran {
+            paths,
+            list: names_text(&names.renamed()),
+            on_disk,
+        }
+    }
+
+    /// [`Names::renamed`] worked out from the run's choices whole, as versions before 2.1.1 did
+    /// for each folder.
+    fn renamed_whole(names: &Names) -> BTreeMap<String, String> {
+        let handed_out: HashSet<String> = names
+            .chosen
+            .values()
+            .map(|(local, _)| fold_case(local))
+            .collect();
+        let mut map: BTreeMap<String, String> = names
+            .before
+            .iter()
+            .filter(|(local, remote)| {
+                !names.chosen.contains_key(*remote) && !handed_out.contains(&fold_case(local))
+            })
+            .map(|(l, r)| (l.clone(), r.clone()))
+            .collect();
+        for (remote, (local, own)) in &names.chosen {
+            if local != own {
+                map.insert(local.clone(), remote.clone());
+            }
+        }
+        map
+    }
+
+    #[test]
+    fn a_phone_file_named_twice_keeps_the_list_as_a_whole_reckoning_does() {
+        let before = BTreeMap::from([
+            (BackupRel::fixed("files/a_b.jpg"), "/sdcard/a:b.jpg".into()),
+            (BackupRel::fixed("files/C.jpg"), "/sdcard/gone.jpg".into()),
+        ]);
+        let mut names = Names::new(before, ["files/a_b.jpg", "files/C.jpg"]);
+        names.claim("/sdcard/a:b.jpg", "files/a:b.jpg", "files/a_b.jpg");
+        names.claim("/sdcard/c.jpg", "files/c.jpg", "files/c.jpg");
+        assert_eq!(names.renamed(), renamed_whole(&names));
+        names.saved();
+
+        names.claim("/sdcard/a:b.jpg", "files/a:b.jpg", "files/a_b.jpg");
+
+        assert_eq!(names.renamed(), renamed_whole(&names));
+        assert!(!names.changes().is_empty());
+    }
+
+    /// True when `path` is one of the folders of `file`, as Windows reads both.
+    fn is_folder_of(path: &str, file: &str) -> bool {
+        file.match_indices('/')
+            .any(|(at, _)| same_on_windows(&file[..at], path))
+    }
+
+    /// The rules every run keeps: each name is one Windows can create, no two are one file to
+    /// Windows, none is another's folder, and the list gives each file its phone name back.
+    fn check_names(ran: &Ran) -> Result<(), TestCaseError> {
+        let (renamed, _) = names_in(&ran.list);
+        let all: Vec<(&String, &String)> = ran.paths.iter().collect();
+        for (n, (rel, local)) in all.iter().enumerate() {
+            prop_assert!(BackupRel::new(local).is_some(), "{rel:?} went to {local:?}");
+            for part in local.split('/') {
+                prop_assert!(part.encode_utf16().count() <= 255, "{part:?} is too long");
+            }
+            prop_assert!(!local.to_lowercase().ends_with(".pbenc"));
+            for (other_rel, other) in &all[n + 1..] {
+                prop_assert!(
+                    !same_on_windows(local, other)
+                        && !is_folder_of(local, other)
+                        && !is_folder_of(other, local),
+                    "{rel:?} and {other_rel:?} went to {local:?} and {other:?}"
+                );
+            }
+            let real = match renamed.get(local.as_str()) {
+                Some(remote) => remote.clone(),
+                None => local.replacen("files/", "/sdcard/", 1),
+            };
+            prop_assert_eq!(real, format!("/sdcard/{rel}"));
+        }
+        Ok(())
+    }
+
+    /// `path`, or another that could end up in its place: in capitals, in small letters, as
+    /// Windows keeps it, or named as the next one after a clash.
+    fn twin(path: &str, kind: usize) -> String {
+        match kind {
+            0 => path.chars().flat_map(char::to_uppercase).collect(),
+            1 => path.chars().flat_map(char::to_lowercase).collect(),
+            2 => natural("", path).split_off(1),
+            3 => numbered(path, 2),
+            _ => path.to_string(),
+        }
+    }
+
+    /// Files on a phone, some with a twin: a name is a file or a folder, never both.
+    fn phone_files() -> impl Strategy<Value = BTreeSet<String>> {
+        proptest::collection::vec((odd::path(), 0usize..6), 1..6).prop_map(|made| {
+            let rels: BTreeSet<String> = made
+                .iter()
+                .flat_map(|(path, kind)| [path.clone(), twin(path, *kind)])
+                .collect();
+            rels.iter()
+                .filter(|rel| !rels.iter().any(|r| r.starts_with(&format!("{rel}/"))))
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The first backup of some of the files, then one of them all, then some, then all again.
+    fn names_hold(rels: &BTreeSet<String>, some: &[bool]) -> Result<(), TestCaseError> {
+        let part: BTreeSet<String> = rels
+            .iter()
+            .zip(some.iter().cycle())
+            .filter(|(_, pick)| **pick)
+            .map(|(rel, _)| rel.clone())
+            .collect();
+        let empty = Ran {
+            paths: BTreeMap::new(),
+            list: String::new(),
+            on_disk: BTreeSet::new(),
+        };
+        let first = next_run(&empty, &part);
+        check_names(&first)?;
+        let all = next_run(&first, rels);
+        check_names(&all)?;
+        for (rel, local) in &first.paths {
+            // Only a folder new on the phone takes a file's path: folders are never numbered.
+            // The app may take two letters for one that Windows tells apart (ß and ẞ), never
+            // the other way round.
+            let (local_folded, folded) = (fold_case(local), |r| fold_case(&natural("files", r)));
+            if !rels.iter().any(|r| is_folder_of(&local_folded, &folded(r))) {
+                prop_assert_eq!(&all.paths[rel], local);
+            }
+        }
+        let fewer = next_run(&all, &part);
+        check_names(&fewer)?;
+        for (rel, local) in &fewer.paths {
+            prop_assert_eq!(&all.paths[rel], local);
+        }
+        let again = next_run(&fewer, rels);
+        prop_assert_eq!(&again.paths, &all.paths);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn every_phone_file_gets_its_own_windows_name_and_keeps_it(
+            rels in phone_files(),
+            some in proptest::collection::vec(any::<bool>(), 1..10),
+        ) {
+            names_hold(&rels, &some)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn every_phone_file_gets_its_own_windows_name_and_keeps_it(
+                rels in phone_files(),
+                some in proptest::collection::vec(any::<bool>(), 1..10),
+            ) {
+                names_hold(&rels, &some)?;
+            }
+        }
+    }
 
     fn names(before: &[(&str, &str)], on_disk: &[&str]) -> Names {
         let before = before
             .iter()
-            .map(|(l, r)| (l.to_string(), r.to_string()))
+            .map(|(l, r)| (BackupRel::new(l).unwrap(), r.to_string()))
             .collect();
         Names::new(before, on_disk.iter().copied())
     }
@@ -384,6 +693,45 @@ mod tests {
         );
         // The real name goes back to the phone on a restore.
         assert_eq!(n.renamed()["files/DCIM/IMG.JPG"], "/sdcard/DCIM/img.jpg");
+    }
+
+    #[test]
+    fn a_new_file_never_takes_the_copy_of_one_whose_name_differs_only_in_case() {
+        // img.jpg was backed up before; IMG.jpg is new beside it, and sorts first.
+        let mut n = names(&[], &["files/img.jpg"]);
+        for own in ["files/IMG.jpg", "files/img.jpg"] {
+            n.hold_own(own);
+        }
+
+        let got = run(&mut n, &["/sdcard/IMG.jpg", "/sdcard/img.jpg"]);
+
+        assert_eq!(got, ["files/IMG (2).jpg", "files/img.jpg"]);
+    }
+
+    #[test]
+    fn a_long_name_numbered_back_to_itself_keeps_its_path() {
+        // Cut to what Windows can hold, the second name is the first one, and with a number
+        // for the clash it is itself again.
+        let long = "a".repeat(240);
+        let (one, two) = (format!("/sdcard/{long}"), format!("/sdcard/{long} (2)"));
+        let files = [one.as_str(), two.as_str()];
+        let mut first = names(&[], &[]);
+        let got = run(&mut first, &files);
+        assert_eq!(got[1], format!("files/{long} (2)"));
+        assert!(first.renamed().is_empty());
+
+        let mut next = names(&[], &[&got[0], &got[1]]);
+
+        assert_eq!(run(&mut next, &files), got);
+    }
+
+    #[test]
+    fn two_greek_names_windows_takes_for_one_get_their_own_paths() {
+        let mut n = names(&[], &[]);
+
+        let got = run(&mut n, &["/sdcard/ΟΔΟΣ", "/sdcard/οδοσ"]);
+
+        assert_eq!(got, ["files/ΟΔΟΣ", "files/οδοσ (2)"]);
     }
 
     #[test]

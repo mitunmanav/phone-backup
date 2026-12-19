@@ -1,4 +1,6 @@
-use super::backup_tab::{Cord, Phase, finished_with, running_words};
+use super::backup_tab::{Cord, Phase};
+use super::progress::{finished_with, running_words};
+use super::recovery_key::recovery_dialog;
 
 /// The line under a finished restore's or transfer's title: where its `problems` are said. A
 /// report that could not be saved is never pointed to: the one there is an earlier one.
@@ -173,6 +175,13 @@ fn backup_card(
 }
 
 const ICON_FOLDER: &str = "\u{E8B7}";
+
+/// Said when a change to what a password protects cannot change the files now: another job
+/// is running. The password file says the change is not finished, so the menu offers it.
+const PROTECT_WAITS: &str = "Another job is running, so the backup's files were not changed to match its password yet. When it ends, choose Lock on the backup, then Finish now.";
+
+/// Said when what a password protects is to change while another job runs: nothing changed.
+const SCOPE_WAITS: &str = "Another job is running, so what the password protects was not changed. Change it again once the job ends.";
 
 /// The Versions dialog: the latest and every older run, newest first, each with what it changed.
 /// A run that kept replaced copies offers to show them.
@@ -572,7 +581,7 @@ impl App {
                 .on_disabled_hover_text("Wait for the job to finish.")
                 .clicked()
             {
-                self.show_ask(Ask::History(b.clone(), listed_runs(&b), version));
+                self.ask_version(b.clone(), version);
             }
         }
         ui.add_enabled(
@@ -806,13 +815,28 @@ impl App {
                     self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
                 }
             }
-            Some((_, path)) => {
-                let older = listed_runs(&path).len().saturating_sub(1);
-                self.show_ask(Ask::Delete(path, older));
-            }
+            Some((_, path)) => self.ask_delete(path),
             None => {}
         }
         row
+    }
+
+    /// What a command bar says while a job of another page runs: that job, not this page's
+    /// "Ready to…".
+    pub(crate) fn other_job_words(&self) -> (String, String) {
+        let percent = self
+            .fraction
+            .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
+        let title = match self.job {
+            Job::Backup => format!("Backing up…{percent}"),
+            Job::Verify => format!("Checking the backup…{percent}"),
+            Job::Copy => format!("Copying between backups…{percent}"),
+            Job::Delete => "Deleting the backup…".into(),
+            Job::Export => format!("Exporting…{percent}"),
+            Job::Protect => format!("Changing the backup's protection…{percent}"),
+            Job::Restore => "Checking…".into(),
+        };
+        (title, self.status.clone())
     }
 
     /// What the command bar says and offers.
@@ -821,22 +845,9 @@ impl App {
         let phase = self.restore_phase();
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let phone = self.adb_phone().is_some();
-        let percent = self
-            .fraction
-            .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
         let (title, note): (String, String) = match phase {
             Phase::Running => running_words(&self.status, &self.now),
-            _ if busy => (
-                match self.job {
-                    Job::Verify => format!("Checking the backup…{percent}"),
-                    Job::Copy => format!("Copying between backups…{percent}"),
-                    Job::Delete => "Deleting the backup…".into(),
-                    Job::Export => format!("Exporting…{percent}"),
-                    Job::Protect => format!("Changing the backup's protection…{percent}"),
-                    _ => "Checking…".into(),
-                },
-                self.status.clone(),
-            ),
+            _ if busy => self.other_job_words(),
             Phase::Done(0) => (
                 "Restore finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
@@ -912,12 +923,14 @@ impl App {
             .map(|(_, r)| r)
     }
 
-    /// What the last check or restore found.
+    /// What the last check or restore found. Verify and Export are Restore's own: their results
+    /// never show on Transfer.
     pub(crate) fn restore_result(&mut self, ui: &mut egui::Ui, t: &Tokens, plan: Option<&Plan>) {
+        let restore = self.tab == Tab::Restore;
         if let Some((_, r)) = self
             .verified
             .as_ref()
-            .filter(|(folder, _)| Some(folder) == self.chosen.as_ref())
+            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
             .filter(|_| !self.busy.load(Ordering::Relaxed))
         {
             ui.add_space(16.0);
@@ -966,7 +979,7 @@ impl App {
                 ui.label(text.as_str());
             });
         }
-        if let Some((folder, r)) = &self.export_msg {
+        if let Some((folder, r)) = self.export_msg.as_ref().filter(|_| restore) {
             ui.add_space(16.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1040,10 +1053,45 @@ impl App {
         }
     }
 
+    /// Renames the backup `path` to `name` on a worker, as a slow or sleeping drive may take a
+    /// while. The Rename dialog stays, waiting, until the answer: then it closes, or says why not.
+    pub(crate) fn rename(&mut self, path: PathBuf, name: String) {
+        self.show_ask(Ask::Rename(path.clone(), name.clone(), None));
+        self.renaming = true;
+        let (from, to) = (path.clone(), name.clone());
+        self.later(
+            move || library::rename_backup(&from, &to),
+            move |app, r| {
+                app.renaming = false;
+                app.ask.take_if(|a| matches!(a, Ask::Rename(..)));
+                match r.and_then(|r| r) {
+                    Ok(new) => {
+                        app.forget_backup(&path);
+                        app.choose(Some(new.clone()));
+                        // A backup folder chosen on its own is listed under its new name.
+                        let dir = if app.scanned == path {
+                            new
+                        } else {
+                            app.scanned.clone()
+                        };
+                        app.scan(&dir);
+                    }
+                    Err(e) => app.show_ask(Ask::Rename(path, name, Some(e))),
+                }
+            },
+        );
+    }
+
     /// The dialog about the chosen backup: delete, rename or copy into another.
     pub(crate) fn ask_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
-        let busy = self.ask_busy;
-        let Some(ask) = &mut self.ask else { return };
+        let busy = self.ask_busy || self.renaming;
+        let Some(ask) = &mut self.ask else {
+            if std::mem::take(&mut self.typed_secret) {
+                forget_typing(ctx);
+            }
+            return;
+        };
+        self.typed_secret |= holds_secret(ask);
         let label_of = |path: &Path| backup_label(&self.backups, path);
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let answer = match ask {
@@ -1075,9 +1123,10 @@ impl App {
                 )
             }
             Ask::Rename(_, name, err) => {
+                let mut entered = false;
                 confirm(ctx, "Rename backup", "Rename", "Cancel", true, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    r.request_focus();
+                    entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
@@ -1085,6 +1134,7 @@ impl App {
                         "The next backup of this phone starts a new folder with its usual name.",
                     ));
                 })
+                .or(entered.then_some(true))
             }
             Ask::Unlock(path, password, err, _, recovery, can_recover) => {
                 let (name, _) = label_of(path);
@@ -1095,6 +1145,7 @@ impl App {
                     format!("Password for {name}")
                 };
                 let can_recover = *can_recover;
+                let mut entered = false;
                 confirm(ctx, &title, "Unlock", "Cancel", ready, |ui| {
                     ui.label(if *recovery {
                         "Type the recovery key you kept when the password was set."
@@ -1104,7 +1155,8 @@ impl App {
                     let edit = egui::TextEdit::singleline(&mut **password)
                         .password(!*recovery)
                         .desired_width(f32::INFINITY);
-                    ui.add_enabled(!busy, edit).request_focus();
+                    let r = ui.add_enabled(!busy, edit);
+                    entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
@@ -1124,6 +1176,7 @@ impl App {
                     }
                     ui.label(muted("It stays unlocked until you close Phone Backup."));
                 })
+                .or((entered && ready).then_some(true))
             }
             Ask::Password(path, step) => {
                 let (name, _) = label_of(path);
@@ -1136,39 +1189,11 @@ impl App {
             }
             Ask::Archive(path, pw, again, err, must) => {
                 let (name, _) = label_of(path);
-                let must = *must;
-                let ready = !must || (!pw.is_empty() && !again.is_empty());
-                confirm(
-                    ctx,
-                    &format!("Save {name} as one file"),
-                    "Choose where…",
-                    "Cancel",
-                    ready,
-                    |ui| {
-                        ui.label(if must {
-                        "This backup has a password, so the archive gets one too. It can be the same password or another."
-                    } else {
-                        "A password is optional. Without one, anyone with the file can open it."
-                    });
-                        for (label, text) in
-                            [("Password", &mut *pw), ("Type it again", &mut *again)]
-                        {
-                            ui.label(label);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut **text)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        }
-                        if let Some(e) = err {
-                            ui.label(RichText::new(e.as_str()).color(t.error));
-                        }
-                        ui.label(muted("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup."));
-                    },
-                )
+                archive_dialog(ctx, t, &name, (pw, again), err.as_deref(), *must)
             }
-            Ask::OpenArchive(_, pw, err) => {
+            Ask::OpenArchive(_, pw) => {
                 let ready = !pw.is_empty();
+                let mut entered = false;
                 confirm(
                     ctx,
                     "Password for this archive",
@@ -1179,13 +1204,12 @@ impl App {
                         let edit = egui::TextEdit::singleline(&mut **pw)
                             .password(true)
                             .desired_width(f32::INFINITY);
-                        ui.add(edit).request_focus();
-                        if let Some(e) = err {
-                            ui.label(RichText::new(e.as_str()).color(t.error));
-                        }
+                        let r = ui.add(edit);
+                        entered = typed_in(ui, &r);
                         ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
                     },
                 )
+                .or((entered && ready).then_some(true))
             }
             Ask::History(path, runs, pick) => {
                 let (name, _) = label_of(path);
@@ -1234,13 +1258,19 @@ impl App {
                 )
             }
             Ask::SpaceUnknown(_, said, transfer) => {
-                let (title, go, what) = match transfer {
-                    true => (
+                let space = said.iter().any(|l| l.starts_with(restore::SPACE_UNKNOWN));
+                let (title, go, what) = match (transfer, space) {
+                    (_, false) => (
+                        "Restore from a backup that was changed?",
+                        "Restore anyway",
+                        "restore",
+                    ),
+                    (true, true) => (
                         "Transfer without knowing the free space?",
                         "Transfer anyway",
                         "transfer",
                     ),
-                    false => (
+                    (false, true) => (
                         "Restore without knowing the free space?",
                         "Restore anyway",
                         "restore",
@@ -1250,10 +1280,12 @@ impl App {
                     for line in said.iter() {
                         ui.add(egui::Label::new(line.as_str()).wrap());
                     }
-                    ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
-                    ui.label(muted(
-                        "The phone shows its free space in Settings, under Storage.",
-                    ));
+                    if space {
+                        ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
+                        ui.label(muted(
+                            "The phone shows its free space in Settings, under Storage.",
+                        ));
+                    }
                 })
             }
             Ask::TakeOver(plan, transfer, _) => {
@@ -1318,24 +1350,11 @@ impl App {
                         };
                         self.show_ask(Ask::Archive(path, pw, again, Some(why.into()), must));
                     } else {
-                        self.save_zip(path, Some(pw.to_string()));
+                        self.save_zip(path, Some(pw));
                     }
                 }
-                Some(Ask::OpenArchive(zip, pw, _)) => self.open_zip(zip, Some(pw.to_string())),
-                Some(Ask::Rename(path, name, _)) => match library::rename_backup(&path, &name) {
-                    Ok(new) => {
-                        self.forget_backup(&path);
-                        self.choose(Some(new.clone()));
-                        // A backup folder chosen on its own is listed under its new name.
-                        let dir = if self.scanned == path {
-                            new
-                        } else {
-                            self.scanned.clone()
-                        };
-                        self.scan(&dir);
-                    }
-                    Err(e) => self.show_ask(Ask::Rename(path, name, Some(e))),
-                },
+                Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
+                Some(Ask::Rename(path, name, _)) => self.rename(path, name),
                 None => {}
             },
             None => {}
@@ -1446,7 +1465,7 @@ impl App {
                             Ok(key) => {
                                 app.protect(path.clone(), false);
                                 app.show_ask(match key {
-                                    Ok(key) => Ask::Recovery(path, key.into(), false),
+                                    Ok(key) => Ask::Recovery(path, key, false),
                                     Err(e) => no_recovery_key(&e),
                                 });
                             }
@@ -1502,31 +1521,40 @@ impl App {
                 };
                 self.show_ask(Ask::Password(path, step));
             }
-            PwStep::Finish => {
-                let remove = password::lock_of(&path)
-                    .is_ok_and(|l| l.is_some_and(|l| l.pending == Some(password::Pending::Remove)));
-                self.protect(path, remove);
+            // Both read or write the backup's password file: off the window's thread, with the
+            // dialog held, so no job can start before the files are changed to match.
+            PwStep::Finish if self.running() => {
+                self.job = Job::Protect;
+                self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
             }
-            PwStep::Scope(scope) => match password::set_scope(&path, scope) {
-                Ok(()) => self.protect(path, false),
-                Err(e) => {
-                    self.job = Job::Protect;
-                    self.tidy_msg = Some(Err(e));
-                }
-            },
-            PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
-            PwStep::Lock => password::forget(&path),
-            PwStep::Rekey | PwStep::NewRecovery => {
+            PwStep::Scope(_) if self.running() => {
+                self.job = Job::Protect;
+                self.tidy_msg = Some(Err(SCOPE_WAITS.into()));
+            }
+            PwStep::Finish => {
                 let root = path.clone();
-                // Until the key is made, the password dialog's buttons wait: a second click
-                // would make a second key and the first shown would stop working.
-                self.ask_busy = true;
+                self.hold_password_dialog(&path);
                 self.later(
-                    move || password::make_recovery(&root),
-                    |app, r| {
-                        app.ask_busy = false;
+                    move || {
+                        password::lock_of(&root).is_ok_and(|l| {
+                            l.is_some_and(|l| l.pending == Some(password::Pending::Remove))
+                        })
+                    },
+                    move |app, r| {
+                        app.release_password_dialog();
+                        app.protect_now(path, r.unwrap_or(false));
+                    },
+                );
+            }
+            PwStep::Scope(scope) => {
+                let root = path.clone();
+                self.hold_password_dialog(&path);
+                self.later(
+                    move || password::set_scope(&root, scope),
+                    move |app, r| {
+                        app.release_password_dialog();
                         match r.and_then(|r| r) {
-                            Ok(key) => app.offer_ask(Ask::Recovery(path, key.into(), false)),
+                            Ok(()) => app.protect_now(path, false),
                             Err(e) => {
                                 app.job = Job::Protect;
                                 app.tidy_msg = Some(Err(e));
@@ -1535,6 +1563,54 @@ impl App {
                     },
                 );
             }
+            PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
+            PwStep::Lock => password::forget(&path),
+            PwStep::Rekey | PwStep::NewRecovery => {
+                let root = path.clone();
+                // Until the key is made, the password dialog stays with its buttons waiting: a
+                // second click would make a second key and the first shown would stop working,
+                // and the window must not look free while the key is on its way.
+                self.hold_password_dialog(&path);
+                self.later(
+                    move || password::make_recovery(&root),
+                    |app, r| {
+                        app.release_password_dialog();
+                        match r.and_then(|r| r) {
+                            Ok(key) => app.offer_ask(Ask::Recovery(path, key, false)),
+                            Err(e) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err(e));
+                            }
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Keeps the password menu of `path` on screen with its buttons waiting while a change to
+    /// its password file is made off the window's thread.
+    fn hold_password_dialog(&mut self, path: &Path) {
+        self.show_ask(Ask::Password(path.to_path_buf(), PwStep::menu(path)));
+        self.ask_busy = true;
+    }
+
+    /// Closes the password menu [`Self::hold_password_dialog`] held, once the change is made.
+    fn release_password_dialog(&mut self) {
+        self.ask_busy = false;
+        if matches!(self.ask, Some(Ask::Password(..))) {
+            self.ask = None;
+        }
+    }
+
+    /// Changes the files of `folder` to match its password file, or says why it waits: a job
+    /// that started meanwhile would otherwise leave them unchanged without a word.
+    fn protect_now(&mut self, folder: PathBuf, remove: bool) {
+        if self.running() {
+            self.job = Job::Protect;
+            self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+        } else {
+            self.protect(folder, remove);
         }
     }
 
@@ -1582,8 +1658,38 @@ fn checking(ui: &mut egui::Ui, t: &Tokens, busy: bool) {
     }
 }
 
+impl App {
+    /// Shows the versions of the backup `b` to choose from, `version` ticked. Reading them
+    /// reads every run of the backup: off the window's thread, the dialog opening when done.
+    fn ask_version(&mut self, b: PathBuf, version: Option<String>) {
+        let root = b.clone();
+        self.later(
+            move || listed_runs(&root),
+            move |app, r| {
+                app.show_ask(match r {
+                    Ok(runs) => Ask::History(b, runs, version),
+                    Err(e) => Ask::Note("The versions could not be read".into(), e),
+                })
+            },
+        );
+    }
+
+    /// Asks before the backup at `path` is deleted, saying how many older versions go with
+    /// it: counting them reads its runs, off the window's thread.
+    fn ask_delete(&mut self, path: PathBuf) {
+        let root = path.clone();
+        self.later(
+            move || library::versions(&root).saturating_sub(1),
+            move |app, r| match r {
+                Ok(older) => app.show_ask(Ask::Delete(path, older)),
+                Err(e) => app.show_ask(Ask::Note("The backup could not be read".into(), e)),
+            },
+        );
+    }
+}
+
 /// The runs a backup lists as its versions: those that finished, and those stopped part way
-/// that still kept copies of files they replaced.
+/// that still kept copies of files they replaced (counted alone by `library::versions`).
 fn listed_runs(root: &Path) -> Vec<library::Run> {
     listed(library::runs(root))
 }
@@ -1654,6 +1760,65 @@ fn asks_first(step: &PwStep) -> bool {
 
 /// The password dialog: give the backup a password, or change, widen, narrow, lock or remove
 /// it. Some(true) runs the step it ends on (`password_step`).
+/// True for a dialog with a field for a password or a recovery key.
+fn holds_secret(ask: &Ask) -> bool {
+    matches!(
+        ask,
+        Ask::Unlock(..) | Ask::Password(..) | Ask::Archive(..) | Ask::OpenArchive(..)
+    )
+}
+
+/// Drops what egui keeps of every text field's typing: its undo steps hold the text itself,
+/// so a password would otherwise stay in memory after its dialog closed.
+pub(crate) fn forget_typing(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_by_type::<egui::text_edit::TextEditState>());
+}
+
+/// Asks for the password of a new archive of the backup `name`: needed when the backup has one
+/// (`must`), optional otherwise. Enter in either box answers as the button does.
+fn archive_dialog(
+    ctx: &egui::Context,
+    t: &Tokens,
+    name: &str,
+    (pw, again): (
+        &mut zeroize::Zeroizing<String>,
+        &mut zeroize::Zeroizing<String>,
+    ),
+    err: Option<&str>,
+    must: bool,
+) -> Option<bool> {
+    let ready = !must || (!pw.is_empty() && !again.is_empty());
+    let mut entered = false;
+    confirm(
+        ctx,
+        &format!("Save {name} as one file"),
+        "Choose where…",
+        "Cancel",
+        ready,
+        |ui| {
+            ui.label(if must {
+                "This backup has a password, so the archive gets one too. It can be the same password or another."
+            } else {
+                "A password is optional. Without one, anyone with the file can open it."
+            });
+            for (label, text) in [("Password", pw), ("Type it again", again)] {
+                ui.label(label);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut **text)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                entered |= typed_in(ui, &r);
+            }
+            if let Some(e) = err {
+                ui.label(RichText::new(e).color(t.error));
+            }
+            ui.label(RichText::new("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup.").color(t.muted));
+        },
+    )
+    .or((entered && ready).then_some(true))
+}
+
 fn password_dialog(
     ctx: &egui::Context,
     t: &Tokens,
@@ -1662,7 +1827,9 @@ fn password_dialog(
     busy: bool,
 ) -> Option<bool> {
     let muted = |s: &str| RichText::new(s).color(t.muted);
-    let typed = |ui: &mut egui::Ui, label: &str, text: &mut String, focus: bool| {
+    // The first field starts with the cursor in it. Enter in a field answers as the button.
+    let entered = std::cell::Cell::new(false);
+    let typed = |ui: &mut egui::Ui, label: &str, text: &mut String| {
         ui.label(label);
         let r = ui.add_enabled(
             !busy,
@@ -1670,11 +1837,11 @@ fn password_dialog(
                 .password(true)
                 .desired_width(f32::INFINITY),
         );
-        // The first field starts with the cursor in it; a click elsewhere is left alone.
-        if focus && ui.memory(|m| m.focused().is_none()) {
-            r.request_focus();
+        if typed_in(ui, &r) {
+            entered.set(true);
         }
     };
+    let enter = |ready: bool| (entered.get() && ready).then_some(true);
     let error = |ui: &mut egui::Ui, err: &Option<String>| {
         if let Some(e) = err {
             ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1691,8 +1858,8 @@ fn password_dialog(
             let ready = *sure && !pw.is_empty() && !again.is_empty() && !busy;
             let title = format!("Protect {name} with a password");
             confirm(ctx, &title, "Protect", "Cancel", ready, |ui| {
-                typed(ui, "Password", pw, true);
-                typed(ui, "Type it again", again, false);
+                typed(ui, "Password", pw);
+                typed(ui, "Type it again", again);
                 error(ui, err);
                 checking(ui, t, busy);
                 ui.add_space(6.0);
@@ -1708,6 +1875,7 @@ fn password_dialog(
                 ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
                 ui.label(muted("To open a protected file in another program, Phone Backup puts an unprotected copy of it in Windows' temporary folder until Phone Backup closes."));
             })
+            .or(enter(ready))
         }
         PwStep::Change { pw, again, err } => {
             let ready = !pw.is_empty() && !again.is_empty() && !busy;
@@ -1718,8 +1886,8 @@ fn password_dialog(
                 "Cancel",
                 ready,
                 |ui| {
-                    typed(ui, "New password", pw, true);
-                    typed(ui, "Type it again", again, false);
+                    typed(ui, "New password", pw);
+                    typed(ui, "Type it again", again);
                     error(ui, err);
                     checking(ui, t, busy);
                     ui.label(muted(
@@ -1730,6 +1898,7 @@ fn password_dialog(
                     ));
                 },
             )
+            .or(enter(ready))
         }
         PwStep::Remove => confirm(
             ctx,
@@ -1748,21 +1917,26 @@ fn password_dialog(
             all,
             pending,
             recovery,
+            finish,
         } => {
-            let (all, pending, recovery) = (*all, *pending, *recovery);
+            let (all, pending, recovery, finish) = (*all, *pending, *recovery, *finish);
             let mut next = None;
             let answer = confirm(
                 ctx,
                 &format!("Password of {name}"),
                 "Change password…",
                 "Close",
-                true,
+                !busy,
                 |ui| {
                     ui.label(if all {
                         "The password protects everything copied from the phone."
                     } else {
                         "The password protects contacts, calls, messages and calendar."
                     });
+                    if let Some(finish) = finish {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(finish).color(t.error));
+                    }
                     if let Some(p) = pending {
                         ui.add_space(4.0);
                         ui.label(
@@ -1776,13 +1950,13 @@ fn password_dialog(
                             })
                             .color(t.error),
                         );
-                        if primary(ui, t, "Finish now", true) {
+                        if primary(ui, t, "Finish now", !busy) {
                             next = Some(PwStep::Finish);
                         }
                     }
                     ui.add_space(8.0);
                     let (go, words) = scope_choice(all);
-                    if quiet(ui, t, words, pending.is_none()).clicked() {
+                    if quiet(ui, t, words, pending.is_none() && !busy).clicked() {
                         next = Some(go);
                     }
                     let (words, hint) = if recovery {
@@ -1796,21 +1970,29 @@ fn password_dialog(
                             "A key that opens the backup if the password is forgotten.",
                         )
                     };
-                    if quiet(ui, t, words, true).on_hover_text(hint).clicked() {
+                    if quiet(ui, t, words, !busy).on_hover_text(hint).clicked() {
                         next = Some(if recovery {
                             PwStep::Rekey
                         } else {
                             PwStep::NewRecovery
                         });
                     }
-                    if quiet(ui, t, "Lock now", true)
+                    if quiet(ui, t, "Lock now", !busy)
                         .on_hover_text("Asks for the password again before the backup is read.")
                         .clicked()
                     {
                         next = Some(PwStep::Lock);
                     }
-                    if quiet(ui, t, "Remove password…", true).clicked() {
+                    if quiet(ui, t, "Remove password…", !busy).clicked() {
                         next = Some(PwStep::Remove);
+                    }
+                    // A change to the password file being saved keeps this page busy.
+                    if busy {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0));
+                            ui.label(muted("Saving the change…"));
+                        });
                     }
                 },
             );
@@ -1858,79 +2040,134 @@ fn password_dialog(
     }
 }
 
-/// Shows a new recovery key once, with Copy and a printable page. It has no Cancel: True only
-/// once Done is pressed, which needs the "I have kept it" tick.
-fn recovery_dialog(
-    ctx: &egui::Context,
-    t: &Tokens,
-    name: &str,
-    key: &str,
-    kept: &mut bool,
-) -> bool {
-    let muted = |s: &str| RichText::new(s).color(t.muted);
-    // Why the printable page could not be saved, kept while this dialog is open.
-    let failed = egui::Id::unique("recovery page not saved");
-    let done = must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
-        ui.label("If the password is ever forgotten, this key opens the backup instead. It is shown only now.");
-        ui.add_space(8.0);
-        ui.label(RichText::new(key).monospace().size(18.0).color(t.ink));
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if quiet(ui, t, "Copy", true).clicked() {
-                ui.ctx().copy_text(key.to_string());
-            }
-            if quiet(ui, t, "Save printable page…", true).clicked()
-                && let Some(file) = rfd::FileDialog::new()
-                    .set_file_name(format!("Phone Backup recovery key - {name}.html"))
-                    .add_filter("Web page", &["html"])
-                    .save_file()
-            {
-                match fs::write(&file, recovery_page(name, key)) {
-                    Ok(()) => {
-                        ui.data_mut(|d| d.remove::<String>(failed));
-                        let _ = phone::explorer().arg(&file).spawn();
-                    }
-                    Err(e) => {
-                        let why = format!(
-                            "Could not save {}: {e}. Choose another folder, or use Copy instead.",
-                            file.display()
-                        );
-                        ui.data_mut(|d| d.insert_temp(failed, why));
-                    }
-                }
-            }
-        });
-        if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
-            ui.label(RichText::new(e).color(t.error));
-        }
-        ui.label(muted("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup."));
-        ui.add_space(6.0);
-        ui.checkbox(kept, "I have kept the recovery key somewhere safe.");
-    });
-    if done {
-        ctx.data_mut(|d| d.remove::<String>(failed));
-    }
-    done
-}
-
-/// A page to print with the backup's name and its recovery key.
-fn recovery_page(name: &str, key: &str) -> String {
-    let esc = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    };
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Recovery key</title>\n<style>body{{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em;color:#111}}code{{display:block;font:24px/1.4 monospace;letter-spacing:.05em;margin:1em 0;padding:.6em;border:2px solid #111;text-align:center}}</style></head>\n<body><h1>Phone Backup recovery key</h1>\n<p>Backup: <strong>{}</strong></p>\n<code>{}</code>\n<p>If the password of this backup is forgotten, choose <em>Use the recovery key</em> when Phone Backup asks for it, and type this key. Then choose a new password.</p>\n<p>Anyone with this key can open the backup. Keep this page somewhere safe, away from the computer that holds the backup, and delete the file once it is printed.</p>\n</body></html>\n",
-        esc(name),
-        esc(key)
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_kept_by_a_password_field_is_dropped() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("pw");
+        let mut pw = String::from("hunter22");
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut pw).password(true).id(id));
+        });
+        out.textures_delta.clear();
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_some());
+
+        forget_typing(&ctx);
+
+        assert!(egui::text_edit::TextEditState::load(&ctx, id).is_none());
+    }
+
+    /// Frames of a dialog: two to settle, then one in which `keys` are pressed. What the last
+    /// frame answered.
+    fn press(
+        keys: &[egui::Key],
+        mut dialog: impl FnMut(&egui::Context) -> Option<bool>,
+    ) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut answer = None;
+        for keys in [&[][..], &[], keys] {
+            let events = keys
+                .iter()
+                .flat_map(|&key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| answer = dialog(ui.ctx()));
+            out.textures_delta.clear();
+        }
+        answer
+    }
+
+    #[test]
+    fn enter_answers_the_archive_and_password_dialogs_once_they_are_filled_in() {
+        let t = tokens(false);
+        let typed = || zeroize::Zeroizing::new(String::from("hunter22"));
+        let (mut pw, mut again, mut empty) = (typed(), typed(), Default::default());
+        let filled =
+            |ctx: &egui::Context| archive_dialog(ctx, &t, "P", (&mut pw, &mut again), None, true);
+        assert_eq!(press(&[egui::Key::Enter], filled), Some(true));
+        let half =
+            |ctx: &egui::Context| archive_dialog(ctx, &t, "P", (&mut pw, &mut empty), None, true);
+        assert_eq!(press(&[egui::Key::Enter], half), None);
+
+        let mut step = PwStep::New {
+            pw: typed(),
+            again: typed(),
+            all: false,
+            sure: true,
+            err: None,
+        };
+        let new = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], new), Some(true));
+        let mut step = PwStep::Change {
+            pw: typed(),
+            again: typed(),
+            err: None,
+        };
+        let change = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], change), Some(true));
+        // Not sure yet: Enter does nothing.
+        let mut step = PwStep::New {
+            pw: typed(),
+            again: typed(),
+            all: false,
+            sure: false,
+            err: None,
+        };
+        let unsure = |ctx: &egui::Context| password_dialog(ctx, &t, "Pixel", &mut step, false);
+        assert_eq!(press(&[egui::Key::Enter], unsure), None);
+    }
+
+    /// Hands the next worker result to the window, as a frame would.
+    fn next_result(app: &mut App) {
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+    }
+
+    #[test]
+    fn the_backups_runs_are_read_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+
+        app.ask_delete(dir.path().to_path_buf());
+        assert!(app.ask.is_none(), "not read yet");
+        next_result(&mut app);
+        assert!(matches!(app.ask, Some(Ask::Delete(_, 0))));
+
+        app.ask = None;
+        app.ask_version(dir.path().to_path_buf(), None);
+        assert!(app.ask.is_none(), "not read yet");
+        next_result(&mut app);
+        assert!(matches!(&app.ask, Some(Ask::History(_, runs, None)) if runs.is_empty()));
+    }
+
+    #[test]
+    fn the_password_files_scope_is_written_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+
+        // No password here: the write fails, and says so when it comes back.
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::Data),
+        );
+        assert!(app.tidy_msg.is_none(), "not written yet");
+        next_result(&mut app);
+        assert!(matches!(app.tidy_msg, Some(Err(_))));
+    }
 
     fn app() -> App {
         App::with(
@@ -2015,7 +2252,7 @@ mod tests {
             finished,
             replaced: vec![
                 library::Replaced {
-                    path: "DCIM/a.jpg".into(),
+                    path: disk::BackupRel::fixed("DCIM/a.jpg"),
                     size: 1,
                     sum: None,
                 };
@@ -2057,6 +2294,103 @@ mod tests {
         app.password_step(dir.path().to_path_buf(), PwStep::Rekey);
 
         assert!(app.ask_busy);
+        // The dialog stays on screen while the key is made.
+        assert!(matches!(
+            app.ask,
+            Some(Ask::Password(_, PwStep::Menu { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_scope_change_holds_the_dialog_and_says_so_when_a_job_took_its_turn() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        password::set_password(dir.path(), "pw", password::Scope::Data).unwrap();
+
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::All),
+        );
+        assert!(app.ask_busy);
+        assert!(matches!(
+            app.ask,
+            Some(Ask::Password(_, PwStep::Menu { .. }))
+        ));
+        // A job started before the new scope was saved: the files are not changed now.
+        app.busy.store(true, Ordering::Relaxed);
+        next_result(&mut app);
+
+        assert!(!app.ask_busy && app.ask.is_none());
+        assert_eq!(app.tidy_msg, Some(Err(PROTECT_WAITS.into())));
+        // Asked again while the job runs, nothing is changed and the user is told.
+        app.tidy_msg = None;
+        app.password_step(dir.path().to_path_buf(), PwStep::Finish);
+        assert!(!app.ask_busy);
+        assert_eq!(app.tidy_msg, Some(Err(PROTECT_WAITS.into())));
+        app.password_step(
+            dir.path().to_path_buf(),
+            PwStep::Scope(password::Scope::Data),
+        );
+        assert!(!app.ask_busy);
+        assert_eq!(app.tidy_msg, Some(Err(SCOPE_WAITS.into())));
+        let lock = password::lock_of(dir.path()).unwrap().unwrap();
+        assert_eq!(lock.scope, password::Scope::All);
+        password::forget(dir.path());
+    }
+
+    #[test]
+    fn while_a_recovery_key_is_made_no_menu_button_can_be_pressed() {
+        let t = tokens(false);
+        // The buttons of the menu as a screen reader is told of them: label, and whether on.
+        let buttons = |busy: bool| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut step = PwStep::Menu {
+                all: false,
+                pending: Some(password::Pending::Protect),
+                recovery: true,
+                finish: None,
+            };
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    password_dialog(ui.ctx(), &t, "Pixel", &mut step, busy);
+                });
+                out.textures_delta.clear();
+                if let Some(update) = out.platform_output.accesskit_update {
+                    nodes = update.nodes;
+                }
+            }
+            nodes
+                .into_iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+                .map(|(_, n)| (n.label().unwrap_or_default().to_string(), !n.is_disabled()))
+                .collect::<Vec<_>>()
+        };
+
+        let idle = buttons(false);
+        let busy = buttons(true);
+
+        let on = |list: &[(String, bool)], name: &str| {
+            list.iter().any(|(label, on)| label == name && *on)
+        };
+        let menu = [
+            "Change password…",
+            "Finish now",
+            "Protect everything",
+            "New recovery key…",
+            "Lock now",
+            "Remove password…",
+        ];
+        for name in menu {
+            // A change stopped part way is finished before the scope can change.
+            assert!(
+                on(&idle, name) || name == "Protect everything",
+                "{name}: {idle:?}"
+            );
+            assert!(!on(&busy, name), "{name}: {busy:?}");
+        }
+        assert!(busy.iter().any(|(label, _)| label == "Protect everything"));
     }
 
     #[test]
@@ -2089,13 +2423,5 @@ mod tests {
             Some(Ask::Unlock(_, _, _, None, false, false))
         ));
         assert!(!app.running());
-    }
-
-    #[test]
-    fn recovery_page_holds_the_key_and_escapes_the_name() {
-        let page = super::recovery_page("Mum's <phone>", "ABCD-EFGH");
-        assert!(page.contains("<code>ABCD-EFGH</code>"));
-        assert!(page.contains("Mum's &lt;phone&gt;"));
-        assert!(page.starts_with("<!doctype html>\n"));
     }
 }

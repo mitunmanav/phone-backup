@@ -17,6 +17,9 @@ pub struct Found {
     pub rel: String,
     /// Size in bytes.
     pub len: u64,
+    /// Seconds since 1970 of its last change, or 0 when unknown: what the folder listing
+    /// gave, so the file is not asked again.
+    pub mtime: i64,
 }
 
 /// What [`walk`] found, and the folders it could not read, so a caller can tell an empty
@@ -77,6 +80,7 @@ pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
                         path: entry.path(),
                         rel: child,
                         len: meta.len(),
+                        mtime: seconds(&meta),
                     }),
                     Err(e) => out.errors.push((entry.path(), e)),
                 }
@@ -85,6 +89,14 @@ pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
     }
     out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
+}
+
+/// Seconds since 1970 of the last change `meta` gives, or 0 when unknown.
+fn seconds(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -106,6 +118,29 @@ mod tests {
         assert_eq!(rels(&walk), ["a/.hidden/x", "a/clip.mp4.part"]);
         assert_eq!(walk.files[1].len, 2);
         assert!(walk.errors.is_empty());
+    }
+
+    #[test]
+    fn each_file_comes_with_its_time_as_the_file_itself_gives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/x.jpg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "1").unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+
+        let walk = walk(dir.path(), |_| false);
+
+        assert_eq!(walk.files[0].mtime, 1_600_000_000);
+        assert_eq!(
+            walk.files[0].mtime,
+            super::seconds(&fs::metadata(&path).unwrap())
+        );
     }
 
     #[test]
@@ -150,5 +185,36 @@ mod tests {
         let walk = walk(dir.path(), |_| false);
         assert!(walk.files.is_empty());
         assert_eq!(walk.links.len(), 2);
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A walk of 50,000 files in 50 folders, as the start of a backup makes.
+        #[test]
+        #[ignore = "timing run"]
+        fn walk_of_50_000_files() {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..50_000 {
+                let sub = dir.path().join(format!("{:02}", i / 1000));
+                if i % 1000 == 0 {
+                    fs::create_dir_all(&sub).unwrap();
+                }
+                fs::write(sub.join(format!("IMG_{i:05}.jpg")), "x").unwrap();
+            }
+
+            let mut took: Vec<_> = (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    assert_eq!(walk(dir.path(), |_| false).files.len(), 50_000);
+                    started.elapsed()
+                })
+                .collect();
+
+            took.sort();
+            println!("walk: 50,000 files in {:?} (median of 5)", took[2]);
+        }
     }
 }

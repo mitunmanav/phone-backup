@@ -1,16 +1,18 @@
 //! Backing up a phone, and a backup folder as the other features read it: checksums and
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
-use crate::common::{FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put};
-use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup, load_sums,
-    update_sums, verify,
+use crate::common::{
+    FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put,
 };
-use phone_backup::disk::walk;
-use phone_backup::job::STOPPED;
+use phone_backup::backup::{
+    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
+    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, sha256, update_sums, verify,
+    write_sums,
+};
+use phone_backup::disk::{is_staging, walk};
+use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
-use phone_backup::phone::DISCONNECTED;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use std::fs;
@@ -166,6 +168,81 @@ fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history()
     assert_eq!(fs::read_to_string(old).unwrap(), "notes");
 }
 
+/// The lock another computer's run leaves in the backup folder `root`, taken `ago` seconds ago.
+fn locked_elsewhere(root: &Path, ago: u64) -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let lock = root.join(".phone-backup-lock.part");
+    fs::write(
+        &lock,
+        format!(
+            "Phone Backup is using this backup folder.\npid 4242\ncomputer OTHER-PC-7\nsince {}\n",
+            now - ago
+        ),
+    )
+    .unwrap();
+    lock
+}
+
+#[test]
+fn a_backup_waits_while_another_computer_backs_up_into_the_same_folder() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    let lock = locked_elsewhere(&root, 60);
+
+    let Err(err) = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet) else {
+        panic!("the backup ran beside the other computer's");
+    };
+
+    assert!(err.contains("OTHER-PC-7"), "{err}");
+    assert!(err.contains("Wait until it has finished"), "{err}");
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes");
+    assert!(lock.exists());
+}
+
+#[test]
+fn a_lock_left_a_day_ago_by_another_computer_is_taken_over() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    let lock = locked_elsewhere(&root, 2 * 24 * 60 * 60);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 1);
+    assert_eq!(text(&root, "files/Documents/notes.txt"), "notes, edited");
+    assert!(!lock.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_never_writes_through_a_linked_folder() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/Documents/b.txt", "notes");
+    let (dest, outside) = (folder(), folder());
+    let root = back_up(&phone, dest.path());
+    // Someone swaps a backup folder for a link to a folder of theirs.
+    fs::remove_dir_all(root.join("files/DCIM")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("files/DCIM")).unwrap();
+    phone.put_at("/sdcard/DCIM/a.jpg", "a new photo", TIME + 60);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert!(
+        s.errors.iter().any(|e| e.contains("link or junction")),
+        "{:?}",
+        s.errors
+    );
+    assert_eq!(text(&root, "files/Documents/b.txt"), "notes");
+}
+
 #[test]
 fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
     let phone = FakePhone::new();
@@ -182,7 +259,7 @@ fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
 
     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
 
-    assert_eq!(r.err().as_deref(), Some(DISCONNECTED));
+    assert_eq!(r.err(), Some(JobError::Disconnected.to_string()));
     assert_eq!(text(&root, "files/A/f.txt"), "second, longer");
     assert_eq!(text(&root, "files/B/f.txt"), "first");
     assert_eq!(text(&root, "files/C/f.txt"), "first");
@@ -192,6 +269,136 @@ fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(names.iter().all(|n| !n.ends_with(".part")), "{names:?}");
+}
+
+/// Backs up a phone whose every file changed since its first backup, with one new file, and cuts
+/// it with `cut` at each pull in turn. After each cut no file is half there, and the next backup
+/// finishes with every older copy kept.
+fn cut_at_every_pull(cut: fn(&FakePhone, usize), why: JobError) {
+    const OLD: [&str; 5] = [
+        "files/A/a.txt",
+        "files/A/b.txt",
+        "files/B/c.txt",
+        "files/C/d.txt",
+        "apps/com.example/base.apk",
+    ];
+    const NEW: &str = "files/D/new.txt";
+    let on_phone = |rel: &str| match rel.strip_prefix("files/") {
+        Some(rest) => format!("/sdcard/{rest}"),
+        None => "/data/app/com.example/base.apk".to_string(),
+    };
+    let pick = || Pick {
+        data: false,
+        ..Pick::default()
+    };
+    let cut_run = |n: usize| -> bool {
+        let phone = FakePhone::new();
+        phone.add_app("com.example", &[]);
+        for rel in OLD {
+            phone.put(&on_phone(rel), format!("first {rel}"));
+        }
+        let dest = folder();
+        let root = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet)
+            .unwrap()
+            .root;
+        let first = runs(&root)[0].name.clone();
+        for rel in OLD.into_iter().chain([NEW]) {
+            phone.put_at(&on_phone(rel), format!("second, longer {rel}"), TIME + 60);
+        }
+        cut(&phone, n);
+
+        let r = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet);
+
+        let was_cut = r.is_err();
+        if was_cut {
+            assert_eq!(r.err(), Some(why.to_string()), "pull {n}");
+        }
+        let read = |version: Option<&str>, rel: &str| {
+            let found = file_as_of(&root, version, rel).unwrap()?;
+            Some(fs::read_to_string(found).unwrap())
+        };
+        let mut arrived = 0;
+        for rel in OLD.into_iter().chain([NEW]) {
+            let now = read(None, rel);
+            if now == Some(format!("second, longer {rel}")) {
+                arrived += 1;
+            } else {
+                let old = (rel != NEW).then(|| format!("first {rel}"));
+                assert_eq!(now, old, "pull {n}");
+            }
+        }
+        assert_eq!(arrived == 6, !was_cut, "pull {n}: {arrived} arrived");
+        let said = verify(&root, &quiet);
+        assert!(
+            said.as_ref().is_ok_and(|s| s.starts_with("All ")),
+            "pull {n}: {said:?}"
+        );
+        let left = unfinished(&root);
+        assert!(left.is_empty(), "pull {n}: {left:?}");
+
+        phone.plug_in();
+        phone.clear_stop();
+        let s = adb_backup(&phone, "Pixel", dest.path(), pick(), &quiet).unwrap();
+
+        assert!(
+            s.errors.is_empty() && s.problems.is_empty(),
+            "pull {n}: {:?} {:?}",
+            s.errors,
+            s.problems
+        );
+        assert_eq!(s.copied, 6 - arrived, "pull {n}");
+        for rel in OLD {
+            assert_eq!(
+                read(None, rel),
+                Some(format!("second, longer {rel}")),
+                "pull {n}"
+            );
+            assert_eq!(
+                read(Some(&first), rel),
+                Some(format!("first {rel}")),
+                "pull {n}"
+            );
+        }
+        assert_eq!(
+            read(None, NEW),
+            Some(format!("second, longer {NEW}")),
+            "pull {n}"
+        );
+        assert_eq!(read(Some(&first), NEW), None, "pull {n}");
+        let said = verify(&root, &quiet);
+        assert!(
+            said.as_ref().is_ok_and(|s| s.starts_with("All ")),
+            "pull {n}: {said:?}"
+        );
+        was_cut
+    };
+
+    // A pull for each of the four folders and one for the app.
+    assert_eq!((0..).find(|&n| !cut_run(n)), Some(5));
+}
+
+/// The unfinished copies anywhere under `dir`, which walks pass over.
+fn unfinished(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if is_staging(&path.file_name().unwrap().to_string_lossy()) {
+            found.push(path);
+        } else if path.is_dir() {
+            found.extend(unfinished(&path));
+        }
+    }
+    found
+}
+
+#[test]
+fn a_backup_unplugged_at_any_pull_keeps_whole_files_and_finishes_next_time() {
+    cut_at_every_pull(FakePhone::unplug_after_pulls, JobError::Disconnected);
+}
+
+#[test]
+fn a_backup_stopped_at_any_pull_keeps_whole_files_and_finishes_next_time() {
+    cut_at_every_pull(FakePhone::stop_after_pulls, JobError::Stopped);
 }
 
 #[test]
@@ -211,7 +418,10 @@ fn a_protected_backup_seals_every_file() {
     assert_eq!(saved.len(), 4);
     assert!(saved.iter().all(|f| is_sealed(&f.path)), "{saved:?}");
     let a = root.join("files/DCIM/Camera/a.jpg.pbenc");
-    assert_eq!(read_text(&a).as_deref(), Some("photo a, edited"));
+    assert_eq!(
+        read_text(&a).as_deref().map(String::as_str),
+        Some("photo a, edited")
+    );
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
     forget(&root);
 }
@@ -226,7 +436,7 @@ fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
 
     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
 
-    assert_eq!(r.err().as_deref(), Some(STOPPED));
+    assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
     let saved: Vec<String> = walk(dest.path(), |_| false)
         .files
         .into_iter()
@@ -418,6 +628,75 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
 
+/// What a backup with "Check file contents" said while it checked.
+struct Checked {
+    ended: Result<(), String>,
+    /// The counts of the phone's hashing: (done, total).
+    on_phone: Vec<(usize, usize)>,
+    /// The counts of the copies on this computer, with the file each names.
+    here: Vec<(usize, usize, String)>,
+}
+
+/// Backs up `phone` into `dest` with "Check file contents" on. `each` sees every message first.
+fn counts_while_checking(phone: &FakePhone, dest: &Path, each: &dyn Fn(&Msg)) -> Checked {
+    let on_phone = std::cell::RefCell::new(Vec::new());
+    let here = std::cell::RefCell::new(Vec::new());
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+    let r = adb_backup(phone, "Pixel", dest, pick, &|m| {
+        each(&m);
+        if let Msg::Checking { done, total, now } = m {
+            if now.is_empty() {
+                on_phone.borrow_mut().push((done, total));
+            } else {
+                here.borrow_mut().push((done, total, now));
+            }
+        }
+    });
+    Checked {
+        ended: r.map(|_| ()),
+        on_phone: on_phone.into_inner(),
+        here: here.into_inner(),
+    }
+}
+
+#[test]
+fn checking_contents_counts_the_files_hashed_on_the_phone_and_here() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+
+    let Checked {
+        ended,
+        on_phone,
+        here,
+    } = counts_while_checking(&phone, dest.path(), &|_| {});
+
+    ended.unwrap();
+    assert_eq!(on_phone.last(), Some(&(3, 3)), "{on_phone:?}");
+    assert!(here.iter().all(|(_, total, _)| *total == 3), "{here:?}");
+    assert_eq!(here.last().map(|(done, ..)| *done), Some(3), "{here:?}");
+}
+
+#[test]
+fn stop_while_the_copies_here_are_checked_ends_the_backup() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+    let cancel = Cancel::new();
+    let _job = cancel.enter();
+
+    let checked = counts_while_checking(&phone, dest.path(), &|m| {
+        if matches!(m, Msg::Checking { now, .. } if !now.is_empty()) {
+            cancel.stop();
+        }
+    });
+
+    assert_eq!(checked.ended.unwrap_err(), JobError::Stopped.to_string());
+}
+
 #[test]
 fn checking_contents_copies_again_a_computer_copy_changed_on_the_drive() {
     let phone = phone_with_photos();
@@ -492,11 +771,84 @@ fn an_app_update_whose_one_piece_fails_keeps_the_old_set_whole_until_the_next_ba
 
     assert_eq!(broken.errors.len(), 2, "{:?}", broken.errors);
     assert_eq!(old, ("old base".into(), "old split".into()));
+    // The app's old list stayed in the backup, so the run that kept it does not call it gone.
+    let kept = &runs(&root)[1];
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
     assert_eq!(text(&root, "apps/com.x/split.apk"), "new split!");
     assert_eq!(
         text(&root, "apps/com.x/pieces.txt"),
         "base.apk\t9\nsplit.apk\t10\n"
     );
+}
+
+#[test]
+fn a_sealed_app_list_kept_after_a_failed_piece_is_not_gone() {
+    let phone = FakePhone::new();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    assert!(root.join("apps/com.x/pieces.txt.pbenc").exists());
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.break_pull("/data/app/com.x/base.apk");
+
+    adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let kept = runs(&root).pop().unwrap();
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
+    forget(&root);
+}
+
+/// What a crash just before the checksums are saved leaves: an app updated without one of its
+/// pieces, a new piece list and new contacts are in place, and Verify finds no file changed or
+/// missing, only the new ones without a checksum yet.
+#[test]
+fn a_crash_before_the_checksums_are_saved_leaves_no_old_checksum_for_a_changed_file() {
+    let phone = FakePhone::with_helper();
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let pick = Pick {
+        files: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    assert!(verify(&root, &quiet).is_ok());
+    phone.remove("/data/app/com.x/split.apk");
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+    let said = std::cell::RefCell::new(None);
+    let at_the_end = |m: Msg| {
+        if matches!(&m, Msg::Status(s) if s == "Saving checksums…") {
+            said.replace(Some(verify(&root, &quiet)));
+        }
+    };
+
+    adb_backup(&phone, "Pixel", dest.path(), pick, &at_the_end).unwrap();
+
+    let said = said.into_inner().expect("checksums saved");
+    let said = said.err().unwrap_or_default();
+    assert!(
+        !said.contains("changed") && !said.contains("missing"),
+        "{said}"
+    );
+    assert!(verify(&root, &quiet).is_ok());
 }
 
 #[test]
@@ -564,6 +916,10 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    as_root,
+    ignore = "root reads any file or folder, so none can be made unreadable"
+)]
 #[test]
 fn a_backup_with_an_unhashable_file_says_so() {
     use std::os::unix::fs::PermissionsExt;
@@ -574,10 +930,10 @@ fn a_backup_with_an_unhashable_file_says_so() {
     fs::remove_file(root.join(CHECKSUMS)).unwrap();
     let photo = root.join("files/DCIM/a.jpg");
     fs::set_permissions(&photo, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&photo).is_ok() {
-        eprintln!("this user reads any file: nothing checked");
-        return;
-    }
+    assert!(
+        fs::read(&photo).is_err(),
+        "this user reads any file, as root does, so the test cannot run"
+    );
 
     let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
 
@@ -648,6 +1004,95 @@ fn picture_messages_saved_without_some_pictures_are_partly_saved() {
     );
 }
 
+/// `phone` with picture messages: one picture with its text, then `texts` with text only.
+fn with_picture_messages(phone: FakePhone, texts: i64) -> FakePhone {
+    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
+    for i in 0..texts {
+        phone.add_picture_text(&format!("+1555{i:07}"), TIME + 1 + i, "Hello");
+    }
+    phone
+}
+
+/// The `mms.txt` a personal data backup of `phone` saves.
+fn mms_saved(phone: &FakePhone) -> String {
+    let dest = folder();
+    let s = adb_backup(phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Saved)),
+        "{:?}",
+        s.data
+    );
+    text(&s.root, "data/mms.txt")
+}
+
+#[test]
+fn picture_message_senders_of_1000_messages_take_two_phone_programs_with_the_helper() {
+    let phone = with_picture_messages(FakePhone::with_helper(), 999);
+
+    let mms = mms_saved(&phone);
+
+    assert_eq!(phone.mms_programs(), 2);
+    assert_eq!(mms.matches(", address=").count(), 1000);
+}
+
+#[test]
+fn picture_message_senders_are_saved_byte_for_byte_alike_with_or_without_the_helper() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 3);
+    let alone = with_picture_messages(FakePhone::new(), 3);
+
+    let (with, without) = (mms_saved(&helped), mms_saved(&alone));
+
+    assert_eq!(with, without);
+    assert_eq!((helped.mms_programs(), alone.mms_programs()), (2, 2 + 4));
+}
+
+#[test]
+fn without_the_helper_picture_message_senders_are_read_by_the_ids_listed() {
+    // No second listing of the ids: one that failed without a word gave no senders at all.
+    let alone = with_picture_messages(FakePhone::new(), 2);
+
+    let mms = mms_saved(&alone);
+
+    assert_eq!(mms.matches(", address=").count(), 3);
+    assert_eq!(alone.mms_programs(), 2 + 3);
+}
+
+#[test]
+fn picture_messages_whose_senders_cannot_be_read_are_not_saved_as_whole() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 2);
+    helped.hide_picture_message_from_helper(3);
+    helped.fail_picture_message_senders();
+    let dest = folder();
+
+    let s = adb_backup(&helped, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Refused)),
+        "{:?}",
+        s.data
+    );
+    assert!(!s.root.join("data/mms.txt").exists());
+}
+
+#[test]
+fn a_picture_message_hidden_from_the_helper_has_its_senders_read_on_the_phone() {
+    let helped = with_picture_messages(FakePhone::with_helper(), 3);
+    helped.hide_picture_message_from_helper(3);
+    let alone = with_picture_messages(FakePhone::new(), 3);
+
+    let (with, without) = (mms_saved(&helped), mms_saved(&alone));
+
+    assert_eq!(helped.mms_programs(), 2 + 1);
+    assert_eq!(with.matches(", address=").count(), 4);
+    // The senders read on the phone come after those the helper gave; each names its message.
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(sorted(&with), sorted(&without));
+}
+
 #[test]
 fn the_first_backup_saves_the_phones_id_on_it_and_in_its_folder_and_says_so() {
     let phone = phone_with_photos();
@@ -708,4 +1153,333 @@ fn a_phone_that_refuses_the_id_file_is_still_backed_up_and_the_user_told() {
     assert!(s.notes.contains(&NOT_ON_PHONE.to_string()), "{:?}", s.notes);
     // The folder holds no ID the phone does not hold, so a File transfer backup still finds it.
     assert!(!s.root.join(PHONE_TAG).exists());
+}
+
+/// Every line of the checksum file of `root` that `sha256sum -c` would call FAILED: a file that
+/// is not there, or whose SHA-256 is not the one the line gives.
+fn sha256sum_c_fails(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join(CHECKSUMS))
+        .unwrap()
+        .lines()
+        .filter(|l| {
+            let (sum, path) = l.split_at(64);
+            let path = path.strip_prefix("  ").unwrap();
+            sha256(&root.join(path)).ok().as_deref() != Some(sum)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a File transfer backup cut short leaves in the backup `root` once it has placed a new
+/// copy of `files/Docs/a.txt` ("second") and named the phone's `Docs/C:.txt`
+/// `files/Docs/C_x.txt`: the checksum file without a's line, written before a's folder was
+/// downloaded; the copies; and the journal of the list of renamed files, each line synced
+/// before the change it records. The list itself is written only when a run ends.
+fn cut_short_file_transfer_backup(root: &Path) {
+    let mut sums = load_sums(root).unwrap();
+    sums.retain(|path, _| path.as_str() != "files/Docs/a.txt");
+    write_sums(root, &sums).unwrap();
+    fs::write(root.join("files/Docs/a.txt"), "second").unwrap();
+    fs::write(
+        root.join("renamed.txt.journal"),
+        "+files/Docs/C_x.txt\t/sdcard/Docs/C:.txt\n",
+    )
+    .unwrap();
+    fs::write(root.join("files/Docs/C_x.txt"), "cee").unwrap();
+    // Copies made over File transfer carry the phone's time.
+    for (rel, time) in [
+        ("files/Docs/a.txt", TIME + 60),
+        ("files/Docs/C_x.txt", TIME),
+    ] {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(time as u64);
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join(rel))
+            .unwrap();
+        file.set_modified(at).unwrap();
+    }
+}
+
+#[test]
+fn a_file_transfer_backup_cut_short_keeps_checksums_sha256sum_passes_and_its_names() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Docs/a.txt", "first");
+    phone.put("/sdcard/Docs/b.txt", "bee");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+
+    cut_short_file_transfer_backup(&root);
+
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
+    let said = verify(&root, &quiet).unwrap_err();
+    assert!(
+        said.contains("no checksum") && !said.contains("changed"),
+        "{said}"
+    );
+    assert_eq!(
+        load_renamed(&root).unwrap()["files/Docs/C_x.txt"],
+        "/sdcard/Docs/C:.txt"
+    );
+
+    phone.put_at("/sdcard/Docs/a.txt", "second", TIME + 60);
+    phone.put("/sdcard/Docs/C:.txt", "cee");
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(!root.join("renamed.txt.journal").exists());
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
+    // The name the cut-short run gave is kept: the file is not copied again under another.
+    let docs: Vec<String> = fs::read_dir(root.join("files/Docs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(docs.len(), 3, "{docs:?}");
+    assert_eq!(text(&root, "files/Docs/C_x.txt"), "cee");
+    assert_eq!(
+        load_renamed(&root).unwrap()["files/Docs/C_x.txt"],
+        "/sdcard/Docs/C:.txt"
+    );
+}
+
+#[test]
+fn a_backup_cut_short_after_some_replaced_files_leaves_checksums_sha256sum_passes() {
+    let phone = FakePhone::new();
+    for dir in ["A", "B", "C", "D"] {
+        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    }
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    for dir in ["A", "B", "C", "D"] {
+        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
+    }
+    // Two folders' files arrive, then the cable is pulled.
+    phone.unplug_after_pulls(2);
+
+    let cut = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+
+    assert_eq!(cut.err(), Some(JobError::Disconnected.to_string()));
+    assert_eq!(text(&root, "files/A/f.txt"), "second");
+    assert_eq!(sha256sum_c_fails(&root), Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_of_small_files_comes_in_one_stream_and_a_big_file_alone() {
+    let phone = FakePhone::new();
+    for name in ["a", "b", "c", "d"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    let big = vec![7u8; 300 * 1024];
+    phone.put("/sdcard/DCIM/big.mp4", big.clone());
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+
+    assert_eq!(phone.streams(), 1);
+    for name in ["a", "b", "c", "d"] {
+        let saved = fs::read_to_string(root.join(format!("files/DCIM/{name}.jpg"))).unwrap();
+        assert_eq!(saved, format!("photo {name}"));
+    }
+    assert_eq!(fs::read(root.join("files/DCIM/big.mp4")).unwrap(), big);
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn a_file_changed_after_the_listing_is_left_out_of_the_stream_named_and_the_rest_saved() {
+    let phone = FakePhone::new();
+    for name in ["a", "b", "c", "d"] {
+        phone.put(&format!("/sdcard/DCIM/{name}.jpg"), format!("photo {name}"));
+    }
+    phone.change_before_stream("/sdcard/DCIM/a.jpg", "photo a, edited");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(phone.streams(), 1);
+    assert_eq!(s.errors.len(), 1, "{:?}", s.errors);
+    assert!(
+        s.errors[0].starts_with("/sdcard/DCIM/a.jpg -> "),
+        "{:?}",
+        s.errors
+    );
+    let saved = |name: &str| fs::read_to_string(s.root.join(format!("files/DCIM/{name}"))).ok();
+    assert_eq!(saved("a.jpg"), None);
+    for name in ["b", "c", "d"] {
+        assert_eq!(saved(&format!("{name}.jpg")), Some(format!("photo {name}")));
+    }
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn files_with_names_in_any_script_back_up_and_come_back_byte_for_byte() {
+    let names = [
+        "/sdcard/DCIM/Café crème.jpg",
+        "/sdcard/DCIM/日本の写真.jpg",
+        "/sdcard/DCIM/Фото 🎉.jpg",
+        "/sdcard/Documents/ελληνικά/σημειώσεις.txt",
+    ];
+    let phone = FakePhone::new();
+    for (i, name) in names.iter().enumerate() {
+        phone.put(name, format!("file {i}"));
+    }
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(
+            new.file(name).as_deref(),
+            Some(format!("file {i}").as_bytes()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn two_files_whose_names_differ_only_in_case_are_both_kept_and_one_goes_back_with_the_other_named()
+{
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/IMG.jpg", "upper");
+    phone.put("/sdcard/DCIM/img.jpg", "lower");
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    // Both are in the backup, one under another name; the phone's storage, which does not
+    // tell capitals apart, gets one and the other is named.
+    assert!(verify(&root, &quiet).unwrap().starts_with("All 2 "));
+    assert_eq!(fs::read_dir(root.join("files/DCIM")).unwrap().count(), 2);
+    assert_eq!(failed, 1, "{said}");
+    assert!(
+        said.contains("the same name apart from capital letters, and the phone cannot keep both, for example /sdcard/DCIM/img.jpg"),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/sdcard/DCIM/IMG.jpg").as_deref(),
+        Some(&b"upper"[..])
+    );
+}
+
+// File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).
+
+#[test]
+fn a_backup_in_file_transfer_mode_copies_every_file_and_checks_out() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(0, &[("DCIM/a.jpg", "photo"), ("Documents/n.txt", "notes")]);
+    let dest = folder();
+
+    let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!((s.files, s.copied), (2, 2));
+    assert_eq!(text(&s.root, "files/DCIM/a.jpg"), "photo");
+    assert_eq!(text(&s.root, "files/Documents/n.txt"), "notes");
+    let sums = load_sums(&s.root).unwrap();
+    assert!(sums.contains_key("files/DCIM/a.jpg"), "{sums:?}");
+    assert!(sums.contains_key("files/Documents/n.txt"), "{sums:?}");
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+    // The phone now holds the backup's ID, and the backup knows it.
+    assert!(phone.storage(0).join(ON_PHONE).is_file());
+    assert!(s.root.join(PHONE_TAG).is_file());
+
+    // Nothing changed on the phone, so the next run copies nothing.
+    let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+    assert_eq!((again.root, again.files, again.copied), (s.root, 2, 0));
+}
+
+#[test]
+fn stop_in_file_transfer_mode_keeps_the_checksums_of_files_it_did_not_copy() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(
+        0,
+        &[
+            ("Docs/a.txt", "one"),
+            ("Docs/b.txt", "two"),
+            ("Music/c.mp3", "song"),
+        ],
+    );
+    let dest = folder();
+    let root = mtp_backup(dest.path(), &files_only(), &quiet).unwrap().root;
+    let before = load_sums(&root).unwrap();
+    assert_eq!(before.len(), 3, "{before:?}");
+    // Both files of Docs change, so their sums leave the checksum file before their downloads.
+    phone.put(
+        0,
+        &[("Docs/a.txt", "one, longer"), ("Docs/b.txt", "two, longer")],
+    );
+    let cancel = Cancel::new();
+    let job = cancel.enter();
+
+    // Stop is pressed as Docs is listed, so the walk stops before its first download.
+    let ended = mtp_backup(dest.path(), &files_only(), &|m| {
+        if matches!(&m, Msg::Progress { now, .. } if now == "files/Docs") {
+            cancel.stop();
+        }
+    });
+
+    drop(job);
+    assert_eq!(ended.err(), Some(JobError::Stopped.to_string()));
+    assert_eq!(load_sums(&root).unwrap(), before);
+    assert_eq!(text(&root, "files/Docs/a.txt"), "one");
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn two_sd_cards_with_one_name_each_keep_their_own_files_in_file_transfer_mode() {
+    let phone = FakeMtp::new(&["Internal shared storage", "SD card", "SD card"]);
+    phone.put(0, &[("DCIM/own.jpg", "phone")]);
+    phone.put(1, &[("DCIM/x.jpg", "first card")]);
+    phone.put(2, &[("DCIM/x.jpg", "second card")]);
+    let dest = folder();
+
+    let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!((s.files, s.copied), (3, 3));
+    assert_eq!(text(&s.root, "files/DCIM/own.jpg"), "phone");
+    let mut cards: Vec<String> = fs::read_dir(&s.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("storage_"))
+        .collect();
+    cards.sort();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    let held: Vec<String> = cards
+        .iter()
+        .map(|card| text(&s.root, &format!("{card}/DCIM/x.jpg")))
+        .collect();
+    assert_eq!(held, ["first card", "second card"], "{cards:?}");
+    assert!(verify(&s.root, &quiet).unwrap().starts_with("All "));
+
+    // Each card keeps its folder from run to run, so nothing is copied again.
+    let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+    assert_eq!((again.files, again.copied), (3, 0), "{:?}", again.errors);
+}
+
+#[test]
+fn a_locked_phone_in_file_transfer_mode_is_asked_to_be_unlocked_not_backed_up_empty() {
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(0, &[("DCIM/a.jpg", "photo")]);
+    let dest = folder();
+    // A locked phone opens but lists no storage.
+    mtp_shows_no_storage(true);
+
+    let ended = mtp_backup(dest.path(), &files_only(), &quiet);
+
+    mtp_shows_no_storage(false);
+    let said = ended
+        .err()
+        .expect("a locked phone is never a backup of 0 files");
+    assert!(said.contains("Unlock the phone"), "{said}");
+    // Nothing was chosen or written for it.
+    assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
 }

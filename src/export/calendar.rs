@@ -1,10 +1,15 @@
 //! The calendar: the backup's events, and an ICS file that Google Calendar, Outlook and phones
 //! can import.
 
-use super::text::{EVENT_KEYS, rows};
+use super::text::{EVENT_KEYS, records, rows};
 use super::time::{utc_date, utc_stamp};
+use super::zone;
+use crate::phone::helper::text_rows;
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use chrono_tz::Tz;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::UNIX_EPOCH;
 
@@ -26,23 +31,38 @@ pub(crate) struct Event {
     pub duration: String,
     /// Times a repeating event was left out, as Android saves them.
     pub exdate: String,
+    /// The event's own time zone, such as "Europe/Berlin", when calendar.json gives it.
+    pub zone: String,
     /// Deleted or cancelled, a cancelled single time of a repeating event included. A moved or
     /// changed single time is not hidden: it is written as an event of its own, since the
     /// backup does not say which time of the series it replaces.
     pub hidden: bool,
 }
 
-/// The events of calendar.txt. The helper app's calendar.json, when it has one item for each
-/// row, adds what the text does not have: lengths, left-out times, and which are cancelled.
-pub(crate) fn events(text: &str, json: Option<&str>) -> Vec<Event> {
-    let rows = rows(text, &EVENT_KEYS);
-    let items = json
-        .and_then(|j| serde_json::from_str::<Vec<Value>>(j).ok())
-        .filter(|items| items.len() == rows.len());
-    match items {
-        Some(items) => items.iter().map(from_item).collect(),
-        None => rows.iter().map(|r| from_row(r)).collect(),
+/// The events of calendar.txt, each file read once. The helper app's calendar.json adds what
+/// the text does not have: lengths, left-out times, and which are cancelled. It fits when its
+/// items, written as text rows, are the very rows of calendar.txt, as the restore checks it:
+/// the text of a run that wrote a JSON is that JSON's own rows. One that is damaged or left
+/// from another backup cannot tell which events were deleted or cancelled, so then there are
+/// none: None. Without calendar.json (None or empty), the text alone.
+pub(crate) fn checked_events(text: &str, json: Option<&str>) -> Option<Vec<Event>> {
+    match json.filter(|j| !j.is_empty()) {
+        Some(json) => items(json, text).map(|items| items.iter().map(from_item).collect()),
+        None => Some(
+            rows(text, &EVENT_KEYS)
+                .iter()
+                .map(|r| from_row(r))
+                .collect(),
+        ),
     }
+}
+
+fn items(json: &str, text: &str) -> Option<Vec<Value>> {
+    serde_json::from_str::<Vec<Value>>(json)
+        .ok()
+        .filter(|items| {
+            records(&text_rows(items, &EVENT_KEYS), &EVENT_KEYS) == records(text, &EVENT_KEYS)
+        })
 }
 
 fn from_row(row: &[String]) -> Event {
@@ -78,8 +98,24 @@ fn from_item(item: &Value) -> Event {
         rrule: s("rrule"),
         duration: s("duration"),
         exdate: s("exdate"),
+        zone: s("eventTimezone"),
         hidden: set("deleted") || s("eventStatus") == "2",
     }
+}
+
+/// For the fuzz targets in fuzz/: any text read as calendar.txt, with a calendar.json after a
+/// NUL if there is one, and written as an ICS file.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_calendar(input: &str) {
+    let (text, json) = match input.split_once('\0') {
+        Some((text, json)) => (text, Some(json)),
+        None => (input, None),
+    };
+    // As the export reads it: without calendar.json when it does not fit.
+    let events = checked_events(text, json)
+        .or_else(|| checked_events(text, None))
+        .unwrap_or_default();
+    let _ = ics(&events);
 }
 
 /// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
@@ -131,22 +167,37 @@ fn end_ms(e: &Event, start: i64) -> i64 {
 /// A calendar file Google Calendar, Outlook and phones can import. Deleted and cancelled
 /// events are left out.
 pub(crate) fn ics(events: &[Event]) -> String {
-    let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
     let stamp = utc_stamp(now).unwrap_or_else(|| "19700101T000000Z".into());
     let mut uids = HashSet::new();
+    let mut body = String::new();
+    // The first year each zone's events start in, for the zone's VTIMEZONE block.
+    let mut zones: BTreeMap<&'static str, (Tz, i32)> = BTreeMap::new();
     for e in events.iter().filter(|e| !e.hidden) {
         let Ok(start) = e.start.parse::<i64>() else {
             continue;
         };
         let end = end_ms(e, start);
+        let rrule = repeat_rule(&plain(&e.rrule), e.all_day);
+        // A repeating timed event is written in its own zone, so it keeps its hour on both
+        // sides of a clock change. A single time is the same moment in UTC.
+        let zone = (!e.all_day && !rrule.is_empty())
+            .then(|| zone::named(&e.zone))
+            .flatten();
         // All-day events are stored as UTC midnights.
         let dates = if e.all_day {
             utc_date(start)
                 .zip(utc_date(end))
                 .map(|(from, to)| (format!(";VALUE=DATE:{from}"), format!(";VALUE=DATE:{to}")))
+        } else if let Some(tz) = zone {
+            zone::local_stamp(tz, start)
+                .zip(zone::local_stamp(tz, end))
+                .map(|(from, to)| {
+                    let id = tz.name();
+                    (format!(";TZID={id}:{from}"), format!(";TZID={id}:{to}"))
+                })
         } else {
             utc_stamp(start)
                 .zip(utc_stamp(end))
@@ -170,17 +221,37 @@ pub(crate) fn ics(events: &[Event]) -> String {
         if !e.about.is_empty() {
             lines.push(format!("DESCRIPTION:{}", ics_text(&e.about)));
         }
-        let rrule = plain(&e.rrule);
         if !rrule.is_empty() {
             lines.push(format!("RRULE:{rrule}"));
-            lines.extend(exdate(&e.exdate));
+            lines.extend(exdate(&e.exdate, e.all_day, zone));
         }
         lines.push("END:VEVENT".into());
         for line in lines {
+            body += &fold(&line);
+        }
+        if let Some(tz) = zone {
+            let year = start_year(start);
+            let first = zones.entry(tz.name()).or_insert((tz, year));
+            first.1 = first.1.min(year);
+        }
+    }
+    let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone Backup//EN\r\n");
+    // Each zone's clock changes from its first event's year until 20 years after today, whatever
+    // the events say: a series with no end goes on, and so must its rules, but a date far ahead
+    // would make a block of thousands of years. Calendars carry the last rule on past the block.
+    // Zone rules before 1900 are local sun times, so an older first year starts there.
+    let to = start_year(now).saturating_add(20).min(9999);
+    for (tz, from) in zones.into_values() {
+        for line in zone::vtimezone(tz, from.clamp(1900, to), to) {
             out += &fold(&line);
         }
     }
-    out + "END:VCALENDAR\r\n"
+    out + &body + "END:VCALENDAR\r\n"
+}
+
+/// The UTC year of a phone time in ms.
+fn start_year(ms: i64) -> i32 {
+    chrono::DateTime::from_timestamp_millis(ms).map_or(1970, |t| t.year())
 }
 
 /// The same event gets the same id in every export, so importing a newer export again
@@ -191,8 +262,10 @@ fn uid(e: &Event) -> String {
         h.update(part.as_bytes());
         h.update([0]);
     }
-    let hex: String = h.finalize()[..12]
+    let hex: String = h
+        .finalize()
         .iter()
+        .take(12)
         .map(|b| format!("{b:02x}"))
         .collect();
     format!("{hex}@phone-backup")
@@ -200,41 +273,135 @@ fn uid(e: &Event) -> String {
 
 /// `uid`, or `uid` with "-2", "-3"... when another event in this file already has it.
 fn unique(seen: &mut HashSet<String>, uid: String) -> String {
-    let mut n = 1;
+    let mut n: usize = 1;
     let mut candidate = uid.clone();
     while !seen.insert(candidate.clone()) {
-        n += 1;
+        n = n.saturating_add(1);
         candidate = format!("{n}-{uid}");
     }
     candidate
 }
 
-/// Android's left-out times ("20260105T090000Z,…", or "Europe/Berlin;20260105T090000,…") as an
-/// EXDATE line. Text that is not such a list is left out.
-fn exdate(text: &str) -> Option<String> {
-    let (zone, dates) = match text.split_once(';') {
-        Some((zone, dates)) => (Some(zone), dates),
+/// Android's left-out times ("20260105T090000Z,…", "Europe/Berlin;20260105T090000,…" or
+/// "20260105,…") as the EXDATE line of an event: dates for an all-day event; for a timed one
+/// local times in `zone`, the zone its start is written in, or UTC times without one. Each
+/// time must be a whole date or date and time, all of one kind, and a local time needs a zone
+/// this app knows. Anything else is left out, as an EXDATE a calendar misreads would hide or
+/// keep the wrong meetings.
+fn exdate(text: &str, all_day: bool, zone: Option<Tz>) -> Option<String> {
+    let (given, list) = match text.split_once(';') {
+        Some((name, list)) => (Some(name), list),
         None => (None, text),
     };
-    let dates: Vec<&str> = dates.split(',').filter(|d| !d.is_empty()).collect();
-    let date_ok = |d: &&str| {
-        d.bytes()
-            .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z')
+    // The zone local times in the list are in; UTC itself counts.
+    let given = match given {
+        None => None,
+        Some("UTC" | "Etc/UTC") => Some(chrono_tz::UTC),
+        Some(name) => Some(zone::named(name)?),
     };
-    let zone_ok = zone.is_none_or(|z| {
-        !z.is_empty()
-            && z.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b))
-    });
-    if dates.is_empty() || !dates.iter().all(date_ok) || !zone_ok {
+    let times: Vec<Left> = list
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(left_out)
+        .collect::<Option<_>>()?;
+    let first = times.first()?;
+    if !times
+        .iter()
+        .all(|t| std::mem::discriminant(t) == std::mem::discriminant(first))
+    {
         return None;
     }
-    let list = dates.join(",");
+    if all_day {
+        let dates: Vec<String> = times
+            .iter()
+            .map(|t| zone::stamp(t.date().and_time(chrono::NaiveTime::MIN))[..8].to_string())
+            .collect();
+        return Some(format!("EXDATE;VALUE=DATE:{}", dates.join(",")));
+    }
+    let moments: Vec<i64> = times
+        .iter()
+        .map(|t| match *t {
+            Left::Utc(at) => Some(at.and_utc().timestamp_millis()),
+            Left::Local(at) => zone::local_ms(given?, at),
+            Left::Date(_) => None,
+        })
+        .collect::<Option<_>>()?;
     Some(match zone {
-        _ if dates.iter().all(|d| d.len() == 8) => format!("EXDATE;VALUE=DATE:{list}"),
-        Some(zone) => format!("EXDATE;TZID={zone}:{list}"),
-        None => format!("EXDATE:{list}"),
+        Some(tz) => {
+            let local: Vec<String> = moments
+                .iter()
+                .map(|&ms| zone::local_stamp(tz, ms))
+                .collect::<Option<_>>()?;
+            format!("EXDATE;TZID={}:{}", tz.name(), local.join(","))
+        }
+        None => {
+            let utc: Vec<String> = moments
+                .iter()
+                .map(|&ms| utc_stamp(ms))
+                .collect::<Option<_>>()?;
+            format!("EXDATE:{}", utc.join(","))
+        }
     })
+}
+
+/// One left-out time as Android saves it.
+enum Left {
+    /// "20260105": a whole day.
+    Date(NaiveDate),
+    /// "20260105T090000Z".
+    Utc(NaiveDateTime),
+    /// "20260105T090000", in the zone named before the list.
+    Local(NaiveDateTime),
+}
+
+impl Left {
+    fn date(&self) -> NaiveDate {
+        match self {
+            Left::Date(d) => *d,
+            Left::Utc(t) | Left::Local(t) => t.date(),
+        }
+    }
+}
+
+fn left_out(token: &str) -> Option<Left> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let date = |s: &str| {
+        (s.len() == 8 && digits(s))
+            .then(|| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+            .flatten()
+    };
+    let time = |s: &str| -> Option<NaiveDateTime> {
+        let (d, t) = s.split_once('T')?;
+        (t.len() == 6 && digits(t))
+            .then(|| {
+                date(d)?
+                    .and_time(chrono::NaiveTime::parse_from_str(t, "%H%M%S").ok()?)
+                    .into()
+            })
+            .flatten()
+    };
+    match token.len() {
+        8 => date(token).map(Left::Date),
+        15 => time(token).map(Left::Local),
+        16 => time(token.strip_suffix('Z')?).map(Left::Utc),
+        _ => None,
+    }
+}
+
+/// The repeat rule as an ICS writes it. An all-day event starts on a date, so its UNTIL must be
+/// a date too: Android saves it with a time ("UNTIL=20260301T000000Z"), which strict calendars
+/// refuse and others read as the wrong last day.
+fn repeat_rule(rule: &str, all_day: bool) -> String {
+    if !all_day {
+        return rule.to_string();
+    }
+    rule.split(';')
+        .map(|part| match part.strip_prefix("UNTIL=") {
+            Some(until) if until.len() > 8 && until.is_char_boundary(8) => &part[..14],
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Text without line breaks or other control characters, which would start a new line.
@@ -263,14 +430,14 @@ pub(crate) fn ics_text(s: &str) -> String {
 /// ICS lines longer than 75 bytes continue on the next line after a space, never mid-letter.
 pub(crate) fn fold(line: &str) -> String {
     let mut out = String::new();
-    let mut len = 0;
+    let mut len: usize = 0;
     for c in line.chars() {
-        if len + c.len_utf8() > 75 {
+        if len.saturating_add(c.len_utf8()) > 75 {
             out += "\r\n ";
             len = 1;
         }
         out.push(c);
-        len += c.len_utf8();
+        len = len.saturating_add(c.len_utf8());
     }
     out + "\r\n"
 }
@@ -278,6 +445,34 @@ pub(crate) fn fold(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The events, from the text alone when calendar.json does not fit.
+    fn events(text: &str, json: Option<&str>) -> Vec<Event> {
+        checked_events(text, json)
+            .or_else(|| checked_events(text, None))
+            .unwrap_or_default()
+    }
+
+    fn json_fits(text: &str, json: &str) -> bool {
+        checked_events(text, Some(json)).is_some()
+    }
+
+    #[test]
+    fn a_calendar_json_that_does_not_fit_gives_no_events() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        let fits = r#"[{"title":"Now","dtstart":"5","allDay":"0","eventStatus":"2"}]"#;
+        assert_eq!(checked_events(text, Some("[]")), None);
+        assert_eq!(checked_events(text, Some("[{")), None);
+        let from_json = checked_events(text, Some(fits)).unwrap();
+        assert!(from_json[0].hidden);
+        for no_json in [None, Some("")] {
+            let from_text = checked_events(text, no_json).unwrap();
+            assert_eq!(
+                (from_text[0].title.as_str(), from_text[0].hidden),
+                ("Now", false)
+            );
+        }
+    }
 
     fn event(start: &str) -> Event {
         Event {
@@ -344,13 +539,28 @@ mod tests {
             {"title":"Old","dtstart":"9","deleted":"1"},
             {"title":"Called off","dtstart":"9","eventStatus":"2"}
         ]"#;
-        let text = (0..5)
-            .map(|i| format!("Row: {i} title=x, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n"))
-            .collect::<String>();
+        // The text the backup wrote from that JSON.
+        let text = text_rows(
+            &serde_json::from_str::<Vec<Value>>(json).unwrap(),
+            &EVENT_KEYS,
+        );
         let ics = ics(&events(&text, Some(json)));
         assert_eq!(ics.matches("BEGIN:VEVENT").count(), 2, "{ics}");
         assert!(ics.contains("SUMMARY:Gym\r\n"));
         assert!(ics.contains("SUMMARY:Gym moved\r\n"));
+    }
+
+    #[test]
+    fn only_a_calendar_json_with_an_item_for_each_row_fits() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        assert!(json_fits(
+            text,
+            r#"[{"title":"Now","dtstart":"5","allDay":"0"}]"#
+        ));
+        assert!(!json_fits(text, r#"[{"title":"Now","dtstart":"5"}"#));
+        assert!(!json_fits(text, "[]"));
+        assert!(!json_fits(text, "not json"));
+        assert!(json_fits("", "[]"));
     }
 
     #[test]
@@ -363,6 +573,34 @@ mod tests {
     }
 
     #[test]
+    fn an_all_day_repeat_rule_ends_on_a_date() {
+        let e = Event {
+            all_day: true,
+            rrule: "FREQ=WEEKLY;UNTIL=20260301T000000Z;BYDAY=TH".into(),
+            ..event("1767225600000")
+        };
+        assert!(
+            ics(&[e]).contains("\r\nRRULE:FREQ=WEEKLY;UNTIL=20260301;BYDAY=TH\r\n"),
+            "an all-day event's UNTIL has no time"
+        );
+        // A timed event keeps its time.
+        let timed = Event {
+            rrule: "FREQ=WEEKLY;UNTIL=20260301T000000Z".into(),
+            ..event("1767225600000")
+        };
+        assert!(ics(&[timed]).contains("\r\nRRULE:FREQ=WEEKLY;UNTIL=20260301T000000Z\r\n"));
+    }
+
+    #[test]
+    fn a_calendar_json_with_as_many_rows_but_other_events_is_not_used() {
+        let text = "Row: 0 title=Now, dtstart=5, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL";
+        let other = r#"[{"title":"Stale","dtstart":"1","allDay":"0","deleted":"1"}]"#;
+        assert_eq!(checked_events(text, Some(other)), None);
+        let found = events(text, Some(other));
+        assert_eq!((found[0].title.as_str(), found[0].hidden), ("Now", false));
+    }
+
+    #[test]
     fn writes_left_out_times_of_a_repeating_event() {
         let e = Event {
             rrule: "FREQ=WEEKLY".into(),
@@ -370,16 +608,128 @@ mod tests {
             ..event("1767225600000")
         };
         assert!(ics(&[e]).contains("\r\nEXDATE:20260108T000000Z,20260115T000000Z\r\n"));
+    }
+
+    #[test]
+    fn left_out_times_are_written_in_the_form_of_the_event_start() {
+        let berlin = zone::named("Europe/Berlin");
+        // A timed event written in UTC takes every left-out time in UTC.
         assert_eq!(
-            exdate("Asia/Kolkata;20260108T053000").as_deref(),
-            Some("EXDATE;TZID=Asia/Kolkata:20260108T053000")
+            exdate("Asia/Kolkata;20260108T053000", false, None).as_deref(),
+            Some("EXDATE:20260108T000000Z")
         );
         assert_eq!(
-            exdate("20260108,20260115").as_deref(),
+            exdate("UTC;20260108T000000", false, None).as_deref(),
+            Some("EXDATE:20260108T000000Z")
+        );
+        // A timed event written in its own zone takes them in that zone.
+        assert_eq!(
+            exdate("20260108T080000Z,20260708T070000Z", false, berlin).as_deref(),
+            Some("EXDATE;TZID=Europe/Berlin:20260108T090000,20260708T090000")
+        );
+        // An all-day event takes plain dates.
+        assert_eq!(
+            exdate("20260108,20260115", true, None).as_deref(),
             Some("EXDATE;VALUE=DATE:20260108,20260115")
         );
-        assert_eq!(exdate("20260108\r\nX-EVIL:1"), None);
-        assert_eq!(exdate("bad zone;20260108"), None);
+        assert_eq!(
+            exdate("20260108T000000Z", true, None).as_deref(),
+            Some("EXDATE;VALUE=DATE:20260108")
+        );
+    }
+
+    #[test]
+    fn left_out_times_a_calendar_would_misread_are_left_out() {
+        // A bare date cannot say which time of a timed event was left out.
+        assert_eq!(exdate("20260108,20260115", false, None), None);
+        // A local time needs a zone this app knows.
+        assert_eq!(exdate("20260108T090000", false, None), None);
+        assert_eq!(exdate("bad zone;20260108T090000", false, None), None);
+        assert_eq!(exdate("Mars/Olympus;20260108T090000", false, None), None);
+        // Times of different kinds, or not whole, are not guessed at.
+        assert_eq!(exdate("20260108,20260115T000000Z", true, None), None);
+        assert_eq!(exdate("20260108T000000Z,2026011", false, None), None);
+        assert_eq!(exdate("2026010T000000Z", false, None), None);
+        assert_eq!(exdate("20261308T000000Z", false, None), None);
+        assert_eq!(exdate("20260108T250000Z", false, None), None);
+        assert_eq!(exdate("+0260108T000000Z", false, None), None);
+        assert_eq!(exdate("", false, None), None);
+        assert_eq!(exdate("20260108\r\nX-EVIL:1", true, None), None);
+    }
+
+    #[test]
+    fn a_weekly_meeting_keeps_its_local_hour_across_a_clock_change() {
+        // Every Thursday at 09:00 in Berlin, from 1 January 2026 (08:00 UTC, winter time).
+        let e = Event {
+            rrule: "FREQ=WEEKLY".into(),
+            end: "1767258000000".into(),
+            zone: "Europe/Berlin".into(),
+            exdate: "20260702T070000Z".into(),
+            ..event("1767254400000")
+        };
+        let ics = ics(&[e]);
+        assert!(ics.contains(
+            "DTSTART;TZID=Europe/Berlin:20260101T090000\r\nDTEND;TZID=Europe/Berlin:20260101T100000\r\n"
+        ));
+        // The summer meeting left out is 09:00 local too, not 08:00.
+        assert!(ics.contains("\r\nEXDATE;TZID=Europe/Berlin:20260702T090000\r\n"));
+        assert!(ics.contains("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n"));
+        assert!(ics.contains(
+            "BEGIN:DAYLIGHT\r\nDTSTART:20260329T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\n"
+        ));
+        assert!(ics.find("END:VTIMEZONE") < ics.find("BEGIN:VEVENT"));
+    }
+
+    #[test]
+    fn every_zone_named_in_the_file_is_described_once() {
+        let weekly = |zone: &str, start: &str| Event {
+            rrule: "FREQ=WEEKLY".into(),
+            zone: zone.into(),
+            ..event(start)
+        };
+        let ics = ics(&[
+            weekly("Europe/Berlin", "1767254400000"),
+            weekly("America/New_York", "1767254400000"),
+            weekly("Europe/Berlin", "1735718400000"),
+            // A single meeting and a zone this app does not know stay in UTC.
+            Event {
+                zone: "Asia/Tokyo".into(),
+                ..event("1767254400000")
+            },
+            weekly("Not/AZone", "1767254400000"),
+        ]);
+        let named: std::collections::BTreeSet<&str> = ics
+            .match_indices("TZID=")
+            .map(|(at, _)| {
+                let rest = &ics[at + 5..];
+                &rest[..rest.find(':').unwrap()]
+            })
+            .collect();
+        assert_eq!(
+            named.into_iter().collect::<Vec<_>>(),
+            ["America/New_York", "Europe/Berlin"]
+        );
+        for zone in ["America/New_York", "Europe/Berlin"] {
+            assert_eq!(ics.matches(&format!("TZID:{zone}\r\n")).count(), 1);
+        }
+        assert!(!ics.contains("Asia/Tokyo"));
+        // The Berlin rules reach back to the earlier series, which starts in 2025.
+        assert!(ics.contains("DTSTART:20250330T020000"));
+    }
+
+    #[test]
+    fn a_far_future_event_adds_no_clock_changes_past_20_years_from_today() {
+        let weekly = |start: &str| Event {
+            rrule: "FREQ=WEEKLY".into(),
+            zone: "Europe/Berlin".into(),
+            ..event(start)
+        };
+        let zone_block = |ics: String| ics[..ics.find("BEGIN:VEVENT").unwrap()].to_string();
+        // A weekly meeting from 2026, then with another that starts on 1 January 9000.
+        let near = zone_block(ics(&[weekly("1767254400000")]));
+        let both = zone_block(ics(&[weekly("1767254400000"), weekly("221845392000000")]));
+        assert!(near.contains("TZID:Europe/Berlin\r\n"));
+        assert_eq!(both, near);
     }
 
     #[test]

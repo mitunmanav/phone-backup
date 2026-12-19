@@ -1,19 +1,21 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, RESTORE_REPORT, load_renamed,
-    load_sum_file, load_sums, rel, sha256, sums_lost, unhashed, update_sums,
+    CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED,
+    RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
+    load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
-use crate::disk::{Found, recycle, safe_name, same_file, walk, write_whole};
-use crate::job::{LOCKED, Msg, stopped};
-use crate::library::history::{HISTORY, runs};
+use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
+use crate::job::{JobError, Msg, stopped};
+use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
-use crate::password::{LOCK, LOCK_COPY, Scope, lock_of, locked};
+use crate::password::{LOCK, LOCK_COPY, SIGNED_LISTS, Scope, finished_lock_of, locked};
 use crate::store::{
-    copy_plain, is_scratch_folder, is_sealed, plain_path, plain_sha256, plain_size, seal_in, stored,
+    StoredFile, copy_hashed, is_scratch_folder, own_listed_sum, plain_path, plain_size,
+    same_contents, seal_in, stored,
 };
 use crate::words::{count, files, were};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,14 +35,28 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     if !is_ours(path) {
         return Err(NOT_OURS.into());
     }
+    if path.file_name().is_some_and(|n| n == name) {
+        return Ok(path.to_path_buf());
+    }
     let new = path.with_file_name(name);
-    if new.exists() {
+    // On Windows a name that differs only in capitals finds the backup itself.
+    let itself = same_folder(&new, path);
+    if new.exists() && !itself {
         return Err("A folder with that name is already there.".into());
     }
-    fs::rename(path, &new).map_err(|e| {
+    // Never while another run uses the backup: it would go on writing under the old name.
+    let mut only_run = crate::disk::lock_backup(path)?;
+    // A folder rename is all or nothing.
+    crate::disk::rename_patiently(path, &new).map_err(|e| {
         format!("Windows could not rename it: {e}. Close any window showing files from it and try again.")
     })?;
+    only_run.moved_to(&new);
     Ok(new)
+}
+
+/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
@@ -53,6 +69,8 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     if !is_ours(path) {
         return Err(NOT_OURS.into());
     }
+    // A key unlocked for it would otherwise stay in memory until the app closes.
+    crate::password::forget(path);
     recycle(path)?;
     if path.exists() {
         return Err(format!(
@@ -64,14 +82,18 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
-const OWN_FILES: [&str; 9] = [
+const OWN_FILES: [&str; 13] = [
     REPORT,
     RESTORE_REPORT,
     RENAMED,
+    CARD_NAMES,
     CHECKSUMS,
     DAMAGED_SUMS,
+    RENAMED_JOURNAL,
+    CARD_NAMES_JOURNAL,
     LOCK,
     LOCK_COPY,
+    SIGNED_LISTS,
     PHONE_ID,
     PHONE_TAG,
 ];
@@ -79,13 +101,13 @@ const OWN_FILES: [&str; 9] = [
 /// One of the two backups being merged, with the sums it lists.
 struct Side<'a> {
     root: &'a Path,
-    sums: BTreeMap<String, String>,
+    sums: BTreeMap<BackupRel, String>,
 }
 
 impl Side<'_> {
     /// The listed SHA-256 of the file stored at `at`.
     fn sum(&self, at: &Path) -> Option<&String> {
-        self.sums.get(&rel(self.root, at))
+        self.sums.get(rel(self.root, at).as_str())
     }
 }
 
@@ -108,25 +130,25 @@ fn same_content(from: &Side, src: &Path, into: &Side, there: &Path) -> Same {
         (Some(a), Some(b)) if a != b => return Same::No,
         _ => {}
     }
-    let both_plain = !is_sealed(src) && !is_sealed(there);
-    match (from.sum(src), into.sum(there)) {
-        (Some(a), Some(b)) if a == b => {
-            // Only the target is read: if it matches its sum it is right, whatever `src` holds.
-            return match sha256(there) {
-                Ok(now) if now == *b => Same::Yes,
-                _ => Same::TargetDamaged,
-            };
-        }
-        // Sealed copies of one file differ byte for byte, so only plain sums can tell apart.
-        (Some(_), Some(_)) if both_plain => return Same::No,
-        _ => {}
+    let (a, b) = (from.sum(src), into.sum(there));
+    if let (Some(a), Some(b)) = (a, b)
+        && a == b
+    {
+        // Only the target is read: if it matches its sum it is right, whatever `src` holds.
+        return match sha256(there) {
+            Ok(now) if now == *b => Same::Yes,
+            _ => Same::TargetDamaged,
+        };
     }
-    let same = if both_plain {
-        same_file(src, there)
-    } else {
-        matches!((plain_sha256(src), plain_sha256(there)), (Ok(a), Ok(b)) if a == b)
-    };
-    if same { Same::Yes } else { Same::No }
+    // Sums of the files' own bytes that differ tell them apart without reading them.
+    let own = |p, sum: Option<&String>| own_listed_sum(p, sum.map(String::as_str)).is_some();
+    if own(src, a) && own(there, b) {
+        return Same::No;
+    }
+    match same_contents(&StoredFile::at(src), &StoredFile::at(there)) {
+        true => Same::Yes,
+        false => Same::No,
+    }
 }
 
 /// `apps/<package>` for a path inside the backup that is in an app's folder.
@@ -158,7 +180,13 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
     }
     let mut differ = BTreeSet::new();
     for (app, theirs) in by_app {
-        let ours = walk(&into.root.join(app), |_| false).files;
+        // A folder name no backup can hold is not compared: it counts as differing, so nothing
+        // of it is written over.
+        let Some(app_rel) = BackupRel::new(app) else {
+            differ.insert(app.to_string());
+            continue;
+        };
+        let ours = walk(&into.root.at(&app_rel), |_| false).files;
         if ours.is_empty() {
             continue;
         }
@@ -166,7 +194,11 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
             == plain_rels(ours.iter().map(|f| f.rel.as_str()), 0);
         let same = same_names
             && theirs.iter().all(|f| {
-                let target = into.root.join(plain_path(Path::new(&f.rel)));
+                let plain = plain_path(Path::new(&f.rel));
+                let Some(rel) = BackupRel::new(&plain.to_string_lossy().replace('\\', "/")) else {
+                    return false;
+                };
+                let target = into.root.at(&rel);
                 stored(&target)
                     .is_some_and(|there| same_content(from, &f.path, into, &there) == Same::Yes)
             });
@@ -186,8 +218,17 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     if saved(from).is_none() || saved(into).is_none() {
         return Err("Both folders must be phone backups.".into());
     }
-    if from == into {
+    // The same folder can be named in two ways (capitals, a link, `..`), so compare where they are.
+    let (a, b) = (fs::canonicalize(from), fs::canonicalize(into));
+    let (a, b) = match (&a, &b) {
+        (Ok(a), Ok(b)) => (a.as_path(), b.as_path()),
+        _ => (from, into),
+    };
+    if a == b {
         return Err("Choose two different backups.".into());
+    }
+    if a.starts_with(b) || b.starts_with(a) {
+        return Err("One backup is inside the other. Choose two backups side by side.".into());
     }
     if let Some(b) = [from, into].into_iter().find(|b| !is_ours(b)) {
         return Err(format!(
@@ -198,11 +239,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     for b in [from, into] {
         if locked(b) {
             report(Msg::Locked(b.to_path_buf()));
-            return Err(LOCKED.into());
+            return Err(JobError::Locked.into());
         }
     }
-    // Protected files must stay protected: the target's password has to cover them too.
-    let scope = |b: &Path| lock_of(b).map(|l| l.map(|l| l.scope));
+    // Protected files must stay protected: the target's password has to cover them too. A
+    // backup half way through a password change holds some files in each form.
+    let scope = |b: &Path| finished_lock_of(b).map(|l| l.map(|l| l.scope));
     let (from_scope, into_scope) = (scope(from)?, scope(into)?);
     let covered = matches!(
         (from_scope, into_scope),
@@ -239,32 +281,46 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         load_renamed(from).map_err(read)?,
         load_renamed(into).map_err(read)?,
     );
+    let cards = |b: &Path| load_names_counted(b, CARD_NAMES).map(|(m, _)| m);
+    let (from_cards, card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
-    let mut kept_names = Vec::new();
+    let mut kept_names = HashSet::new();
     let mut targets = Vec::new();
+    // The sum of each copy, made while it was written, so no copy is read again for it.
+    let mut made = HashMap::new();
     // Copied files get sums, and their real phone names, whichever way the merge ends. Files
     // that kept their name keep their real phone name too; " (2)" copies restore as named.
-    let end = |targets: &[PathBuf], kept_names: &[String]| {
-        let mut map = map.clone();
-        for (local, remote) in &from_names {
-            if kept_names.contains(local) {
-                map.entry(local.clone()).or_insert_with(|| remote.clone());
-            }
-        }
-        let names = write_whole(
-            &into.join(RENAMED),
-            map.iter()
-                .map(|(l, r)| format!("{l}\t{r}\n"))
-                .collect::<String>()
-                .as_bytes(),
-        );
-        (names, update_sums(into, &[], targets, report))
-    };
+    let end =
+        |targets: &[PathBuf], kept_names: &HashSet<String>, made: &HashMap<PathBuf, String>| {
+            let carried = |into_map: &BTreeMap<BackupRel, String>,
+                           from_map: &BTreeMap<BackupRel, String>| {
+                let mut map = into_map.clone();
+                for (local, remote) in from_map {
+                    if kept_names.contains(local.as_str()) {
+                        map.entry(local.clone()).or_insert_with(|| remote.clone());
+                    }
+                }
+                map
+            };
+            let names = write_whole(
+                &into.at(&BackupRel::fixed(RENAMED)),
+                carried(&map, &from_names)
+                    .iter()
+                    .map(|(l, r)| format!("{l}\t{r}\n"))
+                    .collect::<String>()
+                    .as_bytes(),
+            )
+            .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
+            (
+                names,
+                update_sums_with(into, &[], targets, made.clone(), report),
+            )
+        };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = end(&targets, &kept_names);
+            let _ = end(&targets, &kept_names, &made);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -282,7 +338,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if app_folder(&plain_rel).is_some_and(|app| kept_apps.contains(app)) {
             continue;
         }
-        let first = into.join(&plain_rel);
+        let Some(rel) = BackupRel::new(&plain_rel) else {
+            let _ = end(&targets, &kept_names, &made);
+            return Err(format!(
+                "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
+                files(copied + renamed_n)
+            ));
+        };
+        let first = into.at(&rel);
         let mut target = first.clone();
         let mut k = 1;
         let free = loop {
@@ -308,22 +371,25 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = end(&targets, &kept_names);
+            let _ = end(&targets, &kept_names, &made);
             return Err(format!("Cannot write in {}: {e}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
         let copy =
-            seal_in(into, &target).and_then(|seal| copy_plain(&f.path, &target, seal.as_ref()));
+            seal_in(into, &target).and_then(|seal| copy_hashed(&f.path, &target, seal.as_ref()));
         match copy {
-            Ok(at) => targets.push(at),
+            Ok(c) => {
+                made.insert(c.at.clone(), c.sum);
+                targets.push(c.at);
+            }
             Err(e) => {
-                let _ = end(&targets, &kept_names);
+                let _ = end(&targets, &kept_names, &made);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
         }
         if k == 1 {
             copied += 1;
-            kept_names.push(plain_rel);
+            kept_names.insert(plain_rel);
         } else {
             renamed_n += 1;
             if plain_rel.starts_with("data/") {
@@ -331,14 +397,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    let (names, sums) = end(&targets, &kept_names);
+    let (names, sums) = end(&targets, &kept_names, &made);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),
         files(same),
         were(same)
     );
-    let older = runs(from).len();
+    let older = run_records(from).len();
     if older > 0 {
         msg += &format!(
             " Its {} older {} stay in {}, since they belong to that backup.",
@@ -411,7 +477,10 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::update_sums;
     use crate::disk::folder_size;
+    #[cfg(windows)]
+    use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
 
@@ -453,6 +522,7 @@ mod tests {
                 ("files/DCIM/new.jpg", "new"),
                 (REPORT, "a's report"),
                 (CHECKSUMS, "a's sums"),
+                (SIGNED_LISTS, "a's signatures"),
             ],
         );
         put(
@@ -477,6 +547,7 @@ mod tests {
         );
         // A's sums are not copied as a file; B's list gains the copied files.
         assert!(!b.join("checksums (2).sha256").exists());
+        assert!(!b.join(SIGNED_LISTS).exists() && !b.join("checksums (2).sig").exists());
         let sums = read(CHECKSUMS);
         assert!(
             sums.contains("new.jpg") && sums.contains("clash (2).jpg"),
@@ -488,6 +559,39 @@ mod tests {
         );
         assert!(again.starts_with("Copied 0 files. 3 files were"), "{again}");
         assert!(merge_backups(&a, root.path(), &|_| {}).is_err());
+    }
+
+    #[test]
+    fn a_stopped_merge_keeps_the_sums_of_the_files_it_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/a.jpg", "one"), ("files/b.jpg", "two")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+
+        // Stop is pressed while the first file is copied.
+        let said = merge_backups(&a, &b, &|m| {
+            if matches!(m, Msg::Progress { done: 0, .. }) {
+                cancel.stop();
+            }
+        });
+
+        assert!(said.unwrap_err().starts_with("You stopped copying. 1 file"));
+        let copied: Vec<String> = ["files/a.jpg", "files/b.jpg"]
+            .into_iter()
+            .filter(|p| b.join(p).exists())
+            .map(String::from)
+            .collect();
+        let sums = load_sums(&b).unwrap();
+        assert_eq!(
+            sums.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
+            copied
+        );
+        assert_eq!(
+            sums[copied[0].as_str()],
+            sha256(&b.join(&copied[0])).unwrap()
+        );
     }
 
     #[test]
@@ -539,6 +643,37 @@ mod tests {
                 .map(String::as_str),
             Some("/sdcard/DCIM/a:b.jpg")
         );
+    }
+
+    #[test]
+    fn a_merge_carries_the_sd_card_names_of_the_files_it_copied() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/a.txt", "phone file"),
+                ("storage_SD/_CON.txt", "card file"),
+                (CARD_NAMES, "storage_SD/_CON.txt\tstorage_SD/CON.txt\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/b.txt", "phone file"),
+                ("storage_SD/_AUX.txt", "its own"),
+                (CARD_NAMES, "storage_SD/_AUX.txt\tstorage_SD/AUX.txt\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join(CARD_NAMES)).unwrap(),
+            "storage_SD/_AUX.txt\tstorage_SD/AUX.txt\nstorage_SD/_CON.txt\tstorage_SD/CON.txt\n"
+        );
+        // The list describes its own backup, so it is never copied over as a file.
+        assert!(!b.join("card-names (2).txt").exists());
     }
 
     #[test]
@@ -685,8 +820,8 @@ mod tests {
         let msg = merge_backups(&a, &b, &|_| {}).unwrap();
         assert!(msg.starts_with("Copied 2 files. 1 file was"), "{msg}");
         // Sealed again with B's key, and kept apart from B's own sms.txt.
-        assert_eq!(read_file(&b.join("data/sms (2).txt")).unwrap(), b"from a");
-        assert_eq!(read_file(&b.join("data/sms.txt")).unwrap(), b"from b");
+        assert_eq!(*read_file(&b.join("data/sms (2).txt")).unwrap(), b"from a");
+        assert_eq!(*read_file(&b.join("data/sms.txt")).unwrap(), b"from b");
         assert!(b.join("data/sms (2).txt.pbenc").exists());
         assert_eq!(fs::read(b.join("files/x.jpg")).unwrap(), b"photo");
         // B's password file is its own.
@@ -699,7 +834,7 @@ mod tests {
         assert!(b.join("data/calls.txt.pbenc").exists());
         assert!(!b.join("data/calls.txt").exists());
         assert_eq!(
-            read_file(&b.join("data/calls.txt")).unwrap(),
+            *read_file(&b.join("data/calls.txt")).unwrap(),
             b"plain calls"
         );
 
@@ -710,9 +845,53 @@ mod tests {
             asked.set(asked.get() | matches!(m, Msg::Locked(_)))
         })
         .unwrap_err();
-        assert_eq!(err, LOCKED);
+        assert_eq!(err, JobError::Locked.to_string());
         assert!(asked.get());
         forget(&b);
+    }
+
+    #[test]
+    fn a_backup_whose_password_change_is_unfinished_is_not_merged() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("data/sms.txt", "from a"), ("files/a.jpg", "a")]);
+        put(&b, &[("data/calls.txt", "from b"), ("files/b.jpg", "b")]);
+        // A password set and its files not yet sealed: Lock was stopped before it finished.
+        set_password(&b, "b", Scope::Data).unwrap();
+
+        for (from, into) in [(&a, &b), (&b, &a)] {
+            let err = merge_backups(from, into, &|_| {}).unwrap_err();
+
+            assert!(err.contains("was not finished"), "{err}");
+        }
+        assert!(!b.join("files/a.jpg").exists());
+        assert!(!a.join("files/b.jpg").exists());
+        forget(&b);
+    }
+
+    #[test]
+    fn merge_refuses_one_backup_named_two_ways_or_one_inside_the_other() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        let inner = a.join("old").join("Pixel 8_B");
+        put(&a, &[("files/x.jpg", "x")]);
+        put(&inner, &[("files/y.jpg", "y")]);
+        // Windows does not tell capitals apart; elsewhere a link to the folder above does it.
+        #[cfg(windows)]
+        let again = root.path().join("PIXEL 8_a");
+        #[cfg(unix)]
+        let again = {
+            let link = root.path().join("same");
+            std::os::unix::fs::symlink(root.path(), &link).unwrap();
+            link.join("Pixel 8_A")
+        };
+
+        let same = merge_backups(&a, &again, &|_| {});
+        let nested = merge_backups(&inner, &a, &|_| {});
+
+        assert_eq!(same.unwrap_err(), "Choose two different backups.");
+        assert!(nested.unwrap_err().contains("inside the other"));
+        assert!(inner.join("files/y.jpg").exists());
     }
 
     #[test]
@@ -730,6 +909,34 @@ mod tests {
         assert_eq!(moved, root.path().join("Mum's old phone"));
         assert_eq!(folder_size(&moved), 5);
         assert!(!a.exists() && b.exists());
+    }
+
+    #[test]
+    fn two_folders_that_cannot_be_looked_at_are_not_known_to_be_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("gone a"), root.path().join("gone b"));
+        assert!(!same_folder(&a, &b));
+        fs::create_dir(&a).unwrap();
+        assert!(same_folder(&a, &a));
+        assert!(!same_folder(&a, &b));
+    }
+
+    #[test]
+    fn a_backup_can_be_renamed_to_its_own_name_in_other_capitals() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("pixel 8");
+        put(&a, &[("files/x.jpg", "12345")]);
+
+        assert_eq!(rename_backup(&a, "pixel 8").unwrap(), a);
+        let moved = rename_backup(&a, "Pixel 8").unwrap();
+
+        assert_eq!(moved, root.path().join("Pixel 8"));
+        let names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Pixel 8"]);
+        assert_eq!(folder_size(&moved), 5);
     }
 
     #[test]
@@ -754,5 +961,50 @@ mod tests {
 
         assert!(deleted.is_ok(), "{deleted:?}");
         assert!(!a.exists() && b.exists());
+    }
+
+    /// Windows' Recycle Bin takes paths of at most 260 characters. A backup with a longer path
+    /// inside goes whole or stays whole, never half moved.
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_with_a_long_path_inside_is_deleted_whole_or_left_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        let deep = format!("files/{}/{}/x.jpg", "d".repeat(120), "e".repeat(120));
+        put(
+            &a,
+            &[
+                ("files/a.jpg", "a"),
+                (deep.as_str(), "x"),
+                ("files/z.jpg", "z"),
+            ],
+        );
+        assert!(a.join(&deep).as_os_str().len() > 260);
+
+        let deleted = delete_backup(&a);
+
+        match deleted {
+            Ok(_) => assert!(!a.exists()),
+            Err(e) => {
+                assert!(a.join("files/a.jpg").exists(), "{e}");
+                assert!(a.join(&deep).exists(), "{e}");
+                assert!(a.join("files/z.jpg").exists(), "{e}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_backup_does_not_keep_its_key_in_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("Pixel 8_A");
+        put(&a, &[("files/x.jpg", "x")]);
+        set_password(&a, "a", Scope::Data).unwrap();
+        let lock = lock_of(&a).unwrap().unwrap();
+        assert!(crate::password::key_of(&lock).is_some());
+
+        delete_backup(&a).unwrap();
+
+        assert!(crate::password::key_of(&lock).is_none());
     }
 }

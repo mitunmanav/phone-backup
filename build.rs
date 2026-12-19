@@ -1,29 +1,64 @@
 //! Puts the helper APK where src/phone/helper.rs embeds it from. Without a built APK (no Android
 //! tools on this computer) the file is empty: the app still builds, only the helper is missing,
-//! and cargo says so. With PB_REQUIRE_HELPER set, as the release and CI builds set it, a missing
-//! APK fails the build instead, so no published copy ever ships without its helper.
+//! and cargo says so. With PB_REQUIRE_HELPER set (to anything but 0), as the release and CI builds
+//! set it, a missing, empty or broken APK fails the build instead, so no published copy ever
+//! ships without its helper.
 //! Also gives the exe its icon, the one Explorer and shortcuts show.
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::disallowed_methods,
+    reason = "a build script stops the build on any problem, and writes only into cargo's own output folder"
+)]
 
 use std::path::Path;
+
+#[path = "build/apk.rs"]
+mod apk;
 
 fn main() {
     // Not the APK itself: cargo counts a missing watched file as changed and would rebuild every time.
     println!("cargo::rerun-if-changed=companion");
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build/apk.rs");
     println!("cargo::rerun-if-env-changed=PB_REQUIRE_HELPER");
     let out = std::env::var("OUT_DIR").unwrap();
     let embedded = Path::new(&out).join("helper.apk");
     let apk = "companion/build/outputs/apk/release/companion-release.apk";
-    if std::fs::copy(apk, &embedded).is_err() {
-        if std::env::var_os("PB_REQUIRE_HELPER").is_some() {
+    // "0" or nothing means not required, as a reader of PB_REQUIRE_HELPER=0 would expect.
+    let required = std::env::var("PB_REQUIRE_HELPER").is_ok_and(|v| !v.is_empty() && v != "0");
+    let problem = match std::fs::copy(apk, &embedded) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("is missing".to_string()),
+        Err(e) => Some(format!("cannot be copied: {e}")),
+        // An APK is a zip: one that is empty or cut short would fail only on the phone.
+        Ok(_) => match std::fs::read(&embedded) {
+            Ok(bytes) if apk::whole_apk(&bytes) => None,
+            Ok(_) => Some("is not a whole APK".to_string()),
+            Err(e) => Some(format!("cannot be read: {e}")),
+        },
+    };
+    if let Some(problem) = problem {
+        if required {
             panic!(
-                "{apk} is missing, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
+                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
             );
         }
         println!(
-            "cargo::warning=Built WITHOUT the phone helper: contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
+            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
         );
         std::fs::write(&embedded, b"").unwrap();
+    }
+    // A test that makes a file unreadable cannot run as root, who reads any file: there it is
+    // skipped with that reason (`cfg_attr(as_root, ignore = ...)`) rather than passing unchecked.
+    println!("cargo::rustc-check-cfg=cfg(as_root)");
+    println!("cargo::rerun-if-env-changed=USER");
+    #[cfg(unix)]
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|o| o.stdout.trim_ascii() == b"0")
+    {
+        println!("cargo::rustc-cfg=as_root");
     }
     println!("cargo::rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -31,5 +66,11 @@ fn main() {
             .set_icon("assets/icon.ico")
             .compile()
             .unwrap();
+    }
+    // The DLLs the exe needs at start load from System32 only, never from the folder it sits in
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32): a portable exe in Downloads may sit beside a planted DLL.
+    // `main` sets the same rule for DLLs loaded later.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }

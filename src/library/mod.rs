@@ -1,18 +1,35 @@
 //! Saved backups on this computer: finding, renaming, deleting, merging, history and archives.
 
+// A path inside a backup is made from a checked BackupRel, never by joining text: see
+// clippy/backup-paths, which CI runs on this module.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 mod archive;
 mod history;
+mod history_check;
 mod manage;
+mod prune;
+mod record;
+mod survey;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use archive::fuzz_zip;
 pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use history::fuzz_run;
+pub(crate) use history::sign_records;
 pub use history::{
-    AsOf, HISTORY, HistoryCheck, Recorder, Replaced, Run, as_of, file_as_of, file_in, gone_from,
-    prune, rename_in_runs, runs, verify_history,
+    AsOf, HISTORY, Recorder, Replaced, Run, as_of, changed_records, file_as_of, file_in, gone_from,
+    keeps_run, rename_in_runs, runs, versions,
 };
+pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, merge_backups, rename_backup};
+pub use prune::prune;
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
-use crate::disk::is_staging;
+use crate::disk::{self, BackupRel, BackupRoot, is_staging};
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
 use std::fs;
@@ -52,7 +69,8 @@ pub fn saved_backups(folder: &Path) -> Vec<Saved> {
 
 /// True when `path` holds a file only this app writes at the top of a backup, or a run in its
 /// history. A folder of the user's own that merely has a `files` or `apps` folder has none, so
-/// deleting, renaming and merging leave it alone.
+/// deleting, renaming and merging leave it alone. Links count for nothing: one could make a
+/// folder of the user's own look like a backup.
 pub(crate) fn is_ours(path: &Path) -> bool {
     let own = [
         REPORT,
@@ -63,12 +81,20 @@ pub(crate) fn is_ours(path: &Path) -> bool {
         PHONE_ID,
         PHONE_TAG,
     ];
-    own.iter().any(|name| path.join(name).is_file())
-        || fs::read_dir(path.join(HISTORY))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|run| run.path().join(history::RUN).is_file())
+    if !disk::is_plain_dir(path) {
+        return false;
+    }
+    own.iter()
+        .any(|name| BackupRel::new(name).is_some_and(|name| disk::is_plain_file(&path.at(&name))))
+        || (disk::is_plain_dir(&path.at(&BackupRel::fixed(HISTORY)))
+            && fs::read_dir(path.at(&BackupRel::fixed(HISTORY)))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|run| {
+                    disk::is_plain_dir(&run.path())
+                        && disk::is_plain_file(&run.path().at(&BackupRel::fixed(history::RUN)))
+                }))
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
@@ -76,10 +102,14 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     if is_staging(&path.file_name()?.to_string_lossy()) {
         return None;
     }
+    // A link to a folder is not a backup: deleting or merging "it" would reach elsewhere.
+    if !disk::is_plain_dir(path) {
+        return None;
+    }
     let dirs: Vec<String> = fs::read_dir(path)
         .ok()?
         .flatten()
-        .filter(|e| e.path().is_dir())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     let files = dirs
@@ -92,8 +122,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         return None;
     }
     // Backups made before reports existed have errors.log instead.
-    let stamp = fs::metadata(path.join(REPORT))
-        .or_else(|_| fs::metadata(path.join("errors.log")))
+    let stamp = fs::metadata(path.at(&BackupRel::fixed(REPORT)))
+        .or_else(|_| fs::metadata(path.at(&BackupRel::fixed("errors.log"))))
         .or_else(|_| fs::metadata(path))
         .and_then(|m| m.modified())
         .ok();
@@ -102,7 +132,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         path: path.to_path_buf(),
         name: model_of(
             &folder,
-            path.join(PHONE_ID).is_file() || path.join(PHONE_TAG).is_file(),
+            path.at(&BackupRel::fixed(PHONE_ID)).is_file()
+                || path.at(&BackupRel::fixed(PHONE_TAG)).is_file(),
         ),
         files,
         apps,
@@ -160,6 +191,28 @@ mod tests {
 
         assert!(is_ours(&ours));
         assert!(!is_ours(&theirs));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_dressed_as_a_backup_is_not_ours() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Pixel 8_A");
+        fs::create_dir_all(real.join("files")).unwrap();
+        fs::write(real.join(CHECKSUMS), "").unwrap();
+
+        // A folder that only links to a backup, and a folder whose checksum list is a link.
+        let linked = dir.path().join("Linked");
+        symlink(&real, &linked).unwrap();
+        let faked = dir.path().join("Holiday");
+        fs::create_dir_all(faked.join("files")).unwrap();
+        symlink(real.join(CHECKSUMS), faked.join(CHECKSUMS)).unwrap();
+
+        assert!(is_ours(&real));
+        assert!(!is_ours(&linked));
+        assert!(!is_ours(&faked));
+        assert!(saved(&linked).is_none());
     }
 
     #[test]

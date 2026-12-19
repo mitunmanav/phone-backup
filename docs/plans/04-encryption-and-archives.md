@@ -1,6 +1,6 @@
 # 04 Encryption and archives
 
-**Branch:** `plan/04-encryption-and-archives` · **Depends on:** 03 (layout must be settled first) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 03 (layout must be settled first) · **Size:** medium
 
 ## Why
 
@@ -8,7 +8,7 @@ Apeaksoft, Smart Switch, HiSuite, Swift Backup, Neo Backup, Seedvault, SMS Backu
 Restore and WhatsApp all offer password-protected backups. Phone Backup tells users
 "Backups are not encrypted, so keep them on a drive only you use", which is honest but
 leaves a stolen laptop or a shared family PC exposed: messages and contacts are plain
-text. PLAN.md lists this under *Comfort* with AES-256-GCM and Argon2id.
+text. The 1.0 plan listed this under *Comfort* with AES-256-GCM and Argon2id.
 
 Compression is the second half: Neo Backup (zstd), Titanium and SMS Backup & Restore
 (zip) offer it. Photos and videos are already compressed, so the value is in a **single
@@ -96,6 +96,26 @@ than `plan/04-encryption-and-archives`.
   key and the id); the nonce holds the chunk number and a last-chunk flag. A cut, reordered or
   changed file fails to open. Known-answer tests were checked against Python's `cryptography`.
   About 760 MB/s sealing and 620 MB/s opening on one core, far above what USB delivers.
+- Files sealed from 2.2 start with `PBE2` instead, and each chunk is also bound (as
+  authenticated data) to the file's place: `phone-backup place v1`, a line end, and its path in
+  the backup without `.pbenc` and without `history/<run>/`, in small letters. Two sealed files
+  swapped, or one copied to another name, no longer open; a move into history and back keeps
+  the place, so nothing is sealed again for it. A sealed file given a new name (the duplicate
+  finder's "kept" copies, a merge that renames, a copy into another backup) is opened and sealed
+  again for its new place. `PBE1` files from older versions still open anywhere, and stay as
+  they are until they are next sealed.
+- From 2.2, a backup with a password also signs the lists it checks files by: `checksums.sha256`
+  and each version's `history/<run>/run.json`. `checksums.sig` holds one `<hex>  <list>` line
+  each, HMAC-SHA256 under a key made from the data key (HKDF, `phone-backup lists key v1`) over
+  `phone-backup list v1`, a line end, the list's path, a line end and its bytes. A list is
+  signed each time it is saved while the backup is unlocked, and setting a password signs the
+  lists already there; one saved while locked loses its signature. Once unlocked, Verify and
+  Restore say when a list was changed since it was signed, and Verify also opens each sealed
+  file it checks, so one sealed for another place is named as changed. A list with no
+  signature (from an older version, or saved while locked) is taken as it is, so older backups
+  still verify and restore. The signatures are the backup's own: they are never put in an
+  archive or merged, and removing the password removes them. Taking `checksums.sig` away is not
+  caught: the password file does not name it, so older versions can still open the backup.
 - `src/backup/lock.rs`: `encryption.json` holds the settings, salt, wrapped key, scope
   (`data` or `all`), the key wrapped by the recovery key, and an `unfinished` mark. Unlocked
   keys live in memory for the session, by the backup's random id (so a rename keeps them), and
@@ -127,6 +147,9 @@ than `plan/04-encryption-and-archives`.
   with a fresh `checksums.sha256` and `phone-backup-archive.json`; a backup with a password can
   only be saved with a zip password (WinZip AES-256). A zip made from a protected backup comes
   back protected with the zip's password and the same scope, with a new recovery key.
+  The archive file is signed with a key from the zip password over the scope and the checksum
+  of every entry, so a marker copied in from another archive, or one from an older version,
+  brings the backup back with every file protected.
 - Exports stay ordinary files, and the export result says so. File names, sizes, dates, the
   checksums and the version lists stay visible; the FAQ says so.
 - Tests: round trips, wrong password, cut, changed and reordered files, conversion on, wider,

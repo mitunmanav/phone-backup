@@ -23,6 +23,11 @@ Code that more than one feature needs goes in the shared parts, never copied:
 `src/job.rs` (progress, Stop, Pause), `src/words.rs` (sizes, counts, wording) and
 `src/store.rs` (reading and writing files in a backup, sealed or plain).
 
+A feature never asks whether a backup file is sealed. It reads, compares, hashes and copies it
+through `store` (`store::StoredFile`, `store::open`, `store::same_contents` and the rest), which
+decides; only `store` can call the sealing code at all. The few places that must ask are listed,
+with their reasons, in `ASK_IF_SEALED` in `tests/it/layout.rs`.
+
 A feature is registered in three places:
 
 1. `src/lib.rs`: `pub mod <feature>;`
@@ -40,7 +45,8 @@ A feature is registered in three places:
 5. If it has a screen: add `src/app/ui/<screen>.rs`, a `mod <screen>;` line in `src/app/ui.rs`
    and a branch where `src/app/ui/shell.rs` picks the page.
 6. If a test needs a real phone: put it in `mod on_phone` and add a numbered step to
-   `docs/PHONE-CHECKLIST.md` saying what to look for.
+   `docs/PHONE-CHECKLIST.md` saying what to look for, marked ``[auto: `test_name`]`` when the
+   test checks all of it and `[manual]` when a person must.
 7. Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo medium`.
 
 ## Removing a feature

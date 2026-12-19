@@ -1,0 +1,4 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 36, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "sms": [{"address": "+15550100", "date": "1700000000000", "type": "1", "body": "private"}]}}
+{"send": {"id": "list-1", "op": "list", "kind": "sms", "token": "t0k3n"}}
+{"get": {"id": "list-1", "ok": false, "error": "bad_token"}}
+{"closed": true}

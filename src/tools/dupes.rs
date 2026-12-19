@@ -1,19 +1,18 @@
 //! Finding identical files in a backup and deleting the extra copies.
 
 use super::Dupes;
-use super::STOP;
+use crate::store::StoredFile;
 use crate::words::{files, size};
 use crate::{backup, disk, job, restore, store, words};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// Identical files in the backup's photos and files: same size first, then the same SHA-256.
 /// Also what could not be read, so was not looked at. Stops when the Tools page's Stop button is
 /// pressed.
 pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Dupes, String> {
-    duplicates_until(folder, say, &|| STOP.load(Ordering::Relaxed))
+    duplicates_until(folder, say, &job::stopped)
 }
 
 /// [`duplicates`], ending early when `stop` answers true.
@@ -30,12 +29,40 @@ fn duplicates_until(
             by_size.entry(n).or_default().push(path);
         }
     }
+    // Two names of one file (hard links) are one file, not two copies: only the first name is
+    // compared, so deleting one never deletes what the other name shows.
+    for paths in by_size.values_mut().filter(|p| p.len() > 1) {
+        paths.sort();
+        let mut seen = HashSet::new();
+        paths.retain(|p| disk::file_id(p).map_or(true, |id| seen.insert(id)));
+    }
     // Only files that share their size with another can have a twin, so only those are read.
     let same: Vec<(PathBuf, u64)> = by_size
         .into_iter()
         .filter(|(_, p)| p.len() > 1)
         .flat_map(|(n, paths)| paths.into_iter().map(move |p| (p, n)))
         .collect();
+    // Big plain files are first compared by their two ends, which is quick; only those that
+    // still have a twin are read whole.
+    let mut said = usize::MAX;
+    let ends = job::par_map(
+        &same,
+        |(path, n)| (!stop()).then(|| ends_sum(path, *n)).flatten(),
+        &mut |done| {
+            if done / 50 != said / 50 {
+                said = done;
+                say(format!(
+                    "Looking at {} of {}…",
+                    words::count(done),
+                    files(same.len())
+                ));
+            }
+        },
+    );
+    if stop() {
+        return Err("You stopped the search. Nothing was changed.".into());
+    }
+    let same = with_twin_ends(same, ends);
     let mut said = usize::MAX;
     let sums = job::par_map(
         &same,
@@ -82,14 +109,75 @@ fn duplicates_until(
     Ok((groups, (!unread.is_empty()).then(|| unread.join(" "))))
 }
 
+/// Bytes read at each end of a big file before it is read whole.
+const END_BYTES: u64 = 64 * 1024;
+
+/// SHA-256 of the first and last [`END_BYTES`] of the plain file at `path`, `n` bytes long.
+/// None for a sealed file, whose ends are not its own bytes, for a file small enough to read
+/// whole at once, and for one that cannot be read: those are all read whole.
+fn ends_sum(path: &Path, n: u64) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    if n <= END_BYTES.saturating_mul(2) {
+        return None;
+    }
+    let StoredFile::Plain(at) = store::locate(path)? else {
+        return None;
+    };
+    let mut file = fs::File::open(at).ok()?;
+    let mut buf = vec![0; usize::try_from(END_BYTES).ok()?];
+    let mut h = sha2::Sha256::new();
+    file.read_exact(&mut buf).ok()?;
+    h.update(&buf);
+    file.seek(SeekFrom::Start(n.checked_sub(END_BYTES)?)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    h.update(&buf);
+    Some(h.finalize().into())
+}
+
+/// The files of `same` (path and size) that may still have a twin once `ends` (from
+/// [`ends_sum`], in the same order) are known: a file whose ends match no other file of its
+/// size is left out. A size with a file whose ends are unknown keeps all its files, since that
+/// file is compared whole.
+fn with_twin_ends(same: Vec<(PathBuf, u64)>, ends: Vec<Option<[u8; 32]>>) -> Vec<(PathBuf, u64)> {
+    let mut unknown: HashSet<u64> = HashSet::new();
+    let mut count: HashMap<(u64, [u8; 32]), usize> = HashMap::new();
+    for ((_, n), end) in same.iter().zip(&ends) {
+        match end {
+            Some(end) => *count.entry((*n, *end)).or_default() += 1,
+            None => {
+                unknown.insert(*n);
+            }
+        }
+    }
+    same.into_iter()
+        .zip(ends)
+        .filter(|((_, n), end)| match end {
+            _ if unknown.contains(n) => true,
+            Some(end) => count.get(&(*n, *end)).is_some_and(|&c| c > 1),
+            None => true,
+        })
+        .map(|(file, _)| file)
+        .collect()
+}
+
 /// Deletes the ticked copies from the backup on this computer, and their checksums, so
 /// Verify does not call them missing. Each comes with a copy that stays; a file whose contents
 /// no longer match that copy (a backup ran since the search) is kept, and so is one outside
 /// `folder`. While a copy is checked and deleted, the copy that stays is held open so that
 /// nothing can change or delete it (on Windows), and the copy itself is first moved to a
 /// private name, so the file compared is the very file deleted.
-pub fn delete_copies(folder: &Path, paths: &[(PathBuf, u64, PathBuf)]) -> Result<String, String> {
-    delete_copies_with(folder, paths, &|_, _| {})
+/// A backup with a password that is locked is refused, whatever the password protects: the
+/// checksum list saved after cannot be signed, and would then count as changed.
+pub fn delete_copies(
+    folder: &Path,
+    paths: &[(PathBuf, u64, PathBuf)],
+) -> Result<String, job::JobError> {
+    let _only_run = crate::disk::lock_backup(folder)?;
+    if crate::password::locked(folder) {
+        return Err(job::JobError::Locked);
+    }
+    Ok(delete_copies_with(folder, paths, &|_, _| {})?)
 }
 
 /// What deleting one copy did.
@@ -101,6 +189,8 @@ enum Deleted {
     SetAside(PathBuf),
     /// Outside the backup, or the same file as the copy that stays.
     Outside,
+    /// Another name (hard link) of the copy that stays.
+    SameFile,
     Failed,
 }
 
@@ -113,16 +203,18 @@ fn delete_copies_with(
 ) -> Result<String, String> {
     let inside = fs::canonicalize(folder).ok();
     let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
+    let mut same = 0;
     let mut aside = Vec::new();
     for (path, n, keep) in paths {
         match delete_one(inside.as_deref(), path, keep, between) {
             Deleted::Gone => {
                 gone += 1;
-                bytes += n;
+                bytes = u64::saturating_add(bytes, *n);
             }
             Deleted::Differs => differ += 1,
             Deleted::SetAside(at) => aside.push(at),
             Deleted::Outside => outside += 1,
+            Deleted::SameFile => same += 1,
             Deleted::Failed => failed += 1,
         }
     }
@@ -166,6 +258,14 @@ fn delete_copies_with(
             if outside == 1 { "it is" } else { "they are" }
         );
     }
+    if same > 0 {
+        msg += &format!(
+            " {} left alone: {} another name of the copy that stays, so deleting {} would free nothing.",
+            copies(same),
+            if same == 1 { "it is" } else { "each is" },
+            if same == 1 { "it" } else { "them" }
+        );
+    }
     if let Err(e) = sums {
         msg += &format!(
             " The checksum file could not be updated ({e}), so Verify may call the deleted copies missing."
@@ -190,18 +290,27 @@ fn delete_one(
     if !real.starts_with(folder) || !twin.starts_with(folder) || real == twin {
         return Deleted::Outside;
     }
-    let Ok(_held) = hold(keep) else {
+    // A file is held and compared by what it is, so a hard link of `keep` would match itself.
+    match (disk::file_id(path), disk::file_id(keep)) {
+        (Ok(a), Ok(b)) if a == b => return Deleted::SameFile,
+        (Ok(_), Ok(_)) => {}
+        _ => return Deleted::Failed,
+    }
+    let Ok(_held) = disk::hold(keep) else {
         return Deleted::Failed;
     };
     let Ok(at) = disk::reserve(path) else {
         return Deleted::Failed;
     };
-    if fs::rename(path, &at).is_err() {
+    // Aside to a reserved name on the same drive, before it is checked and deleted.
+    if disk::rename_patiently(path, &at).is_err() {
         let _ = fs::remove_file(&at);
         return Deleted::Failed;
     }
     between(path, keep);
-    if same_contents(&at, store::is_sealed(path), keep) {
+    // The copy set aside is the same file as `path`, under a reserved name.
+    let aside = StoredFile::at(path).moved_to(at.clone());
+    if store::same_contents(&aside, &StoredFile::at(keep)) {
         if fs::remove_file(&at).is_ok() {
             return Deleted::Gone;
         }
@@ -229,11 +338,10 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
             1 => "kept by duplicate finder".to_string(),
             n => format!("kept by duplicate finder {n}"),
         };
-        let mut to = plain.with_file_name(format!("{stem} ({tag}){ext}"));
-        if store::is_sealed(path) {
-            to = crate::password::crypt::sealed_path(&to);
-        }
-        match put_back(at, &to) {
+        let to = StoredFile::at(path).named(&plain.with_file_name(format!("{stem} ({tag}){ext}")));
+        // A sealed copy is bound to its place, so under a new name it is sealed again.
+        let aside = StoredFile::at(path).moved_to(at.to_path_buf());
+        match aside.move_to(&to, put_back) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -245,42 +353,11 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
 /// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
 /// link gives the name only if it is free; a drive without hard links is checked first.
 fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
-    match fs::hard_link(at, path) {
+    match disk::link(at, path) {
         Ok(()) => fs::remove_file(at),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(_) if path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(_) => fs::rename(at, path),
-    }
-}
-
-/// Opens `keep` so that, on Windows, no other program can change, move or delete it until the
-/// returned file is closed; it can still be read.
-fn hold(keep: &Path) -> std::io::Result<fs::File> {
-    let mut open = fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ only: others may read, but not write or delete.
-        open.share_mode(1);
-    }
-    open.open(keep)
-}
-
-/// True when the backup file at `a` (sealed when `a_sealed`, whatever its name) holds the same
-/// contents as `b`. A sealed file is compared by the file inside it, since sealing the same
-/// file twice never gives the same bytes.
-fn same_contents(a: &Path, a_sealed: bool, b: &Path) -> bool {
-    if !a_sealed && !store::is_sealed(b) {
-        return disk::same_file(a, b);
-    }
-    let a = match a_sealed {
-        true => store::sealed_sha256(a),
-        false => store::plain_sha256(a),
-    };
-    match (a, store::plain_sha256(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
+        Err(_) => disk::rename_patiently(at, path),
     }
 }
 
@@ -333,6 +410,104 @@ mod tests {
             ]]
         );
         assert_eq!(groups[0][0].1, 4);
+    }
+
+    #[test]
+    fn two_names_of_one_file_are_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        disk::link(&a, &dir.path().join("files/b.jpg")).unwrap();
+
+        let (groups, _) = duplicates_until(dir.path(), &|_| {}, &|| false).unwrap();
+
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn copies_are_not_deleted_from_a_locked_backup() {
+        use crate::password::{Scope, forget, set_password};
+        // Its files are plain, so finding copies asks for no password, but deleting them
+        // saves the checksum list, which only an unlocked backup can sign.
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = put(dir.path(), "files/b.jpg", "same");
+        set_password(dir.path(), "pw", Scope::Data).unwrap();
+        forget(dir.path());
+
+        let e = delete_copies(dir.path(), &[(b.clone(), 4, a.clone())]).unwrap_err();
+
+        assert_eq!(e, job::JobError::Locked);
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn a_copy_that_is_another_name_of_the_kept_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = put(dir.path(), "files/a.jpg", "same");
+        let b = dir.path().join("files/b.jpg");
+        disk::link(&a, &b).unwrap();
+
+        let msg = delete_copies(dir.path(), &[(b.clone(), 4, a.clone())]).unwrap();
+
+        assert!(
+            msg.contains("1 copy left alone: it is another name"),
+            "{msg}"
+        );
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn big_files_of_one_size_that_differ_at_either_end_are_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = |first: u8, last: u8| {
+            let mut bytes = vec![7u8; 300_000];
+            bytes[0] = first;
+            bytes[299_999] = last;
+            bytes
+        };
+        for (name, bytes) in [
+            ("a.jpg", big(1, 1)),
+            ("b.jpg", big(2, 1)),
+            ("c.jpg", big(1, 2)),
+            ("d.jpg", big(1, 1)),
+        ] {
+            let path = dir.path().join("files").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let said = std::sync::Mutex::new(Vec::new());
+
+        let (groups, _) =
+            duplicates_until(dir.path(), &|s| said.lock().unwrap().push(s), &|| false).unwrap();
+
+        assert_eq!(groups.len(), 1);
+        let names: Vec<_> = groups[0]
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap())
+            .collect();
+        assert_eq!(names, ["a.jpg", "d.jpg"]);
+        // Only the two that match at both ends are read whole.
+        let said = said.into_inner().unwrap();
+        let whole: Vec<_> = said.iter().filter(|s| s.starts_with("Comparing")).collect();
+        assert!(!whole.is_empty(), "{said:?}");
+        assert!(whole.iter().all(|s| s.ends_with("of 2 files…")), "{said:?}");
+    }
+
+    #[test]
+    fn a_plain_file_and_a_sealed_file_of_one_size_are_still_compared_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let bytes = vec![5u8; 300_000];
+        fs::write(root.join("files/a.jpg"), &bytes).unwrap();
+        let b = store::write_file(root, &root.join("files/b.jpg"), &bytes).unwrap();
+        assert!(store::is_sealed(&b));
+
+        let (groups, _) = duplicates_until(root, &|_| {}, &|| false).unwrap();
+        password::forget(root);
+
+        assert_eq!(groups.len(), 1, "{groups:?}");
     }
 
     #[test]
@@ -480,18 +655,28 @@ mod tests {
     #[test]
     fn a_kept_name_that_is_taken_gets_a_number_and_a_sealed_one_stays_sealed() {
         let dir = tempfile::tempdir().unwrap();
-        let a = put(dir.path(), "files/a.jpg.pbenc", "x");
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let a = store::write_file(root, &root.join("files/a.jpg"), b"x").unwrap();
         put(
-            dir.path(),
+            root,
             "files/a (kept by duplicate finder).jpg.pbenc",
             "taken",
         );
+        let aside = root.join("files/.p.part");
+        crate::disk::rename_patiently(&a, &aside).unwrap();
+
+        let kept = keep_visible(&aside, &a).unwrap();
 
         assert_eq!(
-            keep_visible(&put(dir.path(), "files/.p.part", "y"), &a).unwrap(),
-            dir.path()
-                .join("files/a (kept by duplicate finder 2).jpg.pbenc")
+            kept,
+            root.join("files/a (kept by duplicate finder 2).jpg.pbenc")
         );
+        // Sealed again for its new name, so it still opens there.
+        assert_eq!(*store::read_file(&kept).unwrap(), *b"x");
+        assert!(!aside.exists());
+        password::forget(root);
     }
 
     #[test]

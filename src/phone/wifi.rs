@@ -1,15 +1,21 @@
 //! Connecting a phone over Wi-Fi, by pairing code or QR code.
 
+use crate::job::{Clock, Waited, poll_until};
 use crate::phone::adb::{NO_ADB, QUICK, adb, adb_installed, logged_for};
+use crate::phone::link::Link;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Runs `adb pair` or `adb connect` and returns what adb said. A phone that stops answering
 /// mid-pairing gives up after half a minute, so the window is never stuck waiting.
 pub fn wifi(args: &[&str]) -> Result<String, String> {
+    // Checked before adb runs, so the answer is the same whether adb is there or not.
+    let Some(op) = args.first() else {
+        return Err("Say whether to pair or to connect.".into());
+    };
     match logged_for(adb().args(args), Duration::from_secs(30)) {
         Ok(o) => wifi_result(
-            args[0],
+            op,
             &format!(
                 "{}{}",
                 String::from_utf8_lossy(&o.stdout),
@@ -82,21 +88,22 @@ pub fn qr_pair(name: &str, password: &str, id: usize) -> Option<Result<String, S
     }
     // Only the wait for the scan can be stopped; once paired, the connect is seen through.
     let find = |service: &str, secs: u64, stoppable: bool, want: &dyn Fn(&str, &str) -> bool| {
-        let end = std::time::Instant::now() + Duration::from_secs(secs);
-        while std::time::Instant::now() < end
-            && (!stoppable || QR_WAIT.load(Ordering::Relaxed) == id)
-        {
-            // One adb call that fails or hangs is tried again on the next round, not taken as
-            // "no phone".
-            if let Ok(out) = logged_for(adb().args(["mdns", "services"]), QUICK)
-                && let Some(addr) =
-                    find_service(&String::from_utf8_lossy(&out.stdout), service, want)
-            {
-                return Some(addr);
-            }
-            std::thread::sleep(Duration::from_secs(1));
+        let waited = poll_until(
+            Clock::Real,
+            Duration::from_secs(secs),
+            Duration::from_secs(1),
+            || stoppable && QR_WAIT.load(Ordering::Relaxed) != id,
+            || {
+                // One adb call that fails or hangs is tried again on the next round, not taken
+                // as "no phone".
+                let list = Link::local().mdns_services()?;
+                find_service(&list, service, want)
+            },
+        );
+        match waited {
+            Waited::Done(addr) => Some(addr),
+            Waited::Cancelled | Waited::TimedOut => None,
         }
-        None
     };
     let Some(pair) = find("_adb-tls-pairing", 120, true, &|n, _| n == name) else {
         return (QR_WAIT.load(Ordering::Relaxed) == id).then(|| Err("No phone scanned the code in 2 minutes. Check that both are on the same Wi-Fi, then show a new code or pair with a code below.".into()));
@@ -160,6 +167,11 @@ mod tests {
         assert_eq!(start_error(false, &e), NO_ADB);
         let blocked = start_error(true, &e);
         assert!(blocked.contains("could not be started"), "{blocked}");
+    }
+
+    #[test]
+    fn asking_adb_for_nothing_is_an_error_not_a_crash() {
+        assert!(wifi(&[]).is_err());
     }
 
     #[test]

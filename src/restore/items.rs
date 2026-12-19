@@ -1,14 +1,25 @@
 //! The contacts, calls, events and messages a backup holds, in the shape the helper adds them,
 //! and which of them a phone already has. Nothing here talks to a phone.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use crate::backup::{SavedFile, saved_attachments};
-use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, rows};
+use crate::disk::{BackupRel, BackupRoot};
+use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
 use crate::store::{plain_path, read_text, stored};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The text keys of each data file, as the backup's `.txt` holds them.
@@ -33,11 +44,16 @@ pub(super) fn data_path(root: &Path, version: Option<&AsOf>, name: &str) -> Opti
     file_in(root, version, &format!("data/{name}"))
 }
 
-/// The saved items of one helper kind as of run `version`, in the shape the helper adds them.
-/// Empty when the backup does not hold that kind; None when it does but its copy could not be
-/// read (a damaged or still locked sealed copy).
-pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Option<Vec<Value>> {
-    let read = |name: &str| -> Option<Option<String>> {
+/// The saved items of one helper kind as of run `version`, in the shape the helper adds them,
+/// and whether the helper's full copy (JSON) was there but not used, so only the plain text's
+/// fields come back. Empty when the backup does not hold that kind; None when it does but its
+/// copy could not be read (a damaged or still locked sealed copy).
+pub(super) fn saved_items(
+    root: &Path,
+    version: Option<&AsOf>,
+    kind: &str,
+) -> Option<(Vec<Value>, bool)> {
+    let read = |name: &str| -> Option<Option<zeroize::Zeroizing<String>>> {
         match data_path(root, version, name) {
             None => Some(None),
             Some(at) => read_text(&at).map(Some),
@@ -47,15 +63,19 @@ pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Op
     // The helper's JSON holds every field; backups from before it, or from phones that refused
     // it, only have the text. A JSON left by an earlier backup is stale once the text differs:
     // the text of a run that wrote a JSON is that JSON's own rows.
-    let items = |keys: &[&str]| -> Vec<Value> {
-        let text_rows_now = rows(&text, keys);
+    let mut json_unused = false;
+    let mut items = |keys: &[&str]| -> Vec<Value> {
+        let text_rows_now = records(&text, keys);
         let json_name = data_file(kind).replace(".txt", ".json");
-        if let Some(Some(json)) = read(&json_name)
-            && let Ok(items) = serde_json::from_str::<Vec<Value>>(&json)
-            && rows(&text_rows(&items, keys), keys) == text_rows_now
+        let json = read(&json_name);
+        if let Some(Some(json)) = &json
+            && let Ok(items) = serde_json::from_str::<Vec<Value>>(json)
+            && records(&text_rows(&items, keys), keys) == text_rows_now
         {
             return items;
         }
+        // Unreadable, damaged or stale: the user hears that details may be missing.
+        json_unused = json != Some(None);
         text_rows_now
             .into_iter()
             .map(|row| {
@@ -64,60 +84,32 @@ pub(super) fn saved_items(root: &Path, version: Option<&AsOf>, kind: &str) -> Op
             })
             .collect()
     };
-    Some(match kind {
+    let items = match kind {
         "contacts" => contacts(&items(&CONTACT_KEYS)),
         "calllog" => items(&CALL_KEYS),
         "calendar" => live_events(items(&EVENT_KEYS)),
         "sms" => items(&SMS_KEYS),
         "mms" => mms_items(&attachments(root, version), &text),
         _ => Vec::new(),
-    })
+    };
+    Some((items, json_unused))
 }
 
 /// True when the saved text of data file `name` has rows. Reads only the start of the file; a
 /// sealed copy whose backup is still locked counts, since its password opens it.
 pub(super) fn has_rows(root: &Path, name: &str) -> bool {
-    let Some(at) = stored(&root.join("data").join(name)) else {
+    let Some(at) = BackupRel::new(name)
+        .and_then(|name| stored(&root.at(&BackupRel::fixed("data").child(&name))))
+    else {
         return false;
     };
-    if crate::store::is_sealed(&at) {
-        return match crate::store::root_of(&at) {
-            Some(r) if crate::password::locked(&r) => true,
-            _ => starts_with_rows_sealed(&at),
-        };
+    if crate::store::first_locked([at.as_path()]).is_some() {
+        return true;
     }
     let mut start = [0u8; 4];
-    fs::File::open(&at)
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut start))
+    crate::store::open(&at)
+        .and_then(|mut r| std::io::Read::read_exact(&mut r, &mut start))
         .is_ok_and(|()| &start == b"Row:")
-}
-
-/// The start of a sealed text file, opened with its unlocked backup's key, is "Row:". Only
-/// the first chunk is opened: a writer that refuses more bytes ends the decrypting.
-fn starts_with_rows_sealed(at: &Path) -> bool {
-    struct First(Vec<u8>);
-    impl std::io::Write for First {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            let room = 4 - self.0.len();
-            self.0.extend_from_slice(&b[..room.min(b.len())]);
-            if self.0.len() == 4 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let Some(key) = crate::store::root_of(at).and_then(|r| crate::password::key(&r)) else {
-        return false;
-    };
-    let Ok(file) = fs::File::open(at) else {
-        return false;
-    };
-    let mut first = First(Vec::new());
-    let _ = crate::password::crypt::decrypt(&key, &mut std::io::BufReader::new(file), &mut first);
-    first.0 == b"Row:"
 }
 
 /// The attachments saved in data/mms as of run `version`, by part id (see `saved_attachments`).
@@ -230,11 +222,11 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
         return Vec::new();
     };
     // Each message's parts and people at once, not a scan of every row per message.
-    let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut parts_of: HashMap<&str, Vec<&[String; 5]>> = HashMap::new();
     for p in &parts {
         parts_of.entry(p[1].as_str()).or_default().push(p);
     }
-    let mut people_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut people_of: HashMap<&str, Vec<&[String; 3]>> = HashMap::new();
     for a in &addresses {
         people_of.entry(a[0].as_str()).or_default().push(a);
     }
@@ -247,7 +239,7 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                 .filter(|a| !a[1].is_empty())
                 .map(|a| json!({"address": a[1], "type": a[2].trim()}))
                 .collect();
-            let (mut media, mut kept_media) = (0, 0);
+            let (mut media, mut kept_media) = (0usize, 0usize);
             let mut unsaved = Vec::new();
             let parts: Vec<Value> = parts_of
                 .get(m[0].as_str())
@@ -257,7 +249,7 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                 .filter_map(|p| {
                     let mut part = json!({"ct": p[2], "cl": p[3], "text": p[4]});
                     if !["text/plain", "application/smil"].contains(&p[2].as_str()) {
-                        media += 1;
+                        media = media.saturating_add(1);
                         let name = saved
                             .get(&p[0])
                             .filter(|a| a.fits(&p[0], &p[1], &m[1], &p[3]))
@@ -266,18 +258,18 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
                             unsaved.push(json!({"ct": p[2], "cl": p[3]}));
                             return None;
                         };
-                        part["file"] = name.to_string_lossy().into_owned().into();
-                        kept_media += 1;
+                        put(&mut part, "file", name.to_string_lossy().into_owned().into());
+                        kept_media = kept_media.saturating_add(1);
                     }
                     Some(part)
                 })
                 .collect();
             let mut item = json!({"date": m[1], "msg_box": m[2], "sub": m[3], "addresses": addresses, "parts": parts});
             if media > 0 && kept_media == 0 {
-                item["lost"] = true.into();
+                put(&mut item, "lost", true.into());
             }
             if !unsaved.is_empty() {
-                item["unsaved"] = unsaved.into();
+                put(&mut item, "unsaved", unsaved.into());
             }
             item
         })
@@ -316,8 +308,7 @@ fn event_length(item: &Value) -> Option<String> {
     let ms = str_of(item, "dtend")
         .parse::<i64>()
         .ok()
-        .filter(|end| *end >= start)
-        .map(|end| end - start)
+        .and_then(|end| end.checked_sub(start).filter(|ms| *ms >= 0))
         .or_else(|| duration_ms(str_of(item, "duration")))?;
     Some(if str_of(item, "allDay") == "1" {
         format!("{}d", (ms / 86_400_000).max(1))
@@ -347,9 +338,16 @@ pub(super) fn unsendable(kind: &str, item: &Value) -> Value {
     if kind == "sms" && matches!(str_of(&item, key), "4" | "6")
         || kind == "mms" && str_of(&item, key) == "4"
     {
-        item[key] = "5".into();
+        put(&mut item, key, "5".into());
     }
     item
+}
+
+/// Sets `key` in an item; an item that is not a list of fields stays as it is.
+fn put(item: &mut Value, key: &str, value: Value) {
+    if let Some(fields) = item.as_object_mut() {
+        fields.insert(key.to_string(), value);
+    }
 }
 
 /// What tells contacts apart: the name, and the numbers, emails and other details, each
@@ -606,7 +604,10 @@ pub(super) fn missing<'a>(
     let mut take = |key: &str| {
         let list = free.get_mut(key)?;
         while let Some(i) = list.pop() {
-            if !std::mem::replace(&mut taken[i], true) {
+            if taken
+                .get_mut(i)
+                .is_some_and(|t| !std::mem::replace(t, true))
+            {
                 return Some(i);
             }
         }
@@ -616,9 +617,9 @@ pub(super) fn missing<'a>(
     let mut found = vec![false; saved.len()];
     // Exact keys first, so a looser one never takes the phone item an exact one needs.
     for loose in [false, true] {
-        for (i, (keys, is_loose)) in keys.iter().enumerate() {
+        for ((keys, is_loose), found) in keys.iter().zip(found.iter_mut()) {
             if *is_loose == loose {
-                found[i] = keys.iter().any(|key| take(key).is_some());
+                *found = keys.iter().any(|key| take(key).is_some());
             }
         }
     }
@@ -626,9 +627,28 @@ pub(super) fn missing<'a>(
     (saved.len(), new.collect())
 }
 
+/// For the fuzz targets in fuzz/: reads any text as the helper's list of the phone's items, and
+/// as a backup's picture messages, then matches every item as a restore does.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_items(text: &str) {
+    let _ = mms_items(&HashMap::new(), text);
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    for kind in ["contacts", "calendar", "sms", "mms", "calls"] {
+        let saved = as_saved(kind, items.clone());
+        for item in &saved {
+            let _ = record_key(kind, item);
+            let _ = unsendable(kind, item);
+        }
+        let _ = more_details(&saved, &items);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const PHONE: &str = "vnd.android.cursor.item/phone_v2";
     const EMAIL: &str = "vnd.android.cursor.item/email_v2";
@@ -995,20 +1015,20 @@ mod tests {
             ),
         ]);
         let root = dir.path();
-        let people = saved_items(root, None, "contacts").unwrap();
+        let people = saved_items(root, None, "contacts").unwrap().0;
         assert_eq!(people.len(), 1);
         assert_eq!(people[0]["name"], "Ann, Jr");
         assert_eq!(people[0]["rows"].as_array().unwrap().len(), 3);
         assert_eq!(
-            saved_items(root, None, "sms").unwrap(),
+            saved_items(root, None, "sms").unwrap().0,
             [json!({"address":"12","date":"5","type":"1","body":"two\nlines"})]
         );
         assert_eq!(
-            saved_items(root, None, "calllog").unwrap(),
+            saved_items(root, None, "calllog").unwrap().0,
             [json!({"number":"12","date":"5","duration":"3","type":"2"})]
         );
         assert_eq!(
-            saved_items(root, None, "calendar").unwrap()[0]["title"],
+            saved_items(root, None, "calendar").unwrap().0[0]["title"],
             "Dentist"
         );
         assert!(
@@ -1021,7 +1041,10 @@ mod tests {
     #[test]
     fn a_kind_the_backup_lacks_is_empty() {
         let dir = backup(&[]);
-        assert_eq!(saved_items(dir.path(), None, "sms"), Some(Vec::new()));
+        assert_eq!(
+            saved_items(dir.path(), None, "sms"),
+            Some((Vec::new(), false))
+        );
         assert!(!has_rows(dir.path(), "sms.txt"));
     }
 
@@ -1035,7 +1058,7 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            saved_items(dir.path(), None, "sms").unwrap()[0]["read"],
+            saved_items(dir.path(), None, "sms").unwrap().0[0]["read"],
             "1"
         );
     }
@@ -1053,11 +1076,12 @@ mod tests {
                 r#"[{"number":"111","date":"5","duration":"3","type":"2","new":"0"}]"#,
             ),
         ]);
-        let calls = saved_items(dir.path(), None, "calllog").unwrap();
+        let (calls, json_unused) = saved_items(dir.path(), None, "calllog").unwrap();
         assert_eq!(
             calls,
             [json!({"number":"222","date":"5","duration":"3","type":"2"})]
         );
+        assert!(json_unused);
     }
 
     const MMS: &str = "Row: 0 _id=4, date=100, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=10, mid=4, ct=application/smil, cl=smil.xml, text=<smil/>\nRow: 1 _id=11, mid=4, ct=text/plain, cl=text_0.txt, text=Look\nRow: 2 _id=12, mid=4, ct=image/jpeg, cl=a.jpg, text=NULL\nRow: 3 _id=13, mid=4, ct=image/jpeg, cl=b.jpg, text=NULL\n\nAddresses:\nRow: 0 msg_id=4, address=+911, type=137\nRow: 0 msg_id=4, address=insert-address-token, type=151\n";
@@ -1066,7 +1090,7 @@ mod tests {
     fn picture_messages_carry_their_people_and_saved_files() {
         let dir = backup(&[("mms.txt", MMS)]);
         fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
         assert_eq!(items.len(), 1);
         let m = &items[0];
         assert_eq!(
@@ -1110,7 +1134,7 @@ mod tests {
         fs::write(dir.path().join("data/mms/12_a.jpg"), "jpg").unwrap();
         fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
 
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
 
         assert_eq!(items[0]["parts"][2]["file"], "12_a.jpg");
     }
@@ -1123,7 +1147,7 @@ mod tests {
         ]);
         fs::write(dir.path().join("data/mms/12_old.png"), "png").unwrap();
 
-        let items = saved_items(dir.path(), None, "mms").unwrap();
+        let items = saved_items(dir.path(), None, "mms").unwrap().0;
 
         assert_eq!(items[0]["lost"], true);
     }

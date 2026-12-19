@@ -1,6 +1,6 @@
 # 05 More data types
 
-**Branch:** `plan/05-more-data-types` · **Depends on:** 01 for the restore halves · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 for the restore halves · **Size:** medium
 
 ## Why
 

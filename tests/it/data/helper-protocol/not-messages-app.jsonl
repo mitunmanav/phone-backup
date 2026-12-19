@@ -1,0 +1,11 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "sms_app": "com.example.messages", "sms_role_request": "ask-3:denied"}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "insert-0", "op": "insert", "kind": "sms", "items": [{"address": "+15550100", "date": "1700000000000", "body": "x"}]}}
+{"get": {"id": "insert-0", "ok": false, "error": "not_default_sms"}}
+{"send": {"id": "insert-1", "op": "insert", "kind": "mms", "items": []}}
+{"get": {"id": "insert-1", "ok": false, "error": "not_default_sms"}}
+{"send": {"id": "role-1", "op": "sms_role"}}
+{"get": {"id": "role-1", "ok": true, "default": false, "package": "com.example.messages", "name": "com.example.messages", "request": "ask-3:denied"}}
+{"send": {"id": "list-sms", "op": "list", "kind": "sms"}}
+{"get": {"id": "list-sms", "end": true, "count": 0}}

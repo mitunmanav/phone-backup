@@ -25,7 +25,11 @@ if (-not $Msix) {
 }
 Write-Host "Package: $Msix"
 
-$kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+# The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
+$kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
+    ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
+if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+$kits = Join-Path $kitsRoot 'bin'
 $signTool = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^\d+(\.\d+){3}$' } |
     Sort-Object { [version]$_.Name } -Descending |
@@ -38,7 +42,9 @@ if (-not $signTool) { throw "SignTool.exe was not found in $kits. Install the Wi
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($Msix)
 try {
-    $reader = New-Object IO.StreamReader ($zip.GetEntry('AppxManifest.xml').Open())
+    $entry = $zip.GetEntry('AppxManifest.xml')
+    if (-not $entry) { throw 'No AppxManifest.xml in the package.' }
+    $reader = New-Object IO.StreamReader ($entry.Open())
     [xml]$manifest = $reader.ReadToEnd()
     $reader.Dispose()
 } finally {
@@ -48,9 +54,15 @@ $name = $manifest.Package.Identity.Name
 $publisher = $manifest.Package.Identity.Publisher
 Write-Host "Name: $name, publisher: $publisher"
 
+# The same app from the Microsoft Store has the same name and publisher. This test would replace
+# it, and its clean-up would remove it, so it runs only on a PC without it.
+$fromStore = Get-AppxPackage -Name $name | Where-Object { $_.SignatureKind -eq 'Store' }
+if ($fromStore) { throw 'Phone Backup from the Microsoft Store is installed on this PC. Test on another PC, or uninstall it first.' }
+
 $work = Join-Path $env:TEMP ('phone-backup-test-install-' + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 $cert = $null
+$installed = $false
 $failed = $false
 try {
     Write-Host 'Making a throwaway signing certificate...'
@@ -71,6 +83,7 @@ try {
 
     Write-Host 'Installing...'
     Add-AppxPackage -Path $signed
+    $installed = $true
     $package = Get-AppxPackage -Name $name
     if (-not $package) { throw "$name is not installed after Add-AppxPackage." }
 
@@ -91,19 +104,36 @@ try {
         Write-Host 'Phone Backup is installed and in the Start menu. Try it now.'
         Read-Host 'Press Enter to close and remove it'
     }
-    Get-Process 'phone-backup' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -like '*\WindowsApps\*' } | Stop-Process -Force
     Write-Host 'PASSED: the package installs and the app runs from it.'
 } catch {
     $failed = $true
     Write-Host "FAILED: $_" -ForegroundColor Red
 } finally {
-    Write-Host 'Removing the app and the certificate...'
-    Get-AppxPackage -Name $name | Remove-AppxPackage
+    # The app from the package, also when a step after its start failed: a running app cannot be
+    # removed.
+    Get-Process 'phone-backup' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -like '*\WindowsApps\*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Then the certificate, before the app: a PC must not keep trusting it if a later step fails.
+    # Each step runs on its own, so one that fails still lets the others run.
+    Write-Host 'Removing the certificate and the app...'
     if ($cert) {
         foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\TrustedPeople') {
-            $path = Join-Path $store $cert.Thumbprint
-            if (Test-Path $path) { Remove-Item $path }
+            try {
+                $path = Join-Path $store $cert.Thumbprint
+                if (Test-Path $path) { Remove-Item $path }
+            } catch {
+                $failed = $true
+                Write-Host "Could not remove the test certificate from ${store}: $_" -ForegroundColor Red
+            }
+        }
+    }
+    if ($installed) {
+        try {
+            # Only the copy this test signed, never one from the Store.
+            Get-AppxPackage -Name $name | Where-Object { $_.SignatureKind -ne 'Store' } | Remove-AppxPackage
+        } catch {
+            $failed = $true
+            Write-Host "Could not remove the test app: $_" -ForegroundColor Red
         }
     }
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,3 +1,4 @@
+use super::thumbs::{large, tile_picture, video_picture};
 use crate::*;
 
 /// What the file picker's worker sends back.
@@ -15,7 +16,10 @@ pub(crate) struct Picker {
     pub(crate) note: Option<String>,
     /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
-    pub(crate) chosen: HashSet<PathBuf>,
+    pub(crate) chosen: Ticked,
+    /// How many ticked files have each of `FLAGS`, and the count of tick changes and of flags
+    /// it was worked out at.
+    pub(crate) flagged: Option<((u64, usize), [usize; 4])>,
     /// None: not a picture this app can show.
     pub(crate) thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// The rows last asked for, so the worker hears only of changes.
@@ -50,6 +54,74 @@ pub(crate) struct Picker {
     pub(crate) paint: Option<bool>,
     /// The order the files are shown in.
     pub(crate) sort: Sort,
+}
+
+/// The files ticked in the picker. Every change is counted, so what is worked out from the
+/// ticks is worked out again only after one.
+#[derive(Default)]
+pub(crate) struct Ticked {
+    set: HashSet<PathBuf>,
+    changes: u64,
+}
+
+impl std::ops::Deref for Ticked {
+    type Target = HashSet<PathBuf>;
+    fn deref(&self) -> &HashSet<PathBuf> {
+        &self.set
+    }
+}
+
+impl From<HashSet<PathBuf>> for Ticked {
+    fn from(set: HashSet<PathBuf>) -> Self {
+        Self { set, changes: 0 }
+    }
+}
+
+impl Ticked {
+    pub(crate) fn insert(&mut self, path: PathBuf) {
+        self.changes += u64::from(self.set.insert(path));
+    }
+
+    pub(crate) fn remove(&mut self, path: &Path) {
+        self.changes += u64::from(self.set.remove(path));
+    }
+
+    pub(crate) fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            self.insert(path);
+        }
+    }
+
+    /// Ticks exactly `set`.
+    pub(crate) fn replace(&mut self, set: HashSet<PathBuf>) {
+        self.set = set;
+        self.changes += 1;
+    }
+
+    pub(crate) fn into_set(self) -> HashSet<PathBuf> {
+        self.set
+    }
+}
+
+/// How many ticked files of `list` have each of `FLAGS`. Worked out again only when the ticks
+/// or the flags change, not on every frame: a list can hold 100,000 files.
+fn flag_counts(p: &mut Picker, list: &[(PathBuf, u64, i64)]) -> [usize; 4] {
+    let now = (p.chosen.changes, p.flags.len());
+    if let Some((at, counts)) = p.flagged
+        && at == now
+    {
+        return counts;
+    }
+    let mut counts = [0; 4];
+    for ((path, ..), f) in list.iter().zip(&p.flags) {
+        if p.chosen.contains(path) {
+            for (n, (bit, _)) in FLAGS.iter().enumerate() {
+                counts[n] += usize::from(f & bit != 0);
+            }
+        }
+    }
+    p.flagged = Some((now, counts));
+    counts
 }
 
 /// Thumbnails kept loaded at most, beyond those on screen: scrolling through 100,000 photos
@@ -91,17 +163,9 @@ fn dir_name(dir: &Path, folder: &Path) -> String {
     }
 }
 
-/// Frees the thumbnails not on screen once more than `keep` are loaded. They are made again
-/// when scrolled back to.
-fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBuf], keep: usize) {
-    if thumbs.len() > keep {
-        thumbs.retain(|path, _| shown.contains(path));
-    }
-}
-
 /// What a file holds, by its name, for the button on its tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Media {
+pub(super) enum Media {
     Photo,
     Video,
     Music,
@@ -119,7 +183,7 @@ const MUSIC: &[&str] = &[
 
 /// A photo, video or music file by its own name's type (a protected file's name without its
 /// added ending); None for anything else, which is never opened: "photo.bat" would run.
-fn media(path: &Path) -> Option<Media> {
+pub(super) fn media(path: &Path) -> Option<Media> {
     let ext = store::plain_path(path)
         .extension()?
         .to_string_lossy()
@@ -176,6 +240,13 @@ fn tile(
         );
     }
     let on = p.chosen.contains(path);
+    let name = store::plain_path(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Read out as a tick box with its file name; Tab shows where it is.
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &name));
+    ring(ui, &resp, img, 6, t);
     let tick = img.min + vec2(16.0, 16.0);
     if on {
         ui.painter()
@@ -200,10 +271,6 @@ fn tile(
             open_button(ui, t, resp.id, c, glyph, hint)
         })
         .is_some_and(|r| r.clicked());
-    let name = store::plain_path(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     put(
         ui,
         egui::pos2(img.left() + 2.0, img.bottom() + 3.0),
@@ -273,7 +340,7 @@ enum Act {
 /// Ticks (or with `on` false, unticks) the files from place `from` to place `to` of `rows`,
 /// either way round.
 fn tick_range(
-    chosen: &mut HashSet<PathBuf>,
+    chosen: &mut Ticked,
     rows: &[usize],
     list: &[(PathBuf, u64, i64)],
     (from, to): (usize, usize),
@@ -315,6 +382,13 @@ fn round_button(
         t.bg.gamma_multiply(0.85)
     };
     let ink = if resp.hovered() { t.on_accent } else { t.ink };
+    ring(
+        ui,
+        &resp,
+        Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r)),
+        r as u8,
+        t,
+    );
     ui.painter().circle_filled(c, r, fill);
     icon(ui, c, glyph, r, ink);
     resp.on_hover_text(hint)
@@ -453,204 +527,6 @@ fn big_view(
     if back {
         p.big = None;
     }
-}
-
-/// An 80 px square preview of a picture, turned the way the camera held it.
-pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
-    picture(path, |img| img.resize_to_fill(80, 80, FilterType::Triangle))
-}
-
-/// A video tile's picture: the one Windows makes, as File Explorer shows it, 128 px square.
-/// None for a protected video, which Windows cannot read, and for anything but a video.
-fn video_picture(path: &Path) -> Option<egui::ColorImage> {
-    if store::is_sealed(path) || media(path) != Some(Media::Video) {
-        return None;
-    }
-    let img = windows_preview(path, 256)?.resize_to_fill(128, 128, FilterType::Triangle);
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
-}
-
-/// The preview picture Windows itself makes of `path`, at least `px` on its short side where it
-/// can: None when Windows has none for that type of file.
-#[cfg(windows)]
-fn windows_preview(path: &Path, px: i32) -> Option<image::DynamicImage> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::SIZE;
-    use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
-    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-    use windows_sys::Win32::UI::Shell::{
-        SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY,
-    };
-    use windows_sys::core::{GUID, HRESULT};
-
-    /// IShellItemImageFactory: IUnknown's three methods, then GetImage.
-    #[repr(C)]
-    struct Factory {
-        _query_interface: usize,
-        _add_ref: usize,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        get_image: unsafe extern "system" fn(*mut c_void, SIZE, i32, *mut HBITMAP) -> HRESULT,
-    }
-    const IID_FACTORY: GUID = GUID::from_u128(0xbcc18b79_ba16_442f_80c4_8a59c30c463b);
-
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: COM is started and ended on this thread around the calls; the factory is
-    // released once, and the bitmap it made is deleted once, after its pixels are copied.
-    unsafe {
-        let started = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0;
-        let mut item: *mut c_void = std::ptr::null_mut();
-        let mut bitmap: HBITMAP = std::ptr::null_mut();
-        if SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_FACTORY, &mut item)
-            >= 0
-            && !item.is_null()
-        {
-            let methods = &**(item as *const *const Factory);
-            // Only a real preview: never the type's icon, which says nothing about the video.
-            let flags = SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
-            if (methods.get_image)(item, SIZE { cx: px, cy: px }, flags, &mut bitmap) < 0 {
-                bitmap = std::ptr::null_mut();
-            }
-            (methods.release)(item);
-        }
-        let picture = (!bitmap.is_null())
-            .then(|| bitmap_picture(bitmap))
-            .flatten();
-        if !bitmap.is_null() {
-            DeleteObject(bitmap);
-        }
-        if started {
-            CoUninitialize();
-        }
-        picture
-    }
-}
-
-#[cfg(not(windows))]
-fn windows_preview(_: &Path, _: i32) -> Option<image::DynamicImage> {
-    None
-}
-
-/// The pixels of a Windows bitmap, top row first.
-#[cfg(windows)]
-unsafe fn bitmap_picture(
-    bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
-) -> Option<image::DynamicImage> {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-        GetDIBits, GetObjectW,
-    };
-    // SAFETY: the caller passes a live bitmap; every buffer handed to Windows is the size it
-    // is told.
-    unsafe {
-        let mut about: BITMAP = std::mem::zeroed();
-        let asked = size_of::<BITMAP>() as i32;
-        if GetObjectW(bitmap, asked, (&raw mut about).cast()) == 0 {
-            return None;
-        }
-        let (w, h) = (about.bmWidth, about.bmHeight.abs());
-        if w <= 0 || h <= 0 || w > 4096 || h > 4096 {
-            return None;
-        }
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            // Negative: top row first.
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        };
-        let mut px = vec![0u8; w as usize * h as usize * 4];
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let rows = GetDIBits(
-            dc,
-            bitmap,
-            0,
-            h as u32,
-            px.as_mut_ptr().cast(),
-            &mut info,
-            DIB_RGB_COLORS,
-        );
-        DeleteDC(dc);
-        if rows != h {
-            return None;
-        }
-        // Blue, green, red, alpha: to red, green, blue, alpha. A video's picture has no alpha
-        // at all, which means it is solid.
-        let solid = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
-        for p in px.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-            if solid {
-                p[3] = 255;
-            }
-        }
-        image::RgbaImage::from_raw(w as u32, h as u32, px).map(image::DynamicImage::ImageRgba8)
-    }
-}
-
-/// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile.
-fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
-    picture(path, |img| {
-        img.resize_to_fill(128, 128, FilterType::Triangle)
-    })
-}
-
-/// A picture to look at, at most 1600 px on its long side.
-fn large(path: &Path) -> Option<egui::ColorImage> {
-    picture(path, |img| {
-        if img.width() > 1600 || img.height() > 1600 {
-            img.resize(1600, 1600, FilterType::Triangle)
-        } else {
-            img
-        }
-    })
-}
-
-use image::imageops::FilterType;
-
-/// The picture at `path`, sealed or not, made smaller by `shape` and turned upright.
-fn picture(
-    path: &Path,
-    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
-) -> Option<egui::ColorImage> {
-    if !store::is_sealed(path) {
-        return small(image::ImageReader::open(path).ok()?, shape);
-    }
-    // Only pictures are opened: a sealed video would be read whole for nothing.
-    let picture = store::plain_path(path).extension().is_some_and(|e| {
-        ["jpg", "jpeg", "png", "webp", "gif"]
-            .iter()
-            .any(|p| e.eq_ignore_ascii_case(p))
-    });
-    if !picture || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20) {
-        return None;
-    }
-    let bytes = store::read_file(path).ok()?;
-    small(image::ImageReader::new(std::io::Cursor::new(bytes)), shape)
-}
-
-/// The picture `reader` holds, made smaller by `shape` and turned upright.
-fn small<R: std::io::BufRead + std::io::Seek>(
-    reader: image::ImageReader<R>,
-    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
-) -> Option<egui::ColorImage> {
-    use image::ImageDecoder;
-    let mut decoder = reader.with_guessed_format().ok()?.into_decoder().ok()?;
-    let turn = decoder.orientation().ok()?;
-    let mut img = shape(image::DynamicImage::from_decoder(decoder).ok()?);
-    img.apply_orientation(turn);
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
 }
 
 /// Room between the window's edge and the picker's contents.
@@ -808,18 +684,19 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }
-    let sealed = store::is_sealed(path);
-    if sealed && let Some(why) = no_room(fs::metadata(path).map_or(0, |m| m.len())) {
-        return Err(why);
-    }
-    let plain = store::open_copy(path).map_err(|e| format!("It could not be opened: {e}"))?;
+    let room = |len| match no_room(len) {
+        Some(why) => Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why)),
+        None => Ok(()),
+    };
+    let opened = store::open_copy(path, room).map_err(|e| match e.kind() {
+        std::io::ErrorKind::StorageFull => e.to_string(),
+        _ => format!("It could not be opened: {e}"),
+    })?;
     phone::explorer()
-        .arg(&plain)
+        .arg(&opened.path)
         .spawn()
         .map_err(|e| format!("It could not be opened: {e}"))?;
-    Ok(sealed
-        .then(|| plain.parent().map(Path::to_path_buf))
-        .flatten())
+    Ok(opened.folder)
 }
 
 /// The order the picker shows its files in.
@@ -977,6 +854,39 @@ fn grid(
     });
 }
 
+/// The picker's worker: lists the backup, then makes previews of the rows asked for until the
+/// picker closes. A listing that fails inside is sent as an error, and a picture that makes
+/// the decoder fail inside has no preview, so the dialog never waits forever.
+fn picker_worker(
+    listing: impl FnOnce() -> Result<restore::Listing, String>,
+    picture: impl Fn(&Path) -> Option<egui::ColorImage>,
+    asks: &mpsc::Receiver<Vec<PathBuf>>,
+    send: impl Fn(Found) -> bool,
+) {
+    if !send(Found::List(crate::jobs::caught(listing).and_then(|l| l))) {
+        return;
+    }
+    let mut todo = Vec::new();
+    loop {
+        // Only the rows in view now: rows scrolled past are never decoded.
+        while let Ok(rows) = asks.try_recv() {
+            todo = rows;
+        }
+        if todo.is_empty() {
+            match asks.recv() {
+                Ok(rows) => todo = rows,
+                Err(_) => return,
+            }
+            continue;
+        }
+        let path = todo.remove(0);
+        let img = crate::jobs::caught(|| picture(&path)).ok().flatten();
+        if !send(Found::Thumb(path, img)) {
+            return;
+        }
+    }
+}
+
 impl App {
     /// Opens the file picker; a worker lists the backup, then makes previews of the rows in view.
     pub(crate) fn open_picker(&mut self, ctx: &egui::Context, folder: PathBuf, delete: bool) {
@@ -985,42 +895,23 @@ impl App {
         let (ctx, dir) = (ctx.clone(), folder.clone());
         let version = self.version_of(&folder);
         thread::spawn(move || {
-            let send = |f: Found| {
-                ctx.request_repaint();
-                tx.send(f).is_ok()
-            };
-            if !send(Found::List(restore::backup_listing(
-                &dir,
-                version.as_deref(),
-            ))) {
-                return;
-            }
-            let mut todo = Vec::new();
-            loop {
-                // Only the rows in view now: rows scrolled past are never decoded.
-                while let Ok(rows) = asks.try_recv() {
-                    todo = rows;
-                }
-                if todo.is_empty() {
-                    match asks.recv() {
-                        Ok(rows) => todo = rows,
-                        Err(_) => return,
-                    }
-                    continue;
-                }
-                let path = todo.remove(0);
-                let img = tile_picture(&path).or_else(|| video_picture(&path));
-                if !send(Found::Thumb(path, img)) {
-                    return;
-                }
-            }
+            picker_worker(
+                || restore::backup_listing(&dir, version.as_deref()),
+                |path| tile_picture(path).or_else(|| video_picture(path)),
+                &asks,
+                |f| {
+                    ctx.request_repaint();
+                    tx.send(f).is_ok()
+                },
+            );
         });
         self.picker = Some(Picker {
             folder,
             files: None,
             note: None,
             flags: Vec::new(),
-            chosen: HashSet::new(),
+            chosen: Ticked::default(),
+            flagged: None,
             thumbs: HashMap::new(),
             asked: Vec::new(),
             ask,
@@ -1054,7 +945,7 @@ impl App {
         // A path on the phone and on its SD card is one choice, as `Pick::wants` sees it.
         list.sort();
         list.dedup_by(|a, b| a.0 == b.0);
-        let chosen = list
+        let chosen: HashSet<PathBuf> = list
             .iter()
             .map(|(f, ..)| f)
             .filter(|f| {
@@ -1070,7 +961,8 @@ impl App {
             folder: PathBuf::new(),
             note: None,
             flags: Vec::new(),
-            chosen,
+            chosen: chosen.into(),
+            flagged: None,
             thumbs: HashMap::new(),
             asked: Vec::new(),
             ask,
@@ -1106,7 +998,7 @@ impl App {
                         l.files
                     });
                     if let Ok(list) = &list {
-                        p.chosen = match (&self.only, &self.free_pick) {
+                        p.chosen.replace(match (&self.only, &self.free_pick) {
                             // Nothing is chosen for deleting until the user ticks it.
                             (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
                                 chosen.clone()
@@ -1116,7 +1008,7 @@ impl App {
                                 (**chosen).clone()
                             }
                             _ => list.iter().map(|(f, ..)| f.clone()).collect(),
-                        };
+                        });
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs() as i64);
@@ -1220,20 +1112,12 @@ impl App {
                         if let Some(note) = &p.note {
                             ui.add(egui::Label::new(RichText::new(note).color(t.error)).wrap());
                         }
-                        // Files that may not be worth restoring, one button per reason.
+                        // Files that may not be worth restoring, one button per reason. Only
+                        // ticked ones: once unticked, the button goes away.
                         let flagged: Vec<_> = FLAGS
                             .iter()
-                            .map(|&(bit, word)| {
-                                // Only ticked ones: once unticked, the button goes away.
-                                let n = list
-                                    .iter()
-                                    .zip(&p.flags)
-                                    .filter(|((path, ..), f)| {
-                                        *f & bit != 0 && p.chosen.contains(path)
-                                    })
-                                    .count();
-                                (bit, word, n)
-                            })
+                            .zip(flag_counts(p, list))
+                            .map(|(&(bit, word), n)| (bit, word, n))
                             .filter(|f| f.2 > 0)
                             .collect();
                         if !flagged.is_empty() {
@@ -1319,14 +1203,14 @@ impl App {
         if let Some(key) = outside {
             self.open_file(key, false);
         }
-        // The copies made to open files go: any still held open go when the app closes.
+        // The copies made to open files go, off the window's thread: a program may hold one
+        // for a moment. Any still held open go when the app closes.
         if close && let Some(p) = &mut self.picker {
             if let Some(f) = p.fetch.take() {
                 f.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            for dir in p.copies.drain(..) {
-                let _ = fs::remove_dir_all(dir);
-            }
+            let copies = std::mem::take(&mut p.copies);
+            self.remove_copies(copies);
         }
         // Esc or a click outside keeps the choice too: nothing has changed on the phone yet.
         if close
@@ -1334,7 +1218,7 @@ impl App {
             && let Some(Ok(list)) = p.files
         {
             if p.delete {
-                self.free_pick = Some((p.folder, p.chosen));
+                self.free_pick = Some((p.folder, p.chosen.into_set()));
                 return;
             }
             // All or none ticked: the backup goes by type, folder and size again.
@@ -1349,8 +1233,8 @@ impl App {
                 };
                 return;
             }
-            self.only =
-                (p.chosen.len() < list.len()).then(|| (p.folder, Arc::new(p.chosen), list.len()));
+            self.only = (p.chosen.len() < list.len())
+                .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
         }
     }
 
@@ -1380,14 +1264,33 @@ impl App {
         }
         self.later(
             move || open_plain(&file),
-            |app, r| {
-                if let Some(p) = &mut app.picker {
-                    match r.and_then(|r| r) {
-                        Ok(copy) => p.copies.extend(copy),
-                        Err(why) => p.said = Some(why),
-                    }
+            |app, r| app.played(r.and_then(|r| r)),
+        );
+    }
+
+    /// A file was opened, from a copy in the folder given if it is sealed. The copy goes with
+    /// the picker's others; if the picker closed meanwhile, it goes now.
+    fn played(&mut self, r: Result<Option<PathBuf>, String>) {
+        match (&mut self.picker, r) {
+            (Some(p), Ok(copy)) => p.copies.extend(copy),
+            (Some(p), Err(why)) => p.said = Some(why),
+            (None, Ok(copy)) => self.remove_copies(copy.into_iter().collect()),
+            (None, Err(_)) => {}
+        }
+    }
+
+    /// Deletes folders of copies made to open files, off the window's thread.
+    fn remove_copies(&self, copies: Vec<PathBuf>) {
+        if copies.is_empty() {
+            return;
+        }
+        self.later(
+            move || {
+                for dir in copies {
+                    store::remove_open_copy(&dir);
                 }
             },
+            |_, _| {},
         );
     }
 
@@ -1419,8 +1322,9 @@ impl App {
                 return;
             }
         };
-        p.copies.push(dir.clone());
-        let to = dir.join(key.file_name().unwrap_or_default());
+        // The folder joins the picker's copies when the copy ends, so closing the picker
+        // meanwhile never deletes a folder the copy is still writing to.
+        let to = copy_path(&dir, &key);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         p.fetch = Some(Fetch {
             key: key.clone(),
@@ -1433,17 +1337,26 @@ impl App {
             p.big = Some((key.clone(), None));
         }
         let rel = key.to_string_lossy().into_owned();
+        let into = to.clone();
         self.later(
-            move || backup::pull_one(&serial, &rel, &to, &stop),
-            move |app, r| app.fetched(&key, r.and_then(|r| r)),
+            move || backup::pull_one(&serial, &rel, &into, &stop),
+            move |app, r| app.fetched(&to, r.and_then(|r| r)),
         );
     }
 
-    /// A copy from the phone ended: its file is opened, or why not is said. A copy cancelled,
-    /// or ended for a newer one, says nothing.
-    fn fetched(&mut self, key: &Path, r: Result<(), String>) {
-        let Some(p) = &mut self.picker else { return };
-        let Some(f) = p.fetch.take_if(|f| f.key == key) else {
+    /// A copy from the phone to `to` ended: its file is opened, or why not is said. A copy
+    /// cancelled, or ended for a newer one, says nothing. Its folder goes with the picker's
+    /// other copies, or now if the picker closed meanwhile.
+    fn fetched(&mut self, to: &Path, r: Result<(), String>) {
+        let dir = to.parent().map(Path::to_path_buf);
+        let Some(p) = &mut self.picker else {
+            self.remove_copies(dir.into_iter().collect());
+            return;
+        };
+        p.copies.extend(dir);
+        // By where it went, not which file: after A, B, A the first copy of A, ended by B,
+        // is not the copy of A now running.
+        let Some(f) = p.fetch.take_if(|f| f.to == to) else {
             return;
         };
         match r {
@@ -1586,30 +1499,233 @@ impl App {
     }
 }
 
+/// Where the copy of phone file `key` goes in `dir`: under its name made legal on Windows, since a
+/// phone name may hold : ? * or be a device name, which Windows refuses or reads as something else.
+/// The name is the text after the key's last slash: Windows path rules would read a name like
+/// a:b.mp4 as b.mp4 on drive a.
+fn copy_path(dir: &Path, key: &Path) -> PathBuf {
+    let key = key.to_string_lossy();
+    dir.join(disk::safe_name(
+        key.rsplit(['/', '\\']).next().unwrap_or_default(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn previews_pictures_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pic, text) = (dir.path().join("wide.png"), dir.path().join("note.jpg"));
-        image::RgbImage::new(120, 60).save(&pic).unwrap();
-        // A wrong extension does not fool it: the contents decide.
-        fs::write(&text, "not a picture").unwrap();
-        assert_eq!(thumbnail(&pic).unwrap().size, [80, 80]);
-        assert!(thumbnail(&text).is_none());
+    /// A picker of `list` with nothing ticked and no worker.
+    fn picker_of(list: Vec<(PathBuf, u64, i64)>) -> Picker {
+        let (ask, _) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        Picker {
+            folder: PathBuf::new(),
+            note: None,
+            flags: vec![0; list.len()],
+            chosen: Ticked::default(),
+            flagged: None,
+            thumbs: HashMap::new(),
+            asked: Vec::new(),
+            ask,
+            rx,
+            delete: false,
+            dirs: folders_of(&list),
+            dir: None,
+            rows: (0..list.len()).collect(),
+            big: None,
+            phone: true,
+            said: None,
+            fetch: None,
+            fetched: HashMap::new(),
+            copies: Vec::new(),
+            anchor: None,
+            paint: None,
+            sort: Sort::Name,
+            files: Some(Ok(list)),
+        }
     }
 
     #[test]
-    fn thumbnails_off_screen_are_freed_once_too_many_are_loaded() {
-        let path = |n: usize| PathBuf::from(format!("{n}.jpg"));
-        let mut thumbs: HashMap<PathBuf, ()> = (0..5).map(|n| (path(n), ())).collect();
-        forget_thumbs(&mut thumbs, &[path(3)], 10);
-        assert_eq!(thumbs.len(), 5, "few enough to keep");
-        forget_thumbs(&mut thumbs, &[path(3), path(4)], 4);
-        assert_eq!(thumbs.len(), 2);
-        assert!(thumbs.contains_key(&path(3)) && thumbs.contains_key(&path(4)));
+    fn flagged_files_are_counted_again_only_after_a_tick_changes() {
+        let list: Vec<_> = ["big.mp4", "copy.jpg", "old.jpg", "empty.txt"]
+            .map(|name| (PathBuf::from(name), 1, 0))
+            .into();
+        let mut p = picker_of(list.clone());
+        p.flags = vec![1, 2 | 4, 4, 8];
+        p.chosen.replace(list.iter().map(|f| f.0.clone()).collect());
+
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 2, 1]);
+        // Nothing changed: the counts are the ones kept, not worked out again.
+        p.flagged = Some((p.flagged.unwrap().0, [9; 4]));
+        assert_eq!(flag_counts(&mut p, &list), [9; 4]);
+
+        p.chosen.remove(Path::new("old.jpg"));
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 1, 1]);
+        // Ticking what is already ticked changes nothing.
+        let kept = p.flagged;
+        p.chosen.insert(PathBuf::from("big.mp4"));
+        assert_eq!(flag_counts(&mut p, &list), [1, 1, 1, 1]);
+        assert_eq!(p.flagged, kept);
+        p.chosen.replace(HashSet::new());
+        assert_eq!(flag_counts(&mut p, &list), [0; 4]);
+    }
+
+    #[test]
+    fn a_tile_is_read_out_as_a_tick_box_and_shows_where_tab_put_it() {
+        let ctx = egui::Context::default();
+        let t = tokens(false);
+        let file = (PathBuf::from("notes.txt"), 10, 0);
+        let mut p = picker_of(vec![file.clone()]);
+        p.chosen.insert(file.0.clone());
+        let mut frame = |keys: &[egui::Key]| {
+            let events = keys
+                .iter()
+                .flat_map(|&key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = tile(ui, &t, &mut p, &file, 0, &mut Vec::new(), 0);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let plain = frame(&[]).shapes.len();
+
+        let tabbed = frame(&[egui::Key::Tab]);
+
+        let read = tabbed.platform_output.events.iter().find_map(|e| match e {
+            egui::output::OutputEvent::FocusGained(info) => Some(info.clone()),
+            _ => None,
+        });
+        let read = read.expect("Tab reaches the tile");
+        assert_eq!(read.role, egui::Role::CheckBox);
+        assert_eq!(read.label.as_deref(), Some("notes.txt"));
+        assert_eq!(read.selected, Some(true));
+        assert!(
+            frame(&[]).shapes.len() > plain,
+            "the focused tile has its outline"
+        );
+    }
+
+    #[test]
+    fn a_copy_opened_after_the_picker_closed_is_removed() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let dir = store::open_slot().unwrap();
+        assert!(app.picker.is_none());
+
+        app.played(Ok(Some(dir.clone())));
+        // Removed on a worker, which answers when done.
+        let done = app.rx.recv_timeout(Duration::from_secs(30));
+        app.on_event(done.expect("the copy was never removed"));
+
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_quick_a_b_a_shows_a_and_each_copy_goes_with_the_picker_once_it_ends() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let a = PathBuf::from("a.jpg");
+        let mut p = picker_of(vec![(a.clone(), 1, 0), ("b.jpg".into(), 1, 0)]);
+        // A was asked for, then B, then A again: the third copy runs into a folder of its own.
+        let (first, third) = (
+            Path::new("slot1").join("a.jpg"),
+            Path::new("slot3").join("a.jpg"),
+        );
+        p.fetch = Some(Fetch {
+            key: a.clone(),
+            to: third.clone(),
+            total: 1,
+            large: true,
+            stop: Arc::default(),
+        });
+        p.big = Some((a.clone(), None));
+        app.picker = Some(p);
+
+        // The first copy of A, stopped by B, ends now.
+        app.fetched(&first, Err("Stopped".into()));
+
+        let p = app.picker.as_ref().unwrap();
+        assert!(
+            p.big.as_ref().is_some_and(|(k, _)| *k == a),
+            "A is still shown"
+        );
+        assert!(p.said.is_none());
+        assert!(p.fetch.as_ref().is_some_and(|f| f.to == third));
+        // Its folder was left alone while it ran, and goes when the picker closes.
+        assert_eq!(p.copies, [PathBuf::from("slot1")]);
+    }
+
+    #[test]
+    fn a_listing_that_fails_inside_arrives_as_an_error() {
+        let (ask, asks) = mpsc::channel();
+        drop(ask);
+        let got = std::cell::RefCell::new(Vec::new());
+
+        picker_worker(
+            || panic!("bad backup"),
+            |_| None,
+            &asks,
+            |f| {
+                got.borrow_mut().push(f);
+                true
+            },
+        );
+
+        let got = got.into_inner();
+        assert!(matches!(&got[..], [Found::List(Err(why))] if why.contains("bad backup")));
+    }
+
+    #[test]
+    fn a_picture_that_fails_inside_does_not_stop_the_next_previews() {
+        let (ask, asks) = mpsc::channel();
+        ask.send(vec![PathBuf::from("bad.jpg"), PathBuf::from("good.jpg")])
+            .unwrap();
+        drop(ask);
+        let got = std::cell::RefCell::new(Vec::new());
+
+        picker_worker(
+            || Err("empty".into()),
+            |path| {
+                assert_ne!(path, Path::new("bad.jpg"), "decoder broke");
+                Some(egui::ColorImage::new([1, 1], vec![egui::Color32::RED]))
+            },
+            &asks,
+            |f| {
+                got.borrow_mut().push(f);
+                true
+            },
+        );
+
+        let got = got.into_inner();
+        assert!(matches!(&got[1], Found::Thumb(p, None) if p == Path::new("bad.jpg")));
+        assert!(matches!(&got[2], Found::Thumb(p, Some(_)) if p == Path::new("good.jpg")));
+    }
+
+    #[test]
+    fn a_preview_copy_gets_a_name_windows_takes() {
+        let dir = Path::new("slot");
+        let at = |name: &str| copy_path(dir, &Path::new("DCIM").join(name));
+        assert_eq!(at("beach.jpg"), dir.join("beach.jpg"));
+        assert_eq!(at("what?.jpg"), dir.join("what_.jpg"));
+        assert_eq!(at("a:b.mp4"), dir.join("a_b.mp4"));
+        assert_eq!(at("CON.jpg"), dir.join("_CON.jpg"));
     }
 
     #[test]
@@ -1632,38 +1748,6 @@ mod tests {
         ] {
             assert_eq!(media(&Path::new(r"C:\b\DCIM").join(name)), None, "{name}");
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_makes_previews_of_what_it_can_and_keeps_their_colours() {
-        let dir = tempfile::tempdir().unwrap();
-        // Red on the left half, blue on the right.
-        let pic = dir.path().join("halves.png");
-        image::RgbImage::from_fn(200, 100, |x, _| {
-            if x < 100 {
-                image::Rgb([220, 20, 20])
-            } else {
-                image::Rgb([20, 20, 220])
-            }
-        })
-        .save(&pic)
-        .unwrap();
-        let text = dir.path().join("note.txt");
-        fs::write(&text, "words").unwrap();
-
-        let shown = windows_preview(&pic, 64)
-            .expect("Windows previews a PNG")
-            .to_rgba8();
-
-        let (w, h) = shown.dimensions();
-        let left = shown.get_pixel(w / 4, h / 2);
-        let right = shown.get_pixel(3 * w / 4, h / 2);
-        assert!(left[0] > 150 && left[2] < 100, "{left:?}");
-        assert!(right[2] > 150 && right[0] < 100, "{right:?}");
-        assert_eq!(left[3], 255);
-        // Never the type's icon: a text file has no preview.
-        assert!(windows_preview(&text, 64).is_none());
     }
 
     #[test]
@@ -1701,7 +1785,7 @@ mod tests {
             v.sort();
             v
         };
-        let mut chosen = HashSet::new();
+        let mut chosen = Ticked::default();
 
         tick_range(&mut chosen, &rows, &list, (1, 3), true);
         assert_eq!(names(&chosen), ["2.jpg", "4.jpg", "5.jpg"]);

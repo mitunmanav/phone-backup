@@ -2,7 +2,8 @@
 
 This is a list of every feature we could find in Android backup, transfer and phone-manager
 apps. For each feature it shows which apps have it and where Phone Backup stands. Use it to
-spot gaps and to check ideas against [PLAN.md](PLAN.md) before building them. The work
+spot gaps and to check ideas against the Not planned list in [README](../README.md#roadmap) before
+building them. The work
 it leads to is split into groups in [plans/README.md](plans/README.md).
 
 Researched November 2026 from vendor pages, user guides, store listings, release notes and
@@ -49,9 +50,9 @@ below), and **Phone Backup's status**:
 |---|---|
 | ✓ | Shipped |
 | ~ | Partly, or a workaround exists |
-| Planned | Listed in PLAN.md under "After 1.0" |
-| Idea | Listed in PLAN.md under "Ideas after 1.0" |
-| Out of scope | PLAN.md says no for now |
+| Planned | Listed in the 1.0 plan under "After 1.0"; now groups in [plans/README.md](plans/README.md) |
+| Idea | Listed in the 1.0 plan under "Ideas after 1.0" |
+| Out of scope | README's Not planned list says no for now |
 | Never | Clashes with the app's promises; do not build |
 | — | Not done and not planned yet; free to consider |
 
@@ -557,16 +558,16 @@ and the rest.
 **Gaps in the core job: back up, restore, move.** Ranked by how often users meet them:
 
 1. **Put contacts, messages, calls and calendar back on a phone.** Every competitor does it.
-   It is the first thing people try after a backup. (PLAN.md: *Personal data restore*.)
+   It is the first thing people try after a backup. (1.0 plan: *Personal data restore*.)
 2. **Several dated backups and file history.** Most suites keep each run separately; ours
    updates one folder. Users want "the backup from before I deleted it". Fits the
    *history of backups* idea.
 3. **WhatsApp chats.** The headline feature of MobileTrans, Dr.Fone and iCareFone. The
-   Android-only guided move in PLAN.md covers the safe part.
+   Android-only guided move in the 1.0 plan covers the safe part.
 4. **Password-protected backups.** Apeaksoft, Smart Switch, HiSuite, Swift Backup, Neo
-   Backup, Seedvault and SMS Backup & Restore all have it. (PLAN.md: *Comfort*.)
+   Backup, Seedvault and SMS Backup & Restore all have it. (1.0 plan: *Comfort*.)
 5. **Phone manager.** Browse and copy files both ways, install and uninstall apps.
-   (PLAN.md: *Phone manager*.)
+   (1.0 plan: *Phone manager*.)
 6. **Settings, Wi-Fi networks, wallpaper, alarms, bookmarks, blocked numbers.** Smart
    Switch, Google One and MobileTrans cover some of these. Most are readable over adb or
    by the helper without root; worth checking one by one.
@@ -579,7 +580,7 @@ before selling a phone; iPhone to Android; translations; Mac and Linux builds.
 **Leave alone:** screen-lock and FRP removal, fake GPS, password readers and media
 downloaders clash with the trust promise. Deleted-data "recovery" mostly needs root and
 over-promises. App private data without root is blocked by Android. Reminder pop-ups are
-ruled out in PLAN.md. Scheduled backups stay out of scope as PLAN.md says, though Google
+ruled out in README. Scheduled backups stay out of scope as README says, though Google
 One, Swift Backup, Neo Backup and SMS Backup & Restore show users like them; a phone-side
 app would be the natural home if that changes.
 

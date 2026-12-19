@@ -9,9 +9,11 @@
 //! again however the job ends. A mark kept on this computer until then lets the next connect of
 //! the phone turn it off when the job could not, such as after an unplug.
 
+use crate::disk::{BackupRel, BackupRoot};
 use crate::job::Msg;
-use crate::phone::{Device, is_wifi};
-use std::fs;
+use crate::phone::changed::put_back_left;
+use crate::phone::helper::STILL_MESSAGES_APP;
+use crate::phone::{Changed, Device, Notice, is_wifi, mark_of};
 use std::path::{Path, PathBuf};
 
 /// Reads airplane mode as "enabled" or "disabled"; with " enable" or " disable", switches it.
@@ -21,22 +23,9 @@ const AIRPLANE: &str = "cmd connectivity airplane-mode";
 /// The end of a restore's words when airplane mode could not be turned off again.
 const STILL_ON: &str = "Airplane mode is still on: the phone did not answer when Phone Backup turned it off. Turn it off in the phone's quick settings, or connect the phone again and Phone Backup turns it off.";
 
-/// Where the marks are kept: the app's own folder, or the temporary folder without one.
+/// Where the marks are kept: in the app's state folder, which a restart keeps.
 pub fn marks_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Phone Backup")
-        .join("airplane")
-}
-
-/// The mark of the phone with adb serial `serial` in `marks`.
-fn mark_of(marks: &Path, serial: &str) -> PathBuf {
-    let name: String = serial
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    marks.join(name)
+    crate::disk::state_dir().at(&BackupRel::fixed("airplane"))
 }
 
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.
@@ -65,32 +54,22 @@ fn switch(device: &dyn Device, on: bool) -> bool {
     airplane(device) == Some(on)
 }
 
-/// Turns airplane mode off and removes the mark. False when the phone did not answer.
-fn turn_off(device: &dyn Device, marks: &Path) -> bool {
-    let off = switch(device, false);
-    if off {
-        let _ = fs::remove_file(mark_of(marks, device.serial()));
-    }
-    off
+/// Turns airplane mode off again, as it was before a restore turned it on. True when it is off.
+fn turn_off(device: &dyn Device, _note: &str) -> bool {
+    switch(device, false)
 }
 
-/// Turns airplane mode on when the phone is on USB, can switch it and has it off. Marked first,
-/// so no way out of the job leaves it on unmarked. True when it is on.
-fn turn_on(device: &dyn Device, marks: &Path) -> bool {
+/// Turns airplane mode on when the phone is on USB, can switch it and has it off, until the
+/// returned guard is dropped. Marked first, so no way out of the job leaves it on unmarked. None
+/// when it was not turned on; a half switch is turned off at once, as it was off before.
+fn turn_on<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
     if is_wifi(device.serial()) || airplane(device) != Some(false) {
-        return false;
+        return None;
     }
     let mark = mark_of(marks, device.serial());
-    let marked = fs::create_dir_all(marks).and_then(|_| fs::write(&mark, device.serial()));
-    if marked.is_err() {
-        return false;
-    }
-    if switch(device, true) {
-        return true;
-    }
-    // Half switched or not at all: it was off before, so off is how it is left.
-    turn_off(device, marks);
-    false
+    Changed::change(device, mark, device.serial(), turn_off, || {
+        switch(device, true)
+    })
 }
 
 /// Runs `work`, a restore (or, with `transfer`, a transfer) that changes the phone, with the phone
@@ -106,28 +85,59 @@ pub fn take_over(
 ) -> Result<(String, usize), String> {
     let say = |s: &str| report(Msg::Status(s.into()));
     let notice = device.notice(transfer, &say).ok();
-    let on = turn_on(device, marks);
+    let airplane = turn_on(device, marks);
     let mut result = work();
-    drop(notice);
-    if on && !turn_off(device, marks) {
+    let note = notice.and_then(Notice::remove).filter(|note| {
+        let (Ok((text, _)) | Err(text)) = &result;
+        !said_already(text, note)
+    });
+    let mut add = |line: &str| {
         let (Ok((text, _)) | Err(text)) = &mut result;
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(STILL_ON);
+        text.push_str(line);
+    };
+    if let Some(note) = note {
+        add(&note);
+    }
+    if airplane.is_some_and(|on| !on.put_back()) {
+        add(STILL_ON);
     }
     result
+}
+
+/// Whether the restore's `words` already say what the notice's `note` says: a restore that could
+/// not hand the messages app back says so itself, naming the app to choose.
+fn said_already(words: &str, note: &str) -> bool {
+    note == STILL_MESSAGES_APP && words.contains("is still the messages app")
 }
 
 /// When a restore left airplane mode on (see `take_over`), turns it off: Some(true) when it did,
 /// Some(false) when the phone did not answer, None when nothing was left on.
 pub fn airplane_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
-    marked(marks, device.serial()).then(|| turn_off(device, marks))
+    put_back_left(device, &mark_of(marks, device.serial()), turn_off)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_messages_app_note_is_said_once() {
+        let handed_back = "Contacts: added 4 of 4.";
+        let not_handed_back = "Phone Backup Helper is still the messages app on Pixel, so it stays there. In Settings, under Default apps, choose Messages again; then you can uninstall Phone Backup Helper.";
+        assert!(!said_already(handed_back, STILL_MESSAGES_APP));
+        assert!(said_already(not_handed_back, STILL_MESSAGES_APP));
+        assert!(!said_already(not_handed_back, "something else"));
+    }
+
+    #[test]
+    fn airplane_and_stay_awake_marks_share_the_app_state_folder() {
+        let state = crate::disk::state_dir();
+        assert_eq!(marks_dir().parent(), Some(state.as_path()));
+        assert_eq!(crate::phone::awake_marks().parent(), Some(state.as_path()));
+    }
 
     #[test]
     fn only_a_clear_answer_reads_as_airplane_mode() {
@@ -143,9 +153,11 @@ mod tests {
     }
 
     #[test]
-    fn every_serial_gets_a_mark_name_windows_allows() {
-        let marks = Path::new("m");
-        assert_eq!(mark_of(marks, "R58M123"), marks.join("R58M123"));
-        assert_eq!(mark_of(marks, "a:b/c\\d"), marks.join("a_b_c_d"));
+    fn a_phone_with_a_serial_windows_keeps_for_a_device_is_marked() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = mark_of(marks.path(), "NUL");
+        std::fs::write(&mark, "NUL").unwrap();
+        assert!(marked(marks.path(), "NUL"));
+        assert!(!marked(marks.path(), "nul_"));
     }
 }

@@ -3,12 +3,12 @@
 //! file takes its place, and only once the older copy has moved into history.
 
 use crate::backup::Job;
-use crate::backup::adb::parse_stat;
-use crate::backup::local::{pulling, system_time};
-use crate::disk::Staged;
-use crate::job::{Msg, STOPPED, hold};
+use crate::backup::listing::parse_stat;
+use crate::backup::local::{pulling, pulling_next, system_time};
+use crate::disk::{BackupRel, BackupRoot, Staged};
+use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
-use crate::phone::Device;
+use crate::phone::{Device, Landed, Listed};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -21,9 +21,16 @@ pub(crate) struct Pulled {
     pub(crate) arrived: Vec<Job>,
     /// Files tried that did not arrive, as "phone path -> path here: why".
     pub(crate) errors: Vec<String>,
+    /// Files that took their place and could not be taken back when another piece of their
+    /// app could not: the new copy may be there, so the older copy's sum is not.
+    pub(crate) not_put_back: Vec<PathBuf>,
     /// Set when the pull ended early: Stop, or the phone was unplugged.
-    pub(crate) stop: Option<&'static str>,
+    pub(crate) stop: Option<JobError>,
 }
+
+/// A job whose file took its place, with the SHA-256 of its copy when that was made as the copy
+/// was written, as a sealed copy's is.
+pub(crate) type Arrived = (Job, Option<String>);
 
 /// Most files in one `adb pull`, so progress moves inside a big Camera folder.
 const BATCH: usize = 200;
@@ -62,8 +69,9 @@ pub(crate) enum Keep {
 /// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
 /// so their record can be on the drive before the backup changes. `keep(old, how)` keeps
 /// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
-/// the new copy is dropped. `each` hears of the jobs that arrived after every pull. A job with a
-/// `.pbenc` path is sealed with `seal` as it takes its place.
+/// the new copy is dropped. `each` hears of the jobs that arrived after every pull, each with the
+/// SHA-256 of its copy when that was made as the copy was written. A job with a `.pbenc` path
+/// is sealed with `seal` as it takes its place, and hashed as it is sealed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
     phone: &dyn Device,
@@ -73,58 +81,87 @@ pub(crate) fn pull(
     ahead: &dyn Fn(&[&Job]),
     keep: &dyn Fn(&Path, Keep) -> bool,
     report: &dyn Fn(Msg),
-    each: &dyn Fn(&[Job]),
+    each: &dyn Fn(&[Arrived]),
 ) -> Pulled {
     let total = jobs.len();
-    let tmp = pulling(root);
+    // Two staging folders taking turns: the next unit comes from the phone into one while the
+    // unit in the other takes its place.
+    let stages = [pulling(root), pulling_next(root)];
+    let threads = crate::disk::flush_threads(root);
+    let units = group(jobs, root);
     let mut out = Pulled::default();
-    let mut done = 0;
-    let mut step = |unit: &Unit, out: &mut Pulled| -> bool {
-        if hold() {
-            out.stop = Some(STOPPED);
-            return false;
-        }
+    let done = std::cell::Cell::new(0);
+    // Says which unit is coming from the phone now, after how many files.
+    let announce = |unit: &Unit| {
         report(Msg::Progress {
-            done,
+            done: done.get(),
             total,
             now: unit.now.clone(),
         });
-        done += unit.jobs.len();
-        let pulled = match fresh_stage(&tmp).and_then(|()| fetch(phone, &unit.jobs, &tmp)) {
-            Ok(pulled) => pulled,
-            Err(e) => {
-                let why = format!("the folder for new copies could not be used ({e})");
-                out.errors
-                    .extend(unit.jobs.iter().map(|j| failure(j, &why)));
-                return true;
-            }
-        };
-        let now = second_look(phone, &unit.jobs);
-        let mut ready = Vec::new();
-        for (job, at) in unit.jobs.iter().zip(&pulled) {
-            match arrived_whole(at, job).and_then(|()| now.unchanged(job)) {
-                Ok(()) => ready.push((job, at)),
-                Err(e) => {
-                    let _ = fs::remove_file(at);
-                    out.errors.push(failure(job, &e));
-                }
-            }
-        }
+        done.set(usize::saturating_add(done.get(), unit.jobs.len()));
+    };
+    // Places a unit's files that came whole and unchanged (`ready`). False when the pull must
+    // end: the phone is gone or stopped.
+    let place = |unit: &Unit, ready: Vec<Ready<'_>>, out: &mut Pulled| -> bool {
+        // Every copy that takes its place as it is is flushed to the drive before any does, as
+        // many at once as the drive gains from. One that could not be flushed never takes its
+        // place. A sealed copy is flushed as it is sealed, beside its place. A copy this app
+        // wrote itself is flushed through the handle it was written with, not opened again.
+        let (mut ready, open): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .map(|(job, at, landed)| match landed {
+                Some(Landed { file, sum }) => ((job, at, Some(sum)), Some(file)),
+                None => ((job, at, None), None),
+            })
+            .unzip();
+        let copies = ready
+            .iter()
+            .zip(open)
+            .map(|((job, at, _), open)| (at.as_path(), job.local.as_path(), open))
+            .collect();
+        let mut flushed = crate::store::flush_unsealed(copies, threads).into_iter();
+        ready.retain(|(job, at, _)| {
+            let why = match flushed.next() {
+                Some(Ok(())) => return true,
+                Some(Err(e)) => e.to_string(),
+                None => "it was not flushed to the drive".into(),
+            };
+            let _ = fs::remove_file(at);
+            out.errors.push(failure(job, &why));
+            false
+        });
         if unit.together && ready.len() < unit.jobs.len() {
             out.errors
-                .extend(ready.drain(..).map(|(job, _)| failure(job, PIECE_FAILED)));
+                .extend(ready.drain(..).map(|(job, ..)| failure(job, PIECE_FAILED)));
         }
         if !ready.is_empty() {
-            ahead(&ready.iter().map(|(job, _)| *job).collect::<Vec<_>>());
+            ahead(&ready.iter().map(|(job, ..)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
-        for (job, at) in ready {
-            let existed = fs::symlink_metadata(&job.local).is_ok();
-            match take_place(at, job, seal, keep) {
-                Ok(()) => {
-                    arrived.push(job.clone());
+        for (job, at, pulled_sum) in ready {
+            let there = fs::symlink_metadata(&job.local);
+            let existed = there.is_ok();
+            let linked = there.is_ok_and(|m| m.file_type().is_symlink());
+            let dir = job.local.parent().unwrap_or(root);
+            // The folders on the way are looked at again for every file, not once a batch: a
+            // link swapped in while the batch takes its place would lead the later files out.
+            let free = crate::disk::plainly_below(root, &job.local)
+                && !linked
+                && crate::disk::no_link_below(root, dir);
+            let placed_now = match free {
+                true => take_place(&at, job, seal, keep),
+                false => Err(crate::disk::LINK_IN_THE_WAY.to_string()),
+            };
+            if placed_now.is_err() {
+                let _ = fs::remove_file(&at);
+            }
+            match placed_now {
+                // A sealed copy gives the sum of its sealed bytes; a plain one keeps the sum
+                // its bytes were given as they came from the phone, if they came that way.
+                Ok(sum) => {
+                    arrived.push((job.clone(), sum.or(pulled_sum)));
                     placed.push((job, existed));
                 }
                 Err(e) => out.errors.push(failure(job, &e)),
@@ -138,6 +175,8 @@ pub(crate) fn pull(
                 let why = if undo_place(job, existed, keep) {
                     PIECE_PUT_BACK
                 } else {
+                    out.not_put_back.push(job.local.clone());
+                    out.not_put_back.push(crate::store::plain_path(&job.local));
                     PIECE_NOT_PUT_BACK
                 };
                 out.errors.push(failure(job, why));
@@ -145,7 +184,7 @@ pub(crate) fn pull(
         }
         each(&arrived);
         let all = arrived.len() == unit.jobs.len();
-        out.arrived.extend(arrived);
+        out.arrived.extend(arrived.into_iter().map(|(job, _)| job));
         // A file that did not arrive may mean the phone is gone: then every later pull fails too.
         if !all && let Some(why) = phone.interrupted() {
             out.stop = Some(why);
@@ -153,14 +192,71 @@ pub(crate) fn pull(
         }
         true
     };
-    for unit in group(jobs, root) {
-        if !step(&unit, &mut out) {
-            break;
+    // A unit still coming when the pull ends early is waited for as the scope ends; what it
+    // brought is not used.
+    std::thread::scope(|s| {
+        // The unit the phone is sending while the one before it takes its place: what `bring`
+        // gave, or None when Stop came first.
+        let mut coming: Option<std::thread::ScopedJoinHandle<'_, Option<Brought>>> = None;
+        for (i, (unit, stage)) in units.iter().zip(stages.iter().cycle()).enumerate() {
+            // A unit that came while the one before it took its place was announced then.
+            let came = coming
+                .take()
+                .map(|it| it.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            if hold() {
+                out.stop = Some(JobError::Stopped);
+                break;
+            }
+            if came.is_none() {
+                announce(unit);
+            }
+            let brought = came.flatten();
+            let (pulled, now) = match brought.unwrap_or_else(|| bring(phone, &unit.jobs, stage)) {
+                Ok(brought) => brought,
+                Err(e) => {
+                    let why = format!("the folder for new copies could not be used ({e})");
+                    out.errors
+                        .extend(unit.jobs.iter().map(|j| failure(j, &why)));
+                    continue;
+                }
+            };
+            let mut ready = Vec::new();
+            for (job, (at, landed)) in unit.jobs.iter().zip(pulled) {
+                match arrived_whole(&at, job).and_then(|()| now.unchanged(job)) {
+                    Ok(()) => ready.push((job, at, landed)),
+                    Err(e) => {
+                        drop(landed);
+                        let _ = fs::remove_file(&at);
+                        out.errors.push(failure(job, &e));
+                    }
+                }
+            }
+            // The next unit comes from the phone while this one takes its place, into the other
+            // staging folder: the phone and this computer's drive then work at the same time.
+            // Not when a file of this unit did not come and the phone is gone or stopped: then
+            // no pull starts after it, as before.
+            let then = i.saturating_add(1);
+            if let (Some(next), Some(next_stage)) = (units.get(then), stages.get(then % 2))
+                && (ready.len() == unit.jobs.len() || phone.interrupted().is_none())
+            {
+                announce(next);
+                // The thread works for the same job, so it sees its Stop and Pause.
+                let cancel = crate::job::Cancel::current();
+                coming = Some(s.spawn(move || {
+                    let _job = cancel.enter();
+                    (!hold()).then(|| bring(phone, &next.jobs, next_stage))
+                }));
+            }
+            if !place(unit, ready, &mut out) {
+                break;
+            }
         }
+    });
+    for stage in &stages {
+        let _ = fs::remove_dir_all(stage);
     }
-    let _ = fs::remove_dir_all(&tmp);
     report(Msg::Progress {
-        done,
+        done: done.get(),
         total,
         now: String::new(),
     });
@@ -194,7 +290,7 @@ struct Unit {
 /// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
 /// Windows alone, and the pieces of each app all in one step.
 fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
-    let apps_dir = root.join("apps");
+    let apps_dir = root.at(&BackupRel::fixed("apps"));
     let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
     let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
@@ -210,9 +306,12 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     }
     let mut units = Vec::new();
     for (dir, jobs) in batches {
-        for range in split(&jobs) {
+        // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
+        let sizes: Vec<usize> = split(&jobs).iter().map(|b| b.len()).collect();
+        let mut jobs = jobs.into_iter();
+        for size in sizes {
             units.push(Unit {
-                jobs: jobs[range].to_vec(),
+                jobs: jobs.by_ref().take(size).collect(),
                 together: false,
                 now: shown(&dir),
             });
@@ -235,21 +334,26 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     units
 }
 
-/// `jobs` cut into ranges of at most `BATCH` files and `BATCH_CHARS` characters of paths.
-fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<std::ops::Range<usize>> {
+/// `jobs` cut into batches of at most `BATCH` files and `BATCH_CHARS` characters of paths. A
+/// batch holds at least one file, however long its path.
+fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<&[J]> {
     let mut out = Vec::new();
-    let mut start = 0;
-    while start < jobs.len() {
-        let (mut end, mut len) = (start, 0);
-        while end < jobs.len()
-            && end - start < BATCH
-            && (end == start || len + jobs[end].borrow().remote.len() < BATCH_CHARS)
-        {
-            len += jobs[end].borrow().remote.len() + 3;
-            end += 1;
+    let mut rest = jobs;
+    while !rest.is_empty() {
+        let (mut take, mut len) = (0, 0usize);
+        for job in rest.iter().take(BATCH) {
+            let path = job.borrow().remote.len();
+            if take > 0 && len.saturating_add(path) >= BATCH_CHARS {
+                break;
+            }
+            len = len.saturating_add(path).saturating_add(3);
+            take = usize::saturating_add(take, 1);
         }
-        out.push(start..end);
-        start = end;
+        let Some((batch, next)) = rest.split_at_checked(take) else {
+            break;
+        };
+        out.push(batch);
+        rest = next;
     }
     out
 }
@@ -269,27 +373,71 @@ fn fresh_stage(tmp: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A unit's files as they came from the phone: where each landed, and what the phone said of
+/// them right after.
+type Brought = io::Result<(Vec<(PathBuf, Option<Landed>)>, SecondLook)>;
+
+/// A file that came whole and unchanged, ready to take its place: its job, where it landed, and
+/// the open copy with its sum when this app wrote it itself.
+type Ready<'a> = (&'a Job, PathBuf, Option<Landed>);
+
+/// Brings `jobs` from the phone into the staging folder `stage`, made new and empty first, and
+/// asks the phone again for each file's size and time.
+fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
+    fresh_stage(stage)?;
+    let pulled = fetch(phone, jobs, stage)?;
+    Ok((pulled, second_look(phone, jobs)))
+}
+
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
-/// came): files adb names right in one pull, each other file alone.
-fn fetch(phone: &dyn Device, jobs: &[Job], tmp: &Path) -> io::Result<Vec<PathBuf>> {
+/// came), with its open copy and sum when this app wrote it itself: files adb names right in
+/// one pull, each other file alone.
+fn fetch(
+    phone: &dyn Device,
+    jobs: &[Job],
+    tmp: &Path,
+) -> io::Result<Vec<(PathBuf, Option<Landed>)>> {
     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
-    let batch = tmp.join("batch");
+    let batch = tmp.at(&BackupRel::fixed("batch"));
     let in_batch = together.len() > 1;
+    // What this app wrote itself, by phone path: a batch holds one folder's files, so each
+    // path is there once.
+    let mut landed: HashMap<&str, Landed> = HashMap::new();
     if in_batch {
         fs::create_dir_all(&batch)?;
-        for range in split(&together) {
-            let remotes: Vec<&str> = together[range].iter().map(|j| j.remote.as_str()).collect();
-            phone.pull(&remotes, &batch);
+        for part in split(&together) {
+            // With the size and time the listing gave, so a phone that sends small files in
+            // one stream can check each against them.
+            let listed: Vec<Listed> = part
+                .iter()
+                .map(|j| Listed {
+                    remote: j.remote.as_str(),
+                    size: j.size,
+                    mtime: j.mtime,
+                })
+                .collect();
+            let came = phone.pull_listed(&listed, &batch);
+            landed.extend(
+                listed
+                    .into_iter()
+                    .zip(came)
+                    .filter_map(|(f, l)| Some((f.remote, l?))),
+            );
         }
     }
     let mut at = Vec::with_capacity(jobs.len());
     for (i, job) in jobs.iter().enumerate() {
-        if in_batch && same_name(job) {
-            at.push(batch.join(phone_name(&job.remote)));
+        // A name that is not one a backup can hold is never in the batch, as only files keeping
+        // their phone's name are, and those names were checked when they were given out.
+        let in_this = (in_batch && same_name(job))
+            .then(|| BackupRel::new(phone_name(&job.remote)))
+            .flatten();
+        if let Some(name) = in_this {
+            at.push((batch.at(&name), landed.remove(job.remote.as_str())));
         } else {
-            let one = tmp.join(format!("one-{i}"));
-            phone.pull(&[job.remote.as_str()], &one);
-            at.push(one);
+            let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
+            let came = phone.pull_landed(&[job.remote.as_str()], &one);
+            at.push((one, came.into_iter().next().flatten()));
         }
     }
     Ok(at)
@@ -355,76 +503,85 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
 }
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
-/// that fails the new copy is dropped.
+/// that fails the new copy is dropped. A sealed copy gives its SHA-256, made as it was written.
+/// A plain `pulled` file must be flushed to the drive first ([`crate::disk::flush_all`]).
 fn take_place(
     pulled: &Path,
     job: &Job,
     seal: Option<&crypt::Key>,
     keep: &dyn Fn(&Path, Keep) -> bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if let Some(dir) = job.local.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    // Sealed or not, asked here and not in store: the job's name says whether the backup seals
+    // this file, as `store::seal_in` decided when the job was made.
     if crate::store::is_sealed(&job.local) {
         let key = seal.ok_or("the backup's password is not entered")?;
         let staged = seal_into(pulled, &job.local, key, job.mtime).map_err(|e| e.to_string());
         let _ = fs::remove_file(pulled);
-        let staged = staged?;
+        let (staged, sum) = staged?;
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
         let plain = crate::store::plain_path(&job.local);
-        if !keep(&job.local, Keep::Replaced) || !keep(&plain, Keep::Removed) {
+        if !keep(&job.local, Keep::Replaced) {
             return Err("the older copy could not be moved into history".into());
         }
-        // With no sealed copy in its place, the plain one comes back from history.
-        return staged
-            .commit()
-            .map_err(|e| match keep(&plain, Keep::PutBack) {
+        if !keep(&plain, Keep::Removed) {
+            return Err(match keep(&job.local, Keep::PutBack) {
+                true => "the older copy could not be moved into history".into(),
+                false => "the older copy could not be moved into history, and the sealed one is in this run's history".into(),
+            });
+        }
+        // With no sealed copy in its place, both older copies come back from history.
+        return staged.commit().map(|()| Some(sum)).map_err(|e| {
+            let sealed = keep(&job.local, Keep::PutBack);
+            match keep(&plain, Keep::PutBack) && sealed {
                 true => e.to_string(),
                 false => format!("{e}; the older copy is in this run's history"),
-            });
+            }
+        });
     }
-    // adb named the file, so it is staged in `pulling` rather than beside its place; it is
-    // flushed to the drive before the rename, as `Staged::commit` does.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(pulled)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
+    // adb named the file, so it is staged in `pulling` rather than beside its place. [`pull`]
+    // flushed it to the drive already, with the rest of its batch: as `Staged::commit` does,
+    // before the rename.
     if !keep(&job.local, Keep::Replaced) {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
-    fs::rename(pulled, &job.local).map_err(|e| e.to_string())
+    // Antivirus can hold the new file for a moment. Without it in place, the older copy comes
+    // back from history.
+    crate::disk::rename_patiently(pulled, &job.local)
+        .map(|()| None)
+        .map_err(|e| {
+            let _ = fs::remove_file(pulled);
+            match keep(&job.local, Keep::PutBack) {
+                true => e.to_string(),
+                false => format!("{e}; the older copy is in this run's history"),
+            }
+        })
 }
 
 /// A sealed copy of the file at `plain`, staged beside `sealed` with the phone's time `mtime`,
-/// ready to commit.
+/// ready to commit, with the SHA-256 of the sealed bytes, made as they were written: what
+/// `checksums.sha256` lists for it, so the copy is not read again to be hashed.
 pub(crate) fn seal_into(
     plain: &Path,
     sealed: &Path,
     key: &crypt::Key,
     mtime: i64,
-) -> io::Result<Staged> {
-    let mut staged = Staged::new(sealed)?;
-    {
-        let file = staged.file()?;
-        let mut r = io::BufReader::new(fs::File::open(plain)?);
-        let mut w = io::BufWriter::new(&mut *file);
-        crypt::encrypt(key, &mut r, &mut w)?;
-        w.into_inner().map_err(|e| e.into_error())?;
-    }
+) -> io::Result<(Staged, String)> {
+    let (mut staged, sum) = crate::store::seal_staged_hashed(plain, sealed, key)?;
     if let Some(t) = system_time(mtime) {
         staged.file()?.set_modified(t)?;
     }
-    Ok(staged)
+    Ok((staged, sum))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::job::STOPPED;
-    use crate::phone::DISCONNECTED;
+    use crate::job::JobError;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -437,7 +594,7 @@ pub(crate) mod tests {
         pub(crate) files: HashMap<String, Vec<u8>>,
         pub(crate) times: HashMap<String, i64>,
         pub(crate) pulls_before_stop: usize,
-        pub(crate) why: &'static str,
+        pub(crate) why: JobError,
         pub(crate) pulls: AtomicUsize,
         pub(crate) asked: Mutex<Vec<Vec<String>>>,
         /// How many times `shell` was asked.
@@ -453,7 +610,7 @@ pub(crate) mod tests {
                     .collect(),
                 times: HashMap::new(),
                 pulls_before_stop: usize::MAX,
-                why: STOPPED,
+                why: JobError::Stopped,
                 pulls: AtomicUsize::new(0),
                 asked: Mutex::new(Vec::new()),
                 shells: AtomicUsize::new(0),
@@ -530,8 +687,8 @@ pub(crate) mod tests {
             !self.gone()
         }
 
-        fn interrupted(&self) -> Option<&'static str> {
-            self.gone().then_some(self.why)
+        fn interrupted(&self) -> Option<JobError> {
+            self.gone().then(|| self.why.clone())
         }
     }
 
@@ -562,25 +719,32 @@ pub(crate) mod tests {
         )
     }
 
+    /// Marks `root` as a backup with a password: a sealed file is bound to its place in one.
+    pub(crate) fn in_a_backup_with_a_password(root: &Path) {
+        fs::write(root.join(crate::password::LOCK), "{}").unwrap();
+    }
+
     #[test]
     fn seal_into_stages_a_sealed_copy_with_the_phone_time() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let k = crypt::Key::random();
         let plain = dir.path().join("pulled");
         fs::write(&plain, "photo").unwrap();
         let sealed = dir.path().join("a.jpg.pbenc");
 
-        let staged = seal_into(&plain, &sealed, &k, 1_700_000_000).unwrap();
+        let (staged, sum) = seal_into(&plain, &sealed, &k, 1_700_000_000).unwrap();
 
         let name = staged.path().file_name().unwrap().to_string_lossy();
         assert!(crate::disk::is_staging(&name), "{name}");
         assert!(!sealed.exists());
         staged.commit().unwrap();
+        assert_eq!(sum, crate::backup::sha256(&sealed).unwrap());
         assert_eq!(
             fs::metadata(&sealed).unwrap().modified().unwrap(),
             system_time(1_700_000_000).unwrap()
         );
-        let bytes = crypt::decrypt_bytes(&k, &fs::read(&sealed).unwrap()).unwrap();
+        let bytes = crate::store::open_bytes(&k, &sealed, &fs::read(&sealed).unwrap()).unwrap();
         assert_eq!(bytes.as_slice(), b"photo");
     }
 
@@ -609,6 +773,410 @@ pub(crate) mod tests {
             "bb"
         );
         assert!(!pulling(root).exists());
+    }
+
+    /// Files of one folder, two with an older copy in the backup and two new, and the phone's
+    /// newer copies of them: (phone path, path in the backup, older bytes, newer bytes).
+    const FOUR: [(&str, &str, Option<&str>, &str); 4] = [
+        (
+            "/sdcard/D/a.jpg",
+            "files/D/a.jpg",
+            Some("old a"),
+            "new a, longer",
+        ),
+        ("/sdcard/D/b.jpg", "files/D/b.jpg", None, "new b"),
+        (
+            "/sdcard/D/c.jpg",
+            "files/D/c.jpg",
+            Some("old c"),
+            "new c, longer",
+        ),
+        ("/sdcard/D/d.jpg", "files/D/d.jpg", None, "new d"),
+    ];
+
+    /// The backup `root` with the older copies of [`FOUR`].
+    fn four_old(root: &Path) {
+        fs::create_dir_all(root.join("files/D")).unwrap();
+        for (_, local, old, _) in FOUR {
+            if let Some(old) = old {
+                fs::write(root.join(local), old).unwrap();
+            }
+        }
+    }
+
+    /// Pulls [`FOUR`] into `root` with a history in `root/kept`, as the app keeps one.
+    fn pull_four(root: &Path) -> Pulled {
+        let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
+        pull_four_from(&phone, root)
+    }
+
+    /// Pulls [`FOUR`] as [`pull_four`] does, from a phone that sends them in one `tar` stream
+    /// through the adb server.
+    fn pull_four_streamed(root: &Path) -> Pulled {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        let fake = FakeServer::start(
+            &FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes())),
+            true,
+        );
+        let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+        let got = pull_four_from(&phone, root);
+        let streamed = fake
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("tar -cf -"));
+        assert!(streamed, "the four files were not sent in a stream");
+        got
+    }
+
+    /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
+    fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
+        let jobs = FOUR
+            .iter()
+            .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
+            .collect();
+        let kept = root.join("kept");
+        let keep = |p: &Path, how: Keep| {
+            let at = kept.join(p.file_name().unwrap());
+            match how {
+                Keep::Replaced => {
+                    fs::create_dir_all(&kept).unwrap();
+                    !p.exists() || fs::copy(p, &at).is_ok()
+                }
+                Keep::Removed => true,
+                Keep::PutBack => !at.exists() || fs::rename(&at, p).is_ok(),
+            }
+        };
+        pull(phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
+    }
+
+    /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
+    /// the whole new one. Returns how many are new.
+    fn each_old_or_whole_and_new(root: &Path, at: &str) -> usize {
+        let mut new = 0;
+        for (_, local, old, whole) in FOUR {
+            match (fs::read_to_string(root.join(local)).ok(), old) {
+                (Some(now), _) if now == whole => new += 1,
+                (Some(now), Some(old)) => assert_eq!(now, old, "{local}, {at}"),
+                (now, old) => assert_eq!(now.as_deref(), old, "{local}, {at}"),
+            }
+        }
+        new
+    }
+
+    /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
+    /// or an unplugged one makes it: a flush among them. Each file is then its older copy or
+    /// the whole new one, and only a file the pull says arrived is new.
+    #[test]
+    fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                four_old(root);
+                let at = format!("step {n}, {after:?}");
+
+                let (got, cut) = cut_off(n, after, || pull_four(root));
+
+                let new = each_old_or_whole_and_new(root, &at);
+                assert_eq!(new, got.arrived.len(), "{at}");
+                assert!(!pulling(root).exists(), "{at}");
+                if !cut {
+                    assert_eq!(new, FOUR.len());
+                    // A flush and a rename for each file.
+                    assert_eq!(n, 2 * FOUR.len());
+                    break;
+                }
+                if after == After::Works {
+                    assert_eq!(new, FOUR.len() - 1, "{at}");
+                }
+            }
+        }
+    }
+
+    /// A pull killed at any step, as a crash would end it: each file is its older copy or the
+    /// whole new one, and the next backup removes the staging folder it left.
+    #[test]
+    fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+            |root| {
+                pull_four(root);
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old(root);
+
+            let killed = app.run(n, root);
+
+            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
+            crate::backup::local::remove_stale_pulling(root);
+            let left: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != "files" && n != "kept")
+                .collect();
+            assert!(left.is_empty(), "step {n}: {left:?}");
+            if !killed {
+                assert_eq!(new, FOUR.len());
+                assert_eq!(n, 2 * FOUR.len());
+                break;
+            }
+        }
+    }
+
+    /// The same for small files that come in one `tar` stream: each step of the pull fails in
+    /// turn, alone or with every step after it, a new file in the staging folder among them.
+    /// Each file is then its older copy or the whole new one, and only a file the pull says
+    /// arrived is new. A copy that a failed step spoiled is made again alone.
+    #[test]
+    fn a_streamed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                four_old(root);
+                let at = format!("step {n}, {after:?}");
+
+                let (got, cut) = cut_off(n, after, || pull_four_streamed(root));
+
+                let new = each_old_or_whole_and_new(root, &at);
+                assert_eq!(new, got.arrived.len(), "{at}");
+                assert!(!pulling(root).exists(), "{at}");
+                if !cut {
+                    assert_eq!(new, FOUR.len());
+                    // A new file, a flush and a rename for each file.
+                    assert_eq!(n, 3 * FOUR.len());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The same, killed at any step as a crash would end it.
+    #[test]
+    fn a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+            |root| {
+                pull_four_streamed(root);
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old(root);
+
+            let killed = app.run(n, root);
+
+            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
+            crate::backup::local::remove_stale_pulling(root);
+            let left: Vec<_> = fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n != "files" && n != "kept")
+                .collect();
+            assert!(left.is_empty(), "step {n}: {left:?}");
+            if !killed {
+                assert_eq!(new, FOUR.len());
+                assert_eq!(n, 3 * FOUR.len());
+                break;
+            }
+        }
+    }
+
+    /// A [`FakePhone`] that says on `pulled` each time a pull has ended.
+    struct Telling {
+        phone: FakePhone,
+        pulled: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Device for Telling {
+        fn serial(&self) -> &str {
+            self.phone.serial()
+        }
+        fn id(&self) -> String {
+            self.phone.id()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.phone.shell(line)
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.phone.shell_to_end(line)
+        }
+        fn pull(&self, remotes: &[&str], to: &Path) {
+            self.phone.pull(remotes, to);
+            let _ = self.pulled.send(());
+        }
+        fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+            self.phone.push(locals, to)
+        }
+        fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+            self.phone.install(apks)
+        }
+        fn connected(&self) -> bool {
+            self.phone.connected()
+        }
+        fn interrupted(&self) -> Option<JobError> {
+            self.phone.interrupted()
+        }
+    }
+
+    /// Files in three folders, so three pulls, and the jobs for them in `root`.
+    fn three_folders(root: &Path) -> (FakePhone, Vec<Job>) {
+        let files = [
+            ("/sdcard/A/a.jpg", "a"),
+            ("/sdcard/B/b.jpg", "b"),
+            ("/sdcard/C/c.jpg", "c"),
+        ];
+        let jobs = files
+            .iter()
+            .map(|(remote, bytes)| {
+                let local = format!("files{}", remote.trim_start_matches("/sdcard"));
+                job(root, remote, &local, bytes.len())
+            })
+            .collect();
+        (FakePhone::new(&files), jobs)
+    }
+
+    /// The first folder's file waits, as it takes its place, for the second folder's pull to
+    /// end: only a pull made beside it can, so the test would hang without one.
+    #[test]
+    fn the_next_batch_comes_from_the_phone_while_this_one_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let (pulled, ended) = std::sync::mpsc::channel();
+        let phone = Telling { phone, pulled };
+        let waited = std::cell::Cell::new(false);
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("a.jpg") {
+                let wait = std::time::Duration::from_secs(60);
+                // The first folder's own pull, then the second's.
+                waited.set(ended.recv_timeout(wait).is_ok() && ended.recv_timeout(wait).is_ok());
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(waited.get());
+        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        assert!(!pulling(root).exists() && !pulling_next(root).exists());
+    }
+
+    /// Progress names each folder before its pull ends, even one that comes while the folder
+    /// before it takes its place: the window shows what is coming from the phone.
+    #[test]
+    fn progress_names_each_folder_before_it_comes_from_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let (pulled, ended) = std::sync::mpsc::channel();
+        let phone = Telling { phone, pulled };
+        // Pulls ended when each folder was named.
+        let named = RefCell::new(Vec::new());
+        let ends = std::cell::Cell::new(0);
+        let report = |msg: Msg| {
+            if let Msg::Progress { now, .. } = msg
+                && !now.is_empty()
+            {
+                ends.set(ends.get() + ended.try_iter().count());
+                named.borrow_mut().push((now, ends.get()));
+            }
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &report,
+            &|_| {},
+        );
+
+        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        let named = named.into_inner();
+        let folders: Vec<&str> = named.iter().map(|(now, _)| now.as_str()).collect();
+        assert_eq!(folders, ["files/A", "files/B", "files/C"]);
+        for (k, (now, ends)) in named.iter().enumerate() {
+            assert!(*ends <= k, "{now} was named after {ends} pulls ended");
+        }
+    }
+
+    /// Stop while a folder's files take their place: they are kept, the next folder, which may
+    /// already be coming, is not, and no pull starts after it.
+    #[test]
+    fn a_stop_while_a_batch_takes_its_place_keeps_nothing_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (phone, jobs) = three_folders(root);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("a.jpg") {
+                cancel.stop();
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert_eq!(got.stop, Some(JobError::Stopped));
+        assert_eq!(got.arrived.len(), 1);
+        assert!(root.join("files/A/a.jpg").exists());
+        assert!(!root.join("files/B/b.jpg").exists());
+        assert!(phone.pulls.load(Ordering::Relaxed) <= 2);
+        assert!(!pulling(root).exists() && !pulling_next(root).exists());
+    }
+
+    /// A junction swapped in for the batch's folder while the batch takes its place: each later
+    /// file looks at the folders on its way again, so none is written through it.
+    #[test]
+    fn a_junction_swapped_in_mid_batch_refuses_the_later_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names = ["a.jpg", "b.jpg", "c.jpg"];
+        let phone = FakePhone::new(&[
+            ("/sdcard/D/a.jpg", "x"),
+            ("/sdcard/D/b.jpg", "x"),
+            ("/sdcard/D/c.jpg", "x"),
+        ]);
+        let jobs = names
+            .iter()
+            .map(|n| job(root, &format!("/sdcard/D/{n}"), &format!("files/D/{n}"), 1))
+            .collect();
+        fs::create_dir_all(root.join("files/D")).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let keep = |p: &Path, _: Keep| {
+            if p.ends_with("b.jpg") && !swapped.replace(true) {
+                let folder = root.join("files").join("D");
+                fs::rename(&folder, root.join("files").join("D-moved")).unwrap();
+                crate::disk::link_folder(outside.path(), &folder);
+            }
+            true
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(!outside.path().join("c.jpg").exists());
+        assert!(
+            got.errors
+                .iter()
+                .any(|e| e.contains("c.jpg") && e.contains("link or junction")),
+            "{:?}",
+            got.errors
+        );
     }
 
     #[test]
@@ -650,7 +1218,7 @@ pub(crate) mod tests {
             true
         };
         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
-        assert_eq!(got.stop, Some(STOPPED));
+        assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.arrived.len(), 1);
         assert!(!root.join("files/D/new.jpg").exists());
         assert_eq!(
@@ -670,12 +1238,12 @@ pub(crate) mod tests {
         let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "xx")).collect();
         let mut phone = FakePhone::new(&files);
         phone.pulls_before_stop = 1;
-        phone.why = DISCONNECTED;
+        phone.why = JobError::Disconnected;
         let jobs = (0..5)
             .map(|i| job(root, &names[i], &format!("files/F{i}/x.jpg"), 2))
             .collect();
         let got = pull_all(&phone, jobs, root);
-        assert_eq!(got.stop, Some(DISCONNECTED));
+        assert_eq!(got.stop, Some(JobError::Disconnected));
         assert_eq!(phone.pulls.load(Ordering::Relaxed), 2);
     }
 
@@ -727,10 +1295,10 @@ pub(crate) mod tests {
             job(root, "/sdcard/D/b.jpg", "files/D/b.jpg", 5),
         ];
         let heard = RefCell::new(Vec::new());
-        let each = |js: &[Job]| {
+        let each = |js: &[Arrived]| {
             heard
                 .borrow_mut()
-                .extend(js.iter().map(|j| j.remote.clone()))
+                .extend(js.iter().map(|(j, _)| j.remote.clone()))
         };
         let got = pull(
             &phone,
@@ -777,6 +1345,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_file_is_sealed_with_the_phones_time() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         let key = crypt::Key::random();
         let phone = FakePhone::new(&[("/sdcard/a.txt", "secret")]);
@@ -792,9 +1361,12 @@ pub(crate) mod tests {
             &|_| {},
         );
         assert_eq!(got.arrived.len(), 1, "{:?}", got.errors);
-        let sealed = fs::read(root.join("files/a.txt.pbenc")).unwrap();
+        let at = root.join("files/a.txt.pbenc");
+        let sealed = fs::read(&at).unwrap();
         assert_eq!(
-            crypt::decrypt_bytes(&key, &sealed).unwrap().as_slice(),
+            crate::store::open_bytes(&key, &at, &sealed)
+                .unwrap()
+                .as_slice(),
             b"secret"
         );
         let meta = fs::metadata(root.join("files/a.txt.pbenc")).unwrap();
@@ -805,6 +1377,7 @@ pub(crate) mod tests {
     #[test]
     fn a_new_sealed_copy_moves_the_plain_one_aside() {
         let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
         let root = dir.path();
         fs::create_dir_all(root.join("files")).unwrap();
         fs::write(root.join("files/a.txt"), "old plain").unwrap();
@@ -871,6 +1444,66 @@ pub(crate) mod tests {
             fs::read_to_string(root.join("files/a.txt")).unwrap(),
             "old plain"
         );
+    }
+
+    #[test]
+    fn a_sealed_copy_that_cannot_take_its_place_gives_back_every_copy_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        let key = crypt::Key::random();
+        let job = job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 3);
+        // A folder where the sealed copy goes, so it cannot be renamed into place.
+        fs::create_dir_all(job.local.join("in the way")).unwrap();
+        let plain = root.join("files/a.txt");
+        let asked = RefCell::new(Vec::new());
+        let keep = |p: &Path, how: Keep| {
+            asked.borrow_mut().push((p.to_path_buf(), how));
+            true
+        };
+
+        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+
+        let asked = asked.borrow();
+        assert_eq!(
+            asked[..2],
+            [
+                (job.local.clone(), Keep::Replaced),
+                (plain.clone(), Keep::Removed)
+            ]
+        );
+        assert!(
+            asked.contains(&(job.local.clone(), Keep::PutBack)),
+            "{asked:?}"
+        );
+        assert!(asked.contains(&(plain, Keep::PutBack)), "{asked:?}");
+    }
+
+    #[test]
+    fn a_plain_copy_that_cannot_move_aside_gives_the_sealed_one_back() {
+        let dir = tempfile::tempdir().unwrap();
+        in_a_backup_with_a_password(dir.path());
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        let key = crypt::Key::random();
+        let job = job(root, "/sdcard/a.txt", "files/a.txt.pbenc", 3);
+        let asked = RefCell::new(Vec::new());
+        let keep = |p: &Path, how: Keep| {
+            asked.borrow_mut().push((p.to_path_buf(), how));
+            how != Keep::Removed
+        };
+
+        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+
+        assert!(
+            asked.borrow().contains(&(job.local.clone(), Keep::PutBack)),
+            "{:?}",
+            asked.borrow()
+        );
+        assert!(!job.local.exists());
     }
 
     #[test]
@@ -1010,6 +1643,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_that_cannot_take_its_place_gives_the_older_copy_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pulled = root.join("pulled");
+        fs::write(&pulled, "new").unwrap();
+        // A folder where the file goes: the move cannot happen.
+        let job = job(root, "/sdcard/a.jpg", "files/a.jpg", 3);
+        fs::create_dir_all(job.local.join("in the way")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let keep = |_: &Path, how: Keep| {
+            asked.borrow_mut().push(how);
+            true
+        };
+
+        assert!(take_place(&pulled, &job, None, &keep).is_err());
+        assert_eq!(*asked.borrow(), [Keep::Replaced, Keep::PutBack]);
+        assert!(!pulled.exists());
+    }
+
+    #[test]
     fn an_app_whose_piece_cannot_take_its_place_gets_its_old_pieces_back() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1075,5 +1728,369 @@ pub(crate) mod tests {
             fs::read_to_string(root.join("apps/com.x/BASE (2).apk")).unwrap(),
             "other"
         );
+    }
+
+    /// The pull a backup makes, through the adb server's own protocol: on a phone with shell
+    /// protocol v2 and on an old one without it, as Android 6 is. No adb.exe is started.
+    #[test]
+    fn a_pull_through_the_adb_server_places_every_file_on_new_and_old_phones() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        for v2 in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let fake = FakeServer::start(
+                &[
+                    ("/sdcard/D/a.jpg", b"aaaa"),
+                    ("/sdcard/D/b.jpg", b"bb"),
+                    ("/sdcard/E/c.jpg", b"c"),
+                ],
+                v2,
+            );
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let jobs = vec![
+                job(root, "/sdcard/D/a.jpg", "D/a.jpg", 4),
+                job(root, "/sdcard/D/b.jpg", "D/b.jpg", 2),
+                job(root, "/sdcard/E/c.jpg", "E/c.jpg", 1),
+            ];
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert!(got.errors.is_empty(), "{:?}", got.errors);
+            assert_eq!(got.arrived.len(), 3);
+            for (at, bytes) in [
+                ("D/a.jpg", &b"aaaa"[..]),
+                ("D/b.jpg", b"bb"),
+                ("E/c.jpg", b"c"),
+            ] {
+                assert_eq!(fs::read(root.join(at)).unwrap(), bytes);
+            }
+            assert_eq!(phone.link().took_over(), 0);
+            assert_eq!(crate::phone::adb_started(SERIAL), 0);
+        }
+    }
+
+    /// A thousand small files of one folder pulled through the adb server from a phone whose
+    /// `tar` does as `tar` says, giving the fake server for its counts. Asserts that every file
+    /// arrived whole with the SHA-256 of its bytes, that no adb.exe was
+    /// started, that each copy was opened once (written and flushed through the same handle)
+    /// and that each sum is its bytes', so none is read again to be hashed.
+    fn a_thousand_through_the_adb_server(
+        tar: crate::phone::wire::fake::Tar,
+    ) -> crate::phone::wire::fake::FakeServer {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files: Vec<(String, Vec<u8>)> = (0..1000)
+            .map(|i| {
+                (
+                    format!("/sdcard/DCIM/{i}.jpg"),
+                    format!("photo {i}").into_bytes(),
+                )
+            })
+            .collect();
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        fake.tar_is(tar);
+        let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+        let jobs = files
+            .iter()
+            .enumerate()
+            .map(|(i, (p, b))| job(root, p, &format!("DCIM/{i}.jpg"), b.len()))
+            .collect();
+        let sums = RefCell::new(Vec::new());
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &|_| {},
+            &|_, _| true,
+            &quiet,
+            &|arrived| sums.borrow_mut().extend(arrived.iter().cloned()),
+        );
+
+        assert!(got.errors.is_empty(), "{:?}", &got.errors[..3]);
+        assert_eq!(got.arrived.len(), 1000);
+        assert_eq!(crate::phone::adb_started(SERIAL), 0);
+        assert_eq!(phone.link().took_over(), 0);
+        assert_eq!(crate::disk::opened_under(root), 1000);
+        let sums = sums.into_inner();
+        assert_eq!(sums.len(), 1000);
+        for (job, sum) in sums {
+            assert_eq!(sum, Some(crate::backup::sha256(&job.local).unwrap()));
+        }
+        fake
+    }
+
+    /// Counting test, on a phone with no `tar`: a thousand files pulled through the adb server
+    /// start no adb.exe at all and are each opened once, on one sync connection.
+    #[test]
+    fn a_thousand_files_through_the_adb_server_start_no_adb_exe_and_open_each_once() {
+        let fake = a_thousand_through_the_adb_server(crate::phone::wire::fake::Tar::Missing);
+
+        // One sync connection for the whole job, though the files came in five batches.
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1000);
+    }
+
+    /// Counting test, on a phone whose `tar` passed its test: a thousand small files come in
+    /// one `tar` stream for each batch of the pull, not one request each, and still each is
+    /// opened once and hashed as it is written.
+    #[test]
+    fn a_thousand_small_files_come_in_one_stream_a_batch() {
+        let fake = a_thousand_through_the_adb_server(crate::phone::wire::fake::Tar::Good);
+
+        let lines = fake.lines.lock().unwrap();
+        let streams = lines.iter().filter(|l| l.starts_with("tar -cf -")).count();
+        // The test of the phone's tar, then one stream for each batch of 200.
+        assert_eq!(streams, 1000 / BATCH);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains("pb-tar-probe")).count(),
+            1
+        );
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 0);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 0);
+        // Every request: the test, the streams, and one line a batch asking each file's size
+        // and time again (shell_each's lines of at most 100 paths): no longer one a file.
+        let asked_again = lines.iter().filter(|l| l.starts_with("stat ")).count();
+        assert_eq!(asked_again, 10);
+        assert_eq!(lines.len(), 1 + streams + asked_again);
+    }
+
+    /// However the adb server fails mid-copy, with no adb.exe to take over, no file takes its
+    /// place with wrong or missing bytes: each is a clear error of its own and the older copy
+    /// stays.
+    #[test]
+    fn a_copy_the_adb_server_spoils_never_takes_its_place() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::Link;
+        use crate::phone::wire::fake::{FakeServer, Fault, SERIAL};
+        let data: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
+        for fault in [
+            Fault::CutMidFile,
+            Fault::LongChunk,
+            Fault::SyncFail,
+            Fault::Short,
+            Fault::Nonsense,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("D")).unwrap();
+            fs::write(root.join("D/a.bin"), "old").unwrap();
+            let fake = FakeServer::start(
+                &[("/sdcard/D/a.bin", &data), ("/sdcard/D/b.bin", &data)],
+                true,
+            );
+            fake.fail_with(fault);
+            let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
+            let jobs = vec![
+                job(root, "/sdcard/D/a.bin", "D/a.bin", data.len()),
+                job(root, "/sdcard/D/b.bin", "D/b.bin", data.len()),
+            ];
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert!(got.arrived.is_empty(), "{fault:?}");
+            assert_eq!(got.errors.len(), 2, "{fault:?}: {:?}", got.errors);
+            assert_eq!(fs::read(root.join("D/a.bin")).unwrap(), b"old", "{fault:?}");
+            assert!(!root.join("D/b.bin").exists(), "{fault:?}");
+        }
+    }
+    /// However a phone's `tar` stream goes wrong, with no adb.exe to take over and each file's
+    /// own copy failing too, no file takes its place with wrong or missing bytes: each is its
+    /// whole new copy, or a clear error with the older copy kept.
+    #[test]
+    fn a_stream_that_goes_wrong_never_puts_a_wrong_file_in_place() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::Link;
+        use crate::phone::wire::fake::{FakeServer, Fault, SERIAL, Tar};
+        let new: Vec<Vec<u8>> = (0..5u8)
+            .map(|i| vec![i + 1; 1000 + usize::from(i)])
+            .collect();
+        for tar in [
+            Tar::Vanished,
+            Tar::CutMidFile,
+            Tar::NoEnd,
+            Tar::Extra,
+            Tar::Drop,
+            Tar::Renamed,
+            Tar::WrongSize,
+            Tar::WrongTime,
+            Tar::Escape,
+            Tar::Garbage,
+            Tar::Twice,
+            Tar::Link,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("D")).unwrap();
+            let remotes: Vec<String> = (0..5).map(|i| format!("/sdcard/D/{i}.bin")).collect();
+            for i in 0..5 {
+                fs::write(root.join(format!("D/{i}.bin")), "old").unwrap();
+            }
+            let on_phone: Vec<(&str, &[u8])> = remotes
+                .iter()
+                .zip(&new)
+                .map(|(r, b)| (r.as_str(), b.as_slice()))
+                .collect();
+            let fake = FakeServer::start(&on_phone, true);
+            fake.tar_is(tar);
+            fake.fail_with(Fault::SyncFail);
+            let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
+            let jobs = (0..5)
+                .map(|i| job(root, &remotes[i], &format!("D/{i}.bin"), new[i].len()))
+                .collect();
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert_eq!(got.arrived.len() + got.errors.len(), 5, "{tar:?}");
+            // Only a stream with no end brings every file whole.
+            assert_eq!(got.errors.is_empty(), tar == Tar::NoEnd, "{tar:?}");
+            for (i, bytes) in new.iter().enumerate() {
+                let now = fs::read(root.join(format!("D/{i}.bin"))).unwrap();
+                let arrived = got.arrived.iter().any(|j| j.remote == remotes[i]);
+                let want = if arrived { bytes.as_slice() } else { b"old" };
+                assert_eq!(now, want, "{tar:?}: {i}");
+            }
+            assert!(!root.join("extra.jpg").exists() && !dir.path().join("0.bin").exists());
+        }
+    }
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL};
+        use std::time::Instant;
+
+        /// What one shell line costs the direct way, against a fake adb server on this
+        /// computer (a real phone adds its own time on the cable), and a 20,000-file pull
+        /// through it into a backup folder: written, hashed, flushed and placed.
+        #[test]
+        #[ignore = "timing run"]
+        fn shell_lines_and_twenty_thousand_files_through_the_adb_server() {
+            let files: Vec<(String, Vec<u8>)> = (0..20_000)
+                .map(|i| {
+                    (
+                        format!("/sdcard/D{}/{i}.jpg", i / 1000),
+                        vec![(i % 251) as u8; 4096],
+                    )
+                })
+                .collect();
+            let on_phone: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let fake = FakeServer::start(&on_phone, true);
+            let lines = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let mut took: Vec<f64> = (0..200)
+                .map(|_| {
+                    let started = Instant::now();
+                    lines.shell("echo hi").unwrap();
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let jobs = files
+                .iter()
+                .enumerate()
+                .map(|(i, (p, b))| job(root, p, &format!("D{}/{i}.jpg", i / 1000), b.len()))
+                .collect();
+
+            let started = Instant::now();
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &|_| {},
+                &|_| {},
+            );
+            let pulled = started.elapsed();
+
+            assert_eq!(got.arrived.len(), 20_000);
+            assert_eq!(phone.link().took_over(), 0);
+            println!(
+                "direct: shell line (median of 200) {:.2} ms; 20,000 files pulled and placed in {:.1} s ({:.2} ms a file)",
+                took[100],
+                pulled.as_secs_f64(),
+                pulled.as_secs_f64() * 1000.0 / 20_000.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_folders_files_go_in_batches_in_their_order() {
+        let root = Path::new("D:\\Backup");
+        let job = |name: String| Job {
+            remote: format!("/sdcard/DCIM/{name}"),
+            size: 1,
+            mtime: 1,
+            local: root.join("files").join("DCIM").join(&name),
+        };
+        let mut names: Vec<String> = (0..450).map(|i| format!("{i:04}.jpg")).collect();
+        // Long names end a batch early, by the characters its paths take.
+        names.extend((0..5).map(|i| format!("{i}{}", "x".repeat(9_000))));
+        let jobs: Vec<Job> = names.into_iter().map(job).collect();
+        let expected: Vec<Vec<String>> = split(&jobs)
+            .iter()
+            .map(|b| b.iter().map(|j| j.remote.clone()).collect())
+            .collect();
+
+        let units = group(jobs, root);
+
+        let got: Vec<Vec<String>> = units
+            .iter()
+            .map(|u| u.jobs.iter().map(|j| j.remote.clone()).collect())
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            got.iter().map(Vec::len).collect::<Vec<_>>(),
+            [200, 200, 52, 2, 1]
+        );
+        let shown = Path::new("files").join("DCIM").display().to_string();
+        assert!(units.iter().all(|u| !u.together && u.now == shown));
     }
 }

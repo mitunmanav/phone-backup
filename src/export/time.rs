@@ -8,12 +8,72 @@ pub(crate) type Parts = [u16; 6];
 
 /// Phone time in ms as "2026-10-31 14:05" in this computer's time zone; the raw text if it is not a time.
 pub(crate) fn when(ms: &str) -> String {
-    ms.parse()
-        .ok()
-        .and_then(local)
-        .map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
-            format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
-        })
+    ms.parse().map_or(ms.to_string(), when_ms)
+}
+
+/// [`when`] for a time already read as a number; the number itself if it is not a date.
+pub(crate) fn when_ms(ms: i64) -> String {
+    local(ms).map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
+        format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
+    })
+}
+
+/// This computer's time zone as Windows gives it, None when it could not be read.
+#[cfg(windows)]
+type Zone = Option<windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>;
+
+#[cfg(windows)]
+thread_local! {
+    /// The zone [`hold_zone`] read for this thread, while it is held.
+    static HELD: std::cell::RefCell<Option<Zone>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static ZONE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the time zone read by [`hold_zone`] until it is dropped.
+#[must_use]
+pub(crate) struct ZoneHeld {
+    #[cfg(windows)]
+    before: Option<Zone>,
+}
+
+/// Reads this computer's time zone once for every local time this thread works out until the
+/// answer is dropped, so a long list of times does not ask Windows for each one.
+pub(crate) fn hold_zone() -> ZoneHeld {
+    #[cfg(windows)]
+    {
+        let zone = read_zone();
+        ZoneHeld {
+            before: HELD.with(|h| h.borrow_mut().replace(zone)),
+        }
+    }
+    #[cfg(not(windows))]
+    ZoneHeld {}
+}
+
+#[cfg(windows)]
+impl Drop for ZoneHeld {
+    fn drop(&mut self) {
+        HELD.with(|h| *h.borrow_mut() = self.before.take());
+    }
+}
+
+/// The zone with its rules for every year: an old time gets the daylight saving rules of its
+/// own year, not this year's, which could put it an hour off.
+#[cfg(windows)]
+fn read_zone() -> Zone {
+    use windows_sys::Win32::System::Time::GetDynamicTimeZoneInformation;
+    #[cfg(test)]
+    ZONE_READS.with(|n| n.set(n.get().saturating_add(1)));
+    // SAFETY: the call only fills the struct it is given.
+    unsafe {
+        let mut zone = std::mem::zeroed();
+        let answer = GetDynamicTimeZoneInformation(&mut zone);
+        zone_found(answer, &zone).copied()
+    }
 }
 
 /// Phone time in ms as "20260131T140500Z"; None for a year outside 1 to 9999.
@@ -29,59 +89,94 @@ pub(crate) fn utc_date(ms: i64) -> Option<String> {
 /// A Unix time in ms in UTC; None for a year outside 1 to 9999.
 pub(crate) fn utc(ms: i64) -> Option<Parts> {
     let secs = ms.div_euclid(1000);
-    let (y, mo, d) = civil(secs.div_euclid(86_400));
+    let (y, mo, d) = civil(secs.div_euclid(86_400))?;
     let day = secs.rem_euclid(86_400);
     let year = u16::try_from(y).ok().filter(|y| (1..=9999).contains(y))?;
     // Each part is under 86,400, so it fits.
-    let part = |n: i64| n as u16;
+    let part = |n: i64| u16::try_from(n).ok();
     Some([
         year,
         mo,
         d,
-        part(day / 3600),
-        part(day % 3600 / 60),
-        part(day % 60),
+        part(day / 3600)?,
+        part(day % 3600 / 60)?,
+        part(day % 60)?,
     ])
 }
 
 /// Year, month and day of a count of days from 1970-01-01, in the calendar used today
-/// (H. Hinnant's "days from civil" turned around).
-fn civil(days: i64) -> (i64, u16, u16) {
-    let z = days + 719_468;
+/// (H. Hinnant's "days from civil" turned around). None only for a count of days so far off
+/// that the year does not fit.
+fn civil(days: i64) -> Option<(i64, u16, u16)> {
+    let z = days.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u16;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u16;
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
+    let yoe = doe
+        .checked_sub(doe / 1460)?
+        .checked_add(doe / 36_524)?
+        .checked_sub(doe / 146_096)?
+        / 365;
+    let doy = doe.checked_sub(
+        yoe.checked_mul(365)?
+            .checked_add(yoe / 4)?
+            .checked_sub(yoe / 100)?,
+    )?;
+    let mp = doy.checked_mul(5)?.checked_add(2)? / 153;
+    let day = doy
+        .checked_sub(mp.checked_mul(153)?.checked_add(2)? / 5)?
+        .checked_add(1)?;
+    let month = if mp < 10 {
+        mp.checked_add(3)?
+    } else {
+        mp.checked_sub(9)?
+    };
+    let month = u16::try_from(month).ok()?;
+    let year = yoe
+        .checked_add(era.checked_mul(400)?)?
+        .checked_add(i64::from(month <= 2))?;
+    Some((year, month, u16::try_from(day).ok()?))
 }
 
 /// A Unix time in ms in this computer's time zone.
 #[cfg(windows)]
 pub(crate) fn local(ms: i64) -> Option<Parts> {
     use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx,
+    };
     // FILETIME counts 100 ns steps from 1601.
     let t = u64::try_from(ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?).ok()?;
     let ft = FILETIME {
-        dwLowDateTime: t as u32,
-        dwHighDateTime: (t >> 32) as u32,
+        dwLowDateTime: u32::try_from(t & u64::from(u32::MAX)).ok()?,
+        dwHighDateTime: u32::try_from(t >> 32).ok()?,
     };
-    // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
+    // SAFETY: each call only reads and fills the structs it is given.
     let s = unsafe {
         let mut utc = std::mem::zeroed();
         if FileTimeToSystemTime(&ft, &mut utc) == 0 {
             return None;
         }
+        let zone = HELD.with(|h| *h.borrow()).unwrap_or_else(read_zone);
         let mut s = utc;
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s) == 0 {
+        let done = match &zone {
+            Some(zone) => SystemTimeToTzSpecificLocalTimeEx(zone, &utc, &mut s),
+            // The zone could not be read: the current zone as Windows keeps it, not UTC.
+            None => SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut s),
+        };
+        if done == 0 {
             return None;
         }
         s
     };
     Some([s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond]).filter(|p| p[0] <= 9999)
+}
+
+/// The zone `GetDynamicTimeZoneInformation` filled in, or None when it answered
+/// TIME_ZONE_ID_INVALID: the zone is then left all zeros, which reads every time as UTC.
+#[cfg(windows)]
+fn zone_found<T>(answer: u32, zone: &T) -> Option<&T> {
+    use windows_sys::Win32::System::Time::TIME_ZONE_ID_INVALID;
+    (answer != TIME_ZONE_ID_INVALID).then_some(zone)
 }
 
 /// A Unix time in ms in this computer's time zone: UTC off Windows, where the app does not run.
@@ -90,9 +185,129 @@ pub(crate) fn local(ms: i64) -> Option<Parts> {
     utc(ms)
 }
 
+/// The moment of the clock time `local` (written as if it were UTC), with `offset_at` giving
+/// this computer's offset from UTC in minutes at a moment. The offset is the one at the moment
+/// itself: the one at `local` read as UTC can be the other side of a clock change, an hour off.
+pub(crate) fn utc_of_local(local: i64, offset_at: impl Fn(i64) -> Option<i16>) -> Option<i64> {
+    let near = local.checked_sub(i64::from(offset_at(local)?).checked_mul(60)?)?;
+    local.checked_sub(i64::from(offset_at(near)?).checked_mul(60)?)
+}
+
+/// This computer's offset from UTC in minutes at the UTC second `utc_seconds`, with the clock
+/// rules of that moment's own year, as [`local`] reads them.
+#[cfg(windows)]
+pub(crate) fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
+    use mtp_rs::mtp::{DateTime, UtcOffset};
+    let [y, mo, d, h, mi, s] = local(utc_seconds.checked_mul(1000)?)?;
+    let part = |n: u16| u8::try_from(n).ok();
+    let local_as_utc = DateTime::new(y, part(mo)?, part(d)?, part(h)?, part(mi)?, part(s)?)?
+        .to_unix_seconds_with_fallback(UtcOffset::UTC)?;
+    let offset_seconds = local_as_utc.checked_sub(utc_seconds)?;
+    i16::try_from(offset_seconds / 60).ok()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Local time is Windows' own; this checks the call works for old and new years alike.
+    #[cfg(windows)]
+    #[test]
+    fn local_time_is_found_for_old_and_new_years() {
+        for ms in [0, 631_152_000_000, 1_767_225_600_000, 4_102_444_800_000] {
+            let [y, mo, d, h, mi, _] = local(ms).unwrap();
+            let [uy, ..] = utc(ms).unwrap();
+            assert!(y.abs_diff(uy) <= 1 && (1..=12).contains(&mo) && (1..=31).contains(&d));
+            assert!(h < 24 && mi < 60);
+        }
+    }
+
+    /// The offset an MTP file time is read with follows the clock rules of the time's own year:
+    /// the United States moved its spring change from April to March in 2007.
+    #[cfg(windows)]
+    #[test]
+    fn a_utc_offset_follows_the_rules_of_its_own_year() {
+        use windows_sys::Win32::System::Time::EnumDynamicTimeZoneInformation;
+        let eastern = (0..)
+            .map_while(|i| {
+                // SAFETY: the call only fills the struct it is given.
+                unsafe {
+                    let mut zone = std::mem::zeroed();
+                    (EnumDynamicTimeZoneInformation(i, &mut zone) == 0).then_some(zone)
+                }
+            })
+            .find(|z| {
+                String::from_utf16_lossy(&z.TimeZoneKeyName).starts_with("Eastern Standard Time\0")
+            })
+            .unwrap();
+        let _held = ZoneHeld {
+            before: HELD.with(|h| h.borrow_mut().replace(Some(eastern))),
+        };
+
+        // 15 March 2006, 12:00 UTC: New York was still on winter time, UTC-5.
+        assert_eq!(pc_utc_offset_minutes_at(1_142_424_000), Some(-300));
+        // 15 March 2026, 12:00 UTC: summer time, UTC-4.
+        assert_eq!(pc_utc_offset_minutes_at(1_773_576_000), Some(-240));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_zone_windows_could_not_read_is_not_used() {
+        use windows_sys::Win32::System::Time::TIME_ZONE_ID_INVALID;
+        let zone = [0u8; 4];
+        assert_eq!(zone_found(TIME_ZONE_ID_INVALID, &zone), None);
+        // Unknown, standard time and daylight saving time: the zone was read.
+        for answer in [0, 1, 2] {
+            assert_eq!(zone_found(answer, &zone), Some(&zone));
+        }
+    }
+
+    #[test]
+    fn a_time_in_ms_reads_as_its_text_does() {
+        for ms in [
+            0,
+            -1,
+            1_767_225_600_000,
+            951_782_400_000,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            assert_eq!(when_ms(ms), when(&ms.to_string()));
+        }
+    }
+
+    #[test]
+    fn local_times_are_the_same_while_the_zone_is_held() {
+        let times = [0, 631_152_000_000, 1_767_225_600_000, 1_782_864_000_000];
+        let free: Vec<_> = times.iter().map(|&ms| local(ms)).collect();
+        let outer = hold_zone();
+        let inner = hold_zone();
+        drop(inner);
+        let held: Vec<_> = times.iter().map(|&ms| local(ms)).collect();
+        drop(outer);
+        assert_eq!(free, held);
+    }
+
+    /// The zone is asked for once while it is held, so an export does not ask for each time.
+    #[cfg(windows)]
+    #[test]
+    fn the_zone_is_read_once_while_it_is_held() {
+        let reads = || ZONE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        let held = hold_zone();
+        for ms in [0, 1_767_225_600_000, 1_782_864_000_000] {
+            assert!(local(ms).is_some());
+        }
+        assert_eq!(reads() - before, 1);
+        drop(held);
+        local(0);
+        assert_eq!(reads() - before, 2);
+    }
 
     #[test]
     fn works_out_utc_dates_without_the_system() {

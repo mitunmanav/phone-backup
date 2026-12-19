@@ -1,0 +1,4 @@
+files/Docs/_CON.txt	/sdcard/Docs/CON.txt
+storage_SD/a_b.txt	storage_SD/a:b.txt
+../outside	/sdcard/x
+no tab

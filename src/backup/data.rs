@@ -2,12 +2,13 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
 use crate::export::mms_tables;
+use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
-use crate::store::{plain_size, read_text};
+use crate::store::{self, plain_size, read_text};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
@@ -32,41 +33,19 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // A copy there that cannot be read is still replaced, not added.
     let existed = target.exists();
     let old = fs::read(&target).ok();
-    // A sealed copy differs on every write, so the bytes inside it are compared.
-    let same = match (key, &old) {
-        (_, None) => false,
-        (None, Some(old)) => old == plain,
-        (Some(k), Some(old)) => crypt::decrypt_bytes(k, old).is_ok_and(|o| o.as_slice() == plain),
-    };
-    if same {
+    if old.is_some_and(|old| store::holds(key, &target, &old, plain)) {
         return Ok((target, false));
     }
-    let bytes = match key {
-        Some(k) => crypt::encrypt_bytes(k, plain),
-        None => plain.to_vec(),
-    };
+    let bytes = store::stored_bytes(key, &target, plain)?;
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
     // Dropped on any error below, which removes it and leaves the older copy in place.
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
-    rec.keep_old(&target)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
-    if key.is_some() && path.exists() {
-        rec.move_old(path)?;
-    }
-    if let Err(e) = staged.commit() {
-        // With no sealed copy in its place, the plain one comes back from history.
-        if key.is_some()
-            && let Err(back) = rec.put_back(path)
-        {
-            return Err(std::io::Error::other(format!(
-                "{e}; the older copy is in this run's history ({back})"
-            )));
-        }
-        return Err(e);
-    }
+    let aside = key.is_some().then_some(path);
+    rec.replace(&target, aside, || staged.commit())?;
     if !existed {
         rec.added(&target, bytes.len() as u64);
     }
@@ -83,7 +62,7 @@ pub(crate) struct Attachments {
     /// False when one could not be read from the phone or written here.
     pub(crate) all_saved: bool,
     /// Set when Stop or an unplug ended the reading.
-    pub(crate) stop: Option<&'static str>,
+    pub(crate) stop: Option<JobError>,
 }
 
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
@@ -194,7 +173,9 @@ pub(crate) fn saved_attachments(
             .collect();
         return (files, true);
     }
-    let dir = root.join("data").join("mms");
+    let dir = root
+        .at(&BackupRel::fixed("data"))
+        .at(&BackupRel::fixed("mms"));
     let files = crate::disk::walk(&dir, |_| true)
         .files
         .into_iter()
@@ -253,7 +234,7 @@ fn save_attachments(
     mms: &str,
     dir: &Path,
     rec: &Recorder,
-    read: &dyn Fn(u64) -> Result<Vec<u8>, &'static str>,
+    read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
 ) -> Attachments {
     let mut out = Attachments {
         all_saved: true,
@@ -268,10 +249,23 @@ fn save_attachments(
         .into_iter()
         .flatten()
         .collect();
-    let list_path = dir.join(PARTS);
-    let mut list = read_text(&list_path)
-        .map(|t| parts_list(&t))
-        .unwrap_or_default();
+    let list_path = dir.at(&BackupRel::fixed(PARTS));
+    // Only a list not there yet starts empty: one that cannot be read must not be replaced by
+    // a shorter one, so nothing is saved and the summary says some were not.
+    let mut list = match crate::store::read_file(&list_path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => parts_list(text),
+            Err(_) => {
+                out.all_saved = false;
+                return out;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(_) => {
+            out.all_saved = false;
+            return out;
+        }
+    };
     let before = list.clone();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -289,20 +283,26 @@ fn save_attachments(
                 continue;
             }
         };
-        let plain = dir.join(file_name(&format!("{id}_{name}")));
+        let Some(part) = BackupRel::new(&file_name(&format!("{id}_{name}"))) else {
+            out.all_saved = false;
+            continue;
+        };
+        let plain = dir.at(&part);
         let sealed = crypt::sealed_path(&plain);
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);
         // A saved part is read again unless the list says it is this message's, and its file is
-        // still the size it was saved at. Its file is then read for nothing else.
+        // still the size it was saved at, in the form the backup's password asks for: a plain
+        // copy left from before a password is sealed now. Its file is then read for nothing else.
+        let form = match rec.seal_for(&plain) {
+            Some(_) => &sealed,
+            None => &plain,
+        };
         let held = list
             .get(&id)
             .filter(|p| p.mid == mid && p.date == date && p.file == file)
-            .and_then(|p| {
-                [&plain, &sealed]
-                    .into_iter()
-                    .find(|f| fs::metadata(f).is_ok_and(|m| plain_size(f, m.len()) == Some(p.size)))
-            });
+            .filter(|p| fs::metadata(form).is_ok_and(|m| plain_size(form, m.len()) == Some(p.size)))
+            .map(|_| form);
         if let Some(there) = held {
             out.held.push(there.clone());
             continue;
@@ -421,7 +421,8 @@ fn vcard_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::STOPPED;
+    use crate::disk::{After, cut_off};
+    use crate::job::JobError;
 
     /// Runs the read line on this computer's shell, with `content` printing half a file and
     /// then ending with `code` and no error text, as when the phone kills it.
@@ -536,6 +537,51 @@ mod tests {
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
         assert_eq!(fs::read_to_string(dir.join("2_b.png")).unwrap(), "part 2");
+    }
+
+    #[test]
+    fn a_list_of_parts_that_cannot_be_read_stays_as_it_was() {
+        let (_root, dir, rec) = backup();
+        // Not text: it cannot be read as a list, nor be replaced by an empty one.
+        let unreadable = b"1\t4\t100\t3\t1_a.jpg\n\xff\xfe\n".to_vec();
+        fs::write(dir.join(PARTS), &unreadable).unwrap();
+        let read = |id: u64| -> Result<Vec<u8>, JobError> {
+            panic!("part {id} is read with no list to keep it in")
+        };
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+
+        assert!(!got.all_saved);
+        assert!(got.written.is_empty(), "{:?}", got.written);
+        assert_eq!(fs::read(dir.join(PARTS)).unwrap(), unreadable);
+    }
+
+    #[test]
+    fn a_plain_attachment_is_sealed_once_the_backup_has_a_password() {
+        use crate::password::{Scope, set_password};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data/mms");
+        fs::create_dir_all(&dir).unwrap();
+        saved_before(&dir, "saved before", "4", "100");
+        set_password(root.path(), "pw", Scope::Data).unwrap();
+        let rec = Recorder::start(root.path(), "test").unwrap();
+        let read = |id: u64| match id {
+            1 => Ok(whole(b"saved before")),
+            _ => Ok(whole(format!("part {id}").as_bytes())),
+        };
+
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        rec.finish();
+
+        assert!(got.all_saved);
+        assert!(dir.join("1_a.jpg.pbenc").exists());
+        assert!(!dir.join("1_a.jpg").exists());
+        let kept = crate::library::runs(root.path())
+            .into_iter()
+            .flat_map(|r| r.replaced)
+            .any(|r| r.path.as_str() == "data/mms/1_a.jpg");
+        assert!(kept, "the plain copy is not in history");
+        crate::password::forget(root.path());
     }
 
     #[test]
@@ -730,12 +776,12 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |id: u64| match id {
             1 => Ok(whole(b"one")),
-            _ => Err(STOPPED),
+            _ => Err(JobError::Stopped),
         };
 
         let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
-        assert_eq!(got.stop, Some(STOPPED));
+        assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.written, [dir.join("1_a.jpg"), dir.join(PARTS)]);
         assert!(!dir.join("2_b.png").exists());
         let list = parts_list(&fs::read_to_string(dir.join(PARTS)).unwrap());
@@ -760,7 +806,46 @@ mod tests {
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
     }
 
+    #[test]
+    fn saving_cut_off_at_any_step_leaves_one_whole_copy_and_its_history_agrees() {
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let sms = root.join("data/sms.txt");
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::write(&sms, "old").unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+
+            let (saved, cut) = cut_off(n, After::Works, || keep_data(&rec, &sms, "new"));
+            rec.finish();
+
+            let kept = root.join("history/r1/data/sms.txt");
+            let listed = crate::library::runs(root)
+                .iter()
+                .any(|r| !r.replaced.is_empty());
+            if saved.is_ok() {
+                assert_eq!(fs::read_to_string(&sms).unwrap(), "new", "step {n}");
+                assert_eq!(fs::read_to_string(&kept).unwrap(), "old", "step {n}");
+                assert!(listed, "step {n}");
+            } else {
+                assert_eq!(fs::read_to_string(&sms).unwrap(), "old", "step {n}");
+                assert!(
+                    !kept.exists(),
+                    "step {n}: history kept a copy nothing replaced"
+                );
+                assert!(!listed, "step {n}: the run lists a copy nothing replaced");
+            }
+            if !cut {
+                break;
+            }
+        }
+    }
+
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn a_copy_that_could_not_be_read_is_replaced_not_added() {
         use std::os::unix::fs::PermissionsExt;
@@ -770,10 +855,10 @@ mod tests {
         fs::create_dir_all(root.join("data")).unwrap();
         fs::write(&sms, "old").unwrap();
         fs::set_permissions(&sms, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&sms).is_ok() {
-            eprintln!("this user reads any file: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read(&sms).is_err(),
+            "this user reads any file, as root does, so the test cannot run"
+        );
         let rec = Recorder::start(root, "test").unwrap();
 
         keep_data(&rec, &sms, "new").unwrap();

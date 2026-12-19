@@ -1,14 +1,14 @@
 # 14 Trust and install
 
-**Branch:** `plan/14-trust-and-install` · **Depends on:** nothing · **Unlocks:** 16 (signing on other systems) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Unlocks:** 16 (signing on other systems) · **Size:** medium
 
 ## Why
 
 Every paid suite ships a signed installer; Phone Backup ships an unsigned exe and the
 README has to explain Windows' "More info → Run anyway" warning. For an app that asks
 people to plug in their phone with all their messages on it, that first screen costs
-trust. PLAN.md's *Trust* group lists "signed releases and an installer, where free
-options allow", and *Comfort* lists "a plain list of what the app never does".
+trust. The 1.0 plan's *Trust* group listed "signed releases and an installer, where free
+options allow", and *Comfort* listed "a plain list of what the app never does".
 
 ## Features in this group
 

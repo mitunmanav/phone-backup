@@ -4,22 +4,45 @@ use std::collections::BTreeMap;
 
 /// mms.txt as its three lists: messages (_id, date, msg_box, sub), parts (_id, mid, ct, cl,
 /// text; _id is "" in backups from before it was saved) and addresses (msg_id, address, type).
-pub(crate) type MmsTables = (Vec<Vec<String>>, Vec<Vec<String>>, Vec<Vec<String>>);
+pub(crate) type MmsTables = (Vec<[String; 4]>, Vec<[String; 5]>, Vec<[String; 3]>);
+
+/// mms.txt cut where the parts list starts. A subject can hold a line "Parts:" too, so the cut
+/// is at the first "Parts:" line that the parts list follows: its first row, the phone's "No
+/// result found." or no parts at all.
+fn parts_split(text: &str) -> Option<(&str, &str)> {
+    const MARK: &str = "\nParts:\n";
+    let starts_parts = |rest: &str| {
+        let row = rest.strip_prefix("Row: 0 ").unwrap_or_default();
+        row.starts_with("_id=")
+            || row.starts_with("mid=")
+            || rest.starts_with("No result found.")
+            || rest.trim_start_matches('\n').starts_with("Addresses:\n")
+    };
+    let cuts = || {
+        text.match_indices(MARK).filter_map(|(at, _)| {
+            let (before, rest) = text.split_at_checked(at)?;
+            Some((before, rest.strip_prefix(MARK)?))
+        })
+    };
+    cuts()
+        .find(|(_, rest)| starts_parts(rest))
+        .or_else(|| cuts().next())
+}
 
 pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
     // adb on Windows ends each line with \r\n.
     let text = text.replace("\r\n", "\n");
-    let (list, rest) = text.split_once("\nParts:\n")?;
+    let (list, rest) = parts_split(&text)?;
     let (parts, addresses) = rest.rsplit_once("\nAddresses:\n")?;
     let mut part_rows = rows(parts.trim_end(), &["_id", "mid", "ct", "cl", "text"]);
     if part_rows.is_empty() {
-        part_rows = rows(parts.trim_end(), &["mid", "ct", "cl", "text"]);
-        part_rows
-            .iter_mut()
-            .for_each(|p| p.insert(0, String::new()));
+        part_rows = rows(parts.trim_end(), &["mid", "ct", "cl", "text"])
+            .into_iter()
+            .map(|[mid, ct, cl, text]| [String::new(), mid, ct, cl, text])
+            .collect();
     }
     // One query for each message, each numbering its rows from 0.
-    let address_rows: Vec<Vec<String>> = queries(addresses)
+    let address_rows: Vec<[String; 3]> = queries(addresses)
         .into_iter()
         .flat_map(|q| rows(q, &["msg_id", "address", "type"]))
         .collect();
@@ -34,8 +57,23 @@ pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
 /// with keys a, b gives ["1", "x, y"]. The last value may run over several lines. NULL is "".
 /// Rows are numbered 0, 1, 2...: a message whose text has a line like "Row: 1 a=..." in it is
 /// still one message, not a second, made-up one. The phone writes each row after the text of
-/// the one before, so when two lines could start the same row, the later one does.
-pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
+/// the one before, so when two lines could start the same row, the later one does. Each row
+/// holds exactly one value per key, so reading a column that is not there does not compile:
+///
+/// ```compile_fail
+/// for [number, name, date] in phone_backup::export::rows("", &["number", "name"]) {}
+/// ```
+pub fn rows<const N: usize>(text: &str, keys: &[&str; N]) -> Vec<[String; N]> {
+    records(text, keys)
+        .into_iter()
+        .filter_map(|row| row.try_into().ok())
+        .collect()
+}
+
+/// [`rows`] for keys known only when the program runs, such as a data file's. Each row holds
+/// one value per key, but nothing checks it at compile time, so only code that pairs each value
+/// with its key uses this; code that reads a column by its place uses [`rows`].
+pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     let Some(first) = keys.first() else {
         return Vec::new();
     };
@@ -59,44 +97,86 @@ pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     let mut count = 0;
     for &(_, n) in &candidates {
         if n == count {
-            count += 1;
+            count = usize::saturating_add(count, 1);
+        }
+    }
+    // A line counts as a row's start only when the row it starts holds every key: a line in a
+    // message's text that merely looks like one does not.
+    let record = |start: usize, end: usize| {
+        let head = lines.get(start)?.split_once(' ')?.1.split_once(' ')?.1;
+        let more = lines.get(start.saturating_add(1)..end).unwrap_or_default();
+        let text = std::iter::once(head)
+            .chain(more.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\n");
+        values(&text, keys)
+    };
+    // The lines numbered for each row, in order, so each step looks only at its own row's lines:
+    // looking through every candidate for each row slowed a 100,000-message phone to minutes.
+    let mut by_row: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for &(i, n) in &candidates {
+        if let Some(lines_for) = by_row.get_mut(n) {
+            lines_for.push(i);
         }
     }
     let mut starts = vec![0; count];
-    let (mut want, mut before) = (count, lines.len());
-    for &(i, n) in candidates.iter().rev() {
-        if want > 0 && n == want - 1 && i < before {
-            want -= 1;
-            starts[want] = i;
-            before = i;
+    let mut before = lines.len();
+    for want in (0..count).rev() {
+        let all = by_row.get(want).map_or(&[][..], Vec::as_slice);
+        let (numbered, _) = all.split_at(all.partition_point(|&i| i < before));
+        let Some(&last) = numbered.last() else {
+            break;
+        };
+        let start = numbered
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| record(i, before).is_some())
+            .unwrap_or(last);
+        if let Some(at) = starts.get_mut(want) {
+            *at = start;
         }
+        before = start;
     }
     starts
         .iter()
         .enumerate()
         .filter_map(|(k, &start)| {
-            let end = starts.get(k + 1).copied().unwrap_or(lines.len());
-            let head = lines[start].split_once(' ')?.1.split_once(' ')?.1;
-            let record = std::iter::once(head)
-                .chain(lines[start + 1..end].iter().copied())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut rest = record.strip_prefix(first)?.strip_prefix('=')?;
-            let mut values = Vec::new();
-            for key in &keys[1..] {
-                let (value, next) = rest.split_once(&format!(", {key}="))?;
-                values.push(value);
-                rest = next;
-            }
-            values.push(rest);
-            Some(
-                values
-                    .into_iter()
-                    .map(|v| if v == "NULL" { "" } else { v }.to_string())
-                    .collect(),
-            )
+            let end = starts.get(k.saturating_add(1)).copied();
+            record(start, end.unwrap_or(lines.len()))
         })
         .collect()
+}
+
+/// Keys whose values are never free text, so they are found from the record's end: text before
+/// them (a calendar event's description, say) may hold ", rrule=" itself.
+const FROM_END: [&str; 1] = ["rrule"];
+
+/// One record, "a=1, b=x, y" without its "Row: n ", as its values in `keys` order. NULL is "".
+fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
+    let (first, mut middle) = keys.split_first()?;
+    let mut rest = record.strip_prefix(*first)?.strip_prefix('=')?;
+    let mut tail = None;
+    if let Some((last, before)) = middle.split_last()
+        && FROM_END.contains(last)
+    {
+        let (r, t) = rest.rsplit_once(&format!(", {last}="))?;
+        (rest, tail, middle) = (r, Some(t), before);
+    }
+    let mut values = Vec::new();
+    for key in middle {
+        let (value, next) = rest.split_once(&format!(", {key}="))?;
+        values.push(value);
+        rest = next;
+    }
+    values.push(rest);
+    values.extend(tail);
+    Some(
+        values
+            .into_iter()
+            .map(|v| if v == "NULL" { "" } else { v }.to_string())
+            .collect(),
+    )
 }
 
 /// Output of several `content query` runs one after another, split into one text per run. Each
@@ -104,12 +184,21 @@ pub fn rows(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
 pub(crate) fn queries(text: &str) -> Vec<&str> {
     let mut starts: Vec<usize> = text
         .match_indices('\n')
-        .map(|(i, _)| i + 1)
-        .filter(|&i| text[i..].starts_with("Row: 0 ") || text[i..].starts_with("No result"))
+        .map(|(i, _)| i.saturating_add(1))
+        .filter(|&i| {
+            let rest = text.get(i..).unwrap_or_default();
+            rest.starts_with("Row: 0 ") || rest.starts_with("No result")
+        })
         .collect();
     starts.insert(0, 0);
     starts.push(text.len());
-    starts.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+    starts
+        .windows(2)
+        .filter_map(|w| match w {
+            [from, to] => text.get(*from..*to),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A contact: (name, [("TEL" or "EMAIL", value)]), each value once.
@@ -118,10 +207,8 @@ pub type Person = (String, Vec<(&'static str, String)>);
 /// Contacts from contacts.txt.
 pub fn people(text: &str) -> Vec<Person> {
     let mut by_id: BTreeMap<u64, Person> = BTreeMap::new();
-    for row in rows(text, &["contact_id", "mimetype", "display_name", "data1"]) {
-        let [id, mime, name, value] = &row[..] else {
-            continue;
-        };
+    for [id, mime, name, value] in rows(text, &["contact_id", "mimetype", "display_name", "data1"])
+    {
         let kind = match mime.as_str() {
             "vnd.android.cursor.item/phone_v2" => "TEL",
             "vnd.android.cursor.item/email_v2" => "EMAIL",
@@ -153,7 +240,10 @@ pub(crate) fn number_key(number: &str) -> String {
     if !phone || digits.is_empty() {
         return number.to_lowercase();
     }
-    digits[digits.len().saturating_sub(10)..].iter().collect()
+    digits
+        .iter()
+        .skip(digits.len().saturating_sub(10))
+        .collect()
 }
 
 /// Sorts messages by conversation, then oldest first; each conversation's key is worked out once.
@@ -175,10 +265,10 @@ pub(crate) fn names(contacts: &[Person]) -> BTreeMap<String, String> {
 }
 
 /// Calls from call_log.txt: number, name (from contacts if the phone gave none), date, duration, type.
-pub(crate) fn calls(text: &str, names: &BTreeMap<String, String>) -> Vec<Vec<String>> {
+pub(crate) fn calls(text: &str, names: &BTreeMap<String, String>) -> Vec<[String; 5]> {
     let mut calls = rows(text, &["number", "name", "date", "duration", "type"]);
-    for c in calls.iter_mut().filter(|c| c[1].is_empty()) {
-        c[1] = names.get(&number_key(&c[0])).cloned().unwrap_or_default();
+    for [number, name, ..] in calls.iter_mut().filter(|[_, name, ..]| name.is_empty()) {
+        *name = names.get(&number_key(number)).cloned().unwrap_or_default();
     }
     calls
 }
@@ -200,16 +290,13 @@ pub(crate) type Message = (i64, String, String, bool, String);
 pub(crate) fn messages(text: &str, names: &BTreeMap<String, String>) -> Vec<Message> {
     rows(text, &["address", "date", "type", "body"])
         .into_iter()
-        .map(|r| {
-            let name = names.get(&number_key(&r[0])).cloned().unwrap_or_default();
+        .map(|[address, date, kind, body]| {
+            let name = names
+                .get(&number_key(&address))
+                .cloned()
+                .unwrap_or_default();
             // type 1 is received; 2 sent, 3 draft, 4 outbox, 5 failed, 6 queued are all from the owner.
-            (
-                r[1].parse().unwrap_or(0),
-                r[0].clone(),
-                name,
-                r[2] != "1",
-                r[3].clone(),
-            )
+            (date.parse().unwrap_or(0), address, name, kind != "1", body)
         })
         .collect()
 }
@@ -231,6 +318,20 @@ mod tests {
                 ["", "1", "2", "x"],
             ]
         );
+    }
+
+    #[test]
+    fn a_big_message_history_is_read_row_by_row() {
+        // Each row's lines are found from its own number. Looking through every row for each one
+        // made this take minutes, and the quick tests would never finish.
+        let text: String = (0..100_000)
+            .map(|n| format!("Row: {n} address=+1555{n}, date={n}, type=1, body=Hi {n}\n"))
+            .collect();
+
+        let read = rows(&text, &SMS);
+
+        assert_eq!(read.len(), 100_000);
+        assert_eq!(read[99_999], ["+155599999", "99999", "1", "Hi 99999"]);
     }
 
     #[test]
@@ -263,6 +364,27 @@ mod tests {
             "Hi\nRow: 1 address=+2, date=6, type=1, body=fake"
         );
         assert_eq!(found[1], ["+3", "7", "2", "ok"]);
+    }
+
+    #[test]
+    fn a_line_in_the_last_message_that_looks_like_its_own_row_stays_in_it() {
+        let text = "Row: 0 address=1, date=5, type=1, body=hi\n\
+                    Row: 1 address=2, date=6, type=1, body=look\n\
+                    Row: 1 address=evil";
+        let r = rows(text, &["address", "date", "type", "body"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0][3], "hi");
+        assert_eq!(r[1][3], "look\nRow: 1 address=evil");
+    }
+
+    #[test]
+    fn a_repeat_rule_is_read_from_the_end_of_its_event() {
+        let text = "Row: 0 title=Club, dtstart=1, dtend=NULL, allDay=0, eventLocation=NULL, \
+                    description=Notes, rrule=FREQ=DAILY in the old plan, rrule=NULL";
+        let r = rows(text, &EVENT_KEYS);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0][5], "Notes, rrule=FREQ=DAILY in the old plan");
+        assert_eq!(r[0][6], "");
     }
 
     #[test]
@@ -302,6 +424,20 @@ mod tests {
         assert_eq!(list, [["1", "10", "1", ""]]);
         assert_eq!(parts, [["8", "1", "text/plain", "", "Hi"]]);
         assert_eq!(addresses, [["1", "+1", "137"]]);
+    }
+
+    #[test]
+    fn a_subject_with_a_parts_line_does_not_cut_the_message_list() {
+        let text = "Row: 0 _id=1, date=10, msg_box=1, sub=Trip\nParts:\nday one\n\
+                    Row: 1 _id=2, date=20, msg_box=1, sub=NULL\n\nParts:\n\
+                    Row: 0 _id=8, mid=1, ct=text/plain, cl=NULL, text=Hi\n\
+                    Row: 1 _id=9, mid=2, ct=text/plain, cl=NULL, text=Yes\n\nAddresses:\n\
+                    Row: 0 msg_id=1, address=+1, type=137\n";
+        let (list, parts, _) = mms_tables(text).unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list[0][3], "Trip\nParts:\nday one");
+        assert_eq!(list[1][0], "2");
+        assert_eq!(parts.len(), 2);
     }
 
     #[test]

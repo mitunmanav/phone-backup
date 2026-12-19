@@ -1,3 +1,6 @@
+use super::progress::{
+    done_note, finished_with, running_words, sizes_reading, tile_progress, time_left_guess,
+};
 use crate::*;
 use egui::{Pos2, pos2};
 
@@ -46,108 +49,27 @@ const INSTALL_CARD: (&str, &str) = (
 );
 
 /// Under "Ready to back up" while contacts and messages are picked.
+/// Under the backup button while two phones are in File transfer mode.
+const TWO_PHONES: &str =
+    "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
 const HELPER_NOTE: &str =
     "For contacts and messages, a helper app goes on the phone and is removed after";
 
-/// The two lines a running job shows: its step, and under it the step's own second line (one
-/// after a line break, such as what to tap on the phone), else the file being copied, else a
-/// reminder.
-pub(crate) fn running_words(status: &str, now: &str) -> (String, String) {
-    if let Some((title, note)) = status.split_once('\n') {
-        return (title.to_string(), note.to_string());
-    }
-    let note = match now.rsplit(['/', '\\']).next() {
-        Some(file) if !file.is_empty() => file.to_string(),
-        _ => "Keep the phone plugged in and unlocked.".into(),
-    };
-    (status.to_string(), note)
-}
-
-/// Files that could not be copied, what the phone refused to give, and what else went wrong.
-pub(crate) fn problems(done: &[Summary]) -> usize {
-    done.iter()
-        .map(|s| {
-            s.errors.len() + s.data.iter().filter(|d| d.1 != Kept::Saved).count() + s.problems.len()
-        })
-        .sum()
-}
-
-fn plural(n: usize, word: &str) -> String {
-    if n == 1 {
-        word.into()
-    } else {
-        format!("{word}s")
-    }
-}
-
-/// A finished job's title when `n` things went wrong.
-pub(crate) fn finished_with(n: usize) -> String {
-    format!("Finished with {n} {}", plural(n, "problem"))
-}
-
 /// How many files that could not be copied are named on screen when the report was not saved.
 const SHOWN_ERRORS: usize = 20;
-
-/// The line under a finished backup's title: where its `problems` are listed. A report that
-/// could not be saved is never pointed to: the one there is from an earlier backup.
-fn done_note(problems: usize, report_saved: bool) -> &'static str {
-    match (problems, report_saved) {
-        (0, true) => "No errors. Report saved.",
-        (0, false) => "No errors.",
-        (_, true) => "The list is in the report.",
-        (_, false) => "The list is below.",
-    }
-}
 
 /// How long after a reading of the phone's sizes that was cut short or failed it is read again.
 const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
-/// What a reading of the phone's sizes leaves: the sizes, or why there are none. A reading
-/// beside a job (its Stop cuts the phone's listing short) is dropped without a word; both are
-/// read again a little later.
-fn sizes_reading(
-    undisturbed: bool,
-    r: Result<Measured, String>,
-) -> Result<Measured, Option<String>> {
-    match r {
-        _ if !undisturbed => Err(None),
-        Ok(sizes) => Ok(sizes),
-        Err(why) => Err(Some(why)),
-    }
-}
-
-/// A tile's word while its backup runs, or after it stopped: bytes copied of bytes to copy.
-fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
-    // None on the phone, or all of it already in the backup.
-    if total == 0 {
-        "Nothing new".into()
-    } else if done >= total {
-        "Copied".into()
-    } else if done > 0 {
-        format!("{} of {}", size(done), size(total))
-    } else if stopped {
-        "Not copied".into()
+/// What "Check file contents" costs: over File transfer every file comes from the phone again.
+fn check_contents_note(file_transfer: bool) -> &'static str {
+    if file_transfer {
+        "Also copies a file that changed without a new size or date. Slower: every file is downloaded again."
     } else {
-        "Waiting".into()
+        "Also copies a file that changed without a new size or date. Slower: every file is read again."
     }
-}
-
-/// The time left: by bytes when a backup reports them, else by the share of files done.
-fn time_left_guess(
-    tiles: Option<([u64; 6], [u64; 6])>,
-    file_fraction: Option<f32>,
-    spent: f32,
-) -> Option<String> {
-    let bytes = tiles.and_then(|(done, total)| {
-        let (done, total): (u64, u64) = (done.iter().sum(), total.iter().sum());
-        (total > 0).then(|| done as f32 / total as f32)
-    });
-    bytes
-        .or(file_fraction)
-        .filter(|f| *f > 0.0 && spent > 5.0)
-        .map(|f| time_left((spent * (1.0 - f) / f) as u64))
 }
 
 /// Switches one type of file. With files off altogether, turning one on means only that one.
@@ -164,6 +86,10 @@ impl App {
     pub(crate) fn time_left_now(&self) -> Option<String> {
         if self.paused_at.is_some() {
             return Some("Paused".into());
+        }
+        // No clock yet, or a check of file contents before the copy: no time left to guess.
+        if !self.timed {
+            return None;
         }
         let spent = self.progress_from.elapsed().as_secs_f32();
         time_left_guess(self.tiles, self.fraction, spent)
@@ -687,12 +613,15 @@ impl App {
         let ready = !adb.is_empty() || mtp.is_some();
         // File transfer mode can only reach files.
         let mtp_only = adb.is_empty() && mtp.is_some();
+        // Two phones in File transfer mode cannot be told apart, so neither is backed up.
+        let two_mtp = mtp_only && self.two_in_file_transfer();
         if !adb.is_empty() && !busy {
             self.measure();
         }
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
-            self.measured().map(|(apps, t)| (apps, t.kinds, t.total))
+            self.measured()
+                .map(|(apps, t)| (apps, t.kinds.map(u64::from), t.total.into()))
         } else {
             None
         };
@@ -859,8 +788,9 @@ impl App {
             (None, true) => Some(HELPER_NOTE.into()),
             (Some(n), true) => Some(format!("{n}. {HELPER_NOTE}")),
         };
-        let report_saved =
-            matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
+        // A phone that failed has no report: its reason is on screen.
+        let report_saved = self.phones_failed.is_empty()
+            && matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
             Phase::Running if self.again => (
                 running_words(&self.status, &self.now).0,
@@ -876,6 +806,7 @@ impl App {
                 "Copied files are safe.".into(),
             ),
             Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
+            Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
             Phase::Idle if !picked => ("Pick something to back up".into(), String::new()),
             Phase::Idle if adb.len() > 1 => (
                 format!("Ready to back up {name}"),
@@ -904,7 +835,8 @@ impl App {
                 _ => "Back up now",
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
-            enabled: open.is_some() || ready && picked && !(mtp_only && self.mtp_reading),
+            enabled: open.is_some()
+                || ready && picked && !two_mtp && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -914,10 +846,10 @@ impl App {
     /// How to get a phone connected: the help page, and Wi-Fi when `wifi`. Without adb, the way
     /// to get it comes first.
     pub(crate) fn connect_help(&mut self, ui: &mut egui::Ui, t: &Tokens, wifi: bool) {
-        // While a job runs the page cannot change, so the links that open another page wait.
+        // While a job runs, Wi-Fi waits; Settings and Help open, as from the bar.
         let free = !self.running();
         ui.horizontal_wrapped(|ui| {
-            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", free).clicked() {
+            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", true).clicked() {
                 self.go(Tab::Settings);
             }
             if quiet(ui, t, "How to turn on USB debugging", true).clicked() {
@@ -1058,31 +990,42 @@ impl App {
         (adb_phones == 1 && current && !measured).then(|| why.clone())
     }
 
-    /// The room left on the backup folder's drive, read in the background and again after a
-    /// while; None until it is known.
+    /// The room left on the backup folder's drive, read in the background and again a while
+    /// after the last reading came; None until it is known. A drive slow to answer is asked
+    /// once at a time, so readings never pile up.
     pub(crate) fn free_space(&mut self) -> Option<u64> {
         let stale = match &self.free {
-            Some((dest, _, at)) => *dest != self.dest || at.elapsed() > FREE_AGAIN,
+            Some((dest, _, at, asking)) => {
+                *dest != self.dest || (!asking && at.elapsed() > FREE_AGAIN)
+            }
             None => true,
         };
         if stale {
             let dest = self.dest.clone();
             // The last reading stays shown for the same folder while it is read again.
             let old = self.free.take().filter(|f| f.0 == dest).and_then(|f| f.1);
-            self.free = Some((dest.clone(), old, Instant::now()));
-            let asked = dest.clone();
+            self.free = Some((dest.clone(), old, Instant::now(), true));
+            self.free_asked += 1;
+            let n = self.free_asked;
             self.later(
-                move || disk::free_on(&asked),
-                move |app, r| {
-                    if let Some((d, free, _)) = &mut app.free
-                        && *d == dest
-                    {
-                        *free = r.ok().flatten();
-                    }
-                },
+                move || disk::free_on(&dest),
+                move |app, r| app.free_answer(n, r.ok().flatten()),
             );
         }
         self.free.as_ref().and_then(|f| f.1)
+    }
+
+    /// The answer to free-space question number `n`. Only the newest question's answer counts:
+    /// going from A to B and back to A asks about A twice, and the first answer may come last.
+    fn free_answer(&mut self, n: u64, room: Option<u64>) {
+        if n != self.free_asked {
+            return;
+        }
+        if let Some((_, free, at, asking)) = &mut self.free {
+            *free = room;
+            *at = Instant::now();
+            *asking = false;
+        }
     }
 
     /// The connected phone's apps size and the sizes for the current choices, once measured.
@@ -1110,9 +1053,14 @@ impl App {
         if let Some(name) = &mtp {
             self.read_mtp_folders(name);
         }
-        let tally = self
-            .measured()
-            .map(|(_, t)| (t.folders.clone(), t.kinds, t.total, t.count));
+        let tally = self.measured().map(|(_, t)| {
+            (
+                t.folders.clone(),
+                t.kinds.map(u64::from),
+                u64::from(t.total),
+                t.count,
+            )
+        });
         let mtp_list = self
             .mtp_folders
             .as_ref()
@@ -1124,7 +1072,7 @@ impl App {
         let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
             match (&tally, mtp_list) {
                 (Some((sizes, ..)), _) => {
-                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(*b))).collect())
+                    Some(sizes.iter().map(|(n, b)| (n.clone(), Some(b.0))).collect())
                 }
                 (None, Some(Some(Ok(names)))) => {
                     Some(names.iter().map(|n| (n.clone(), None)).collect())
@@ -1269,12 +1217,7 @@ impl App {
                 });
                 heading(ui, "Checking");
                 ui.checkbox(&mut pick.check_contents, "Check file contents");
-                ui.label(
-                    RichText::new(
-                        "Also copies a file that changed without a new size or date. Slower: every file is read again.",
-                    )
-                    .color(t.muted),
-                );
+                ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
                 if let Some((.., total, n)) = tally {
                     ui.add_space(8.0);
                     ui.label(format!(
@@ -1337,11 +1280,12 @@ impl App {
                     ui.add_space(16.0);
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Backup stopped")
-                                .font(semibold(16.0))
-                                .color(t.error),
-                        );
+                        // The others were backed up: this is not the whole backup stopping.
+                        let title = match self.phones_failed.len() {
+                            1 => "1 phone was not backed up".to_string(),
+                            n => format!("{n} phones were not backed up"),
+                        };
+                        ui.label(RichText::new(title).font(semibold(16.0)).color(t.error));
                         for e in &self.phones_failed {
                             ui.label(e);
                         }
@@ -1453,6 +1397,12 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn checking_contents_over_file_transfer_says_every_file_is_downloaded_again() {
+        assert!(check_contents_note(true).ends_with("every file is downloaded again."));
+        assert!(check_contents_note(false).ends_with("every file is read again."));
+    }
+
     /// A backup of 9 files that went well.
     fn backed_up(full: bool) -> Summary {
         Summary {
@@ -1468,6 +1418,52 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn the_room_on_a_slow_drive_is_asked_once_at_a_time() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let long_ago = Instant::now() - FREE_AGAIN * 2;
+        let dest = app.dest.clone();
+
+        // Still waiting for the answer to the last question: no second one.
+        app.free = Some((dest.clone(), Some(5), long_ago, true));
+        assert_eq!(app.free_space(), Some(5));
+        assert_eq!(
+            app.free.as_ref().map(|f| (f.2, f.3)),
+            Some((long_ago, true))
+        );
+
+        // Answered a while ago: asked again, the last reading shown meanwhile.
+        app.free = Some((dest, Some(5), long_ago, false));
+        assert_eq!(app.free_space(), Some(5));
+        assert!(app.free.as_ref().is_some_and(|f| f.2 > long_ago && f.3));
+    }
+
+    #[test]
+    fn an_old_answer_about_the_same_folder_is_not_taken_for_the_newest() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let (a, b) = (PathBuf::from("A"), PathBuf::from("B"));
+        // A, then B, then A again: three questions, answered in any order.
+        for dest in [&a, &b, &a] {
+            app.dest = dest.clone();
+            app.free_space();
+        }
+
+        app.free_answer(1, Some(99));
+        assert_eq!(app.free.as_ref().map(|f| (f.1, f.3)), Some((None, true)));
+
+        app.free_answer(3, Some(7));
+        assert_eq!(
+            app.free.as_ref().map(|f| (f.1, f.3)),
+            Some((Some(7), false))
+        );
     }
 
     /// The window just after the backup `s` ended.
@@ -1529,6 +1525,27 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn two_phones_in_file_transfer_mode_keep_back_up_now_off() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.pick.files = true;
+        let mtp = |name: &str| Phone::Mtp { name: name.into() };
+        let mut cmd = None;
+
+        app.phones = Some(vec![mtp("Jo"), mtp("Sam")]);
+        drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        let two = cmd.take().expect("the page was drawn");
+        app.phones = Some(vec![mtp("Jo")]);
+        drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        let one = cmd.expect("the page was drawn");
+
+        assert!(!two.enabled);
+        assert!(two.note.contains("Unplug one"), "{}", two.note);
+        assert_eq!(two.title, "Connect one phone at a time");
+        assert!(one.enabled);
     }
 
     #[test]
@@ -1596,13 +1613,6 @@ mod tests {
     }
 
     #[test]
-    fn finished_backup_does_not_claim_the_report_was_saved_when_it_was_not() {
-        let notes = [done_note(0, false), done_note(2, false)];
-
-        assert_eq!(notes, ["No errors.", "The list is below."]);
-    }
-
-    #[test]
     fn a_failed_checksum_save_counts_as_a_problem() {
         let mut s = backed_up(true);
         s.problems
@@ -1625,6 +1635,21 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_that_failed_beside_one_backed_up_is_not_called_stopped_or_in_the_report() {
+        let mut app = after(backed_up(true));
+        app.phones_failed = vec!["Galaxy S25: the phone stopped answering.".into()];
+
+        let text = drawn_text(&mut app, |app, ui, t| app.backup_result(ui, t));
+        let mut note = String::new();
+        drawn_text(&mut app, |app, ui, t| note = app.backup_tab(ui, t).note);
+
+        assert!(!text.contains("Backup stopped"), "{text}");
+        assert!(text.contains("1 phone was not backed up"), "{text}");
+        // Its reason is on screen, in no report.
+        assert_eq!(note, "The list is below.");
+    }
+
+    #[test]
     fn mtp_problems_are_shown_on_screen() {
         let mut s = backed_up(false);
         s.problems
@@ -1640,79 +1665,6 @@ mod tests {
     }
 
     #[test]
-    fn counts_copy_errors_and_refused_data_as_problems() {
-        let summary = |errors: usize, data| Summary {
-            name: "Phone".into(),
-            root: PathBuf::new(),
-            files: 9,
-            copied: 9,
-            errors: vec!["x".into(); errors],
-            data,
-            notes: vec![],
-            problems: vec![],
-            full: true,
-            pick: Pick::default(),
-            report_saved: true,
-        };
-        assert_eq!(problems(&[summary(0, vec![("Contacts", Kept::Saved)])]), 0);
-        assert_eq!(
-            problems(&[
-                summary(
-                    2,
-                    vec![("Contacts", Kept::Saved), ("Messages", Kept::Refused)]
-                ),
-                summary(1, vec![]),
-            ]),
-            4
-        );
-    }
-
-    #[test]
-    fn a_reading_beside_a_job_is_dropped_without_a_word() {
-        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
-        assert_eq!(sizes_reading(false, Ok(sizes)), Err(None));
-        assert_eq!(sizes_reading(false, Err("locked".into())), Err(None));
-    }
-
-    #[test]
-    fn a_reading_the_phone_did_not_finish_keeps_its_reason() {
-        assert_eq!(
-            sizes_reading(true, Err("locked".into())),
-            Err(Some("locked".to_string()))
-        );
-    }
-
-    #[test]
-    fn a_finished_reading_is_kept_even_when_the_phone_is_empty() {
-        let empty = (Vec::new(), 0);
-        assert_eq!(sizes_reading(true, Ok(empty.clone())), Ok(empty));
-    }
-
-    #[test]
-    fn a_step_with_a_second_line_shows_it_under_the_first() {
-        let (title, note) = running_words(phone_backup::phone::HELPER_INSTALLING, "x/a.jpg");
-        assert!(
-            title.starts_with("Installing Phone Backup Helper"),
-            "{title}"
-        );
-        assert!(note.contains("tap Install"), "{note}");
-        let (title, note) = running_words("Copying 3 of 9 files…", "DCIM/a.jpg");
-        assert_eq!(
-            (title.as_str(), note.as_str()),
-            ("Copying 3 of 9 files…", "a.jpg")
-        );
-    }
-
-    #[test]
-    fn tile_progress_follows_the_backup() {
-        assert_eq!(tile_progress(0, 0, false), "Nothing new");
-        assert_eq!(tile_progress(0, 5, false), "Waiting");
-        assert_eq!(tile_progress(0, 5, true), "Not copied");
-        assert_eq!(tile_progress(5, 5, true), "Copied");
-        assert!(tile_progress(2_000_000_000, 5_000_000_000, false).contains(" of "));
-    }
-
-    #[test]
     fn first_tile_after_files_off_means_only_that_kind() {
         let mut pick = Pick {
             files: false,
@@ -1724,47 +1676,5 @@ mod tests {
         assert_eq!(pick.kinds, [false, true, false, false, false]);
         toggle_kind(&mut pick, 1);
         assert!(pick.files && !pick.kinds.contains(&true));
-    }
-
-    #[test]
-    fn time_left_goes_by_bytes_when_known() {
-        // 99 small photos done, one 4 GB video left: 99% of files but about 7% of bytes.
-        let done = 99 * 3_000_000;
-        let tiles = Some(([done, 0, 0, 0, 0, 0], [done + 4_000_000_000, 0, 0, 0, 0, 0]));
-        // The file count alone would say the backup is nearly there.
-        assert_eq!(
-            time_left_guess(None, Some(0.99), 60.0).as_deref(),
-            Some("less than a minute left")
-        );
-        assert_eq!(
-            time_left_guess(tiles, Some(0.99), 60.0).as_deref(),
-            Some("about 14 min left")
-        );
-    }
-
-    #[test]
-    fn time_left_falls_back_to_file_count() {
-        // MTP backups, restore and verify send no tiles; a zero total means none are known yet.
-        for tiles in [None, Some(([0; 6], [0; 6]))] {
-            assert_eq!(
-                time_left_guess(tiles, Some(0.5), 300.0).as_deref(),
-                Some("about 5 min left")
-            );
-        }
-    }
-
-    #[test]
-    fn time_left_waits_for_a_real_guess() {
-        // No guess at fraction 0, by files or by bytes, and none in the first five seconds.
-        assert_eq!(time_left_guess(None, Some(0.0), 60.0), None);
-        assert_eq!(
-            time_left_guess(Some(([0; 6], [2_000; 6])), None, 60.0),
-            None
-        );
-        assert_eq!(time_left_guess(None, Some(0.5), 5.0), None);
-        assert_eq!(
-            time_left_guess(Some(([1_000; 6], [2_000; 6])), None, 5.0),
-            None
-        );
     }
 }

@@ -4,13 +4,17 @@
 //! every shell line, push and install. `FakePhone::with_helper` also runs a stand-in for the
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
-use super::fake_helper::{Mms, Part, Personal, serve};
-use phone_backup::job::STOPPED;
-use phone_backup::phone::{DISCONNECTED, Device, Helper, Notice};
+use super::fake_helper::{Asked, Mms, Part, Personal, serve};
+use phone_backup::backup::sha256;
+use phone_backup::job::{Cancel, JobError};
+use phone_backup::phone::{
+    Device, Helper, Landed, Listed, Notice, Outgoing, Sent, pull_listed_by_streams,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
@@ -39,10 +43,14 @@ enum Cut {
 
 #[derive(Default)]
 struct State {
+    /// Free space the phone says it has, when a test set one; otherwise [`FREE`].
+    free: Option<u64>,
     /// Every file on the phone: path to (contents, modified time).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
     apps: BTreeSet<String>,
+    /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
+    work_apps: BTreeSet<String>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
     pulls: usize,
@@ -64,6 +72,16 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
+    /// `content` programs started on the phone to read picture messages.
+    mms_programs: usize,
+    /// Reading the senders of picture messages on the phone fails, as when its provider throws.
+    mms_senders_fail: bool,
+    /// Files reach the phone only by push: it has no direct way (`Device::send`).
+    push_only: bool,
+    /// The direct way fails for every file, so each goes by push.
+    direct_fails: bool,
+    /// Runs once, as the first file is sent or pushed to the phone.
+    before_sending: Option<Box<dyn FnOnce() + Send>>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
     short_pushes: bool,
     /// Pushes change the first byte of each file, keeping its size, as a damaged copy would.
@@ -83,9 +101,13 @@ struct State {
     pushed: Vec<String>,
     /// The computer's path of every file pushed, in order.
     pushed_from: Vec<PathBuf>,
-    /// For each push, how many files pushed before it were still on the computer then.
+    /// Plain copies pushed (files in a restore's temp folder) not yet seen gone from the computer.
+    copies_out: Vec<PathBuf>,
+    /// For each push, how many plain copies pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
+    /// The next install fails because Stop is pressed while it runs.
+    stop_in_install: bool,
     /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
     /// whose shell cannot.
     airplane: Option<bool>,
@@ -93,6 +115,18 @@ struct State {
     airplane_at_push: Vec<bool>,
     /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
     stay_on: Option<u8>,
+    /// Stop is pressed on these buttons once a shell line holding this text has run.
+    stop_after_line: Option<(String, Cancel)>,
+    /// After this many shell lines, the phone is gone before it runs the next.
+    line_cut: Option<usize>,
+    /// Before the shell line with this number (from 0), another app saves the file.
+    before_line: Option<(usize, String, Vec<u8>)>,
+    /// Commands Free up space's delete lines may still run before the phone switches off.
+    delete_commands: Option<usize>,
+    /// `tar` streams the phone sent, as for a folder of small files.
+    streams: usize,
+    /// Files another app changes on the phone as the next stream starts: (contents, time).
+    before_stream: BTreeMap<String, (Vec<u8>, i64)>,
 }
 
 pub struct FakePhone {
@@ -139,6 +173,19 @@ impl FakePhone {
         FakePhone {
             serial: "192.168.1.20:5555".into(),
             ..FakePhone::new()
+        }
+    }
+
+    /// The same phone, joined again under adb serial `serial`: as after a Wi-Fi job ends and
+    /// the phone is plugged in by USB, or Wireless debugging starts again on another port.
+    pub fn joined_as(&self, serial: &str) -> Self {
+        FakePhone {
+            serial: serial.into(),
+            id: self.id.clone(),
+            android_id: Mutex::new(self.android_id.lock().unwrap().clone()),
+            state: Arc::clone(&self.state),
+            personal: Arc::clone(&self.personal),
+            helper: self.helper,
         }
     }
 
@@ -231,6 +278,34 @@ impl FakePhone {
 
     /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
     /// them) with `text` and one picture, `name` holding `bytes`.
+    /// Adds a picture message from `address` dated `date` (seconds) with only `text` in it.
+    pub fn add_picture_text(&self, address: &str, date: i64, text: &str) {
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts: vec![Part {
+                ct: "text/plain".into(),
+                cl: "text_0.txt".into(),
+                text: text.into(),
+                bytes: Vec::new(),
+            }],
+        });
+    }
+
+    /// The phone hides picture message number `id` (from 1, in the order added) from the
+    /// helper, as Android can hide rows from an app; `content query` still lists it.
+    pub fn hide_picture_message_from_helper(&self, id: usize) {
+        self.personal().hidden_mms.push(id);
+    }
+
+    /// Every read of picture message senders on the phone fails: `content query` of
+    /// `content://mms/<id>/addr` prints an exception, so the line ends badly.
+    pub fn fail_picture_message_senders(&self) {
+        self.state().mms_senders_fail = true;
+    }
+
     pub fn add_picture_message(
         &self,
         address: &str,
@@ -371,6 +446,57 @@ impl FakePhone {
         }
     }
 
+    /// Stop is pressed while the next app installs, so that install fails.
+    pub fn stop_during_install(&self) {
+        self.state().stop_in_install = true;
+    }
+
+    /// The helper adds the next batch, then hangs up without answering.
+    pub fn hang_up_after_insert(&self) {
+        self.personal().hang_up_after_insert = true;
+    }
+
+    /// Makes `app` the phone's messages app in place of the helper.
+    pub fn messages_app(&self, app: &str) {
+        self.personal().role.holder = app.into();
+    }
+
+    /// What the user does when the helper asks to become the messages app.
+    pub fn user_when_asked(&self, asked: Asked) {
+        self.personal().role.asked = asked;
+    }
+
+    /// The user picks the old messages app again when the phone shows its default apps.
+    pub fn user_switches_back(&self) {
+        self.personal().role.switches_back = true;
+    }
+
+    /// Once the helper has added messages it stops answering about the role, as when Stop cut
+    /// a batch short and it is still adding it.
+    pub fn helper_busy_after_adding(&self) {
+        self.personal().role.quiet_after_adding = true;
+    }
+
+    /// The phone's messages app now; "Phone Backup Helper" while the helper is.
+    pub fn messages_app_now(&self) -> String {
+        let role = &self.personal().role;
+        if role.holder.is_empty() {
+            "Phone Backup Helper".into()
+        } else {
+            role.holder.clone()
+        }
+    }
+
+    /// Each messages-app screen the phone opened, in order: "ask" or "default apps".
+    pub fn role_screens(&self) -> Vec<String> {
+        self.personal().role.screens.clone()
+    }
+
+    /// Installs an app in the phone's work profile only.
+    pub fn add_work_app(&self, package: &str) {
+        self.state().work_apps.insert(package.into());
+    }
+
     pub fn remove(&self, path: &str) {
         self.state().files.remove(path);
     }
@@ -415,6 +541,38 @@ impl FakePhone {
         s.gone = false;
         s.cut = None;
         s.push_cut = None;
+        s.line_cut = None;
+        s.delete_commands = None;
+    }
+
+    /// Every folder `mkdir` made that is still there, sorted.
+    pub fn folders(&self) -> Vec<String> {
+        self.state().dirs.iter().cloned().collect()
+    }
+
+    /// Stop no longer counts as pressed, as when the user starts the next job.
+    pub fn clear_stop(&self) {
+        let mut s = self.state();
+        s.stopped = false;
+        s.cut = None;
+    }
+
+    /// After `n` more shell lines, the phone is gone before it runs the next.
+    pub fn unplug_after_lines(&self, n: usize) {
+        let mut s = self.state();
+        s.line_cut = Some(s.lines.len() + n);
+    }
+
+    /// After `n` more shell lines, another app saves `bytes` at `path` before the next runs.
+    pub fn save_after_lines(&self, n: usize, path: &str, bytes: impl AsRef<[u8]>) {
+        let mut s = self.state();
+        s.before_line = Some((s.lines.len() + n, path.into(), bytes.as_ref().to_vec()));
+    }
+
+    /// The phone switches off once Free up space's delete lines ran `n` more commands: each file
+    /// takes three, moving it aside, reading it and deleting it or moving it back.
+    pub fn switch_off_after_delete_commands(&self, n: usize) {
+        self.state().delete_commands = Some(n);
     }
 
     /// After `n` more whole pulls, the next one copies half of each file and Stop counts as
@@ -439,6 +597,20 @@ impl FakePhone {
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
+    /// Another app saves `bytes` at `path`, a minute later than the file there, as the next
+    /// `tar` stream starts: the backup listed the old file, and the stream sends the new one.
+    pub fn change_before_stream(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        let mut s = self.state();
+        let mtime = s.files.get(path).map_or(TIME, |(_, t)| *t) + 60;
+        s.before_stream
+            .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+    }
+
+    /// How many `tar` streams the phone sent.
+    pub fn streams(&self) -> usize {
+        self.state().streams
+    }
+
     /// From now on, each pull of `path` copies only half of it, as when that one file fails.
     pub fn break_pull(&self, path: &str) {
         self.state().half_pulls.insert(path.into());
@@ -447,6 +619,87 @@ impl FakePhone {
     /// From now on, `stat` of the app installer at `path` fails in the app list.
     pub fn break_stat(&self, path: &str) {
         self.state().unstat.insert(path.into());
+    }
+
+    /// How many `content` programs were started on the phone to read picture messages.
+    pub fn mms_programs(&self) -> usize {
+        self.state().mms_programs
+    }
+
+    /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
+    pub fn push_only(&self) {
+        self.state().push_only = true;
+    }
+
+    /// The direct way fails for every file sent, as when the adb server refuses it: each one
+    /// goes by push after all.
+    pub fn fail_direct_sends(&self) {
+        self.state().direct_fails = true;
+    }
+
+    /// `then` runs once, after the restore has listed the backup and just before the first
+    /// file is sent or pushed: someone changing the backup folder mid-restore.
+    pub fn before_sending(&self, then: impl FnOnce() + Send + 'static) {
+        self.state().before_sending = Some(Box::new(then));
+    }
+
+    /// Runs what [`FakePhone::before_sending`] was given, once.
+    fn sending_starts(&self) {
+        let then = self.state().before_sending.take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    /// How many files were pushed from a file on this computer, not sent from the backup as
+    /// they were read.
+    pub fn files_pushed_from_disk(&self) -> usize {
+        self.state().pushed_from.len()
+    }
+
+    /// One push or send of `files` (phone path, bytes, time), from `locals` on this computer
+    /// when it is a push, with every fault the phone was told to show.
+    fn arrive(&self, locals: &[PathBuf], files: Vec<(String, Vec<u8>, i64)>) -> Result<(), String> {
+        let mut s = self.state();
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
+        s.pushes += 1;
+        let airplane = s.airplane == Some(true);
+        s.airplane_at_push.push(airplane);
+        s.copies_out.retain(|p| p.exists());
+        let left = s.copies_out.len();
+        s.left_at_push.push(left);
+        let copies = locals
+            .iter()
+            .filter(|p| p.to_string_lossy().contains("phone-backup-push-"));
+        s.copies_out.extend(copies.cloned());
+        s.pushed_from.extend_from_slice(locals);
+        let cut = s.push_cut.is_some_and(|n| s.pushes > n);
+        for (at, bytes, mtime) in files {
+            let mut bytes = match s.short_pushes || cut {
+                true => bytes[..bytes.len() / 2].to_vec(),
+                false => bytes,
+            };
+            if s.garbled_pushes
+                && let Some(first) = bytes.first_mut()
+            {
+                *first ^= 0xff;
+            }
+            s.pushed.push(at.clone());
+            if held(&s.read_only, &at) {
+                continue;
+            }
+            s.files.insert(at, (bytes, mtime));
+        }
+        for (path, bytes) in std::mem::take(&mut s.during_push) {
+            s.files.insert(path, (bytes, TIME));
+        }
+        if cut {
+            s.gone = true;
+            return Err("the phone is gone".into());
+        }
+        Ok(())
     }
 
     /// From now on, each push copies only half of every file.
@@ -480,6 +733,11 @@ impl FakePhone {
     /// as when the phone's answer is cut short.
     pub fn cut_answers(&self, start: &str) {
         self.state().cut_answers.push(start.into());
+    }
+
+    /// From now on, the phone says it has only `bytes` free, as a nearly full phone does.
+    pub fn set_free(&self, bytes: u64) {
+        self.state().free = Some(bytes);
     }
 
     /// From now on, nothing can be made or saved in `folder` or under it, as on an SD card the
@@ -518,6 +776,23 @@ impl FakePhone {
         self.state().pulls
     }
 
+    /// Presses Stop on `cancel` as soon as a shell line holding `text` has run, as a user
+    /// would while the phone works on it.
+    pub fn stop_after_line(&self, text: &str, cancel: &Cancel) {
+        self.state().stop_after_line = Some((text.into(), cancel.clone()));
+    }
+
+    /// Presses Stop if `line` is the one `stop_after_line` waits for.
+    fn after_line(&self, line: &str) {
+        let pressed = self
+            .state()
+            .stop_after_line
+            .take_if(|(text, _)| line.contains(text.as_str()));
+        if let Some((_, cancel)) = pressed {
+            cancel.stop();
+        }
+    }
+
     /// Every shell line the job sent, in order.
     pub fn shell_lines(&self) -> Vec<String> {
         self.state().lines.clone()
@@ -528,7 +803,7 @@ impl FakePhone {
         self.state().pushed.clone()
     }
 
-    /// For each push, how many files pushed before it were still on the computer then: the
+    /// For each push, how many plain copies pushed before it were still on the computer: the
     /// plain copies of a protected backup are deleted batch by batch.
     pub fn earlier_pushes_left(&self) -> Vec<usize> {
         self.state().left_at_push.clone()
@@ -541,8 +816,15 @@ impl FakePhone {
 
     fn run(&self, line: &str) -> Result<String, String> {
         let mut s = self.state();
+        if s.line_cut.is_some_and(|n| s.lines.len() >= n) {
+            s.gone = true;
+        }
         if s.gone {
             return Err("the phone is gone".into());
+        }
+        let number = s.lines.len();
+        if let Some((_, path, bytes)) = s.before_line.take_if(|(n, ..)| *n == number) {
+            s.files.insert(path, (bytes, TIME));
         }
         s.lines.push(line.into());
         // Phone Backup's ID file is read, or saved and read back, in one line.
@@ -590,9 +872,24 @@ impl FakePhone {
                 _ => "Bad argument\n".into(),
             });
         }
-        // Picture messages are read with `content query`, each answer ended as `ended` makes it.
+        // Picture messages are read with `content query`, each answer ended as `ended` makes it;
+        // each `content` the line runs is a program started on the phone.
+        if line.contains("content://mms/$id/addr")
+            && let Some(rest) = line.split("for id in ").nth(1)
+        {
+            let ids: Vec<usize> = (rest.split("; do").next().unwrap_or(""))
+                .split_whitespace()
+                .filter_map(|id| id.trim_matches('\'').parse().ok())
+                .collect();
+            s.mms_programs += ids.len();
+            if s.mms_senders_fail {
+                return Ok("\n__pb_end=1\n".into());
+            }
+            return Ok(self.personal().senders_text(&ids) + "\n__pb_end=0\n");
+        }
         if line.contains("content://mms --projection _id:date:msg_box:sub") {
-            return Ok(self.personal().mms_text() + "\n__pb_end=0\n");
+            s.mms_programs += 2;
+            return Ok(self.personal().mms_list_text() + "\n__pb_end=0\n");
         }
         if line.contains("content://mms/part --projection _id:mid:ct:cl; ") {
             return Ok(self.personal().parts_text() + "\n__pb_end=0\n");
@@ -606,6 +903,10 @@ impl FakePhone {
             Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
             None => answer(&mut s, &self.id, line),
         };
+        // Switched off in the middle of the line: what it said is lost.
+        if s.gone {
+            return Err("the phone is gone".into());
+        }
         Ok(
             match s.cut_answers.iter().any(|c| line.starts_with(c.as_str())) {
                 true => without_last_line(&said),
@@ -625,11 +926,15 @@ impl Device for FakePhone {
     }
 
     fn shell(&self, line: &str) -> Result<String, String> {
-        self.run(line)
+        let out = self.run(line);
+        self.after_line(line);
+        out
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        self.run(line)
+        let out = self.run(line);
+        self.after_line(line);
+        out
     }
 
     /// Answers only `content read` of a picture message part, ended as the backup asks.
@@ -665,7 +970,12 @@ impl Device for FakePhone {
         };
         let (token, proof) = ("fake-token", "fake-proof");
         let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
-        Helper::connect(port, token, proof)
+        let personal = Arc::clone(&self.personal);
+        let shell = move |line: &str| {
+            let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
+            p.role.shell(line)
+        };
+        Ok(Helper::connect(port, token, proof)?.on_made_up_phone(Box::new(shell)))
     }
 
     /// The real notice needs the helper installed on a phone; a restore goes on without it.
@@ -674,51 +984,63 @@ impl Device for FakePhone {
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        let mut s = self.state();
-        if s.gone || s.stopped {
-            return;
+        self.copy_out(remotes, to);
+    }
+
+    /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
+    /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.copy_out(remotes, to)
+            .into_iter()
+            .map(|whole| {
+                let at = whole?;
+                let sum = sha256(&at).expect("hash a pulled file");
+                let file = fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .expect("open a pulled file");
+                Some(Landed { file, sum })
+            })
+            .collect()
+    }
+
+    /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
+    /// `tar` stream made of the phone's files as they are when it starts. The rest are copied
+    /// alone. A phone set up to cut, stop or change a pull copies every file alone, as before.
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        let streams = {
+            let s = self.state();
+            !s.gone
+                && !s.stopped
+                && s.cut.is_none()
+                && remotes
+                    .iter()
+                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
+        };
+        if !streams {
+            return self.pull_landed(&remotes, to);
         }
-        s.pulls += 1;
-        let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
-        for remote in remotes {
-            let Some((bytes, mtime)) = s.files.get(*remote) else {
-                continue;
-            };
-            let bytes = match cut.is_some() || s.half_pulls.contains(*remote) {
-                true => &bytes[..bytes.len() / 2],
-                false => &bytes[..],
-            };
-            let at = match remotes {
-                [_] => to.to_path_buf(),
-                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
-            };
-            fs::write(&at, bytes).expect("write a pulled file");
-            set_time(&at, *mtime);
-        }
-        for remote in remotes {
-            if let Some(file) = s.during_pull.remove(*remote) {
-                s.files.insert(remote.to_string(), file);
+        let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
+            let mut s = self.state();
+            s.streams += 1;
+            let changed = std::mem::take(&mut s.before_stream);
+            s.files.extend(changed);
+            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
+        });
+        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
+        if !rest.is_empty() {
+            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+            for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
+                landed[i] = copy;
             }
         }
-        match cut {
-            Some(Cut::Unplug) => s.gone = true,
-            Some(Cut::Stop) => s.stopped = true,
-            None => {}
-        }
+        landed
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
-        let mut s = self.state();
-        if s.gone {
-            return Err("the phone is gone".into());
-        }
-        s.pushes += 1;
-        let airplane = s.airplane == Some(true);
-        s.airplane_at_push.push(airplane);
-        let left = s.pushed_from.iter().filter(|p| p.exists()).count();
-        s.left_at_push.push(left);
-        s.pushed_from.extend_from_slice(locals);
-        let cut = s.push_cut.is_some_and(|n| s.pushes > n);
+        self.sending_starts();
+        let mut files = Vec::new();
         for local in locals {
             let bytes = fs::read(local).map_err(|e| e.to_string())?;
             let mtime = fs::metadata(local)
@@ -733,35 +1055,49 @@ impl Device for FakePhone {
                 ),
                 None => to.to_string(),
             };
-            let mut bytes = match s.short_pushes || cut {
-                true => bytes[..bytes.len() / 2].to_vec(),
-                false => bytes,
-            };
-            if s.garbled_pushes
-                && let Some(first) = bytes.first_mut()
-            {
-                *first ^= 0xff;
+            files.push((at, bytes, mtime));
+        }
+        self.arrive(locals, files)
+    }
+
+    /// Takes the files the way a push takes them, one batch a call; a file it could not read
+    /// goes by push. A phone gone, or unplugged during the batch, halts every file of it.
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        self.sending_starts();
+        {
+            let s = self.state();
+            if s.push_only {
+                return None;
             }
-            s.pushed.push(at.clone());
-            if held(&s.read_only, &at) {
-                continue;
+            if s.direct_fails {
+                return Some(vec![Sent::Push; files.len()]);
             }
-            s.files.insert(at, (bytes, mtime));
         }
-        for (path, bytes) in std::mem::take(&mut s.during_push) {
-            s.files.insert(path, (bytes, TIME));
+        let (mut how, mut arriving) = (Vec::new(), Vec::new());
+        for file in files.iter_mut() {
+            let mut bytes = Vec::new();
+            match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
+                Ok(_) => {
+                    arriving.push((format!("{dir}{}", file.name), bytes, file.mtime));
+                    how.push(Sent::Done);
+                }
+                Err(_) => how.push(Sent::Push),
+            }
         }
-        if cut {
-            s.gone = true;
-            return Err("the phone is gone".into());
+        if !arriving.is_empty() && self.arrive(&[], arriving).is_err() {
+            how = vec![Sent::Halted; how.len()];
         }
-        Ok(())
+        Some(how)
     }
 
     fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
         let mut s = self.state();
         if s.gone {
             return Err("the phone is gone".into());
+        }
+        if std::mem::take(&mut s.stop_in_install) {
+            s.stopped = true;
+            return Err(String::new());
         }
         let names = apks
             .iter()
@@ -775,12 +1111,12 @@ impl Device for FakePhone {
         !self.state().gone
     }
 
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<JobError> {
         let s = self.state();
         if s.stopped {
-            Some(STOPPED)
+            Some(JobError::Stopped)
         } else if s.gone {
-            Some(DISCONNECTED)
+            Some(JobError::Disconnected)
         } else {
             None
         }
@@ -802,6 +1138,95 @@ fn lines(items: &[Value], keys: &[&str]) -> Vec<String> {
         })
         .collect();
     out.sort();
+    out
+}
+
+impl FakePhone {
+    /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
+    /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
+    /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
+    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
+        let mut s = self.state();
+        if s.gone || s.stopped {
+            return remotes.iter().map(|_| None).collect();
+        }
+        s.pulls += 1;
+        let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
+        let mut whole = Vec::with_capacity(remotes.len());
+        for remote in remotes {
+            let Some((bytes, mtime)) = s.files.get(*remote) else {
+                whole.push(None);
+                continue;
+            };
+            let half = cut.is_some() || s.half_pulls.contains(*remote);
+            let bytes = match half {
+                true => &bytes[..bytes.len() / 2],
+                false => &bytes[..],
+            };
+            let at = match remotes {
+                [_] if !to.is_dir() => to.to_path_buf(),
+                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
+            };
+            fs::write(&at, bytes).expect("write a pulled file");
+            set_time(&at, *mtime);
+            whole.push((!half).then_some(at));
+        }
+        for remote in remotes {
+            if let Some(file) = s.during_pull.remove(*remote) {
+                s.files.insert(remote.to_string(), file);
+            }
+        }
+        match cut {
+            Some(Cut::Unplug) => s.gone = true,
+            Some(Cut::Stop) => s.stopped = true,
+            None => {}
+        }
+        whole
+    }
+}
+
+/// What `tar -cf - -C dir names...` sends from the phone's `files`: a ustar entry for each name
+/// there, with a GNU long-name entry before a name too long for its header, as Android's
+/// `tar` writes them. A name not there is left out, as `tar` skips a file it cannot read.
+fn tar_of(files: &BTreeMap<String, (Vec<u8>, i64)>, dir: &str, names: &[&str]) -> Vec<u8> {
+    fn header(name: &[u8], size: usize, mtime: i64, kind: u8) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+        let octal = |h: &mut [u8; 512], at: usize, len: usize, n: u64| {
+            let text = format!("{n:0w$o}\0", w = len - 1);
+            h[at..at + len].copy_from_slice(text.as_bytes());
+        };
+        octal(&mut h, 100, 8, 0o644);
+        octal(&mut h, 108, 8, 0);
+        octal(&mut h, 116, 8, 0);
+        octal(&mut h, 124, 12, size as u64);
+        octal(&mut h, 136, 12, mtime.max(0) as u64);
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+    fn entry(out: &mut Vec<u8>, name: &[u8], data: &[u8], mtime: i64, kind: u8) {
+        out.extend_from_slice(&header(name, data.len(), mtime, kind));
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let Some((bytes, mtime)) = files.get(&format!("{dir}/{name}")) else {
+            continue;
+        };
+        if name.len() > 100 {
+            let mut long = name.as_bytes().to_vec();
+            long.push(0);
+            entry(&mut out, b"././@LongLink", &long, 0, b'L');
+        }
+        entry(&mut out, name.as_bytes(), bytes, *mtime, b'0');
+    }
+    out.extend_from_slice(&[0; 1024]);
     out
 }
 
@@ -827,7 +1252,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
     let under = |root: &str| format!("{}/", root.trim_end_matches('/'));
     if let Some(at) = line.find("-exec stat") {
-        // The listing's own find, after the test of how the phone's find runs commands.
+        // The listing, found by the `find` of its file-by-file way. It lists in batches
+        // instead when the phone's find and xargs pass its test; both print the same.
         let from = line[..at].rfind("find ").unwrap_or(0);
         let root = under(words(&line[from..]).get(1).map_or("", String::as_str));
         // Then the names with a line break, each ending in NUL.
@@ -941,16 +1367,22 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             for pkg in &s.apps {
                 out += &format!("package:{pkg}\n");
             }
+            // Without `--user 0` the list holds every profile's apps.
+            if !line.starts_with("pm list packages --user 0") {
+                for pkg in &s.work_apps {
+                    out += &format!("package:{pkg}\n");
+                }
+            }
             if line.ends_with("; echo __pb_end=0") {
                 out += "__pb_end=0\n";
             }
             out
         }
-        ("stat", "-f") => format!("{} 4096\n", FREE / 4096),
+        ("stat", "-f") => format!("{} 4096\n", s.free.unwrap_or(FREE) / 4096),
         ("df", "-k") => format!(
             "Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/fuse {} 0 {} 0% {}\n",
-            FREE / 1024,
-            FREE / 1024,
+            s.free.unwrap_or(FREE) / 1024,
+            s.free.unwrap_or(FREE) / 1024,
             arg(2)
         ),
         ("stat", "-c") => w[3..]
@@ -1072,6 +1504,12 @@ fn publish(s: &mut State, line: &str) -> String {
             out += &format!("OK:{i}\n");
         }
     }
+    // The batch's temp folder goes at the end of the line.
+    for step in line.split("; ").filter(|step| step.starts_with("rm -rf ")) {
+        if let Some(dir) = words(step).get(2) {
+            remove(s, dir);
+        }
+    }
     out
 }
 
@@ -1085,9 +1523,17 @@ fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     let (sum, _) = after.split_once('\'')?;
     let (_, n) = step.split_once("echo DEL:")?;
     let i: usize = n.split_whitespace().next()?.parse().ok()?;
+    if !s.files.contains_key(&path) || !runs_on(s) {
+        return None;
+    }
     let file = s.files.remove(&path)?;
     if let Some(bytes) = s.on_move.remove(&path) {
         s.files.insert(path.clone(), (bytes, TIME));
+    }
+    // Off before the file was read, or before it was deleted or put back: it stays aside.
+    if !runs_on(s) || !runs_on(s) {
+        s.files.insert(aside, file);
+        return None;
     }
     if sha256_hex(&file.0) == sum {
         return Some(format!("DEL:{i}\n"));
@@ -1098,6 +1544,16 @@ fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     }
     s.files.insert(path, file);
     None
+}
+
+/// Counts one command of a delete line; false once the phone has switched off.
+fn runs_on(s: &mut State) -> bool {
+    match &mut s.delete_commands {
+        None => {}
+        Some(0) => s.gone = true,
+        Some(n) => *n -= 1,
+    }
+    !s.gone
 }
 
 /// The words of a shell line, with single quotes and backslashes taken off as the shell does.

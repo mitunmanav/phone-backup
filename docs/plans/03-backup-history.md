@@ -1,6 +1,6 @@
 # 03 Backup history
 
-**Branch:** `plan/03-backup-history` · **Depends on:** nothing · **Unlocks:** 04, 11 (search across history) · **Size:** medium
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Unlocks:** 04, 11 (search across history) · **Size:** medium
 
 ## Why
 

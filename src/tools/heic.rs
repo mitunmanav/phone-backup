@@ -1,32 +1,38 @@
 //! HEIC photos to JPG, kept inside the backup.
 
-use super::STOP;
-use crate::job::LOCKED;
+use crate::job::{JobError, par_map};
 use crate::words::files;
 use crate::{restore, store, words};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 /// The most Exif a JPG can hold: one APP1 segment of 65,535 bytes, less its length and name.
 const EXIF_MAX: usize = 65_527;
 
+/// The biggest colour profile a JPG can hold: 255 APP2 segments, each less its length, name and
+/// numbers. A bigger one would fail the whole JPG.
+const ICC_MAX: usize = 255 * 65_519;
+
 /// The biggest HEIC file converted: the whole file is read into memory first.
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 
-/// The most pixels converted: decoding needs about 3 bytes for each, so a picture over this (or
-/// a damaged or made-up size) could use up the computer's memory and close the app.
-const MAX_PIXELS: u64 = 250_000_000;
+/// The most memory a picture's pixels may take while it is converted: the decoder's copy, a
+/// byte for each colour (and alpha) of each pixel, and the RGB copy made of it for the JPG,
+/// three more. A picture over this (or a damaged or made-up size) could use up the computer's
+/// memory and close the app. A 100 megapixel colour photo fits.
+const MAX_PIXEL_BYTES: u64 = 600_000_000;
 
-/// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXELS`].
+/// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXEL_BYTES`].
 const TOO_LARGE: &str = "too large";
 
 /// Saves a JPG of every HEIC photo in the backup under its `jpg` folder, keeping the photo's
 /// date and location (its Exif) and the file's time. JPGs already there are kept. Stops when
 /// the Tools page's Stop button is pressed.
-pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, String> {
-    heic_until(folder, say, &|| STOP.load(Ordering::Relaxed))
+pub fn heic_to_jpg(folder: &Path, say: &dyn Fn(String)) -> Result<String, JobError> {
+    // The JPGs go into the backup, which no other run may change meanwhile.
+    let _only_run = crate::disk::lock_backup(folder)?;
+    heic_until(folder, say, &crate::job::stopped)
 }
 
 /// [`heic_to_jpg`], ending early when `stop` answers true.
@@ -34,7 +40,7 @@ fn heic_until(
     folder: &Path,
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+) -> Result<String, JobError> {
     let listing = restore::backup_listing(folder, None)?;
     // What could not be read may hold HEIC photos too.
     let left_out = listing.note().map(|n| format!(" {n}")).unwrap_or_default();
@@ -48,61 +54,71 @@ fn heic_until(
         return Ok(format!("This backup has no HEIC photos.{left_out}"));
     }
     let targets = targets(folder, &heic);
-    let (mut made, mut had, mut unread, mut too_big) = (0, 0, Vec::new(), Vec::new());
-    // JPGs saved without the photo's Exif: its date and location.
-    let mut bare = 0;
+    let photos = Photos {
+        folder,
+        heic: &heic,
+        targets: &targets,
+        say,
+    };
+    let mut had = 0;
+    let mut t = Tally::default();
     let mut write_error = None;
+    // Photos read and waiting to be converted side by side, and the memory they will take.
+    let mut batch = Vec::new();
+    let mut held = 0;
     for (i, ((src, dst), &bytes)) in heic.iter().zip(&targets).zip(&sizes).enumerate() {
         if stop() {
             break;
         }
-        say(format!(
-            "Converting {} of {}…",
-            words::count(i + 1),
-            files(heic.len())
-        ));
-        match converted_before(folder, dst) {
+        photos.say_converting(i);
+        match converted_before(folder, src, dst) {
             Ok(true) => {
                 had += 1;
                 continue;
             }
             Ok(false) => {}
             Err(e) => {
-                write_error = Some((dst.clone(), e));
+                // The photos before it are saved first, as they were read first.
+                let before = photos.convert(std::mem::take(&mut batch), &mut t).err();
+                write_error = before.or(Some((dst.clone(), e)));
                 break;
             }
         }
-        if bytes > MAX_FILE {
-            too_big.push(name(src));
-            continue;
-        }
-        let jpg = match store::read_file(src) {
-            Ok(data) => to_jpg_bytes(&data),
-            Err(e) if e.to_string() == LOCKED => return Err(LOCKED.into()),
-            Err(e) => Err(e.to_string()),
-        };
-        let (jpg, kept) = match jpg {
-            Ok(jpg) => jpg,
-            Err(e) if e == TOO_LARGE => {
-                too_big.push(name(src));
-                continue;
-            }
-            Err(_) => {
-                unread.push(name(src));
-                continue;
+        let work = if bytes > MAX_FILE {
+            Work::TooBig
+        } else {
+            match read_at_most(src, MAX_FILE, bytes) {
+                Ok(Some(data)) => Work::Convert(data),
+                // It grew past the limit since it was listed.
+                Ok(None) => Work::TooBig,
+                Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => {
+                    // The photos read before it are still saved.
+                    let _ = photos.convert(std::mem::take(&mut batch), &mut t);
+                    return Err(JobError::Locked);
+                }
+                Err(_) => Work::Unread,
             }
         };
-        match save(folder, src, dst, &jpg) {
-            Ok(()) => {
-                made += 1;
-                bare += usize::from(!kept);
-            }
-            Err(e) => {
-                write_error = Some((dst.clone(), e));
+        let need = work.memory();
+        if !batch.is_empty() && (batch.len() == AT_ONCE || held + need > MEMORY_AT_ONCE) {
+            held = 0;
+            if let Err(e) = photos.convert(std::mem::take(&mut batch), &mut t) {
+                write_error = Some(e);
                 break;
             }
         }
+        held += need;
+        batch.push((i, work));
     }
+    if write_error.is_none() {
+        write_error = photos.convert(batch, &mut t).err();
+    }
+    let Tally {
+        made,
+        unread,
+        too_big,
+        bare,
+    } = t;
     let mut msg = format!("Saved {} as JPG in the backup's jpg folder.", files(made));
     if had > 0 {
         msg += &format!(" {} {} converted before.", files(had), words::were(had));
@@ -136,13 +152,148 @@ fn heic_until(
         return Err(format!(
             "{msg} Could not save {}: {e}. The rest were not converted.",
             dst.display()
-        ));
+        )
+        .into());
     }
     msg += &left_out;
     if stop() {
         msg = format!("You stopped converting. {msg}");
     }
     Ok(msg)
+}
+
+/// The most photos read ahead to be converted side by side.
+const AT_ONCE: usize = 8;
+
+/// The most memory the photos read ahead may take together, their files and their pixels: what
+/// the largest photo converted takes alone. Converting several small photos at once then needs
+/// no more memory than one large one always could; a large one is converted with fewer beside it.
+const MEMORY_AT_ONCE: u64 = MAX_FILE + MAX_PIXEL_BYTES;
+
+/// What is to be done with one photo read ahead.
+enum Work {
+    Convert(zeroize::Zeroizing<Vec<u8>>),
+    /// Its file is over [`MAX_FILE`].
+    TooBig,
+    Unread,
+}
+
+impl Work {
+    /// The memory converting it takes: its file, and its pixels as its header gives their size.
+    fn memory(&self) -> u64 {
+        match self {
+            Work::Convert(data) => (data.len() as u64).saturating_add(pixel_bytes(data)),
+            Work::TooBig | Work::Unread => 0,
+        }
+    }
+}
+
+/// What the conversions did so far, for the message.
+#[derive(Default)]
+struct Tally {
+    made: usize,
+    unread: Vec<String>,
+    too_big: Vec<String>,
+    /// JPGs saved without the photo's Exif: its date and location.
+    bare: usize,
+}
+
+/// The photos of one conversion, and where their JPGs go.
+struct Photos<'a> {
+    folder: &'a Path,
+    heic: &'a [PathBuf],
+    targets: &'a [PathBuf],
+    say: &'a dyn Fn(String),
+}
+
+impl Photos<'_> {
+    fn say_converting(&self, i: usize) {
+        (self.say)(format!(
+            "Converting {} of {}…",
+            words::count(i + 1),
+            files(self.heic.len())
+        ));
+    }
+
+    /// Converts the photos of `batch` (each with its number) side by side, then saves their
+    /// JPGs in order. Err with the JPG and why at the first that cannot be saved: the rest of
+    /// the batch is not saved.
+    fn convert(&self, batch: Vec<(usize, Work)>, t: &mut Tally) -> Result<(), (PathBuf, String)> {
+        let mut shown = usize::MAX;
+        let jpgs = par_map(
+            &batch,
+            |(_, work)| match work {
+                Work::Convert(data) => Some(to_jpg_bytes(data)),
+                Work::TooBig | Work::Unread => None,
+            },
+            &mut |n| {
+                if n != shown && n < batch.len() {
+                    shown = n;
+                    self.say_converting(batch[n].0);
+                }
+            },
+        );
+        for ((i, work), jpg) in batch.iter().zip(jpgs) {
+            let (Some(src), Some(dst)) = (self.heic.get(*i), self.targets.get(*i)) else {
+                continue;
+            };
+            let (jpg, kept) = match (work, jpg) {
+                (_, Some(Ok(jpg))) => jpg,
+                (Work::TooBig, _) => {
+                    t.too_big.push(name(src));
+                    continue;
+                }
+                (_, Some(Err(e))) if e == TOO_LARGE => {
+                    t.too_big.push(name(src));
+                    continue;
+                }
+                _ => {
+                    t.unread.push(name(src));
+                    continue;
+                }
+            };
+            save(self.folder, src, dst, &jpg).map_err(|e| (dst.clone(), e))?;
+            t.made += 1;
+            t.bare += usize::from(!kept);
+        }
+        Ok(())
+    }
+}
+
+/// The photo at `src`, or None when it holds more than `limit` bytes: it may have grown since it
+/// was listed at `listed` bytes, so no more than `limit` is ever read.
+fn read_at_most(
+    src: &Path,
+    limit: u64,
+    listed: u64,
+) -> std::io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    use std::io::Read;
+    let room = usize::try_from(listed.min(limit)).unwrap_or(0);
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(room));
+    store::open(src)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= limit).then_some(data))
+}
+
+/// The memory a photo's pixels take while it is converted (see [`MAX_PIXEL_BYTES`]), from its
+/// header alone. 0 when the header cannot be read: the photo then fails before any pixels are
+/// made, as it does when they would be over the limit.
+fn pixel_bytes(data: &[u8]) -> u64 {
+    let pixels = unpanicked(|| {
+        let mut d = decoder(data);
+        d.decode_headers().ok()?;
+        let colours = d.colorspace().map_or(4, |c| c.num_components());
+        Some(
+            (d.width()? as u64)
+                .saturating_mul(d.height()? as u64)
+                .saturating_mul((colours as u64).saturating_add(3)),
+        )
+    });
+    match pixels {
+        Ok(Some(n)) if n <= MAX_PIXEL_BYTES => n,
+        _ => 0,
+    }
 }
 
 /// A HEIC or HEIF photo the Tools page converts: not hidden and not in the phone's trash,
@@ -171,7 +322,7 @@ fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
             let rel = plain.strip_prefix(folder).unwrap_or(&plain);
             let dst = out_root.join(rel).with_extension("jpg");
             let n = seen
-                .entry(dst.to_string_lossy().to_lowercase())
+                .entry(crate::disk::fold_case(&dst.to_string_lossy()))
                 .or_default();
             *n += 1;
             if *n == 1 {
@@ -184,17 +335,24 @@ fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// True when the JPG is already in the backup, whole. A plain JPG left in a backup whose
-/// password now protects it is sealed here. Err when it cannot be sealed.
-fn converted_before(folder: &Path, dst: &Path) -> Result<bool, String> {
+/// True when the JPG of `src` is already in the backup, whole, and made from the photo as it is
+/// now. A plain JPG left in a backup whose password now protects it is sealed here. Err when it
+/// cannot be sealed.
+fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, String> {
     let Some(at) = store::stored(dst) else {
         return Ok(false);
     };
+    // Each JPG is given its photo's time, so another time means the photo changed since.
+    if !same_time(src, &at) {
+        return Ok(false);
+    }
+    // Sealed or not, asked here and not in store: a sealed JPG is whole, as its seal checks
+    // every chunk, while a plain one may be cut short and may still need sealing.
     if store::is_sealed(&at) {
         return Ok(true);
     }
     // Earlier versions wrote the file in place, so a crash could leave half a JPG.
-    if !fs::read(&at).is_ok_and(|b| b.ends_with(&[0xff, 0xd9])) {
+    if !ends_whole(&at) {
         return Ok(false);
     }
     match store::seal_in(folder, &at).map_err(|e| e.to_string())? {
@@ -223,6 +381,31 @@ fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> Result<(), String>
     Ok(())
 }
 
+/// True when the file ends with a JPG's end mark. Only the last two bytes are read.
+fn ends_whole(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut end = [0; 2];
+    fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::End(-2))?;
+            f.read_exact(&mut end)
+        })
+        .is_ok_and(|()| end == [0xff, 0xd9])
+}
+
+/// True when both files have the same time, give or take the 2 seconds an older drive keeps.
+fn same_time(a: &Path, b: &Path) -> bool {
+    let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (time(a), time(b)) {
+        (Some(a), Some(b)) => {
+            let apart = a.duration_since(b).or_else(|_| b.duration_since(a));
+            apart.is_ok_and(|d| d <= std::time::Duration::from_secs(2))
+        }
+        // A time that cannot be read is no sign of a change.
+        _ => true,
+    }
+}
+
 fn set_time(path: &Path, t: std::time::SystemTime) {
     if let Ok(f) = fs::File::options().write(true).open(path) {
         let _ = f.set_modified(t);
@@ -239,15 +422,49 @@ fn name(path: &Path) -> String {
 
 /// A HEIC photo's bytes as a JPG, upright, with its Exif, and whether the Exif was kept.
 fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
-    use zune_heic::zune_core::bytestream::ZCursor;
-    let mut d = zune_heic::HeifDecoder::new(ZCursor::new(data));
+    // A damaged photo can make the decoder panic; that photo is then one that could not be
+    // read, and the rest are still converted.
+    unpanicked(|| decoded_to_jpg(data))?
+}
+
+/// For the fuzz targets in fuzz/: converts any bytes as a HEIC photo, and rewrites them as its
+/// Exif. Only pictures of a few million pixels are converted: one as big as the app takes needs
+/// most of a gigabyte, and what is tried here is the reading, not the size.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_heic(data: &[u8]) {
+    let pixels = unpanicked(|| {
+        let mut d = decoder(data);
+        d.decode_headers().ok()?;
+        d.width()?.checked_mul(d.height()?)
+    });
+    if matches!(pixels, Ok(Some(n)) if n <= 1 << 22) {
+        let _ = to_jpg_bytes(data);
+    }
+    let _ = upright(data.to_vec());
+}
+
+/// Runs `f`, with a panic as an error.
+fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(|_| "the picture could not be decoded".to_string())
+}
+
+/// A decoder of the photo `data`. It takes as much image data as a photo the app converts can
+/// hold: its default stops at 16 MiB, less than many large phone photos have.
+fn decoder(
+    data: &[u8],
+) -> zune_heic::HeifDecoder<zune_heic::zune_core::bytestream::ZCursor<&[u8]>> {
+    use zune_heic::zune_core::{bytestream::ZCursor, options::DecoderOptions};
+    let options = DecoderOptions::default().set_hevc_max_mdat_size(MAX_FILE as usize);
+    zune_heic::HeifDecoder::new_with_options(ZCursor::new(data), options)
+}
+
+fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    let mut d = decoder(data);
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
-    if let (Some(w), Some(h)) = (d.width(), d.height())
-        && too_many_pixels(w, h)
-    {
-        return Err(TOO_LARGE.into());
-    }
+    let colours = d.colorspace().map(|c| c.num_components());
+    header_size_ok(d.width(), d.height(), colours)?;
     let pixels = d.decode().map_err(|e| format!("{e:?}"))?;
     let (Some(w), Some(h), Some(cs)) = (d.width(), d.height(), d.colorspace()) else {
         return Err("no size".into());
@@ -265,23 +482,54 @@ fn to_jpg_bytes(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     };
     let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
     // The decoder has already turned the picture upright.
-    encode_jpg(&rgb, d.exif_data().map(|e| upright(e.clone())))
+    encode_jpg(
+        &rgb,
+        d.exif_data().map(|e| upright(e.clone())),
+        d.icc_data().cloned(),
+    )
 }
 
-/// True when a picture of `w` by `h` pixels is over [`MAX_PIXELS`].
-fn too_many_pixels(w: usize, h: usize) -> bool {
-    (w as u64).saturating_mul(h as u64) > MAX_PIXELS
+/// A picture's size from its header, before any pixels are made: one whose pixels would take
+/// over [`MAX_PIXEL_BYTES`], or with no size to check, is refused, since its pixels could fill
+/// the memory. `colours` is how many values each pixel has (4 when the header does not say).
+fn header_size_ok(
+    w: Option<usize>,
+    h: Option<usize>,
+    colours: Option<usize>,
+) -> Result<(), String> {
+    match (w, h) {
+        (Some(w), Some(h)) if too_big(w, h, colours.unwrap_or(4)) => Err(TOO_LARGE.into()),
+        (Some(_), Some(_)) => Ok(()),
+        _ => Err("no size".into()),
+    }
+}
+
+/// True when the pixels of a picture of `w` by `h`, with `colours` values each, would take over
+/// [`MAX_PIXEL_BYTES`] while it is converted.
+fn too_big(w: usize, h: usize, colours: usize) -> bool {
+    (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul((colours as u64).saturating_add(3))
+        > MAX_PIXEL_BYTES
 }
 
 /// A picture as a JPG of quality 90 in memory, and whether `exif` is in it: none given, too big
-/// for a JPG, or refused by the encoder leaves it out.
-fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<(Vec<u8>, bool), String> {
+/// for a JPG, or refused by the encoder leaves it out. The colour profile `icc` goes in with it
+/// when it fits, so a photo taken in a wide colour space keeps its colours.
+fn encode_jpg(
+    rgb: &image::RgbImage,
+    exif: Option<Vec<u8>>,
+    icc: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, bool), String> {
     use image::ImageEncoder;
     let mut out = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
     let kept = exif
         .filter(|e| e.len() <= EXIF_MAX)
         .is_some_and(|exif| enc.set_exif_metadata(exif).is_ok());
+    if let Some(icc) = icc.filter(|p| p.len() <= ICC_MAX) {
+        let _ = enc.set_icc_profile(icc);
+    }
     enc.write_image(
         rgb,
         rgb.width(),
@@ -292,9 +540,38 @@ fn encode_jpg(rgb: &image::RgbImage, exif: Option<Vec<u8>>) -> Result<(Vec<u8>, 
     Ok((out, kept))
 }
 
+/// True for the start of Exif's own data: a TIFF header, little- or big-endian.
+fn is_tiff(b: &[u8]) -> bool {
+    b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")
+}
+
+/// The Exif from a HEIC file without what may come before its TIFF header: the 4-byte offset
+/// HEIF puts in front, and "Exif\0\0". A JPG adds its own "Exif\0\0".
+fn tiff_of(exif: Vec<u8>) -> Vec<u8> {
+    let after_name = |b: &[u8]| b.strip_prefix(b"Exif\0\0").map(<[u8]>::to_vec);
+    if is_tiff(&exif) {
+        return exif;
+    }
+    if let Some(rest) = after_name(&exif) {
+        return rest;
+    }
+    let start = exif
+        .get(..4)
+        .map(|n| 4 + u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize);
+    match start.and_then(|s| exif.get(s..)) {
+        Some(rest) if is_tiff(rest) => rest.to_vec(),
+        Some(rest) => after_name(rest).filter(|t| is_tiff(t)).unwrap_or(exif),
+        None => exif,
+    }
+}
+
 /// Sets the Exif orientation (tag 0x0112 in the first IFD) to 1, "as stored", so viewers do not
 /// turn an already upright picture a second time.
-fn upright(mut exif: Vec<u8>) -> Vec<u8> {
+fn upright(exif: Vec<u8>) -> Vec<u8> {
+    let mut exif = tiff_of(exif);
+    if !is_tiff(&exif) {
+        return exif;
+    }
     let le = exif.starts_with(b"II");
     let u16_at = |b: &[u8], i: usize| {
         let x = [*b.get(i)?, *b.get(i + 1)?];
@@ -330,6 +607,9 @@ fn upright(mut exif: Vec<u8>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod damaged;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::password;
@@ -361,15 +641,39 @@ mod tests {
     }
 
     #[test]
+    fn exif_with_heif_s_offset_or_its_name_in_front_is_still_made_upright() {
+        let mut offset = vec![0, 0, 0, 6];
+        offset.extend_from_slice(b"Exif\0\0");
+        offset.extend(exif(0));
+        let mut named = b"Exif\0\0".to_vec();
+        named.extend(exif(0));
+        let mut bare_offset = vec![0, 0, 0, 0];
+        bare_offset.extend(exif(0));
+
+        for e in [offset, named, bare_offset] {
+            let fixed = upright(e);
+            assert!(fixed.starts_with(b"II*\0"));
+            assert_eq!(fixed[18..20], [1, 0]);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_makes_the_decoder_panic_is_only_unread() {
+        let failed = unpanicked(|| -> u8 { panic!("bad picture") });
+        assert!(failed.is_err());
+        assert_eq!(unpanicked(|| 7), Ok(7));
+    }
+
+    #[test]
     fn a_jpg_keeps_exif_that_fits() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
         assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
         assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 4);
     }
 
     #[test]
     fn exif_too_big_for_a_jpg_is_left_out() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!jpg.windows(6).any(|w| w == b"Exif\0\0"));
         let back = image::load_from_memory(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (4, 3));
@@ -379,13 +683,34 @@ mod tests {
     fn a_jpg_saved_without_its_photo_details_is_counted() {
         // Each JPG made says whether the photo's details went in; heic_until counts the ones
         // that did not.
-        let (with, kept) = encode_jpg(&picture(), Some(exif(100))).unwrap();
+        let (with, kept) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
         assert!(kept && with.windows(6).any(|w| w == b"Exif\0\0"));
-        let (without, kept) = encode_jpg(&picture(), None).unwrap();
+        let (without, kept) = encode_jpg(&picture(), None, None).unwrap();
         assert!(!kept && !without.windows(6).any(|w| w == b"Exif\0\0"));
-        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1))).unwrap();
+        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!kept);
     }
+
+    #[test]
+    fn a_jpg_keeps_the_photos_colour_profile() {
+        let profile = b"a made-up colour profile".to_vec();
+
+        let (with, _) = encode_jpg(&picture(), None, Some(profile.clone())).unwrap();
+        let (without, _) = encode_jpg(&picture(), None, None).unwrap();
+
+        let segment = [&b"ICC_PROFILE\0\x01\x01"[..], &profile].concat();
+        assert!(with.windows(segment.len()).any(|w| w == segment));
+        assert!(!without.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+        assert_eq!(image::load_from_memory(&with).unwrap().width(), 4);
+    }
+
+    #[test]
+    fn a_colour_profile_too_big_for_a_jpg_is_left_out() {
+        let (jpg, _) = encode_jpg(&picture(), None, Some(vec![0; ICC_MAX + 1])).unwrap();
+
+        assert!(!jpg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+    }
+
     #[test]
     fn heic_and_heif_of_one_name_get_their_own_jpg() {
         let root = Path::new("backup");
@@ -428,7 +753,7 @@ mod tests {
 
         assert!(!dst.exists());
         assert!(store::stored(&dst).is_some_and(|p| store::is_sealed(&p)));
-        assert_eq!(read.unwrap(), b"\xff\xd8jpg\xff\xd9");
+        assert_eq!(*read.unwrap(), b"\xff\xd8jpg\xff\xd9");
         let names: Vec<_> = fs::read_dir(dst.parent().unwrap()).unwrap().collect();
         assert_eq!(names.len(), 1);
     }
@@ -439,9 +764,10 @@ mod tests {
         let root = dir.path();
         fs::create_dir_all(root.join("files")).unwrap();
         password::set_password(root, "pw", password::Scope::All).unwrap();
+        let src = put(root, "files/x.heic", b"heic");
         let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
 
-        let before = converted_before(root, &dst);
+        let before = converted_before(root, &src, &dst);
         password::forget(root);
 
         assert_eq!(before, Ok(true));
@@ -453,13 +779,31 @@ mod tests {
     fn half_a_jpg_or_a_side_file_is_not_converted_before() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let src = put(root, "files/x.heic", b"heic");
         let dst = root.join("jpg/files/x.jpg");
         put(root, "jpg/files/x.jpg.part", b"\xff\xd8jpg\xff\xd9");
-        assert_eq!(converted_before(root, &dst), Ok(false));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
         put(root, "jpg/files/x.jpg", b"\xff\xd8jp");
-        assert_eq!(converted_before(root, &dst), Ok(false));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
         put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
-        assert_eq!(converted_before(root, &dst), Ok(true));
+        assert_eq!(converted_before(root, &src, &dst), Ok(true));
+        put(root, "jpg/files/y.jpg", b"\xff");
+        assert!(!ends_whole(&root.join("jpg/files/y.jpg")));
+    }
+
+    #[test]
+    fn a_photo_changed_since_its_jpg_was_made_is_converted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = put(root, "files/x.heic", b"heic");
+        let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_time(&dst, made);
+
+        set_time(&src, made + std::time::Duration::from_secs(1));
+        assert_eq!(converted_before(root, &src, &dst), Ok(true));
+        set_time(&src, made + std::time::Duration::from_secs(3600));
+        assert_eq!(converted_before(root, &src, &dst), Ok(false));
     }
 
     #[test]
@@ -486,10 +830,35 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_whose_header_gives_no_size_is_not_decoded() {
+        assert_eq!(header_size_ok(Some(8_064), Some(6_048), Some(3)), Ok(()));
+        assert_eq!(
+            header_size_ok(Some(20_000), Some(20_000), Some(3)),
+            Err(TOO_LARGE.into())
+        );
+        assert_eq!(header_size_ok(None, Some(10), None), Err("no size".into()));
+        assert_eq!(header_size_ok(Some(10), None, None), Err("no size".into()));
+        assert_eq!(header_size_ok(None, None, None), Err("no size".into()));
+    }
+
+    #[test]
+    fn a_150_megapixel_photo_is_refused_before_its_pixels_are_made() {
+        assert_eq!(
+            header_size_ok(Some(15_000), Some(10_000), Some(3)),
+            Err(TOO_LARGE.into())
+        );
+        assert_eq!(header_size_ok(Some(12_000), Some(8_000), Some(3)), Ok(()));
+        assert_eq!(
+            header_size_ok(Some(12_000), Some(8_000), None),
+            Err(TOO_LARGE.into())
+        );
+    }
+
+    #[test]
     fn a_photo_too_large_to_convert_is_skipped_and_named() {
-        assert!(too_many_pixels(20_000, 20_000));
-        assert!(too_many_pixels(usize::MAX, usize::MAX));
-        assert!(!too_many_pixels(8_064, 6_048));
+        assert!(too_big(20_000, 20_000, 3));
+        assert!(too_big(usize::MAX, usize::MAX, usize::MAX));
+        assert!(!too_big(8_064, 6_048, 3));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let big = put(root, "files/DCIM/huge.heic", b"");
@@ -506,5 +875,107 @@ mod tests {
             msg,
             "Saved 0 files as JPG in the backup's jpg folder. 1 file was too large to convert, for example huge.heic."
         );
+    }
+
+    const TWO_COLORS: &[u8] = include_bytes!("../../tests/it/data/two-colors.heic");
+
+    #[test]
+    fn many_photos_are_converted_side_by_side_and_named_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            put(root, &format!("files/DCIM/p{i:02}.heic"), TWO_COLORS);
+        }
+        // Read 8th and 10th, on either side of where the first photos converted together end.
+        put(root, "files/DCIM/p065.heic", b"not a picture");
+        put(root, "files/DCIM/p075.heic", b"not a picture");
+        let big = put(root, "files/DCIM/p10x.heic", b"");
+        fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+
+        let msg = heic_until(root, &|_| {}, &|| false).unwrap();
+
+        assert!(msg.starts_with("Saved 20 files as JPG"), "{msg}");
+        assert!(
+            msg.contains("2 files could not be read, for example p065.heic, p075.heic."),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("1 file was too large to convert, for example p10x.heic."),
+            "{msg}"
+        );
+        for i in 0..20 {
+            let jpg = root.join(format!("jpg/files/DCIM/p{i:02}.jpg"));
+            assert!(ends_whole(&jpg), "{}", jpg.display());
+        }
+    }
+
+    #[test]
+    fn a_photo_grown_past_the_limit_since_it_was_listed_is_not_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = put(dir.path(), "files/DCIM/p.heic", &[7; 20]);
+
+        assert!(read_at_most(&photo, 19, 10).unwrap().is_none());
+        assert_eq!(*read_at_most(&photo, 20, 10).unwrap().unwrap(), [7; 20]);
+    }
+
+    /// `photo` with an empty `mdat` box of `n` bytes added at its end: as much more image data
+    /// as a large photo has, without changing its picture.
+    fn with_image_data(photo: &[u8], n: usize) -> Vec<u8> {
+        let mut out = photo.to_vec();
+        out.extend_from_slice(&u32::try_from(n + 8).unwrap().to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.resize(out.len() + n, 0);
+        out
+    }
+
+    #[test]
+    fn a_photo_with_more_than_16_mib_of_image_data_is_converted() {
+        let big = with_image_data(TWO_COLORS, 17 * 1024 * 1024);
+
+        assert!(pixel_bytes(&big) > 0);
+        let (jpg, kept) = to_jpg_bytes(&big).unwrap();
+        assert!(kept);
+        assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 32);
+    }
+
+    #[test]
+    fn the_memory_a_photo_takes_is_read_from_its_header() {
+        assert!(pixel_bytes(TWO_COLORS) > 0);
+        assert_eq!(pixel_bytes(b"not a picture"), 0);
+        assert_eq!(Work::Unread.memory(), 0);
+        let read = Work::Convert(zeroize::Zeroizing::new(TWO_COLORS.to_vec()));
+        assert_eq!(
+            read.memory(),
+            TWO_COLORS.len() as u64 + pixel_bytes(TWO_COLORS)
+        );
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+
+        /// 200 photos converted. The only photo in the repo is a tiny one, so this shows the
+        /// work around each photo more than the decoding of a real phone photo.
+        #[test]
+        #[ignore = "timing run"]
+        fn heic_of_200_small_photos() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for i in 0..200 {
+                put(root, &format!("files/DCIM/{i:03}.heic"), TWO_COLORS);
+            }
+
+            let started = std::time::Instant::now();
+            let msg = heic_until(root, &|_| {}, &|| false).unwrap();
+            let took = started.elapsed();
+
+            assert!(msg.starts_with("Saved 200 files"), "{msg}");
+            println!("heic: 200 small photos in {took:?}");
+        }
     }
 }

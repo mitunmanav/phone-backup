@@ -1,0 +1,400 @@
+//! A lock on one backup folder, so two computers (or two copies of the app) never write into the
+//! same backup at once: a second run would clean up the first one's unfinished copies and
+//! replace files under it. The lock is a small file in the folder, made only when none is there,
+//! that names the process and computer holding it. Its staging name keeps it out of every walk,
+//! list and archive of the backup.
+
+use super::staging::{patiently, reserve, reserve_beside, staging_path};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// After this long a lock of another computer counts as left by a run that ended without
+/// removing it: the computer crashed or lost the drive. A lock of this computer counts as left
+/// as soon as its process has ended.
+const LOCK_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What a lock file says about the run that holds it.
+#[derive(Debug, PartialEq)]
+struct Holder {
+    pid: u32,
+    computer: String,
+    /// Unix seconds when it was taken.
+    since: u64,
+}
+
+impl Holder {
+    fn me() -> Holder {
+        Holder {
+            pid: std::process::id(),
+            computer: computer_name(),
+            since: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        }
+    }
+
+    /// A run that has not said who it is yet.
+    fn unknown() -> Holder {
+        Holder {
+            pid: 0,
+            computer: String::new(),
+            since: 0,
+        }
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "Phone Backup is using this backup folder.\npid {}\ncomputer {}\nsince {}\n",
+            self.pid, self.computer, self.since
+        )
+    }
+
+    fn read(text: &str) -> Option<Holder> {
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                .map(str::trim)
+        };
+        Some(Holder {
+            pid: field("pid")?.parse().ok()?,
+            computer: field("computer")?.to_string(),
+            since: field("since")?.parse().ok()?,
+        })
+    }
+
+    fn here(&self) -> bool {
+        self.computer.eq_ignore_ascii_case(&computer_name())
+    }
+
+    /// True when the run that took the lock has ended without removing it.
+    fn ended(&self, now: u64) -> bool {
+        let old = now.saturating_sub(self.since) >= LOCK_KEPT.as_secs();
+        old || (self.here() && !super::process_alive(self.pid))
+    }
+}
+
+/// The name of this computer, as Windows gives it; "" when it does not say.
+pub(crate) fn computer_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
+        .map(|n| n.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The lock file of the backup folder `root`.
+fn lock_path(root: &Path) -> PathBuf {
+    staging_path(root, "lock")
+}
+
+/// A backup folder this run holds; the lock goes when the last of this run's holds on it is
+/// dropped.
+#[derive(Debug)]
+#[must_use = "the folder is unlocked as soon as this is dropped"]
+pub struct BackupLock {
+    path: PathBuf,
+    /// The lock file's path, as Windows names it: its count of holds in [`HELD`].
+    key: PathBuf,
+}
+
+/// How many holds jobs of this run have on each lock file this run made.
+static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Locks the backup folder `root` for this run, making the folder when it is not there yet. Err,
+/// with what to do, while another run holds it. A lock left by a run that ended without
+/// removing it is taken over. A job of this run may take a folder another job of this run
+/// holds: the lock then stays until both are done.
+pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
+    let cannot = |e: io::Error| {
+        format!(
+            "Cannot use {}: {e}. Close any program using it, then press Try again.",
+            root.display()
+        )
+    };
+    fs::create_dir_all(root).map_err(cannot)?;
+    let path = lock_path(root);
+    // The folder as Windows names it, so one folder named two ways counts as one.
+    let key = fs::canonicalize(root).map_or_else(|_| path.clone(), |r| lock_path(&r));
+    let me = Holder::me();
+    // Held while the lock is looked at and made, so two jobs of this run take turns.
+    let mut held_here = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    // A few tries: another run may take or remove the lock between two steps.
+    for _ in 0..5 {
+        match make_whole(&path, &me.text()) {
+            Ok(()) => {
+                held_here.insert(key.clone(), 1);
+                return Ok(BackupLock { path, key });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(cannot(e)),
+        }
+        let held = match fs::read_to_string(&path) {
+            // Being written by a run on a drive that cannot link files (see `make_whole`).
+            Ok(text) if text.is_empty() && just_made(&path) => {
+                return Err(in_use(root, &path, &Holder::unknown()));
+            }
+            Ok(text) => Holder::read(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(cannot(e)),
+        };
+        match held {
+            Some(h) if h.pid == me.pid && h.here() => match held_here.get_mut(&key) {
+                Some(holds) => {
+                    *holds = holds.saturating_add(1);
+                    return Ok(BackupLock { path, key });
+                }
+                // Left by an earlier process that had this number: no job here holds it.
+                None => take_over(&path).map_err(cannot)?,
+            },
+            Some(h) if !h.ended(me.since) => return Err(in_use(root, &path, &h)),
+            // Ended, or not a lock this app wrote whole: a crash cut it short.
+            _ => take_over(&path).map_err(cannot)?,
+        }
+    }
+    Err(cannot(io::Error::other("its lock kept changing")))
+}
+
+/// Makes the lock file `path` holding `text`, whole from the moment it has its name: it is
+/// written under a name of its own first, then linked to `path`, which fails `AlreadyExists`
+/// when a lock is there. A drive that cannot link files (FAT, exFAT) gets it made, then
+/// written: for that moment it is empty, which [`just_made`] tells apart from a lock left
+/// empty by a crash.
+fn make_whole(path: &Path, text: &str) -> io::Result<()> {
+    let (aside, mut file) = reserve_beside(path)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let linked = written.and_then(|()| fs::hard_link(&aside, path));
+    // A virus scanner may hold the new file for a moment while it looks at it.
+    let _ = patiently(Duration::from_millis(50), || fs::remove_file(&aside));
+    match linked {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists && !path.exists() => {
+            let mut file = File::create_new(path)?;
+            let written = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all());
+            if written.is_err() {
+                drop(file);
+                let _ = fs::remove_file(path);
+            }
+            written
+        }
+        linked => linked,
+    }
+}
+
+/// True when the file at `path` changed less than a minute ago: an empty lock that new is
+/// still being written.
+fn just_made(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| {
+            t.elapsed()
+                .map_or(true, |age| age < Duration::from_secs(60))
+        })
+}
+
+/// Removes a lock left by a run that ended. It is first renamed to a name of this run's own, so
+/// two runs taking it over at once never remove the lock the other has just made.
+fn take_over(path: &Path) -> io::Result<()> {
+    let aside = reserve(path)?;
+    let moved = fs::rename(path, &aside);
+    let _ = fs::remove_file(&aside);
+    match moved {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The problem when another run holds the backup folder `root`.
+fn in_use(root: &Path, lock: &Path, h: &Holder) -> String {
+    let who = if h.pid == 0 {
+        "Phone Backup is starting to use".to_string()
+    } else if h.here() {
+        "Phone Backup is already using".to_string()
+    } else if h.computer.is_empty() {
+        "Phone Backup on another computer is using".to_string()
+    } else {
+        format!("Phone Backup on the computer {} is using", h.computer)
+    };
+    format!(
+        "{who} the backup folder {}. Wait until it has finished, then press Try again. If it is not running, delete {} and try again.",
+        root.display(),
+        lock.display()
+    )
+}
+
+impl BackupLock {
+    /// The locked folder was renamed to `root`, and its lock went with it.
+    pub fn moved_to(&mut self, root: &Path) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        self.path = lock_path(root);
+        let key = fs::canonicalize(root).map_or_else(|_| self.path.clone(), |r| lock_path(&r));
+        if let Some(holds) = held.remove(&self.key) {
+            held.insert(key.clone(), holds);
+        }
+        self.key = key;
+    }
+}
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let last = match held.get_mut(&self.key) {
+            Some(holds) if *holds > 1 => {
+                *holds = holds.saturating_sub(1);
+                false
+            }
+            Some(_) => {
+                held.remove(&self.key);
+                true
+            }
+            None => false,
+        };
+        // Only a lock that still names this run: one taken over as left behind is another's.
+        let mine = || {
+            fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|t| Holder::read(&t))
+                .is_some_and(|h| h.pid == std::process::id() && h.here())
+        };
+        if last && mine() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> u64 {
+        Holder::me().since
+    }
+
+    #[test]
+    fn a_lock_reads_back_as_it_was_written() {
+        let me = Holder::me();
+
+        assert_eq!(Holder::read(&me.text()), Some(me));
+        assert_eq!(Holder::read("pid 12\ncomputer A"), None);
+    }
+
+    #[test]
+    fn a_folder_is_locked_once_and_free_again_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel_1");
+
+        let lock = lock_backup(&root).unwrap();
+        let again = lock_backup(&root).unwrap();
+
+        assert!(lock_path(&root).exists());
+        drop(again);
+        assert!(lock_path(&root).exists(), "the first holder keeps it");
+        drop(lock);
+        assert!(!lock_path(&root).exists());
+    }
+
+    #[test]
+    fn a_lock_of_another_computer_ends_only_after_a_day() {
+        let other = |ago: u64| Holder {
+            pid: 1,
+            computer: "OTHER-PC-0".into(),
+            since: now() - ago,
+        };
+
+        assert!(!other(60).ended(now()));
+        assert!(other(2 * 86_400).ended(now()));
+    }
+
+    #[test]
+    fn a_lock_of_a_process_here_that_ended_is_left_behind() {
+        let gone = Holder {
+            pid: 999_999,
+            ..Holder::me()
+        };
+
+        assert!(gone.ended(now()));
+        assert!(!Holder::me().ended(now()));
+    }
+
+    /// Two jobs of this run taking the lock at the same moment: one makes it, the other counts
+    /// as a second hold on it, so neither takes it over from the other.
+    #[test]
+    fn two_threads_taking_the_lock_at_once_hold_it_together() {
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let start = std::sync::Barrier::new(2);
+            let owners = std::thread::scope(|s| {
+                let take = || {
+                    start.wait();
+                    lock_backup(root)
+                };
+                let (a, b) = (s.spawn(take), s.spawn(take));
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            let holds = |l: &BackupLock| HELD.lock().unwrap().get(&l.key).copied();
+            let [Ok(a), Ok(b)] = &owners else {
+                panic!("{owners:?}")
+            };
+            assert_eq!((holds(a), holds(b)), (Some(2), Some(2)));
+        }
+    }
+
+    /// Two jobs of this run on one folder: the lock stays until the last of them ends, whichever
+    /// took it first.
+    #[test]
+    fn the_lock_stays_while_any_job_of_this_run_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_backup(dir.path()).unwrap();
+        let second = lock_backup(dir.path()).unwrap();
+
+        drop(first);
+        assert!(lock_path(dir.path()).exists());
+        drop(second);
+        assert!(!lock_path(dir.path()).exists());
+    }
+
+    /// A lock naming this process that no job of this run holds was left by an earlier process
+    /// that had the same number: it is taken over, and goes when this run is done with it.
+    #[test]
+    fn a_lock_of_an_earlier_process_with_this_number_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(lock_path(dir.path()), Holder::me().text()).unwrap();
+
+        let lock = lock_backup(dir.path()).unwrap();
+        drop(lock);
+
+        assert!(!lock_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn an_empty_lock_made_a_moment_ago_counts_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(lock_path(dir.path()), "").unwrap();
+
+        let refused = lock_backup(dir.path()).unwrap_err();
+
+        assert!(refused.contains("starting to use"), "{refused}");
+        assert_eq!(fs::read(lock_path(dir.path())).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_damaged_lock_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(lock_path(dir.path()), "pid 1\ncomp").unwrap();
+
+        let lock = lock_backup(dir.path()).unwrap();
+
+        let held = Holder::read(&fs::read_to_string(lock_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(held.pid, std::process::id());
+        drop(lock);
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}

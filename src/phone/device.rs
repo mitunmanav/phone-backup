@@ -2,13 +2,20 @@
 //! tests drive the same code with a phone made of files in memory.
 
 use crate::backup::tag;
-use crate::job::{STOPPED, stopped};
+use crate::job::{JobError, stopped};
 use crate::phone::adb::{
-    DISCONNECTED, LINE, NO_ADB, adb, batches, connected, interrupted, logged, phone_id, run,
-    run_said, said_success, sh_quote, shell,
+    COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
+    run_said, said_success, sh_quote, stalled,
 };
 use crate::phone::helper::{self, Helper, Notice};
+use crate::phone::link::{Line, Link};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long `shell_to_end` waits for an answer.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// Why a backup ends when the phone did not say whether it holds Phone Backup's ID.
 const NO_TAG_ANSWER: &str = "The phone did not answer when asked for Phone Backup's ID file. Unlock the phone, then press Try again.";
@@ -66,6 +73,13 @@ pub trait Device: Send + Sync {
     /// given up after a minute. Err when it could not run or the phone is gone.
     fn shell_to_end(&self, line: &str) -> Result<String, String>;
 
+    /// `shell_to_end`, with no time limit while the phone still answers: for a step that must
+    /// report what it did and can take the phone more than a minute, such as checking and
+    /// deleting a batch of big videos.
+    fn shell_through(&self, line: &str) -> Result<String, String> {
+        self.shell_to_end(line)
+    }
+
     /// Runs `<cmd> 'path' 'path' ...` in batches that fit one command line, each to the end
     /// even after Stop, and returns everything it printed, with the paths of every batch whose
     /// answer did not come back whole: those may or may not have been acted on.
@@ -108,10 +122,36 @@ pub trait Device: Send + Sync {
     /// into the folder `to` under their own names. A file that fails is simply not there.
     fn pull(&self, remotes: &[&str], to: &Path);
 
+    /// [`Device::pull`], with what this app wrote itself of each of `remotes`, in order: the new
+    /// copy, still open and not yet flushed, with the SHA-256 of its bytes made as they were
+    /// written, so it is never opened again to be hashed. None for a file that came another way
+    /// (adb.exe wrote it) or not at all.
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.pull(remotes, to);
+        remotes.iter().map(|_| None).collect()
+    }
+
+    /// [`Device::pull_landed`] for files whose size and time the phone's listing gave, into the
+    /// folder `to`. A phone that can sends its small files in one stream; each is still checked
+    /// against the listing, and any that did not come as listed is copied alone.
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        self.pull_landed(&remotes, to)
+    }
+
     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
     /// into the phone folder `to` (ending in `/`) under their own names. Ok says only that the
     /// copy ran; what arrived is checked on the phone afterwards.
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String>;
+
+    /// Sends `files` into the phone folder `dir` (ending in `/`), each read from the start with
+    /// its `open` as it goes, so a file kept sealed, or under a path too long for adb.exe, needs
+    /// no plain copy first. What arrived is checked on the phone afterwards, as after a push.
+    /// None when this phone has no such way: then every file goes by [`Device::push`].
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        let _ = (files, dir);
+        None
+    }
 
     /// Installs one app from its installer files (base and splits). Never replaces an app that
     /// is already there. Err with what the phone said when it did not install (see
@@ -123,15 +163,53 @@ pub trait Device: Send + Sync {
 
     /// Why the job must end now: Stop was pressed or the phone is gone. Output read from the
     /// phone just before this answered Some is cut short and must not be saved.
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<JobError> {
         if stopped() {
-            Some(STOPPED)
+            Some(JobError::Stopped)
         } else if !self.connected() {
-            Some(DISCONNECTED)
+            Some(JobError::Disconnected)
         } else {
             None
         }
     }
+}
+
+/// One file for [`Device::send`].
+pub struct Outgoing<'a> {
+    /// Its name in the phone folder it goes to.
+    pub name: &'a str,
+    /// Its time on the phone, in seconds since 1970.
+    pub mtime: i64,
+    /// Opens its bytes from the start. Asked again when a copy is tried once more.
+    pub open: Box<dyn FnMut() -> std::io::Result<Box<dyn Read + Send>> + 'a>,
+}
+
+/// How [`Device::send`] ended for one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// The phone took all of it.
+    Done,
+    /// It did not go this way, so it goes by [`Device::push`].
+    Push,
+    /// Stop or an unplug ended the copies with this one: what arrived of it, if anything, is
+    /// cut short, and the files after it were not sent.
+    Halted,
+}
+
+/// A file this app wrote itself as it came from the phone: still open and not yet flushed, with
+/// the SHA-256 of its bytes, made as they were written.
+#[derive(Debug)]
+pub struct Landed {
+    pub file: std::fs::File,
+    pub sum: String,
+}
+
+/// A phone file as the phone's listing gave it: its path, size and time (seconds since 1970).
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    pub remote: &'a str,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 /// What `Device::shell_each` got back.
@@ -172,16 +250,48 @@ pub(crate) fn answered(out: &str) -> Option<&str> {
     (body.is_empty() || body.ends_with('\n')).then_some(body)
 }
 
-/// A phone reached through adb.
-#[derive(Clone, Debug, PartialEq)]
+/// A phone reached through adb: the adb server's own protocol first, adb.exe when that fails
+/// (see `phone::link`). Copies of one job share their sync connection.
+#[derive(Clone)]
 pub struct AdbDevice {
     pub serial: String,
+    link: Arc<Link>,
+}
+
+impl std::fmt::Debug for AdbDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdbDevice")
+            .field("serial", &self.serial)
+            .finish()
+    }
+}
+
+impl PartialEq for AdbDevice {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
 }
 
 impl AdbDevice {
     pub fn new(serial: impl Into<String>) -> Self {
         AdbDevice {
             serial: serial.into(),
+            link: Arc::new(Link::new()),
+        }
+    }
+
+    /// The way this phone is reached, for tests.
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The phone `serial` reached through `link`, for tests.
+    #[cfg(test)]
+    pub(crate) fn through(serial: impl Into<String>, link: Link) -> Self {
+        AdbDevice {
+            serial: serial.into(),
+            link: Arc::new(link),
         }
     }
 }
@@ -192,34 +302,51 @@ impl Device for AdbDevice {
     }
 
     fn id(&self) -> String {
-        phone_id(&self.serial)
+        id_in(&self.serial, &self.link)
     }
 
     /// adb does not say when a shell line failed to run: an empty answer is how a gone phone
     /// shows, so this is always Ok.
     fn shell(&self, line: &str) -> Result<String, String> {
-        Ok(shell(&self.serial, line))
+        let out = self.link.run(&self.serial, Line::Shell(line), TEXT);
+        Ok(printed_text(out))
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        logged(adb().args(["-s", &self.serial, "shell", line]))
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        self.link
+            .quick(&self.serial, Line::Shell(line), MINUTE, MAX_QUICK_OUTPUT)
+            .map(|o| String::from_utf8_lossy(&o).into_owned())
             .map_err(|e| e.to_string())
     }
 
+    fn shell_through(&self, line: &str) -> Result<String, String> {
+        let out = self.link.run(&self.serial, Line::Shell(line), THROUGH);
+        Ok(printed_text(out))
+    }
+
+    fn exec_out(&self, line: &str) -> Vec<u8> {
+        self.link.run(&self.serial, Line::Exec(line), COPY)
+    }
+
     fn pull(&self, remotes: &[&str], to: &Path) {
-        let mut c = adb();
-        c.args(["-s", &self.serial, "pull", "-a"])
-            .args(remotes)
-            .arg(to);
-        run(c);
+        self.link.pull(&self.serial, remotes, to);
+    }
+
+    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+        self.link.pull(&self.serial, remotes, to)
+    }
+
+    fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        self.link.pull_listed(&self.serial, files, to)
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
-        let mut c = adb();
-        c.args(["-s", &self.serial, "push"]).args(locals).arg(to);
-        run(c);
+        self.link.push(&self.serial, locals, to);
         Ok(())
+    }
+
+    fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
+        Some(self.link.send(&self.serial, files, dir))
     }
 
     fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
@@ -236,11 +363,19 @@ impl Device for AdbDevice {
     }
 
     fn connected(&self) -> bool {
-        connected(&self.serial)
+        self.link.connected(&self.serial)
     }
 
-    fn interrupted(&self) -> Option<&'static str> {
-        interrupted(&self.serial)
+    fn interrupted(&self) -> Option<JobError> {
+        if stopped() {
+            Some(JobError::Stopped)
+        } else if stalled(&self.serial) {
+            Some(JobError::Stalled)
+        } else if !self.connected() {
+            Some(JobError::Disconnected)
+        } else {
+            None
+        }
     }
 }
 

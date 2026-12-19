@@ -95,8 +95,34 @@ impl App {
         if dialog(ctx, "wifi", "Connect over Wi-Fi", 400.0, "Close", |ui| {
             self.wifi(ui, t)
         }) {
-            self.wifi_open = false;
-            self.stop_qr();
+            self.close_wifi();
+        }
+    }
+
+    /// Closes the Wi-Fi dialog. A pairing code typed and not used is not kept, nor the box's
+    /// undo steps, which hold it too.
+    fn close_wifi(&mut self) {
+        self.wifi_open = false;
+        self.stop_qr();
+        self.pair_code.clear();
+        super::restore_tab::forget_typing(&self.ctx);
+    }
+
+    /// What to ask adb to pair with, from the boxes, or None when they are not filled in right
+    /// (said in the dialog). The code is used once, then cleared from the box.
+    fn pair_args(&mut self) -> Option<Vec<String>> {
+        let addr = self.pair_addr.trim().to_string();
+        let code = self.pair_code.trim().to_string();
+        if valid_addr(&addr) && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
+            self.pair_code.clear();
+            super::restore_tab::forget_typing(&self.ctx);
+            Some(vec!["pair".into(), addr, code])
+        } else {
+            self.wifi_msg = Some(Err(
+                "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code."
+                    .into(),
+            ));
+            None
         }
     }
 
@@ -152,17 +178,9 @@ impl App {
         if ui
             .add_enabled(!working, egui::Button::new("Pair"))
             .clicked()
+            && let Some(args) = self.pair_args()
         {
-            let addr = self.pair_addr.trim().to_string();
-            let code = self.pair_code.trim().to_string();
-            if valid_addr(&addr) && code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
-                self.run_wifi(vec!["pair".into(), addr, code]);
-            } else {
-                self.wifi_msg = Some(Err(
-                    "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code."
-                        .into(),
-                ));
-            }
+            self.run_wifi(args);
         }
         ui.add_space(12.0);
         ui.label(RichText::new("2. Connect").font(semibold(14.0)));
@@ -221,6 +239,30 @@ mod tests {
             "IPv6 needs its brackets"
         );
         assert!(!super::valid_addr("http://1.2.3.4:5555"));
+    }
+
+    #[test]
+    fn the_pairing_code_is_not_kept_after_use_or_when_the_dialog_closes() {
+        let mut app = crate::App::with(
+            crate::egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.pair_addr = "192.168.1.5:37145".into();
+        app.pair_code = "123456".into();
+
+        let args = app.pair_args();
+        assert_eq!(args.unwrap()[2], "123456");
+        assert!(app.pair_code.is_empty());
+
+        app.wifi_open = true;
+        app.pair_code = "654321".into();
+        app.close_wifi();
+        assert!(app.pair_code.is_empty() && !app.wifi_open);
+
+        // A code typed wrong stays, to be put right.
+        app.pair_code = "12345".into();
+        assert!(app.pair_args().is_none());
+        assert_eq!(app.pair_code, "12345");
     }
 
     #[test]

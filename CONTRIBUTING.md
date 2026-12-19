@@ -2,6 +2,8 @@
 
 Bug reports and focused improvements are welcome. Open an issue before starting a large change so its scope can be discussed.
 
+The commands, where the checks are and the rules they enforce are in [AGENTS.md](AGENTS.md).
+
 ## Development setup
 
 Build and run checks on Windows with the stable Rust toolchain installed through [rustup](https://rustup.rs/).
@@ -19,7 +21,7 @@ cargo quick     # unit tests inside src/: seconds, after every change
 cargo medium    # quick + scenario tests in tests/it/ with a fake phone and the layout check: before every commit
 cargo full      # everything but phone and timing tests, every failure listed: before a release
 cargo phone     # the tests that need a phone or emulator you can wipe; set PB_E2E_SERIAL first
-cargo speed     # timing runs, best with --release
+cargo speed     # timing runs, in a release build
 ```
 
 What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECKLIST.md). To add or remove a feature, follow [docs/ADDING-A-FEATURE.md](docs/ADDING-A-FEATURE.md); `templates/feature/` holds a copy-ready skeleton.
@@ -39,25 +41,27 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | End-of-job sounds | `src/app/sound.rs` |
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
-| Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs` |
-| Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`) |
+| Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs`; the lock that keeps two computers out of one backup in `src/disk/lock.rs` |
+| Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`); the phone list kept up to date from adb's and Windows' news in `track.rs` |
 | The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
-| Backup over adb | `src/backup/adb.rs`; messages and contacts during a backup in `src/backup/data.rs` |
+| Folders of small files from the phone in one `tar` stream: the phone's `tar` tested, the stream read and split into files | `src/phone/tar.rs`, used by `src/phone/link.rs` |
+| Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |
 | Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
-| Backup over MTP | `src/backup/mtp.rs` |
+| Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
-| Older versions (`history/`, `run.json`), pruning | `src/library/history.rs` |
-| Saving and opening a backup as one zip | `src/library/archive.rs` |
-| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs` |
+| Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`, the record read and written as typed data in `src/library/record.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |
+| Saving and opening a backup as one zip | `src/library/archive.rs`, the look over its entries before opening in `src/library/survey.rs` |
+| Passwords: file sealing, `encryption.json`, unlocked keys, recovery key | `src/password/crypt.rs`, `src/password/lock.rs`, `src/password/recovery.rs` |
 | Turning a password on or off for files already saved | `src/password/protect.rs` |
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
-| Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`) |
+| Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`); time zones for the calendar in `zone.rs` |
 | Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
 | Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds with a warning, only the helper is missing. `build-helper.ps1` does both steps, and fails rather than build without the helper |
-| Starting, reading through and removing the helper | `src/phone/helper.rs`; the backup's data step in `src/backup/adb.rs` calls it |
+| Starting, reading through and removing the helper | `src/phone/helper.rs`, its line protocol in `src/phone/conn.rs`; the backup's data step in `src/backup/adb.rs` calls it |
+| A crate fixed here before its own release has the fix | `vendor/`; see its `README.md` |
 | The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |
 | The website | `docs/` (plain HTML, CSS and JS, no build step; `docs/.vercelignore` decides which files go live). `npm ci --prefix .github/site` then `node .github/site/check.mjs` checks what goes live, links and plain English, `node .github/site/serve.mjs` serves it the way Vercel does; the Site check workflow also runs Lighthouse on every page |
 
@@ -65,11 +69,29 @@ Everything outside `src/app/` is the `phone_backup` library: it needs no window,
 
 To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a branch where `src/app/ui/shell.rs` picks the page.
 
+## Fail closed
+
+On a backup with a password, and for any list a backup trusts (checksums, version records,
+phone file listings), a file that is missing or cannot be read means "not trusted", never
+"empty" or "unsigned", and the user is told. A deleted signature must not be a way round the
+check. `check_list` in `src/password/lists.rs` is the example.
+
 ## Debugging
 
 - `PB_LOG=1` adds every adb command, with its exit code and time, to `phone-backup-adb.log` in the temp folder. It holds file names and the phone's serial number, so do not share it unredacted.
 - `PB_FIXTURE="<screen and options>"` opens a debug build on test data with no phone. The options are listed in `src/app/main.rs`.
 - The Screenshots workflow (Actions, Run workflow) uses it to take the app's pictures for the website and the Microsoft Store, in light and dark, and offers them as a download.
+
+## Branches and releases
+
+- `main` holds only released code, each release tagged `vX.Y.Z`. A merge to `main` that changes the app publishes it.
+- Work for the next version goes on one branch, `dev/X.Y.Z`: `dev/2.1.1` now, then `dev/2.2.0`. At release it merges to `main` and is deleted.
+- Cloud work lands on a temporary `claude/...` branch. The owner moves the `dev` branch onto it, then deletes it.
+- Dependabot opens its pull requests from `dependabot/...` branches against the `dev` branch, one grouped request per kind of dependency. Its commits may change only dependency versions; anything else is redone as the owner's commit.
+- Any other branch name fails `Check the branch name`.
+- Work is planned each week and released every two weeks: whatever is finished and green ships, library updates with it. A patch release in between is only for a security fix that affects users.
+- At each release: merge the `dev` branch into `main`, check that Release published it, start the next `dev` branch from `main`, point every `target-branch` in `.github/dependabot.yml` at it, and delete the old one.
+- Dependabot security updates open against `main`. Change the pull request's base to the `dev` branch, unless it is that security patch release.
 
 ## Pull requests
 
@@ -77,5 +99,5 @@ To add a screen: add its file in `src/app/ui/`, a line in `src/app/ui.rs`, and a
 - Include tests for changed backup, restore, parsing, or device-detection behavior.
 - Describe any manual checks, including Windows version and phone connection mode when relevant.
 - Call out changes that could affect existing backups or restore behavior.
-- Version numbers: a bug fix needs nothing; its merge is published as the next patch (1.0.0 to 1.0.1) on its own. A pull request that adds a feature sets `version` in `Cargo.toml` to the next minor (1.1.0); a major change sets the next major (2.0.0). Later fixes count on from there.
+- Version numbers: every release raises `version` in `Cargo.toml` (and `Cargo.lock`, by running `cargo build`), on the `dev/X.Y.Z` branch, to the X.Y.Z it is named for: the next patch (2.1.0 to 2.1.1) when it holds only fixes, the next minor (2.2.0) with a feature, the next major (3.0.0) for a big change. Release refuses a version that is already out, so pull requests to the `dev` branch leave it as it is.
 - Do not include real phone backups, contacts, messages, serial numbers, or unredacted logs in issues or pull requests.

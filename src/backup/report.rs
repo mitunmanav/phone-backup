@@ -3,7 +3,7 @@
 use crate::backup::adb::is_piece_list;
 use crate::backup::checksums::holds_phone_files;
 use crate::backup::{Kept, Summary};
-use crate::disk::write_whole;
+use crate::disk::{BackupRel, BackupRoot, Bytes, write_whole};
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
@@ -66,14 +66,12 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
     // The last line ends in total, used, free, percent, mount; a long disk name can take its own
     // line before it.
     let storage = df.lines().last().and_then(|l| {
-        let words: Vec<&str> = l.split_whitespace().collect();
-        let kb = |word: &str| word.parse::<u64>().ok().map(|n| size(n * 1024));
-        let at = words.len().checked_sub(4)?;
-        Some(format!(
-            "{} used, {} free",
-            kb(words[at])?,
-            kb(words[at + 1])?
-        ))
+        let kb = |word: &str| word.parse().ok().map(|n| size(Bytes::kib(n).into()));
+        // From the end: mount, percent, free, then used.
+        let mut back = l.split_whitespace().rev().skip(2);
+        let free = kb(back.next()?)?;
+        let used = kb(back.next()?)?;
+        Some(format!("{used} used, {free} free"))
     });
     // The numbers are Android's BatteryManager.BATTERY_HEALTH_* values; 1 means unknown.
     let condition = reading("health").and_then(|h| match h {
@@ -107,7 +105,7 @@ fn phone_report_body(getprop: &str, battery: &str, df: &str) -> String {
 /// How many phone files and app installers the backup holds, from its checksums: every run's
 /// files, not only this run's choice. Personal data is told apart in the report, and the list
 /// of each app's pieces is the app's own note, not a file from the phone.
-pub(crate) fn held_files(sums: &BTreeMap<String, String>) -> usize {
+pub(crate) fn held_files(sums: &BTreeMap<BackupRel, String>) -> usize {
     sums.keys()
         .filter(|k| holds_phone_files(k) && !k.starts_with("data/") && !is_piece_list(k))
         .count()
@@ -161,7 +159,7 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
             .collect(),
     );
     if let Err(e) = save_report(
-        &s.root.join(REPORT),
+        &s.root.at(&BackupRel::fixed(REPORT)),
         &format!("Backup of {}", s.name),
         &body,
     ) {
@@ -406,7 +404,7 @@ mod tests {
 
     #[test]
     fn counts_held_files_from_every_run_without_personal_data() {
-        let sums: BTreeMap<String, String> = [
+        let sums: BTreeMap<BackupRel, String> = [
             "files/DCIM/a.jpg",
             "sdcard_1234/b.mp4",
             "storage_1/c.txt",
@@ -416,7 +414,7 @@ mod tests {
             "report.txt",
         ]
         .into_iter()
-        .map(|k| (k.to_string(), "0".repeat(64)))
+        .map(|k| (BackupRel::new(k).unwrap(), "0".repeat(64)))
         .collect();
         assert_eq!(held_files(&sums), 4);
     }

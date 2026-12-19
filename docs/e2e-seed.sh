@@ -98,4 +98,18 @@ content insert --uri content://mms/$M/addr --bind address:s:+15550100 --bind typ
 P=$(last_id --uri content://mms/part --projection _id --where "cl='e2e.jpg'")
 # Android 6's content tool cannot write, so there the picture stays empty.
 echo JPEGDATA | content write --uri content://mms/part/$P
+# The shell gets back the rights it had: a test phone is still someone's phone.
+appops set com.android.shell WRITE_SMS default
+# The tests check for "Seeded:", so it is said only when every item went in. Android 6 does not
+# let the shell add a picture message at all, so there one is not asked for.
+SDK=$(getprop ro.build.version.sdk)
+# Without it the picture message would be skipped as if on Android 6, and its tests with it.
+[ -n "$SDK" ] || { echo "Not seeded: the phone did not say its Android version."; exit 1; }
+for item in "contact:$ID" "calendar:$CAL" "picture message:$M" "picture part:$P"; do
+  case $item in picture*) [ "$SDK" -lt 24 ] && continue ;; esac
+  if [ -z "${item#*:}" ]; then
+    echo "Not seeded: the phone did not take the ${item%%:*}."
+    exit 1
+  fi
+done
 echo "Seeded: contact $ID, calendar $CAL, picture message $M, picture part $P."

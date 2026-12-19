@@ -3,6 +3,7 @@ package org.phonebackup.companion
 import android.Manifest
 import android.app.Activity
 import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -23,7 +24,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         // A messages app must open for "send a message to"; the helper sends nothing.
         if (intent?.action == Intent.ACTION_SENDTO) return finish()
-        val smsRole = intent?.getBooleanExtra("sms_role", false) == true
+        // Only the PC may ask to become the messages app: another app's request would take the
+        // place of the PC's, which then never hears the answer to its own.
+        val smsRole = intent?.getBooleanExtra("sms_role", false) == true && ScreenKey.sentByPc(this, intent)
         setContentView(TextView(this).apply {
             text = if (smsRole) {
                 "Phone Backup Helper\n\nTo put your messages back, choose Phone Backup Helper as the messages app for now. Your computer tells you how to switch back."
@@ -40,16 +43,26 @@ class MainActivity : Activity() {
             }
         })
         if (smsRole) {
-            // A screen opened again (such as on turning the phone) is still the same request.
-            if (savedInstanceState != null) return
+            // A screen opened again (such as on turning the phone, or after Android closed the
+            // helper while the phone asked) is still the same request.
+            if (savedInstanceState != null) {
+                asking = savedInstanceState.getString("asking") ?: asking
+                return
+            }
             asking = intent?.getStringExtra("ask") ?: ""
             val ask = if (Build.VERSION.SDK_INT >= 29) {
                 getSystemService(RoleManager::class.java).createRequestRoleIntent(RoleManager.ROLE_SMS)
             } else {
                 Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
             }
-            @Suppress("DEPRECATION")
-            startActivityForResult(ask, 2)
+            try {
+                @Suppress("DEPRECATION")
+                startActivityForResult(ask, 2)
+            } catch (_: ActivityNotFoundException) {
+                // Some tablets have no screen for choosing the messages app: say no at once.
+                if (asking.isNotEmpty()) answer = "$asking:denied"
+                finish()
+            }
             return
         }
         requestPermissions(
@@ -60,6 +73,11 @@ class MainActivity : Activity() {
             ),
             1,
         )
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("asking", asking)
     }
 
     @Deprecated("Deprecated in Java")

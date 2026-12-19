@@ -1,0 +1,3 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 36, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": "GET / HTTP/1.1"}
+{"closed": true}

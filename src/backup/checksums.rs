@@ -1,11 +1,14 @@
 //! The `checksums.sha256` file: hashing what a backup holds and checking it later.
 
 use crate::backup::local::{Disk, HISTORY};
-use crate::disk::{is_device_name, no_link_below, walk, write_whole};
-use crate::job::{Msg, par_map, stopped};
+use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
+use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
+use crate::password::{ListCheck, check_list};
+use crate::store::StoredFile;
 use crate::words::{count, files, were};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,29 +16,161 @@ use std::path::{Path, PathBuf};
 /// Lists files whose name was changed to be legal on Windows: "files/Docs/_CON.txt<TAB>/sdcard/Docs/CON.txt".
 pub const RENAMED: &str = "renamed.txt";
 
+/// The same for files on an SD card or USB drive read over File transfer, whose path on the phone
+/// is not known: "storage_SD/Docs/_CON.txt<TAB>storage_SD/Docs/CON.txt". It only keeps their
+/// names the same from run to run; restore never reads it.
+pub const CARD_NAMES: &str = "card-names.txt";
+
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
 /// the list could not be read. A backup without one has none renamed.
-pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<String, String>> {
+pub fn load_renamed(root: &Path) -> io::Result<BTreeMap<BackupRel, String>> {
     load_renamed_counted(root).map(|(map, _)| map)
 }
 
 /// [`load_renamed`], with how many lines could not be read: blank lines aside, those that are
 /// not a path inside the backup, a tab and a phone path.
-pub(crate) fn load_renamed_counted(root: &Path) -> io::Result<(BTreeMap<String, String>, usize)> {
-    let text = read_or_empty(&root.join(RENAMED))?;
+pub(crate) fn load_renamed_counted(
+    root: &Path,
+) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
+    load_names_counted(root, RENAMED)
+}
+
+/// A list of renamed files, [`RENAMED`] or [`CARD_NAMES`], with how many lines could not be read,
+/// and the changes its journal holds applied.
+pub(crate) fn load_names_counted(
+    root: &Path,
+    list: &str,
+) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
+    let (mut map, mut bad) = names_in(&read_or_empty(&list_at(root, list)?)?);
+    for line in whole_lines(&read_or_empty(&list_at(root, journal_of(list))?)?) {
+        match name_change(line) {
+            Some((local, Some(remote))) => {
+                map.insert(local, remote.to_string());
+            }
+            Some((local, None)) => {
+                map.remove(&local);
+            }
+            None => bad = usize::saturating_add(bad, 1),
+        }
+    }
+    Ok((map, bad))
+}
+
+/// While a File transfer backup runs, the changes to a list of renamed files since it was last
+/// written whole: one line each, on the drive before the change it records takes effect.
+/// Whoever reads the list applies them. The list is written whole once, at the end of the run,
+/// and its journal is then removed. "+" with a line of the list sets a path's entry, "-" with a
+/// path removes it. The checksum file has none: `sha256sum -c` reads it alone, so it is written
+/// before the copies it would call changed are replaced.
+pub const RENAMED_JOURNAL: &str = "renamed.txt.journal";
+/// [`RENAMED_JOURNAL`] for [`CARD_NAMES`].
+pub const CARD_NAMES_JOURNAL: &str = "card-names.txt.journal";
+
+/// The journal of the list `list`, [`RENAMED`] or [`CARD_NAMES`].
+fn journal_of(list: &str) -> &'static str {
+    match list {
+        RENAMED => RENAMED_JOURNAL,
+        _ => CARD_NAMES_JOURNAL,
+    }
+}
+
+/// The lines of a journal that were written whole. A crash can cut only the last line short,
+/// and that line has no line break yet.
+fn whole_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n')
+        .filter_map(|l| l.strip_suffix('\n'))
+        .map(|l| l.trim_end_matches('\r'))
+}
+
+/// A line of a list's journal: the path, and the phone path it now has, or None when it has
+/// none any more. None for a line that is neither.
+fn name_change(line: &str) -> Option<(BackupRel, Option<&str>)> {
+    if let Some(set) = line.strip_prefix('+') {
+        let (local, remote) = set.split_once('\t')?;
+        Some((BackupRel::new(local)?, Some(remote)))
+    } else {
+        Some((BackupRel::new(line.strip_prefix('-')?)?, None))
+    }
+}
+
+/// The journal line that sets `local`'s entry to `remote`, or removes it for None.
+pub(crate) fn name_change_line(local: &str, remote: Option<&str>) -> String {
+    match remote {
+        Some(remote) => format!("+{local}\t{remote}\n"),
+        None => format!("-{local}\n"),
+    }
+}
+
+/// A list's journal being added to.
+pub(crate) struct Journal {
+    list: &'static str,
+    /// Its last line was cut short by a crash: the next one starts on a line of its own.
+    cut: bool,
+}
+
+impl Journal {
+    /// The journal of `list` ([`RENAMED`] or [`CARD_NAMES`]) in the backup `root`, after what an
+    /// earlier run that did not end left in it. Err when it is there and cannot be read.
+    pub(crate) fn open(root: &Path, list: &str) -> io::Result<Journal> {
+        let list = journal_of(list);
+        let text = read_or_empty(&list_at(root, list)?)?;
+        Ok(Journal {
+            list,
+            cut: !text.is_empty() && !text.ends_with('\n'),
+        })
+    }
+
+    /// Adds `lines`, each ending in a line break, to the journal, synced to the drive before
+    /// this returns.
+    pub(crate) fn add(&mut self, root: &Path, lines: &str) -> io::Result<()> {
+        let added = if self.cut {
+            format!("\n{lines}")
+        } else {
+            lines.to_string()
+        };
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(list_at(root, self.list)?)?;
+        // A write that fails part way leaves a line cut short, so the next one starts on a line
+        // of its own; only a whole write ends on a line break.
+        self.cut = true;
+        disk::append_synced(&mut file, &added)?;
+        self.cut = false;
+        Ok(())
+    }
+}
+
+/// Removes the journal of `list`, once `list` is written whole: what it held is in the list.
+/// One that cannot be removed only says again what the list says.
+fn clear_journal(root: &Path, list: &str) {
+    if let Ok(path) = list_at(root, journal_of(list)) {
+        let _ = disk::delete(&path);
+    }
+}
+
+/// Reads the text of a list of renamed files, with how many lines could not be read.
+pub(super) fn names_in(text: &str) -> (BTreeMap<BackupRel, String>, usize) {
     let mut map = BTreeMap::new();
     let mut bad = 0;
     for l in text.lines().map(|l| l.trim_end_matches('\r')) {
         // safe_name turns tabs into `_`, so the first tab always ends the local path.
         match l.split_once('\t') {
-            Some((local, remote)) if inside(local) => {
-                map.insert(local.to_string(), remote.to_string());
+            Some((local, remote)) if let Some(local) = BackupRel::new(local) => {
+                map.insert(local, remote.to_string());
             }
             _ if l.is_empty() => {}
-            _ => bad += 1,
+            _ => bad = usize::saturating_add(bad, 1),
         }
     }
-    Ok((map, bad))
+    (map, bad)
+}
+
+/// A list of renamed files as it is saved; [`names_in`] reads it back.
+pub(super) fn names_text(map: &BTreeMap<impl Display + Ord, String>) -> String {
+    map.iter()
+        .map(|(local, remote)| format!("{local}\t{remote}\n"))
+        .collect()
 }
 
 /// The problem note for `bad` lines of the list of renamed files that could not be read, or
@@ -52,6 +187,17 @@ pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
 
 /// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
 /// list that is there but cannot be read is never taken for an empty one and written over.
+/// Where the list named `list` ([`RENAMED`] or [`CARD_NAMES`]) is in the backup `root`.
+fn list_at(root: &Path, list: &str) -> io::Result<PathBuf> {
+    let name = BackupRel::new(list).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{list} is not a name a backup can hold"),
+        )
+    })?;
+    Ok(root.at(&name))
+}
+
 fn read_or_empty(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -59,30 +205,30 @@ fn read_or_empty(path: &Path) -> io::Result<String> {
     }
 }
 
-/// True for a path that stays inside the backup: relative, with no `..`, drive or `\`, and no
-/// part Windows takes for a device, such as `CON`.
-pub(crate) fn inside(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.contains(['\\', ':'])
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != ".." && !is_device_name(part))
-}
-
 /// Saves the backup's list of renamed files whole, when it changed. Restore reads this list to
 /// put the real names back.
-pub(crate) fn save_renamed(root: &Path, map: &BTreeMap<String, String>) -> io::Result<()> {
-    let text: String = map
-        .iter()
-        .map(|(local, remote)| format!("{local}\t{remote}\n"))
-        .collect();
-    let path = root.join(RENAMED);
-    if read_or_empty(&path).is_ok_and(|old| old == text) {
-        return Ok(());
+pub(crate) fn save_renamed(
+    root: &Path,
+    map: &BTreeMap<impl Display + Ord, String>,
+) -> io::Result<()> {
+    save_names(root, RENAMED, map)
+}
+
+/// Saves a list of renamed files, [`RENAMED`] or [`CARD_NAMES`], whole when it changed. An empty
+/// list that was never written is not written either.
+pub(crate) fn save_names(
+    root: &Path,
+    list: &str,
+    map: &BTreeMap<impl Display + Ord, String>,
+) -> io::Result<()> {
+    let text = names_text(map);
+    let path = list_at(root, list)?;
+    if !read_or_empty(&path).is_ok_and(|old| old == text) {
+        fs::create_dir_all(root)?;
+        write_whole(&path, text.as_bytes())?;
     }
-    fs::create_dir_all(root)?;
-    write_whole(&path, text.as_bytes())
+    clear_journal(root, list);
+    Ok(())
 }
 
 /// SHA-256 of every file in a backup, in `sha256sum` format so `sha256sum -c` can check it too.
@@ -91,12 +237,12 @@ pub const CHECKSUMS: &str = "checksums.sha256";
 /// The sums of a backup folder: path inside it (with `/`) to the hex SHA-256. A file that cannot
 /// be read counts as empty, so this is only for what is shown or noted, never for a list that
 /// is written back or a check: those read them with [`load_sums`].
-pub fn read_sums(root: &Path) -> BTreeMap<String, String> {
+pub fn read_sums(root: &Path) -> BTreeMap<BackupRel, String> {
     load_sums(root).unwrap_or_default()
 }
 
 /// [`read_sums`], or why the file could not be read. A backup without one has no sums yet.
-pub fn load_sums(root: &Path) -> io::Result<BTreeMap<String, String>> {
+pub fn load_sums(root: &Path) -> io::Result<BTreeMap<BackupRel, String>> {
     Ok(load_sum_file(root)?.sums)
 }
 
@@ -106,17 +252,19 @@ pub const DAMAGED_SUMS: &str = "checksums.sha256.damaged";
 /// A backup's checksum file as read: the sums, and what in it could not be used.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SumFile {
-    pub(crate) sums: BTreeMap<String, String>,
+    pub(crate) sums: BTreeMap<BackupRel, String>,
     /// Lines that are not a sum and a path inside the backup.
     pub(crate) bad_lines: usize,
     /// Paths listed twice with different sums. They get no sum: neither can be trusted.
     pub(crate) twice: usize,
+    /// What the file's signature says of it, in a backup with a password.
+    pub(crate) signed: ListCheck,
 }
 
 impl SumFile {
     /// The problem note for a checksum file with lines that could not be used, or None.
     pub(crate) fn damage_note(&self) -> Option<String> {
-        let n = self.bad_lines + self.twice;
+        let n = self.bad_lines.saturating_add(self.twice);
         (n > 0).then(|| {
             format!(
                 "{} of the checksum file could not be used, so the files {} named have new checksums from their copies in the backup. The old file is kept as {DAMAGED_SUMS}.",
@@ -128,18 +276,59 @@ impl SumFile {
             )
         })
     }
+
+    /// The problem note for a checksum file changed since it was signed, or None. A backup
+    /// says it before it saves and signs the file again, so the change is not passed over.
+    pub(crate) fn changed_note(&self) -> Option<String> {
+        (self.signed == ListCheck::Changed).then(|| {
+            format!("{SUMS_CHANGED} This backup saved it again with checksums of the files as they are now: verify the backup and check the files you care about.")
+        })
+    }
 }
 
-/// For the fuzz targets in fuzz/: reads any text as a checksum file.
+/// For the fuzz targets in fuzz/: reads any text as a checksum file, and checks the answer:
+/// each sum is 64 lower-case hex digits beside a path inside the backup that the text holds, and
+/// every line it has is counted once, as a sum, a bad line or a path listed twice.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_sums(text: &str) {
-    let _ = parse_sums(text);
+    let read = parse_sums(text);
+    for (path, sum) in &read.sums {
+        assert!(
+            sum.len() == 64 && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{sum:?}"
+        );
+        assert!(
+            BackupRel::new(path.as_str()).is_some(),
+            "{:?}",
+            path.as_str()
+        );
+        assert!(text.contains(path.as_str()), "{:?}", path.as_str());
+    }
+    let lines = text
+        .lines()
+        .filter(|l| !l.trim_end_matches('\r').is_empty())
+        .count();
+    assert!(read.sums.len() + read.bad_lines + read.twice <= lines);
+}
+
+/// For the fuzz targets in fuzz/: reads any text as a list of renamed files.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_renamed(text: &str) {
+    let _ = names_in(text);
 }
 
 /// The backup's checksum file, or why it could not be read.
 pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
-    Ok(parse_sums(&read_or_empty(&root.join(CHECKSUMS))?))
+    let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
+    Ok(SumFile {
+        signed: check_list(root, CHECKSUMS, text.as_bytes()),
+        ..parse_sums(&text)
+    })
 }
+
+/// The problem line for a checksum file changed since it was signed: by someone without the
+/// password, or by an older version of this app, which signs nothing.
+pub const SUMS_CHANGED: &str = "The checksum file was changed since Phone Backup last saved it, so its checksums cannot be trusted: someone without the password may have changed files and their checksums. An older version of Phone Backup used on this backup changes it like this too.";
 
 /// Reads `sha256sum` lines, `<hex>  <path>` or `<hex> *<path>`, with LF or CRLF endings. A line
 /// whose path would lead outside the backup is left out, so Verify never reads such a file,
@@ -156,11 +345,13 @@ fn parse_sums(text: &str) -> SumFile {
             let path = path
                 .strip_prefix("  ")
                 .or_else(|| path.strip_prefix(" *"))?;
-            (sum.bytes().all(|b| b.is_ascii_hexdigit()) && inside(path))
-                .then(|| (path.to_string(), sum.to_ascii_lowercase()))
+            let path = BackupRel::new(path)?;
+            sum.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| (path, sum.to_ascii_lowercase()))
         });
         let Some((path, sum)) = read else {
-            out.bad_lines += 1;
+            out.bad_lines = out.bad_lines.saturating_add(1);
             continue;
         };
         match out.sums.get(&path) {
@@ -180,6 +371,11 @@ fn parse_sums(text: &str) -> SumFile {
 }
 
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
+/// [`rel`] as a place inside the backup; None for a name that cannot be one.
+pub fn backup_rel(root: &Path, path: &Path) -> Option<BackupRel> {
+    BackupRel::new(&rel(root, path))
+}
+
 pub fn rel(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -188,27 +384,47 @@ pub fn rel(root: &Path, path: &Path) -> String {
 }
 
 pub fn sha256(path: &Path) -> io::Result<String> {
+    to_hex(sha256_bytes(path)?)
+}
+
+fn to_hex(sum: [u8; 32]) -> io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(64);
-    for b in sha256_bytes(path)? {
-        hex.push(HEX[usize::from(b >> 4)] as char);
-        hex.push(HEX[usize::from(b & 15)] as char);
+    for b in sum {
+        for half in [b >> 4, b & 15] {
+            hex.extend(HEX.get(usize::from(half)).map(|&h| char::from(h)));
+        }
     }
     Ok(hex)
 }
 
 /// SHA-256 of a file, read in chunks so large videos never sit in memory.
 pub fn sha256_bytes(path: &Path) -> io::Result<[u8; 32]> {
+    sha256_of(fs::File::open(path)?)
+}
+
+thread_local! {
+    /// The buffer each thread hashes through, made once for the thread instead of for every
+    /// file: most files in a backup are small, and making and zeroing it cost more than them.
+    /// 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
+    static HASH_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 1 << 18]);
+}
+
+/// SHA-256 of what is left to read in `file`.
+fn sha256_of(mut file: fs::File) -> io::Result<[u8; 32]> {
     use sha2::Digest;
-    let (mut file, mut hasher) = (fs::File::open(path)?, sha2::Sha256::new());
-    // 256 KB reads: fewer system calls than small ones, and still small enough to stay in cache.
-    let mut buf = vec![0; 1 << 18];
-    loop {
-        match file.read(&mut buf)? {
-            0 => return Ok(hasher.finalize().into()),
-            n => hasher.update(&buf[..n]),
+    let mut hasher = sha2::Sha256::new();
+    HASH_BUF.with_borrow_mut(|buf| {
+        loop {
+            match file.read(buf)? {
+                0 => return Ok(hasher.finalize().into()),
+                n => hasher.update(
+                    buf.get(..n)
+                        .ok_or_else(|| io::Error::other("read past the buffer"))?,
+                ),
+            }
         }
-    }
+    })
 }
 
 /// Drops the sums of `fresh` files (just rewritten) and of files gone from the folder, then
@@ -234,48 +450,130 @@ pub(crate) fn update_sums_with(
     ready: HashMap<PathBuf, String>,
     report: &dyn Fn(Msg),
 ) -> io::Result<usize> {
-    update_sums_by(root, fresh, known, ready, &sha256, &stopped, report)
+    update_sums_by(root, fresh, known, ready, None, &sha256, &stopped, report).map(|(n, _)| n)
 }
 
-/// `update_sums_with`, with `hash` making each new sum. Once `stop` is true, only `fresh` files
-/// are still hashed: they are on this computer already and would have no sum otherwise.
+/// What a backup run already knows of its backup folder, so saving its checksums reads neither
+/// the checksum file nor the whole folder again.
+pub(crate) struct Before<'a> {
+    /// The sums the checksum file holds now.
+    pub(crate) sums: BTreeMap<BackupRel, String>,
+    /// The checksum file has lines that could not be used, so it is written again.
+    pub(crate) damaged: bool,
+    /// The folder as it was at the start of the run.
+    pub(crate) disk: &'a Disk,
+    /// Files the run has moved out of the latest folder since (see `Recorder::removed`).
+    pub(crate) removed: HashSet<BackupRel>,
+}
+
+/// `update_sums_with`, from what the run knows already (`before`), and with the sums as saved,
+/// so the run reads them neither.
+pub(crate) fn update_sums_before(
+    root: &Path,
+    fresh: &[PathBuf],
+    known: &[PathBuf],
+    ready: HashMap<PathBuf, String>,
+    before: Before,
+    report: &dyn Fn(Msg),
+) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+    update_sums_by(
+        root,
+        fresh,
+        known,
+        ready,
+        Some(before),
+        &sha256,
+        &stopped,
+        report,
+    )
+}
+
+/// `update_sums_with`, with `hash` making each new sum, from `before` when the run knows it.
+/// Once `stop` is true, only `fresh` files are still hashed: they are on this computer already
+/// and would have no sum otherwise. Returns, with the files left unread, the sums as saved.
+#[allow(clippy::too_many_arguments)]
 fn update_sums_by(
     root: &Path,
     fresh: &[PathBuf],
     known: &[PathBuf],
     mut ready: HashMap<PathBuf, String>,
+    before: Option<Before>,
     hash: &(dyn Fn(&Path) -> io::Result<String> + Sync),
     stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
-) -> io::Result<usize> {
-    let file = load_sum_file(root)?;
-    // A file with lines that could not be used is written again, its old self kept aside.
-    let damaged = file.bad_lines + file.twice > 0;
-    let old = file.sums;
+) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+    let (old, damaged, start, removed) = match before {
+        Some(b) => (b.sums, b.damaged, Some(b.disk), b.removed),
+        None => {
+            let file = load_sum_file(root)?;
+            // A file with lines that could not be used is written again, its old self kept aside.
+            let damaged = file.bad_lines.saturating_add(file.twice) > 0;
+            (file.sums, damaged, None, HashSet::new())
+        }
+    };
     let mut sums = old.clone();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
     // in letter case only loses its old line. A name is asked about alone only when a folder
-    // could not be read.
-    let disk = Disk::read(root);
-    let there: std::collections::HashSet<String> =
-        disk.files.keys().map(|p| rel(root, p)).collect();
-    let present = |key: &str| there.contains(key) || (!disk.complete && root.join(key).is_file());
+    // could not be read. A run that walked the folder at its start asks only about the files it
+    // moved away since and those that were not there then, unless a file it copied took the
+    // place of one whose name differs in letter case: then the folder is walked again.
+    let names =
+        |disk: &Disk| -> HashSet<String> { disk.files.keys().map(|p| rel(root, p)).collect() };
+    let at_start = start.map(|disk| (disk, names(disk))).filter(|(_, there)| {
+        let folded: HashSet<String> = there.iter().map(|n| disk::fold_case(n)).collect();
+        !fresh
+            .iter()
+            .map(|p| rel(root, p))
+            .any(|n| !there.contains(&n) && folded.contains(&disk::fold_case(&n)))
+    });
+    let walked;
+    let (disk, there, asked) = match at_start {
+        Some((disk, there)) => (disk, there, true),
+        None => {
+            walked = Disk::read(root);
+            let there = names(&walked);
+            (&walked, there, false)
+        }
+    };
+    let present = |key: &BackupRel| {
+        let listed = there.contains(key.as_str());
+        let ask = if asked {
+            !listed || removed.contains(key)
+        } else {
+            !listed && !disk.complete
+        };
+        // Only a file the walk would have found: never one reached through a link or junction,
+        // which could lead out of the backup.
+        let found = || {
+            let path = root.at(key);
+            disk::no_link_below(root, &path) && path.is_file()
+        };
+        if ask { found() } else { listed }
+    };
     sums.retain(|path, _| present(path));
     for p in fresh {
-        sums.remove(&rel(root, p));
+        sums.remove(rel(root, p).as_str());
     }
     let mut todo: Vec<&PathBuf> = Vec::new();
+    // A file can be known twice, such as a list both copied and kept; it is read once.
+    let mut queued = std::collections::HashSet::new();
     for p in known {
-        let key = rel(root, p);
+        // A name that is not a backup path never gets a sum: nothing could read it back.
+        let Some(key) = backup_rel(root, p) else {
+            continue;
+        };
         // A file that failed to copy may be gone; it gets its sum when it is there again.
-        if sums.contains_key(&key) || !present(&key) {
+        if sums.contains_key(&key) || !present(&key) || queued.contains(&key) {
             continue;
         }
         match ready.remove(p) {
             Some(sum) => {
                 sums.insert(key, sum);
             }
-            None => todo.push(p),
+            None => {
+                queued.insert(key);
+                todo.push(p);
+            }
         }
     }
     let mut said = usize::MAX;
@@ -300,16 +598,18 @@ fn update_sums_by(
     for (p, sum) in todo.iter().zip(hashed) {
         match sum {
             Some(Ok(sum)) => {
-                sums.insert(rel(root, p), sum);
+                if let Some(key) = backup_rel(root, p) {
+                    sums.insert(key, sum);
+                }
             }
-            Some(Err(_)) => unread += 1,
+            Some(Err(_)) => unread = usize::saturating_add(unread, 1),
             None => {}
         }
     }
     if sums != old || damaged {
         write_sums(root, &sums)?;
     }
-    Ok(unread)
+    Ok((unread, sums))
 }
 
 /// The problem note for `n` files that got no checksum because they could not be read.
@@ -327,20 +627,117 @@ pub fn unhashed(n: usize) -> String {
 
 /// Saves the backup's checksums whole: a failed write leaves the old file as it was. An old
 /// file with lines that could not be used is first kept as [`DAMAGED_SUMS`], so what it held
-/// is not lost; when that fails, nothing is written.
-pub fn write_sums(root: &Path, sums: &BTreeMap<String, String>) -> io::Result<()> {
-    let path = root.join(CHECKSUMS);
+/// is not lost; when that fails, nothing is written. In a backup with a password that is
+/// unlocked, the file is signed (see `password::save_signed`).
+pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
+    let path = root.at(&BackupRel::fixed(CHECKSUMS));
     if let Ok(old) = fs::read(&path) {
         let read = parse_sums(&String::from_utf8_lossy(&old));
-        if read.bad_lines + read.twice > 0 {
-            write_whole(&root.join(DAMAGED_SUMS), &old)?;
+        if read.bad_lines.saturating_add(read.twice) > 0 {
+            write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
         }
     }
-    let text: String = sums
-        .iter()
-        .map(|(path, sum)| format!("{sum}  {path}\n"))
-        .collect();
-    write_whole(&path, text.as_bytes())
+    let text = sums_text(sums);
+    // `sha256sum -c` refuses a file with no line, so with no sum left there is no file: a
+    // backup with no checksums yet, as before its first backup ended.
+    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || match text.is_empty() {
+        true => match disk::delete(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        },
+        false => write_whole(&path, text.as_bytes()),
+    })
+}
+
+/// Sums a backup run has taken out of the checksum file while their files may be replaced, by
+/// file. See [`drop_sums`] and [`give_back_sums`].
+pub(crate) type Held = HashMap<PathBuf, String>;
+
+/// Takes the sums of the `replacing` files, and of the plain copy beside each sealed one, out
+/// of `sums`, and saves the rest in one write, so a run cut off after a replace never leaves an
+/// old sum beside a new copy and `sha256sum -c` still passes. What it takes goes in `held`,
+/// for [`give_back_sums`]. True when it wrote; a failed write leaves `sums` and `held` as they
+/// were. The USB-debugging and File transfer backups both use it, so they cannot drift apart.
+pub(crate) fn drop_sums(
+    root: &Path,
+    sums: &mut BTreeMap<BackupRel, String>,
+    replacing: &[&Path],
+    held: &mut Held,
+) -> io::Result<bool> {
+    let mut taken = Vec::new();
+    for path in replacing {
+        for p in [path.to_path_buf(), crate::store::plain_path(path)] {
+            if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
+                taken.push((p, key, sum));
+            }
+        }
+    }
+    if taken.is_empty() {
+        return Ok(false);
+    }
+    if let Err(e) = write_sums(root, sums) {
+        sums.extend(taken.into_iter().map(|(_, key, sum)| (key, sum)));
+        return Err(e);
+    }
+    held.extend(taken.into_iter().map(|(p, _, sum)| (p, sum)));
+    Ok(true)
+}
+
+/// Gives back the sums [`drop_sums`] held for files the run did not replace, however the run
+/// ended: each goes in `ready`, unless that has a newer one, and its file in `known`, so saving
+/// the sums puts it back for each file still there. Without this, a file the run never reached
+/// would have no sum, and a restore would leave it out as possibly cut off.
+pub(crate) fn give_back_sums(
+    held: Held,
+    replaced: impl Fn(&Path) -> bool,
+    ready: &mut HashMap<PathBuf, String>,
+    known: &mut Vec<PathBuf>,
+) {
+    for (p, sum) in held {
+        if replaced(&p) {
+            continue;
+        }
+        known.push(p.clone());
+        ready.entry(p).or_insert(sum);
+    }
+}
+
+/// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
+/// which finds the file unsigned. With no file, the empty list it stands for is signed, as
+/// [`write_sums`] signs it, so a backup with no checksums yet does not count as changed.
+pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
+    let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
+    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || Ok(()))
+}
+
+/// The checksum file as it is saved; [`parse_sums`] reads it back.
+fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
+    // Each line is "<sum>  <path>\n": its length is known, so the text is made in one string.
+    let size = sums.iter().fold(0usize, |n, (path, sum)| {
+        n.saturating_add(sum.len())
+            .saturating_add(path.as_str().len())
+            .saturating_add(3)
+    });
+    let mut text = String::with_capacity(size);
+    for (path, sum) in sums {
+        text.push_str(sum);
+        text.push_str("  ");
+        text.push_str(path.as_str());
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Files queued on this thread to be read again and hashed, for tests that count them.
+    static HASHER_ADDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Files queued on this thread to be read again and hashed so far. Tests only.
+#[cfg(test)]
+pub(crate) fn hasher_adds() -> usize {
+    HASHER_ADDS.get()
 }
 
 /// Hashes files on a few threads while the backup goes on copying, so each file is read while
@@ -379,6 +776,8 @@ impl Hasher {
 
     /// Queues a file that has arrived whole.
     pub(crate) fn add(&self, path: PathBuf) {
+        #[cfg(test)]
+        HASHER_ADDS.set(HASHER_ADDS.get() + 1);
         if let Some(tx) = &self.tx {
             let _ = tx.send(path);
         }
@@ -415,7 +814,7 @@ struct Unlisted {
 }
 
 /// Looks through the backup, history aside, for what Verify cannot check by the sums.
-fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
+fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
     let found = walk(root, |rel| rel == HISTORY);
     // A phone folder that is itself a link counts too: "files" holds phone files.
     let in_phone_folder = |p: &PathBuf| holds_phone_files(&format!("{}/", rel(root, p)));
@@ -425,7 +824,7 @@ fn without_sums(root: &Path, sums: &BTreeMap<String, String>) -> Unlisted {
         unsummed: found
             .files
             .into_iter()
-            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(&f.rel))
+            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(f.rel.as_str()))
             .map(|f| f.rel)
             .collect(),
     }
@@ -438,21 +837,32 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         sums,
         bad_lines,
         twice,
+        signed,
     } = load_sum_file(root).map_err(|e| {
         format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
     })?;
-    if sums.is_empty() && bad_lines + twice == 0 {
+    if sums.is_empty() && bad_lines.saturating_add(twice) == 0 {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
-    let list: Vec<(&String, &String)> = sums.iter().collect();
+    let list: Vec<(&BackupRel, &String)> = sums.iter().collect();
     let mut shown = usize::MAX;
+    // Unlocked, a sealed file is also opened, which shows one sealed for another place.
+    let unlocked = crate::password::key(root).is_some();
+    // Each folder is looked at for links once, not for every file in it.
+    let inside = disk::Inside::new(root);
     // What is wrong with each file: (changed, missing, unreadable), or None when it matches.
     // Stop leaves the rest unread.
-    let found = par_map(
+    let found = par_map_on(
+        disk::read_threads(root),
         &list,
-        |(path, sum)| match (!stopped()).then(|| read_inside(root, path)) {
+        |(path, sum)| match (!stopped()).then(|| read_inside(&inside, &root.at(path))) {
             None => None,
-            Some(Ok(s)) if s == **sum => None,
+            Some(Ok(s)) if s == **sum && !unlocked => None,
+            Some(Ok(s)) if s == **sum => match StoredFile::at(&root.at(path)).opens() {
+                Ok(()) => None,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Some(0),
+                Err(_) => Some(2),
+            },
             Some(Ok(_)) => Some(0),
             Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Some(1),
             // Open in another program, or a failing drive: there, but not checked.
@@ -474,8 +884,8 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     }
     let mut bad: [Vec<&str>; 3] = Default::default();
     for ((path, _), what) in list.iter().zip(found) {
-        if let Some(what) = what {
-            bad[what].push(path.as_str());
+        if let Some(list) = what.and_then(|what| bad.get_mut(what)) {
+            list.push(path.as_str());
         }
     }
     let Unlisted {
@@ -492,7 +902,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         return Err("You stopped the check. The backup was not changed.".into());
     }
     let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
-    let whole_list = bad_lines == 0 && twice == 0;
+    let whole_list = bad_lines == 0 && twice == 0 && signed != ListCheck::Changed;
     let whole_history = history.is_empty() && no_sum == 0;
     if bad.iter().all(Vec::is_empty) && unlisted && whole_list && whole_history {
         let mut said = format!(
@@ -547,6 +957,9 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             }
         );
     }
+    if signed == ListCheck::Changed {
+        msg += &format!("{SUMS_CHANGED}\n");
+    }
     if twice > 0 {
         msg += &format!(
             "{} listed twice in the checksum file with different checksums, so {} not checked.\n",
@@ -595,14 +1008,11 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     Err(msg.trim_end().to_string())
 }
 
-/// The SHA-256 of `path` inside the backup. A link or junction on its way is not followed:
-/// it could lead anywhere on this computer, so the file counts as one that could not be read.
-fn read_inside(root: &Path, path: &str) -> io::Result<String> {
-    let at = root.join(path);
-    if !no_link_below(root, &at) {
-        return Err(io::Error::other("a link or junction is on its way"));
-    }
-    sha256(&at)
+/// The SHA-256 of `path`, a file inside the backup that `inside` opens. A link or junction on
+/// its way is not followed: it could lead anywhere on this computer, so the file counts as one
+/// that could not be read. The file read is the one checked: it is hashed as it was opened.
+pub(crate) fn read_inside(inside: &disk::Inside<'_>, path: &Path) -> io::Result<String> {
+    to_hex(sha256_of(inside.open(path)?)?)
 }
 
 /// "for example a, b, c": the first three paths.
@@ -617,6 +1027,85 @@ fn for_example(paths: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::backup::report::REPORT;
+    use crate::disk::odd;
+    use proptest::prelude::*;
+
+    /// A line that may be in a checksum file: a sum and a path, right or wrong in any part.
+    fn any_line() -> impl Strategy<Value = String> {
+        let sum = prop_oneof![8 => "[0-9a-fA-F]{64}", 1 => "[0-9a-g]{60,66}"];
+        let gap = proptest::sample::select(["  ", " *", " ", "\t"].as_slice());
+        prop_oneof![
+            8 => (sum, gap, odd::any_path()).prop_map(|(sum, gap, path)| format!("{sum}{gap}{path}")),
+            1 => any::<String>(),
+        ]
+    }
+
+    /// The sums `listed` are read back as they were saved, with or without Windows line ends,
+    /// and whatever `lines` stand around them never add a path outside the backup.
+    fn sums_read_back(
+        listed: &BTreeMap<String, String>,
+        lines: &[String],
+        crlf: bool,
+    ) -> Result<(), TestCaseError> {
+        let sums: BTreeMap<BackupRel, String> = listed
+            .iter()
+            .filter_map(|(path, sum)| Some((BackupRel::new(path)?, sum.clone())))
+            .collect();
+        let mut saved = sums_text(&sums);
+        if crlf {
+            saved = saved.replace('\n', "\r\n");
+        }
+        let read = parse_sums(&saved);
+        prop_assert_eq!(&read.sums, &sums);
+        prop_assert_eq!((read.bad_lines, read.twice), (0, 0));
+
+        let read = parse_sums(&format!("{saved}{}", lines.join("\n")));
+        let root = Path::new(if cfg!(windows) { r"C:\b" } else { "/b" });
+        for (path, sum) in &read.sums {
+            let at = std::path::absolute(root.join(path.as_str())).unwrap();
+            prop_assert!(at.starts_with(root) && at != root, "{path:?}");
+            prop_assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        // A saved sum is there still, unless another line gives the same path another one.
+        for (path, sum) in &sums {
+            match read.sums.get(path) {
+                Some(got) => prop_assert_eq!(got, sum),
+                None => prop_assert!(read.twice > 0, "{path:?} was lost"),
+            }
+        }
+        Ok(())
+    }
+
+    type Sums = (BTreeMap<String, String>, Vec<String>, bool);
+
+    fn any_sums() -> impl Strategy<Value = Sums> {
+        (
+            proptest::collection::btree_map(odd::path(), "[0-9a-f]{64}", 0..6),
+            proptest::collection::vec(any_line(), 0..6),
+            any::<bool>(),
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn saved_sums_read_back_and_no_line_leads_outside((listed, lines, crlf) in any_sums()) {
+            sums_read_back(&listed, &lines, crlf)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn saved_sums_read_back_and_no_line_leads_outside((listed, lines, crlf) in any_sums()) {
+                sums_read_back(&listed, &lines, crlf)?;
+            }
+        }
+    }
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -634,12 +1123,63 @@ mod tests {
     fn quiet(_: Msg) {}
 
     #[test]
+    fn a_small_file_hashed_after_a_big_one_has_its_own_sum() {
+        use sha2::Digest;
+        let dir = tempfile::tempdir().unwrap();
+        let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+        // Past the buffer, so the second read leaves the first's bytes behind in it.
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &bytes).unwrap();
+        fs::write(&small, "abc").unwrap();
+
+        let big_sum = sha256_bytes(&big).unwrap();
+        let small_sum = sha256(&small).unwrap();
+
+        assert_eq!(big_sum, <[u8; 32]>::from(sha2::Sha256::digest(&bytes)));
+        assert_eq!(small_sum, ABC);
+    }
+
+    #[test]
     fn writes_sums_in_sha256sum_format_without_the_report() {
         let dir = backup(&[("files/DCIM/a.jpg", "abc"), (REPORT, "r")]);
         let a = dir.path().join("files/DCIM/a.jpg");
         update_sums(dir.path(), &[], &[a], &quiet).unwrap();
         let text = fs::read_to_string(dir.path().join(CHECKSUMS)).unwrap();
         assert_eq!(text, format!("{ABC}  files/DCIM/a.jpg\n"));
+    }
+
+    #[test]
+    fn the_checksum_file_has_the_same_bytes_as_one_line_at_a_time_made() {
+        let mut sums = BTreeMap::new();
+        for path in [
+            "files/DCIM/a.jpg",
+            "files/Música/ü ñ.mp3",
+            "files/写真/猫.png",
+            "a",
+        ] {
+            sums.insert(BackupRel::new(path).unwrap(), ABC.to_string());
+        }
+        let one_at_a_time: String = sums
+            .iter()
+            .map(|(path, sum)| format!("{sum}  {path}\n"))
+            .collect();
+
+        assert_eq!(sums_text(&sums), one_at_a_time);
+        assert_eq!(sums_text(&BTreeMap::new()), "");
+    }
+
+    #[test]
+    fn with_no_sum_left_there_is_no_checksum_file_rather_than_an_empty_one() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let a = dir.path().join("files/a.jpg");
+        update_sums(dir.path(), &[], &[a], &quiet).unwrap();
+
+        write_sums(dir.path(), &BTreeMap::new()).unwrap();
+        assert!(!dir.path().join(CHECKSUMS).exists());
+        // Again, with no file to remove.
+        write_sums(dir.path(), &BTreeMap::new()).unwrap();
+        assert!(!dir.path().join(CHECKSUMS).exists());
+        assert!(load_sums(dir.path()).unwrap().is_empty());
     }
 
     #[test]
@@ -743,6 +1283,89 @@ mod tests {
     }
 
     #[test]
+    fn a_list_journal_sets_and_removes_entries_and_goes_with_the_next_whole_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let before = BTreeMap::from([
+            (
+                BackupRel::fixed("files/_A.txt"),
+                "/sdcard/A:.txt".to_string(),
+            ),
+            (
+                BackupRel::fixed("files/_B.txt"),
+                "/sdcard/B:.txt".to_string(),
+            ),
+        ]);
+        save_renamed(root, &before).unwrap();
+        let mut journal = Journal::open(root, RENAMED).unwrap();
+        let lines = [
+            name_change_line("files/_C.txt", Some("/sdcard/C:.txt")),
+            name_change_line("files/_A.txt", None),
+            "not a change\n".to_string(),
+            // Cut short by a crash: never read.
+            "-files/_B".to_string(),
+        ];
+        journal.add(root, &lines.concat()).unwrap();
+
+        let (read, bad) = load_renamed_counted(root).unwrap();
+
+        assert_eq!(bad, 1);
+        assert_eq!(
+            read.keys().collect::<Vec<_>>(),
+            ["files/_B.txt", "files/_C.txt"]
+        );
+        save_renamed(root, &read).unwrap();
+        assert!(!root.join(RENAMED_JOURNAL).exists());
+        assert_eq!(load_renamed_counted(root).unwrap(), (read, 0));
+    }
+
+    #[test]
+    fn a_file_reached_through_a_link_in_the_backup_gets_no_sum() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let root = dir.path();
+        let outside = backup(&[("b.jpg", "abc")]);
+        crate::disk::link_folder(outside.path(), &root.join("files").join("Linked"));
+        let start = crate::backup::local::Disk::read(root);
+        let known = [root.join("files/a.jpg"), root.join("files/Linked/b.jpg")];
+        let before = Before {
+            sums: BTreeMap::new(),
+            damaged: false,
+            disk: &start,
+            removed: HashSet::new(),
+        };
+
+        let (_, saved) =
+            update_sums_before(root, &[], &known, HashMap::new(), before, &quiet).unwrap();
+
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
+    }
+
+    #[test]
+    fn a_journal_line_cut_off_by_a_failed_write_is_not_fused_with_the_next() {
+        use crate::disk::{WriteStep, fail_writes_at};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut journal = Journal::open(root, RENAMED).unwrap();
+        let line = name_change_line("files/_A.txt", Some("/sdcard/A:.txt"));
+
+        // Fails half way through: half the line is on the drive.
+        fail_writes_at(Some(WriteStep::Write));
+        assert!(journal.add(root, &line).is_err());
+        fail_writes_at(None);
+        journal.add(root, &line).unwrap();
+
+        let (read, bad) = load_renamed_counted(root).unwrap();
+        assert_eq!(bad, 0);
+        assert_eq!(
+            read,
+            BTreeMap::from([(
+                BackupRel::fixed("files/_A.txt"),
+                "/sdcard/A:.txt".to_string()
+            )])
+        );
+    }
+
+    #[test]
     fn a_damaged_checksum_file_is_kept_aside_before_rewrite() {
         let dir = backup(&[("files/a.jpg", "abc")]);
         let damaged = format!("{ABC}  files/a.jpg\ngarbage\n");
@@ -836,10 +1459,10 @@ mod tests {
     #[test]
     fn saves_the_rename_list_only_when_it_changed() {
         let dir = backup(&[]);
-        let map = BTreeMap::from([("files/_CON".to_string(), "/sdcard/CON".to_string())]);
+        let map = BTreeMap::from([(BackupRel::fixed("files/_CON"), "/sdcard/CON".to_string())]);
         save_renamed(dir.path(), &map).unwrap();
         assert_eq!(load_renamed(dir.path()).unwrap(), map);
-        save_renamed(dir.path(), &BTreeMap::new()).unwrap();
+        save_renamed(dir.path(), &BTreeMap::<BackupRel, String>::new()).unwrap();
         assert!(load_renamed(dir.path()).unwrap().is_empty());
     }
 
@@ -890,7 +1513,7 @@ mod tests {
         let dir = backup(&[]);
         let outside = backup(&[("a.jpg", "abc")]);
         std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
-        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
 
         let err = verify(dir.path(), &quiet).unwrap_err();
@@ -915,7 +1538,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        let sums = BTreeMap::from([("files/a.jpg".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
 
         let err = verify(dir.path(), &quiet).unwrap_err();
@@ -927,6 +1550,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
     #[test]
     fn verify_does_not_say_all_match_when_a_folder_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
@@ -935,10 +1562,10 @@ mod tests {
         update_sums(dir.path(), &[], &[a], &quiet).unwrap();
         let locked = dir.path().join("files/Locked");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read_dir(&locked).is_ok() {
-            eprintln!("this user reads any folder: nothing checked");
-            return;
-        }
+        assert!(
+            fs::read_dir(&locked).is_err(),
+            "this user reads any folder, as root does, so the test cannot run"
+        );
 
         let said = verify(dir.path(), &quiet);
 
@@ -1006,6 +1633,7 @@ mod tests {
             std::slice::from_ref(&new),
             &[new.clone(), old],
             HashMap::new(),
+            None,
             &sha256,
             &|| true,
             &quiet,
@@ -1015,7 +1643,7 @@ mod tests {
         // The file already in the backup waits for the next run, so Stop ends soon.
         assert_eq!(
             read_sums(dir.path()).into_iter().collect::<Vec<_>>(),
-            [("files/new.jpg".to_string(), ABC.to_string())]
+            [(BackupRel::fixed("files/new.jpg"), ABC.to_string())]
         );
     }
 
@@ -1036,11 +1664,13 @@ mod tests {
             &[],
             &[a, b],
             HashMap::new(),
+            None,
             &locked,
             &|| false,
             &quiet,
         )
-        .unwrap();
+        .unwrap()
+        .0;
 
         assert_eq!(unread, 1);
         assert_eq!(
@@ -1050,15 +1680,170 @@ mod tests {
     }
 
     #[test]
+    fn a_file_known_twice_is_read_once_and_counted_once() {
+        let dir = backup(&[("files/a.jpg", "abc"), ("apps/x/pieces.txt", "base.apk")]);
+        let (a, list) = (
+            dir.path().join("files/a.jpg"),
+            dir.path().join("apps/x/pieces.txt"),
+        );
+        let reads = std::sync::Mutex::new(Vec::new());
+        let locked_list = |p: &Path| {
+            reads.lock().unwrap().push(p.to_path_buf());
+            match p.ends_with("pieces.txt") {
+                true => Err(io::ErrorKind::PermissionDenied.into()),
+                false => sha256(p),
+            }
+        };
+
+        let known = [a.clone(), list.clone(), a.clone(), list.clone()];
+        let unread = update_sums_by(
+            dir.path(),
+            &[],
+            &known,
+            HashMap::new(),
+            None,
+            &locked_list,
+            &|| false,
+            &quiet,
+        )
+        .unwrap()
+        .0;
+
+        assert_eq!(unread, 1);
+        let mut reads = reads.into_inner().unwrap();
+        reads.sort();
+        assert_eq!(reads, [list, a]);
+    }
+
+    #[test]
     fn a_name_that_changed_only_in_letter_case_keeps_one_line() {
         let dir = backup(&[("files/img.jpg", "abc")]);
-        let sums = BTreeMap::from([("files/IMG.JPG".to_string(), ABC.to_string())]);
+        let sums = BTreeMap::from([(BackupRel::fixed("files/IMG.JPG"), ABC.to_string())]);
         write_sums(dir.path(), &sums).unwrap();
         update_sums(dir.path(), &[], &[dir.path().join("files/img.jpg")], &quiet).unwrap();
         assert_eq!(
             read_sums(dir.path()).keys().collect::<Vec<_>>(),
             ["files/img.jpg"]
         );
+    }
+
+    /// Runs `during` on a backup made of `files` with every file summed, as a run does after it
+    /// looked at the folder, then saves the sums with what the run knows from its start. Returns
+    /// the checksum file then, and the one saved by reading the folder and the file again.
+    fn saved_both_ways(
+        files: &[(&str, &str)],
+        during: impl Fn(&Path, &crate::library::Recorder) -> (Vec<PathBuf>, Vec<PathBuf>),
+    ) -> (String, String) {
+        let save = |from_start: bool| {
+            let dir = backup(files);
+            let root = dir.path();
+            let all: Vec<PathBuf> = files.iter().map(|(rel, _)| root.join(rel)).collect();
+            update_sums(root, &[], &all, &quiet).unwrap();
+            let start = Disk::read(root);
+            let sums = read_sums(root);
+            let rec = crate::library::Recorder::named(root, "r1", 1);
+            let (fresh, known) = during(root, &rec);
+            if from_start {
+                let before = Before {
+                    sums,
+                    damaged: false,
+                    disk: &start,
+                    removed: rec.removed(),
+                };
+                let (unread, saved) =
+                    update_sums_before(root, &fresh, &known, HashMap::new(), before, &quiet)
+                        .unwrap();
+                assert_eq!(unread, 0);
+                assert_eq!(saved, read_sums(root));
+            } else {
+                update_sums(root, &fresh, &known, &quiet).unwrap();
+            }
+            fs::read_to_string(root.join(CHECKSUMS)).unwrap()
+        };
+        (save(true), save(false))
+    }
+
+    #[test]
+    fn sums_saved_from_what_the_run_saw_at_its_start_match_a_fresh_look() {
+        let files = [
+            ("files/a.jpg", "a"),
+            ("files/b.jpg", "b"),
+            ("files/c.jpg", "c"),
+            ("data/sms.txt", "one"),
+        ];
+        let (from_start, fresh_look) = saved_both_ways(&files, |root, rec| {
+            // One file moved into history, one replaced, one new, one left as it was.
+            rec.move_old(&root.join("files/b.jpg")).unwrap();
+            let c = root.join("files/c.jpg");
+            rec.keep_old(&c).unwrap();
+            fs::write(&c, "new c").unwrap();
+            let d = root.join("files/d.jpg");
+            fs::write(&d, "d").unwrap();
+            let a = root.join("files/a.jpg");
+            (vec![c.clone(), d.clone()], vec![a, c, d])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert!(!from_start.contains("files/b.jpg"));
+        assert!(from_start.contains("files/d.jpg"));
+    }
+
+    #[test]
+    fn a_copy_named_like_an_old_file_in_other_letter_case_leaves_one_line_either_way() {
+        let (from_start, fresh_look) = saved_both_ways(&[("files/img.jpg", "abc")], |root, _| {
+            // Taking the place of the old copy under its new name, as on Windows.
+            let new = root.join("files/IMG.JPG");
+            fs::rename(root.join("files/img.jpg"), &new).unwrap();
+            fs::write(&new, "new").unwrap();
+            (vec![new.clone()], vec![new])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert_eq!(from_start.lines().count(), 1);
+        assert!(from_start.ends_with("  files/IMG.JPG\n"));
+    }
+
+    #[test]
+    fn a_file_put_back_from_history_keeps_its_sum() {
+        let (from_start, fresh_look) = saved_both_ways(&[("files/a.jpg", "a")], |root, rec| {
+            let a = root.join("files/a.jpg");
+            rec.move_old(&a).unwrap();
+            rec.put_back(&a).unwrap();
+            (Vec::new(), vec![a])
+        });
+        assert_eq!(from_start, fresh_look);
+        assert!(from_start.contains("files/a.jpg"));
+    }
+
+    #[test]
+    fn held_sums_come_back_for_every_file_not_replaced_and_its_plain_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        // a.jpg is about to be sealed as a.jpg.pbenc; b.jpg and c.jpg are to be replaced.
+        let [a, b, c] = ["a.jpg", "b.jpg", "c.jpg"].map(|n| root.join("files").join(n));
+        for p in [&a, &b, &c] {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &[a.clone(), b.clone(), c.clone()], &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let sealed = crate::password::crypt::sealed_path(&a);
+        let mut held = Held::default();
+
+        let wrote = drop_sums(root, &mut sums, &[&sealed, &b, &c], &mut held).unwrap();
+        assert!(wrote);
+        assert!(load_sums(root).unwrap().is_empty());
+        // Only c.jpg was replaced before the run ended.
+        fs::write(&c, "new").unwrap();
+        let (mut ready, mut known) = (HashMap::new(), Vec::new());
+        give_back_sums(held, |p| p == c, &mut ready, &mut known);
+        known.push(c.clone());
+        update_sums_with(root, std::slice::from_ref(&c), &known, ready, &|_| {}).unwrap();
+
+        let saved = load_sums(root).unwrap();
+        for p in [&a, &b, &c] {
+            let key = backup_rel(root, p).unwrap();
+            assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+        }
+        assert!(verify(root, &|_| {}).is_ok());
     }
 
     mod big {
@@ -1077,6 +1862,104 @@ mod tests {
             assert_eq!(
                 sha256(&path).unwrap(),
                 "fbb82f7b353676bb562eb82157fcf0ea42c36492ca13ee56dbf82c08b6802c5c"
+            );
+        }
+    }
+
+    /// Timing runs: `cargo speed`. Each prints its numbers.
+    mod speed {
+        use super::*;
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+
+        fn median(mut took: Vec<Duration>) -> Duration {
+            took.sort();
+            took[took.len() / 2]
+        }
+
+        /// SHA-256 of a 1 GiB file just written, so read from the cache: one thread.
+        #[test]
+        #[ignore = "timing run"]
+        fn sha_of_a_1_gib_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("big.bin");
+            let block: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+            let mut file = fs::File::create(&path).unwrap();
+            for _ in 0..1024 {
+                file.write_all(&block).unwrap();
+            }
+            drop(file);
+
+            let started = Instant::now();
+            sha256(&path).unwrap();
+            let took = started.elapsed();
+
+            println!(
+                "sha: 1 GiB in {took:?}, {:.0} MiB/s",
+                1024.0 / took.as_secs_f64()
+            );
+        }
+
+        /// A checksum file of 200,000 lines, as a big backup has: saved, then read.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_of_200_000_files_are_saved_and_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| {
+                    let path = format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+                    (BackupRel::new(&path).unwrap(), format!("{i:064x}"))
+                })
+                .collect();
+            let (mut saved, mut read) = (Vec::new(), Vec::new());
+
+            for _ in 0..5 {
+                let started = Instant::now();
+                write_sums(dir.path(), &sums).unwrap();
+                saved.push(started.elapsed());
+                let started = Instant::now();
+                assert_eq!(load_sums(dir.path()).unwrap().len(), sums.len());
+                read.push(started.elapsed());
+            }
+
+            println!(
+                "sums: 200,000 lines: write_sums {:?}, load_sums {:?} (medians of 5)",
+                median(saved),
+                median(read)
+            );
+        }
+
+        /// Verify of a backup of 50,000 small files, after the backup hashed them. The files
+        /// are new, so Defender looks at each the first time it is read: that is the hashing.
+        #[test]
+        #[ignore = "timing run"]
+        fn verify_of_50_000_small_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let files: Vec<PathBuf> = (0..50_000)
+                .map(|i| root.join(format!("files/DCIM/{:02}/IMG_{i:05}.jpg", i / 1000)))
+                .collect();
+            for (i, file) in files.iter().enumerate() {
+                if i % 1000 == 0 {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                }
+                fs::write(file, format!("photo {i}")).unwrap();
+            }
+
+            let started = Instant::now();
+            update_sums(root, &files, &files, &|_| {}).unwrap();
+            let hashed = started.elapsed();
+            let mut checked = Vec::new();
+            for _ in 0..3 {
+                let started = Instant::now();
+                let said = verify(root, &|_| {});
+                checked.push(started.elapsed());
+                assert!(said.is_ok(), "{said:?}");
+            }
+
+            println!(
+                "verify: 50,000 small files: hashed new files {hashed:?}; verify {:?}, then {:?} and {:?}",
+                checked[0], checked[1], checked[2]
             );
         }
     }

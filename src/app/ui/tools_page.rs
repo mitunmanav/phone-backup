@@ -15,7 +15,8 @@ struct Tool {
 
 const ICON_PHONE: &str = "\u{E8EA}";
 
-/// How many tools the Tools page offers.
+/// How many tools there are; the test data can open any of them.
+#[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
 const TOOLS: [Tool; 7] = [
@@ -122,22 +123,34 @@ impl App {
         if self.running() || self.fixture != Fixture::Real {
             return;
         }
-        tools::STOP.store(false, Ordering::Relaxed);
+        self.tool_cancel = job::Cancel::new();
         self.tool_busy = Some(which);
+        // Looking for phones asks adb too, which must wait while a tool works on the phone.
+        self.lookout.set_busy(which == "phone");
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
+        let cancel = self.tool_cancel.clone();
         thread::spawn(move || {
+            let _tool = cancel.enter();
             job::keep_awake(true);
             let say = |s: String| {
                 let _ = tx.send(tools::Done::Status(s));
                 ctx.request_repaint();
             };
-            let done =
-                crate::jobs::caught(|| work(&say)).unwrap_or_else(|e| tools::Done::Text(Err(e)));
+            let done = crate::jobs::caught(|| work(&say))
+                .unwrap_or_else(|e| tools::Done::Text(Err(e.into())));
             job::keep_awake(false);
             let _ = tx.send(done);
             ctx.request_repaint();
+        });
+    }
+
+    /// Undoes the contacts merge of the backup `folder`, as a Tools job: deleting its files may
+    /// wait on a slow drive.
+    pub(crate) fn unmerge(&mut self, folder: PathBuf) {
+        self.run_tool("contacts", move |_| {
+            tools::Done::Text(tools::unmerge_contacts(&folder).map_err(Into::into))
         });
     }
 
@@ -254,7 +267,7 @@ impl App {
         }
         let (x0, x1) = (lx + size * 0.62, rx - size * 0.62);
         p.hline(x0..=x1, y, Stroke::new(2.0, t.line));
-        if self.tool_busy == Some(k.id) && self.motion {
+        if self.tool_busy == Some(k.id) && self.motion && x1 > x0 {
             let time = ctx.input(|i| i.time) as f32;
             let gap = (x1 - x0) / 3.0;
             for n in 0..3 {
@@ -454,16 +467,18 @@ impl App {
                 _ => {}
             }
         }
+        // Worked out once a frame, for the list and its buttons.
+        let mut ticked = DupesTicked::default();
         if k.id == "dupes" {
-            self.dupes_list(ui, t, folder.as_deref(), running);
+            ticked = self.dupes_list(ui, t, folder.as_deref(), running);
         }
         ui.add_space(12.0);
 
         ui.horizontal_wrapped(|ui| {
             if self.tool_busy == Some(k.id) {
-                let stopping = tools::STOP.load(Ordering::Relaxed);
+                let stopping = self.tool_cancel.stopped();
                 let label = if stopping { "Stopping…" } else { "Stop" };
-                // Only these look at tools::STOP; the others end on their own, so get no button.
+                // Only these look at Stop; the others end on their own, so get no button.
                 if crate::lifecycle::tool_can_stop(k.id) && quiet(ui, t, label, !stopping).clicked()
                 {
                     self.stop_tool = true;
@@ -483,7 +498,7 @@ impl App {
                         });
                     }
                 }
-                "dupes" => self.dupes_buttons(ui, t, folder.clone(), can),
+                "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
                 "zip" => {
                     if primary(ui, t, "Save as .zip…", can)
                         && let Some(f) = folder.clone()
@@ -498,23 +513,16 @@ impl App {
                             .add_filter("Zip archive", &["zip"])
                             .pick_file()
                     {
-                        match library::archive_has_password(&zip) {
-                            Ok(true) => {
-                                self.show_ask(Ask::OpenArchive(zip, Default::default(), None))
-                            }
-                            Ok(false) => self.open_zip(zip, None),
-                            Err(e) => self.tool_msg = Some(("zip", Err(e))),
-                        }
+                        self.open_zip_picked(zip);
                     }
                 }
                 "heic" => {
                     let done = matches!(self.tool_result("heic"), Some(Ok(_)));
                     if done
-                        && let Some(f) = &folder
-                        && f.join("jpg").is_dir()
+                        && let Some(jpg) = folder.as_deref().and_then(|f| self.jpg_folder(f))
                         && primary(ui, t, "Open jpg folder", true)
                     {
-                        let _ = phone::explorer().arg(f.join("jpg")).spawn();
+                        let _ = phone::explorer().arg(jpg).spawn();
                     }
                     let start = if done {
                         quiet(ui, t, "Convert to JPG", can).clicked()
@@ -525,6 +533,7 @@ impl App {
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, true)
                     {
+                        self.jpg_seen = None;
                         self.run_tool("heic", move |say| {
                             tools::Done::Text(tools::heic_to_jpg(&f, say))
                         });
@@ -538,8 +547,8 @@ impl App {
                     );
                     if merged && let Some(f) = &folder {
                         let data = f.join("data");
-                        if primary(ui, t, "Undo", true) {
-                            self.tool_msg = Some(("contacts", tools::unmerge_contacts(f)));
+                        if primary(ui, t, "Undo", can) {
+                            self.unmerge(f.clone());
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {
                             let _ = phone::explorer().arg(&data).spawn();
@@ -549,7 +558,7 @@ impl App {
                         && !self.ask_password(&f, false)
                     {
                         self.run_tool("contacts", move |_| {
-                            tools::Done::Text(tools::merge_contacts(&f))
+                            tools::Done::Text(tools::merge_contacts(&f).map_err(Into::into))
                         });
                     }
                 }
@@ -564,10 +573,12 @@ impl App {
                             tools::Done::Matched(
                                 serial.clone(),
                                 f.clone(),
-                                tools::chosen_on_phone(&f, &chosen).and_then(|wanted| {
-                                    let device = phone::AdbDevice::new(serial.as_str());
-                                    tools::match_on_phone(&device, &f, &wanted)
-                                }),
+                                tools::chosen_on_phone(&f, &chosen)
+                                    .and_then(|wanted| {
+                                        let device = phone::AdbDevice::new(serial.as_str());
+                                        tools::match_on_phone(&device, &f, &wanted)
+                                    })
+                                    .map_err(Into::into),
                             )
                         });
                     }
@@ -608,11 +619,19 @@ impl App {
         });
     }
 
-    /// The copies found, with a tick on each one to delete.
-    fn dupes_list(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<&Path>, running: bool) {
+    /// The copies found, with a tick on each one to delete. What the ticks come to, as they
+    /// stand after this frame.
+    fn dupes_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        folder: Option<&Path>,
+        running: bool,
+    ) -> DupesTicked {
         let Some((groups, rows, unread)) = &self.dupes else {
-            return;
+            return DupesTicked::default();
         };
+        let mut sum = dupes_ticked(groups, &self.ticked);
         let wrapped = |ui: &mut egui::Ui, text: RichText| {
             ui.add(egui::Label::new(text).wrap());
         };
@@ -621,13 +640,8 @@ impl App {
         }
         if groups.is_empty() {
             wrapped(ui, txt("No duplicates found", 18.0, 600.0, t.accent));
-            return;
+            return sum;
         }
-        let (n, bytes) = groups
-            .iter()
-            .flatten()
-            .filter(|(p, _)| self.ticked.contains(p))
-            .fold((0, 0), |(n, b), (_, s)| (n + 1, b + s));
         wrapped(
             ui,
             txt(
@@ -642,8 +656,8 @@ impl App {
             txt(
                 &format!(
                     "{} ticked to delete ({}); one copy of each stays.",
-                    count(n),
-                    size(bytes)
+                    count(sum.n),
+                    size(sum.bytes)
                 ),
                 13.0,
                 400.0,
@@ -653,6 +667,7 @@ impl App {
         // Rows of 22 px with 4 px between; show_rows takes the height without the gap.
         const ROW: f32 = 26.0;
         let height = (rows.len() as f32 * ROW - 4.0).min(320.0);
+        let mut toggled = false;
         egui::ScrollArea::vertical()
             .id_salt("dupes")
             .max_height(height)
@@ -692,16 +707,17 @@ impl App {
                                 } else {
                                     self.ticked.remove(path);
                                 }
+                                toggled = true;
                             }
                         }
                     }
                 }
             });
+        if toggled {
+            sum = dupes_ticked(groups, &self.ticked);
+        }
         // Every copy of a file ticked would delete it from the backup altogether.
-        if groups
-            .iter()
-            .any(|g| g.iter().all(|(p, _)| self.ticked.contains(p)))
-        {
+        if sum.all_gone {
             wrapped(
                 ui,
                 txt(
@@ -712,6 +728,7 @@ impl App {
                 ),
             );
         }
+        sum
     }
 
     /// Each ticked copy with a copy of the same file that stays, checked again before delete.
@@ -728,21 +745,21 @@ impl App {
             .collect()
     }
 
-    fn dupes_buttons(&mut self, ui: &mut egui::Ui, t: &Tokens, folder: Option<PathBuf>, can: bool) {
+    fn dupes_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        folder: Option<PathBuf>,
+        can: bool,
+        ticked: DupesTicked,
+    ) {
         let any = self.dupes.as_ref().is_some_and(|d| !d.0.is_empty());
         let start = if any {
-            let all_gone = self.dupes.iter().any(|(groups, ..)| {
-                groups
-                    .iter()
-                    .any(|g| g.iter().all(|(p, _)| self.ticked.contains(p)))
-            });
-            if primary(
-                ui,
-                t,
-                "Delete ticked copies…",
-                can && !self.ticked.is_empty() && !all_gone,
-            ) {
-                self.confirm = Some(Confirm::Copies(self.ticked_copies()));
+            if primary(ui, t, "Delete ticked copies…", can && ticked.may_delete())
+                && let Some(f) = &folder
+            {
+                // The backup they were found in, whatever is chosen when the answer comes.
+                self.confirm = Some(Confirm::Copies(f.clone(), self.ticked_copies()));
             }
             quiet(ui, t, "Find again", can).clicked()
         } else {
@@ -754,13 +771,17 @@ impl App {
         {
             self.dupes = None;
             self.run_tool("dupes", move |say| {
-                tools::Done::Dupes(tools::duplicates(&f, say))
+                tools::Done::Dupes(tools::duplicates(&f, say).map_err(Into::into))
             });
         }
     }
 
     /// Saves backup `folder` as a zip the user names, encrypted when `password` is given.
-    pub(crate) fn save_zip(&mut self, folder: PathBuf, password: Option<String>) {
+    pub(crate) fn save_zip(
+        &mut self,
+        folder: PathBuf,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) {
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -772,16 +793,15 @@ impl App {
         else {
             return;
         };
-        if to.starts_with(&folder) {
+        if inside(&folder, &to) {
             self.tool_msg = Some((
                 "zip",
                 Err("Save the archive outside the backup's own folder.".into()),
             ));
             return;
         }
-        let password = password.map(zeroize::Zeroizing::new);
         self.run_tool("zip", move |say| {
-            let stop = || tools::STOP.load(Ordering::Relaxed);
+            let stop = job::stopped;
             tools::Done::Text(library::save_archive(
                 &folder,
                 &to,
@@ -793,11 +813,48 @@ impl App {
     }
 
     /// Unpacks a zip into the backup folder as a new backup.
-    pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<String>) {
+    /// Opens the zip file chosen: first looks, off the window's thread, whether it needs a
+    /// password, which reads the file.
+    fn open_zip_picked(&mut self, zip: PathBuf) {
+        let asked = zip.clone();
+        self.later(
+            move || library::archive_has_password(&asked),
+            move |app, r| match r.and_then(|r| r) {
+                Ok(true) => app.show_ask(Ask::OpenArchive(zip, Default::default())),
+                Ok(false) => app.open_zip(zip, None),
+                Err(e) => app.tool_msg = Some(("zip", Err(e))),
+            },
+        );
+    }
+
+    /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
+    /// once after the tool ended, off the window's thread, not on every frame: the drive may be
+    /// slow. None while it is looked for.
+    fn jpg_folder(&mut self, folder: &Path) -> Option<PathBuf> {
+        let jpg = folder.join("jpg");
+        match &self.jpg_seen {
+            Some((f, seen)) if f == folder => return seen.unwrap_or(false).then_some(jpg),
+            _ => {}
+        }
+        self.jpg_seen = Some((folder.to_path_buf(), None));
+        let (looked, dir) = (folder.to_path_buf(), jpg);
+        self.later(
+            move || dir.is_dir(),
+            move |app, r| {
+                if let Some((f, seen)) = &mut app.jpg_seen
+                    && *f == looked
+                {
+                    *seen = Some(r.unwrap_or(false));
+                }
+            },
+        );
+        None
+    }
+
+    pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<zeroize::Zeroizing<String>>) {
         let dest = self.dest.clone();
-        let password = password.map(zeroize::Zeroizing::new);
         self.run_tool("zip", move |say| {
-            let stop = || tools::STOP.load(Ordering::Relaxed);
+            let stop = job::stopped;
             let _ = fs::create_dir_all(&dest);
             tools::Done::Opened(library::open_archive(
                 &zip,
@@ -822,6 +879,10 @@ impl App {
                 "Stop making JPG copies?",
                 "Copies made so far are kept. The HEIC photos are not changed.",
             ),
+            Some("phone") => (
+                "Stop freeing up space?",
+                "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
+            ),
             Some("zip") => (
                 "Stop?",
                 "Nothing is kept from the part done so far. The backup is not changed.",
@@ -836,7 +897,7 @@ impl App {
             ui.add(egui::Label::new(body).wrap());
         }) {
             if yes {
-                tools::STOP.store(true, Ordering::Relaxed);
+                self.tool_cancel.stop();
             }
             self.stop_tool = false;
         }
@@ -845,18 +906,28 @@ impl App {
     pub(crate) fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (title, body, yes) = match c {
-            Confirm::Copies(list) => (
+            Confirm::Copies(_, list) => (
                 format!("Delete {} from the backup?", files(list.len())),
                 format!(
                     "This frees {} on this computer. One copy of each file stays in the backup. While the phone still has these files, the next backup copies them again.",
-                    size(list.iter().map(|(_, n, _)| n).sum())
+                    size(
+                        list.iter()
+                            .map(|(_, n, _)| *n)
+                            .sum::<phone_backup::disk::Bytes>()
+                            .0
+                    )
                 ),
                 format!("Delete {}", files(list.len())),
             ),
             Confirm::Phone(_, _, list, left) => {
                 let mut body = format!(
                     "This frees {} on the phone. Their copies in the backup are exactly the same and stay on this computer. Deleted files cannot be brought back on the phone except by restoring them.",
-                    size(list.iter().map(|(_, n, _, _)| n).sum())
+                    size(
+                        list.iter()
+                            .map(|(_, n, _, _)| *n)
+                            .sum::<phone_backup::disk::Bytes>()
+                            .0
+                    )
                 );
                 if *left > 0 {
                     body += &format!(
@@ -876,32 +947,73 @@ impl App {
         }) else {
             return;
         };
-        match self.confirm.take() {
-            Some(Confirm::Copies(list)) if yes => {
+        if let Some(c) = self.confirm.take() {
+            self.confirmed(c, yes);
+        }
+    }
+
+    /// Does what a delete question asked, when the answer was `yes`.
+    fn confirmed(&mut self, c: Confirm, yes: bool) {
+        match c {
+            Confirm::Copies(folder, list) if yes => {
                 self.dupes = None;
-                // Copies are only listed for the chosen backup.
-                let folder = self.chosen.clone().unwrap_or_default();
                 self.run_tool("dupes", move |_| {
                     tools::Done::Text(tools::delete_copies(&folder, &list))
                 });
             }
-            Some(Confirm::Phone(..)) if yes && self.many_phones() => {
+            Confirm::Phone(..) if yes && self.many_phones() => {
                 self.tool_msg = Some((
                     "phone",
                     Err("Another phone was connected, so nothing was deleted. Unplug the other phones and try again.".into()),
                 ));
             }
-            Some(Confirm::Phone(serial, folder, list, _)) if yes => {
+            Confirm::Phone(serial, folder, list, _) if yes => {
                 self.free_pick = None;
                 self.run_tool("phone", move |say| {
                     say("Deleting from the phone…".into());
                     let device = phone::AdbDevice::new(serial);
-                    tools::Done::Text(tools::delete_from_phone(&device, &folder, &list))
+                    tools::Done::Text(
+                        tools::delete_from_phone(&device, &folder, &list).map_err(Into::into),
+                    )
                 });
             }
             _ => {}
         }
     }
+}
+
+/// What the ticks on the duplicate list come to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DupesTicked {
+    /// Copies ticked, and their bytes.
+    n: usize,
+    bytes: u64,
+    /// Every copy of some file is ticked, which would delete it from the backup altogether.
+    all_gone: bool,
+}
+
+impl DupesTicked {
+    fn may_delete(self) -> bool {
+        self.n > 0 && !self.all_gone
+    }
+}
+
+/// Goes through the groups once for all three answers.
+fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
+    let mut sum = DupesTicked::default();
+    for group in groups {
+        let mut all = !group.is_empty();
+        for (path, bytes) in group {
+            if ticked.contains(path) {
+                sum.n += 1;
+                sum.bytes = sum.bytes.saturating_add(*bytes);
+            } else {
+                all = false;
+            }
+        }
+        sum.all_gone |= all;
+    }
+    sum
 }
 
 /// A tool's message as its news, the first sentence without its full stop, and the rest,
@@ -949,9 +1061,41 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
     r.clicked()
 }
 
+/// Whether `path` is `folder` or inside it. Windows names are the same whatever their
+/// capitals, so there they are compared with the case folded.
+fn inside(folder: &Path, path: &Path) -> bool {
+    let parts = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                if cfg!(windows) {
+                    s.to_lowercase()
+                } else {
+                    s.into_owned()
+                }
+            })
+            .collect()
+    };
+    parts(path).starts_with(&parts(folder))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zip_saved_in_the_backup_folder_spelled_with_other_capitals_is_refused() {
+        let p = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+        let folder = p(&["Backups", "Pixel_1"]);
+        assert!(inside(&folder, &p(&["Backups", "Pixel_1", "all.zip"])));
+        // Windows names are the same whatever their capitals.
+        assert_eq!(
+            inside(&folder, &p(&["backups", "PIXEL_1", "all.zip"])),
+            cfg!(windows)
+        );
+        assert!(!inside(&folder, &p(&["Backups", "Pixel_10.zip"])));
+        assert!(!inside(&folder, &p(&["Backups", "all.zip"])));
+    }
 
     #[test]
     fn free_up_space_shows_what_was_deleted_and_both_reasons_files_stayed() {
@@ -959,6 +1103,110 @@ mod tests {
         let (head, rest) = news(m);
         assert_eq!(head, "Deleted 3 files from the phone, freeing 4.5 MB");
         assert!(rest.starts_with("1 file stayed") && rest.ends_with("could not be deleted."));
+    }
+
+    #[test]
+    fn copies_are_deleted_from_the_backup_they_were_found_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let found_in = dir.path().canonicalize().unwrap().join("Pixel_1");
+        fs::create_dir_all(found_in.join("files")).unwrap();
+        let (keep, copy) = (found_in.join("files/a.jpg"), found_in.join("files/b.jpg"));
+        fs::write(&keep, "same").unwrap();
+        fs::write(&copy, "same").unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // Another backup was chosen while the question was up.
+        app.chosen = Some(dir.path().join("Pixel_2"));
+
+        app.confirmed(
+            Confirm::Copies(found_in, vec![(copy.clone(), 4, keep.clone())]),
+            true,
+        );
+        let done = loop {
+            match app.tool_rx.recv().unwrap() {
+                tools::Done::Status(_) => continue,
+                done => break done,
+            }
+        };
+
+        assert!(matches!(done, tools::Done::Text(Ok(_))));
+        assert!(!copy.exists() && keep.exists());
+    }
+
+    #[test]
+    fn phones_are_not_looked_for_while_a_tool_works_on_the_phone() {
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        app.run_tool("phone", |_| {
+            tools::Done::Text(Ok("Deleted 2 files.".into()))
+        });
+        let during = app.lookout.is_busy();
+        let done = app.tool_rx.recv().unwrap();
+        app.on_tool(done);
+
+        assert!(during);
+        assert!(!app.lookout.is_busy());
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn a_chosen_zip_is_read_off_the_windows_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        app.open_zip_picked(dir.path().join("gone.zip"));
+        assert!(app.tool_msg.is_none(), "not read yet");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+
+        assert!(matches!(app.tool_msg, Some(("zip", Err(_)))));
+    }
+
+    #[test]
+    fn the_jpg_folder_is_looked_for_once_not_on_every_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("jpg")).unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        assert_eq!(app.jpg_folder(dir.path()), None, "still looking");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+        assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
+
+        // Known now: the drive is not asked again on the next frames.
+        fs::remove_dir(dir.path().join("jpg")).unwrap();
+        assert_eq!(app.jpg_folder(dir.path()), Some(dir.path().join("jpg")));
+        assert!(app.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_ticked_copies_are_added_up_in_one_go() {
+        let groups: tools::Groups = vec![
+            vec![("a1".into(), 5), ("a2".into(), 5)],
+            vec![("b1".into(), 7), ("b2".into(), 7), ("b3".into(), 7)],
+        ];
+        let ticked = |names: &[&str]| names.iter().map(PathBuf::from).collect();
+
+        let some = dupes_ticked(&groups, &ticked(&["a2", "b2", "b3"]));
+        assert_eq!((some.n, some.bytes, some.all_gone), (3, 19, false));
+        assert!(some.may_delete());
+
+        let every_a = dupes_ticked(&groups, &ticked(&["a1", "a2", "b2"]));
+        assert_eq!((every_a.n, every_a.bytes, every_a.all_gone), (3, 17, true));
+        assert!(!every_a.may_delete());
+
+        assert!(!dupes_ticked(&groups, &ticked(&[])).may_delete());
     }
 
     #[test]

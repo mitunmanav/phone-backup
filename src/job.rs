@@ -2,27 +2,163 @@
 
 use crate::backup::Summary;
 use crate::phone::Phone;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Set by the Stop button; the running adb command is killed and the backup ends.
-pub static STOP: AtomicBool = AtomicBool::new(false);
+/// One job's Stop and Pause buttons. The window makes a new one for each job and keeps it to
+/// press; the job runs under it ([`Cancel::enter`]), so code deep in the job asks [`stopped`]
+/// and [`hold`] without being handed it. Two jobs, or two tests, never see each other's Stop.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<Buttons>);
 
-pub fn stopped() -> bool {
-    STOP.load(Ordering::Relaxed)
+#[derive(Debug, Default)]
+struct Buttons {
+    stop: AtomicBool,
+    pause: AtomicBool,
 }
 
-/// Set by the Pause button: copying waits before its next batch until this is cleared.
-pub static PAUSE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// The job this thread works for, while it does.
+    static CURRENT: RefCell<Option<Cancel>> = const { RefCell::new(None) };
+}
 
-/// Waits while paused; true when the job was stopped, before or during the wait.
+impl Cancel {
+    /// Buttons for a new job: not stopped, not paused.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Presses Stop: the job ends at its next check, and a running adb command is killed.
+    pub fn stop(&self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Presses Pause (true) or Resume (false).
+    pub fn pause(&self, on: bool) {
+        self.0.pause.store(on, Ordering::Relaxed);
+    }
+
+    /// True once Stop was pressed.
+    pub fn stopped(&self) -> bool {
+        self.0.stop.load(Ordering::Relaxed)
+    }
+
+    /// True while paused.
+    pub fn paused(&self) -> bool {
+        self.0.pause.load(Ordering::Relaxed)
+    }
+
+    /// Waits while paused; true when the job was stopped, before or during the wait.
+    pub fn hold(&self) -> bool {
+        while self.paused() && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.stopped()
+    }
+
+    /// Runs the rest of this thread's work under these buttons, until the returned guard is
+    /// dropped: [`stopped`] and [`hold`] on this thread then answer for them.
+    #[must_use = "the job runs under these buttons only while the guard is kept"]
+    pub fn enter(&self) -> Entered {
+        let before = CURRENT.with(|c| c.replace(Some(self.clone())));
+        Entered { before }
+    }
+
+    /// The buttons of the job this thread works for. Outside a job: buttons nobody presses.
+    pub fn current() -> Self {
+        CURRENT.with(|c| c.borrow().clone()).unwrap_or_default()
+    }
+}
+
+/// Keeps a thread working under a job's [`Cancel`]; dropping it puts back what was there.
+#[derive(Debug)]
+pub struct Entered {
+    before: Option<Cancel>,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let before = self.before.take();
+        CURRENT.with(|c| *c.borrow_mut() = before);
+    }
+}
+
+/// True once Stop was pressed for the job this thread works for.
+pub fn stopped() -> bool {
+    CURRENT.with(|c| c.borrow().as_ref().is_some_and(Cancel::stopped))
+}
+
+/// Waits while the job this thread works for is paused; true when it was stopped, before or
+/// during the wait.
 pub fn hold() -> bool {
-    while PAUSE.load(Ordering::Relaxed) && !stopped() {
+    let cancel = Cancel::current();
+    hold_while(&|| cancel.paused())
+}
+
+/// [`hold`] for a pause that `paused` tells of, so a test can count how often it is asked.
+pub fn hold_while(paused: &dyn Fn() -> bool) -> bool {
+    while paused() && !stopped() {
         std::thread::sleep(Duration::from_millis(200));
     }
     stopped()
+}
+
+/// The time a wait goes by. `Real` sleeps; `Test` only counts, so a scenario test of a
+/// three-minute wait for the user takes no time and gives the same answer on every run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clock {
+    #[default]
+    Real,
+    Test,
+}
+
+/// How a [`poll_until`] wait ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Waited<T> {
+    /// `check` gave this answer.
+    Done(T),
+    /// `cancel` said to stop.
+    Cancelled,
+    /// The time ran out.
+    TimedOut,
+}
+
+/// Asks `check` at once and then every `every` until it answers, `cancel` says to stop or
+/// `limit` has gone by on `clock`. `check` is asked once more when the time is up, so an
+/// answer that came during the last wait still counts.
+pub fn poll_until<T>(
+    clock: Clock,
+    limit: Duration,
+    every: Duration,
+    cancel: impl Fn() -> bool,
+    mut check: impl FnMut() -> Option<T>,
+) -> Waited<T> {
+    let start = std::time::Instant::now();
+    let mut counted = Duration::ZERO;
+    loop {
+        if cancel() {
+            return Waited::Cancelled;
+        }
+        if let Some(answer) = check() {
+            return Waited::Done(answer);
+        }
+        let gone = match clock {
+            Clock::Real => start.elapsed(),
+            Clock::Test => counted,
+        };
+        if gone >= limit {
+            return Waited::TimedOut;
+        }
+        let nap = every.min(limit - gone);
+        match clock {
+            Clock::Real => std::thread::sleep(nap),
+            Clock::Test => counted += nap,
+        }
+    }
 }
 
 /// Runs `work` on every item across a few threads and returns the results in item order.
@@ -36,14 +172,33 @@ pub fn par_map<T: Sync, R: Send>(
 ) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(1, 4)
-        .min(items.len().max(1));
+        .clamp(1, 4);
+    par_map_on(threads, items, work, tick)
+}
+
+/// [`par_map`] on `threads` threads, for a drive known to gain from more than four
+/// ([`crate::disk::read_threads`]).
+pub fn par_map_on<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+    tick: &mut dyn FnMut(usize),
+) -> Vec<R> {
+    // Nothing to do: no worker, and no wait for one to finish.
+    if items.is_empty() {
+        tick(0);
+        return Vec::new();
+    }
+    let threads = threads.clamp(1, items.len());
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // The workers work for the same job, so they see its Stop.
+    let cancel = Cancel::current();
     let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
+                    let _job = cancel.enter();
                     let mut mine = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -72,16 +227,85 @@ pub fn par_map<T: Sync, R: Send>(
     out.into_iter().flatten().collect()
 }
 
-pub const STOPPED: &str =
-    "You stopped the backup. Files copied so far are kept; press Try again to continue.";
+/// Why a job ended early, for the code that has to tell one reason from another. Each says to
+/// the user what it always said; only [`JobError::Other`] carries its own words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobError {
+    /// Stop was pressed.
+    Stopped,
+    /// The phone went away.
+    Disconnected,
+    /// The phone stopped answering, so the job was ended.
+    Stalled,
+    /// The backup has a password that was not entered this session (`Msg::Locked`).
+    Locked,
+    /// Anything else, in words for the user.
+    Other(String),
+}
 
-/// The error of a job that stopped to ask for the backup's password (`Msg::Locked`).
-pub const LOCKED: &str = "This backup has a password. Enter it to continue.";
+impl JobError {
+    /// The reason an io error carries, when one of these was put in it (as reading a sealed
+    /// file of a locked backup does).
+    pub fn of_io(e: &std::io::Error) -> Option<JobError> {
+        e.get_ref()?.downcast_ref::<JobError>().cloned()
+    }
+
+    /// An io error of `kind` that carries this reason, for [`JobError::of_io`] to find again.
+    pub fn into_io(self, kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, self)
+    }
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            JobError::Stopped => {
+                "You stopped the backup. Files copied so far are kept; press Try again to continue."
+            }
+            JobError::Disconnected => {
+                "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue."
+            }
+            JobError::Stalled => {
+                "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again."
+            }
+            JobError::Locked => "This backup has a password. Enter it to continue.",
+            JobError::Other(words) => words,
+        })
+    }
+}
+
+impl std::error::Error for JobError {}
+
+impl From<String> for JobError {
+    fn from(words: String) -> Self {
+        JobError::Other(words)
+    }
+}
+
+impl From<&str> for JobError {
+    fn from(words: &str) -> Self {
+        JobError::Other(words.into())
+    }
+}
+
+/// For the many jobs whose errors are only shown: the reason in words.
+impl From<JobError> for String {
+    fn from(e: JobError) -> Self {
+        e.to_string()
+    }
+}
 
 /// What the backup reports back to the window while it runs.
 pub enum Msg {
     Status(String),
     Progress {
+        done: usize,
+        total: usize,
+        now: String,
+    },
+    /// How far "Check file contents" got: files hashed on the phone, then their copies on this
+    /// computer (`now`, the one being read).
+    Checking {
         done: usize,
         total: usize,
         now: String,
@@ -104,7 +328,7 @@ pub enum Msg {
     /// The backup folder checked and what the check found.
     Verified(PathBuf, Result<String, String>),
     /// An export ended: its folder, and what it made or why it stopped.
-    Exported(PathBuf, Result<String, String>),
+    Exported(PathBuf, Result<String, JobError>),
     /// A phone-to-phone check: the source phone's serial, its backup folder and the files and
     /// apps of this run, once backed up.
     Transferred(
@@ -139,6 +363,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reason_put_in_an_io_error_is_found_again() {
+        let locked = JobError::Locked.into_io(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(locked.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(JobError::of_io(&locked), Some(JobError::Locked));
+        assert_eq!(locked.to_string(), JobError::Locked.to_string());
+
+        // The same words alone are not the reason.
+        let look_alike = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            JobError::Locked.to_string(),
+        );
+        assert_eq!(JobError::of_io(&look_alike), None);
+        assert_eq!(JobError::of_io(&std::io::Error::other("disk full")), None);
+    }
+
+    #[test]
+    fn other_words_stay_as_they_were_written() {
+        let e: JobError = "Cannot read sms.txt".into();
+        assert_eq!(e, JobError::Other("Cannot read sms.txt".into()));
+        assert_eq!(String::from(e), "Cannot read sms.txt");
+        assert_ne!(
+            JobError::from(JobError::Stopped.to_string()),
+            JobError::Stopped
+        );
+    }
+
+    #[test]
     fn par_map_keeps_order_and_counts_to_the_end() {
         let items: Vec<u32> = (0..1000).collect();
         let mut last = 0;
@@ -160,5 +411,199 @@ mod tests {
             },
             &mut |_| {},
         );
+    }
+
+    #[test]
+    fn stop_and_pause_are_pressed_for_one_job_only() {
+        let (mine, theirs) = (Cancel::new(), Cancel::new());
+        let _job = mine.enter();
+        assert!(!stopped());
+
+        theirs.stop();
+        theirs.pause(true);
+        assert!(!stopped());
+        assert!(!hold());
+
+        mine.stop();
+        assert!(stopped());
+        assert!(hold());
+        assert!(theirs.stopped() && mine.stopped());
+    }
+
+    #[test]
+    fn outside_a_job_nothing_is_stopped_and_leaving_one_puts_back_the_last() {
+        assert!(!stopped());
+        let outer = Cancel::new();
+        let _outer = outer.enter();
+        {
+            let inner = Cancel::new();
+            inner.stop();
+            let _inner = inner.enter();
+            assert!(stopped());
+        }
+        assert!(!stopped());
+        outer.stop();
+        assert!(stopped());
+        assert!(Cancel::current().stopped());
+    }
+
+    #[test]
+    fn a_paused_job_waits_until_resumed_or_stopped() {
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        let looks = std::cell::Cell::new(0);
+
+        // Resume is pressed on the second look at the button.
+        cancel.pause(true);
+        let resumed = hold_while(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                cancel.pause(false);
+            }
+            cancel.paused()
+        });
+        assert!(!resumed);
+        assert_eq!(looks.get(), 2);
+
+        // Stop is pressed on the second look instead.
+        looks.set(0);
+        cancel.pause(true);
+        let stopped = hold_while(&|| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                cancel.stop();
+            }
+            cancel.paused()
+        });
+        assert!(stopped);
+        assert!(
+            cancel.hold(),
+            "a stopped job does not wait, even when paused"
+        );
+    }
+
+    #[test]
+    fn par_map_of_nothing_runs_no_work_and_counts_zero_once() {
+        let mut ticks = Vec::new();
+        let out = par_map_on(
+            8,
+            &[] as &[u32],
+            |_| -> u32 { unreachable!("no item, no work") },
+            &mut |done| ticks.push(done),
+        );
+        assert!(out.is_empty());
+        assert_eq!(ticks, [0]);
+    }
+
+    #[test]
+    fn par_map_workers_see_their_jobs_stop() {
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        let items: Vec<u32> = (0..64).collect();
+        let seen = par_map(
+            &items,
+            |n| {
+                if *n == 0 {
+                    cancel.stop();
+                }
+                stopped()
+            },
+            &mut |_| {},
+        );
+        assert!(seen[0]);
+        let other = std::thread::spawn(|| par_map(&[1], |_| stopped(), &mut |_| {}));
+        assert_eq!(other.join().unwrap(), [false]);
+    }
+
+    #[test]
+    fn a_wait_on_the_test_clock_asks_every_second_up_to_the_limit_and_once_more() {
+        let mut asked = 0;
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!(waited, Waited::TimedOut);
+        assert_eq!(asked, 181);
+    }
+
+    #[test]
+    fn a_wait_ends_on_the_first_answer() {
+        let mut asked = 0;
+        let waited = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                (asked == 3).then_some("switched")
+            },
+        );
+        assert_eq!(waited, Waited::Done("switched"));
+        assert_eq!(asked, 3);
+    }
+
+    #[test]
+    fn a_cancel_ends_a_wait_before_the_next_question() {
+        let asked = std::cell::Cell::new(0);
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_secs(180),
+            Duration::from_secs(1),
+            || asked.get() >= 2,
+            || {
+                asked.set(asked.get() + 1);
+                None
+            },
+        );
+        assert_eq!(waited, Waited::Cancelled);
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn the_last_nap_is_cut_to_the_time_left() {
+        let mut asked = 0;
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_millis(2500),
+            Duration::from_secs(1),
+            || false,
+            || {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!(waited, Waited::TimedOut);
+        // At 0, 1, 2 and 2.5 seconds.
+        assert_eq!(asked, 4);
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A pass over an empty list, as the duplicates and free-space tools make when a
+        /// group has nothing in it.
+        #[test]
+        #[ignore = "timing run"]
+        fn par_map_of_nothing_per_call() {
+            let calls = 1_000;
+            let started = Instant::now();
+            for _ in 0..calls {
+                assert!(par_map_on(4, &[] as &[u32], |n| *n, &mut |_| {}).is_empty());
+            }
+            let took = started.elapsed();
+            println!(
+                "parnone: par_map_on of an empty list {:.2} µs per call ({calls} calls)",
+                took.as_secs_f64() * 1e6 / f64::from(calls)
+            );
+        }
     }
 }

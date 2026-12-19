@@ -1,0 +1,20 @@
+BEGIN:VCARD
+VERSION:3.0
+FN:Ann Lee
+N:Lee;Ann;;;
+TEL;TYPE=CELL:+91 12345 67890
+EMAIL:ann@example.com
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:ann lee
+N:;;;;
+TEL:1234567890
+NOTE:a long note that is folded
+  over two lines
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:
+EMAIL:ANN@example.com
+END:VCARD

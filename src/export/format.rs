@@ -1,11 +1,14 @@
 //! The export files' formats: CSV for spreadsheets, HTML pages and plain text.
 
 use super::text::{Message, Person, number_key};
-use super::time::when;
+use super::time::{when, when_ms};
 
 pub(crate) fn csv_field(s: &str) -> String {
     // A leading ' stops spreadsheets running a phone's text as a formula; Excel hides it.
-    let s = &if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Spaces and line breaks before the formula do not stop a spreadsheet from running it.
+    const FORMULA: [char; 8] = ['=', '+', '-', '@', '|', '%', '\t', '\r'];
+    let s = &if s.starts_with(FORMULA) || s.starts_with('\n') || s.trim_start().starts_with(FORMULA)
+    {
         format!("'{s}")
     } else {
         s.to_string()
@@ -18,7 +21,11 @@ pub(crate) fn csv_field(s: &str) -> String {
 }
 
 /// CSV with a byte order mark so Excel reads names in any language correctly.
-pub(crate) fn csv(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+/// A header and its rows, which have one field for each column of the header.
+pub(crate) fn csv<const N: usize>(
+    head: &[&str; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> String {
     let mut out = String::from("\u{feff}");
     out += &head.join(",");
     out += "\r\n";
@@ -66,7 +73,11 @@ input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px 10px; 
     )
 }
 
-pub(crate) fn table(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> String {
+/// A header and its rows, which have one cell for each column of the header.
+pub(crate) fn table<const N: usize>(
+    head: &[&str; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> String {
     let mut out = String::from("<table><tr>");
     out += &head
         .iter()
@@ -85,7 +96,7 @@ pub(crate) fn table(head: &[&str], rows: impl Iterator<Item = Vec<String>>) -> S
     out + "</table>"
 }
 
-pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = Vec<String>> {
+pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = [String; 3]> {
     contacts.iter().map(|(name, fields)| {
         let all = |kind: &str| {
             fields
@@ -95,7 +106,7 @@ pub(crate) fn contact_rows(contacts: &[Person]) -> impl Iterator<Item = Vec<Stri
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        vec![name.clone(), all("TEL"), all("EMAIL")]
+        [name.clone(), all("TEL"), all("EMAIL")]
     })
 }
 
@@ -111,9 +122,9 @@ pub(crate) fn contacts_html(contacts: &[Person]) -> String {
 
 pub(crate) const CALL_HEAD: [&str; 5] = ["Date", "Number", "Name", "Type", "Duration"];
 
-pub(crate) fn call_rows(calls: &[Vec<String>]) -> impl Iterator<Item = Vec<String>> {
-    calls.iter().map(|c| {
-        let kind = match c[4].as_str() {
+pub(crate) fn call_rows(calls: &[[String; 5]]) -> impl Iterator<Item = [String; 5]> {
+    calls.iter().map(|[number, name, date, duration, kind]| {
+        let kind = match kind.as_str() {
             "1" => "Incoming",
             "2" => "Outgoing",
             "3" => "Missed",
@@ -122,22 +133,22 @@ pub(crate) fn call_rows(calls: &[Vec<String>]) -> impl Iterator<Item = Vec<Strin
             "6" => "Blocked",
             other => other,
         };
-        let secs: u64 = c[3].parse().unwrap_or(0);
-        vec![
-            when(&c[2]),
-            c[0].clone(),
-            c[1].clone(),
+        let secs: u64 = duration.parse().unwrap_or(0);
+        [
+            when(date),
+            number.clone(),
+            name.clone(),
             kind.to_string(),
             format!("{}:{:02}", secs / 60, secs % 60),
         ]
     })
 }
 
-pub(crate) fn calls_csv(calls: &[Vec<String>]) -> String {
+pub(crate) fn calls_csv(calls: &[[String; 5]]) -> String {
     csv(&CALL_HEAD, call_rows(calls))
 }
 
-pub(crate) fn calls_html(calls: &[Vec<String>]) -> String {
+pub(crate) fn calls_html(calls: &[[String; 5]]) -> String {
     page("Call history", &table(&CALL_HEAD, call_rows(calls)))
 }
 
@@ -145,8 +156,8 @@ pub(crate) fn messages_csv(messages: &[Message]) -> String {
     csv(
         &["Date", "Number", "Name", "Direction", "Text"],
         messages.iter().map(|(ms, number, name, me, text)| {
-            vec![
-                when(&ms.to_string()),
+            [
+                when_ms(*ms),
                 number.clone(),
                 name.clone(),
                 if *me { "Sent" } else { "Received" }.into(),
@@ -186,26 +197,38 @@ pub(crate) fn messages_html(messages: &[Message]) -> String {
         body += &format!(
             "<div class=\"msg{}\"><span class=\"when\">{}</span><div dir=\"auto\">{}</div></div>\n",
             if *me { " me" } else { "" },
-            html_escape(&when(&ms.to_string())),
+            html_escape(&when_ms(*ms)),
             html_escape(text)
         );
     }
     if last.is_some() {
         body += "</section>\n";
     }
+    // Each message's text is lowercased once, at load; the list is searched once typing pauses.
     body += r#"<script>
-document.getElementById("q").addEventListener("input", function () {
-  var words = this.value.toLowerCase().split(/\s+/).filter(Boolean);
-  document.querySelectorAll("section").forEach(function (s) {
-    var name = s.querySelector("h2").textContent.toLowerCase(), any = false;
-    s.querySelectorAll(".msg").forEach(function (m) {
-      var text = name + " " + m.textContent.toLowerCase();
-      var hit = words.every(function (w) { return text.indexOf(w) >= 0; });
-      m.hidden = !hit;
-      any = any || hit;
-    });
-    s.hidden = !any;
+var sections = Array.prototype.map.call(document.querySelectorAll("section"), function (s) {
+  var name = s.querySelector("h2").textContent.toLowerCase();
+  var msgs = Array.prototype.map.call(s.querySelectorAll(".msg"), function (m) {
+    return { m: m, text: name + " " + m.textContent.toLowerCase() };
   });
+  return { s: s, msgs: msgs };
+});
+var wait;
+document.getElementById("q").addEventListener("input", function () {
+  var box = this;
+  clearTimeout(wait);
+  wait = setTimeout(function () {
+    var words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+    sections.forEach(function (sec) {
+      var any = false;
+      sec.msgs.forEach(function (x) {
+        var hit = words.every(function (w) { return x.text.indexOf(w) >= 0; });
+        x.m.hidden = !hit;
+        any = any || hit;
+      });
+      sec.s.hidden = !any;
+    });
+  }, 150);
 });
 </script>"#;
     page("Messages", &body)
@@ -224,7 +247,7 @@ pub(crate) fn messages_txt(messages: &[Message]) -> String {
         // A message may already end its lines with \r\n; each becomes one line break.
         out += &format!(
             "{} {from}: {}\r\n",
-            when(&ms.to_string()),
+            when_ms(*ms),
             text.replace("\r\n", "\n").replace('\n', "\r\n    ")
         );
     }
@@ -242,16 +265,35 @@ mod tests {
     #[test]
     fn escapes_csv_fields() {
         assert_eq!(
-            csv(
-                &["A", "B"],
-                [vec!["plain".into(), NASTY.into()]].into_iter()
-            ),
+            csv(&["A", "B"], [["plain".into(), NASTY.into()]].into_iter()),
             "\u{feff}A,B\r\nplain,\"Hi, \"\"you\"\"\nline two 😀 <script>alert(1)</script> & done\"\r\n"
         );
         assert_eq!(csv_field("=1+1"), "'=1+1");
         assert_eq!(csv_field("+1 555"), "'+1 555");
         assert_eq!(csv_field("@a,b"), "\"'@a,b\"");
         assert_eq!(csv_field("a=b"), "a=b");
+        // Older spreadsheets also start a command or a formula with these.
+        assert_eq!(csv_field("|cmd"), "'|cmd");
+        assert_eq!(csv_field("%x"), "'%x");
+    }
+
+    #[test]
+    fn a_formula_after_a_leading_space_or_line_break_is_escaped_too() {
+        assert_eq!(csv_field(" =1+1"), "' =1+1");
+        assert_eq!(csv_field("\n=1+1"), "\"'\n=1+1\"");
+        assert_eq!(csv_field("  +cmd"), "'  +cmd");
+        assert_eq!(csv_field(" plain"), " plain");
+    }
+
+    #[test]
+    fn no_field_starts_a_formula_unescaped_whatever_space_comes_first() {
+        for space in ["", " ", "  ", "\t", "\r", "\n", " \r\n "] {
+            for start in ["=", "+", "-", "@", "|", "%"] {
+                let field = csv_field(&format!("{space}{start}A1"));
+                let field = field.strip_prefix('"').unwrap_or(&field);
+                assert!(field.starts_with('\''), "{field:?}");
+            }
+        }
     }
 
     #[test]
@@ -312,6 +354,22 @@ mod tests {
         assert!(contacts_html(&contacts).contains(
             "<td dir=\"auto\">&lt;i&gt;Ann&lt;/i&gt;</td><td dir=\"auto\">1</td><td dir=\"auto\">a@x.com</td>"
         ));
+    }
+
+    #[test]
+    fn the_message_search_lowercases_each_message_once_and_waits_for_typing_to_pause() {
+        let names = BTreeMap::new();
+        let html = messages_html(&messages(
+            "Row: 0 address=+1, date=1, type=1, body=Hi",
+            &names,
+        ));
+        let script = html.split("<script>").nth(1).unwrap();
+        let (at_load, on_typing) = script.split_once("addEventListener").unwrap();
+        assert!(at_load.contains("toLowerCase"), "{script}");
+        // Only the words typed are lowercased on each key.
+        assert_eq!(on_typing.matches("toLowerCase").count(), 1, "{script}");
+        assert!(on_typing.contains("clearTimeout"), "{script}");
+        assert!(on_typing.contains("setTimeout"), "{script}");
     }
 
     #[test]

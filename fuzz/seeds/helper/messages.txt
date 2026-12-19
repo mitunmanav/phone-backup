@@ -1,0 +1,7 @@
+Row: 0 address=+911234567890, date=1762785123000, type=1, body=hello
+Row: 1 address=NULL, date=1762785124000, type=2, body=a, b=c
+@HELPER
+{"id":"@ID","item":{"address":"+911234567890","date":"1762785123000","type":"1","body":"hello","read":"1"}}
+{"id":"list-0","ok":true}
+{"id":"@ID","item":{"address":"55","date":"1762785999000","type":"1","body":"new"}}
+{"id":"@ID","end":true,"count":2}

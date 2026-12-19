@@ -9,16 +9,34 @@ use crate::words::{count, files};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// A backup folder and the files and app installers one run put or kept in it.
 type RunFiles = (PathBuf, HashSet<PathBuf>);
 
-/// For each source backup folder checked in this session, which of `PERSONAL` its run could
-/// not read from the old phone. The data folder then holds an older run's copy, which must not
-/// move as if it were today's; `transfer_now` leaves those kinds out as the check said.
-static UNREAD: Mutex<Option<HashMap<PathBuf, [bool; 4]>>> = Mutex::new(None);
+/// What the check of each source backup folder saw this session, for `transfer_now`.
+static CHECKED: Mutex<Option<HashMap<PathBuf, Checked>>> = Mutex::new(None);
 
-/// Why a checked transfer did not start: a file the check counted is gone from the backup.
+#[derive(Default)]
+struct Checked {
+    /// Which of `PERSONAL` the run could not read from the old phone. The data folder then
+    /// holds an older run's copy, which must not move as if it were today's; `transfer_now`
+    /// leaves those kinds out as the check said.
+    unread: [bool; 4],
+    /// The size and time of each file of the run as the check saw it.
+    stamps: HashMap<PathBuf, Stamp>,
+}
+
+/// A file's size and modified time.
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = path.symlink_metadata().ok().filter(|m| m.is_file())?;
+    Some((m.len(), m.modified().ok()))
+}
+
+/// Why a checked transfer did not start: a file the check counted is gone from the backup, or
+/// is no longer as the check saw it.
 const CHANGED: &str = "The backup changed since the check. Press Check transfer again.";
 
 /// Phone to phone, first step: backs up `from` (phone, model), then checks what restoring that
@@ -31,6 +49,16 @@ pub fn transfer_check(
     pick: Pick,
     report: &dyn Fn(Msg),
 ) -> (Option<RunFiles>, Result<String, String>) {
+    // Before the backup, which can take hours: without the new phone it is wasted.
+    if !to.0.connected() {
+        return (
+            None,
+            Err(format!(
+                "{} is not connected. Plug it in, then check the transfer again.",
+                to.1
+            )),
+        );
+    }
     let (s, ran) = match adb_backup_run(from.0, from.1, dest, pick.clone(), report) {
         Ok(s) => s,
         Err(e) => return (None, Err(format!("Backing up {}: {e}", from.1))),
@@ -43,7 +71,7 @@ pub fn transfer_check(
         );
     }
     let (pick, scoped) = transfer_scope(&s, pick, from.1);
-    remember_unread(&s.root, &s);
+    remember_check(&s.root, &s, &ran);
     for line in scoped.iter().chain(&s.problems).chain(&s.notes) {
         said += "\n";
         said += line;
@@ -73,17 +101,37 @@ fn unread(s: &Summary) -> [bool; 4] {
     PERSONAL.map(|p| matches!(kept(s, p), Some(Kept::Refused | Kept::NotSaved)))
 }
 
-fn remember_unread(root: &Path, s: &Summary) {
-    let mut map = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+fn remember_check(root: &Path, s: &Summary, ran: &HashSet<PathBuf>) {
+    let checked = Checked {
+        unread: unread(s),
+        stamps: ran
+            .iter()
+            .filter_map(|f| Some((f.clone(), stamp(f)?)))
+            .collect(),
+    };
+    let mut map = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     map.get_or_insert_with(HashMap::new)
-        .insert(root.to_path_buf(), unread(s));
+        .insert(root.to_path_buf(), checked);
 }
 
 fn recall_unread(root: &Path) -> [bool; 4] {
-    let map = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let map = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
-        .and_then(|m| m.get(root).copied())
-        .unwrap_or_default()
+        .and_then(|m| m.get(root))
+        .map_or_else(Default::default, |c| c.unread)
+}
+
+/// True when every file of `ran` is still a plain file, of the size and time the check of
+/// `root` saw. A file the check did not see, or a folder no check of this session saw, is not
+/// as checked: what moves must be what the check showed.
+fn as_checked(root: &Path, ran: &HashSet<PathBuf>) -> bool {
+    let map = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let stamps = map.as_ref().and_then(|m| m.get(root)).map(|c| &c.stamps);
+    ran.iter()
+        .all(|f| match (stamp(f), stamps.and_then(|s| s.get(f))) {
+            (Some(now), Some(then)) => now == *then,
+            _ => false,
+        })
 }
 
 /// `pick` without the personal data the source run `s` did not save from `from` (the old
@@ -218,9 +266,11 @@ pub fn transfer_now(
     safety: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
-    // A backup or a password change since the check moves or seals what it named: what moves
-    // would no longer be what the check showed.
-    if ran.iter().any(|f| f.symlink_metadata().is_err()) {
+    // A backup or a password change since the check moves or seals what it named, and a file
+    // changed on this computer is not what it showed: what moves would no longer be that.
+    // The restore writes its report into the backup, which no other run may change meanwhile.
+    let _only_run = crate::disk::lock_backup(super::backup_root(folder))?;
+    if !as_checked(folder, ran) {
         return Err(CHANGED.into());
     }
     let (mut said, mut missed) = (String::new(), 0);
@@ -235,6 +285,11 @@ pub fn transfer_now(
             ));
         }
         (said, missed) = safety_said(&s);
+        // The safety backup can take a long time, and it may share this folder (two phones of
+        // one model with the same generic serial): look again before anything moves.
+        if !as_checked(folder, ran) {
+            return Err(format!("{said}{CHANGED}"));
+        }
     }
     // As the check said: what the old phone did not show this time does not move.
     for (k, off) in recall_unread(folder).into_iter().enumerate() {
@@ -268,6 +323,39 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn a_checked_file_that_became_a_folder_is_no_longer_as_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jpg");
+        std::fs::write(&file, "a").unwrap();
+        let ran = HashSet::from([file.clone()]);
+        remember_check(dir.path(), &summary(&[], &[], &[]), &ran);
+        let before = as_checked(dir.path(), &ran);
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        assert!(before);
+        assert!(!as_checked(dir.path(), &ran));
+    }
+
+    #[test]
+    fn a_file_the_check_did_not_see_is_not_as_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.jpg");
+        let ran = HashSet::from([file.clone()]);
+        // The check could not see the file, then it was put there.
+        remember_check(dir.path(), &summary(&[], &[], &[]), &ran);
+        std::fs::write(&file, "a").unwrap();
+        // And a folder never checked at all.
+        let other = tempfile::tempdir().unwrap();
+        let unchecked = other.path().join("b.jpg");
+        std::fs::write(&unchecked, "b").unwrap();
+
+        assert!(!as_checked(dir.path(), &ran));
+        assert!(!as_checked(other.path(), &HashSet::from([unchecked])));
     }
 
     #[test]

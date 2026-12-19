@@ -38,6 +38,19 @@ fn uses_phone(job: Job) -> bool {
 }
 
 impl App {
+    /// Pause, or Resume: the job waits between batches while paused.
+    pub(crate) fn pause_or_resume(&mut self) {
+        match self.paused_at.take() {
+            // Time paused does not count towards the time left, but a clock that started during
+            // the pause starts no later than now.
+            Some(at) => {
+                self.progress_from = (self.progress_from + at.elapsed()).min(Instant::now());
+            }
+            None => self.paused_at = Some(Instant::now()),
+        }
+        self.cancel.pause(self.paused_at.is_some());
+    }
+
     /// A backup, a restore or another job of the command bar, or a Tools job, is running. Only
     /// one runs at a time: two could change the same backup or phone at once.
     pub(crate) fn running(&self) -> bool {
@@ -65,7 +78,8 @@ impl App {
                 .collect();
             let prune = |s: &mut backup::Summary| {
                 if may_prune(s)
-                    && let Err(e) = library::prune(&s.root, keep, months)
+                    && let Err(e) = disk::lock_backup(&s.root)
+                        .and_then(|_only_run| library::prune(&s.root, keep, months))
                 {
                     s.notes
                         .push(format!("Older versions could not all be removed: {e}"));
@@ -99,7 +113,7 @@ impl App {
                         Err(e) => failed.push(e),
                     }
                     // Stop ends the whole backup, not just this phone's.
-                    if job::STOP.load(Ordering::Relaxed) {
+                    if job::stopped() {
                         break;
                     }
                 }
@@ -117,6 +131,10 @@ impl App {
         self.forget_transfer_check();
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
+            let _only_run = match disk::lock_backup(&folder) {
+                Ok(lock) => lock,
+                Err(e) => return End::Msg(Msg::Tidied(Err(e))),
+            };
             End::Msg(Msg::Tidied(if remove {
                 password::unprotect(&folder, report)
             } else {
@@ -133,15 +151,17 @@ impl App {
         }
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
-        self.phone_job.store(uses_phone(job), Ordering::Relaxed);
-        job::STOP.store(false, Ordering::Relaxed);
-        job::PAUSE.store(false, Ordering::Relaxed);
+        self.lookout.set_busy(uses_phone(job));
+        self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
         self.status = "Starting…".into();
         self.now.clear();
         self.fraction = None;
+        self.progress_from = Instant::now();
+        self.timed = false;
+        self.counted = (0, 0);
         self.tiles = None;
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
@@ -158,17 +178,24 @@ impl App {
         work: impl FnOnce(&dyn Fn(Msg)) -> End + Send + 'static,
     ) {
         let (tx, ctx, id) = (self.tx.clone(), self.ctx.clone(), self.job_id);
+        let cancel = self.cancel.clone();
         thread::spawn(move || {
+            let _job = cancel.enter();
             job::keep_awake(true);
-            let report = |m: Msg| {
+            let paced = std::sync::Mutex::new(Paced::default());
+            let send = |m: Msg| {
                 let _ = tx.send(Event::Msg(id, m));
                 ctx.request_repaint();
             };
+            let report = |m: Msg| {
+                let out = paced.lock().map(|mut p| p.pass(m, Instant::now()));
+                out.into_iter().flatten().for_each(send);
+            };
             let end = caught(|| work(&report)).unwrap_or_else(fail);
+            if let Some(held) = paced.lock().ok().and_then(|mut p| p.held.take()) {
+                send(held);
+            }
             job::keep_awake(false);
-            // A stop or pause left on would cut short the size checks that run between jobs.
-            job::STOP.store(false, Ordering::Relaxed);
-            job::PAUSE.store(false, Ordering::Relaxed);
             let _ = tx.send(Event::End(id, end));
             ctx.request_repaint();
         });
@@ -234,7 +261,8 @@ impl App {
     }
 
     /// What the check of `plan`, or its restore that stopped, said about storages whose free
-    /// space the phone did not say, or None.
+    /// space the phone did not say, and about lists of the backup changed since they were
+    /// signed, or None. The user is asked before a restore goes on despite either.
     fn space_unknown(&self, plan: &Plan) -> Option<Vec<String>> {
         let checked = match self.preview_for(Some(plan)) {
             Some(Ok(said)) => said.as_str(),
@@ -244,7 +272,9 @@ impl App {
             Some(Err(e)) => e.as_str(),
             _ => "",
         };
-        let said = space_unknown_lines(&format!("{checked}\n{stopped}"));
+        let both = format!("{checked}\n{stopped}");
+        let mut said = restore::changed_list_lines(&both);
+        said.extend(space_unknown_lines(&both));
         (!said.is_empty()).then_some(said)
     }
 
@@ -272,6 +302,11 @@ impl App {
                 check_before_restore,
                 check_after_restore,
                 ..Pick::default()
+            };
+            // The backup folder itself, also when the `files` folder inside it was chosen.
+            let _only_run = match disk::lock_backup(restore::backup_root(&folder)) {
+                Ok(lock) => lock,
+                Err(e) => return End::Msg(Msg::Restored(Err(e))),
             };
             let device = phone::AdbDevice::new(serial);
             let _awake = phone::stay_awake(&device, &phone::awake_marks());
@@ -342,7 +377,7 @@ impl App {
         self.export_msg = None;
         let out = folder.join(export::EXPORTS);
         let failed = out.clone();
-        let fail = |e| End::Msg(Msg::Exported(failed, Err(e)));
+        let fail = |e: String| End::Msg(Msg::Exported(failed, Err(e.into())));
         self.spawn_job(fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {
@@ -509,14 +544,20 @@ impl App {
                 move || restore::airplane_left_on(&phone::AdbDevice::new(serial), &marks),
                 move |app, r| {
                     if let Ok(Some(true)) = r {
-                        app.show_ask(Ask::Note(
-                            "Airplane mode is off again".into(),
-                            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
-                        ));
+                        app.airplane_turned_off(&model);
                     }
                 },
             );
         }
+    }
+
+    /// Says airplane mode was turned off on the phone `model`. It comes from a worker, so it
+    /// waits behind a dialog open then: a password or a name being typed is not lost.
+    fn airplane_turned_off(&mut self, model: &str) {
+        self.offer_ask(Ask::Note(
+            "Airplane mode is off again".into(),
+            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
+        ));
     }
 
     /// Puts back "stay awake while charging" on a connected phone that a job left changed (see
@@ -527,14 +568,17 @@ impl App {
             return;
         }
         let marks = phone::awake_marks();
+        if !phone::awake_marked(&marks) {
+            return;
+        }
+        // A mark is named after the phone's own serial number, which only the phone can say, so
+        // each phone is asked: one that was on Wi-Fi then may be on USB now.
         let left: Vec<String> = self
             .phones
             .iter()
             .flatten()
             .filter_map(|p| match p {
-                Phone::Adb { serial, .. } if phone::awake_marked(&marks, serial) => {
-                    Some(serial.clone())
-                }
+                Phone::Adb { serial, .. } => Some(serial.clone()),
                 _ => None,
             })
             .collect();
@@ -562,8 +606,13 @@ impl App {
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
             let r = match into {
-                Some(into) => library::merge_backups(&from, &into, report),
-                None => library::delete_backup(&from),
+                Some(into) => disk::lock_backup(&from).and_then(|_from| {
+                    let _into = disk::lock_backup(&into)?;
+                    library::merge_backups(&from, &into, report)
+                }),
+                None => {
+                    disk::lock_backup(&from).and_then(|_only_run| library::delete_backup(&from))
+                }
             };
             End::Msg(Msg::Tidied(r))
         });
@@ -602,9 +651,146 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// The shortest time between two counts of files passed on to the window.
+const PROGRESS_GAP: Duration = Duration::from_millis(100);
+
+/// Passes on at most one count of files every `PROGRESS_GAP`: a backup of small files can count
+/// thousands a second, and each count would wake the window. The newest count held back goes
+/// out before the next other message, so the window never sees them out of order.
+#[derive(Default)]
+struct Paced {
+    sent: Option<Instant>,
+    held: Option<Msg>,
+}
+
+impl Paced {
+    /// The messages to send now for `m`, which came at `now`.
+    fn pass(&mut self, m: Msg, now: Instant) -> Vec<Msg> {
+        let (Msg::Progress { done, total, .. } | Msg::Checking { done, total, .. }) = &m else {
+            return self.held.take().into_iter().chain([m]).collect();
+        };
+        // A count with no total yet (0) is never the last.
+        let last = *total > 0 && done >= total;
+        if !last && self.sent.is_some_and(|t| now < t + PROGRESS_GAP) {
+            self.held = Some(m);
+            return Vec::new();
+        }
+        self.sent = Some(now);
+        self.held = None;
+        vec![m]
+    }
+}
+
+/// One look for phones, by `look`, each time something may have changed: what it found when
+/// that differs from `last`.
+/// While `busy` a job uses the phone, and may change what the list shows, such as the battery,
+/// so nothing is looked at and the next look is sent whatever it finds. A look that fails inside
+/// counts the same, so a bad answer from one phone never ends the looking.
+pub(crate) fn new_look<T: PartialEq + Clone>(
+    busy: bool,
+    last: &mut Option<T>,
+    look: impl FnOnce() -> T,
+) -> Option<T> {
+    let seen = if busy { None } else { caught(look).ok() };
+    match seen {
+        Some(seen) if last.as_ref() != Some(&seen) => {
+            *last = Some(seen.clone());
+            Some(seen)
+        }
+        Some(_) => None,
+        None => {
+            *last = None;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file counts among `out`.
+    fn counts(out: &[Msg]) -> Vec<usize> {
+        out.iter()
+            .map(|m| match m {
+                Msg::Progress { done, .. } => *done,
+                _ => 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn counts_of_files_checked_are_paced_like_counts_copied() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let checked = |done| Msg::Checking {
+            done,
+            total: 100,
+            now: String::new(),
+        };
+
+        assert_eq!(paced.pass(checked(1), at(0)).len(), 1);
+        assert!(paced.pass(checked(2), at(30)).is_empty());
+        assert_eq!(paced.pass(checked(100), at(40)).len(), 1);
+    }
+
+    #[test]
+    fn counts_of_files_reach_the_window_a_few_times_a_second() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let count = |done| Msg::Progress {
+            done,
+            total: 100,
+            now: String::new(),
+        };
+
+        assert_eq!(counts(&paced.pass(count(1), at(0))), [1]);
+        assert!(counts(&paced.pass(count(2), at(30))).is_empty());
+        assert!(counts(&paced.pass(count(3), at(60))).is_empty());
+        assert_eq!(counts(&paced.pass(count(4), at(110))), [4]);
+        assert!(counts(&paced.pass(count(5), at(120))).is_empty());
+        // A status line comes after the count held back, never before it.
+        let out = paced.pass(Msg::Status("Checking…".into()), at(130));
+        assert_eq!(counts(&out), [5, 0]);
+        assert!(counts(&paced.pass(count(99), at(140))).is_empty());
+        // The last count always goes, at once.
+        assert_eq!(counts(&paced.pass(count(100), at(150))), [100]);
+        assert!(paced.held.is_none());
+    }
+
+    #[test]
+    fn counts_with_no_total_yet_are_paced_too() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let folder = |done| Msg::Progress {
+            done,
+            total: 0,
+            now: String::new(),
+        };
+
+        assert_eq!(counts(&paced.pass(folder(1), at(0))), [1]);
+        assert!(counts(&paced.pass(folder(2), at(30))).is_empty());
+        assert!(counts(&paced.pass(folder(3), at(60))).is_empty());
+        assert_eq!(counts(&paced.pass(folder(4), at(110))), [4]);
+    }
+
+    #[test]
+    fn looking_for_phones_goes_on_after_a_look_fails() {
+        let mut last = None;
+
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+        assert_eq!(new_look(false, &mut last, || 1), None);
+        assert_eq!(
+            new_look(false, &mut last, || -> u8 { panic!("bad answer") }),
+            None
+        );
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+        assert_eq!(new_look(true, &mut last, || 2), None);
+        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+    }
 
     fn summary(name: &str) -> Summary {
         Summary {
@@ -680,6 +866,17 @@ mod tests {
         )
     }
 
+    #[test]
+    fn airplane_mode_turned_off_waits_behind_the_dialog_open_then() {
+        let mut app = app();
+        app.ask = Some(Ask::Rename("Pixel_1".into(), "Holiday".into(), None));
+
+        app.airplane_turned_off("Pixel 9");
+
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, typed, _)) if typed == "Holiday"));
+        assert!(matches!(&app.asks_waiting[..], [Ask::Note(..)]));
+    }
+
     const UNKNOWN: &str = "Files: will copy 3 files (15 B) to the phone. The phone did not say how much space is free on the SD card, where the restore needs 5.2 GB. You will be asked before anything is copied.";
 
     #[test]
@@ -703,6 +900,24 @@ mod tests {
         app.restore(plan, false);
 
         assert!(matches!(app.ask, Some(Ask::SpaceUnknown(_, _, false))));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn restore_again_asks_first_when_the_last_one_stopped_for_a_changed_checksum_file() {
+        let mut app = app();
+        let plan: Plan = ("serial".into(), "b".into(), true, false, None, [false; 4]);
+        app.restore_msg = Some(Err(format!(
+            "{}\nNothing was copied.",
+            crate::backup::SUMS_CHANGED
+        )));
+
+        app.restore(plan, false);
+
+        let Some(Ask::SpaceUnknown(_, said, false)) = &app.ask else {
+            panic!("{:?}", app.ask.is_some());
+        };
+        assert_eq!(said, &[crate::backup::SUMS_CHANGED.to_string()]);
         assert!(!app.running());
     }
 

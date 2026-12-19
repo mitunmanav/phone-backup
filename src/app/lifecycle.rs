@@ -10,25 +10,36 @@ pub(crate) fn close_needs_asking(busy: bool, tool_busy: Option<&str>) -> bool {
     busy || tool_busy.is_some()
 }
 
-/// Closing must also ask while a new recovery key is on screen and not yet ticked as kept, or
-/// while a password is being set or checked: the key is shown only once.
-pub(crate) fn key_at_risk(ask: Option<&Ask>, ask_busy: bool) -> bool {
-    ask_busy || matches!(ask, Some(Ask::Recovery(_, _, false)))
+/// Closing must also ask while a new recovery key is on screen or waiting its turn to be shown
+/// and not yet ticked as kept, or while a password is being set or checked: the key is shown
+/// only once.
+pub(crate) fn key_at_risk(ask: Option<&Ask>, waiting: &[Ask], ask_busy: bool) -> bool {
+    let unkept = |a: &Ask| matches!(a, Ask::Recovery(_, _, false));
+    ask_busy || ask.is_some_and(unkept) || waiting.iter().any(unkept)
 }
 
-/// What the "Still stopping" dialog says. `messages_app` is true while a restore may have made
-/// the helper the phone's messages app: closing now leaves it so.
-pub(crate) fn still_stopping_words(messages_app: bool) -> String {
+/// The title and words of the dialog shown when a job asked to end has not, after a while.
+/// `stoppable` is false for a job that cannot stop part way and was left to finish: a tool that
+/// cannot stop, or a delete. `messages_app` is true while a restore may have made the helper the
+/// phone's messages app: closing now leaves it so.
+pub(crate) fn still_stopping_words(stoppable: bool, messages_app: bool) -> (&'static str, String) {
+    if !stoppable {
+        return (
+            "Still working",
+            "It has not finished yet. It cannot stop part way, so closing now may leave it half done."
+                .into(),
+        );
+    }
     let mut words = "The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.".to_string();
     if messages_app {
         words += " Phone Backup Helper is still the messages app on the phone: choose your messages app again in Settings, under Default apps.";
     }
-    words
+    ("Still stopping", words)
 }
 
-/// Tools that look at `tools::STOP` and so can stop early; the others always run to the end.
+/// Tools that look at their Stop button and so can stop early; the others always run to the end.
 pub(crate) fn tool_can_stop(tool: &str) -> bool {
-    matches!(tool, "dupes" | "heic" | "zip")
+    matches!(tool, "dupes" | "heic" | "phone" | "zip")
 }
 
 /// The name that lets only one Phone Backup window run at a time.
@@ -137,20 +148,35 @@ pub(crate) fn say_already_open() {
 
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
 /// crashed or was killed never deleted its own. This run's folder (`pid`) is kept, and so is
-/// that of a run still going: one window runs per user session, but a second session of the
-/// same user shares this temp folder, and a window runs anyway when the system cannot say
-/// whether another is open.
+/// that of a run still going, unless nothing was added to it for [`OPEN_COPIES_KEPT`]: one
+/// window runs per user session, but a second session of the same user shares this temp
+/// folder, and a window runs anyway when the system cannot say whether another is open.
 pub(crate) fn remove_old_open_copies(temp: &Path, pid: u32) {
+    remove_open_copies_older_than(temp, pid, OPEN_COPIES_KEPT);
+}
+
+/// How long the folder of a run that still seems to go keeps its plain copies with nothing
+/// added. After a crash Windows may give the run's number to another program, which would
+/// otherwise keep them for as long as it runs.
+const OPEN_COPIES_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn remove_open_copies_older_than(temp: &Path, pid: u32, kept: Duration) {
     let Ok(entries) = fs::read_dir(temp) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
+        let untouched = || {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= kept))
+        };
         let other_run = name
             .to_str()
             .and_then(|n| n.strip_prefix("phone-backup-open-"))
             .and_then(|n| n.parse::<u32>().ok())
-            .is_some_and(|n| n != pid && !disk::process_alive(n));
+            .is_some_and(|n| n != pid && (!disk::process_alive(n) || untouched()));
         // Never a link: only a real folder of this app's is removed.
         if other_run && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
@@ -163,9 +189,9 @@ impl App {
     /// the window closes once the job has ended.
     pub(crate) fn closing_window(&mut self, ctx: &egui::Context) {
         let running = self.running();
-        let key = key_at_risk(self.ask.as_ref(), self.ask_busy);
+        let key = key_at_risk(self.ask.as_ref(), &self.asks_waiting, self.ask_busy);
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_close {
-            if key {
+            if key && !self.key_close_ok {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_key_close = true;
             } else if close_needs_asking(self.busy.load(Ordering::Relaxed), self.tool_busy) {
@@ -181,11 +207,24 @@ impl App {
             self.confirm_key_close = false;
         }
         if self.closing && !running {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if key && !self.key_close_ok {
+                // The job ended with a recovery key on screen: ask once, as for a close, and
+                // keep the window open if the answer is to keep it.
+                self.closing = false;
+                self.confirm_key_close = true;
+            } else {
+                // The key was already asked about: the close it sends is not asked again.
+                self.force_close = self.key_close_ok;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         // The job ended while this was being asked: nothing is left to stop.
         if self.confirm_close && !running {
             self.confirm_close = false;
+        }
+        // The close was given up: a later one asks about the key again.
+        if !self.closing && !self.confirm_close && !self.force_close {
+            self.key_close_ok = false;
         }
         if self.confirm_close {
             self.close_question(ctx);
@@ -203,6 +242,8 @@ impl App {
         }
         let body = if self.ask_busy {
             "The password is still being set or checked. Closing now may lose its new recovery key before you see it."
+        } else if !matches!(self.ask, Some(Ask::Recovery(_, _, false))) {
+            "A new recovery key is waiting to be shown. It is shown only once: without it, a forgotten password locks you out of this backup for good."
         } else {
             "Your recovery key is still on screen. It is shown only once: without it, a forgotten password locks you out of this backup for good."
         };
@@ -221,6 +262,7 @@ impl App {
             if !yes {
                 return;
             }
+            self.key_close_ok = true;
             if self.running() {
                 if !self.closing {
                     self.confirm_close = true;
@@ -259,11 +301,11 @@ impl App {
             ui.add(egui::Label::new(body).wrap());
         }) {
             if yes {
-                job::STOP.store(true, Ordering::Relaxed);
+                self.cancel.stop();
                 // Stop also drops a backup that was waiting for this one to end.
                 self.again = false;
                 if tool.is_some() {
-                    tools::STOP.store(true, Ordering::Relaxed);
+                    self.tool_cancel.stop();
                 }
                 self.closing = !self.stop_only;
                 self.closing_since = self.closing.then(Instant::now);
@@ -274,7 +316,13 @@ impl App {
 
     /// The close question for a job of the command bar: title, what is kept, and the buttons.
     fn job_close_words(&self) -> (&'static str, &'static str, &'static str, &'static str) {
-        let transfer = self.tab == Tab::Transfer && self.job == Job::Restore;
+        // In Help, Settings or its pages, the words are those of the page the job runs on.
+        let page = if side_page(self.tab) {
+            self.job_page
+        } else {
+            self.tab
+        };
+        let transfer = page == Tab::Transfer && self.job == Job::Restore;
         let stop = "Stop and close";
         match self.job {
             _ if transfer => (
@@ -336,21 +384,17 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
         }
-        let answer = confirm(
-            ctx,
-            "Still stopping",
-            "Close anyway",
-            "Keep waiting",
-            true,
-            |ui| {
-                ui.add(
-                    egui::Label::new(still_stopping_words(
-                        phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
-                    ))
-                    .wrap(),
-                );
-            },
+        let stoppable = match self.tool_busy {
+            Some(tool) if !self.busy.load(Ordering::Relaxed) => tool_can_stop(tool),
+            _ => self.job != Job::Delete,
+        };
+        let (title, words) = still_stopping_words(
+            stoppable,
+            phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
         );
+        let answer = confirm(ctx, title, "Close anyway", "Keep waiting", true, |ui| {
+            ui.add(egui::Label::new(words).wrap());
+        });
         match answer {
             Some(true) => {
                 self.force_close = true;
@@ -393,9 +437,41 @@ mod tests {
     }
 
     #[test]
+    fn a_job_left_to_finish_is_not_said_to_be_stopping() {
+        let (title, words) = still_stopping_words(false, false);
+
+        assert_eq!(title, "Still working");
+        assert!(words.contains("cannot stop part way"), "{words}");
+        assert_eq!(still_stopping_words(true, false).0, "Still stopping");
+    }
+
+    #[test]
+    fn a_recovery_key_shown_as_the_job_ends_is_asked_about_once_and_can_stay() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // Close was chosen while the job ran; it ended by showing a new recovery key.
+        app.closing = true;
+        app.ask = Some(Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        ));
+
+        app.closing_window(&ctx);
+        assert!(app.confirm_key_close && !app.closing);
+        // Keep open: the question does not come back.
+        app.confirm_key_close = false;
+        app.closing_window(&ctx);
+        assert!(!app.confirm_key_close && !app.closing);
+    }
+
+    #[test]
     fn closing_anyway_during_a_messages_restore_says_to_switch_back() {
-        let during = still_stopping_words(true);
-        let other = still_stopping_words(false);
+        let (_, during) = still_stopping_words(true, true);
+        let (_, other) = still_stopping_words(true, false);
 
         assert!(
             during.contains("choose your messages app again in Settings, under Default apps"),
@@ -421,16 +497,115 @@ mod tests {
             )
         };
 
-        assert!(key_at_risk(Some(&key(false)), false));
+        assert!(key_at_risk(Some(&key(false)), &[], false));
         // Ticked as kept: the user has it.
-        assert!(!key_at_risk(Some(&key(true)), false));
+        assert!(!key_at_risk(Some(&key(true)), &[], false));
         // A password being set may end in a key.
-        assert!(key_at_risk(None, true));
-        assert!(!key_at_risk(None, false));
+        assert!(key_at_risk(None, &[], true));
+        assert!(!key_at_risk(None, &[], false));
         assert!(!key_at_risk(
             Some(&Ask::Note("a".into(), "b".into())),
+            &[],
             false
         ));
+    }
+
+    #[test]
+    fn closing_asks_while_a_recovery_key_waits_behind_another_question() {
+        let key = Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        );
+        let note = Ask::Note("a".into(), "b".into());
+
+        assert!(key_at_risk(Some(&note), &[key], false));
+        assert!(!key_at_risk(
+            Some(&note),
+            &[Ask::Note("c".into(), "d".into())],
+            false
+        ));
+    }
+
+    #[test]
+    fn closing_anyway_with_a_key_during_a_job_asks_about_the_key_once() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.ask = Some(Ask::Recovery(
+            PathBuf::from("C:/backup"),
+            String::from("ABCD").into(),
+            false,
+        ));
+        // "Close anyway" was chosen for the key, then "Stop and close" for the job, which has
+        // now ended.
+        app.key_close_ok = true;
+        app.closing = true;
+
+        app.closing_window(&ctx);
+
+        assert!(!app.confirm_key_close);
+        assert!(app.force_close);
+    }
+
+    #[test]
+    fn keeping_the_job_going_asks_about_the_key_again_next_time() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // "Close anyway" for the key, then "Keep going" for the job.
+        app.key_close_ok = true;
+
+        app.closing_window(&ctx);
+
+        assert!(!app.key_close_ok);
+    }
+
+    #[test]
+    fn closing_from_settings_during_a_transfer_asks_to_stop_the_transfer() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job = Job::Restore;
+        app.tab = Tab::Transfer;
+        app.busy.store(true, Ordering::Relaxed);
+
+        app.go(Tab::Settings);
+
+        assert_eq!(app.job_close_words().0, "Stop the transfer?");
+        // Privacy and License open from Settings during a job too.
+        app.go(Tab::Privacy);
+        assert_eq!(app.job_close_words().0, "Stop the transfer?");
+        app.tab = Tab::Restore;
+        assert_eq!(app.job_close_words().0, "Stop restoring?");
+    }
+
+    #[test]
+    fn a_new_key_that_arrives_after_closing_anyway_is_asked_about_again() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // "Close anyway" was chosen while a password was being set, then "Stop and close" for
+        // the job. A second backup's key arrives before the job ends.
+        app.key_close_ok = true;
+        app.closing = true;
+        app.offer_ask(Ask::Recovery(
+            PathBuf::from("C:/other"),
+            String::from("EFGH").into(),
+            false,
+        ));
+
+        app.closing_window(&ctx);
+
+        assert!(app.confirm_key_close);
+        assert!(!app.force_close);
     }
 
     /// A process that runs until its input is closed.
@@ -482,6 +657,21 @@ mod tests {
         drop(running.stdin.take());
         running.wait().unwrap();
         assert!(kept);
+    }
+
+    /// Windows may give an ended run's number to another program, which then looks like it.
+    #[test]
+    fn opened_copies_untouched_for_too_long_are_removed_even_if_their_number_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut running = waiting_process();
+        let theirs = opened_by(temp.path(), running.id());
+
+        remove_open_copies_older_than(temp.path(), std::process::id(), Duration::ZERO);
+
+        let kept = theirs.exists();
+        drop(running.stdin.take());
+        running.wait().unwrap();
+        assert!(!kept);
     }
 
     #[test]

@@ -6,17 +6,20 @@ mod dupes;
 mod free;
 mod heic;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use contacts::fuzz_vcards;
 pub use contacts::{MERGED, merge_contacts, unmerge_contacts};
 pub use dupes::{delete_copies, duplicates};
-pub use free::{NO_CHECKSUMS, chosen_on_phone, delete_from_phone, match_on_phone};
+pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, match_on_phone};
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use heic::fuzz_heic;
 pub use heic::heic_to_jpg;
 
+use crate::job::JobError;
 use crate::library;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-
-/// Set by the Tools page's Stop button.
-pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// Groups of identical files, each sorted by path, biggest waste first.
 pub type Groups = Vec<Vec<(PathBuf, u64)>>;
@@ -31,13 +34,13 @@ pub type OnPhone = (String, u64, String, PathBuf);
 pub enum Done {
     /// A line saying how far it is.
     Status(String),
-    Dupes(Result<Dupes, String>),
+    Dupes(Result<Dupes, JobError>),
     /// The phone checked, the backup it was checked against, its files whose backup copy
     /// matches, and how many chosen files did not.
-    Matched(String, PathBuf, Result<(Vec<OnPhone>, usize), String>),
-    Text(Result<String, String>),
+    Matched(String, PathBuf, Result<(Vec<OnPhone>, usize), JobError>),
+    Text(Result<String, JobError>),
     /// A backup read for the Read page.
-    Book(Result<crate::export::Book, String>),
+    Book(Result<crate::export::Book, JobError>),
     /// An archive unpacked into a new backup.
     Opened(Result<library::Opened, String>),
 }

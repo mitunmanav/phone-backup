@@ -31,7 +31,7 @@ impl App {
             Event::End(job, _) if job != self.job_id => {}
             Event::End(_, end) => {
                 self.busy.store(false, Ordering::Relaxed);
-                self.phone_job.store(false, Ordering::Relaxed);
+                self.lookout.set_busy(false);
                 // Whatever the job wrote, the folder sizes shown may have changed.
                 self.sizes_changed();
                 match end {
@@ -51,7 +51,7 @@ impl App {
         // the latest is shown, never a version that is gone.
         if let Some((folder, name)) = self.version.clone()
             && done.iter().any(|s| s.root == folder)
-            && !library::runs(&folder).iter().any(|r| r.name == name)
+            && !library::keeps_run(&folder, &name)
         {
             self.use_version(folder, None);
         }
@@ -82,12 +82,32 @@ impl App {
                 self.fraction = None;
             }
             Msg::Tiles(done, total) => self.tiles = Some((done, total)),
+            // Not a copy: no time left shows, and the copy's clock starts with its own first count.
+            Msg::Checking { done, total, now } => {
+                self.timed = false;
+                self.now = now;
+                self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
+                self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
+            }
             Msg::Progress { done, total, now } => {
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
                 self.status = line;
-                if fraction.is_some() && self.fraction.is_none() {
+                // A count that starts over, as the next phone or the next phase of a transfer
+                // does, starts the time left over too. Bytes all copied belong to the phase
+                // before; a next phone's own bytes, none copied yet, came just before its count.
+                let (was_done, was_total) = std::mem::replace(&mut self.counted, (done, total));
+                if fraction.is_some() && (total != was_total || done < was_done) {
+                    self.timed = false;
+                    if self.tiles.is_some_and(|(d, t)| d == t) {
+                        self.tiles = None;
+                    }
+                }
+                // The clock starts at the phase's first counted progress, once: a status line
+                // between two counts must not start the time left over.
+                if fraction.is_some() && !self.timed {
                     self.progress_from = Instant::now();
+                    self.timed = true;
                 }
                 self.fraction = fraction;
             }
@@ -99,6 +119,7 @@ impl App {
                 self.adb_working = false;
                 self.adb_ok = phone::adb_installed();
                 self.adb_err = r.err();
+                self.lookout.look_again();
             }
             Msg::Update(r) => {
                 self.update_working = false;
@@ -170,10 +191,10 @@ impl App {
                 self.finished(r.is_ok());
                 // The backup was locked after the export started: its password is asked for.
                 match (&r, folder.parent()) {
-                    (Err(e), Some(backup)) if e == job::LOCKED => {
+                    (Err(job::JobError::Locked), Some(backup)) => {
                         self.offer_ask(Ask::unlock(backup.to_path_buf(), None));
                     }
-                    _ => self.export_msg = Some((folder, r)),
+                    _ => self.export_msg = Some((folder, r.map_err(String::from))),
                 }
             }
             Msg::Done(r) => match r {
@@ -234,6 +255,7 @@ impl App {
     /// Shows a dialog that comes from a worker. An open dialog is never replaced: a recovery
     /// key on screen would be lost for good. The new one waits until that one closes.
     pub(crate) fn offer_ask(&mut self, ask: Ask) {
+        self.new_key_asks_again(&ask);
         if self.ask.is_none() {
             self.ask = Some(ask);
         } else {
@@ -245,10 +267,19 @@ impl App {
     /// is never replaced, even by a click in the frame it arrived: the new dialog waits until
     /// the key dialog closes.
     pub(crate) fn show_ask(&mut self, ask: Ask) {
+        self.new_key_asks_again(&ask);
         if matches!(self.ask, Some(Ask::Recovery(..))) {
             self.asks_waiting.push(ask);
         } else {
             self.ask = Some(ask);
+        }
+    }
+
+    /// "Close anyway" was about the keys on screen then: a new key that comes later is asked
+    /// about again before the window closes.
+    fn new_key_asks_again(&mut self, ask: &Ask) {
+        if matches!(ask, Ask::Recovery(_, _, false)) {
+            self.key_close_ok = false;
         }
     }
 
@@ -258,6 +289,7 @@ impl App {
             self.tool_busy
         } else {
             self.sizes_changed();
+            self.lookout.set_busy(false);
             self.tool_busy.take()
         }
         .unwrap_or("");
@@ -268,12 +300,15 @@ impl App {
             self.offer_ask(Ask::unlock(folder, None));
             return;
         }
+        if let Some(ok) = tool_ended(&done) {
+            self.finished(ok);
+        }
         match done {
             tools::Done::Status(s) => self.tool_status = s,
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
             | tools::Done::Matched(_, _, Err(e))
-            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e))),
+            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
             tools::Done::Book(Ok(book)) => {
                 let name = self
                     .backups
@@ -295,7 +330,7 @@ impl App {
             tools::Done::Matched(serial, folder, Ok((list, left))) => {
                 self.confirm = Some(Confirm::Phone(serial, folder, list, left));
             }
-            tools::Done::Text(r) => self.tool_msg = Some((which, r)),
+            tools::Done::Text(r) => self.tool_msg = Some((which, r.map_err(String::from))),
             tools::Done::Opened(r) => {
                 let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
                 self.tool_msg = Some((which, said));
@@ -303,7 +338,7 @@ impl App {
                     let dir = self.scanned.clone();
                     self.scan(&dir);
                     if let Some(key) = o.recovery {
-                        self.offer_ask(Ask::Recovery(o.folder, key.into(), false));
+                        self.offer_ask(Ask::Recovery(o.folder, key, false));
                     }
                 }
             }
@@ -311,7 +346,7 @@ impl App {
     }
 
     /// A job ended: the chosen sound, or the problem sound if it did not end well, and a taskbar
-    /// flash if the window is in the background.
+    /// flash if the window is in the background. Tools end the same way.
     pub(crate) fn finished(&self, ok: bool) {
         if self.sound {
             sound::play_sound(if ok {
@@ -335,8 +370,22 @@ fn locked_out(done: &tools::Done) -> bool {
         tools::Done::Text(Err(e))
         | tools::Done::Book(Err(e))
         | tools::Done::Dupes(Err(e))
-        | tools::Done::Matched(_, _, Err(e)) => e == job::LOCKED,
+        | tools::Done::Matched(_, _, Err(e)) => *e == job::JobError::Locked,
         _ => false,
+    }
+}
+
+/// Whether a tool's run ended, and well, for its end sound: None while it goes on, or when
+/// what comes next is a question or a page of its own rather than a result.
+fn tool_ended(done: &tools::Done) -> Option<bool> {
+    match done {
+        tools::Done::Status(_) | tools::Done::Book(Ok(_)) => None,
+        tools::Done::Matched(_, _, Ok((list, _))) if !list.is_empty() => None,
+        tools::Done::Matched(_, _, Ok(_)) => Some(false),
+        tools::Done::Dupes(r) => Some(r.is_ok()),
+        tools::Done::Matched(_, _, Err(_)) | tools::Done::Book(Err(_)) => Some(false),
+        tools::Done::Text(r) => Some(r.is_ok()),
+        tools::Done::Opened(r) => Some(r.is_ok()),
     }
 }
 
@@ -493,10 +542,191 @@ mod tests {
         let out = PathBuf::from("Pixel_1").join(export::EXPORTS);
         app.on_event(Event::End(
             1,
-            End::Msg(Msg::Exported(out, Err(job::LOCKED.into()))),
+            End::Msg(Msg::Exported(out, Err(job::JobError::Locked))),
         ));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.export_msg.is_none());
+    }
+
+    #[test]
+    fn checking_file_contents_shows_its_own_count_and_leaves_the_copy_clock_alone() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Checking {
+                done: 2,
+                total: 10,
+                now: "files/DCIM/a.jpg".into(),
+            },
+        ));
+
+        assert_eq!(app.status, "Checking 2 of 10 files…");
+        assert_eq!(app.now, "files/DCIM/a.jpg");
+        assert_eq!(app.fraction, Some(0.2));
+        assert!(!app.timed);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_status_line_mid_job_does_not_start_the_time_left_over() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let progress = |done| Msg::Progress {
+            done,
+            total: 10,
+            now: String::new(),
+        };
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(1)));
+        app.progress_from -= Duration::from_secs(60);
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Status("Reading the phone's list…".into()),
+        ));
+        app.on_event(Event::Msg(id, progress(2)));
+
+        assert!(app.progress_from.elapsed() >= Duration::from_secs(60));
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_rename_runs_on_a_worker_and_its_dialog_waits_for_it() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        // Not a backup, so the rename is refused: what matters is where it ran.
+        let folder = dir.path().join("Holiday");
+        fs::create_dir(&folder).unwrap();
+
+        app.rename(folder.clone(), "Trip".into());
+
+        // The window's thread went on at once, with the dialog held until the answer.
+        assert!(app.renaming);
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, name, None)) if name == "Trip"));
+        let answer = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(answer);
+        assert!(!app.renaming);
+        assert!(matches!(&app.ask, Some(Ask::Rename(_, _, Some(_)))));
+    }
+
+    #[test]
+    fn undoing_a_contacts_merge_runs_on_a_worker() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+
+        app.unmerge(dir.path().to_path_buf());
+
+        assert_eq!(app.tool_busy, Some("contacts"));
+        let done = app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_tool(done);
+        assert!(app.tool_busy.is_none());
+        assert!(matches!(app.tool_msg, Some(("contacts", _))));
+    }
+
+    #[test]
+    fn a_second_phone_or_phase_starts_the_time_left_over() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        let progress = |done, total| Msg::Progress {
+            done,
+            total,
+            now: String::new(),
+        };
+        // The first phone: an hour for all its files and bytes.
+        let all = [1_000, 0, 0, 0, 0, 0];
+        app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
+        app.on_event(Event::Msg(id, progress(10, 10)));
+        app.progress_from -= Duration::from_secs(3600);
+
+        // The second phone starts from none of its own files.
+        app.on_event(Event::Msg(id, progress(0, 40)));
+        app.on_event(Event::Msg(id, progress(20, 40)));
+
+        assert!(app.progress_from.elapsed() < Duration::from_secs(60));
+        // The first phone's bytes, all copied, no longer stand for the second's.
+        assert_eq!(app.tiles, None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn checking_file_contents_shows_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 5,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+        app.progress_from -= Duration::from_secs(600);
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Checking {
+                done: 1,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_pause_before_the_first_count_never_moves_the_clock_past_now() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.pause_or_resume();
+        app.paused_at = app.paused_at.map(|at| at - Duration::from_secs(600));
+        // The batch under way when Pause was pressed still ends, and starts the clock.
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 1,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+
+        app.pause_or_resume();
+
+        assert!(app.progress_from <= Instant::now());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_step_that_counts_nothing_shows_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        // Every file copied, then contacts, calls and messages, which report no share done.
+        let all = [1_000, 0, 0, 0, 0, 0];
+        app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
+        app.on_event(Event::Msg(
+            id,
+            Msg::Progress {
+                done: 10,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+        app.progress_from -= Duration::from_secs(3600);
+        app.on_event(Event::Msg(
+            id,
+            Msg::Status("Saving contacts, calls, messages and calendar…".into()),
+        ));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]
@@ -504,7 +734,7 @@ mod tests {
         let mut app = app();
         app.chosen = Some("Pixel_1".into());
         app.tool_busy = Some("heic");
-        app.on_tool(tools::Done::Text(Err(job::LOCKED.into())));
+        app.on_tool(tools::Done::Text(Err(job::JobError::Locked)));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.tool_msg.is_none());
     }
@@ -543,6 +773,18 @@ mod tests {
             Some(Ok(1))
         );
         assert_eq!(app.phones_failed, failed);
+    }
+
+    #[test]
+    fn a_tool_that_ends_gives_its_end_sound() {
+        use tools::Done;
+        assert_eq!(tool_ended(&Done::Text(Ok("Saved".into()))), Some(true));
+        assert_eq!(tool_ended(&Done::Text(Err("No".into()))), Some(false));
+        assert_eq!(tool_ended(&Done::Book(Err("No".into()))), Some(false));
+        let nothing_matched = Done::Matched("s".into(), PathBuf::new(), Ok((Vec::new(), 2)));
+        assert_eq!(tool_ended(&nothing_matched), Some(false));
+        // Still going.
+        assert_eq!(tool_ended(&Done::Status("1 of 3".into())), None);
     }
 
     #[test]
@@ -607,6 +849,34 @@ mod tests {
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
 
         assert_eq!(app.version_of(&folder), None);
+    }
+
+    #[test]
+    fn a_version_still_kept_stays_chosen_after_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let name = "2026-01-01_000000";
+        std::fs::create_dir_all(folder.join(library::HISTORY).join(name)).unwrap();
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.version = Some((folder.clone(), name.into()));
+        let done = Summary {
+            name: "One".into(),
+            root: folder.clone(),
+            files: 3,
+            copied: 3,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            problems: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+            report_saved: true,
+        };
+
+        app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.version_of(&folder), Some(name.to_string()));
     }
 
     #[test]

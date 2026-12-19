@@ -1,14 +1,13 @@
 //! Restoring saved apps to a phone.
 
 use super::files::backup_sums;
-use super::scratch::Scratch;
+use super::scratch::{Scratch, needs_copy};
 use crate::backup::{PIECES, rel, sha256};
-use crate::disk::walk;
-use crate::job::{LOCKED, Msg, hold};
-use crate::password::locked;
+use crate::disk::{BackupRel, BackupRoot, walk};
+use crate::job::{JobError, Msg, hold, par_map, stopped};
 use crate::phone::Device;
 use crate::phone::helper::refused_why;
-use crate::store::{is_sealed, plain_path, plain_size, read_text, root_of, stored};
+use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -20,7 +19,7 @@ pub(super) const NO_APPS: &str = "This folder has no saved apps.";
 /// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
 /// Links and junctions are left alone: an installer is only ever taken from the backup itself.
 pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
-    let inner = folder.join("apps");
+    let inner = folder.at(&BackupRel::fixed("apps"));
     let apps = match fs::symlink_metadata(&inner) {
         Ok(m) if m.is_dir() => inner,
         _ => folder.to_path_buf(),
@@ -80,7 +79,7 @@ fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
     };
-    let list = dir.join(PIECES);
+    let list = dir.at(&BackupRel::fixed(PIECES));
     if stored(&list).is_none() {
         let base = apks
             .iter()
@@ -100,19 +99,22 @@ fn whole_set(apks: &[PathBuf]) -> Option<Vec<PathBuf>> {
     (!set.is_empty()).then_some(set)
 }
 
+/// What a restore of apps says when Stop ends it.
+const STOPPED_APPS: &str = "You stopped the restore. Apps installed so far stay on the phone.";
+
 /// The backup folder that holds the apps of `folder`, which may be the backup or its `apps`
 /// folder: where its checksums are.
 fn apps_root(folder: &Path) -> PathBuf {
-    match fs::symlink_metadata(folder.join("apps")) {
+    match fs::symlink_metadata(folder.at(&BackupRel::fixed("apps"))) {
         Ok(m) if m.is_dir() => folder.to_path_buf(),
         _ => folder.parent().unwrap_or(folder).to_path_buf(),
     }
 }
 
 /// True when the installer at `apk` has a checksum in `sums` and still matches it.
-fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<String, String>) -> bool {
-    sums.get(&rel(root, apk))
-        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now == *sum))
+fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<crate::disk::BackupRel, String>) -> bool {
+    sums.get(rel(root, apk).as_str())
+        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now.eq_ignore_ascii_case(sum)))
 }
 
 /// The line for apps left out because an installer does not match its checksum, or None.
@@ -124,6 +126,19 @@ fn damaged_line(names: &[String]) -> Option<String> {
     };
     Some(format!(
         "Left out {n} whose installer is damaged or was not saved whole: {}. Run Verify, then back up the phone again.",
+        names.join(", ")
+    ))
+}
+
+/// The line for apps left out because the backup has no checksum list to check them by, or None.
+fn unchecked_line(names: &[String]) -> Option<String> {
+    let (n, their) = match names.len() {
+        0 => return None,
+        1 => ("1 app".to_string(), "its installer was"),
+        n => (format!("{} apps", count(n)), "their installers were"),
+    };
+    Some(format!(
+        "Left out {n} because this backup has no checksum list, so nothing shows {their} saved whole: {}. Back up the phone again to make the list.",
         names.join(", ")
     ))
 }
@@ -141,9 +156,11 @@ fn missing_piece_line(names: &[String]) -> Option<String> {
     ))
 }
 
-/// Lists every app on the phone, then an end line, so a list cut short shows; a list that
-/// failed says so.
-const PACKAGES: &str = "pm list packages || echo __pb_failed; echo __pb_end=0";
+/// Lists every app of the phone's main user, then an end line, so a list cut short shows; a
+/// list that failed says so. An app only in a work profile is not there for the user. A phone
+/// whose `pm` does not take `--user` lists every app.
+const PACKAGES: &str =
+    "pm list packages --user 0 || pm list packages || echo __pb_failed; echo __pb_end=0";
 
 /// The apps in what [`PACKAGES`] printed, or None when the list failed or did not come whole:
 /// an app missing from a part of the list would look not installed. Every phone lists the
@@ -176,13 +193,14 @@ pub fn restore_apps(
     let mut unfit = Vec::new();
     if let Some(o) = only {
         (packages, unfit) = only_in(packages, o);
+        // None of the picked files is an app: there is nothing to say about apps.
+        if packages.is_empty() && unfit.is_empty() {
+            return Ok((String::new(), 0));
+        }
     }
-    if let Some(sealed) = packages.iter().flat_map(|p| &p.1).find(|a| is_sealed(a))
-        && let Some(root) = root_of(sealed)
-        && locked(&root)
-    {
+    if let Some(root) = first_locked(packages.iter().flat_map(|p| &p.1).map(PathBuf::as_path)) {
         report(Msg::Locked(root));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
     if !device.connected() {
         return Err(DISCONNECTED_APPS.into());
@@ -196,34 +214,72 @@ pub fn restore_apps(
     let total = packages.len() + unfit.len();
     packages.retain(|(pkg, _)| !installed.contains(pkg));
     unfit.retain(|pkg| !installed.contains(pkg));
-    // Only apps still to install are looked at: one already on the phone needs nothing. As for
-    // files, an installer is sent only when it matches its checksum.
+    // Only apps still to install are looked at: one already on the phone needs nothing. An
+    // installer is sent only when it matches its checksum; a backup without a checksum list
+    // installs no app, since nothing shows its installers are whole.
     report(Msg::Status("Checking the saved apps…".into()));
+    if hold() {
+        return Err(STOPPED_APPS.into());
+    }
     let root = apps_root(folder);
     let sums = backup_sums(&root)?;
-    let mut damaged = Vec::new();
-    packages = packages
-        .into_iter()
-        .filter_map(|(pkg, apks)| {
-            let Some(set) = whole_set(&apks) else {
-                unfit.push(pkg);
-                return None;
-            };
-            if let Some(sums) = &sums
-                && !set.iter().all(|a| saved_whole(&root, a, sums))
-            {
-                damaged.push(pkg);
-                return None;
-            }
-            Some((pkg, set))
-        })
+    let (mut damaged, mut unchecked, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    for (pkg, apks) in packages {
+        match whole_set(&apks) {
+            None => unfit.push(pkg),
+            Some(_) if sums.is_none() => unchecked.push(pkg),
+            Some(set) => sets.push((pkg, set)),
+        }
+    }
+    // Every installer is hashed once, a few at a time; Pause waits before each and Stop ends
+    // the check. One that goes through a plain copy (sealed, or a path too long for adb.exe) is
+    // checked as that copy is made, just before its app is installed, so it is read once; a
+    // check alone makes no copies, so it hashes it here.
+    let apks: Vec<&Path> = sets
+        .iter()
+        .flat_map(|(_, set)| set)
+        .map(PathBuf::as_path)
         .collect();
+    let later = |apk: &Path| !check && needs_copy(apk);
+    let whole = match &sums {
+        Some(sums) => par_map(
+            &apks,
+            |apk| !hold() && (later(apk) || saved_whole(&root, apk, sums)),
+            &mut |done| {
+                report(Msg::Progress {
+                    done,
+                    total: apks.len(),
+                    now: String::new(),
+                })
+            },
+        ),
+        None => Vec::new(),
+    };
+    if stopped() {
+        return Err(STOPPED_APPS.into());
+    }
+    let mut whole = whole.into_iter();
+    packages = Vec::new();
+    for (pkg, set) in sets {
+        // Each app takes as many answers as it has installers; the next app's follow.
+        let answers: Vec<bool> = whole.by_ref().take(set.len()).collect();
+        match answers.len() == set.len() && answers.iter().all(|&w| w) {
+            true => packages.push((pkg, set)),
+            false => damaged.push(pkg),
+        }
+    }
     unfit.sort();
-    let unfit_said: Vec<String> = [missing_piece_line(&unfit), damaged_line(&damaged)]
+    let left_out_said = |damaged: &[String]| -> Vec<String> {
+        [
+            missing_piece_line(&unfit),
+            damaged_line(damaged),
+            unchecked_line(&unchecked),
+        ]
         .into_iter()
         .flatten()
-        .collect();
-    let left_out = unfit.len() + damaged.len();
+        .collect()
+    };
+    let left_out = unfit.len() + damaged.len() + unchecked.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
         let mut said = match (packages.len(), left_out) {
@@ -242,7 +298,7 @@ pub fn restore_apps(
                 names.join(", ")
             ),
         };
-        for line in unfit_said {
+        for line in left_out_said(&damaged) {
             said += " ";
             said += &line;
         }
@@ -253,33 +309,64 @@ pub fn restore_apps(
     let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
         if hold() {
-            return Err("You stopped the restore. Apps installed so far stay on the phone.".into());
+            return Err(STOPPED_APPS.into());
         }
         report(Msg::Status(format!(
             "Installing app {} of {}: {pkg}",
             n + 1,
             packages.len()
         )));
-        // One folder per app, deleted after; an installer that cannot be opened fails the app.
+        // One folder per app, deleted after; an installer that cannot be opened fails the app,
+        // and one copied that does not match its checksum leaves it out as damaged.
         let into = scratch.as_mut().and_then(|s| s.batch().ok());
-        let opened: Vec<PathBuf> = apks
-            .iter()
-            .map(|a| {
-                let name = plain_path(a);
-                let name = name.file_name().unwrap_or_default().to_string_lossy();
-                Scratch::pushable(a, &name, 0, into.as_deref()).map(|(p, _)| p)
-            })
-            .collect::<Result<_, _>>()
-            .unwrap_or_default();
-        let installed = match opened.is_empty() {
-            true => Err("its installer files could not be opened on this computer"),
-            false => device.install(&opened).map_err(|said| refused_why(&said)),
+        let mut opened = Vec::new();
+        let mut whole = true;
+        for apk in apks {
+            let name = plain_path(apk);
+            let name = name.file_name().unwrap_or_default().to_string_lossy();
+            let got = match needs_copy(apk) {
+                true => match sums.as_ref().and_then(|s| s.get(rel(&root, apk).as_str())) {
+                    Some(sum) => Scratch::opened_if_whole(apk, &name, into.as_deref(), sum),
+                    None => Ok(None),
+                },
+                false => Ok(Some(apk.to_path_buf())),
+            };
+            match got {
+                Ok(Some(copy)) => opened.push(copy),
+                Ok(None) => {
+                    whole = false;
+                    break;
+                }
+                Err(_) => {
+                    // A sealed file changed in any way no longer opens: its checksum tells
+                    // damage from a file this computer could not read.
+                    whole = !needs_copy(apk)
+                        || sums.as_ref().is_none_or(|s| saved_whole(&root, apk, s));
+                    opened.clear();
+                    break;
+                }
+            }
+        }
+        let installed = match (whole, opened.is_empty()) {
+            (false, _) => None,
+            (true, true) => Some(Err(
+                "its installer files could not be opened on this computer",
+            )),
+            (true, false) => Some(device.install(&opened).map_err(|said| refused_why(&said))),
         };
         if let Some(dir) = into {
             let _ = fs::remove_dir_all(dir);
         }
+        let Some(installed) = installed else {
+            damaged.push(pkg.clone());
+            continue;
+        };
         match installed {
             Ok(()) => done += 1,
+            // An install cut short by Stop is not the phone refusing the app.
+            Err(_) if device.interrupted() == Some(JobError::Stopped) => {
+                return Err(STOPPED_APPS.into());
+            }
             Err(_) if !device.connected() => return Err(DISCONNECTED_APPS.into()),
             Err(why) => failed.push(format!("{pkg} ({why})")),
         }
@@ -295,11 +382,14 @@ pub fn restore_apps(
     if !failed.is_empty() {
         msg += &format!(" Could not install: {}.", failed.join(", "));
     }
-    for line in unfit_said {
+    for line in left_out_said(&damaged) {
         msg += " ";
         msg += &line;
     }
-    Ok((msg, failed.len() + left_out))
+    Ok((
+        msg,
+        failed.len() + unfit.len() + damaged.len() + unchecked.len(),
+    ))
 }
 
 const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue.";
@@ -471,6 +561,27 @@ mod tests {
         let sums = backup_sums(dir.path()).unwrap().unwrap();
 
         assert!(!saved_whole(dir.path(), &apk, &sums));
+    }
+
+    #[test]
+    fn a_checksum_held_in_capitals_still_matches() {
+        let (dir, apk) = summed_app();
+        let sum = sha256(&apk).unwrap().to_uppercase();
+        let sums = BTreeMap::from([(
+            crate::disk::BackupRel::fixed("apps/com.example/base.apk"),
+            sum,
+        )]);
+
+        assert!(saved_whole(dir.path(), &apk, &sums));
+    }
+
+    #[test]
+    fn apps_left_out_for_want_of_a_checksum_list_are_named() {
+        assert_eq!(unchecked_line(&[]), None);
+        assert_eq!(
+            unchecked_line(&["com.a".into(), "com.b".into()]).unwrap(),
+            "Left out 2 apps because this backup has no checksum list, so nothing shows their installers were saved whole: com.a, com.b. Back up the phone again to make the list."
+        );
     }
 
     #[test]

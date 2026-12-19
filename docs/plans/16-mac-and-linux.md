@@ -1,13 +1,13 @@
 # 16 Mac and Linux
 
-**Branch:** `plan/16-mac-and-linux` · **Depends on:** 14 for signing and release work · **Size:** large
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 14 for signing and release work · **Size:** large
 
 ## Why
 
 MobileTrans, Dr.Fone, Coolmuster, MobiKin, AnyDroid, Syncios, Apeaksoft and Smart Switch
 all run on Mac; macOS has no built-in way to reach an Android phone's files at all, which
 is why OpenMTP and MacDroid exist. Linux users have KDE Connect and Syncthing but no
-backup-and-restore app like this one. PLAN.md lists "Linux and Mac builds" as an idea.
+backup-and-restore app like this one. The 1.0 plan listed "Linux and Mac builds" as an idea.
 The app is Rust and egui, so most of it is already portable; the work is in the Windows-
 only edges.
 

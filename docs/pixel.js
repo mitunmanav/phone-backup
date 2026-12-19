@@ -63,6 +63,8 @@
 
   for (const el of document.querySelectorAll("[data-px]")) {
     const k = el.dataset.px, rows = ART[k];
+    // A name the art does not know is left empty, so one typo does not stop the rest of the page.
+    if (!rows && k !== "pc" && k !== "courier") continue;
     el.innerHTML = k === "pc" ? pc() : k === "courier" ? courier(el.classList.contains("front"))
       : svg(`0 0 ${rows[0].length} ${rows.length}`, rects(rows));
   }
@@ -85,7 +87,7 @@
     new IntersectionObserver(([e]) => walker.parentElement.classList.toggle("away", !e.isIntersecting)).observe(walker.parentElement);
     // Moving for more than five seconds, so it gets a pause button.
     const pause = document.querySelector(".world .pause");
-    pause.addEventListener("click", () => {
+    if (pause) pause.addEventListener("click", () => {
       const on = pause.getAttribute("aria-pressed") !== "true";
       pause.setAttribute("aria-pressed", on);
       walker.parentElement.classList.toggle("paused", on);

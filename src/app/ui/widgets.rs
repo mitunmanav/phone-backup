@@ -82,10 +82,17 @@ pub(crate) fn cut_middle(ui: &egui::Ui, s: &str, size: f32, wght: f32, max_w: f3
             .size()
             .x
     };
+    cut_to(s, max_w, width)
+}
+
+/// `s` with letters taken from its middle until `width` says it fits in `max_w`. When even four
+/// letters do not fit, the shortest cut, never the whole name.
+fn cut_to(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
     if width(s) <= max_w {
         return s.to_owned();
     }
     let chars: Vec<char> = s.chars().collect();
+    let mut shortest = s.to_owned();
     for keep in (4..chars.len()).rev() {
         let tail = keep * 2 / 5;
         let short: String = chars[..keep - tail]
@@ -96,8 +103,9 @@ pub(crate) fn cut_middle(ui: &egui::Ui, s: &str, size: f32, wght: f32, max_w: f3
         if width(&short) <= max_w {
             return short;
         }
+        shortest = short;
     }
-    s.to_owned()
+    shortest
 }
 
 /// A list of choices under a control; returns the one picked.
@@ -117,29 +125,38 @@ pub(crate) fn choices(
         .frame(frame)
         .show(|ui| {
             ui.set_min_width(width);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut hit = None;
-            for (i, o) in options.iter().enumerate() {
-                let (rect, r) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::click());
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, o));
-                if r.hovered() || r.has_focus() {
-                    ui.painter().rect_filled(rect, 4, t.hover);
-                }
-                let shown = cut_middle(ui, o, 13.0, 400.0, rect.width() - 20.0);
-                put(
-                    ui,
-                    pos2(rect.left() + 10.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    txt(&shown, 13.0, 400.0, t.ink),
-                    rect.width() - 20.0,
-                );
-                let r = if shown == *o { r } else { r.on_hover_text(o) };
-                if r.clicked() {
-                    hit = Some(i);
-                }
-            }
-            hit
+            // A long list scrolls inside the window instead of running off it.
+            let most = (ui.ctx().content_rect().height() * 0.6).max(36.0 * 4.0);
+            egui::ScrollArea::vertical()
+                .max_height(most)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut hit = None;
+                    for (i, o) in options.iter().enumerate() {
+                        let (rect, r) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 36.0),
+                            egui::Sense::click(),
+                        );
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, o));
+                        if r.hovered() || r.has_focus() {
+                            ui.painter().rect_filled(rect, 4, t.hover);
+                        }
+                        let shown = cut_middle(ui, o, 13.0, 400.0, rect.width() - 20.0);
+                        put(
+                            ui,
+                            pos2(rect.left() + 10.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            txt(&shown, 13.0, 400.0, t.ink),
+                            rect.width() - 20.0,
+                        );
+                        let r = if shown == *o { r } else { r.on_hover_text(o) };
+                        if r.clicked() {
+                            hit = Some(i);
+                        }
+                    }
+                    hit
+                })
+                .inner
         })?
         .inner
 }
@@ -512,6 +529,10 @@ pub(crate) fn logo_pixels(small: bool) -> (Vec<u8>, usize) {
     } else {
         include_bytes!("../../../assets/logo.png")
     };
+    #[expect(
+        clippy::expect_used,
+        reason = "the logo is built into the exe from assets/, the same valid PNG on every run"
+    )]
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .expect("the bundled logo is a valid PNG")
         .into_rgba8();
@@ -829,11 +850,11 @@ pub(crate) fn dialog(
         .show(ctx, |ui| {
             let room = ctx.content_rect();
             // 16 px of window shows on each side of the narrowest window.
-            ui.set_width(width.min(room.width() - 72.0));
+            ui.set_width(width.min(room.width() - 72.0).max(0.0));
             ui.label(RichText::new(title).font(semibold(20.0)));
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
-                .max_height(room.height() - 160.0)
+                .max_height((room.height() - 160.0).max(0.0))
                 .auto_shrink([false, true])
                 .show(ui, body);
             ui.add_space(12.0);
@@ -848,6 +869,17 @@ pub(crate) fn dialog(
 /// A dialog that asks before doing something: a title, a body that scrolls when the window is
 /// short, the button that does it (first, as on Windows) and the safe answer `no`. Some(true) for
 /// the button, Some(false) for `no`, Esc or a click outside; None while it stays open.
+/// A dialog's text box `r`: the cursor starts in it while nothing else has focus, so Tab can
+/// still move on to the buttons. True when Enter was pressed in it, which answers the dialog as
+/// its main button does.
+pub(crate) fn typed_in(ui: &egui::Ui, r: &egui::Response) -> bool {
+    let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if !entered && ui.memory(|m| m.focused().is_none()) {
+        r.request_focus();
+    }
+    entered
+}
+
 pub(crate) fn confirm(
     ctx: &egui::Context,
     title: &str,
@@ -883,11 +915,11 @@ fn modal(
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
             let room = ctx.content_rect();
-            ui.set_width(440f32.min(room.width() - 72.0));
+            ui.set_width(440f32.min(room.width() - 72.0).max(0.0));
             ui.add(egui::Label::new(RichText::new(title).font(semibold(20.0))).wrap());
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
-                .max_height(room.height() - 160.0)
+                .max_height((room.height() - 160.0).max(0.0))
                 .auto_shrink([false, true])
                 .show(ui, body);
             ui.add_space(12.0);
@@ -988,7 +1020,102 @@ pub(crate) fn time_left(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{days_ago, logo_pixels, short_path_fitting, tile_grid, time_left};
+    use super::{
+        cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left, typed_in,
+    };
+    use crate::egui;
+
+    #[test]
+    fn a_long_list_of_choices_fits_the_window_and_scrolls() {
+        let ctx = egui::Context::default();
+        let options: Vec<String> = (1..=60).map(|n| format!("Folder {n}")).collect();
+        let t = crate::tokens(false);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut popup = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input(), |ui| {
+                let r = ui.button("Choose");
+                let id = egui::Popup::default_response_id(&r);
+                egui::Popup::open_id(ui.ctx(), id);
+                let _ = super::choices(&r, &t, 200.0, &options);
+                popup = Some(id);
+            });
+            out.textures_delta.clear();
+        }
+
+        let shown = ctx.memory(|m| m.area_rect(popup.unwrap())).unwrap();
+        assert!(shown.height() < 600.0, "{shown:?}");
+    }
+
+    /// One frame of a dialog with a text box and a button, given `keys`: whether Enter was
+    /// pressed in the box, and whether the box then has the cursor.
+    fn dialog_frame(ctx: &egui::Context, keys: &[egui::Key]) -> (bool, bool) {
+        let events = keys
+            .iter()
+            .flat_map(|&key| {
+                [true, false].map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+            })
+            .collect();
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut text = String::from("Pixel");
+        let mut out = (false, false);
+        let mut drawn = ctx.run_ui(input, |ui| {
+            let r = ui.text_edit_singleline(&mut text);
+            out = (typed_in(ui, &r), r.has_focus());
+            let _ = ui.button("Rename");
+        });
+        drawn.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn a_dialogs_text_box_takes_the_cursor_lets_tab_leave_and_takes_enter() {
+        let ctx = egui::Context::default();
+        let _ = dialog_frame(&ctx, &[]);
+        assert_eq!(dialog_frame(&ctx, &[]), (false, true));
+        // Tab moves on to the button, and the box does not take the cursor back.
+        let _ = dialog_frame(&ctx, &[egui::Key::Tab]);
+        assert_eq!(dialog_frame(&ctx, &[]), (false, false));
+
+        let ctx = egui::Context::default();
+        let _ = dialog_frame(&ctx, &[]);
+        let _ = dialog_frame(&ctx, &[]);
+        assert!(dialog_frame(&ctx, &[egui::Key::Enter]).0);
+    }
+
+    /// Ten units a letter, as a fixed-width font would measure it.
+    fn letters(s: &str) -> f32 {
+        s.chars().count() as f32 * 10.0
+    }
+
+    #[test]
+    fn a_long_name_loses_its_middle_and_keeps_both_ends() {
+        assert_eq!(cut_to("holiday-photos.zip", 100.0, letters), "holida…zip");
+        assert_eq!(cut_to("short.zip", 100.0, letters), "short.zip");
+    }
+
+    #[test]
+    fn a_name_too_long_for_four_letters_is_still_cut() {
+        let shown = cut_to("holiday-photos.zip", 20.0, letters);
+
+        assert_eq!(shown.chars().count(), 5, "{shown}");
+        assert!(shown.contains('…'), "{shown}");
+    }
 
     #[test]
     fn says_how_long_ago() {

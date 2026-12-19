@@ -2,7 +2,7 @@
 
 use crate::common::{folder, put};
 use phone_backup::export::{EXPORTS, book_as_of, export};
-use phone_backup::job::LOCKED;
+use phone_backup::job::JobError;
 use phone_backup::{password, store};
 use std::fs;
 use std::io::Write;
@@ -72,6 +72,34 @@ fn exports_a_whole_backup() {
 }
 
 #[test]
+fn the_messages_page_shows_each_text_safely_under_its_contact() {
+    let root = folder();
+    small_backup(root.path());
+
+    export(root.path(), &|_| {}).unwrap();
+
+    let html = read(&root.path().join(EXPORTS).join("messages.html"));
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.contains("<meta charset=\"utf-8\">"));
+    // One conversation, headed by the contact's name and number.
+    assert_eq!(html.matches("<section>").count(), 1, "{html}");
+    assert_eq!(html.matches("</section>").count(), 1, "{html}");
+    assert!(html.contains("Ann &quot;A&quot; Lee"), "{html}");
+    // The text arrives as words, never as markup the browser would run.
+    assert!(!html.contains("<script>alert(1)"), "{html}");
+    assert!(
+        html.contains(
+            "Hi, &quot;you&quot;\nline two 😀 &lt;script&gt;alert(1)&lt;/script&gt; &amp; done"
+        ),
+        "{html}"
+    );
+    // The reply is drawn as the phone owner's own message.
+    assert!(html.contains("<div class=\"msg me\">"), "{html}");
+    assert!(html.contains("Ok 👍"), "{html}");
+    assert_eq!(html.matches("<div class=\"msg").count(), 2, "{html}");
+}
+
+#[test]
 fn an_export_removes_files_left_from_an_earlier_one() {
     let root = folder();
     small_backup(root.path());
@@ -93,7 +121,7 @@ fn a_file_that_cannot_be_written_does_not_stop_the_others() {
     // be replaced.
     fs::create_dir_all(root.path().join(EXPORTS).join("messages.csv")).unwrap();
 
-    let said = export(root.path(), &|_| {}).unwrap_err();
+    let said = export(root.path(), &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot write messages.csv"), "{said}");
     assert!(
@@ -146,7 +174,7 @@ fn a_locked_backup_asks_for_its_password_before_exporting() {
 
     let said = export(root, &|_| {});
 
-    assert_eq!(said, Err(LOCKED.to_string()));
+    assert_eq!(said, Err(JobError::Locked));
     assert!(!root.join(EXPORTS).join("photos").exists());
 }
 
@@ -158,7 +186,8 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
     password::set_password(root, "pw", password::Scope::Data).unwrap();
     let sms = "Row: 0 address=+15550100, date=1767225600000, type=1, body=Hi\n";
     let sealed = store::write_file(root, &root.join("data/sms.txt"), sms.as_bytes()).unwrap();
-    fs::remove_file(root.join("data/sms.txt")).unwrap();
+    // Sealing the new copy took out the plain one that small_backup made.
+    assert!(!root.join("data/sms.txt").exists());
     let mut bytes = fs::read(&sealed).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
@@ -167,10 +196,36 @@ fn a_damaged_sealed_data_file_is_an_error_not_missing_data() {
     let said = export(root, &|_| {});
     password::forget(root);
 
-    let said = said.unwrap_err();
+    let said = said.unwrap_err().to_string();
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("sms.txt"), "{said}");
     assert!(!root.join(EXPORTS).join("messages.csv").exists());
+}
+
+#[test]
+fn a_damaged_calendar_json_keeps_the_last_calendar_export() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[
+            ("data/calendar.txt", row),
+            // Cut off part way: it reads, but its cancelled mark cannot be trusted.
+            ("data/calendar.json", r#"[{"title":"Gym off","deleted":"1""#),
+            ("exports/calendar.ics", "BEGIN:VCALENDAR old"),
+        ],
+    );
+
+    let said = export(root, &|_| {}).unwrap_err().to_string();
+
+    assert!(said.contains("calendar.json is damaged"), "{said}");
+    assert!(said.contains("contacts"), "{said}");
+    assert_eq!(
+        read(&root.join(EXPORTS).join("calendar.ics")),
+        "BEGIN:VCALENDAR old"
+    );
 }
 
 #[test]
@@ -190,7 +245,7 @@ fn an_unreadable_calendar_json_keeps_the_last_calendar_export() {
     // cancelled marks it holds are unknown.
     fs::create_dir_all(root.join("data/calendar.json")).unwrap();
 
-    let said = export(root, &|_| {}).unwrap_err();
+    let said = export(root, &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("calendar.json"), "{said}");
@@ -212,7 +267,7 @@ fn an_unreadable_mms_txt_keeps_the_last_messages_export() {
     // A folder where mms.txt goes: it is there but cannot be read.
     fs::create_dir_all(root.join("data/mms.txt")).unwrap();
 
-    let said = export(root, &|_| {}).unwrap_err();
+    let said = export(root, &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Cannot read"), "{said}");
     assert!(said.contains("mms.txt"), "{said}");
@@ -251,8 +306,10 @@ fn reads_and_exports_a_protected_backup() {
         .find_map(|f| f.1.clone())
         .unwrap();
     assert!(store::is_sealed(&file));
-    let copy = store::open_copy(&file).unwrap();
+    let opened = store::open_copy(&file, |_| Ok(())).unwrap();
+    let copy = opened.path;
     assert!(!copy.starts_with(root));
+    assert_eq!(opened.folder.as_deref(), copy.parent());
     assert_eq!(fs::read(&copy).unwrap(), b"jpeg bytes");
     assert_eq!(copy.file_name().unwrap(), "9_pic.jpg");
 
@@ -261,7 +318,7 @@ fn reads_and_exports_a_protected_backup() {
     assert!(read(&root.join(EXPORTS).join("messages.txt")).contains("Secret hello"));
 
     password::forget(root);
-    assert_eq!(book_as_of(root, None).err(), Some(LOCKED.to_string()));
+    assert_eq!(book_as_of(root, None).err(), Some(JobError::Locked));
 }
 
 #[test]
@@ -351,7 +408,7 @@ fn the_read_page_leaves_out_cancelled_events() {
             ("data/calendar.txt", &(row(0, "Gym") + &row(1, "Gym off"))),
             (
                 "data/calendar.json",
-                r#"[{"title":"Gym","dtstart":"1767225600000"},{"title":"Gym off","dtstart":"1767225600000","eventStatus":"2"}]"#,
+                r#"[{"title":"Gym","dtstart":"1767225600000","allDay":"0"},{"title":"Gym off","dtstart":"1767225600000","allDay":"0","eventStatus":"2"}]"#,
             ),
         ],
     );
@@ -497,7 +554,7 @@ fn a_damaged_renamed_list_is_an_export_problem_not_no_photos() {
     // A folder where the renamed list goes: it is there but cannot be read.
     fs::create_dir_all(root.path().join("renamed.txt")).unwrap();
 
-    let said = export(root.path(), &|_| {}).unwrap_err();
+    let said = export(root.path(), &|_| {}).unwrap_err().to_string();
 
     assert!(said.contains("Photos and videos were not sorted"), "{said}");
     assert!(said.contains("renamed.txt"), "{said}");
@@ -517,9 +574,50 @@ fn a_photo_that_cannot_be_read_is_reported_by_the_export() {
     let said = export(root, &|_| {});
     password::forget(root);
 
-    let said = said.unwrap_err();
+    let said = said.unwrap_err().to_string();
     // The good photo is exported; the damaged one is named, never dropped without a word.
     assert!(said.contains("1 file could not be copied"), "{said}");
     assert!(said.contains("b.jpg"), "{said}");
     assert!(root.join(EXPORTS).join("photos").is_dir());
+}
+
+#[test]
+fn the_read_page_leaves_out_the_calendar_and_says_so_when_calendar_json_is_damaged() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[
+            ("data/calendar.txt", row),
+            // Two items for one row: its deleted mark cannot be trusted.
+            (
+                "data/calendar.json",
+                r#"[{"title":"Gym off","deleted":"1"},{"title":"Other"}]"#,
+            ),
+        ],
+    );
+
+    let b = book_as_of(root, None).unwrap();
+
+    assert!(b.events.is_empty());
+    let note = b.note.expect("a note about the calendar");
+    assert!(note.contains("calendar.json is damaged"), "{note}");
+    assert_eq!(b.threads.len(), 1);
+}
+
+#[test]
+fn a_backup_with_only_a_damaged_calendar_says_why_it_shows_nothing() {
+    let root = folder();
+    let root = root.path();
+    let row = "Row: 0 title=Gym off, dtstart=1767225600000, dtend=NULL, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+    put(
+        root,
+        &[("data/calendar.txt", row), ("data/calendar.json", "[]")],
+    );
+
+    let said = book_as_of(root, None).err().unwrap().to_string();
+
+    assert!(said.contains("calendar.json is damaged"), "{said}");
 }

@@ -1,6 +1,9 @@
 // No console window behind the app on Windows.
 #![windows_subsystem = "windows"]
+// Tests build their made-up backups with plain writes; the app writes through src/disk.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+mod clip;
 mod events;
 mod fixture;
 mod jobs;
@@ -54,6 +57,7 @@ fn test_run() -> bool {
 }
 
 fn main() -> eframe::Result {
+    dlls_from_system32_only();
     let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
         lifecycle::say_already_open();
         return Ok(());
@@ -72,6 +76,7 @@ fn main() -> eframe::Result {
                 }
             }),
         persist_window: !test_run(),
+        wgpu_options: graphics(),
         ..Default::default()
     };
     eframe::run_native(
@@ -79,6 +84,84 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+/// DLLs loaded from now on come from System32 only, never from the folder the exe sits in: a
+/// portable exe in Downloads may sit beside a planted DLL of a system name. build.rs sets the
+/// same rule for the DLLs the exe needs at start.
+fn dlls_from_system32_only() {
+    #[cfg(windows)]
+    {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        // Declared here: windows-sys has it only behind a feature this app does not otherwise need.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(flags: u32) -> i32;
+        }
+        // SAFETY: takes a flag value and changes only where this process looks for DLLs.
+        // A failure leaves Windows' usual search, which is no worse than before.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    }
+}
+
+/// eframe's graphics setup, with two changes measured in docs/plans/17-speed.md (phase 6). The
+/// window draws with DX12, which used the least GPU memory and GPU time; OpenGL, which used
+/// twice the GPU time while the courier walks, only where DX12 has no graphics card. Both are
+/// looked for as the window opens: checking for DX12 before it delayed the window by 70 ms
+/// and saved only 4 to 12 MB. And wgpu sets GPU memory aside in blocks of 8 to 64 MB rather
+/// than 128 to 256 MB: the window needs a few MB.
+fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu::{DeviceDescriptor, MemoryHints};
+    let mut config = WgpuConfiguration::default();
+    // One frame waiting to be shown, not eframe's two: the window draws little, and DX12 then
+    // keeps one buffer fewer (docs/plans/17-speed.md).
+    config.surface.desired_maximum_frame_latency = Some(1);
+    if let WgpuSetup::CreateNew(new) = &mut config.wgpu_setup {
+        let device = new.device_descriptor.clone();
+        new.device_descriptor = Arc::new(move |adapter| {
+            let asked = device(adapter);
+            DeviceDescriptor {
+                memory_hints: MemoryHints::MemoryUsage,
+                // DX12 sets aside a table entry for every texture that can be in use at once,
+                // a million by default: about 60 MB of memory and 60 MB of GPU memory for a
+                // window that holds a few hundred pictures at most (docs/plans/17-speed-limits.md).
+                required_limits: eframe::wgpu::Limits {
+                    max_non_sampler_bindings: TEXTURES_AT_ONCE
+                        .min(adapter.limits().max_non_sampler_bindings),
+                    ..asked.required_limits
+                },
+                ..asked
+            }
+        });
+        new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .min_by_key(|a| adapter_rank(&a.get_info()))
+                .cloned()
+                .ok_or_else(|| "No DX12 or OpenGL graphics adapter can draw the window.".into())
+        }));
+    }
+    config
+}
+
+/// The most textures the window can hold at once: each picture shown is one. Far above what it
+/// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
+const TEXTURES_AT_ONCE: u32 = 65_536;
+
+/// The order graphics adapters are tried in, lowest first: a graphics card before software
+/// drawing; DX12 before OpenGL; and, as eframe chose before, a card of its own before one
+/// built into the processor.
+fn adapter_rank(info: &eframe::wgpu::AdapterInfo) -> (bool, bool, u8) {
+    use eframe::wgpu::{Backend, DeviceType};
+    let software = matches!(info.device_type, DeviceType::Cpu | DeviceType::Other);
+    let kind = match info.device_type {
+        DeviceType::DiscreteGpu => 0,
+        DeviceType::IntegratedGpu => 1,
+        _ => 2,
+    };
+    (software, info.backend != Backend::Dx12, kind)
 }
 
 /// The files in a backup: path, size and time, from `restore::backup_listing`.
@@ -140,6 +223,8 @@ enum PwStep {
         all: bool,
         pending: Option<password::Pending>,
         recovery: bool,
+        /// What finishes protecting a backup from before 2.1.1, when something does.
+        finish: Option<&'static str>,
     },
     Change {
         pw: zeroize::Zeroizing<String>,
@@ -179,6 +264,7 @@ impl PwStep {
                 .is_some_and(|l| l.scope == password::Scope::All),
             pending: lock.as_ref().and_then(|l| l.pending),
             recovery: password::has_recovery(path),
+            finish: password::to_finish_signing(path),
         }
     }
 }
@@ -229,16 +315,17 @@ enum Ask {
         bool,
     ),
     /// Opening a zip that has a password: the file, the password, why the last try failed.
-    OpenArchive(PathBuf, zeroize::Zeroizing<String>, Option<String>),
+    OpenArchive(PathBuf, zeroize::Zeroizing<String>),
     /// The password dialog of a backup.
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.
     Note(String, String),
-    /// A restore, or a transfer when true, whose phone did not say how much space is free: the
-    /// plan to run if the user goes on, and what the check said of each storage.
+    /// A restore, or a transfer when true, whose phone did not say how much space is free, or
+    /// whose backup has lists changed since they were signed: the plan to run if the user goes
+    /// on, and what the check said of each storage and changed list.
     SpaceUnknown(Plan, Vec<String>, bool),
     /// A restore, or a transfer when true, about to take over the phone: the plan, and whether
-    /// the user already chose to go on without knowing the free space.
+    /// the user already chose to go on without knowing the free space or despite changed lists.
     TakeOver(Plan, bool, bool),
 }
 
@@ -257,8 +344,9 @@ struct App {
     rx: mpsc::Receiver<Event>,
     /// A job of the command bar runs; cleared when its last message reaches the window.
     busy: Arc<AtomicBool>,
-    /// The running job reads or writes a phone: phone detection waits meanwhile.
-    phone_job: Arc<AtomicBool>,
+    /// The phone watcher: told when the running job reads or writes a phone, as phone detection
+    /// waits meanwhile, and when to look again.
+    lookout: phone::Lookout,
     /// The number of the running or last job; messages of other jobs are dropped.
     job_id: u64,
     /// What the running copy or delete works on: the backup, and the one copied into.
@@ -274,6 +362,8 @@ struct App {
     awake_tried: HashSet<String>,
     /// The open dialog's answer is being worked out (a password checked): its buttons wait.
     ask_busy: bool,
+    /// A backup is being renamed on a worker: the Rename dialog waits for the answer.
+    renaming: bool,
     /// When Stop and close was chosen, while the job is still stopping.
     closing_since: Option<Instant>,
     /// The user chose Close anyway: the window closes without waiting for the job.
@@ -337,13 +427,22 @@ struct App {
     stopped_at: Option<f32>,
     /// The running or last backup's bytes copied and to copy, per tile (`Msg::Tiles`).
     tiles: Option<([u64; 6], [u64; 6])>,
-    /// The folder last asked about, the room left on it (None while it is read, or unknown), and
-    /// when it was read; None after a backup changes that.
-    free: Option<(PathBuf, Option<u64>, Instant)>,
+    /// The folder last asked about, the room left on it (None while it is read, or unknown),
+    /// when it was asked or last read, and whether it is being read now; None after a backup
+    /// changes that.
+    free: Option<(PathBuf, Option<u64>, Instant, bool)>,
+    /// The number of the last free-space question; only its answer is taken.
+    free_asked: u64,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
+    /// True once this job's progress started its clock; a later status line does not restart it.
+    timed: bool,
+    /// The last count of files done and to do, so a count that starts over is a new phase.
+    counted: (usize, usize),
     /// When Pause was pressed, while the job is paused.
     paused_at: Option<Instant>,
+    /// The running job's Stop and Pause buttons; each job gets new ones.
+    cancel: job::Cancel,
     result: Option<Result<Vec<Summary>, String>>,
     pair_addr: String,
     pair_code: String,
@@ -359,12 +458,17 @@ struct App {
     help_from: Tab,
     /// The page of the running job, which Help and Settings lead back to.
     job_page: Tab,
+    /// The page last left for Help, Settings, Privacy or License: what is shown there counts
+    /// as that page's when coming back.
+    side_from: Tab,
     /// Height of the command bar last frame; its text wraps on narrow windows.
     bar_h: f32,
     /// Asking whether to stop a running backup before closing.
     confirm_close: bool,
     /// Asking whether to close while a recovery key is on screen or a password is being set.
     confirm_key_close: bool,
+    /// "Close anyway" was chosen for the recovery key: the close goes on without asking again.
+    key_close_ok: bool,
     /// The question came from the Stop button: stopping leaves the window open.
     stop_only: bool,
     /// Close as soon as the stopped backup has finished cleaning up.
@@ -413,6 +517,9 @@ struct App {
     /// Phone to phone: the serials of the phone to copy from and the one to copy to.
     from: Option<String>,
     to: Option<String>,
+    /// Each phone's name as the Transfer page last showed it, by serial: a phone unplugged
+    /// after its transfer is still named.
+    pair_names: HashMap<String, String>,
     /// Back up the phone copied to before anything changes on it.
     safety: bool,
     /// The source phone's serial, the backup folder its last transfer check made and what that
@@ -427,13 +534,21 @@ struct App {
     /// Which tool the Tools page shows.
     tool: usize,
     tool_busy: Option<&'static str>,
+    /// The running tool's Stop button; each tool gets a new one.
+    tool_cancel: job::Cancel,
     /// Stop was pressed on the running tool: ask first.
     stop_tool: bool,
+    /// A dialog with a password field was open: once it closes, what egui kept of the typing
+    /// (its undo steps hold the text) is dropped.
+    typed_secret: bool,
     /// The zoom this app last set for the window's size; None once the user zoomed by hand.
     auto_zoom: Option<f32>,
     tool_status: String,
     /// What the last tool said, and in which panel.
     tool_msg: Option<(&'static str, Result<String, String>)>,
+    /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
+    /// is there (None while it is looked for): looked for once, off the window's thread.
+    jpg_seen: Option<(PathBuf, Option<bool>)>,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -452,6 +567,8 @@ struct App {
     scroll: Option<f32>,
     /// Debug builds only: save a picture of the window here, then close.
     shot: Option<PathBuf>,
+    /// Debug builds only: print a line with the time of each frame drawn, to count redraws.
+    frames: bool,
 }
 
 /// A restore's choices: phone serial, backup folder, files, apps, the chosen files (None: all),
@@ -470,20 +587,75 @@ type Rows = Vec<(usize, Option<usize>)>;
 
 /// A delete that asks first.
 enum Confirm {
-    /// Copies in the backup on this computer.
-    /// Copies to delete: each with its size and a copy of the same file that stays.
-    Copies(Vec<(PathBuf, u64, PathBuf)>),
+    /// Copies to delete in the backup folder they were found in: each with its size and a copy
+    /// of the same file that stays.
+    Copies(PathBuf, Vec<(PathBuf, u64, PathBuf)>),
     /// Files on the phone (serial) whose copy in the backup (folder) matches, and how many
     /// chosen ones do not.
     Phone(String, PathBuf, Vec<tools::OnPhone>, usize),
 }
 
+/// The app's fonts, each file read by `read`: Windows 11's Segoe UI Variable, or Windows 10's
+/// older Segoe UI files, or egui's built-in font when both are missing. Every family the app
+/// names ("semibold", "icons") exists whatever is missing, because egui panics on one that does
+/// not.
+fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let weight = |bytes: &'static [u8], wght: f32| {
+        egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+            coords: egui::epaint::text::VariationCoords::new([(b"wght", wght), (b"opsz", 14.0)]),
+            ..Default::default()
+        })
+    };
+    let (regular, semibold_face) = match read("SegUIVar.ttf") {
+        Some(var) => {
+            // One copy of the file (1.85 MB) for both weights; fonts last as long as the app.
+            let var: &'static [u8] = Box::leak(var.into_boxed_slice());
+            (Some(weight(var, 400.0)), Some(weight(var, 600.0)))
+        }
+        None => (
+            read("segoeui.ttf").map(egui::FontData::from_owned),
+            read("seguisb.ttf").map(egui::FontData::from_owned),
+        ),
+    };
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    if let Some(face) = regular {
+        proportional.insert(0, "segoe".into());
+        fonts.font_data.insert("segoe".into(), Arc::new(face));
+    }
+    let plain = fonts.families[&FontFamily::Proportional].clone();
+    let mut bold = plain.clone();
+    if let Some(face) = semibold_face {
+        fonts.font_data.insert("segoe-sb".into(), Arc::new(face));
+        bold.insert(0, "segoe-sb".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), bold);
+    // Windows 11's icon font, or Windows 10's. Without either the icons fall back to text.
+    let mut icons = plain;
+    if let Some(face) = read("SegoeIcons.ttf").or_else(|| read("SegMDL2.ttf")) {
+        fonts
+            .font_data
+            .insert("icons".into(), Arc::new(egui::FontData::from_owned(face)));
+        icons.insert(0, "icons".into());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), icons);
+    fonts
+}
+
 impl App {
     /// Bigger windows get bigger everything, not just more empty space, up to 120%. Ctrl+plus
-    /// or minus turns this off for good: the user's own zoom always wins.
+    /// or minus turns this off: the user's own zoom always wins. Ctrl+0, back to 100%, turns
+    /// it on again.
     fn auto_zoom(&mut self, ctx: &egui::Context) {
-        let Some(set) = self.auto_zoom else { return };
         let z = ctx.zoom_factor();
+        if self.auto_zoom.is_none() && z == 1.0 {
+            self.auto_zoom = Some(z);
+        }
+        let Some(set) = self.auto_zoom else { return };
         if (z - set).abs() > 0.001 {
             self.auto_zoom = None;
             return;
@@ -504,57 +676,9 @@ impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = &cc.egui_ctx;
 
-        // Windows 11's Segoe UI Variable, read from the system. Windows 10 only has the older
-        // Segoe UI files; egui's built-in font if those are missing too.
-        let mut fonts = egui::FontDefinitions::default();
         let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
             .join("Fonts");
-        let read = |file: &str| fs::read(font_dir.join(file)).ok();
-        let weight = |bytes: Vec<u8>, wght: f32| {
-            egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
-                coords: egui::epaint::text::VariationCoords::new([
-                    (b"wght", wght),
-                    (b"opsz", 14.0),
-                ]),
-                ..Default::default()
-            })
-        };
-        let (regular, semibold_face) = match read("SegUIVar.ttf") {
-            Some(var) => (Some(weight(var.clone(), 400.0)), Some(weight(var, 600.0))),
-            None => (
-                read("segoeui.ttf").map(egui::FontData::from_owned),
-                read("seguisb.ttf").map(egui::FontData::from_owned),
-            ),
-        };
-        if let Some(face) = regular {
-            fonts.font_data.insert("segoe".into(), Arc::new(face));
-            fonts
-                .families
-                .get_mut(&FontFamily::Proportional)
-                .unwrap()
-                .insert(0, "segoe".into());
-        }
-        let mut bold = fonts.families[&FontFamily::Proportional].clone();
-        if let Some(face) = semibold_face {
-            fonts.font_data.insert("segoe-sb".into(), Arc::new(face));
-            bold.insert(0, "segoe-sb".into());
-        }
-        fonts
-            .families
-            .insert(FontFamily::Name("semibold".into()), bold);
-        // Windows 11's icon font, or Windows 10's. A family must exist or egui panics, so without
-        // either the icons fall back to text.
-        let mut icons = fonts.families[&FontFamily::Proportional].clone();
-        if let Some(face) = read("SegoeIcons.ttf").or_else(|| read("SegMDL2.ttf")) {
-            fonts
-                .font_data
-                .insert("icons".into(), Arc::new(egui::FontData::from_owned(face)));
-            icons.insert(0, "icons".into());
-        }
-        fonts
-            .families
-            .insert(FontFamily::Name("icons".into()), icons);
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
 
         ctx.all_styles_mut(|s| {
             s.text_styles = [
@@ -595,43 +719,48 @@ impl App {
         }
         sound::warm();
         {
-            // Looks for phones every 2 seconds, except while a job is using a phone.
-            let (tx, ctx, busy) = (app.tx.clone(), ctx.clone(), app.phone_job.clone());
-            thread::spawn(move || {
-                // The window hears only of changes, so it stays asleep while nothing happens.
-                let mut last = None;
-                loop {
-                    if !busy.load(Ordering::Relaxed) {
-                        let seen = (phone::detect(), phone::adb_installed());
-                        if last.as_ref() != Some(&seen) {
-                            if tx.send(Event::Msg(0, Msg::Phones(seen.0.clone()))).is_err() {
-                                break;
-                            }
-                            last = Some(seen);
-                            ctx.request_repaint();
-                        }
-                    } else {
-                        // A job may change what the phone list shows, such as the battery.
-                        last = None;
-                    }
-                    thread::sleep(Duration::from_secs(2));
+            // Looks for phones each time adb or Windows says a device changed, except while a
+            // job is using a phone.
+            let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
+            // The window hears only of changes, so it stays asleep while nothing happens.
+            let mut last = None;
+            phone::watch_phones(&app.lookout, move |list| {
+                let look = || (phone::detect_in(list()), phone::adb_installed());
+                if let Some((phones, _)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
+                    tx.send(Event::Msg(0, Msg::Phones(phones))).ok()?;
+                    ctx.request_repaint();
                 }
+                // A phone's battery is read again in a while.
+                Some(last.as_ref().is_some_and(|(phones, _)| {
+                    phones.iter().any(|p| matches!(p, Phone::Adb { .. }))
+                }))
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
-        // it was unpacking (a slow or network drive must not hold up the window).
-        remove_old_open_copies(&env::temp_dir(), std::process::id());
-        let dest = app.dest.clone();
-        thread::spawn(move || library::remove_stale_unpacks(&dest));
+        // it was unpacking (a slow or network drive must not hold up the window), and plain
+        // copies on their way to a phone, left by a restore that crashed. A full temp folder
+        // must not hold up the window either. Each skips what this run makes: its own folder,
+        // and push folders newer than a day.
+        let (dest, now) = (app.dest.clone(), std::time::SystemTime::now());
+        thread::spawn(move || {
+            jobs::caught(|| {
+                remove_old_open_copies(&env::temp_dir(), std::process::id());
+                restore::remove_old_push_copies(&env::temp_dir(), now);
+                library::remove_stale_unpacks(&dest)
+            })
+        });
         // A crash of the window itself still deletes this run's plain copies.
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if thread::current().name() == Some("main") {
                 store::remove_open_copies();
+                // The app is about to end: no key is left in memory for a crash report.
+                password::forget_keys_now();
             }
             before(info);
         }));
-        if cfg!(debug_assertions) && test_run() {
+        #[cfg(debug_assertions)]
+        if test_run() {
             app.intro = None;
             let spec = env::var("PB_FIXTURE").unwrap_or_default();
             for word in app.apply_fixture(ctx, &spec) {
@@ -650,7 +779,7 @@ impl App {
             tx,
             rx,
             busy: Arc::new(AtomicBool::new(false)),
-            phone_job: Arc::new(AtomicBool::new(false)),
+            lookout: phone::Lookout::default(),
             job_id: 0,
             tidying: None,
             phones_failed: Vec::new(),
@@ -658,6 +787,7 @@ impl App {
             airplane_tried: HashSet::new(),
             awake_tried: HashSet::new(),
             ask_busy: false,
+            renaming: false,
             closing_since: None,
             force_close: false,
             scan_id: 0,
@@ -694,8 +824,12 @@ impl App {
             stopped_at: None,
             tiles: None,
             free: None,
+            free_asked: 0,
             progress_from: Instant::now(),
+            timed: false,
+            counted: (0, 0),
             paused_at: None,
+            cancel: job::Cancel::new(),
             result: None,
             pair_addr: prefs.pair_addr,
             pair_code: String::new(),
@@ -707,9 +841,11 @@ impl App {
             brand: 0,
             help_from: Tab::Backup,
             job_page: Tab::Backup,
+            side_from: Tab::Backup,
             bar_h: 64.0,
             confirm_close: false,
             confirm_key_close: false,
+            key_close_ok: false,
             stop_only: false,
             closing: false,
             tab: Tab::Backup,
@@ -738,6 +874,7 @@ impl App {
             version: None,
             picker: None,
             from: None,
+            pair_names: HashMap::new(),
             to: None,
             safety: true,
             source: None,
@@ -747,11 +884,14 @@ impl App {
             tool_rx,
             tool: 0,
             tool_busy: None,
+            tool_cancel: job::Cancel::new(),
             stop_tool: false,
+            typed_secret: false,
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             tool_status: String::new(),
             tool_msg: None,
+            jpg_seen: None,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,
@@ -761,6 +901,7 @@ impl App {
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
+            frames: false,
         }
     }
 
@@ -781,7 +922,53 @@ impl App {
     }
 }
 
+impl App {
+    /// True while any dialog is up, which Esc closes first.
+    fn dialog_open(&self) -> bool {
+        self.wifi_open
+            || self.picker.is_some()
+            || self.choosing
+            || self.ask.is_some()
+            || self.confirm.is_some()
+            || self.stop_tool
+            || self.confirm_key_close
+            || self.confirm_close
+    }
+
+    /// Esc leaves a page for the one it opened from, unless it closed a dialog in this frame
+    /// (`dialog_was_open`) or a dialog is still up.
+    fn esc_after_dialogs(&mut self, ctx: &egui::Context, dialog_was_open: bool) {
+        if dialog_was_open || self.dialog_open() || !ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            return;
+        }
+        match self.tab {
+            // Privacy and License open from Settings.
+            Tab::Privacy | Tab::License => self.go(Tab::Settings),
+            Tab::Help => self.go(self.help_from),
+            // With the search box focused, Esc only leaves the box.
+            Tab::Read if ctx.memory(|m| m.focused().is_none()) => self.go(Tab::Tools),
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for App {
+    /// Job news is read here, not in `ui`: eframe calls only this while the window is
+    /// minimized, so a job that ends then still plays its sound and flashes the taskbar.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(ev) = self.rx.try_recv() {
+            self.on_event(ev);
+        }
+        while let Ok(done) = self.tool_rx.try_recv() {
+            self.on_tool(done);
+        }
+        // A recovery key copied a minute ago leaves the clipboard, minimized or not. Until
+        // then a repaint is asked for when the minute is up, which calls this again even
+        // while the window is minimized.
+        clip::clear_secret_when_due(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.auto_zoom(ui.ctx());
         // About a second first, so measured sizes and fading scroll bars have settled.
@@ -810,13 +997,15 @@ impl eframe::App for App {
                 .all_styles_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
             ui.ctx().request_repaint();
         }
-        while let Ok(ev) = self.rx.try_recv() {
-            self.on_event(ev);
-        }
-        while let Ok(done) = self.tool_rx.try_recv() {
-            self.on_tool(done);
+        if self.frames {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            eprintln!("PB_FIXTURE: frame {at}");
         }
 
+        // Esc that closes a dialog must not also leave the page under it.
+        let dialog_was_open = self.dialog_open();
         self.closing_window(ui.ctx());
         let t = tokens(ui.visuals().dark_mode);
         if self.wifi_open {
@@ -833,21 +1022,7 @@ impl eframe::App for App {
         // After the recovery key dialog, so this question shows on top of it.
         self.key_close_question(ui.ctx());
 
-        // Esc leaves Privacy and License for Settings, where they open from.
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            match self.tab {
-                Tab::Privacy | Tab::License => self.go(Tab::Settings),
-                Tab::Help => self.go(self.help_from),
-                _ => {}
-            }
-        }
-        // With the search box focused, Esc only leaves the box.
-        if self.tab == Tab::Read
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-            && ui.ctx().memory(|m| m.focused().is_none())
-        {
-            self.go(Tab::Tools);
-        }
+        self.esc_after_dialogs(ui.ctx(), dialog_was_open);
         // A side rail when there is room, a strip across the top when not, nothing on the intro.
         let full = ui.max_rect();
         let main = if self.intro.is_some() {
@@ -874,6 +1049,8 @@ impl eframe::App for App {
         // A copy a viewer still holds after a few tries goes at the next start.
         password::forget_keys();
         store::remove_open_copies();
+        // A recovery key still on the clipboard goes too, unless something was copied since.
+        clip::clear_secret_now();
         // An adb server the Store version started can keep its package "in use", so a Store
         // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
         if disk::is_packaged() {
@@ -892,5 +1069,133 @@ impl eframe::App for App {
         for (key, value) in self.prefs().to_kv() {
             storage.set_string(key, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_recovery_key_leaves_the_clipboard_on_time_while_minimized() {
+        // Minimized, eframe calls only `logic`: the minute must still be kept there.
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        clip::copied_at(Instant::now() - Duration::from_secs(61));
+
+        eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+
+        assert!(!clip::secret_waiting());
+    }
+
+    #[test]
+    fn a_job_that_ends_while_the_window_is_minimized_is_taken_in_without_drawing() {
+        // Minimized, eframe calls only `logic`, never `ui`: the end must still be read, so the
+        // done sound plays and the taskbar flashes then, not when the window is shown again.
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        app.sound = false;
+        app.job_id = 4;
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let end = jobs::End::Msg(Msg::Verified("backup".into(), Ok("ok".into())));
+        app.tx.send(Event::End(4, end)).unwrap();
+
+        eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+
+        assert!(!app.running());
+        assert!(app.verified.is_some());
+    }
+
+    #[test]
+    fn auto_zoom_comes_back_once_a_zoom_by_hand_is_reset() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        assert!(app.auto_zoom.is_some());
+        // A zoom set takes effect from the next frame.
+        let frame = |app: &mut App| {
+            let mut out = ctx.run_ui(Default::default(), |ui| app.auto_zoom(ui.ctx()));
+            out.textures_delta.clear();
+        };
+
+        // Ctrl and + zooms by hand: auto zoom stands aside.
+        ctx.set_zoom_factor(1.5);
+        frame(&mut app);
+        assert!(app.auto_zoom.is_none());
+        frame(&mut app);
+        assert!(app.auto_zoom.is_none());
+
+        // Ctrl and 0 puts the zoom back: auto zoom takes over again.
+        ctx.set_zoom_factor(1.0);
+        frame(&mut app);
+        assert!(app.auto_zoom.is_some());
+    }
+
+    #[test]
+    fn the_window_draws_with_dx12_and_with_opengl_only_where_dx12_is_missing() {
+        use eframe::wgpu::{AdapterInfo, Backend, DeviceType};
+        let mut adapters = [
+            AdapterInfo::new(DeviceType::Cpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Dx12),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Gl),
+            AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Dx12),
+        ];
+        adapters.sort_by_key(adapter_rank);
+        let order: Vec<_> = adapters
+            .iter()
+            .map(|a| (a.device_type, a.backend))
+            .collect();
+
+        assert_eq!(
+            order,
+            [
+                (DeviceType::DiscreteGpu, Backend::Dx12),
+                (DeviceType::IntegratedGpu, Backend::Dx12),
+                (DeviceType::DiscreteGpu, Backend::Gl),
+                (DeviceType::IntegratedGpu, Backend::Gl),
+                // Software drawing comes last, even with DX12.
+                (DeviceType::Cpu, Backend::Dx12),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_any_windows_font_every_family_the_app_names_still_exists() {
+        let fonts = app_fonts(|_| None);
+        for family in ["semibold", "icons"] {
+            assert!(
+                fonts
+                    .families
+                    .contains_key(&FontFamily::Name(family.into())),
+                "{family}"
+            );
+        }
+        assert_eq!(
+            fonts.families[&FontFamily::Name("icons".into())],
+            fonts.families[&FontFamily::Proportional]
+        );
+    }
+
+    #[test]
+    fn segoe_comes_first_when_windows_has_it() {
+        // Only stored here, never drawn, so any bytes do.
+        let bytes = b"a font file".to_vec();
+        let fonts = app_fonts(|file| (file == "segoeui.ttf").then(|| bytes.clone()));
+        assert_eq!(fonts.families[&FontFamily::Proportional][0], "segoe");
+        // No semibold file: bold falls back to the regular face.
+        assert_eq!(
+            fonts.families[&FontFamily::Name("semibold".into())][0],
+            "segoe"
+        );
     }
 }

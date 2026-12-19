@@ -1,28 +1,64 @@
 //! Finding adb and running its commands on a phone.
 
-use crate::job::{STOPPED, stopped};
+use crate::job::{JobError, stopped};
 use crate::phone::devices::{Kept, kept};
+use crate::phone::link::{Line, Link};
 use crate::phone::{AdbDevice, Device};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 /// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
 /// default Android SDK folder. Most people never install the SDK, so the adb this app downloads
-/// is the normal case.
+/// is the normal case. Only an adb signed by Google counts: this app's folder or PATH may hold
+/// any program of that name.
 pub fn adb_path() -> Option<PathBuf> {
-    // Every adb command asks, so the last answer is kept while that file is still there.
-    static FOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
+    // Every adb command asks, so the last answer is kept while that file is still there,
+    // unchanged.
+    static FOUND: Mutex<Option<(PathBuf, SystemTime)>> = Mutex::new(None);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if found.as_ref().is_none_or(|p| !p.is_file()) {
-        *found = find_adb();
+    if found
+        .as_ref()
+        .is_none_or(|(p, time)| file_time(p) != Some(*time))
+    {
+        *found = find_adb().and_then(|p| Some((file_time(&p)?, p)).map(|(t, p)| (p, t)));
     }
-    found.clone()
+    found.as_ref().map(|(p, _)| p.clone())
+}
+
+/// When the file at `path` last changed; None when it is not a file.
+fn file_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+}
+
+/// `trusted` for each adb file once while it is unchanged: checking a signature takes a moment,
+/// and with no good adb found the search runs on every adb command.
+fn trusted_once(path: &Path) -> bool {
+    static SEEN: Mutex<BTreeMap<(PathBuf, SystemTime), bool>> = Mutex::new(BTreeMap::new());
+    let Some(time) = file_time(path) else {
+        return false;
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    *seen
+        .entry((path.to_path_buf(), time))
+        .or_insert_with(|| trusted(path))
+}
+
+/// Windows checks the code signature (see `setup::signed_by_google`). Elsewhere there is none to
+/// check, and this app downloads nothing.
+fn trusted(path: &Path) -> bool {
+    if cfg!(windows) {
+        crate::phone::setup::signed_by_google(path)
+    } else {
+        true
+    }
 }
 
 fn find_adb() -> Option<PathBuf> {
@@ -31,18 +67,30 @@ fn find_adb() -> Option<PathBuf> {
         .unwrap_or_default();
     let sdk = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
-    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk)
+    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once)
 }
 
-/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`.
-fn find_adb_in(tools: &[PathBuf], on_path: Vec<PathBuf>, sdk: Option<PathBuf>) -> Option<PathBuf> {
+/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
+/// the first file there that `trusted` vouches for.
+fn find_adb_in(
+    tools: &[PathBuf],
+    on_path: Vec<PathBuf>,
+    sdk: Option<PathBuf>,
+    trusted: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
         .chain(on_path)
         .chain(sdk)
         .map(|d| d.join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file() && trusted(p))
+}
+
+/// The program `adb()` starts. With no adb found it is an empty name, which fails to start
+/// rather than letting the system search for some other program called adb.
+fn program(found: Option<PathBuf>) -> PathBuf {
+    found.unwrap_or_default()
 }
 
 pub fn adb_installed() -> bool {
@@ -52,16 +100,26 @@ pub fn adb_installed() -> bool {
 /// adb without a console window flashing up on every call.
 pub fn adb() -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut c = Command::new(adb_path().unwrap_or_else(|| "adb".into()));
+    let mut c = Command::new(program(adb_path()));
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     c
 }
 
+/// Set once the app ended the adb server as it closes: nothing may start it again.
+static SERVER_ENDED: AtomicBool = AtomicBool::new(false);
+
 /// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
 /// nothing to do about it while the app closes.
 pub fn stop_server() {
+    SERVER_ENDED.store(true, Ordering::Relaxed);
     stop_server_if(adb_installed());
+}
+
+/// True once [`stop_server`] ran: the phone list stops looking, as asking adb.exe for the list
+/// would start the server again.
+pub(crate) fn server_ended() -> bool {
+    SERVER_ENDED.load(Ordering::Relaxed)
 }
 
 /// `stop_server` when adb is `installed`; true when adb was asked.
@@ -79,10 +137,15 @@ pub(crate) const NO_ADB: &str =
 /// for unreadable folders) is ignored on purpose: we keep whatever could be read. A command
 /// that prints nothing for [`IDLE`] is ended only when the phone then fails to answer a quick
 /// command of its own, and the phone counts as stalled (see `interrupted`).
+/// Sent the direct way when it can be, by adb.exe otherwise (see `phone::link`).
 pub fn shell(serial: &str, cmd: &str) -> String {
-    let mut c = adb();
-    c.args(["-s", serial, "shell", cmd]);
-    String::from_utf8_lossy(&run_logged(c, TEXT)).into_owned()
+    printed_text(Link::local().run(serial, Line::Shell(cmd), TEXT))
+}
+
+/// What a command printed, as text. Text that is already UTF-8, as a phone's listing is, stays
+/// where it is instead of being copied: a listing of a million files is tens of megabytes.
+pub(crate) fn printed_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Runs a command and returns its stdout, or what it printed so far if Stop is pressed.
@@ -112,7 +175,7 @@ pub(crate) fn said_success(said: &str) -> bool {
 }
 
 /// `run_with`, with the command in the debug log.
-fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
+pub(super) fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
     let ran = run_with(&mut c, watch);
     let err = match ran.stalled {
@@ -125,16 +188,19 @@ fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
 
 /// When `run_with` gives up on a command that is still running.
 #[derive(Clone, Copy)]
-struct Watch {
+pub(crate) struct Watch {
     /// How long it may print nothing before the phone is asked whether it still answers; None
     /// for a copy, which prints nothing while it works.
-    idle: Option<Duration>,
+    pub(crate) idle: Option<Duration>,
     /// Whether the phone still answers a quick command of its own.
-    answers: fn(&str) -> bool,
+    pub(crate) answers: fn(&str) -> bool,
     /// How often to ask adb whether the phone the command names is still there.
-    every: Duration,
+    pub(crate) every: Duration,
     /// The most it may print, in bytes.
-    most: usize,
+    pub(crate) most: usize,
+    /// Whether Stop ends it: [`stopped`] for most commands, never for a step that must report
+    /// what it did.
+    pub(crate) stop: fn() -> bool,
 }
 
 /// The most one phone command may print: far above a listing of a million files, but a
@@ -153,26 +219,37 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// Whether the phone runs a quick command of its own: a phone busy with a slow command still
 /// does, a phone that stopped answering does not.
 fn answers(serial: &str) -> bool {
-    logged_for(
-        adb().args(["-s", serial, "shell", "echo", "phone-backup-here"]),
-        ANSWER_WITHIN,
-    )
-    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("phone-backup-here"))
+    Link::local()
+        .quick(
+            serial,
+            Line::Shell("echo phone-backup-here"),
+            ANSWER_WITHIN,
+            MAX_QUICK_OUTPUT,
+        )
+        .is_ok_and(|o| String::from_utf8_lossy(&o).contains("phone-backup-here"))
 }
 
 /// Copies, installs and reads print nothing while they work: only a phone that is gone ends
 /// them.
-const COPY: Watch = Watch {
+pub(crate) const COPY: Watch = Watch {
     idle: None,
     answers,
     every: Duration::from_secs(15),
     most: MAX_OUTPUT,
+    stop: stopped,
 };
 
 /// Shell commands: one silent for [`IDLE`] on a phone that no longer answers is ended too.
-const TEXT: Watch = Watch {
+pub(crate) const TEXT: Watch = Watch {
     idle: Some(IDLE),
     ..COPY
+};
+
+/// Shell commands that must report what they did, such as a delete: as [`TEXT`], but Stop
+/// does not end them.
+pub(crate) const THROUGH: Watch = Watch {
+    stop: || false,
+    ..TEXT
 };
 
 /// What a command run by `run_with` did.
@@ -208,12 +285,15 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     else {
         return Ran::default();
     };
+    count_start(c);
     let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
     let printed = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
     let counter = printed.clone();
+    let (closed, mut ending) = closing();
     let reader = std::thread::spawn(move || {
+        let _closed = closed;
         let mut out = Vec::new();
         let mut buf = [0; 8192];
         if let Some(s) = stdout.as_mut() {
@@ -233,9 +313,7 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let errors = tail(child.stderr.take(), ERR_TAIL);
     let (mut code, mut stalled) = (None, false);
     let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
-    // Most adb commands end within milliseconds: check often at first, then less often, so a
-    // quick command is not held up and a long pull does not keep a core busy.
-    let mut nap = Duration::from_millis(1);
+    let mut nap = FIRST_NAP;
     loop {
         match child.try_wait() {
             Ok(None) => {
@@ -256,13 +334,12 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
                         asked = Instant::now();
                         !connected(s)
                     });
-                if stopped() || stalled || gone {
+                if (watch.stop)() || stalled || gone {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
                 }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
+                nap = wait(&mut ending, nap);
             }
             Ok(Some(status)) => {
                 code = status.code();
@@ -285,6 +362,40 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     }
 }
 
+/// The first wait between two looks at a running command. Most adb commands end within
+/// milliseconds: it is looked at often at first, then less often, so a long pull does not keep
+/// a core busy.
+const FIRST_NAP: Duration = Duration::from_millis(1);
+
+/// The longest wait between two looks at a running command.
+const LONGEST_NAP: Duration = Duration::from_millis(50);
+
+/// What a thread reading a command's output holds until that output closes, as it does when the
+/// command ends, and what [`wait`] hears that on.
+fn closing() -> (mpsc::Sender<()>, Option<mpsc::Receiver<()>>) {
+    let (closed, ending) = mpsc::channel();
+    (closed, Some(ending))
+}
+
+/// Waits `nap` before a command is looked at again, or less: until its output closes, so its end
+/// is seen at once instead of up to [`LONGEST_NAP`] late. Returns the next wait: twice as long,
+/// up to the longest, or the first again once the output closed, as the command is then
+/// ending. After that it waits on the timer alone, for a command that goes on with its output
+/// closed, or whose output a program it started still holds.
+fn wait(ending: &mut Option<mpsc::Receiver<()>>, nap: Duration) -> Duration {
+    let Some(closes) = ending else {
+        std::thread::sleep(nap);
+        return (nap * 2).min(LONGEST_NAP);
+    };
+    match closes.recv_timeout(nap) {
+        Err(mpsc::RecvTimeoutError::Timeout) => (nap * 2).min(LONGEST_NAP),
+        _ => {
+            *ending = None;
+            FIRST_NAP
+        }
+    }
+}
+
 /// The phone a command names with `-s`, if any.
 fn serial_of(c: &Command) -> Option<String> {
     let mut args = c.get_args();
@@ -295,14 +406,14 @@ fn serial_of(c: &Command) -> Option<String> {
 /// Phones that stopped answering during the running job.
 static STALLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
-fn stall(serial: &str) {
+pub(super) fn stall(serial: &str) {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(serial.to_string());
 }
 
-fn stalled(serial: &str) -> bool {
+pub(super) fn stalled(serial: &str) -> bool {
     STALLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -342,8 +453,23 @@ pub fn logged(c: &mut Command) -> std::io::Result<Output> {
 
 /// `logged`, given up after `limit`: the command is ended and the error is `TimedOut`.
 pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    logged_up_to(c, limit, MAX_QUICK_OUTPUT)
+}
+
+/// `logged_for`, for a command that may print as much as a listing of the whole phone: up to
+/// the same most as a backup's own listing.
+pub(crate) fn logged_listing(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    logged_up_to(c, limit, MAX_OUTPUT)
+}
+
+/// `logged_for`, ended once it prints more than `most` bytes to one output.
+pub(super) fn logged_up_to(
+    c: &mut Command,
+    limit: Duration,
+    most: usize,
+) -> std::io::Result<Output> {
     let started = Instant::now();
-    let out = output_within(c, limit);
+    let out = output_within(c, limit, most);
     let code = out.as_ref().ok().and_then(|o| o.status.code());
     let err = out
         .as_ref()
@@ -356,35 +482,66 @@ pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Ou
     out
 }
 
-/// Runs `c` and collects what it printed, ending it when it takes longer than `limit`.
-fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+/// The most a quick adb command may print to each of its outputs. Quick commands answer in a few
+/// lines; a phone that floods one must not fill this computer's memory.
+pub(crate) const MAX_QUICK_OUTPUT: usize = 16 << 20;
+
+/// Runs `c` and collects what it printed, ending it when it takes longer than `limit` or prints
+/// more than `most` bytes to one output (then the error is `InvalidData`).
+fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Result<Output> {
     let started = Instant::now();
     let mut child = c
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    count_start(c);
     // Read in threads so a long answer cannot fill a pipe and stall the command.
-    fn read_all(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    let too_long = Arc::new(AtomicBool::new(false));
+    // Both outputs closed: the command is ending.
+    let (closed, mut ending) = closing();
+    let read_all = |pipe: Option<Box<dyn Read + Send>>| {
+        let (too_long, closed) = (too_long.clone(), closed.clone());
         std::thread::spawn(move || {
+            let _closed = closed;
             let mut out = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut out);
+            if let Some(pipe) = pipe {
+                // One past the most marks the answer as too long.
+                let _ = pipe.take(most as u64 + 1).read_to_end(&mut out);
+                if out.len() > most {
+                    too_long.store(true, Ordering::Relaxed);
+                }
             }
             out
         })
-    }
-    let stdout = read_all(child.stdout.take());
-    let stderr = read_all(child.stderr.take());
-    let mut nap = Duration::from_millis(1);
+    };
+    let stdout = read_all(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = read_all(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    drop(closed);
+    let mut nap = FIRST_NAP;
     let status = loop {
         let waited = child.try_wait();
         match waited {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(Duration::from_millis(50));
+            Ok(None) if too_long.load(Ordering::Relaxed) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the answer was too long",
+                ));
             }
+            Ok(None) if started.elapsed() < limit => nap = wait(&mut ending, nap),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -395,10 +552,20 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
             }
         }
     };
+    let (stdout, stderr) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    if too_long.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the answer was too long",
+        ));
+    }
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
 }
 
@@ -407,40 +574,117 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
 fn log_adb(c: &Command, code: Option<i32>, err: &str, started: Instant) {
     use std::io::Write;
     if std::env::var_os("PB_LOG").is_some()
-        && let Ok(mut log) = fs::File::options()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("phone-backup-adb.log"))
+        && let Ok(mut log) =
+            crate::disk::open_own_log(&std::env::temp_dir().join("phone-backup-adb.log"))
     {
         let ms = started.elapsed().as_millis();
         let err = err.trim();
+        let c = for_log(c);
         let _ = match err.is_empty() {
-            true => writeln!(log, "{code:?} {ms} ms {c:?}"),
-            false => writeln!(log, "{code:?} {ms} ms {c:?} said: {err:?}"),
+            true => writeln!(log, "{code:?} {ms} ms {c}"),
+            false => writeln!(log, "{code:?} {ms} ms {c} said: {err:?}"),
         };
     }
 }
 
-/// True while adb still sees the phone. Listing commands just return nothing when it is gone.
-pub fn connected(serial: &str) -> bool {
-    logged_for(adb().args(["-s", serial, "get-state"]), QUICK)
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
+/// [`log_adb`] for a command sent the direct way, or handed from there to adb.exe: the log
+/// names its program `adb-server`.
+pub(super) fn log_direct(args: &[String], code: Option<i32>, said: &str, started: Instant) {
+    if std::env::var_os("PB_LOG").is_some() {
+        let mut c = Command::new("adb-server");
+        c.args(args);
+        log_adb(&c, code, said, started);
+    }
 }
 
-pub const DISCONNECTED: &str = "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue.";
+/// [`log_adb`] for a request to the helper app, named by `words`, with what it `said`: the log
+/// names its program `helper`.
+pub(super) fn log_helper(words: &[&str], said: &str, started: Instant) {
+    if std::env::var_os("PB_LOG").is_some() {
+        let mut c = Command::new("helper");
+        c.args(words);
+        log_adb(&c, Some(0), said, started);
+    }
+}
 
-pub const STALLED_PHONE: &str = "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again.";
+/// adb.exe processes started for each phone, for tests that count them.
+#[cfg(test)]
+static STARTED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Counts a start of `c`, by the phone it names.
+fn count_start(c: &Command) {
+    #[cfg(test)]
+    if let Some(serial) = serial_of(c) {
+        *STARTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(serial)
+            .or_default() += 1;
+    }
+    let _ = c;
+}
+
+/// How many adb.exe processes were started for the phone `serial` so far. Tests only.
+#[cfg(test)]
+pub(crate) fn adb_started(serial: &str) -> usize {
+    STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(serial)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Stands in the log for a secret.
+const HIDDEN: &str = "***";
+
+/// `c` as the log shows it: the helper's token, proof and key and a Wi-Fi pairing code are hidden,
+/// since the log is a plain file anyone on this computer may read.
+fn for_log(c: &Command) -> String {
+    let args: Vec<String> = c
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let pair = args.iter().position(|a| a == "pair");
+    let shown: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match pair {
+            // adb pair <address> <code>
+            Some(p) if i == p + 2 => HIDDEN.to_string(),
+            _ => hide_extras(a),
+        })
+        .collect();
+    format!("{:?} {shown:?}", c.get_program())
+}
+
+/// `arg` with the value after each `--es token`, `--es proof` and `--es key` hidden.
+fn hide_extras(arg: &str) -> String {
+    let words: Vec<&str> = arg.split(' ').collect();
+    let mut out = Vec::with_capacity(words.len());
+    for (i, w) in words.iter().enumerate() {
+        let secret =
+            i >= 2 && words[i - 2] == "--es" && matches!(words[i - 1], "token" | "proof" | "key");
+        out.push(if secret { HIDDEN } else { w });
+    }
+    out.join(" ")
+}
+
+/// True while adb still sees the phone. Listing commands just return nothing when it is gone.
+pub fn connected(serial: &str) -> bool {
+    Link::local().connected(serial)
+}
 
 /// Why the running job must end now: Stop was pressed, the phone stopped answering or it is
 /// gone. Output read from the phone just before this answered Some is cut short and must not
 /// be saved.
-pub fn interrupted(serial: &str) -> Option<&'static str> {
+pub fn interrupted(serial: &str) -> Option<JobError> {
     if stopped() {
-        Some(STOPPED)
+        Some(JobError::Stopped)
     } else if stalled(serial) {
-        Some(STALLED_PHONE)
+        Some(JobError::Stalled)
     } else if !connected(serial) {
-        Some(DISCONNECTED)
+        Some(JobError::Disconnected)
     } else {
         None
     }
@@ -469,12 +713,19 @@ pub fn storage_names(out: &str) -> Option<Vec<String>> {
 /// ro.serialno is the same over USB and Wi-Fi, unlike the adb serial.
 /// Not stoppable like `shell`: the phone list calls it too, and Stop stays set after a job ends.
 pub fn phone_id(serial: &str) -> String {
-    let out = logged_for(
-        adb().args(["-s", serial, "shell", "getprop ro.serialno"]),
-        QUICK,
-    )
-    .map(|o| o.stdout)
-    .unwrap_or_default();
+    id_in(serial, &Link::local())
+}
+
+/// `ro.serialno` of the phone `serial`, asked the way `link` goes; `serial` when it gives none.
+pub(super) fn id_in(serial: &str, link: &Link) -> String {
+    let out = link
+        .quick(
+            serial,
+            Line::Shell("getprop ro.serialno"),
+            QUICK,
+            MAX_QUICK_OUTPUT,
+        )
+        .unwrap_or_default();
     match String::from_utf8_lossy(&out).trim() {
         "" => serial.to_string(),
         s => s.to_string(),
@@ -579,6 +830,34 @@ pub fn shell_each(serial: &str, cmd: &str, paths: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_command_that_prints_too_much_is_ended() {
+        let started = Instant::now();
+
+        let out = output_within(&mut endless(), Duration::from_secs(30), 64 << 10);
+
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_short_answer_is_kept_whole() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo hello"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo hello"]);
+            c
+        };
+
+        let out = output_within(&mut c, Duration::from_secs(30), 64 << 10).unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
     use crate::phone::device::answered;
 
     #[test]
@@ -607,7 +886,35 @@ mod tests {
         fs::write(&adb_exe, "").unwrap();
 
         let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(find_adb_in(&dirs, vec![], None), Some(adb_exe));
+        assert_eq!(find_adb_in(&dirs, vec![], None, &|_| true), Some(adb_exe));
+    }
+
+    #[test]
+    fn an_adb_not_signed_by_google_beside_the_app_is_skipped() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        fs::write(app.path().join(name), "MZ").unwrap();
+        let good = tools.path().join("platform-tools").join(name);
+        fs::create_dir(good.parent().unwrap()).unwrap();
+        fs::write(&good, "MZ").unwrap();
+
+        let dirs = [app.path().into(), tools.path().into()];
+        let only_good = |p: &Path| p == good;
+        assert_eq!(
+            find_adb_in(&dirs, vec![], None, &only_good),
+            Some(good.clone())
+        );
+        assert_eq!(find_adb_in(&dirs[..1], vec![], None, &only_good), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unsigned_adb_is_not_trusted() {
+        let app = tempfile::tempdir().unwrap();
+        let planted = app.path().join("adb.exe");
+        fs::write(&planted, "MZ").unwrap();
+        assert!(!trusted_once(&planted));
     }
 
     #[test]
@@ -791,6 +1098,34 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
+    #[test]
+    fn stop_ends_a_command_at_once() {
+        let (mut c, tick) = ticking();
+        let started = Instant::now();
+
+        let ran = run_with(
+            &mut c,
+            Watch {
+                stop: || true,
+                ..TEXT
+            },
+        );
+
+        assert_eq!(ran.code, None);
+        assert!(started.elapsed() < tick * 2);
+    }
+
+    #[test]
+    fn a_step_run_through_goes_on_to_its_end() {
+        let (mut c, _) = ticking();
+
+        let ran = run_with(&mut c, THROUGH);
+
+        assert_eq!(ran.code, Some(0));
+        assert!(!(THROUGH.stop)());
+        assert!(!ran.stalled);
+    }
+
     /// A command for the phone `serial` that prints nothing for a while, then "done".
     fn silent_on(serial: &str) -> Command {
         let mut c = if cfg!(windows) {
@@ -880,7 +1215,7 @@ mod tests {
         let why = interrupted("stalled-test-phone");
 
         forget_stalled();
-        assert_eq!(why, Some(STALLED_PHONE));
+        assert_eq!(why, Some(JobError::Stalled));
     }
 
     #[test]
@@ -903,10 +1238,179 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(4));
     }
 
+    /// A command that prints the file at `path`.
+    fn print(path: &std::path::Path) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.arg("/c").arg("type").arg(path);
+            c
+        } else {
+            let mut c = Command::new("cat");
+            c.arg(path);
+            c
+        }
+    }
+
+    #[test]
+    fn a_listing_longer_than_a_quick_answer_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listing.txt");
+        // A phone of about 250,000 files prints this much.
+        let line = "1234 1767225600 /sdcard/DCIM/Camera/IMG_20260101_123456.jpg\n";
+        let text = line.repeat(MAX_QUICK_OUTPUT / line.len() + 1);
+        fs::write(&path, &text).unwrap();
+
+        let quick = logged_for(&mut print(&path), Duration::from_secs(60));
+        let listing = logged_listing(&mut print(&path), Duration::from_secs(60)).unwrap();
+
+        assert_eq!(
+            quick.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidData)
+        );
+        assert_eq!(listing.stdout.len(), text.len());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_ends_as_soon_as_its_output_closes() {
+        let (closed, mut ending) = closing();
+        std::thread::spawn(move || drop(closed)).join().unwrap();
+
+        // Without the close this would wait an hour.
+        let next = wait(&mut ending, Duration::from_secs(3600));
+
+        assert_eq!(next, FIRST_NAP);
+        assert!(ending.is_none());
+    }
+
+    #[test]
+    fn the_wait_for_a_command_grows_while_its_output_is_open() {
+        let (_closed, mut ending) = closing();
+
+        let next = wait(&mut ending, FIRST_NAP);
+
+        assert_eq!(next, FIRST_NAP * 2);
+        assert!(ending.is_some());
+    }
+
+    #[test]
+    fn printed_text_keeps_utf8_where_it_is_and_mends_the_rest() {
+        let utf8 = "5 1700000000 /sdcard/café.jpg\n".as_bytes().to_vec();
+        let at = utf8.as_ptr();
+
+        let text = printed_text(utf8);
+
+        assert_eq!(text.as_ptr(), at);
+        assert_eq!(printed_text(vec![b'a', 0xff]), "a\u{fffd}");
+    }
+
     #[test]
     fn a_quick_command_gives_its_output() {
         let out = logged_for(&mut quick(), Duration::from_secs(30)).unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn with_no_adb_found_nothing_else_is_started() {
+        assert_eq!(program(None), PathBuf::new());
+        assert!(Command::new(program(None)).output().is_err());
+        let found = PathBuf::from("tools").join("adb");
+        assert_eq!(program(Some(found.clone())), found);
+    }
+
+    #[test]
+    fn the_log_hides_the_helper_secrets_and_the_pairing_code() {
+        let mut start = Command::new("adb");
+        start.args([
+            "-s",
+            "R5CT",
+            "shell",
+            "am start-foreground-service -n x/.S --es token abc123 --es proof def456",
+        ]);
+        let line = for_log(&start);
+        assert!(
+            !line.contains("abc123") && !line.contains("def456"),
+            "{line}"
+        );
+        assert!(line.contains("--es token *** --es proof ***"), "{line}");
+
+        // The key the helper's screens are opened with.
+        let mut screen = Command::new("adb");
+        screen.args([
+            "-s",
+            "R5CT",
+            "shell",
+            "am start -n x/.N --es key k3y9 --ez done true",
+        ]);
+        let line = for_log(&screen);
+        assert!(!line.contains("k3y9"), "{line}");
+        assert!(line.contains("--es key *** --ez done true"), "{line}");
+        assert!(line.contains("R5CT"), "{line}");
+
+        let mut pair = Command::new("adb");
+        pair.args(["pair", "192.168.1.5:37111", "482913"]);
+        let line = for_log(&pair);
+        assert!(
+            !line.contains("482913") && line.contains("192.168.1.5:37111"),
+            "{line}"
+        );
+
+        let mut plain = Command::new("adb");
+        plain.args(["-s", "R5CT", "shell", "getprop ro.build.version.sdk"]);
+        assert!(for_log(&plain).contains("getprop ro.build.version.sdk"));
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+
+        /// `args` as a command.
+        fn command(args: &[&str]) -> Command {
+            let mut c = Command::new(args[0]);
+            c.args(&args[1..]);
+            c
+        }
+
+        /// The middle time of `times` runs of `job`, in milliseconds.
+        fn median_ms(times: usize, job: impl Fn()) -> f64 {
+            let mut took: Vec<f64> = (0..times)
+                .map(|_| {
+                    let started = Instant::now();
+                    job();
+                    started.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            took.sort_by(f64::total_cmp);
+            took[times / 2]
+        }
+
+        /// How much later than `Command::output` the app's runners notice a command has ended:
+        /// on a quick command, run 30 times, and on one of about a second, run 5 times.
+        #[test]
+        #[ignore = "timing run"]
+        fn the_command_runners_wait_against_output() {
+            let (quick, second): (&[&str], &[&str]) = if cfg!(windows) {
+                (&["cmd", "/c", "exit"], &["ping", "-n", "2", "127.0.0.1"])
+            } else {
+                (&["true"], &["sleep", "1"])
+            };
+            for (what, args, times) in [("quick", quick, 30), ("1 s", second, 5)] {
+                let plain = median_ms(times, || {
+                    command(args).output().unwrap();
+                });
+                let ran = median_ms(times, || {
+                    run(command(args));
+                });
+                let log = median_ms(times, || {
+                    logged(&mut command(args)).unwrap();
+                });
+
+                println!(
+                    "poll: {what} command (median of {times}): output {plain:.1} ms; run {ran:.1} ms ({:+.1}); logged {log:.1} ms ({:+.1})",
+                    ran - plain,
+                    log - plain
+                );
+            }
+        }
     }
 }

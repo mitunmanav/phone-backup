@@ -5,6 +5,8 @@
 //! an unplug. Over File transfer the app cannot change the setting.
 
 use super::Device;
+use super::changed::{Changed, mark_of, put_back_left};
+use super::devices::is_wifi;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,27 +17,15 @@ const SETTING: &str = "global stay_on_while_plugged_in";
 /// `_USB` and `_WIRELESS`: 1, 2 and 4).
 const EVERY_CHARGER: u8 = 7;
 
-/// Where the marks are kept: the app's own folder, or the temporary folder without one.
+/// Where the marks are kept: in the app's state folder, which a restart keeps.
 pub fn awake_marks() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Phone Backup")
-        .join("awake")
+    crate::disk::state_dir().join("awake")
 }
 
-/// The mark of the phone with adb serial `serial` in `marks`.
-fn mark_of(marks: &Path, serial: &str) -> PathBuf {
-    let name: String = serial
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    marks.join(name)
-}
-
-/// Whether a job changed the setting on this phone and has not put it back yet.
-pub fn awake_marked(marks: &Path, serial: &str) -> bool {
-    mark_of(marks, serial).exists()
+/// Whether any phone has a mark in `marks`, so a phone may need its setting put back. Asking a
+/// phone which one it is takes a call over adb; this takes none.
+pub fn awake_marked(marks: &Path) -> bool {
+    fs::read_dir(marks).is_ok_and(|mut d| d.next().is_some())
 }
 
 /// The setting from what `settings get` printed: Some(None) when it is not set, None when the
@@ -66,58 +56,52 @@ fn set(device: &dyn Device, value: Option<u8>) -> bool {
     get(device) == Some(value)
 }
 
-/// Puts the setting back to `before` and removes the mark. False when the phone did not answer.
-fn put_back(device: &dyn Device, marks: &Path, before: Option<u8>) -> bool {
-    let back = set(device, before);
-    if back {
-        let _ = fs::remove_file(mark_of(marks, device.serial()));
+/// Puts the setting back to the value its mark holds. False when the phone did not answer, or
+/// the mark holds no value.
+fn put_back(device: &dyn Device, note: &str) -> bool {
+    read(note).is_some_and(|before| set(device, before))
+}
+
+/// What the phone's mark is named after: its own serial number, which stays the same over USB
+/// and Wi-Fi. A phone that gives none over Wi-Fi, where the adb serial is an address that changes
+/// with each connection, is named by Android's ID for it; None when it gives neither, as a mark
+/// under its address would never be found again.
+fn mark_key(device: &dyn Device) -> Option<String> {
+    let id = device.id();
+    if id != device.serial() || !is_wifi(&id) {
+        return Some(id);
     }
-    back
+    device.android_id().map(|a| format!("android_id {a}"))
 }
 
-/// Keeps the phone awake on any charger until dropped, then puts the setting back.
-pub struct Awake<'a> {
-    device: &'a dyn Device,
-    marks: PathBuf,
-    before: Option<u8>,
-}
-
-impl Drop for Awake<'_> {
-    fn drop(&mut self) {
-        put_back(self.device, &self.marks, self.before);
-    }
-}
-
-/// Turns on "stay awake while charging" for a job, keeping the chargers the user had picked.
-/// Marked first, so no way out of the job leaves it changed unmarked. None, with nothing
-/// changed, when the phone cannot say what the setting is or the mark cannot be saved.
-pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Awake<'a>> {
+/// Turns on "stay awake while charging" for a job, keeping the chargers the user had picked,
+/// until the returned guard is dropped. Marked first, so no way out of the job leaves it changed
+/// unmarked. None, with nothing changed, when the phone cannot say what the setting is, the
+/// mark cannot be saved or the phone has nothing to name it after (see `mark_key`).
+pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
+    let key = mark_key(device)?;
     let now = get(device)?;
-    let mark = mark_of(marks, device.serial());
+    let mark = mark_of(marks, &key);
     // A mark left by a crash or an unplug holds the value from before that job.
-    let before = match fs::read_to_string(&mark).ok().and_then(|s| read(&s)) {
-        Some(before) => before,
-        None => {
-            let text = now.map_or("null".into(), |v| v.to_string());
-            fs::create_dir_all(marks)
-                .and_then(|_| fs::write(&mark, text))
-                .ok()?;
-            now
-        }
-    };
-    set(device, Some(before.unwrap_or(0) | EVERY_CHARGER));
-    Some(Awake {
-        device,
-        marks: marks.to_path_buf(),
-        before,
+    let before = fs::read_to_string(&mark)
+        .ok()
+        .and_then(|s| read(&s))
+        .unwrap_or(now);
+    let note = before.map_or("null".into(), |v| v.to_string());
+    Changed::change(device, mark, &note, put_back, || {
+        set(device, Some(before.unwrap_or(0) | EVERY_CHARGER));
+        // Not put back when the phone did not take it: the guard does that at the end.
+        true
     })
 }
 
 /// When a job left the setting changed (see `stay_awake`), puts it back: Some(true) when it did,
 /// Some(false) when the phone did not answer, None when nothing was left changed.
 pub fn awake_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
-    let before = read(&fs::read_to_string(mark_of(marks, device.serial())).ok()?)?;
-    Some(put_back(device, marks, before))
+    let mark = mark_of(marks, &mark_key(device)?);
+    // A mark that holds no value is not a change left behind.
+    read(&fs::read_to_string(&mark).ok()?)?;
+    put_back_left(device, &mark, put_back)
 }
 
 #[cfg(test)]
@@ -133,12 +117,135 @@ mod tests {
         }
     }
 
+    /// A phone that keeps the setting in memory and lists the shell lines it ran. Its adb serial
+    /// is also what `id` gives, as for a phone that gives no serial number of its own.
+    struct Settings {
+        value: std::sync::Mutex<Option<u8>>,
+        ran: std::sync::Mutex<Vec<String>>,
+        serial: &'static str,
+        android_id: Option<&'static str>,
+    }
+
+    impl Settings {
+        fn new(serial: &'static str, value: Option<u8>) -> Self {
+            Settings {
+                value: value.into(),
+                ran: Vec::new().into(),
+                serial,
+                android_id: None,
+            }
+        }
+    }
+
+    impl Device for Settings {
+        fn serial(&self) -> &str {
+            self.serial
+        }
+        fn id(&self) -> String {
+            self.serial.into()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.map(String::from)
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.ran.lock().unwrap().push(line.into());
+            let mut value = self.value.lock().unwrap();
+            if let Some(v) = line.strip_prefix(&format!("settings put {SETTING} ")) {
+                *value = v.parse().ok();
+            } else if line == format!("settings delete {SETTING}") {
+                *value = None;
+            }
+            Ok(value.map_or("null".into(), |v| v.to_string()))
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
     #[test]
-    fn every_serial_gets_a_mark_name_windows_allows() {
-        let marks = Path::new("m");
-        assert_eq!(
-            mark_of(marks, "192.168.1.20:5555"),
-            marks.join("192_168_1_20_5555")
+    fn a_mark_that_cannot_be_saved_whole_changes_nothing() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings::new("R58M123", Some(2));
+        for step in [
+            crate::disk::WriteStep::Reserve,
+            crate::disk::WriteStep::Write,
+            crate::disk::WriteStep::Sync,
+            crate::disk::WriteStep::Rename,
+        ] {
+            crate::disk::fail_writes_at(Some(step));
+            let awake = stay_awake(&phone, marks.path());
+            crate::disk::fail_writes_at(None);
+
+            assert!(awake.is_none(), "{step:?}");
+            assert!(!awake_marked(marks.path()), "{step:?}");
+            assert_eq!(*phone.value.lock().unwrap(), Some(2), "{step:?}");
+        }
+        assert!(
+            phone
+                .ran
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|l| l.starts_with("settings get"))
         );
+
+        let awake = stay_awake(&phone, marks.path()).unwrap();
+        assert_eq!(*phone.value.lock().unwrap(), Some(2 | EVERY_CHARGER));
+        drop(awake);
+        assert_eq!(*phone.value.lock().unwrap(), Some(2));
+        assert!(!awake_marked(marks.path()));
+    }
+
+    #[test]
+    fn over_wifi_a_phone_with_no_serial_number_is_marked_by_its_android_id() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings {
+            android_id: Some("a1b2c3d4"),
+            ..Settings::new("192.168.1.5:5555", Some(2))
+        };
+
+        // Left on, as by a crash.
+        std::mem::forget(stay_awake(&phone, marks.path()).unwrap());
+
+        assert!(mark_of(marks.path(), "android_id a1b2c3d4").exists());
+        assert!(!mark_of(marks.path(), "192.168.1.5:5555").exists());
+        let again = Settings {
+            android_id: Some("a1b2c3d4"),
+            ..Settings::new("192.168.1.5:41235", Some(2 | EVERY_CHARGER))
+        };
+        assert_eq!(awake_left_on(&again, marks.path()), Some(true));
+        assert_eq!(*again.value.lock().unwrap(), Some(2));
+        assert!(!awake_marked(marks.path()));
+    }
+
+    #[test]
+    fn over_wifi_a_phone_with_nothing_to_name_it_by_is_not_kept_awake() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings::new("192.168.1.5:5555", Some(2));
+
+        assert!(stay_awake(&phone, marks.path()).is_none());
+
+        assert_eq!(*phone.value.lock().unwrap(), Some(2));
+        assert!(!awake_marked(marks.path()));
+    }
+
+    #[test]
+    fn over_usb_the_mark_keeps_the_serial_number() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings::new("R58M123", Some(2));
+
+        std::mem::forget(stay_awake(&phone, marks.path()).unwrap());
+
+        assert!(mark_of(marks.path(), "R58M123").exists());
     }
 }

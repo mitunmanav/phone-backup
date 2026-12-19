@@ -6,6 +6,8 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "dependencies": {
-    "ignore": "7.0.17"
+    "html-validate": "11.27.0",
+    "ignore": "7.0.17",
+    "lighthouse": "13.7.0"
   }
 }

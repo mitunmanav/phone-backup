@@ -1,7 +1,10 @@
+#[cfg(any(debug_assertions, test))]
 use crate::*;
 
-/// Test data for checking the layout against realistic worst cases. Never shown in release builds.
+/// Test data for checking the layout against realistic worst cases. Only `Real` is ever made in
+/// a release build: the test data itself is left out of it.
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) enum Fixture {
     Real,
     Worst,
@@ -11,6 +14,7 @@ pub(crate) enum Fixture {
     Pixel,
 }
 
+#[cfg(any(debug_assertions, test))]
 impl App {
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
@@ -221,12 +225,13 @@ impl App {
     }
 }
 
+#[cfg(any(debug_assertions, test))]
 impl App {
     // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
     // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
-    // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>]" opens
+    // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>] [frames]" opens
     // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
-    // picture of the window and closes.
+    // picture of the window and closes; frames prints a line with the time of each frame drawn.
     // update=working|new|same|failed also shows that result of Check for updates.
     /// Returns the words it does not know.
     pub(crate) fn apply_fixture(&mut self, ctx: &egui::Context, spec: &str) -> Vec<String> {
@@ -254,10 +259,10 @@ impl App {
                     let run = |name: &str, how: &str, added: usize, replaced: usize| library::Run {
                         name: name.into(),
                         how: how.into(),
-                        added: vec![(String::new(), 0); added],
+                        added: vec![(disk::BackupRel::fixed("files/a.jpg"), 0); added],
                         replaced: vec![
                             library::Replaced {
-                                path: String::new(),
+                                path: disk::BackupRel::fixed("files/a.jpg"),
                                 size: 0,
                                 sum: None,
                             };
@@ -297,6 +302,7 @@ impl App {
                                 all: false,
                                 pending: None,
                                 recovery: false,
+                                finish: None,
                             },
                         ),
                         "unlock" => Ask::Unlock(
@@ -357,7 +363,7 @@ impl App {
                 "pickfiles" => self.open_phone_picker(),
                 "stopask" => (self.confirm_close, self.stop_only) = (true, true),
                 "paused" => {
-                    job::PAUSE.store(true, Ordering::Relaxed);
+                    self.cancel.pause(true);
                     self.paused_at = Some(Instant::now());
                 }
                 "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
@@ -383,6 +389,7 @@ impl App {
                     self.now = r"/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4".into();
                     self.fraction = Some(0.375);
                     self.progress_from = Instant::now() - Duration::from_secs(431);
+                    self.timed = true;
                     self.tiles = Some((
                         [19_200_000_000, 0, 0, 0, 0, 0],
                         [
@@ -426,7 +433,7 @@ impl App {
                     }]));
                 }
                 "stopped" => {
-                    self.result = Some(Err("You stopped the backup. Files copied so far are kept; press Try again to continue.".into()));
+                    self.result = Some(Err(job::JobError::Stopped.into()));
                     self.stopped_at = Some(0.62);
                     self.tiles = Some((
                         [31_400_000_000, 2_100_000_000, 0, 0, 0, 0],
@@ -463,6 +470,7 @@ impl App {
                     }
                 }
                 _ if word.starts_with("shot=") => self.shot = Some(word[5..].into()),
+                "frames" => self.frames = true,
                 _ if word.starts_with("size=") => {
                     if let Some((w, h)) = word[5..].split_once('x')
                         && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
@@ -487,6 +495,41 @@ mod tests {
             egui::Context::default(),
             crate::prefs::Prefs::from_kv(|_| None, env::temp_dir()),
         )
+    }
+
+    /// One frame in which Esc is pressed, with the page's Esc handled after the dialogs.
+    fn esc_frame(app: &mut App, dialog_was_open: bool) {
+        let ctx = app.ctx.clone();
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let input = egui::RawInput {
+            events: vec![esc],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.esc_after_dialogs(ui.ctx(), dialog_was_open));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn esc_that_closes_a_dialog_leaves_the_page_where_it_is() {
+        let mut app = app();
+        app.tab = Tab::Privacy;
+        esc_frame(&mut app, true);
+        assert!(app.tab == Tab::Privacy);
+
+        app.stop_tool = true;
+        assert!(app.dialog_open());
+        esc_frame(&mut app, false);
+        assert!(app.tab == Tab::Privacy);
+
+        app.stop_tool = false;
+        esc_frame(&mut app, false);
+        assert!(app.tab == Tab::Settings);
     }
 
     #[test]

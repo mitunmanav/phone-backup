@@ -5,15 +5,29 @@
 //! `Notice` for the screen a restore shows), the wire protocol (`Conn`, `hello`, `list_all`,
 //! `insert`), and merging its answers into a backup (`fuller`, `note`, `text_rows`).
 
-use crate::job::stopped;
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
+use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
-use crate::phone::adb::{NO_ADB, adb, interrupted, logged, run_said, said_success, shell};
+use crate::phone::adb::{
+    NO_ADB, adb, interrupted, log_helper, logged, run_said, said_success, shell,
+};
+use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO, Wire};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,114 +45,24 @@ const PORT: u16 = 47621;
 /// messages app, so the user is told to choose theirs again.
 pub static HOLDS_MESSAGES_ROLE: AtomicBool = AtomicBool::new(false);
 
-/// The protocol version this app speaks; the helper says its own in its hello answer.
-const PROTO: u64 = 1;
-
-/// Why the helper did not give what was asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    /// Stop was pressed while waiting.
-    Stopped,
-    /// The phone did not let the helper read or write this kind.
-    Denied,
-    /// The helper is no longer the phone's messages app, so Android would drop the messages.
-    NotDefaultSms,
-    /// The helper answered with another error, such as `query_failed`.
-    Failed(String),
-    /// No whole answer: the connection ended, the wait ran out or the answer was cut.
-    Lost,
-}
-
-impl Failure {
-    /// The helper's error code in an answer, as a `Failure`.
-    fn from_code(code: &str) -> Self {
-        match code {
-            "permission_denied" => Self::Denied,
-            "not_default_sms" => Self::NotDefaultSms,
-            other => Self::Failed(other.to_string()),
-        }
-    }
-}
-
-/// One open connection: lines are written to `writer` and read through one `reader` that lives
-/// as long as the connection, so nothing read ahead is ever thrown away.
-struct Conn {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
-    /// The longest answer line taken, in bytes.
-    most: u64,
-    /// How long a request may wait for its own answer, however many other lines come.
-    wait: Duration,
-}
-
-/// The longest answer line taken from the helper. One item is a few KB; a line that never ends
-/// must not fill this computer's memory.
-const MAX_LINE: u64 = 16 << 20;
-
-impl Conn {
-    fn new(socket: TcpStream) -> std::io::Result<Self> {
-        // A helper that stops reading must not hold a request, such as a big insert, forever.
-        socket.set_write_timeout(Some(Duration::from_secs(60)))?;
-        Ok(Self {
-            reader: BufReader::new(socket.try_clone()?),
-            writer: socket,
-            most: MAX_LINE,
-            wait: Duration::from_secs(60),
-        })
-    }
-
-    fn timeout(&mut self, secs: u64) {
-        self.wait = Duration::from_secs(secs);
-        let _ = self.writer.set_read_timeout(Some(self.wait));
-    }
-
-    fn send(&mut self, line: &str) -> Result<(), Failure> {
-        writeln!(self.writer, "{line}").map_err(|_| Failure::Lost)
-    }
-
-    /// The next answer line; Lost at the end of the connection, on a timeout, a cut line or
-    /// one longer than `most`.
-    fn next(&mut self) -> Result<Value, Failure> {
-        let mut line = String::new();
-        match (&mut self.reader).take(self.most + 1).read_line(&mut line) {
-            Ok(0) | Err(_) => Err(Failure::Lost),
-            Ok(n) if n as u64 > self.most => Err(Failure::Lost),
-            Ok(_) => serde_json::from_str(&line).map_err(|_| Failure::Lost),
-        }
-    }
-
-    /// Sends `request` and returns the answer whose id is `id`. Answers to earlier requests
-    /// that came too late are skipped, for no longer than `wait` in all. An error answer becomes
-    /// its `Failure`.
-    fn reply(&mut self, request: &str, id: &str) -> Result<Value, Failure> {
-        self.send(request)?;
-        let asked = Instant::now();
-        loop {
-            if stopped() {
-                return Err(Failure::Stopped);
-            }
-            if asked.elapsed() > self.wait {
-                return Err(Failure::Lost);
-            }
-            let answer = self.next()?;
-            if answer["id"] != id {
-                continue;
-            }
-            if answer["ok"] == false {
-                return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
-            }
-            return Ok(answer);
-        }
-    }
-}
-
 /// An open connection to the helper. Dropping it removes the helper from the phone.
 pub struct Helper {
     conn: RefCell<Conn>,
     /// None for a helper this app did not install (see `connect`): nothing to open on the phone
     /// or to remove.
     installed: Option<Installed>,
+    /// How long the waits for the user on the phone take (see `on_made_up_phone`).
+    clock: Clock,
+    /// Where the shell lines this helper runs on the phone itself go when it was not installed
+    /// by this app: the made-up phone of a scenario test.
+    shell: Option<Shell>,
+    /// The key the helper's screens are opened with (see `service_start`).
+    key: String,
 }
+
+/// Runs a shell line on a made-up phone (an `am start` that opens a screen, or the messages-app
+/// question) and gives what it printed.
+pub type Shell = Box<dyn Fn(&str) -> String + Send + Sync>;
 
 /// Removes the helper when dropped, so every way out of a job cleans up. A phone unplugged by then
 /// keeps it until its next job, which starts by removing the old copy.
@@ -151,18 +75,74 @@ struct Installed {
     keep: bool,
 }
 
-impl Drop for Installed {
-    fn drop(&mut self) {
+impl Installed {
+    /// Removes the helper from the phone now, unless it stays as the phone's messages app. The
+    /// note says so when the phone still has it afterwards, or did not say. Done once: dropping
+    /// it after does nothing more.
+    fn remove(&mut self) -> Option<String> {
         let serial = self.serial.as_str();
         if self.port != 0 {
             let forward = format!("tcp:{}", self.port);
             let _ = logged(adb().args(["-s", serial, "forward", "--remove", &forward]));
+            self.port = 0;
         }
-        // Also when the user made it the messages app after this job stopped waiting for that.
-        if !self.keep && removable(sms_app(serial)) {
-            let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+        if self.keep {
+            return None;
         }
+        // Also when the user made it the messages app after this job stopped waiting for that,
+        // or an earlier restore cut short left it so.
+        self.keep = true;
+        if let Leave::Stay(note) = leave(sms_app(serial)) {
+            return Some(note.to_string());
+        }
+        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
+        let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+        still_installed(listed.as_deref()).then(|| NOT_REMOVED.to_string())
     }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+/// What happens to the helper at the end of a job.
+#[derive(Debug, PartialEq)]
+enum Leave {
+    Uninstall,
+    /// It stays on the phone, with what the user is told.
+    Stay(&'static str),
+}
+
+/// What happens to the helper at the end of a job, from whether it is the phone's messages app
+/// (None: the phone did not say). One still the messages app stays, as removing it leaves some
+/// phones with none, and the user is told to choose theirs again: a restore cut short by an
+/// unplug left it so, and Android hands it the picture messages it cannot keep. One the phone
+/// said nothing about stays too, and the user is told it may still be there.
+fn leave(holder: Option<bool>) -> Leave {
+    match holder {
+        Some(false) => Leave::Uninstall,
+        Some(true) => Leave::Stay(STILL_MESSAGES_APP),
+        None => Leave::Stay(NOT_REMOVED),
+    }
+}
+
+/// What the user hears when the helper stays because it is still the phone's messages app.
+pub const STILL_MESSAGES_APP: &str = "Phone Backup Helper is still the messages app on the phone, so it stays there. In the phone's Settings, under Default apps, choose your messages app again; then you can uninstall Phone Backup Helper.";
+
+/// What the user hears when the helper should have left the phone but may still be on it.
+pub const NOT_REMOVED: &str = "Phone Backup Helper could not be removed from the phone. The next backup or restore with this phone removes it, or remove it yourself in the phone's Settings, under Apps.";
+
+/// Whether the helper may still be on the phone, from its answer to `pm list packages` with the
+/// helper's name (None: the phone did not answer). That command also lists apps whose name only
+/// starts with the helper's, so only the helper's own line counts.
+fn still_installed(listed: Option<&str>) -> bool {
+    let own = format!("package:{PACKAGE}");
+    listed.is_none_or(|out| out.lines().any(|line| line.trim() == own))
 }
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
@@ -187,21 +167,22 @@ fn start_with(
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
-    // The copy a notice on screen put there serves this job too; the notice removes it.
+    // The copy a notice on screen put there serves this job too; the notice removes it. It also
+    // keeps the notice's key, which closes the notice at the end.
     let borrowed = showing(serial);
     let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
-        keep: borrowed,
+        keep: borrowed.is_some(),
     };
-    if !borrowed {
-        put_on(serial, token, say)?;
+    if borrowed.is_none() {
+        put_on(serial, say)?;
     }
+    let key = borrowed.unwrap_or_else(self::token);
 
     say(STARTING);
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
-    let start =
-        format!("am {am} -n {PACKAGE}/.BridgeService --es token {token} --es proof {proof}");
+    let start = service_start(am, &key, Some((token, proof)));
     let started = logged(adb().args(["-s", serial, "shell", &start]));
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
@@ -225,19 +206,46 @@ fn start_with(
         Err(e) => return Err(e),
     };
     helper.installed = Some(installed);
+    helper.key = key;
     Ok(helper)
+}
+
+/// The shell line that starts the helper's service with `am`, giving it the `key` its screens
+/// are opened with and, to serve a job, the `token` it checks and the `proof` it echoes. Only
+/// adb's shell may start the service, so only this computer can give the key: another app on
+/// the phone that opens a screen without it is ignored. Without a token the service keeps the
+/// key and stops at once.
+fn service_start(am: &str, key: &str, serve: Option<(&str, &str)>) -> String {
+    let mut line = format!("am {am} -n {PACKAGE}/.BridgeService --es key {key}");
+    if let Some((token, proof)) = serve {
+        line += &format!(" --es token {token} --es proof {proof}");
+    }
+    line
+}
+
+/// The shell line that opens the helper's notice (`transfer`: about a transfer, not a
+/// restore) or, with `done`, closes it.
+fn notice_line(key: &str, transfer: bool, done: bool) -> String {
+    let what = if done {
+        "--ez done true".to_string()
+    } else {
+        format!("--ez transfer {transfer}")
+    };
+    format!("am start -n {PACKAGE}/.NoticeActivity --es key {key} {what}")
 }
 
 /// Installs the helper, replacing an older copy. `name` makes the installer's file on this
 /// computer its own.
-fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
+fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     // A copy left by an earlier job because it is still the messages app stays; the install
     // below replaces it in place, so one the phone could not answer about stays too.
     if removable(sms_app(serial)) {
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
     }
-    let file = std::env::temp_dir().join(format!("phone-backup-helper-{name}.apk"));
-    fs::write(&file, APK).map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
+    // A name of its own: the job's token must not show up in the temp folder.
+    let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
+    crate::disk::write_whole(&file, APK)
+        .map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
     say(INSTALLING);
     // No time limit: the phone may wait for the user to confirm the install, or run a Play
     // Protect check first. Stop or an unplug still end it.
@@ -261,16 +269,21 @@ fn put_on(serial: &str, name: &str, say: &dyn Fn(&str)) -> Result<(), String> {
 /// notice and removes the helper, unless the helper is the phone's messages app.
 pub struct Notice {
     installed: Installed,
+    /// The key the notice was opened with, which closes it too.
+    key: String,
 }
 
-/// The adb serials of phones showing a notice. A helper started on one of them meanwhile uses
-/// the copy already there: installing it again would close the notice, and some phones ask the
-/// user to tap Install each time.
-static SHOWING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The adb serials of phones showing a notice, each with the notice's key. A helper started on
+/// one of them meanwhile uses the copy already there: installing it again would close the
+/// notice, and some phones ask the user to tap Install each time.
+static SHOWING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-fn showing(serial: &str) -> bool {
+/// The key of the notice the phone `serial` shows, if it shows one.
+fn showing(serial: &str) -> Option<String> {
     let list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter().any(|s| s == serial)
+    list.iter()
+        .find(|(s, _)| s == serial)
+        .map(|(_, key)| key.clone())
 }
 
 /// Installs the helper and opens its notice that a restore (or, with `transfer`, a transfer) is
@@ -284,30 +297,50 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
         port: 0,
         keep: false,
     };
-    put_on(serial, &token(), say)?;
-    let open = format!("am start -n {PACKAGE}/.NoticeActivity --ez transfer {transfer}");
+    put_on(serial, say)?;
+    let key = token();
+    let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
+    let _ = logged(adb().args(["-s", serial, "shell", &service_start(am, &key, None)]));
+    let open = notice_line(&key, transfer, false);
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
     SHOWING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(serial.to_string());
-    Ok(Notice { installed })
+        .push((serial.to_string(), key.clone()));
+    Ok(Notice { installed, key })
 }
 
-impl Drop for Notice {
-    fn drop(&mut self) {
+impl Notice {
+    /// Closes the notice and removes the helper now, as dropping it does. The note says when
+    /// the phone may still have the helper afterwards, or keeps it as the messages app.
+    pub fn remove(mut self) -> Option<String> {
+        self.close();
+        self.installed.remove()
+    }
+
+    /// Takes the phone off the list of those showing a notice. A helper that stays as the
+    /// messages app is told to close it; removing the helper closes it otherwise. Done once.
+    fn close(&mut self) {
+        if self.installed.keep {
+            return;
+        }
         let serial = self.installed.serial.clone();
         SHOWING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| *s != serial);
-        // Removing the helper closes the notice. One that stays as the messages app is told
-        // to close it.
+            .retain(|(s, _)| *s != serial);
+        // Removing the helper closes the notice. One that stays as the messages app is told to
+        // close it; removing it afterwards asks again, and says why it stays.
         if !removable(sms_app(&serial)) {
-            self.installed.keep = true;
-            let close = format!("am start -n {PACKAGE}/.NoticeActivity --ez done true");
+            let close = notice_line(&self.key, false, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -329,9 +362,28 @@ fn start_verb(sdk: &str) -> &'static str {
     }
 }
 
+/// The field `key` of a helper answer. A field the answer leaves out reads as null, as indexing
+/// a JSON value does, without indexing.
+pub(super) fn field<'a>(answer: &'a Value, key: &str) -> &'a Value {
+    static NULL: Value = Value::Null;
+    answer.get(key).unwrap_or(&NULL)
+}
+
+/// The moment `wait` from now. A wait too long for the clock is a year, which no job waits.
+pub(super) fn deadline(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait)
+        .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))
+        .unwrap_or(now)
+}
+
 /// The words of `am`'s "Error: ..." line when the phone refused; phones print it on either output.
 fn am_refused(out: &std::process::Output) -> Option<String> {
-    start_refused(&(String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr)))
+    start_refused(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }
 
 /// The words of `am`'s "Error: ..." line, when it printed one.
@@ -347,7 +399,7 @@ fn state_file() -> String {
 }
 
 /// Why the helper did not answer, asked of the phone: the helper's own note that another app
-/// holds its port, or the helper no longer running. The plain "did not answer" otherwise.
+/// holds its port or that Android stopped it for the day, or the helper no longer running. The plain "did not answer" otherwise.
 fn silent_why(serial: &str) -> String {
     let ask = format!(
         "cat {} 2>/dev/null; echo; pidof {PACKAGE} >/dev/null; echo __pb_end=$?",
@@ -363,6 +415,10 @@ fn silent_why(serial: &str) -> String {
 fn silent_words(said: &str) -> &'static str {
     if said.contains("port_in_use") {
         "Another app on the phone is using the connection Phone Backup Helper needs. Restart the phone, then try again."
+    } else if said.contains("time_limit") {
+        // Android 15 and later give the helper's kind of work 6 hours a day, counted again once
+        // the app is opened.
+        "Android paused Phone Backup Helper after hours of work today. Open Phone Backup Helper on the phone once, then try again."
     } else if said.lines().any(|l| l.trim() == "__pb_end=1") {
         // pidof found no helper running (exit 1); a phone without pidof says 127.
         "The phone closed Phone Backup Helper before it could answer. Turn off battery saver, keep the phone unlocked, then try again."
@@ -382,12 +438,85 @@ impl Helper {
         Ok(Helper {
             conn: RefCell::new(conn),
             installed: None,
+            clock: Clock::Real,
+            shell: None,
+            key: self::token(),
         })
+    }
+
+    /// For a scenario test: the shell lines this helper runs on the phone go to `shell` in place
+    /// of a phone, and its waits for the user count time without sleeping.
+    pub fn on_made_up_phone(mut self, shell: Shell) -> Helper {
+        self.clock = Clock::Test;
+        self.shell = Some(shell);
+        self
+    }
+
+    /// How long the waits for the user on the phone take.
+    pub fn clock(&self) -> Clock {
+        self.clock
     }
 
     /// The adb serial of the phone this app installed the helper on.
     fn serial(&self) -> Option<&str> {
         self.installed.as_ref().map(|i| i.serial.as_str())
+    }
+
+    /// Runs `am start` with `args` on the phone; true when the phone took it. A made-up
+    /// phone always does.
+    fn open(&self, args: &str) -> bool {
+        let line = format!("am start {args}");
+        if let Some(serial) = self.serial() {
+            return logged(adb().args(["-s", serial, "shell", &line]))
+                .is_ok_and(|o| am_refused(&o).is_none());
+        }
+        if let Some(shell) = &self.shell {
+            shell(&line);
+        }
+        true
+    }
+
+    /// Whether the helper is the phone's messages app. Asked of the helper, and when it does
+    /// not answer (still adding a batch that Stop cut short), of the phone's settings, which
+    /// answer while the phone is plugged in. None when neither answers.
+    pub fn holds_sms_role(&self) -> Option<bool> {
+        if let Some(role) = self.sms_role() {
+            return Some(role.default);
+        }
+        if let Some(serial) = self.serial() {
+            return sms_app(serial);
+        }
+        read_sms_app(self.shell.as_ref().map(|shell| shell(SMS_APP)).as_deref())
+    }
+}
+
+impl Drop for Helper {
+    /// Says bye, so the helper ends at once. Without it, a helper left on the phone as its
+    /// messages app keeps waiting ten minutes for this connection to go quiet before it stops.
+    /// The answer is not waited for.
+    fn drop(&mut self) {
+        self.bye();
+    }
+}
+
+impl Helper {
+    /// Says bye once (see `drop`).
+    fn bye(&mut self) {
+        let conn = self.conn.get_mut();
+        if conn.broken {
+            return;
+        }
+        let _ = conn.writer.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = conn.send(&format!(r#"{{"id":"{}","op":"bye"}}"#, next_id("bye")));
+        conn.broken = true;
+    }
+
+    /// Ends the helper and removes it from the phone now, as dropping it does. The note says
+    /// when the phone may still have it afterwards; none when it stays on purpose, as the
+    /// phone's messages app or for the restore's notice. Use it no more after.
+    pub fn remove(&mut self) -> Option<String> {
+        self.bye();
+        self.installed.as_mut().and_then(Installed::remove)
     }
 }
 
@@ -440,35 +569,42 @@ pub(crate) fn token() -> String {
 /// the helper needs a moment to start listening; until then adb accepts the connection and
 /// closes it.
 fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
-    let end = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < end && !stopped() {
-        if let Ok(socket) = TcpStream::connect(("127.0.0.1", port)) {
-            let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let waited = poll_until(
+        Clock::Real,
+        Duration::from_secs(15),
+        Duration::from_millis(200),
+        stopped,
+        || {
+            let socket = TcpStream::connect_timeout(&address, LOOK).ok()?;
+            // A helper that stops reading must not hold the job here, or past Stop.
+            socket.set_write_timeout(Some(HELLO_WRITE)).ok()?;
             let request = format!(r#"{{"id":1,"op":"hello","token":"{token}"}}"#);
-            if let Ok(answer) = serde_json::from_str::<Value>(&ask(&socket, &request))
-                && answer["ok"] == true
-            {
-                return if answer["proof"] == proof && answer["proto"] == PROTO {
+            let answer = serde_json::from_str::<Value>(&ask(&socket, &request, stopped)).ok()?;
+            (field(&answer, "ok") == true).then(|| {
+                if field(&answer, "proof") == proof && field(&answer, "proto") == PROTO {
                     Ok(socket)
                 } else {
-                    Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".into())
-                };
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
+                    Err("Another app on the phone answered in place of Phone Backup Helper, so nothing was sent to it. Restart the phone, then try again.".to_string())
+                }
+            })
+        },
+    );
+    match waited {
+        Waited::Done(said) => said,
+        Waited::Cancelled => Err(JobError::Stopped.into()),
+        Waited::TimedOut => Err(SILENT.into()),
     }
-    if stopped() {
-        return Err(crate::job::STOPPED.into());
-    }
-    Err(SILENT.into())
 }
+
+/// The shell line that asks the phone which app is its messages app, as `sms_app` reads it.
+pub const SMS_APP: &str = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application; echo __pb_end=$?";
 
 /// Whether the helper is the phone's messages app; None when the phone did not answer.
 /// Removing it while it is leaves some phones with none. Not killed by Stop, since it decides
 /// whether the helper may be removed.
 fn sms_app(serial: &str) -> Option<bool> {
-    let cmd = "cmd role get-role-holders android.app.role.SMS; settings get secure sms_default_application";
-    let out = logged(adb().args(["-s", serial, "shell", cmd])).ok();
+    let out = logged(adb().args(["-s", serial, "shell", SMS_APP])).ok();
     read_sms_app(
         out.as_ref()
             .map(|o| String::from_utf8_lossy(&o.stdout))
@@ -477,17 +613,23 @@ fn sms_app(serial: &str) -> Option<bool> {
 }
 
 /// The answer to `sms_app`'s question, from what the phone printed (None: adb did not run).
-/// The settings line always prints something, "null" when no app holds the role, so an empty
-/// answer means the phone did not answer.
+/// Naming the helper anywhere keeps it, the safe side. Otherwise the settings command must
+/// have ended well (`__pb_end=0` last) and printed something, "null" when no app holds the
+/// role; an error, a cut-off answer or an empty one means the phone did not answer.
 fn read_sms_app(out: Option<&str>) -> Option<bool> {
     let out = out?;
     if out.contains(PACKAGE) {
-        Some(true)
-    } else if out.trim().is_empty() {
-        None
-    } else {
-        Some(false)
+        return Some(true);
     }
+    let mut lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.pop() != Some("__pb_end=0") || lines.is_empty() {
+        return None;
+    }
+    Some(false)
 }
 
 /// True only when the phone said the helper is not its messages app.
@@ -501,13 +643,39 @@ fn next_id(op: &str) -> String {
     format!("{op}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Sends one line and returns the one line that answers it; empty when the connection ends.
-fn ask(mut socket: &TcpStream, request: &str) -> String {
-    let mut reply = String::new();
-    if writeln!(socket, "{request}").is_ok() {
-        let _ = BufReader::new(socket).read_line(&mut reply);
+/// The longest hello answer taken. The real one is under 200 bytes; an app that holds the
+/// helper's port must not fill this computer's memory with a line that never ends.
+const MAX_HELLO: u64 = 4096;
+
+/// How long writing hello may take before the try is given up.
+const HELLO_WRITE: Duration = Duration::from_secs(5);
+
+/// Sends one line and returns the one line that answers it within five seconds in all; empty
+/// when the connection ends, the time runs out, the line is longer than `MAX_HELLO` or `stopped`
+/// says Stop was pressed, which it is asked at each look.
+fn ask(mut socket: &TcpStream, request: &str, stopped: fn() -> bool) -> String {
+    let mut reply = Vec::new();
+    if writeln!(socket, "{request}").is_err() {
+        return String::new();
     }
-    reply
+    let end = deadline(Duration::from_secs(5));
+    let mut reader = BufReader::new(socket);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || stopped() {
+            return String::new();
+        }
+        let _ = socket.set_read_timeout(Some(left.min(LOOK)));
+        let room = (MAX_HELLO + 1).saturating_sub(reply.len() as u64);
+        match (&mut reader).take(room).read_until(b'\n', &mut reply) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(_) if reply.last() == Some(&b'\n') && reply.len() as u64 <= MAX_HELLO => {
+                return String::from_utf8(reply).unwrap_or_default();
+            }
+            _ => return String::new(),
+        }
+    }
 }
 
 /// The phone's messages app now, as the helper sees it.
@@ -561,7 +729,10 @@ impl Helper {
 
     /// Everything of one kind on the phone now, even none, or why the whole list did not arrive.
     pub fn items(&self, kind: &str) -> Result<Vec<Value>, Failure> {
-        list_all(&mut self.conn.borrow_mut(), kind)
+        let mut conn = self.conn.borrow_mut();
+        // A big list takes the phone a while to start sending.
+        conn.timeout(60);
+        list_all(&mut conn, kind)
     }
 
     /// Adds one batch of items of `kind` (see `batches`) to the phone. Returns how many were
@@ -571,21 +742,39 @@ impl Helper {
         // Adding a batch of contacts, or picture messages with videos, can take the phone a while.
         conn.timeout(600);
         let id = next_id("insert");
-        let reply = conn.reply(&insert_request(&id, kind, items), &id)?;
-        let n = |key: &str| reply[key].as_u64().map(|n| n as usize);
-        n("inserted").zip(n("failed")).ok_or(Failure::Lost)
+        // Timed for the PB_LOG log: the phone adds each item on its own, and a phone run tells
+        // whether adding them together would be worth it (plan 17).
+        let started = Instant::now();
+        let added = conn
+            .reply(&insert_request(&id, kind, items), &id, true)
+            .and_then(|reply| {
+                let n = |key: &str| {
+                    field(&reply, key)
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                };
+                n("inserted").zip(n("failed")).ok_or(Failure::Lost)
+            });
+        let said = match &added {
+            Ok((inserted, failed)) => format!("{inserted} added, {failed} failed"),
+            Err(why) => format!("{why:?}"),
+        };
+        log_helper(&["insert", kind, &items.len().to_string()], &said, started);
+        added
     }
 
-    /// The phone's messages app now; None when the phone did not answer.
+    /// The phone's messages app now; None when the phone did not answer. Not cut short by
+    /// Stop: after a Stop the restore still waits for the user to switch back, and each
+    /// question takes a few seconds at most.
     pub fn sms_role(&self) -> Option<SmsRole> {
         let mut conn = self.conn.borrow_mut();
         conn.timeout(5);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        let reply = conn.reply(&request, &id).ok()?;
-        let s = |key: &str| reply[key].as_str().unwrap_or("").to_string();
+        let reply = conn.reply(&request, &id, false).ok()?;
+        let s = |key: &str| field(&reply, key).as_str().unwrap_or("").to_string();
         Some(SmsRole {
-            default: reply["default"].as_bool()?,
+            default: field(&reply, "default").as_bool()?,
             name: s("name"),
             answer: s("request"),
         })
@@ -596,36 +785,21 @@ impl Helper {
     pub fn ask_sms_role(&self) -> String {
         // Random, so an answer the phone kept from an earlier run never reads as this one's.
         let ask = format!("ask-{}", token());
-        let start =
-            format!("am start -n {PACKAGE}/.MainActivity --ez sms_role true --es ask {ask}");
-        if let Some(serial) = self.serial() {
-            shell(serial, &start);
-        }
+        self.open(&sms_role_screen(&self.key, &ask));
         ask
     }
 
     /// Opens the helper's screen on the phone, which asks for the permissions it needs.
     pub fn ask_permissions(&self) {
-        let start = format!("am start -n {PACKAGE}/.MainActivity");
-        if let Some(serial) = self.serial() {
-            shell(serial, &start);
-        }
+        self.open(&format!("-n {PACKAGE}/.MainActivity"));
     }
 
     /// Opens the phone's default apps screen, where the user picks the messages app; the
     /// Settings app on phones too old to have that screen.
     /// Not killed by Stop: after a Stop the user still has to switch back.
     pub fn open_default_apps(&self) {
-        let Some(serial) = self.serial() else {
-            return;
-        };
-        let open = |action: &str| {
-            let start = format!("am start -a {action}");
-            logged(adb().args(["-s", serial, "shell", &start]))
-                .is_ok_and(|o| am_refused(&o).is_none())
-        };
-        if !open("android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
-            open("android.settings.SETTINGS");
+        if !self.open("-a android.settings.MANAGE_DEFAULT_APPS_SETTINGS") {
+            self.open("-a android.settings.SETTINGS");
         }
     }
 
@@ -642,15 +816,45 @@ impl Helper {
     }
 }
 
+/// The `am start` arguments that open the helper's screen asking to become the phone's messages
+/// app, for the request `ask`. Without the `key` the screen asks nothing.
+fn sms_role_screen(key: &str, ask: &str) -> String {
+    format!("-n {PACKAGE}/.MainActivity --es key {key} --ez sms_role true --es ask {ask}")
+}
+
 /// Requests longer than this many bytes are not sent: the helper drops a line over 64K characters.
 const MAX_REQUEST: usize = 60_000;
 
 fn insert_request(id: &str, kind: &str, items: &[&Value]) -> String {
-    let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
-    format!(
-        r#"{{"id":"{id}","op":"insert","kind":"{kind}","items":[{}]}}"#,
-        items.join(",")
-    )
+    use std::fmt::Write as _;
+    let mut out = format!(r#"{{"id":"{id}","op":"insert","kind":"{kind}","items":["#);
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{item}");
+    }
+    out.push_str("]}");
+    out
+}
+
+/// How many bytes `item` takes in a request, counted without writing it out.
+fn json_len(item: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Counting cannot fail, and a Value always turns into JSON.
+    let _ = serde_json::to_writer(&mut count, item);
+    count.0
 }
 
 /// `items` in batches of at most 200 (20 picture messages, whose files take long to copy) that
@@ -659,22 +863,22 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
     let most = if kind == "mms" { 20 } else { 200 };
     // Room for the longest id `next_id` makes.
     let empty = insert_request(&format!("insert-{}", u64::MAX), kind, &[]).len();
-    let (mut out, mut too_big) = (vec![Vec::new()], 0);
-    let mut size = empty;
+    let (mut out, mut too_big) = (Vec::new(), 0usize);
+    let (mut batch, mut size) = (Vec::new(), empty);
     for item in items {
-        let len = item.to_string().len() + 1;
-        if empty + len > MAX_REQUEST {
-            too_big += 1;
+        let len = json_len(item).saturating_add(1);
+        if empty.saturating_add(len) > MAX_REQUEST {
+            too_big = too_big.saturating_add(1);
             continue;
         }
-        let last = out.last_mut().unwrap();
-        if last.len() == most || size + len > MAX_REQUEST {
-            out.push(Vec::new());
+        if batch.len() == most || size.saturating_add(len) > MAX_REQUEST {
+            out.push(std::mem::take(&mut batch));
             size = empty;
         }
-        out.last_mut().unwrap().push(*item);
-        size += len;
+        batch.push(*item);
+        size = size.saturating_add(len);
     }
+    out.push(batch);
     out.retain(|b| !b.is_empty());
     (out, too_big)
 }
@@ -707,23 +911,25 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             plain: 0,
         };
     };
-    let old_rows = crate::export::rows(&old, keys);
-    let helper_rows = crate::export::rows(&text_rows(&items, keys), keys);
+    let old_rows = crate::export::records(&old, keys);
+    let helper_text = text_rows(&items, keys);
+    let helper_rows = crate::export::records(&helper_text, keys);
     // A message or call that came in while the backup ran is newer than all `old` gave.
     let date_at = keys.iter().position(|k| *k == "date");
     let date = |row: &Vec<String>| date_at.and_then(|i| row.get(i)?.parse::<i64>().ok());
     let newest = old_rows.iter().filter_map(date).max();
     let arrived = |row: &Vec<String>| newest.is_some_and(|n| date(row).is_some_and(|d| d > n));
     let late = helper_rows.iter().filter(|r| arrived(r)).count();
-    let mut plain = 0;
-    if old_rows.len() > helper_rows.len() - late {
+    let mut plain: usize = 0;
+    if old_rows.len() > helper_rows.len().saturating_sub(late) {
         let mut left: HashMap<&Vec<String>, usize> = HashMap::new();
         for row in &old_rows {
-            *left.entry(row).or_default() += 1;
+            let n = left.entry(row).or_default();
+            *n = n.saturating_add(1);
         }
         for row in &helper_rows {
             match left.get_mut(row) {
-                Some(n) if *n > 0 => *n -= 1,
+                Some(n) if *n > 0 => *n = n.saturating_sub(1),
                 _ if arrived(row) => {}
                 _ => return as_old(old),
             }
@@ -732,22 +938,41 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             let Some(n) = left.get_mut(row).filter(|n| **n > 0) else {
                 continue;
             };
-            *n -= 1;
+            *n = n.saturating_sub(1);
             let fields = keys.iter().zip(row).filter(|(_, v)| !v.is_empty());
             items.push(Value::Object(
                 fields
                     .map(|(k, v)| (k.to_string(), v.as_str().into()))
                     .collect(),
             ));
-            plain += 1;
+            plain = plain.saturating_add(1);
         }
     }
-    let json: Vec<String> = items.iter().map(Value::to_string).collect();
     Fuller {
-        text: text_rows(&items, keys),
-        json: Some(format!("[\n{}\n]\n", json.join(",\n"))),
+        // Rows added from `old` change the text; otherwise it is the helper's, made above.
+        text: if plain > 0 {
+            text_rows(&items, keys)
+        } else {
+            helper_text
+        },
+        json: Some(json_list(&items)),
         plain,
     }
+}
+
+/// `items` as a JSON list, one item a line, as `fuller` saves them.
+fn json_list(items: &[Value]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[\n");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{item}");
+    }
+    out.push_str("\n]\n");
+    out
 }
 
 /// What the user hears when `plain` of a kind's items were saved with only their text fields.
@@ -777,31 +1002,36 @@ pub fn note(file: &str, old: &str, out: &str, saved: bool, why: Option<&str>) ->
 }
 
 /// Reads one list to its end line, whose count must match. Its own id keeps late lines of an
-/// earlier list out of this one.
-fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
-    // A big list takes the phone a while to start sending.
-    conn.timeout(60);
+/// earlier list out of this one. Each of its lines must come within the wait, however many
+/// lines of other requests come between them.
+fn list_all<W: Write, R: Wire>(conn: &mut Conn<W, R>, kind: &str) -> Result<Vec<Value>, Failure> {
     let id = next_id("list");
-    conn.send(&format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#))?;
+    let request = format!(r#"{{"id":"{id}","op":"list","kind":"{kind}"}}"#);
+    if (conn.stopped)() {
+        return Err(Failure::Stopped);
+    }
+    conn.send(&request)?;
     let mut items = Vec::new();
+    let mut until = deadline(conn.wait);
     loop {
-        if stopped() {
-            return Err(Failure::Stopped);
-        }
-        let mut answer = conn.next()?;
-        if answer["id"] != id.as_str() {
+        let mut answer = conn.next(until, true)?;
+        if field(&answer, "id") != id.as_str() {
             continue;
         }
-        if answer["ok"] == false {
-            return Err(Failure::from_code(answer["error"].as_str().unwrap_or("")));
+        until = deadline(conn.wait);
+        if field(&answer, "ok") == false {
+            return Err(Failure::from_code(
+                field(&answer, "error").as_str().unwrap_or(""),
+            ));
         }
-        if answer["end"] == true {
-            return match answer["count"] == items.len() {
+        if field(&answer, "end") == true {
+            return match field(&answer, "count") == items.len() {
                 true => Ok(items),
                 false => Err(Failure::Lost),
             };
         }
         match answer.get_mut("item") {
+            Some(_) if items.len() == MAX_ITEMS => return Err(Failure::Lost),
             Some(item) => items.push(item.take()),
             None => return Err(Failure::Lost),
         }
@@ -810,15 +1040,39 @@ fn list_all(conn: &mut Conn, kind: &str) -> Result<Vec<Value>, Failure> {
 
 /// The helper's rows in the text form `content query` prints.
 pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for (n, item) in items.iter().enumerate() {
-        let fields: Vec<String> = keys
-            .iter()
-            .map(|key| format!("{key}={}", item[*key].as_str().unwrap_or("NULL")))
-            .collect();
-        out += &format!("Row: {n} {}\n", fields.join(", "));
+        // Writing to a String cannot fail.
+        let _ = write!(out, "Row: {n} ");
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{key}={}", item[*key].as_str().unwrap_or("NULL"));
+        }
+        out.push('\n');
     }
     out
+}
+
+/// For the fuzz targets in fuzz/: reads any text as what `content query` gave for a data file,
+/// the line `@HELPER`, then all the helper sent when asked for the same (`@ID` stands for the
+/// request's own id), over a connection in memory, and puts the two together as a backup does.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_helper(text: &str) {
+    let _ = read_sms_app(Some(text));
+    let (old, sent) = text.split_once("\n@HELPER\n").unwrap_or(("", text));
+    // One input at a time, so the list asked for below gets the id after this one.
+    let last: u64 = next_id("").trim_start_matches('-').parse().unwrap_or(0);
+    let sent = sent.replace("@ID", &format!("list-{}", last.saturating_add(1)));
+    let mut conn = Conn::over(std::io::sink(), std::io::Cursor::new(sent.into_bytes()));
+    let items = list_all(&mut conn, "contacts").ok();
+    for file in ["contacts.txt", "sms.txt", "call_log.txt", "calendar.txt"] {
+        if let Some((_, keys)) = kind_of(file) {
+            let _ = fuller(old.to_string(), keys, items.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -940,7 +1194,7 @@ mod tests {
         let mut conn = fake(&[&answer]);
         let id = next_id("sms_role");
         let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        assert_eq!(conn.reply(&request, &id).unwrap()["default"], false);
+        assert_eq!(conn.reply(&request, &id, true).unwrap()["default"], false);
     }
 
     #[test]
@@ -956,9 +1210,171 @@ mod tests {
         conn.wait = Duration::from_millis(200);
 
         assert_eq!(
-            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1"),
+            conn.reply(r#"{"id":"r-1","op":"sms_role"}"#, "r-1", true),
             Err(Failure::Lost)
         );
+    }
+
+    /// A fake helper that accepts the connection, then sends `lines` forever without reading.
+    fn chatty(lines: &'static [u8]) -> Conn {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            while phone.write_all(lines).is_ok() {}
+        });
+        Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap()
+    }
+
+    /// A fake helper that accepts the connection and then says nothing until it closes.
+    fn silent() -> (Conn, TcpListener) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
+        (conn, server)
+    }
+
+    /// How many times the silent helper's test has looked at Stop.
+    static STOP_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn stop_ends_the_wait_for_a_silent_helper() {
+        let (mut conn, _server) = silent();
+        conn.timeout(600);
+        // Pressed after the request went out and the helper stayed silent for two looks.
+        conn.stopped = || STOP_LOOKS.fetch_add(1, Ordering::Relaxed) >= 3;
+        let asked = Instant::now();
+
+        let answer = conn.reply(r#"{"id":"insert-1","op":"insert"}"#, "insert-1", true);
+
+        assert_eq!(answer, Err(Failure::Stopped));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_request_made_after_stop_is_not_sent() {
+        let (mut conn, server) = silent();
+        conn.stopped = || true;
+
+        let answer = conn.reply(r#"{"id":"insert-2","op":"insert"}"#, "insert-2", true);
+
+        assert_eq!(answer, Err(Failure::Stopped));
+        let (phone, _) = server.accept().unwrap();
+        phone
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut sent = String::new();
+        let _ = BufReader::new(phone).read_line(&mut sent);
+        assert_eq!(sent, "");
+    }
+
+    #[test]
+    fn the_messages_app_is_still_asked_after_stop() {
+        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":true,\"default\":true,\"name\":\"\"}\n"]);
+        conn.stopped = || true;
+        let helper = Helper {
+            conn: RefCell::new(conn),
+            installed: None,
+            clock: Clock::Real,
+            shell: None,
+            key: token(),
+        };
+
+        let role = helper.sms_role();
+
+        assert_eq!(role.map(|r| r.default), Some(true));
+    }
+
+    #[test]
+    fn nothing_is_read_after_an_answer_line_longer_than_the_limit() {
+        let long = format!(
+            "{{\"id\":\"@ID\",\"x\":\"{}\"}}\n{{\"id\":\"r-9\",\"ok\":true}}\n",
+            "x".repeat(200)
+        );
+        let mut conn = fake(&[&long]);
+        conn.most = 100;
+
+        assert_eq!(
+            conn.reply(r#"{"id":"r-8"}"#, "r-8", true),
+            Err(Failure::Lost)
+        );
+        // The rest of the long line and the line after it are never taken as an answer.
+        let until = Instant::now() + Duration::from_secs(1);
+        assert_eq!(conn.next(until, true), Err(Failure::Lost));
+    }
+
+    #[test]
+    fn a_list_gives_up_when_only_other_lines_come() {
+        let mut conn = chatty(b"{\"id\":\"other\",\"item\":{}}\n");
+        conn.wait = Duration::from_millis(300);
+        let asked = Instant::now();
+
+        assert_eq!(list_all(&mut conn, "contacts"), Err(Failure::Lost));
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    /// How many times the silent hello's test has looked at Stop.
+    static HELLO_STOP_LOOKS: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn stop_ends_the_wait_for_a_hello_answer() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        // Pressed once hello went out and the helper stayed silent for two looks.
+        let pressed = || HELLO_STOP_LOOKS.fetch_add(1, Ordering::Relaxed) >= 2;
+        let asked = Instant::now();
+
+        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#, pressed), "");
+        assert!(HELLO_STOP_LOOKS.load(Ordering::Relaxed) >= 3);
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_hello_answer_that_never_ends_is_not_kept() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut phone, _) = server.accept().unwrap();
+            while phone.write_all(&[b'x'; 1024]).is_ok() {}
+        });
+        let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let asked = Instant::now();
+
+        assert_eq!(ask(&socket, r#"{"id":1,"op":"hello"}"#, || false), "");
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_helper_closed_by_this_app_hears_bye() {
+        let (conn, server) = silent();
+        drop(Helper {
+            conn: RefCell::new(conn),
+            installed: None,
+            clock: Clock::Real,
+            shell: None,
+            key: token(),
+        });
+
+        let (phone, _) = server.accept().unwrap();
+        let mut said = String::new();
+        BufReader::new(phone).read_line(&mut said).unwrap();
+        assert!(said.contains(r#""op":"bye""#), "{said}");
     }
 
     #[test]
@@ -967,7 +1383,7 @@ mod tests {
         let id = next_id("insert");
         let request = insert_request(&id, "x", &[]);
         assert_eq!(
-            conn.reply(&request, &id),
+            conn.reply(&request, &id, true),
             Err(Failure::Failed("unknown_kind".into()))
         );
     }
@@ -977,7 +1393,7 @@ mod tests {
         let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"not_default_sms\"}\n"]);
         let id = next_id("insert");
         let request = insert_request(&id, "sms", &[]);
-        assert_eq!(conn.reply(&request, &id), Err(Failure::NotDefaultSms));
+        assert_eq!(conn.reply(&request, &id, true), Err(Failure::NotDefaultSms));
     }
 
     fn hello_answer(answer: &str) -> Result<TcpStream, String> {
@@ -1004,15 +1420,49 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_still_listed_or_not_asked_about_after_its_removal_is_told() {
+        assert!(still_installed(Some(&format!("package:{PACKAGE}\n"))));
+        assert!(still_installed(Some(&format!(
+            "package:{PACKAGE}.test\r\npackage:{PACKAGE}\r\n"
+        ))));
+        // The phone did not answer, as when it was unplugged at the end.
+        assert!(still_installed(None));
+
+        assert!(!still_installed(Some("")));
+        assert!(!still_installed(Some(&format!("package:{PACKAGE}.test\n"))));
+    }
+
+    #[test]
+    fn a_helper_left_as_the_messages_app_stays_and_says_so() {
+        // A restore cut short by an unplug left it so: the next job must not keep it quietly.
+        assert_eq!(leave(Some(true)), Leave::Stay(STILL_MESSAGES_APP));
+        assert_eq!(leave(Some(false)), Leave::Uninstall);
+    }
+
+    #[test]
+    fn a_phone_that_did_not_say_may_still_have_the_helper() {
+        assert_eq!(leave(None), Leave::Stay(NOT_REMOVED));
+    }
+
+    #[test]
     fn an_unanswered_role_check_keeps_the_helper() {
         assert!(!removable(read_sms_app(None)));
         assert!(!removable(read_sms_app(Some(""))));
         assert!(!removable(read_sms_app(Some("\r\n"))));
+        assert!(!removable(read_sms_app(Some("__pb_end=0\n"))));
+    }
+
+    #[test]
+    fn a_failed_or_cut_off_role_check_keeps_the_helper() {
+        let failed = "Error: unknown command 'role'\nnull\n__pb_end=1\n";
+        assert_eq!(read_sms_app(Some(failed)), None);
+        assert_eq!(read_sms_app(Some("null\n")), None);
+        assert_eq!(read_sms_app(Some("null\n__pb_en")), None);
     }
 
     #[test]
     fn a_null_messages_app_answer_counts_as_not_the_helper() {
-        let answer = read_sms_app(Some("\nnull\n"));
+        let answer = read_sms_app(Some("\nnull\r\n__pb_end=0\r\n"));
 
         assert_eq!(answer, Some(false));
         assert!(removable(answer));
@@ -1061,6 +1511,38 @@ mod tests {
     }
 
     #[test]
+    fn every_screen_is_opened_with_the_key_the_service_was_given() {
+        let start = service_start("start-foreground-service", "k3y", Some(("t0k", "pr0")));
+
+        assert!(start.contains(".BridgeService --es key k3y"), "{start}");
+        assert!(start.contains("--es token t0k --es proof pr0"), "{start}");
+        for screen in [
+            sms_role_screen("k3y", "ask-1"),
+            notice_line("k3y", true, false),
+            notice_line("k3y", false, true),
+        ] {
+            assert!(screen.contains("--es key k3y "), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_start_only_for_the_notice_gives_the_key_and_no_token() {
+        let start = service_start("startservice", "k3y", None);
+
+        assert_eq!(
+            start,
+            format!("am startservice -n {PACKAGE}/.BridgeService --es key k3y")
+        );
+    }
+
+    #[test]
+    fn the_notice_is_opened_and_closed_as_asked() {
+        assert!(notice_line("k", true, false).ends_with("--ez transfer true"));
+        assert!(notice_line("k", false, false).ends_with("--ez transfer false"));
+        assert!(notice_line("k", false, true).ends_with("--ez done true"));
+    }
+
+    #[test]
     fn the_helper_is_started_the_way_its_android_wants() {
         assert_eq!(start_verb("23\n"), "startservice");
         assert_eq!(start_verb("26\n"), "start-foreground-service");
@@ -1102,6 +1584,7 @@ mod tests {
     #[test]
     fn a_silent_helper_says_why_when_the_phone_knows() {
         assert!(silent_words("port_in_use\n__pb_end=0\n").starts_with("Another app"));
+        assert!(silent_words("time_limit\n__pb_end=1\n").contains("Open Phone Backup Helper"));
         assert!(silent_words("\n__pb_end=1\n").contains("battery saver"));
         // A phone without pidof, or one that did not answer, keeps the plain words.
         assert_eq!(silent_words("\n__pb_end=127\n"), SILENT);
@@ -1338,6 +1821,30 @@ mod tests {
         assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [20, 20, 5]);
     }
 
+    #[test]
+    fn requests_and_lists_are_the_json_each_item_turns_into() {
+        let items = json!([
+            {"body": "Ann, \"Jr\" 日本\n\t\u{1}", "date": "1"},
+            {"n": 2, "x": null, "list": [true, 1.5]},
+            {},
+        ]);
+        let items = items.as_array().unwrap();
+        let refs: Vec<&Value> = items.iter().collect();
+        let each: Vec<String> = items.iter().map(Value::to_string).collect();
+        for (item, text) in items.iter().zip(&each) {
+            assert_eq!(json_len(item), text.len());
+        }
+        assert_eq!(
+            insert_request("insert-1", "sms", &refs),
+            format!(
+                r#"{{"id":"insert-1","op":"insert","kind":"sms","items":[{}]}}"#,
+                each.join(",")
+            )
+        );
+        assert_eq!(json_list(items), format!("[\n{}\n]\n", each.join(",\n")));
+        assert_eq!(json_list(&[]), "[\n\n]\n");
+    }
+
     /// Against a real phone or emulator, with the helper built first. They install and remove
     /// the helper and read the phone's own data; they change nothing else on it.
     mod on_phone {
@@ -1356,12 +1863,16 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
             let (token, proof) = (token(), token());
-            let Helper { conn, installed } = start_with(&serial, &token, &proof, &|_| {}).unwrap();
-            let installed = installed.expect("start_with installs the helper");
+            let mut helper = start_with(&serial, &token, &proof, &|_| {}).unwrap();
+            let installed = helper
+                .installed
+                .take()
+                .expect("start_with installs the helper");
             let port = installed.port;
             assert!(!shell(&format!("dumpsys package {PACKAGE}")).contains("DEBUGGABLE"));
-            // The helper serves one connection at a time.
-            drop(conn);
+            // The helper serves one connection at a time. Closed without a bye, it stays up.
+            helper.conn.get_mut().broken = true;
+            drop(helper);
             let connect = || {
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
                 socket
@@ -1371,25 +1882,35 @@ mod tests {
             };
 
             let wrong = connect();
-            let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#);
+            let refused = ask(&wrong, r#"{"id":1,"op":"hello","token":"wrong"}"#, || false);
             assert!(refused.contains("bad_token"), "{refused}");
             assert!(!refused.contains(&proof), "{refused}");
             drop(wrong);
 
+            // A connection that never says hello is closed after a few seconds, not ten minutes.
+            let silent = connect();
+            silent
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut said = String::new();
+            let read = BufReader::new(&silent).read_line(&mut said);
+            assert!(matches!(read, Ok(0)), "{read:?} {said}");
+            drop(silent);
+
             // Past the line limit the connection closes and the service stays up.
             let long = connect();
-            assert_eq!(ask(&long, &"x".repeat(70_000)), "");
+            assert_eq!(ask(&long, &"x".repeat(70_000), || false), "");
             drop(long);
 
             let right = hello(port, &token, &proof).unwrap();
-            let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#);
+            let reply = ask(&right, r#"{"id":2,"op":"set_default_sms"}"#, || false);
             assert!(reply.contains("unknown_op"), "{reply}");
 
             // Every contact comes as one line, then a last line with the count.
             let mut conn = Conn::new(right).unwrap();
             assert!(list_all(&mut conn, "contacts").is_ok());
 
-            let bye = conn.reply(r#"{"id":"bye-1","op":"bye"}"#, "bye-1");
+            let bye = conn.reply(r#"{"id":"bye-1","op":"bye"}"#, "bye-1", true);
             assert!(bye.is_ok(), "{bye:?}");
             std::thread::sleep(Duration::from_secs(1));
             let services = shell(&format!("dumpsys activity services {PACKAGE}"));
@@ -1415,6 +1936,46 @@ mod tests {
 
             shell(&serial, &format!("pm enable {calendar}"));
             assert_eq!(listed, Err(Failure::Failed("query_failed".into())));
+        }
+
+        /// Checklist step 114: times one batch of 200 calls the helper adds, each on its own as
+        /// now, so plan 17 can tell whether adding them together would gain anything. The calls
+        /// are removed again.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_helper_adds_200_calls_and_says_how_long_it_took() {
+            let serial = serial();
+            let marker = "+1555987";
+            let calls: Vec<Value> = (0..200)
+                .map(|i| {
+                    serde_json::json!({
+                        "number": format!("{marker}{i:04}"),
+                        "date": (1_700_000_000_000u64 + i * 60_000).to_string(),
+                        "duration": "1",
+                        "type": "1",
+                    })
+                })
+                .collect();
+            let batch: Vec<&Value> = calls.iter().collect();
+            let helper = start(&serial, &|_| {}).unwrap();
+
+            let started = Instant::now();
+            let added = helper.insert("calllog", &batch);
+            let took = started.elapsed();
+
+            drop(helper);
+            shell(
+                &serial,
+                &format!(
+                    "content delete --uri content://call_log/calls --where \"number LIKE '{marker}%'\""
+                ),
+            );
+            println!(
+                "helper insert: 200 calls in {} ms, {:.2} ms a call",
+                took.as_millis(),
+                took.as_secs_f64() * 1000.0 / 200.0
+            );
+            assert_eq!(added, Ok((200, 0)));
         }
 
         /// What the helper reads must match what the old method reads, where a phone allows both.
@@ -1532,6 +2093,79 @@ mod tests {
                 "{text}"
             );
             assert_eq!(items.len(), sorted(&text).len());
+        }
+    }
+
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// 100,000 text messages as the helper gives them.
+        fn messages() -> Vec<Value> {
+            (0..100_000)
+                .map(|n| {
+                    json!({
+                        "_id": n.to_string(),
+                        "thread_id": (n % 300).to_string(),
+                        "address": format!("+4479460{:05}", n % 4_000),
+                        "date": (1_700_000_000_000_i64 + n * 60_000).to_string(),
+                        "type": "1",
+                        "read": "1",
+                        "body": format!("Message {n}: see you at the station at six, \"platform 2\""),
+                    })
+                })
+                .collect()
+        }
+
+        /// A backup's text and JSON of the messages, as all came from the helper and as 1 %
+        /// were hidden from it; and a restore's requests that add them back.
+        #[test]
+        #[ignore = "timing run"]
+        fn helper_items_to_text() {
+            let keys = [
+                "_id",
+                "thread_id",
+                "address",
+                "date",
+                "type",
+                "read",
+                "body",
+            ];
+            let items = messages();
+            let old = text_rows(&items, &keys);
+            let hidden: Vec<Value> = items.iter().skip(1_000).cloned().collect();
+            // The best of 5 runs, in ms; the copies each run takes in are made before its clock.
+            let saving = |given: &[Value], plain: usize| {
+                (0..5)
+                    .map(|_| {
+                        let (old, given) = (old.clone(), given.to_vec());
+                        let started = Instant::now();
+                        let saved = fuller(old, &keys, Some(given));
+                        let took = started.elapsed().as_secs_f64() * 1e3;
+                        assert_eq!(saved.plain, plain);
+                        took
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let all = saving(&items, 0);
+            let some = saving(&hidden, 1_000);
+            let refs: Vec<&Value> = items.iter().collect();
+            let sent = (0..5)
+                .map(|_| {
+                    let started = Instant::now();
+                    let (parts, _) = batches("sms", &refs);
+                    let bytes: usize = parts
+                        .iter()
+                        .map(|b| insert_request("insert-1", "sms", b).len())
+                        .sum();
+                    let took = started.elapsed().as_secs_f64() * 1e3;
+                    assert!(bytes > 0);
+                    took
+                })
+                .fold(f64::MAX, f64::min);
+            println!(
+                "helper: 100,000 messages saved {all:.0} ms, with 1 % hidden {some:.0} ms; restore requests {sent:.0} ms (best of 5)"
+            );
         }
     }
 }

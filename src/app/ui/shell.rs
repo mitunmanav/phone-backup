@@ -73,11 +73,13 @@ impl App {
     }
 
     /// Opens a page, reading the backup folder for the pages that list its backups. While a job
-    /// runs, only Help and Settings open (and lead back): the job's Stop is on its own page.
+    /// runs, only Help, Settings and its pages open (and lead back): the job's Stop is on its
+    /// own page.
     pub(crate) fn go(&mut self, tab: Tab) {
         if self.running() {
-            // Help and Settings are the only ways off the job's page, so it is the page left.
-            if !matches!(self.tab, Tab::Help | Tab::Settings) {
+            // Help, Settings and its pages are the only ways off the job's page, so it is the
+            // page left.
+            if !side_page(self.tab) {
                 self.job_page = self.tab;
             }
             if !open_while_running(self.tab, tab, self.job_page) {
@@ -99,16 +101,17 @@ impl App {
         if tab == Tab::Tools {
             self.scrcpy = tools::scrcpy_path();
         }
-        // These two pages share one result: it must not show up as the other's.
-        // Help in between counts as the page it was opened from.
-        let from = if self.tab == Tab::Help {
-            self.help_from
+        // These two pages share one result: it must not show up as the other's, and a visit to
+        // Help or Settings in between must not lose it.
+        let from = if side_page(self.tab) {
+            self.side_from
         } else {
             self.tab
         };
-        if tab != from && tab != Tab::Help && matches!(from, Tab::Restore | Tab::Transfer) {
+        if tab != from && !side_page(tab) && matches!(from, Tab::Restore | Tab::Transfer) {
             self.restore_msg = None;
         }
+        self.side_from = from;
         self.tab = tab;
         self.tab_at = Instant::now();
     }
@@ -254,7 +257,9 @@ impl App {
                 || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
                 || (*tab == Tab::Tools && self.tab == Tab::Read)
                 || (*tab == self.help_from && self.tab == Tab::Help);
-            let sense = if locked {
+            // While a job runs, only Help, Settings and the job's own page open.
+            let shut = locked && !nav_open(self.tab, *tab, self.job_page);
+            let sense = if shut {
                 egui::Sense::hover()
             } else {
                 egui::Sense::click()
@@ -266,9 +271,9 @@ impl App {
             } else {
                 name.to_string()
             };
-            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !locked, on, &said));
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, !shut, on, &said));
             focused |= r.has_focus();
-            let hover = if locked {
+            let hover = if shut {
                 0.0
             } else {
                 ui.ctx()
@@ -363,7 +368,7 @@ impl App {
             if r.clicked() && self.tab != *tab {
                 self.go(*tab);
             }
-            if !locked {
+            if !shut {
                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
         }
@@ -432,7 +437,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let busy = self.busy.load(Ordering::Relaxed);
                     if busy {
-                        let stopping = job::STOP.load(Ordering::Relaxed);
+                        let stopping = self.cancel.stopped();
                         let label = if stopping { "Stopping…" } else { "Stop" };
                         if quiet(ui, t, label, !stopping && self.job != Job::Delete).clicked() {
                             // A stray click must not end a long job: ask first.
@@ -447,12 +452,7 @@ impl App {
                                 "Pause"
                             };
                             if quiet(ui, t, label, true).clicked() {
-                                match self.paused_at.take() {
-                                    // Time paused does not count towards the time left.
-                                    Some(at) => self.progress_from += at.elapsed(),
-                                    None => self.paused_at = Some(Instant::now()),
-                                }
-                                job::PAUSE.store(self.paused_at.is_some(), Ordering::Relaxed);
+                                self.pause_or_resume();
                             }
                         }
                     } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {
@@ -541,15 +541,37 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
-/// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help and
-/// Settings (read-only) open, and lead back to the job's page with its Stop.
+/// Help, Settings and the pages opened from Settings: they hold no result of their own.
+pub(crate) fn side_page(tab: Tab) -> bool {
+    matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
+}
+
+/// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help,
+/// Settings (read-only) and its pages open, and lead back to the job's page with its Stop.
 fn open_while_running(from: Tab, to: Tab, job_page: Tab) -> bool {
-    to == from || matches!(to, Tab::Help | Tab::Settings) || to == job_page
+    to == from || side_page(to) || to == job_page
+}
+
+/// Whether the bar's item for `to` opens while a job runs, from page `from`; `job_page` is the
+/// job's page as last left for Help or Settings.
+fn nav_open(from: Tab, to: Tab, job_page: Tab) -> bool {
+    let job_page = if side_page(from) { job_page } else { from };
+    open_while_running(from, to, job_page)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_the_jobs_own_page_can_be_clicked_while_a_job_runs() {
+        // On the backup page while it backs up: the bar's Settings opens, Restore does not.
+        assert!(nav_open(Tab::Backup, Tab::Settings, Tab::Restore));
+        assert!(!nav_open(Tab::Backup, Tab::Restore, Tab::Restore));
+        // In Settings, the bar leads back to the job's page only.
+        assert!(nav_open(Tab::Settings, Tab::Backup, Tab::Backup));
+        assert!(!nav_open(Tab::Settings, Tab::Tools, Tab::Backup));
+    }
 
     #[test]
     fn only_help_and_settings_open_while_a_job_runs_and_lead_back_to_its_page() {
@@ -572,6 +594,27 @@ mod tests {
             .join(".github/ISSUE_TEMPLATE")
             .join(BUG_FORM.rsplit('=').next().unwrap());
         assert!(form.is_file(), "{}", form.display());
+    }
+
+    #[test]
+    fn a_restore_result_stays_after_a_visit_to_settings_and_never_shows_on_transfer() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Restore;
+        app.restore_msg = Some(Ok(("Restored".into(), 0)));
+
+        app.go(Tab::Settings);
+        app.go(Tab::Privacy);
+        app.go(Tab::Settings);
+        app.go(Tab::Help);
+        app.go(Tab::Restore);
+        assert!(app.restore_msg.is_some());
+
+        app.go(Tab::Settings);
+        app.go(Tab::Transfer);
+        assert!(app.restore_msg.is_none());
     }
 
     #[test]

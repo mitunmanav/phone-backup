@@ -7,7 +7,7 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::backup_folder;
 use crate::backup::mtp::shared_serial;
-use crate::disk::write_whole;
+use crate::disk::{BackupRel, BackupRoot, write_whole};
 use crate::password::crypt;
 use crate::phone::Device;
 use std::fs;
@@ -102,17 +102,19 @@ fn read_if_there(path: &Path) -> Result<Option<String>, String> {
 
 /// The ID and model in the [`PHONE_TAG`] of `dir`, if it has one that reads as such.
 fn tag_of(dir: &Path) -> Result<Option<(String, String)>, String> {
-    Ok(read_if_there(&dir.join(PHONE_TAG))?.and_then(|text| {
-        let mut lines = text.lines();
-        let tag = valid(lines.next()?)?;
-        Some((tag, lines.next().unwrap_or_default().trim().to_string()))
-    }))
+    Ok(
+        read_if_there(&dir.at(&BackupRel::fixed(PHONE_TAG)))?.and_then(|text| {
+            let mut lines = text.lines();
+            let tag = valid(lines.next()?)?;
+            Some((tag, lines.next().unwrap_or_default().trim().to_string()))
+        }),
+    )
 }
 
 fn held(dir: &Path) -> Result<Held, String> {
     Ok(Held {
         tag: tag_of(dir)?,
-        android_id: read_if_there(&dir.join(PHONE_ID))?
+        android_id: read_if_there(&dir.at(&BackupRel::fixed(PHONE_ID)))?
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty()),
     })
@@ -184,10 +186,12 @@ pub(crate) fn choose(
             to_phone: false,
         });
     }
+    let first = BackupRel::new(name)
+        .ok_or_else(|| format!("{name} cannot be the name of a backup folder."))?;
     for n in 1.. {
         let dir = match n {
-            1 => dest.join(name),
-            n => dest.join(format!("{name}_{n}")),
+            1 => dest.at(&first),
+            n => dest.at(&first.numbered('_', n)),
         };
         let held = held(&dir)?;
         let same_android = |held: &Option<String>| match (android_id, held) {
@@ -232,7 +236,9 @@ pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<
         return None;
     }
     let dest = root.parent()?;
-    if root.file_name()? != name.as_str() || dest.join(format!("{name}_2")).exists() {
+    if root.file_name()? != name.as_str()
+        || BackupRel::new(&format!("{name}_2")).is_none_or(|second| dest.at(&second).exists())
+    {
         return None;
     }
     if phone.tag().ok()?.is_some() {
@@ -249,7 +255,7 @@ pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<
 /// Saves the ID `tag` and the phone's `model` in its backup folder `root`, unless it holds an
 /// ID already.
 pub(crate) fn mark(root: &Path, tag: &str, model: &str) -> std::io::Result<()> {
-    let path = root.join(PHONE_TAG);
+    let path = root.at(&BackupRel::fixed(PHONE_TAG));
     if path.exists() {
         return Ok(());
     }

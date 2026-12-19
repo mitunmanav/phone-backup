@@ -140,6 +140,7 @@ impl App {
             // Only while adb is missing: once found, checking again would show no change.
             if !self.adb_ok && quiet(ui, t, "Check again", true).clicked() {
                 self.adb_ok = phone::adb_installed();
+                self.lookout.look_again();
             }
             if quiet(ui, t, "Connect over Wi-Fi…", !busy)
                 .on_disabled_hover_text("Wait for the job to finish.")
@@ -193,7 +194,8 @@ impl App {
                 self.report_err = None;
                 let (tx, ctx, serial) = (self.tx.clone(), ui.ctx().clone(), serial.clone());
                 thread::spawn(move || {
-                    let r = backup::phone_report(&serial, &path);
+                    let r = crate::jobs::caught(|| backup::phone_report(&serial, &path))
+                        .and_then(|r| r);
                     if r.is_ok() {
                         let _ = phone::explorer().arg(&path).spawn();
                     }
@@ -229,7 +231,8 @@ impl App {
             self.adb_err = None;
             let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
             thread::spawn(move || {
-                let _ = tx.send(Event::Msg(0, Msg::GotAdb(phone::get_adb())));
+                let got = crate::jobs::caught(phone::get_adb).and_then(|r| r);
+                let _ = tx.send(Event::Msg(0, Msg::GotAdb(got)));
                 ctx.request_repaint();
             });
         }

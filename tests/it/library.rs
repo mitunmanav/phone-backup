@@ -1,9 +1,12 @@
 //! Saved backups as a whole: passwords, archives and merging working together on real folders.
 
 use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
+use phone_backup::backup::adb_backup;
 use phone_backup::backup::{update_sums, verify};
+use phone_backup::job::JobError;
 use phone_backup::library::{
-    HISTORY, delete_backup, merge_backups, open_archive, runs, save_archive, saved_backups,
+    HISTORY, delete_backup, file_as_of, merge_backups, open_archive, runs, save_archive,
+    saved_backups,
 };
 use phone_backup::password::{
     LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
@@ -79,7 +82,9 @@ fn a_damaged_password_file_does_not_lose_the_backup() {
     unlock(&root, "pw").unwrap();
 
     assert_eq!(
-        read_text(&root.join("data/sms.txt")).as_deref(),
+        read_text(&root.join("data/sms.txt"))
+            .as_deref()
+            .map(String::as_str),
         Some("Row: 0 body=hello\n")
     );
 }
@@ -100,10 +105,17 @@ fn merging_two_protected_backups_keeps_both_verifiable() {
 
     assert!(said.starts_with("Copied 2 files."), "{said}");
     assert_eq!(
-        read_text(&b.join("files/DCIM/a.jpg")).as_deref(),
+        read_text(&b.join("files/DCIM/a.jpg"))
+            .as_deref()
+            .map(String::as_str),
         Some("from a")
     );
-    assert_eq!(read_text(&b.join("data/sms (2).txt")).as_deref(), Some("a"));
+    assert_eq!(
+        read_text(&b.join("data/sms (2).txt"))
+            .as_deref()
+            .map(String::as_str),
+        Some("a")
+    );
     assert!(b.join("files/DCIM/a.jpg.pbenc").exists());
     assert!(verify(&a, &|_| {}).is_ok());
     assert!(verify(&b, &|_| {}).is_ok());
@@ -326,4 +338,146 @@ fn an_opened_protected_archive_has_its_password_before_it_is_listed() {
     assert!(listed[0].password);
     assert!(opened.folder.join("data/sms.txt.pbenc").exists());
     assert!(!opened.folder.join("data/sms.txt").exists());
+}
+
+/// Every file named `name` under `dir`, at any depth.
+fn named_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+    phone_backup::disk::walk(dir, |_| false)
+        .files
+        .into_iter()
+        .filter(|f| f.path.file_name().is_some_and(|n| n == name))
+        .map(|f| f.path)
+        .collect()
+}
+
+#[test]
+fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    for dir in ["A", "B", "C"] {
+        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    }
+    let root = back_up(&phone, dest.path());
+    for dir in ["A", "B", "C"] {
+        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
+    }
+    phone.unplug_after_pulls(1);
+
+    let cut = adb_backup(&phone, "Pixel", dest.path(), files_only(), &|_| {});
+
+    assert_eq!(cut.err(), Some(JobError::Disconnected.to_string()));
+    let after_cut = runs(&root);
+    assert_eq!(after_cut.len(), 2);
+    assert!(!after_cut[1].finished);
+    assert_eq!(after_cut[1].replaced.len(), 1, "{:?}", after_cut[1]);
+    // Its record is whole on the drive, and its log is gone.
+    assert_eq!(named_files(&root.join(HISTORY), "run.json").len(), 2);
+    assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
+
+    phone.plug_in();
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &|_| {}).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let all = runs(&root);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[..2], after_cut[..]);
+    assert!(all[2].finished && all[2].seq > all[1].seq, "{all:?}");
+    assert_eq!(all[2].replaced.len(), 2, "{:?}", all[2]);
+    assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
+    assert!(verify(&root, &|_| {}).unwrap().starts_with("All "));
+    let first = file_as_of(&root, Some(&all[0].name), "files/B/f.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_to_string(first).unwrap(), "first");
+}
+
+#[test]
+fn a_backup_killed_with_only_its_log_on_the_drive_is_listed_and_followed() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let root = back_up(&phone, dest.path());
+    let first = runs(&root)[0].clone();
+    // What a kill leaves once a run has saved a new file: the file, and the run's log, whose
+    // first line gives the run's place, start and way in. A kill leaves no run.json: it is
+    // written only when the run ends.
+    phone.put("/sdcard/Documents/new.txt", "new");
+    put(&root, &[("files/Documents/new.txt", "new")]);
+    let killed = root.join(HISTORY).join("2000-01-01_000000");
+    fs::create_dir_all(&killed).unwrap();
+    fs::write(
+        killed.join("run.log"),
+        format!(
+            "{{\"how\":\"USB or Wi-Fi\",\"seq\":{},\"when\":{}}}\n{}\n",
+            first.seq + 1,
+            first.when + 1,
+            r#"{"added":{"path":"files/Documents/new.txt","size":3}}"#
+        ),
+    )
+    .unwrap();
+
+    let listed = runs(&root);
+
+    assert_eq!(listed.len(), 2);
+    let crashed = &listed[1];
+    assert_eq!(
+        (crashed.seq, crashed.how.as_str(), crashed.finished),
+        (first.seq + 1, "USB or Wi-Fi", false)
+    );
+    assert_eq!(crashed.added.len(), 1);
+    assert_eq!(
+        file_as_of(&root, Some(&first.name), "files/Documents/new.txt"),
+        Ok(None)
+    );
+
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+
+    let all = runs(&root);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].seq, first.seq + 2, "{all:?}");
+    assert!(all[2].finished);
+    assert_eq!(all[1], listed[1]);
+}
+
+#[test]
+fn a_record_saved_by_an_earlier_version_still_reads() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let second = runs(&root)[1].clone();
+    let kept = &second.replaced[0];
+    // As versions before typed records wrote it: keys in alphabetical order, two spaces.
+    let old = format!(
+        r#"{{
+  "added": [],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {{
+      "path": "{}",
+      "sha256": "{}",
+      "size": {}
+    }}
+  ],
+  "seq": {},
+  "started": {},
+  "version": 1
+}}"#,
+        kept.path,
+        kept.sum.as_deref().unwrap(),
+        kept.size,
+        second.seq,
+        second.when
+    );
+    let record = root.join(HISTORY).join(&second.name).join("run.json");
+    assert_eq!(fs::read_to_string(&record).unwrap(), old);
+    fs::write(&record, &old).unwrap();
+
+    assert_eq!(runs(&root)[1], second);
 }

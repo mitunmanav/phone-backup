@@ -58,7 +58,7 @@ Rust client  <== JSON lines over TCP ==>      TCP server on 127.0.0.1:P
 
 1. Pick the device (existing `detect()`).
 2. Remove any copy left by an interrupted job, unless it is still the phone's messages app (`cmd role get-role-holders android.app.role.SMS`, or `settings get secure sms_default_application` on older phones), then install with `adb install -r -g`, so the phone always runs the version embedded in this PC app. `-g` grants the runtime permissions at install time, so most phones need no permission taps. Some vendor builds ignore it, and the default-SMS role can never be granted this way; the `perms` reply shows what is still missing.
-3. Start the service with `am start-foreground-service` (Android 8+) or `am startservice`, passing a random session token as an intent extra.
+3. Start the service with `am start-foreground-service` (Android 8+) or `am startservice`, passing a random session token as an intent extra, and a random key the PC sends again with each screen of the helper it opens (`--es key`). Only adb's shell may start the service, so a screen opened without that key comes from another app and is ignored: it can neither ask to become the messages app nor close the restore notice. The notice gets its key from a start of the service with no token, which keeps the key and stops at once.
 4. `adb forward tcp:0 tcp:<P>`; adb prints the free PC port it chose. `P` is a fixed port constant of the companion app.
 5. Connect and send `hello` with the token. The service rejects any connection without it, so other apps on the phone cannot use the channel.
 6. When done: `adb forward --remove` and `adb uninstall`, which also stops the service. Nothing of ours stays on the phone, unless the helper is still its messages app (see 3.4).
@@ -84,8 +84,9 @@ PH <- {"id":4,"ok":true,"default":false,"package":"com.google.android.apps.messa
 PH <- {"id":5,"ok":false,"error":"permission_denied","need":"sms"}
 ```
 
+- The examples above are a sketch. The exact lines are the transcripts in `tests/it/data/helper-protocol/`, which the helper's JVM tests and the PC's stand-in for the helper both replay (see TESTING.md).
 - Operations: `hello`, `list`, `insert`, `sms_role`, `bye`.
-- Kinds: `contacts`, `sms`, `mms`, `calllog`, `calendar`. `list` of `mms` gives each picture message in the shape `insert` takes, with its `addresses` and its `parts` (`ct`, `cl`, `text`) but no attachment bytes, enough to tell what is already on the phone. `list` of `calendar` also gives `deleted`, `eventStatus`, `original_id` and `original_sync_id`: the PC leaves out deleted and cancelled events, a cancelled single occurrence of a repeating one included. A moved or changed single occurrence comes back as an event of its own, since the backup does not say which time of the series it replaces; the series comes back whole, at its usual times.
+- Kinds: `contacts`, `sms`, `mms`, `calllog`, `calendar`. `list` of `mms` gives each picture message in the shape `insert` takes, with its `addresses` and its `parts` (`ct`, `cl`, `text`) but no attachment bytes, enough to tell what is already on the phone, and its `_id`, by which a backup files its senders without starting `content` on the phone once a message. `list` of `calendar` also gives `deleted`, `eventStatus`, `original_id` and `original_sync_id`: the PC leaves out deleted and cancelled events, a cancelled single occurrence of a repeating one included. A moved or changed single occurrence comes back as an event of its own, since the backup does not say which time of the series it replaces; the series comes back whole, at its usual times.
 - Restore never adds anything twice: the PC lists what the phone has, gives each item a key (contacts by name, numbers and emails; calls by number, date and duration; events by title, start, repeat rule, all-day, place, notes and length; SMS by number, date, type and text; MMS by date, box, people, text and the type and name of each attachment) and sends only the rest. Each phone item answers for one saved item, so items truly alike in the backup all come back. So a restore that broke off carries on where it stopped when run again. Keys live in `src/restore/items.rs`.
 - `insert` items: contacts as `{"name","rows":[{"mimetype","data1"…}]}`, one raw contact each in the phone's local account; events into a local calendar "Restored by Phone Backup"; MMS as `{"date","msg_box","sub","addresses":[…],"parts":[{"ct","cl","text","file"}]}`. Contact photos, contact groups and event reminders are not in backups, so they do not come back.
 - Binary data (MMS attachments, contact photos) does not travel in JSON. The phone writes it under its app-specific folder (`Android/data/<package>/files/out/`) and returns a relative path; the PC fetches it with `adb pull`. Restore mirrors this with `adb push` into `files/in/`.
@@ -132,6 +133,8 @@ The current layout stays; new files are added beside it.
 - `contacts.txt`, `call_log.txt`, `sms.txt` and `calendar.txt` keep the `content query` text form whichever way they were read, so exports and older backups share one reader.
 - `content query` also runs on every backup. When it sees more rows than the companion app, the rows the app did not give are added to the app's list with their text fields only, so none is lost and the rest keep every field; the backup says how many were saved that way. If the app gave a row `content query` lacks, `content query`'s list is kept on its own. A phone can hide messages from an ordinary app without an error: recent one-time codes for three hours on current Android, and a shell-written message on an Android 17 emulator. On a phone that refuses `content query`, those hidden messages cannot be detected or saved, so the backup summary and report warn that some may be missing. An empty list from the companion app is never trusted on its own.
 - `checksums.sha256` is in `sha256sum` format, so `sha256sum -c` checks a backup without this app.
+- `checksums.sha256` never lists a copy about to be replaced: a backup removes its line from the file before the new copy takes its place, so `sha256sum -c` passes even on a backup cut short by a crash or a power cut. A File transfer backup does this once for each folder whose files it replaces.
+- While a File transfer backup runs, `renamed.txt.journal` and `card-names.txt.journal` list the names it gives, each line on the drive before a file takes that name. The app reads each list with its journal; the lists are written whole once, when the run ends, and the journals removed.
 
 ### 4.1 Optional encryption
 
@@ -172,7 +175,7 @@ Only the user's own files and public formats:
 
 ## 9. Build order
 
-The order is in [PLAN.md](PLAN.md). Each step gets its own branch and pull request.
+The order of the work after 1.0 is in [plans/README.md](plans/README.md).
 
 ## 10. Testing
 

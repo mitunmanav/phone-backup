@@ -2,22 +2,40 @@
 //! open (CSV, HTML, TXT, ICS), and sorts its photos and videos into year and month folders.
 //! Reads the backup; writes only inside its `exports` folder.
 
+// Numbers and places in this module come from a phone or a backup, which can hold anything:
+// arithmetic that could overflow and indexing that could panic are refused here.
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation
+    )
+)]
+
 mod calendar;
 mod format;
 mod photos;
 mod read;
 mod text;
-mod time;
+pub(crate) mod time;
+mod zone;
 
 pub use read::{Book, Said, Thread, book_as_of};
 pub use text::{Person, people, rows};
 
 pub(crate) use calendar::duration_ms;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use calendar::fuzz_calendar;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use photos::fuzz_heif;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
-pub(crate) use text::{EVENT_KEYS, mms_tables, number_key};
+pub(crate) use text::{EVENT_KEYS, mms_tables, number_key, records};
 
-use crate::job::{LOCKED, Msg};
+use crate::job::{JobError, Msg};
 use crate::words::files;
 use crate::{disk, job, password, store};
 use format::{
@@ -27,7 +45,7 @@ use read::picture_messages;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use text::{Message, calls, messages, names, number_key_sorted};
+use text::{calls, messages, names, number_key_sorted};
 
 /// The folder inside a backup that exports go to.
 pub const EXPORTS: &str = "exports";
@@ -45,20 +63,21 @@ const KINDS: [(&str, &[&str]); 4] = [
 
 /// Writes every export the backup has data for into `<root>/exports` and says what was made.
 /// Stops when the Stop button is pressed.
-pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
+pub fn export(root: &Path, report: &dyn Fn(Msg)) -> Result<String, JobError> {
+    // Never while another run uses the backup: the export would read files it is changing.
+    let _only_run = crate::disk::lock_backup(root)?;
     export_until(root, report, &job::stopped)
 }
 
 /// A data file of a backup as text, sealed or not. None when the backup does not have it;
-/// [`LOCKED`] when it is sealed and the password was not entered this session.
-pub(crate) fn read_data(path: &Path) -> Result<Option<String>, String> {
-    match store::read_file(path) {
+/// [`JobError::Locked`] when it is sealed and the password was not entered this session. It is
+/// read never through a link or junction below the backup folder `root`.
+pub(crate) fn read_data(root: &Path, path: &Path) -> Result<Option<String>, JobError> {
+    match store::read_file_inside(&crate::disk::Inside::new(root), path) {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && e.to_string() == LOCKED => {
-            Err(LOCKED.into())
-        }
-        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+        Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => Err(JobError::Locked),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display()).into()),
     }
 }
 
@@ -70,17 +89,19 @@ fn export_until(
     root: &Path,
     report: &dyn Fn(Msg),
     stop: &dyn Fn() -> bool,
-) -> Result<String, String> {
+) -> Result<String, JobError> {
+    // Every time in the export is in one zone, asked for once.
+    let _zone = time::hold_zone();
     let out = root.join(EXPORTS);
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
     // Everything is read first: a locked backup stops here, before any file changes.
-    let data = |name: &str| read_data(&root.join("data").join(name));
-    let mut problems = Vec::new();
+    let data = |name: &str| read_data(root, &root.join("data").join(name));
+    let mut problems: Vec<String> = Vec::new();
     let mut unread = |name: &str| match data(name) {
         Ok(text) => Ok(Some(text.unwrap_or_default())),
-        Err(e) if e == LOCKED => Err(e),
+        Err(JobError::Locked) => Err(JobError::Locked),
         Err(e) => {
-            problems.push(e);
+            problems.push(e.into());
             Ok(None)
         }
     };
@@ -92,9 +113,21 @@ fn export_until(
     let calendar_txt = unread("calendar.txt")?;
     let calendar_json = unread("calendar.json")?;
     // Without calendar.json, deleted and cancelled events cannot be told apart: a calendar.json
-    // that is there but cannot be read keeps the last calendar export.
-    let calendar_read = calendar_txt.is_some() && calendar_json.is_some();
-    let calendar_json = calendar_json.filter(|j| !j.is_empty());
+    // that is there but cannot be read, or is damaged, keeps the last calendar export.
+    let events = match (&calendar_txt, &calendar_json) {
+        (Some(text), Some(json)) => {
+            let events = calendar::checked_events(text, Some(json));
+            if events.is_none() {
+                problems.push(
+                    "calendar.json is damaged, so the calendar export was left as it was.".into(),
+                );
+            }
+            events
+        }
+        _ => None,
+    };
+    let calendar_read = events.is_some();
+    let events = events.unwrap_or_default();
 
     report(Msg::Status(
         "Exporting contacts, calls and messages…".into(),
@@ -119,43 +152,55 @@ fn export_until(
             }),
     );
     number_key_sorted(&mut messages);
-    let events = calendar::events(
-        calendar_txt.as_deref().unwrap_or_default(),
-        calendar_json.as_deref(),
-    );
 
     // Like contacts, data with no rows makes no file. A kind whose data could not be read
     // keeps its last export.
     let readable = |text: &Option<String>| text.is_some();
-    let made_of = |files: Vec<String>| (!files.is_empty()).then_some(files);
     // Texts alone, or picture messages alone, would replace an export that had both.
     let messages_read = readable(&sms_txt) && readable(&mms_txt);
-    let wanted: [(bool, Option<Vec<String>>); 4] = [
+    // Each file's text is made just before it is written, so only one is held at a time.
+    let wanted: [(bool, Option<Vec<Make>>); 4] = [
         (
             readable(&contacts_txt),
-            (!contacts.is_empty()).then(|| vec![contacts_csv(&contacts), contacts_html(&contacts)]),
+            (!contacts.is_empty()).then(|| -> Vec<Make> {
+                vec![
+                    Box::new(|| contacts_csv(&contacts)),
+                    Box::new(|| contacts_html(&contacts)),
+                ]
+            }),
         ),
         (
             readable(&calls_txt),
-            (!calls.is_empty()).then(|| vec![calls_csv(&calls), calls_html(&calls)]),
+            (!calls.is_empty()).then(|| -> Vec<Make> {
+                vec![
+                    Box::new(|| calls_csv(&calls)),
+                    Box::new(|| calls_html(&calls)),
+                ]
+            }),
         ),
         (
             messages_read,
-            made_of(message_files(&messages)).filter(|_| messages_read),
+            (messages_read && !messages.is_empty()).then(|| -> Vec<Make> {
+                vec![
+                    Box::new(|| messages_csv(&messages)),
+                    Box::new(|| messages_html(&messages)),
+                    Box::new(|| messages_txt(&messages)),
+                ]
+            }),
         ),
         (
             calendar_read,
             (calendar_read && !events.iter().all(|e| e.hidden))
-                .then(|| vec![calendar::ics(&events)]),
+                .then(|| -> Vec<Make> { vec![Box::new(|| calendar::ics(&events))] }),
         ),
     ];
     let mut made = Vec::new();
-    for ((kind, names), (read, texts)) in KINDS.iter().zip(wanted) {
-        match texts {
-            Some(texts) => {
+    for ((kind, names), (read, makers)) in KINDS.iter().zip(wanted) {
+        match makers {
+            Some(makers) => {
                 let mut whole = true;
-                for (name, text) in names.iter().zip(texts) {
-                    if let Err(e) = disk::write_whole(&out.join(name), text.as_bytes()) {
+                for (name, make) in names.iter().zip(makers) {
+                    if let Err(e) = disk::write_whole(&out.join(name), make().as_bytes()) {
                         whole = false;
                         problems.push(format!(
                             "Cannot write {name}: {e}. Close it in other programs."
@@ -188,27 +233,19 @@ fn export_until(
         return Err(format!(
             "You stopped the export. {} sorted so far are in the exports folder.",
             files(photos.sorted)
-        ));
+        )
+        .into());
     }
     if photos.sorted > 0 {
         made.push("photos and videos");
     }
     problems.extend(photos.problem());
     problems.extend(photos.unread);
-    said(root, &out, &made, &problems)
+    Ok(said(root, &out, &made, &problems)?)
 }
 
-/// The three message exports of messages sorted by conversation; none without messages.
-fn message_files(messages: &[Message]) -> Vec<String> {
-    if messages.is_empty() {
-        return Vec::new();
-    }
-    vec![
-        messages_csv(messages),
-        messages_html(messages),
-        messages_txt(messages),
-    ]
-}
+/// Makes the text of one export file.
+type Make<'a> = Box<dyn Fn() -> String + 'a>;
 
 /// What an export made, and what went wrong.
 fn said(root: &Path, out: &Path, made: &[&str], problems: &[String]) -> Result<String, String> {
@@ -237,6 +274,14 @@ fn said(root: &Path, out: &Path, made: &[&str], problems: &[String]) -> Result<S
     Err(said)
 }
 
+/// For the fuzz targets in fuzz/: reads any text as a data file of rows, as `adb content query`
+/// writes them, with a key that repeats and one read from the end.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_rows(text: &str) {
+    let _ = text::rows(text, &["address", "date", "body", "rrule"]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,7 +289,7 @@ mod tests {
     #[test]
     fn a_missing_data_file_is_no_data() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_data(&dir.path().join("sms.txt")), Ok(None));
+        assert_eq!(read_data(dir.path(), &dir.path().join("sms.txt")), Ok(None));
     }
 
     #[test]
@@ -253,9 +298,18 @@ mod tests {
         let path = dir.path().join("sms.txt");
         fs::write(&path, b"Row: 0 body=caf\xe9\n").unwrap();
         assert_eq!(
-            read_data(&path),
+            read_data(dir.path(), &path),
             Ok(Some("Row: 0 body=caf\u{fffd}\n".to_string()))
         );
+    }
+
+    #[test]
+    fn a_data_folder_that_is_a_link_is_not_read() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("sms.txt"), "not the backup's").unwrap();
+        crate::disk::link_folder(outside.path(), &dir.path().join("data"));
+        let path = dir.path().join("data").join("sms.txt");
+        assert!(read_data(dir.path(), &path).is_err());
     }
 
     #[test]
@@ -266,7 +320,11 @@ mod tests {
 
         let said = export_until(root.path(), &|_| {}, &|| true);
 
-        assert!(said.unwrap_err().starts_with("You stopped the export."));
+        assert!(
+            said.unwrap_err()
+                .to_string()
+                .starts_with("You stopped the export.")
+        );
         assert!(!root.path().join(EXPORTS).join("photos").exists());
     }
 

@@ -1,10 +1,11 @@
 //! The Read page's model: a backup's messages, contacts, calls and calendar, ready to show.
 
-use super::calendar::{Event, events};
+use super::calendar::{Event, checked_events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
-use super::time::{utc, when};
+use super::time::{hold_zone, utc, when, when_ms};
+use crate::job::JobError;
 use crate::library;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,23 +28,29 @@ pub struct Said {
     pub files: Files,
 }
 
+/// Said on the Read page in place of a calendar that cannot be trusted.
+const DAMAGED_CALENDAR: &str = "calendar.json is damaged, so the calendar is not shown.";
+
 /// What the Read page shows. Contacts, calls and events are [title, details] rows.
 pub struct Book {
     pub threads: Vec<Thread>,
     pub contacts: Vec<[String; 2]>,
     pub calls: Vec<[String; 2]>,
     pub events: Vec<[String; 2]>,
+    /// Why a part is left out, such as a damaged calendar.json; None when nothing is.
+    pub note: Option<String>,
 }
 
 /// Reads a backup's messages, contacts, calls and calendar for the Read page, as the backup was
 /// right after run `version` (None: the latest). Newest come first, contacts by name. Only reads.
-pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
+pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> {
     let version = version.map(|name| library::as_of(root, name)).transpose()?;
-    let read = |name: &str| -> Result<String, String> {
+    let _zone = hold_zone();
+    let read = |name: &str| -> Result<String, JobError> {
         let Some(path) = library::file_in(root, version.as_ref(), &format!("data/{name}")) else {
             return Ok(String::new());
         };
-        Ok(read_data(&path)?.unwrap_or_default())
+        Ok(read_data(root, &path)?.unwrap_or_default())
     };
     let people = people(&read("contacts.txt")?);
     let names = names(&people);
@@ -60,8 +67,8 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
     all.sort_by(|a, b| (&a.0, a.1.0).cmp(&(&b.0, b.1.0)));
     let mut threads: Vec<(i64, Thread)> = all
         .chunk_by(|a, b| a.0 == b.0)
-        .map(|chat| {
-            let last = &chat[chat.len() - 1].1;
+        .filter_map(|chat| {
+            let (_, last, _) = chat.last()?;
             let who = match who(&last.1, &last.2) {
                 w if w.is_empty() => "Unknown number".to_string(),
                 w => w,
@@ -69,29 +76,29 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
             let messages = chat
                 .iter()
                 .map(|(_, (ms, _, _, me, text), files)| Said {
-                    when: when(&ms.to_string()),
+                    when: when_ms(*ms),
                     me: *me,
                     text: text.clone(),
                     files: files.clone(),
                 })
                 .collect();
-            (last.0, Thread { who, messages })
+            Some((last.0, Thread { who, messages }))
         })
         .collect();
     threads.sort_by_key(|t| std::cmp::Reverse(t.0));
     let threads: Vec<Thread> = threads.into_iter().map(|t| t.1).collect();
 
     let mut contacts: Vec<[String; 2]> = contact_rows(&people)
-        .map(|c| {
-            let details = [c[1].as_str(), c[2].as_str()]
+        .map(|[name, numbers, emails]| {
+            let details = [numbers, emails]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("; ");
-            if c[0].is_empty() {
+            if name.is_empty() {
                 [details, String::new()]
             } else {
-                [c[0].clone(), details]
+                [name, details]
             }
         })
         .collect();
@@ -100,32 +107,38 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, String> {
     let mut calls = calls(&read("call_log.txt")?, &names);
     calls.sort_by_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
     let calls: Vec<[String; 2]> = call_rows(&calls)
-        .map(|c| {
-            let title = match who(&c[1], &c[2]) {
+        .map(|[date, number, name, kind, duration]| {
+            let title = match who(&number, &name) {
                 w if w.is_empty() => "Private number".to_string(),
                 w => w,
             };
-            [title, format!("{}, {}, {}", c[0], c[3], c[4])]
+            [title, format!("{date}, {kind}, {duration}")]
         })
         .collect();
 
     let json = read("calendar.json")?;
-    let mut events = events(
-        &read("calendar.txt")?,
-        Some(json.as_str()).filter(|j| !j.is_empty()),
-    );
+    let text = read("calendar.txt")?;
+    // As in an export: without a calendar.json that fits, deleted and cancelled events cannot
+    // be told apart, so none are shown.
+    let events = checked_events(&text, Some(&json));
+    let note = events.is_none().then(|| DAMAGED_CALENDAR.to_string());
+    let mut events = events.unwrap_or_default();
     events.retain(|e| !e.hidden);
     events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
-        return Err("This backup has no messages, contacts, calls or calendar to read.".into());
+        let why = note.as_deref();
+        let why =
+            why.unwrap_or("This backup has no messages, contacts, calls or calendar to read.");
+        return Err(why.into());
     }
     Ok(Book {
         threads,
         contacts,
         calls,
         events,
+        note,
     })
 }
 
@@ -146,11 +159,11 @@ pub(crate) fn picture_messages(
     let (saved, listed) = crate::backup::saved_attachments(root, version);
 
     // Parts and addresses by message, so each message finds its own at once.
-    let mut parts_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut parts_of: HashMap<&str, Vec<&[String; 5]>> = HashMap::new();
     for p in &part_rows {
         parts_of.entry(p[1].as_str()).or_default().push(p);
     }
-    let mut people_of: HashMap<&str, Vec<&Vec<String>>> = HashMap::new();
+    let mut people_of: HashMap<&str, Vec<&[String; 3]>> = HashMap::new();
     for a in &address_rows {
         if !a[1].is_empty() && a[1] != "insert-address-token" {
             people_of.entry(a[0].as_str()).or_default().push(a);

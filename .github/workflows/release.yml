@@ -1,9 +1,10 @@
 name: Release
 
-# Every merge to main that changes the app publishes a new version, numbered by itself:
-# one past the newest release tag (1.0.1, 1.0.2, ...) for a fix. A feature sets `version` in
-# Cargo.toml to the next minor (1.1.0), a major change to the next major (2.0.0); the next
-# release uses it, then counts on from it.
+# Every merge to main that changes the app publishes the version committed in Cargo.toml and
+# Cargo.lock, so the tagged source always says the number its files carry. Each release needs
+# that number raised first: 1.0.1, 1.0.2, ... for a fix, the next minor (1.1.0) for a feature,
+# the next major (2.0.0) for a big change. A merge that leaves it at a released number fails here
+# and publishes nothing.
 on:
   push:
     branches: [main]
@@ -11,17 +12,20 @@ on:
       - "src/**"
       - "companion/**"
       - "assets/**"
+      - "vendor/**"
+      - "build/**"
+      - "packaging/**"
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
+# Building and testing run with read rights only. The publish job, which runs none of the
+# project's code, is the only one that can write.
 permissions:
-  contents: write
-  # Build proof: a signed record that these files came from this workflow and commit.
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release
@@ -34,6 +38,9 @@ jobs:
     # copy of this file runs, so every branch keeps this guard.
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    outputs:
+      new: ${{ steps.version.outputs.new }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,30 +48,33 @@ jobs:
           # The publish step takes its own token; build scripts never see one on disk.
           persist-credentials: false
 
-      - name: Pick the next version
+      - name: Check the version
         id: version
         shell: pwsh
         run: |
           # A rerun on an already released commit publishes nothing.
           if (git tag --points-at HEAD --list "v*") { "new=false" >> $env:GITHUB_OUTPUT; exit 0 }
-          $floor = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'phone-backup').version
+          if (-not $version) { throw "cargo metadata lists no phone-backup package." }
+          $raise = "Raise version in Cargo.toml, run cargo build so Cargo.lock follows, commit both and merge again."
+          # Windows and the Store take no build metadata, and the tag would not match the files.
+          if ($version.Contains('+')) { throw "Cargo.toml says $version. A release has no +... part: remove it, run cargo build so Cargo.lock follows, commit both and merge again." }
+          if (git tag --list "v$version") { throw "Cargo.toml says $version, which is already released. $raise" }
           $last = git tag --list "v*" | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
             ForEach-Object { [version]$_.Substring(1) } | Sort-Object -Descending | Select-Object -First 1
-          if ($floor -match '-' -or -not $last -or [version]$floor -gt $last) { $version = $floor }
-          else { $version = "{0}.{1}.{2}" -f $last.Major, $last.Minor, ($last.Build + 1) }
-          if (git tag --list "v$version") { throw "v$version is already released" }
-          # The build carries the number, so the app shows it and Check for updates compares it.
-          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = ".*"', "version = `"$version`"" |
-            Set-Content Cargo.toml -NoNewline
-          (Get-Content Cargo.lock -Raw) -replace '(name = "phone-backup"\r?\nversion = )"[^"]*"', "`$1`"$version`"" |
-            Set-Content Cargo.lock -NoNewline
+          # A pre-release such as 2.2.0-beta.1 comes before 2.2.0, so its plain part must be new too.
+          $plain = [version]($version -split '-')[0]
+          if ($last -and $plain -le $last) { throw "Cargo.toml says $version, which is not past the newest release, $last. $raise" }
+          $locked = [regex]::Match((Get-Content Cargo.lock -Raw), 'name = "phone-backup"\r?\nversion = "([^"]*)"').Groups[1].Value
+          if ($locked -ne $version) { throw "Cargo.lock says $locked, Cargo.toml says $version. Run cargo build and commit Cargo.lock." }
           "version=$version" >> $env:GITHUB_OUTPUT
           "new=true" >> $env:GITHUB_OUTPUT
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         if: steps.version.outputs.new == 'true'
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -78,19 +88,28 @@ jobs:
           # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
           cache: gradle
 
-      # Before cargo: build.rs embeds the APK in the app.
-      - name: Build signed companion app
+      # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
+      - name: Test and build signed companion app
         if: steps.version.outputs.new == 'true'
         shell: pwsh
         env:
           COMPANION_KEYSTORE_BASE64: ${{ secrets.COMPANION_KEYSTORE_BASE64 }}
           COMPANION_KEY_PASSWORD: ${{ secrets.COMPANION_KEY_PASSWORD }}
         run: |
+          # Without the key the helper would be signed with a throwaway one, and phones could
+          # not update it from the released version.
+          if (-not $env:COMPANION_KEYSTORE_BASE64 -or -not $env:COMPANION_KEY_PASSWORD) {
+            throw 'The release key for the phone helper is missing from the secrets of this repository.'
+          }
           $env:COMPANION_KEYSTORE = "$env:RUNNER_TEMP\companion.p12"
-          [IO.File]::WriteAllBytes($env:COMPANION_KEYSTORE, [Convert]::FromBase64String($env:COMPANION_KEYSTORE_BASE64))
-          companion\gradlew.bat -p companion assembleRelease
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item $env:COMPANION_KEYSTORE
+          try {
+            [IO.File]::WriteAllBytes($env:COMPANION_KEYSTORE, [Convert]::FromBase64String($env:COMPANION_KEYSTORE_BASE64))
+            companion\gradlew.bat -p companion test assembleRelease
+            if ($LASTEXITCODE -ne 0) { throw "Gradle failed (exit code $LASTEXITCODE)." }
+          } finally {
+            # Gone whether or not the build worked.
+            Remove-Item $env:COMPANION_KEYSTORE -ErrorAction SilentlyContinue
+          }
 
       - name: Check, test and build
         if: steps.version.outputs.new == 'true'
@@ -103,40 +122,57 @@ jobs:
           cargo test --locked
           cargo build --locked --release
 
+      # As in ci.yml: Path::join is banned where a path inside a backup is made.
+      - name: Check paths inside backups
+        if: steps.version.outputs.new == 'true'
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+
+      # The made-up phones and backups for layout checks are built into test builds only.
+      - name: Check the release has no test data
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        run: |
+          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
+          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
+
       # For the Microsoft Store upload only, kept on this run's page. Not in the release or
       # SHA256SUMS: it is unsigned, so nobody can install it from there. The Store signs it.
       # A pre-release version is skipped: the Store takes only plain versions.
       - name: Build Store package
         if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-')
         shell: powershell
-        run: packaging\msix\build.ps1 -Version ${{ steps.version.outputs.version }}
+        # The version goes in through env, not into the script's text, so no value can change
+        # what the script runs.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: packaging\msix\build.ps1 -Version $env:VERSION
 
       - name: Package release and checksums
         if: steps.version.outputs.new == 'true'
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $asset = "PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe"
-          $helper = "PhoneBackupHelper-${{ steps.version.outputs.version }}.apk"
+          $asset = "PhoneBackup-$env:VERSION-windows-x64.exe"
+          $helper = "PhoneBackupHelper-$env:VERSION.apk"
           Copy-Item "target/release/phone-backup.exe" $asset
           Copy-Item "companion/build/outputs/apk/release/companion-release.apk" $helper
           $asset, $helper | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $_" } | Set-Content "SHA256SUMS.txt" -Encoding ascii
 
-      # Anyone can then check a download with `gh attestation verify <file> --repo <owner>/phone-backup`.
-      - name: Record build proof
-        if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      # Handed to the publish job, which signs the build proof and publishes them.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.version.outputs.new == 'true'
         with:
-          subject-path: |
+          name: release-files
+          path: |
             PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe
             PhoneBackupHelper-${{ steps.version.outputs.version }}.apk
             SHA256SUMS.txt
-
-      # The same proof for the Store package, in its own step because a pre-release has none.
-      - name: Record build proof for the Store package
-        if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-') && github.ref == 'refs/heads/main'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/PhoneBackup-${{ steps.version.outputs.version }}-x64.msix
+            dist/PhoneBackup-${{ steps.version.outputs.version }}-x64.msix
+          if-no-files-found: error
+          retention-days: 1
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: steps.version.outputs.new == 'true' && !contains(steps.version.outputs.version, '-')
@@ -146,31 +182,185 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Run beside the build, as CI runs them: the tests only Linux runs (the delete-safety races)
+  # and the check of every crate against published security advisories.
+  linux-tests:
+    name: Linux tests
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run library and scenario tests
+        run: cargo test --locked --no-fail-fast --no-default-features --lib --test it
+
+  audit:
+    name: Security advisories
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-audit
+
+      - name: Check dependencies for advisories
+        run: cargo audit
+
+      # The fuzz targets have their own lock file, with versions of their own.
+      - name: Check fuzz dependencies for advisories
+        run: cargo audit --file fuzz/Cargo.lock
+
+  # The emulator tests (Android 6 and 14) on the commit being published, not only on the push.
+  phone:
+    name: Phone tests
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/phone.yml
+
+  # The fuzz targets still build against this version of the parsers. Not --locked: the app's own
+  # version in fuzz/Cargo.lock moves with every release; cargo keeps every other locked version.
+  fuzz-build:
+    name: Build fuzz targets
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - name: Build every fuzz target
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
+  # The very package that goes to the Store, with its phone helper: installed, started, and put
+  # through Microsoft's own app checks, the ones the Store runs on an upload. CI checks a package
+  # of its own test build, whose helper is signed with the debug key. A pre-release has no package.
+  store-check:
+    name: Check Store package
+    needs: release
+    if: needs.release.outputs.new == 'true' && !contains(needs.release.outputs.version, '-')
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/msix
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: store-package
+          path: dist
+
+      - name: Check the package has its taskbar icons
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("$PWD\dist\PhoneBackup-$env:VERSION-x64.msix")
+          try { $names = $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }
+          $want = @('resources.pri') + (16, 24, 32, 48, 256 | ForEach-Object { "Assets/Square44x44Logo.targetsize-${_}_altform-unplated.png" })
+          $missing = $want | Where-Object { $names -notcontains $_ }
+          if ($missing) { throw "The package is missing: $($missing -join ', ')" }
+
+      # Runners are administrators, which both scripts need.
+      - name: Install and start the package
+        shell: powershell
+        run: packaging\msix\test-install.ps1 -Msix "$PWD\dist\PhoneBackup-$env:VERSION-x64.msix"
+
+      - name: Run Windows App Certification Kit
+        shell: powershell
+        run: packaging\msix\wack.ps1 -Msix "dist\PhoneBackup-$env:VERSION-x64.msix"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: wack-report
+          path: dist/wack-report.xml
+          if-no-files-found: ignore
+          retention-days: 90
+
+  publish:
+    name: Publish release
+    # Nothing is published until the build, the Linux tests, the advisory check, the emulator
+    # tests, the fuzz build and, for a plain version, the Store package checks have all passed.
+    needs: [release, linux-tests, audit, phone, fuzz-build, store-check]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      needs.release.result == 'success' && needs.release.outputs.new == 'true' &&
+      needs.linux-tests.result == 'success' && needs.audit.result == 'success' &&
+      needs.phone.result == 'success' && needs.fuzz-build.result == 'success' &&
+      (needs.store-check.result == 'success' ||
+      (needs.store-check.result == 'skipped' && contains(needs.release.outputs.version, '-')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Build proof: a signed record that these files came from this workflow and commit.
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      # For the release notes only: nothing from the repository runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/release-notes
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+
+      # Anyone can then check a download with `gh attestation verify <file> --repo <owner>/phone-backup`.
+      - name: Record build proof
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            PhoneBackup-${{ env.VERSION }}-windows-x64.exe
+            PhoneBackupHelper-${{ env.VERSION }}.apk
+            SHA256SUMS.txt
+
+      # The same proof for the Store package, in its own step because a pre-release has none.
+      - name: Record build proof for the Store package
+        if: ${{ !contains(env.VERSION, '-') }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/PhoneBackup-${{ env.VERSION }}-x64.msix
+
       # Hand-written notes for this version (docs/release-notes/<version>.md) are the release text.
       # Without them GitHub lists the merged pull requests instead.
       - name: Find the release notes
         id: notes
-        if: steps.version.outputs.new == 'true'
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
         run: |
-          $file = "docs/release-notes/$env:VERSION.md"
-          if (Test-Path $file) { "path=$file" >> $env:GITHUB_OUTPUT }
+          file="docs/release-notes/$VERSION.md"
+          if [ -f "$file" ]; then echo "path=$file" >> "$GITHUB_OUTPUT"; fi
 
       - name: Publish GitHub Release
-        # Repeats the job's guard, so one mistyped line cannot publish another branch.
-        if: steps.version.outputs.new == 'true' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
-          tag_name: v${{ steps.version.outputs.version }}
+          tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
-          name: Phone Backup ${{ steps.version.outputs.version }}
+          name: Phone Backup ${{ env.VERSION }}
           body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: ${{ steps.notes.outputs.path == '' }}
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
+          prerelease: ${{ contains(env.VERSION, '-') }}
           fail_on_unmatched_files: true
           files: |
-            PhoneBackup-${{ steps.version.outputs.version }}-windows-x64.exe
-            PhoneBackupHelper-${{ steps.version.outputs.version }}.apk
+            PhoneBackup-${{ env.VERSION }}-windows-x64.exe
+            PhoneBackupHelper-${{ env.VERSION }}.apk
             SHA256SUMS.txt

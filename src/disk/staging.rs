@@ -4,9 +4,11 @@
 //!
 //! Every staging name starts with [`PREFIX`] and ends with [`SUFFIX`]; [`is_staging`] tells
 //! them apart from a phone's own files, including a phone file that happens to end in `.part`.
+//! [`Staged`] is the only writer that makes them: [`write_whole`] and [`write_streamed`] are
+//! short ways to use it, so every half-written copy has the same name scheme.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,31 +19,57 @@ pub const SUFFIX: &str = ".part";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The staging file or folder `.phone-backup-<what>.part` in `dir`, for work that must not show as a
+/// file of the backup until it is done. Only ASCII letters, digits and `-` of `what` are kept,
+/// so the name stays one part of a path whatever is passed.
+pub fn staging_path(dir: &Path, what: &str) -> PathBuf {
+    let what: String = what
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    dir.join(format!("{PREFIX}{what}{SUFFIX}"))
+}
+
 /// True for a name this app gives its own unfinished copies. Walks skip these; a phone file
 /// named `photo.jpg.part` is not one.
 pub fn is_staging(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with(PREFIX) && lower.ends_with(SUFFIX)
+    // Without a lower-case copy: paths are checked by the hundred thousand.
+    let has = |part: Option<&str>, of: &str| part.is_some_and(|p| p.eq_ignore_ascii_case(of));
+    has(name.get(..PREFIX.len()), PREFIX)
+        && has(
+            name.len()
+                .checked_sub(SUFFIX.len())
+                .and_then(|at| name.get(at..)),
+            SUFFIX,
+        )
 }
 
 /// The process `pid` that is writing a copy, from the name [`Staged`] gives it,
-/// `.phone-backup-<pid>-<n>.part`, or the name `write_whole` gives it,
-/// `.phone-backup-write-<pid>-<n>.part`. None for any other name.
+/// `.phone-backup-<pid>-<n>.part`, or the name versions up to 2.1 gave a whole-file write,
+/// `.phone-backup-write-<pid>-<n>.part`, so copies those versions left behind are still
+/// cleaned up. Letter case does not count, as for [`is_staging`]. None for any other name.
 fn staged_by(name: &str) -> Option<u32> {
-    let middle = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    let lower = name.to_ascii_lowercase();
+    let middle = lower.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
     let middle = middle.strip_prefix("write-").unwrap_or(middle);
     let (pid, n) = middle.split_once('-')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     (digits(pid) && digits(n)).then(|| pid.parse().ok())?
 }
 
-/// Removes the copies other runs left half written under `root`: files named as [`Staged`] or
-/// `write_whole` name them, by another process that is no longer running, so it was killed or
-/// crashed. A copy of a process still running is left alone. Links are never followed, and
-/// other staging folders (a pull or an unpack under way) are left alone. Returns the files that
-/// could not be removed.
+/// How long a copy of a process that still seems to run is left alone with nothing written to
+/// it. After a crash Windows may give the run's number to another program, which would
+/// otherwise keep the copy for as long as it runs.
+const STAGING_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes the copies other runs left half written under `root`: files named as [`Staged`]
+/// names them (or as older versions did), by another process that is no longer running, so it
+/// was killed or crashed, or that nothing wrote to for [`STAGING_KEPT`]. A fresh copy of a
+/// process still running is left alone. Links are never followed, and other staging folders (a
+/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
-    let me = std::process::id();
+    #[cfg(test)]
+    count_walk();
     let mut left = Vec::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
@@ -50,19 +78,47 @@ pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
             // DirEntry::file_type does not follow links.
             match entry.file_type() {
                 Ok(t) if t.is_dir() && !is_staging(&name) => todo.push(entry.path()),
-                Ok(t)
-                    if t.is_file()
-                        && staged_by(&name)
-                            .is_some_and(|pid| pid != me && !super::process_alive(pid))
-                        && fs::remove_file(entry.path()).is_err() =>
-                {
-                    left.push(entry.path());
-                }
+                Ok(t) if t.is_file() => left.extend(remove_if_stale(&entry, &name)),
                 _ => {}
             }
         }
     }
     left
+}
+
+/// For a file a walk found, `entry` named `name`: removes it when it is a copy another run left
+/// half written, as [`remove_stale_staging`] tells them. Returns its path when it is one and
+/// could not be removed. A walk that reads the folders anyway calls this instead of walking
+/// them all again.
+pub fn remove_if_stale(entry: &fs::DirEntry, name: &str) -> Option<PathBuf> {
+    let untouched = || {
+        entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
+    };
+    let stale = staged_by(name).is_some_and(|pid| {
+        pid != std::process::id() && (!super::process_alive(pid) || untouched())
+    });
+    (stale && fs::remove_file(entry.path()).is_err()).then(|| entry.path())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Walks of a whole backup folder made on this thread, for tests that count them.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a walk of a whole backup folder. Tests only.
+#[cfg(test)]
+pub(crate) fn count_walk() {
+    WALKS.set(WALKS.get() + 1);
+}
+
+/// Walks of a whole backup folder made on this thread so far. Tests only.
+#[cfg(test)]
+pub(crate) fn walks() -> usize {
+    WALKS.get()
 }
 
 /// The problem to report when [`remove_stale_staging`] could not remove `left`, if any.
@@ -85,7 +141,7 @@ pub fn reserve(dest: &Path) -> io::Result<PathBuf> {
     reserve_beside(dest).map(|(path, _)| path)
 }
 
-fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
+pub(super) fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -119,6 +175,7 @@ impl Staged {
     /// Reserves a new, empty staging file in `dest`'s folder. The name is unique for this
     /// process and is never one that already exists, so another writer's file is never reused.
     pub fn new(dest: &Path) -> io::Result<Self> {
+        reach(Step::Reserve)?;
         let (part, file) = reserve_beside(dest)?;
         Ok(Self {
             part,
@@ -134,23 +191,44 @@ impl Staged {
 
     /// The open staging file, for writing in this process.
     pub fn file(&mut self) -> io::Result<&mut File> {
-        if self.file.is_none() {
-            self.file = Some(fs::OpenOptions::new().write(true).open(&self.part)?);
-        }
-        Ok(self.file.as_mut().expect("opened above"))
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => fs::OpenOptions::new().write(true).open(&self.part)?,
+        };
+        Ok(self.file.insert(file))
     }
 
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.
     /// On error the destination is unchanged and the staging file is removed.
     pub fn commit(mut self) -> io::Result<()> {
-        let result = self
-            .sync()
+        let result = reach(Step::Sync)
+            .and_then(|()| self.sync())
             .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
             let _ = fs::remove_file(&self.part);
         }
         // Renamed or removed: nothing left for Drop.
+        self.part = PathBuf::new();
+        result
+    }
+
+    /// [`Staged::commit`] for a destination that must not be there: when a file has the name,
+    /// even one that took it a moment ago, it is left as it is and this fails with
+    /// `AlreadyExists`. On any error the staging file is removed.
+    pub fn commit_new(mut self) -> io::Result<()> {
+        let result = reach(Step::Sync)
+            .and_then(|()| self.sync())
+            .and_then(|()| reach(Step::Rename))
+            .and_then(|()| {
+                patiently(std::time::Duration::from_millis(100), || {
+                    rename_new(&self.part, &self.dest)
+                })
+            });
+        if result.is_err() {
+            self.file = None;
+            let _ = fs::remove_file(&self.part);
+        }
         self.part = PathBuf::new();
         result
     }
@@ -168,15 +246,386 @@ impl Staged {
     }
 }
 
+/// Writes `bytes` to `path` whole: through a [`Staged`] copy that is synced, then renamed over
+/// it. When anything fails, the old file (or no file) stays and the copy is removed. A crash
+/// may leave the copy behind under its staging name, which walks skip and
+/// [`remove_stale_staging`] removes later.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_streamed(path, |file| {
+        // In two halves, so a test can cut the write off in the middle.
+        let (first, rest) = bytes.split_at(bytes.len() / 2);
+        file.write_all(first)?;
+        reach(Step::Write)?;
+        file.write_all(rest)
+    })
+}
+
+/// Like [`write_whole`] for a payload written in parts: `write` gets the staging file.
+pub fn write_streamed(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut staged = Staged::new(path)?;
+    write(staged.file()?)?;
+    staged.commit()
+}
+
+/// A new, empty file at `path`, for bytes this app receives from a phone: only in a staging
+/// folder, where the file waits, under no real name, until [`flush_all`] has flushed it and it
+/// is renamed into its place. `path` must not exist yet. A crash leaves it in that folder, which
+/// is cleared as a whole.
+pub fn create_copy(path: &Path) -> io::Result<File> {
+    reach(Step::Reserve)?;
+    count_open(path);
+    File::create_new(path)
+}
+
+/// Files this app opened to write or flush them, for tests that count them: on any thread, as
+/// flushes run on several.
+#[cfg(test)]
+static OPENED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts an open of `path` for [`opened_under`].
+fn count_open(path: &Path) {
+    #[cfg(test)]
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(path.to_path_buf());
+    let _ = path;
+}
+
+/// How many times files in `dir` were opened to be written or flushed. Tests only.
+#[cfg(test)]
+pub(crate) fn opened_under(dir: &Path) -> usize {
+    OPENED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|p| p.starts_with(dir))
+        .count()
+}
+
+/// Flushes each file of `paths` to the drive, up to `threads` at once, and says for each, in the
+/// same order, whether that worked. Each is opened for writing, which Windows needs to flush a
+/// file another program wrote, such as one `adb pull` made. Only a file whose flush worked may
+/// then take its real name, as [`Staged::commit`] renames only after its own flush.
+pub fn flush_all(paths: &[&Path], threads: usize) -> Vec<io::Result<()>> {
+    flush_all_open(paths.iter().map(|&p| (p, None)).collect(), threads)
+}
+
+/// [`flush_all`], for files some of which are still open from being written here: those are
+/// flushed through the handle they were written with, not opened again.
+pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<io::Result<()>> {
+    // A test's cut is counted here, a step for each file in order, on the calling thread: the
+    // threads below cannot see it.
+    let mut done: Vec<io::Result<()>> = files.iter().map(|_| reach(Step::Sync)).collect();
+    let todo: Vec<usize> = (0..files.len())
+        .filter(|&i| done.get(i).is_some_and(Result::is_ok))
+        .collect();
+    // Each still open file is taken by the thread that flushes it, and closed there.
+    let files: Vec<(&Path, std::sync::Mutex<Option<File>>)> = files
+        .into_iter()
+        .map(|(path, file)| (path, std::sync::Mutex::new(file)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Some((path, open)) = files.get(i) {
+                let open = open.lock().unwrap_or_else(|e| e.into_inner()).take();
+                mine.push((
+                    i,
+                    match open {
+                        Some(file) => file.sync_all(),
+                        None => flush(path),
+                    },
+                ));
+            }
+        }
+        mine
+    };
+    let flushed = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads.min(todo.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let mut all = work();
+        for other in others {
+            // A panic in a flush is passed on, as it would be without threads.
+            all.extend(
+                other
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            );
+        }
+        all
+    });
+    for (i, result) in flushed {
+        if let Some(slot) = done.get_mut(i) {
+            *slot = result;
+        }
+    }
+    done
+}
+
+/// Flushes the file at `path` to the drive. Writing access is needed to flush on Windows.
+fn flush(path: &Path) -> io::Result<()> {
+    count_open(path);
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+/// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
+/// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
+/// name, and takes its real name in one rename once every file in it is whole and flushed, as an
+/// archive being unpacked does: a crash there leaves no file under a real name, only that folder,
+/// which is removed whole. `path` must not exist yet. On error the file is removed.
+pub fn write_in_unfinished<T>(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
+) -> io::Result<T> {
+    reach(Step::Reserve)?;
+    let mut file = File::create_new(path)?;
+    let done = write(&mut file).and_then(|out| {
+        reach(Step::Sync)?;
+        file.sync_all()?;
+        Ok(out)
+    });
+    if done.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    done
+}
+
+/// Copies the file at `from` to `to` whole, as [`write_whole`] writes: `to` is either as it
+/// was or the full copy, never half of it.
+pub fn copy_whole(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    write_streamed(to, |file| io::copy(&mut source, file).map(drop))
+}
+
+/// Adds `text` to the end of `file` and syncs it to the disk. A crash may leave only the start of
+/// `text`, so a reader of such a file passes over a last line cut short.
+pub fn append_synced(file: &mut File, text: &str) -> io::Result<()> {
+    reach(Step::Reserve)?;
+    // In two halves, so a test can cut the write off in the middle.
+    let (first, rest) = text.as_bytes().split_at(text.len() / 2);
+    file.write_all(first)?;
+    reach(Step::Write)?;
+    file.write_all(rest)?;
+    reach(Step::Sync)?;
+    file.sync_data()
+}
+
+/// Deletes the file at `path`.
+pub fn delete(path: &Path) -> io::Result<()> {
+    reach(Step::Delete)?;
+    fs::remove_file(path)
+}
+
+/// The steps that change the disk: those of a write through [`Staged`], in order, and deleting a
+/// file. Tests make one of them fail to show that a job cut off anywhere leaves each file as it
+/// was or whole and new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Making the staging file.
+    Reserve,
+    /// Writing the new contents ([`write_whole`] fails half way through).
+    Write,
+    /// Flushing the staging file to the disk.
+    Sync,
+    /// Renaming the staging file over the destination, or moving any other file.
+    Rename,
+    /// Deleting a file with [`delete`].
+    Delete,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The step a test wants the next write on this thread to fail at.
+    static FAIL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+    /// The cut [`cut_off`] has asked for.
+    static CUT: std::cell::Cell<Option<Cut>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the steps after the one [`cut_off`] fails do.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// They work: the drive was full, or a file was held, for a moment.
+    Works,
+    /// They fail too: the drive was unplugged.
+    Fails,
+    /// There are none, and nothing tidies up: the app was killed. This ends the process, so
+    /// only a [`Killable`] job asks for it.
+    Killed,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct Cut {
+    /// Steps still to pass before the one that fails.
+    left: usize,
+    after: After,
+    /// The step that fails was reached.
+    made: bool,
+}
+
+/// Runs `job` with its step number `n` (from 0) failing, whatever kind of step it is. Returns what
+/// `job` did, and false when it has no such step, so ran whole. Tests only.
+#[cfg(test)]
+pub(crate) fn cut_off<T>(n: usize, after: After, job: impl FnOnce() -> T) -> (T, bool) {
+    CUT.set(Some(Cut {
+        left: n,
+        after,
+        made: false,
+    }));
+    let done = job();
+    (done, CUT.take().is_some_and(|c| c.made))
+}
+
+/// How a process that [`cut_off`] killed ends, unlike one that did its whole job or panicked.
+#[cfg(test)]
+const KILLED: i32 = 86;
+
+/// A job a test runs in a process of its own, to kill it at any step as Task Manager or a crash
+/// would: no error is returned, no clean-up runs, and the process is gone when the test goes on.
+#[cfg(test)]
+pub(crate) struct Killable {
+    test: &'static str,
+}
+
+#[cfg(test)]
+impl Killable {
+    const STEP: &str = "PHONE_BACKUP_KILL_AT";
+    const DIR: &str = "PHONE_BACKUP_KILL_IN";
+
+    /// The first thing a test does. `test` is that test's full name: the new process runs the
+    /// same test, and there this does `job` on the folder given to [`Killable::run`] and ends.
+    pub(crate) fn new(test: &'static str, job: impl FnOnce(&Path)) -> Killable {
+        if let (Ok(n), Some(dir)) = (std::env::var(Self::STEP), std::env::var_os(Self::DIR)) {
+            let n = n.parse().unwrap();
+            cut_off(n, After::Killed, || job(Path::new(&dir)));
+            std::process::exit(0);
+        }
+        Killable { test }
+    }
+
+    /// Does the job on `dir`, killed just before its step number `n` (from 0). False when it has
+    /// no such step, so ran whole.
+    pub(crate) fn run(&self, n: usize, dir: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([self.test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(Self::STEP, n.to_string())
+            .env(Self::DIR, dir)
+            // Its temporary files go with `dir`, as it never deletes them itself.
+            .envs([("TMP", dir), ("TMPDIR", dir)])
+            .output()
+            .unwrap();
+        match out.status.code() {
+            Some(KILLED) => true,
+            Some(0) => false,
+            _ => panic!("step {n}: {}", String::from_utf8_lossy(&out.stderr)),
+        }
+    }
+}
+
+/// Counts a step for [`cut_off`]; true when it must fail. A fake phone counts its own steps with
+/// it, so a job that changes both the phone and this computer is cut off between any two.
+#[cfg(test)]
+pub(crate) fn cut_here() -> bool {
+    let Some(mut cut) = CUT.get() else {
+        return false;
+    };
+    let fails = match (cut.made, cut.left) {
+        (true, _) => cut.after == After::Fails,
+        (false, 0) => true,
+        (false, _) => false,
+    };
+    if fails && cut.after == After::Killed {
+        std::process::exit(KILLED);
+    }
+    cut.made |= fails;
+    cut.left = cut.left.saturating_sub(1);
+    CUT.set(Some(cut));
+    fails
+}
+
+/// Makes the next writes on this thread fail at `step` until it is called with None. Tests only.
+#[cfg(test)]
+pub(crate) fn fail_at(step: Option<Step>) {
+    FAIL_AT.with(|f| f.set(step));
+}
+
+/// Ok, except in a test that asked for a failure at `step`.
+fn reach(step: Step) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(std::cell::Cell::get) == Some(step) || cut_here() {
+        return Err(io::Error::other(format!(
+            "a test cut the write off at {step:?}"
+        )));
+    }
+    let _ = step;
+    Ok(())
+}
+
 /// Renames `from` over `to`, trying again for about a second while another program holds
 /// either file open, as antivirus does for a moment when it scans a new or replaced file.
-fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    patiently(std::time::Duration::from_millis(100), || {
+        fs::rename(from, to)
+    })
+}
+
+/// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both names are NUL-terminated and outlive the call. Without
+    // MOVEFILE_REPLACE_EXISTING, Windows refuses a name that is taken.
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A second name is made, which fails on a taken name, and the first removed. A
+/// drive without second names (FAT) falls back to a rename once `to` is found free.
+#[cfg(not(windows))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        // The copy is in place under `to`; a staging name left over is swept later.
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if fs::symlink_metadata(to).is_ok() => {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        }
+        Err(_) => fs::rename(from, to),
+    }
+}
+
+/// Runs `step` again, `wait` apart and up to ten more times, while another program holds a
+/// file it needs.
+pub(super) fn patiently<T>(
+    wait: std::time::Duration,
+    mut step: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
+        match step() {
             Err(e) if held(&e) && tries < 10 => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(wait);
             }
             done => return done,
         }
@@ -201,7 +650,64 @@ impl Drop for Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_staging_path_is_one_staging_name() {
+        let dir = Path::new("d");
+        assert_eq!(
+            staging_path(dir, "pulling-12"),
+            dir.join(".phone-backup-pulling-12.part")
+        );
+        for what in ["../x", "a/b", "c:\\d", "e f.", ""] {
+            let path = staging_path(dir, what);
+            assert_eq!(path.parent(), Some(dir), "{what}");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(is_staging(name), "{what}: {name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-.".contains(c))
+            );
+        }
+    }
     use std::io::Write;
+
+    /// On Windows, a sharing violation (error 32) is what a scanner holding the file gives.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_tried_again() {
+        let mut held_for = 3;
+        let done = patiently(std::time::Duration::ZERO, || match held_for {
+            0 => Ok("moved"),
+            _ => {
+                held_for -= 1;
+                Err(io::Error::from_raw_os_error(32))
+            }
+        });
+        assert_eq!(done.unwrap(), "moved");
+    }
+
+    #[test]
+    fn a_file_still_held_or_missing_is_an_error() {
+        let mut tries = 0;
+        let held = patiently(std::time::Duration::ZERO, || -> io::Result<()> {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(if cfg!(windows) {
+                32
+            } else {
+                13
+            }))
+        });
+        assert!(held.is_err());
+        assert_eq!(tries, if cfg!(windows) { 11 } else { 1 });
+
+        let mut tries = 0;
+        let missing = patiently(std::time::Duration::ZERO, || -> io::Result<()> {
+            tries += 1;
+            Err(io::ErrorKind::NotFound.into())
+        });
+        assert!(missing.is_err());
+        assert_eq!(tries, 1);
+    }
 
     #[test]
     fn tells_staging_names_from_phone_files() {
@@ -210,6 +716,9 @@ mod tests {
         assert!(!is_staging("photo.jpg.part"));
         assert!(!is_staging(".phone-backup-notes.txt"));
         assert!(!is_staging("checksums.sha256.part"));
+        // Letters of more than one byte where the name is cut are no trouble.
+        assert!(!is_staging(".phone-backupé-.parté"));
+        assert!(!is_staging("é"));
     }
 
     #[test]
@@ -242,6 +751,33 @@ mod tests {
     }
 
     #[test]
+    fn a_half_copy_named_in_capitals_is_removed_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join(".PHONE-BACKUP-999999-2.PART");
+        let mixed = dir.path().join(".Phone-Backup-Write-999999-3.Part");
+        fs::write(&upper, "x").unwrap();
+        fs::write(&mixed, "x").unwrap();
+
+        let left = remove_stale_staging(dir.path());
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!upper.exists());
+        assert!(!mixed.exists());
+    }
+
+    #[test]
+    fn a_staging_name_in_any_case_says_who_wrote_it() {
+        for name in [
+            ".phone-backup-12-0.part",
+            ".PHONE-BACKUP-12-0.PART",
+            ".Phone-Backup-Write-12-0.Part",
+        ] {
+            assert!(is_staging(name), "{name}");
+            assert_eq!(staged_by(name), Some(12), "{name}");
+        }
+    }
+
+    #[test]
     fn a_copy_of_a_process_still_running_stays_and_old_whole_writes_go() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
@@ -267,6 +803,38 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         assert!(live.iter().all(|name| at(name).exists()));
         assert!(!at(dead).exists());
+    }
+
+    #[test]
+    fn a_day_old_copy_goes_even_when_its_process_number_is_in_use_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        // A running process that took the number of the one that crashed.
+        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let old = at(&format!(".phone-backup-{}-0.part", other.id()));
+        let fresh = at(&format!(".phone-backup-{}-1.part", other.id()));
+        fs::write(&old, "x").unwrap();
+        fs::write(&fresh, "x").unwrap();
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+
+        let left = remove_stale_staging(dir.path());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!old.exists());
+        assert!(fresh.exists());
     }
 
     #[test]
@@ -357,6 +925,199 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    /// Every step of a write is cut off in turn, and a crash right after each one is played
+    /// out too: the destination always holds the old file or the whole new one.
+    #[test]
+    fn a_write_cut_off_at_any_step_leaves_the_old_file_or_the_whole_new_one() {
+        let new = b"the whole new mark, long enough to be cut in half".as_slice();
+        for step in [Step::Reserve, Step::Write, Step::Sync, Step::Rename] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("mark");
+            fs::write(&dest, "old").unwrap();
+
+            fail_at(Some(step));
+            let failed = write_whole(&dest, new);
+            fail_at(None);
+
+            assert!(failed.is_err(), "{step:?}");
+            assert_eq!(fs::read(&dest).unwrap(), b"old", "{step:?}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{step:?}");
+
+            write_whole(&dest, new).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), new, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_crash_before_the_rename_leaves_the_old_file_and_a_copy_cleanup_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mark");
+        fs::write(&dest, "old").unwrap();
+        let mut staged = Staged::new(&dest).unwrap();
+        staged.file().unwrap().write_all(b"half").unwrap();
+        let part = staged.path().to_path_buf();
+        // The app ends here: nothing removes the copy or renames it.
+        std::mem::forget(staged);
+
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let name = part.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(is_staging(&name), "{name}");
+        assert_eq!(staged_by(&name), Some(std::process::id()));
+    }
+
+    /// What the crash tests of other modules stand on: a killed process tidies nothing, and what
+    /// it left is known for a dead process's copy.
+    #[test]
+    fn a_write_killed_at_any_step_leaves_the_old_file_and_a_copy_the_next_run_removes() {
+        let app = Killable::new(
+            "disk::staging::tests::a_write_killed_at_any_step_leaves_the_old_file_and_a_copy_the_next_run_removes",
+            |dir| write_whole(&dir.join("mark"), b"the whole new mark").unwrap(),
+        );
+        let mut left = Vec::new();
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("mark");
+            fs::write(&dest, "old").unwrap();
+
+            if !app.run(n, dir.path()) {
+                assert_eq!(fs::read(&dest).unwrap(), b"the whole new mark");
+                break;
+            }
+
+            left.push(fs::read_dir(dir.path()).unwrap().count() - 1);
+            assert_eq!(fs::read(&dest).unwrap(), b"old", "step {n}");
+            assert!(remove_stale_staging(dir.path()).is_empty(), "step {n}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "step {n}");
+        }
+        // Killed before the copy is made, half way through it, before the sync and the rename.
+        assert_eq!(left, [0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_whole_copy_replaces_the_file_or_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("run.json"),
+            dir.path().join("run.damaged.json"),
+        );
+        fs::write(&from, "the list").unwrap();
+        fs::write(&to, "older").unwrap();
+
+        fail_at(Some(Step::Sync));
+        let failed = copy_whole(&from, &to);
+        fail_at(None);
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "older");
+
+        copy_whole(&from, &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "the list");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(copy_whole(&dir.path().join("missing"), &to).is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "the list");
+    }
+
+    #[test]
+    fn partial_write_preserves_previous_payload_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dest = root.join("payload");
+        let unrelated = root.join("payload.part");
+        fs::write(&dest, b"good").unwrap();
+        fs::write(&unrelated, b"untouched").unwrap();
+
+        let error = write_streamed(&dest, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"good");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+
+        write_whole(&dest, b"new").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_commit_preserves_destination_and_cleans_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dest = root.join("existing-directory");
+        fs::create_dir(&dest).unwrap();
+        let sentinel = dest.join("keep");
+        fs::write(&sentinel, b"untouched").unwrap();
+
+        assert!(write_whole(&dest, b"new payload").is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn files_flushed_on_threads_say_each_how_it_went_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..40).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in paths.iter().filter(|p| !p.ends_with("7")) {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for threads in [1, 4, 16, 64] {
+            let done = flush_all(&paths, threads);
+
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [7], "{threads} threads");
+        }
+        assert!(flush_all(&[], 16).is_empty());
+    }
+
+    /// Each flush is a step a test can cut off, counted in order whatever thread does it: the
+    /// file cut off, alone, fails.
+    #[test]
+    fn a_flush_cut_off_fails_that_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..5).map(|i| dir.path().join(format!("{i}"))).collect();
+        for path in &paths {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        for n in 0..5 {
+            let (done, cut) = cut_off(n, After::Works, || flush_all(&paths, 4));
+
+            assert!(cut);
+            let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_err()).collect();
+            assert_eq!(failed, [n]);
+        }
+    }
+
+    #[test]
+    fn a_file_in_an_unfinished_folder_is_written_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        for step in [Step::Reserve, Step::Sync] {
+            fail_at(Some(step));
+            let failed = write_in_unfinished(&path, |f| f.write_all(b"photo"));
+            fail_at(None);
+
+            assert!(failed.is_err(), "{step:?}");
+            assert!(!path.exists(), "{step:?}");
+        }
+        let failed = write_in_unfinished(&path, |f| {
+            f.write_all(b"pho")?;
+            Err::<(), _>(io::Error::other("cut off"))
+        });
+        assert!(failed.is_err() && !path.exists());
+
+        write_in_unfinished(&path, |f| f.write_all(b"photo")).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(write_in_unfinished(&path, |f| f.write_all(b"other")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
+    }
+
     #[test]
     fn never_reuses_an_existing_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -364,5 +1125,197 @@ mod tests {
         let first = Staged::new(&dest).unwrap();
         let second = Staged::new(&dest).unwrap();
         assert_ne!(first.path(), second.path());
+    }
+
+    /// Timing runs: `cargo speed`. Each set of files goes in a fresh folder.
+    mod speed {
+        use super::*;
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        const FILES: usize = 2_000;
+
+        fn ms_per_file(took: Duration) -> f64 {
+            took.as_secs_f64() * 1000.0 / FILES as f64
+        }
+
+        /// Saving 4 KiB files the safe way (written beside, flushed, renamed) against a plain
+        /// write.
+        #[test]
+        #[ignore = "timing run"]
+        fn small_files_written_safely_and_plainly() {
+            let (safe, plain) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let block = [7u8; 4096];
+
+            let started = Instant::now();
+            for i in 0..FILES {
+                write_whole(&safe.path().join(format!("{i}.jpg")), &block).unwrap();
+            }
+            let safely = started.elapsed();
+            let started = Instant::now();
+            for i in 0..FILES {
+                fs::write(plain.path().join(format!("{i}.jpg")), block).unwrap();
+            }
+            let plainly = started.elapsed();
+
+            println!(
+                "small: 4 KiB files: write_whole {:.2} ms, fs::write {:.2} ms per file ({FILES} each)",
+                ms_per_file(safely),
+                ms_per_file(plainly)
+            );
+        }
+
+        /// Flushing fresh 4 KiB files to the drive, shared out over 1, 4, 8 and 16 threads.
+        /// The files are written first; only the flushes are timed.
+        #[test]
+        #[ignore = "timing run"]
+        fn fresh_files_flushed_on_threads() {
+            for threads in [1, 4, 8, 16] {
+                let dir = tempfile::tempdir().unwrap();
+                let files: Vec<File> = (0..FILES)
+                    .map(|i| {
+                        let mut file = File::create(dir.path().join(format!("{i}.jpg"))).unwrap();
+                        file.write_all(&[7u8; 4096]).unwrap();
+                        file
+                    })
+                    .collect();
+
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    for part in files.chunks(FILES.div_ceil(threads)) {
+                        s.spawn(move || part.iter().for_each(|f| f.sync_all().unwrap()));
+                    }
+                });
+                let took = started.elapsed();
+
+                println!(
+                    "psync: {threads:>2} threads: {:.3} ms per file ({FILES} files)",
+                    ms_per_file(took)
+                );
+            }
+        }
+
+        /// The least a small file can cost on this drive with nothing of the app around it.
+        /// Every backed-up file must be made new, written, flushed, closed and renamed into its
+        /// place; this does each step for 8,000 files of 4 KiB, one step for all of them before
+        /// the next, as the app does, and times each step. Then each file is read back whole
+        /// (opened, read, closed), as Verify must. Two layouts: the files one folder after
+        /// another and staged in other folders, as a backup's batches are; and spread over 8
+        /// folders at once and staged beside their places. On 1 and 16 threads, in a fresh
+        /// folder each time, so Defender sees new files. `docs/plans/17-speed-limits.md` uses it.
+        #[test]
+        #[ignore = "timing run"]
+        fn floor_of_a_small_file() {
+            use std::sync::Mutex;
+            const N: usize = 8_000;
+            let per = |took: Duration| took.as_secs_f64() * 1000.0 / N as f64;
+            let block = [7u8; 4096];
+            // Runs `each(i)` for every file number, shared out over `threads`.
+            let on = |threads: usize, each: &(dyn Fn(usize) + Sync)| {
+                let next = AtomicUsize::new(0);
+                let started = Instant::now();
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= N {
+                                    break;
+                                }
+                                each(i);
+                            }
+                        });
+                    }
+                });
+                started.elapsed()
+            };
+            for spread in [false, true] {
+                for threads in [1, 16] {
+                    let dir = tempfile::tempdir().unwrap();
+                    // Where file `i` is staged ("stage"), placed or written plainly.
+                    let at = |what: &str, i: usize| {
+                        let (what, part) = match what {
+                            "stage" if spread => ("place", ".part"),
+                            _ => (what, ""),
+                        };
+                        let folder = if spread { i % 8 } else { i / 1000 };
+                        dir.path()
+                            .join(format!("{what}{folder}"))
+                            .join(format!("{i}.jpg{part}"))
+                    };
+                    for i in 0..8 {
+                        for what in ["stage", "place", "plain"] {
+                            let first = if spread { i } else { i * 1000 };
+                            fs::create_dir_all(at(what, first).parent().unwrap()).unwrap();
+                        }
+                    }
+                    let open: Vec<Mutex<Option<File>>> = (0..N).map(|_| Mutex::new(None)).collect();
+                    let written = on(threads, &|i| {
+                        let mut file = File::create_new(at("stage", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                        *open[i].lock().unwrap() = Some(file);
+                    });
+                    let flushed = on(threads, &|i| {
+                        open[i]
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .sync_all()
+                            .unwrap();
+                    });
+                    let closed = on(threads, &|i| drop(open[i].lock().unwrap().take()));
+                    let renamed = on(threads, &|i| {
+                        fs::rename(at("stage", i), at("place", i)).unwrap()
+                    });
+                    let plain = on(threads, &|i| {
+                        let mut file = File::create_new(at("plain", i)).unwrap();
+                        file.write_all(&block).unwrap();
+                    });
+                    let read = on(threads, &|i| {
+                        let mut file = File::open(at("place", i)).unwrap();
+                        let mut got = Vec::with_capacity(4096);
+                        file.read_to_end(&mut got).unwrap();
+                        assert_eq!(got.len(), 4096);
+                    });
+                    let layout = if spread {
+                        "8 folders at once, staged beside"
+                    } else {
+                        "a folder at a time, staged apart"
+                    };
+                    println!(
+                        "floor: {layout}, {threads:>2} threads, ms per file: new+write {:.3}, flush {:.3}, close {:.3}, rename {:.3}: all {:.3}; plain new+write+close {:.3}; open+read+close {:.4}",
+                        per(written),
+                        per(flushed),
+                        per(closed),
+                        per(renamed),
+                        per(written + flushed + closed + renamed),
+                        per(plain),
+                        per(read)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_copy_never_takes_a_name_that_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (taken, free) = (dir.path().join("taken.txt"), dir.path().join("free.txt"));
+        fs::write(&taken, "theirs").unwrap();
+        let staged = |dest: &Path| {
+            let mut s = Staged::new(dest).unwrap();
+            s.file().unwrap().write_all(b"ours").unwrap();
+            s
+        };
+
+        let e = staged(&taken).commit_new().unwrap_err();
+        staged(&free).commit_new().unwrap();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&taken).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(&free).unwrap(), "ours");
+        // No staging file is left beside them.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

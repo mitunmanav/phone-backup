@@ -1,31 +1,38 @@
 //! Backing up a phone over MTP, for phones without USB debugging.
 
 use crate::backup::adb::PHONE_ID;
-use crate::backup::adb::not_backed_up;
+use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
-    CHECKSUMS, RENAMED, load_renamed_counted, load_sum_file, load_sums, read_sums,
-    renamed_damage_note, save_renamed, sha256, unhashed, update_sums,
+    Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Held, Journal, RENAMED, RENAMED_JOURNAL,
+    drop_sums, give_back_sums, load_names_counted, load_renamed_counted, load_sum_file,
+    name_change_line, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
+    update_sums_before,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
 use crate::backup::names::{Names, natural, unclashed};
-use crate::backup::pull::{CHANGED, UNCHECKED, seal_into};
+use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
-use crate::disk::{Staged, fits, free_on, remove_stale_staging, safe_name, stale_staging_note};
-use crate::job::{LOCKED, Msg, STOPPED, hold, stopped};
+use crate::disk::{
+    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, safe_name,
+    stale_staging_note,
+};
+use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
+use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
-use crate::password::{crypt, locked};
-use crate::phone::{DISCONNECTED, TWO_MTP, is_phone};
-use crate::store::{plain_path, plain_size};
-use crate::words::size;
+use crate::password::{crypt, hex, locked};
+use crate::phone::{TWO_MTP, is_phone};
+use crate::store::{plain_path, plain_size, seal_staged_hashed};
+use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Serial numbers that more than one phone gives. File transfer mode has no other way to tell
@@ -55,6 +62,38 @@ pub(crate) fn shared_serial(serial: &str) -> bool {
 
 const NO_PHONE: &str = "No phone was found in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
 
+/// A locked phone shows no storage in File transfer mode, which is never a phone with no files.
+const NO_STORAGE: &str = "The phone shows no storage in File transfer mode. Unlock the phone, choose File transfer in its USB notification, then press Try again.";
+
+/// `storages`, or Err with [`NO_STORAGE`] when there is none.
+fn some_storage<T>(storages: Vec<T>) -> Result<Vec<T>, String> {
+    if storages.is_empty() {
+        Err(NO_STORAGE.to_string())
+    } else {
+        Ok(storages)
+    }
+}
+
+thread_local! {
+    /// Set only by a scenario test (see [`mtp_shows_no_storage`]).
+    static NO_STORAGE_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the phone in File transfer mode show no storage to backups on this thread, as a locked
+/// phone does. For the scenario tests only: the app never calls it.
+#[doc(hidden)]
+pub fn mtp_shows_no_storage(on: bool) {
+    NO_STORAGE_SHOWN.with(|s| s.set(on));
+}
+
+/// The phone's storages, or none while [`mtp_shows_no_storage`] is on.
+async fn storages(device: &MtpDevice) -> Result<Vec<Storage>, mtp_rs::Error> {
+    if NO_STORAGE_SHOWN.with(|s| s.get()) {
+        return Ok(Vec::new());
+    }
+    device.storages().await
+}
+
 /// End of the name an older version gave unfinished downloads.
 const OLD_PART: &str = ".part-download";
 
@@ -73,10 +112,99 @@ struct Walked {
     errors: Vec<String>,
     /// The backup folders of the phone's storages.
     tops: Vec<String>,
+    /// The checksums of copies made or checked this run, made as they were downloaded.
+    sums: HashMap<PathBuf, String>,
+    /// The run has written the checksum file, which then holds no damaged lines any more.
+    sums_written: bool,
+    /// The sums taken out of the checksum file before their files were downloaded; those of
+    /// files not replaced go back when the sums are saved, however the walk ended.
+    held: Held,
 }
 
-#[tokio::main(flavor = "current_thread")]
-pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+impl Walked {
+    /// Takes the sums of a folder's files about to be replaced out of the checksum file (see
+    /// `checksums::drop_sums`): those of `replacing` it still has.
+    fn drop_sums(
+        &mut self,
+        root: &Path,
+        sums: &mut BTreeMap<BackupRel, String>,
+        replacing: &[&Path],
+    ) -> Result<(), String> {
+        if drop_sums(root, sums, replacing, &mut self.held)
+            .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
+        {
+            self.sums_written = true;
+        }
+        Ok(())
+    }
+
+    /// Puts the download `ready`, with checksum `sum`, in the place of `f`'s copy. A copy the
+    /// quick check called the same was only to be compared, so its sum is still in the checksum
+    /// file: it goes first, in its own write, so a run cut off after the replace never leaves the
+    /// old sum beside the new copy. A copy that cannot take its place is a problem of the run;
+    /// only a sum that cannot be dropped stops the walk.
+    fn replace(
+        &mut self,
+        root: &Path,
+        sums: &mut BTreeMap<BackupRel, String>,
+        f: Wanted<'_>,
+        ready: Staged,
+        sum: String,
+        rec: &Recorder,
+    ) -> Result<(), String> {
+        if f.same.is_some() {
+            self.drop_sums(root, sums, &[&f.local])?;
+        }
+        let new = f.had.is_none();
+        if let Err(e) = place(ready, &f.local, f.seal.is_some(), f.obj.size, new, rec) {
+            self.errors.push(format!("{}: {e}", f.local.display()));
+            return Ok(());
+        }
+        if new {
+            rec.added(&f.local, f.obj.size);
+        }
+        self.sums.insert(f.local.clone(), sum);
+        self.copied.push(f.local);
+        Ok(())
+    }
+
+    /// Saves the checksums once the walk has ended, however it ended: the copies made, the
+    /// files kept, and `sums`, the checksum file as the walk left it (`damaged` when it has
+    /// lines that could not be used). Returns the sums as saved too.
+    fn save_sums(
+        &mut self,
+        root: &Path,
+        sums: BTreeMap<BackupRel, String>,
+        damaged: bool,
+        disk: &Disk,
+        rec: &Recorder,
+        report: &dyn Fn(Msg),
+    ) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
+        // Taken, not copied: nothing reads the kept list after this.
+        let mut known = std::mem::take(&mut self.kept);
+        known.extend(self.copied.iter().cloned());
+        let mut ready = std::mem::take(&mut self.sums);
+        let copied: HashSet<&Path> = self.copied.iter().map(PathBuf::as_path).collect();
+        let held = std::mem::take(&mut self.held);
+        give_back_sums(held, |p| copied.contains(p), &mut ready, &mut known);
+        // What the run knows of the folder and its sums, so neither is read again to save them.
+        let before = Before {
+            sums,
+            damaged: damaged && !self.sums_written,
+            disk,
+            removed: rec.removed(),
+        };
+        update_sums_before(root, &self.copied, &known, ready, before, report)
+    }
+}
+
+/// Backs up the phone in File transfer mode, on the calling thread. Run by `futures`' own small
+/// runner, the one mtp-rs uses inside itself, so the app needs no other async runtime.
+pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+    futures_executor::block_on(backup_mtp(dest, pick, report))
+}
+
+async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
     let devices = MtpDevice::list_devices().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
@@ -105,15 +233,20 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
-        return Err(LOCKED.into());
+        return Err(JobError::Locked.into());
     }
+    // Held to the end of the run, before anything here is cleaned up or written: another
+    // computer's unfinished copies are not this run's to remove.
+    let _only_run = lock_backup(&root)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",
             root.display()
         )
     };
-    if !root.join(PHONE_TAG).exists() && !root.join(PHONE_ID).exists() && root != dest.join(&folder)
+    if !root.at(&BackupRel::fixed(PHONE_TAG)).exists()
+        && !root.at(&BackupRel::fixed(PHONE_ID)).exists()
+        && BackupRel::new(&folder).is_none_or(|own| root != dest.at(&own))
     {
         notes.push(tag::another_phone(&folder, &root));
     }
@@ -133,61 +266,95 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
     if held {
         tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
-    // Both lists are rewritten by this run; one that cannot be read must not be replaced.
+    // These lists are rewritten by this run; one that cannot be read must not be replaced.
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
+    let (cards_before, cards_bad) =
+        load_names_counted(&root, CARD_NAMES).map_err(|e| cannot(CARD_NAMES, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
     let damaged = sum_file.damage_note();
-    let stale = stale_staging_note(&remove_stale_staging(&root));
+    let changed = sum_file.changed_note();
+    let sums_damaged = damaged.is_some();
+    let mut sums = sum_file.sums;
+    let mut journals = Journals::open(&root)
+        .map_err(|e| cannot(&format!("{RENAMED_JOURNAL} or {CARD_NAMES_JOURNAL}"), e))?;
     let exact = keeps_phone_times(&root);
     let rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
-    let mut disk = Disk::read(&root);
+    // The one walk of the backup also removes the copies other runs left half written.
+    let (mut disk, left) = Disk::read_and_clean(&root);
+    let stale = stale_staging_note(&left);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+    // SD cards have no path on the phone that MTP tells, so their renamed files go in a list of
+    // their own, which keeps their names the same from run to run.
+    let mut cards = Names::new(cards_before, saved.iter().map(String::as_str));
 
     let mut w = Walked::default();
     let walked = walk(
-        &device, &root, pick, &disk, exact, &rec, &mut names, &mut w, report,
+        &device,
+        &root,
+        pick,
+        &disk,
+        exact,
+        &rec,
+        (&mut names, &mut cards),
+        (&mut sums, &mut journals),
+        &mut w,
+        report,
     )
     .await;
     // Whatever ended the walk, the names given and the copies made are saved.
     let mut problems: Vec<String> = damaged
         .into_iter()
+        .chain(changed)
         .chain(renamed_damage_note(renamed_bad))
+        .chain(card_names_damage_note(cards_bad))
         .chain(stale)
         .collect();
+    // The journals first hold each list as it is saved whole now, so whatever they say if the
+    // app ends before they are removed is what the lists say.
+    let _ = journals.save_names(&root, &mut names, &mut cards);
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
             "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
         ));
     }
-    let mut known = w.kept.clone();
-    known.extend(w.copied.iter().cloned());
-    let sums_saved = match update_sums(&root, &w.copied, &known, report) {
-        Ok(0) => true,
-        Ok(n) => {
+    if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {
+        problems.push(card_names_lost(&e));
+    }
+    let saved_sums = match w.save_sums(&root, sums, sums_damaged, &disk, &rec, report) {
+        Ok((0, sums)) => Some(sums),
+        Ok((n, sums)) => {
             problems.push(unhashed(n));
-            true
+            Some(sums)
         }
         Err(e) => {
             problems.push(sums_lost(&e));
-            false
+            None
         }
     };
     walked?;
     if stopped() {
-        return Err(STOPPED.into());
+        return Err(JobError::Stopped.into());
     }
-    // Only for the run's record: sums that cannot be read note nothing as gone.
-    let sums = read_sums(&root);
+    // Only for the run's record: sums that cannot be read note nothing as gone. The saved sums
+    // are borrowed, not copied: a big backup's are tens of MB.
+    let read;
+    let sums = match &saved_sums {
+        Some(sums) => sums,
+        None => {
+            read = read_sums(&root);
+            &read
+        }
+    };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
     let everything = pick.limits().is_empty() && w.errors.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
-        rec.gone(gone_from(&root, &sums, &w.tops, &listed));
+        rec.gone(gone_from(&root, sums, &w.tops, &listed));
     }
     if exact || (everything && w.undated == 0) {
         rec.phone_times();
@@ -211,11 +378,8 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
         },
         report_saved: true,
     };
-    // Checksums that were not saved or do not read give no true total.
-    let held = sums_saved
-        .then(|| load_sums(&s.root).ok())
-        .flatten()
-        .map(|sums| held_files(&sums));
+    // Checksums that were not saved give no true total.
+    let held = saved_sums.map(|sums| held_files(&sums));
     write_report(&mut s, &w.copied, held);
     Ok(s)
 }
@@ -223,8 +387,11 @@ pub async fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Resul
 /// The top folders of the phone in File transfer mode, on all its storages, for the folder
 /// choice; "" stands for files not in any folder, as in `Pick::folders`. Only the top of each
 /// storage is read: a size would need every file listed, which takes minutes this way.
-#[tokio::main(flavor = "current_thread")]
-pub async fn mtp_folders() -> Result<Vec<String>, String> {
+pub fn mtp_folders() -> Result<Vec<String>, String> {
+    futures_executor::block_on(folders_mtp())
+}
+
+async fn folders_mtp() -> Result<Vec<String>, String> {
     let devices = MtpDevice::list_devices().map_err(phone)?;
     let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)
@@ -248,11 +415,50 @@ pub async fn mtp_folders() -> Result<Vec<String>, String> {
 /// walks, and "" when a file there is backed up.
 fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
     for (name, folder) in top {
-        if folder && name != ".thumbnails" {
+        if folder && !junk_folder(name) {
             tops.insert(name.to_string());
         } else if !folder && !is_junk(&format!("/sdcard/{name}")) {
             tops.insert(String::new());
         }
+    }
+}
+
+/// True for a phone folder, by its path inside its storage, whose every file the backup skips,
+/// such as `.cache`: the walk does not go into it, and the folder choice does not offer it.
+fn junk_folder(path: &str) -> bool {
+    is_junk(&format!("/sdcard/{path}/a"))
+}
+
+/// The top-level phone folders a walk for `pick` goes into, by their backup folder's name in
+/// folded case, or None for all. A folder that holds no picked file is still listed when its
+/// files are saved in the same backup folder as a picked one's, such as "dcim" beside "DCIM" or
+/// "Music." beside "Music_": their names decide which of those files gets " (2)", so every file
+/// keeps its name in the backup whatever is picked.
+fn walked_tops(pick: &Pick) -> Option<HashSet<String>> {
+    let tops = pick.wanted_tops()?;
+    Some(tops.into_iter().map(top_in_backup).collect())
+}
+
+/// The backup folder, in folded case, of the top-level phone folder `name`.
+fn top_in_backup(name: &str) -> String {
+    fold_case(&natural("", &format!("{name}/a")))
+}
+
+/// Holds the names of the `folders` listed in the phone folder `rel` of `top`, before any file
+/// next to them is named: a file whose name becomes a folder's on Windows, such as "a:b" beside
+/// a folder "a_b", must not take that folder's place, or nothing inside it could be copied.
+fn hold_listed_folders<'a>(
+    names: &mut Names,
+    top: &str,
+    rel: &str,
+    folders: impl IntoIterator<Item = &'a str>,
+) {
+    for folder in folders {
+        let inside = match rel {
+            "" => format!("{folder}/a"),
+            rel => format!("{rel}/{folder}/a"),
+        };
+        names.hold_folders(&natural(top, &inside));
     }
 }
 
@@ -298,16 +504,17 @@ async fn put_tag(device: &MtpDevice, id: &str) -> bool {
 }
 
 /// The ID Phone Backup saved at the top of the phone's own storage (see `tag`), or None when it
-/// holds none. A file of that name too big to be one is not read.
+/// holds none. A file of that name too big to be one is not read. Err with [`NO_STORAGE`] for a
+/// phone that shows no storage, so a locked phone stops the backup before any folder is chosen.
 async fn read_tag(device: &MtpDevice) -> Result<Option<String>, String> {
     let failed = |e: mtp_rs::Error| {
         if lost(&e) {
-            DISCONNECTED.to_string()
+            JobError::Disconnected.to_string()
         } else {
             phone(e)
         }
     };
-    let storages = device.storages().await.map_err(failed)?;
+    let storages = some_storage(storages(device).await.map_err(failed)?)?;
     let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
     let Some(storage) = storages.get(main_storage(&types)) else {
         return Ok(None);
@@ -357,24 +564,22 @@ async fn walk(
     disk: &Disk,
     exact: bool,
     rec: &Recorder,
-    names: &mut Names,
+    (names, cards): (&mut Names, &mut Names),
+    (sums, journals): (&mut BTreeMap<BackupRel, String>, &mut Journals),
     w: &mut Walked,
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
-    // SD cards have no path on the phone that MTP tells, so their renamed files cannot be put
-    // in renamed.txt; their names are still kept the same from run to run.
-    let mut cards = Names::new(
-        BTreeMap::new(),
-        disk.plain_rels(root).iter().map(String::as_str),
-    );
     let mut seen = HashSet::new();
-    let storages = device.storages().await.map_err(|e| {
+    let tops = walked_tops(pick);
+    // Locked since the start: a walk of no storage would find nothing and say every copy keeps
+    // the phone's time.
+    let storages = some_storage(storages(device).await.map_err(|e| {
         if lost(&e) {
-            DISCONNECTED.to_string()
+            JobError::Disconnected.to_string()
         } else {
             phone(e)
         }
-    })?;
+    })?)?;
     let types: Vec<StorageType> = storages.iter().map(|s| s.info().storage_type).collect();
     let main = main_storage(&types);
     for (n, storage) in storages.iter().enumerate() {
@@ -394,7 +599,7 @@ async fn walk(
         let mut stack: Vec<(Option<ObjectHandle>, String)> = vec![(None, String::new())];
         while let Some((parent, rel)) = stack.pop() {
             if hold() {
-                return Err(STOPPED.into());
+                return Err(JobError::Stopped.into());
             }
             // Total is unknown until the walk ends, so progress reports 0 for it.
             report(Msg::Progress {
@@ -412,7 +617,7 @@ async fn walk(
                     }
                     c.objects
                 }
-                Err(e) if lost(&e) => return Err(DISCONNECTED.into()),
+                Err(e) if lost(&e) => return Err(JobError::Disconnected.into()),
                 Err(e) => {
                     w.errors.push(format!("{top}/{rel}: {e}"));
                     continue;
@@ -420,6 +625,23 @@ async fn walk(
             };
             // Sorted, so the same file gets the same " (2)" name on every run.
             objects.sort_by(|a, b| a.filename.cmp(&b.filename));
+            hold_listed_folders(
+                if n == main { &mut *names } else { &mut *cards },
+                &top,
+                &rel,
+                objects
+                    .iter()
+                    .filter(|o| o.is_folder())
+                    .map(|o| o.filename.as_str()),
+            );
+            for file in objects.iter().filter(|o| !o.is_folder()) {
+                let own = match rel.as_str() {
+                    "" => format!("{top}/{}", file.filename),
+                    rel => format!("{top}/{rel}/{}", file.filename),
+                };
+                if n == main { &mut *names } else { &mut *cards }.hold_own(&own);
+            }
+            let mut wanted = Vec::new();
             for obj in objects {
                 let path = if rel.is_empty() {
                     obj.filename.clone()
@@ -427,7 +649,17 @@ async fn walk(
                     format!("{rel}/{}", obj.filename)
                 };
                 if obj.is_folder() {
-                    if obj.filename == ".thumbnails" {
+                    // Its files would all be skipped, and a folder that cannot be read there
+                    // must not keep the run from noting what the phone no longer has.
+                    if junk_folder(&path) {
+                        continue;
+                    }
+                    // A top folder that holds no picked file is not listed at all.
+                    if rel.is_empty()
+                        && tops
+                            .as_ref()
+                            .is_some_and(|t| !t.contains(&top_in_backup(&obj.filename)))
+                    {
                         continue;
                     }
                     if first_visit(&mut queued, obj.handle) {
@@ -460,15 +692,17 @@ async fn walk(
                 if !pick.wants(&path, obj.size) {
                     continue;
                 }
-                let mut local = local
-                    .split('/')
-                    .fold(root.to_path_buf(), |p, part| p.join(part));
+                let Some(local) = BackupRel::new(&local) else {
+                    w.errors.push(not_saved_here(&on_phone));
+                    continue;
+                };
+                let mut local = root.at(&local);
                 // With scope "all", the file is kept sealed as X.pbenc.
                 let seal = rec.seal_for(&local);
                 if seal.is_some() {
                     local = crypt::sealed_path(&local);
                 }
-                w.files += 1;
+                w.files = w.files.saturating_add(1);
                 w.listed.push(local.clone());
                 let had = disk.stamp(&local);
                 let phone_time = local_phone_time_seconds(obj.modified.as_ref());
@@ -482,55 +716,164 @@ async fn walk(
                     plain_size(&local, len)
                         .is_some_and(|size| !should_copy(obj.size, size, mtime, &time))
                 });
-                let keep = |local: PathBuf, w: &mut Walked| {
-                    if let Some((_, mtime)) = same
-                        && !redate(&local, phone_time, mtime, disk.fat)
-                    {
-                        w.undated += 1;
-                    }
-                    w.kept.push(local);
-                };
                 if same.is_some() && !pick.check_contents {
-                    keep(local, w);
+                    keep(&local, same, phone_time, disk.fat, w);
                     continue;
                 }
+                wanted.push(Wanted {
+                    obj,
+                    local,
+                    seal,
+                    had,
+                    phone_time,
+                    same,
+                });
+            }
+            // The sums of the folder's files sure to be replaced go first, in one write, so a
+            // run cut off after a replace never leaves the old sum beside the new copy, and
+            // `sha256sum -c` still passes. The walk lists a folder only once the one before is
+            // copied, so it cannot drop the sums of several folders in one write.
+            w.drop_sums(root, sums, &sure_to_change(&wanted))?;
+            if !wanted.is_empty() {
+                journals.save_first(root, names, cards)?;
+            }
+            for f in wanted {
                 // The sum of a copy the quick check calls the same; with none, the download
                 // replaces the copy.
-                let same_as = same.and_then(|_| backup_sum(&local));
+                let same_as = f.same.and_then(|_| backup_sum(&f.local));
                 // Pause waits between files, never inside a download.
                 if hold() {
-                    return Err(STOPPED.into());
+                    return Err(JobError::Stopped.into());
+                }
+                if let Err(e) = crate::disk::no_link_to_write(root, &f.local) {
+                    w.errors.push(format!("{}: {e}", f.local.display()));
+                    continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                if let Some(full) = no_room(&local, obj.size, free_on(root)) {
+                let kept_copy = f.had.filter(|_| disk.fat).map(|(len, _)| len);
+                let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
+                if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);
                 }
                 let got = download(
                     storage,
-                    obj.handle,
-                    obj.size,
-                    phone_time,
-                    &local,
-                    seal,
+                    f.obj.handle,
+                    f.obj.size,
+                    f.phone_time,
+                    &f.local,
+                    f.seal,
                     same_as.as_deref(),
-                    rec,
                 );
                 match got.await {
-                    Ok(false) => keep(local, w),
-                    Ok(true) => {
-                        if had.is_none() {
-                            rec.added(&local, obj.size);
+                    Ok(Got::Kept(sum)) => {
+                        if let Some(sum) = sum {
+                            w.sums.insert(f.local.clone(), sum);
                         }
-                        w.copied.push(local);
+                        keep(&f.local, f.same, f.phone_time, disk.fat, w);
                     }
-                    Err(Fail::Lost) => return Err(DISCONNECTED.into()),
-                    Err(Fail::Stopped) => return Err(STOPPED.into()),
-                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", local.display())),
+                    Ok(Got::Ready(ready, sum)) => w.replace(root, sums, f, ready, sum, rec)?,
+                    Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
+                    Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
+                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", f.local.display())),
                 }
             }
         }
     }
     Ok(())
+}
+
+/// The journals of the two lists of renamed files, which the walk adds to before each folder's
+/// downloads (see `checksums::RENAMED_JOURNAL`).
+struct Journals {
+    renamed: Journal,
+    cards: Journal,
+}
+
+impl Journals {
+    /// The backup's journals, after what a run that did not end left in them.
+    fn open(root: &Path) -> io::Result<Self> {
+        Ok(Journals {
+            renamed: Journal::open(root, RENAMED)?,
+            cards: Journal::open(root, CARD_NAMES)?,
+        })
+    }
+    /// Adds the names given since last time to the journals of the lists of renamed files
+    /// (`names` for the phone's own storage, `cards` for the others), before a download may take
+    /// one: a run cut off after the download still finds the name next time, and the file is not
+    /// copied again under another one.
+    fn save_names(&mut self, root: &Path, names: &mut Names, cards: &mut Names) -> io::Result<()> {
+        for (journal, names) in [(&mut self.renamed, names), (&mut self.cards, cards)] {
+            let lines: String = names
+                .changes()
+                .into_iter()
+                .map(|(local, remote)| name_change_line(local, remote))
+                .collect();
+            if !lines.is_empty() {
+                journal.add(root, &lines)?;
+            }
+            names.saved();
+        }
+        Ok(())
+    }
+
+    /// [`Journals::save_names`], before a folder's files are copied. When it fails, the walk
+    /// stops there: a copy whose name is not saved could come again under another name next
+    /// time. The save after the walk then tries again.
+    fn save_first(
+        &mut self,
+        root: &Path,
+        names: &mut Names,
+        cards: &mut Names,
+    ) -> Result<(), String> {
+        self.save_names(root, names, cards).map_err(|e| {
+            format!(
+                "Cannot save the list of renamed files in {} ({e}). Close any program using it, then press Try again.",
+                root.display()
+            )
+        })
+    }
+}
+
+/// A picked file of one folder that the walk downloads, once the folder is listed.
+struct Wanted<'k> {
+    obj: mtp_rs::mtp::ObjectInfo,
+    /// Its place in the backup, sealed or not.
+    local: PathBuf,
+    seal: Option<&'k crypt::Key>,
+    /// The size and time of the backup's copy, when it has one.
+    had: Option<(u64, i64)>,
+    phone_time: Option<i64>,
+    /// `had`, when the quick check calls the copy the same as the phone's file.
+    same: Option<(u64, i64)>,
+}
+
+/// The copies of a folder's `wanted` files sure to be replaced, whose sums leave the checksum
+/// file before the folder's downloads. A copy the quick check calls the same is only compared
+/// ("check contents"): its sum stays unless its download differs (see `Walked::replace`), so a
+/// folder in which nothing changed leaves the checksum file alone.
+fn sure_to_change<'a>(wanted: &'a [Wanted<'_>]) -> Vec<&'a Path> {
+    wanted
+        .iter()
+        .filter(|f| f.same.is_none())
+        .map(|f| f.local.as_path())
+        .collect()
+}
+
+/// Notes the backup's copy at `local` as up to date, first giving it the phone's time when
+/// the quick check found it the `same` with another time.
+fn keep(
+    local: &Path,
+    same: Option<(u64, i64)>,
+    phone_time: Option<i64>,
+    fat: bool,
+    w: &mut Walked,
+) {
+    if let Some((_, mtime)) = same
+        && !redate(local, phone_time, mtime, fat)
+    {
+        w.undated = w.undated.saturating_add(1);
+    }
+    w.kept.push(local.to_path_buf());
 }
 
 /// The problem line for a phone file whose path has a line break, in its own name or a
@@ -540,6 +883,28 @@ fn broken_name(on_phone: &str) -> Option<String> {
     on_phone
         .contains(['\n', '\r'])
         .then(|| not_backed_up(on_phone))
+}
+
+/// The problem note for `bad` lines of the list of SD card names that could not be read, or None.
+fn card_names_damage_note(bad: usize) -> Option<String> {
+    (bad > 0).then(|| {
+        format!(
+            "{} of the list of SD card names could not be read and {} left out, so {} may be copied again under a new name.",
+            match bad {
+                1 => "1 line".to_string(),
+                n => format!("{} lines", count(n)),
+            },
+            if bad == 1 { "was" } else { "were" },
+            if bad == 1 { "the file it named" } else { "the files they named" },
+        )
+    })
+}
+
+/// The problem note when the list of SD card names could not be saved.
+fn card_names_lost(e: &io::Error) -> String {
+    format!(
+        "The list of SD card names could not be saved ({e}), so the SD card files whose names had to change may be copied again under a new name next time."
+    )
 }
 
 /// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
@@ -581,11 +946,10 @@ impl From<mtp_rs::Error> for Fail {
     }
 }
 
-/// Downloads one file beside its place and, once it is whole, puts it there after the older
-/// copy has moved into history. `local` ends in `.pbenc` when it is sealed with `seal`. The copy
-/// keeps `phone_time`, the file's time on the phone, when the phone gave one. When the download
-/// has the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays: Ok(false).
-#[allow(clippy::too_many_arguments)]
+/// Downloads one file beside its place and, once it is whole, hands it back ready to take it
+/// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`. The copy keeps
+/// `phone_time`, the file's time on the phone, when the phone gave one. When the download has
+/// the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays.
 async fn download(
     storage: &Storage,
     handle: ObjectHandle,
@@ -594,8 +958,7 @@ async fn download(
     local: &Path,
     seal: Option<&crypt::Key>,
     same_as: Option<&str>,
-    rec: &Recorder,
-) -> Result<bool, Fail> {
+) -> Result<Got, Fail> {
     let plain = plain_path(local);
     if let Some(dir) = plain.parent() {
         fs::create_dir_all(dir)?;
@@ -603,6 +966,8 @@ async fn download(
     let mut staged = Staged::new(&plain)?;
     let mut dl = storage.download(handle, ByteRange::Full).await?;
     let mut got = 0;
+    // Hashed as it arrives, so the copy is not read again for its checksum.
+    let mut hasher = sha2::Sha256::new();
     {
         let mut out = std::io::BufWriter::new(staged.file()?);
         while let Some(chunk) = dl.next_chunk().await {
@@ -611,10 +976,12 @@ async fn download(
             }
             let chunk = chunk?;
             got = counted(got, chunk.len(), size)?;
+            hasher.update(&chunk);
             out.write_all(&chunk)?;
         }
         out.flush()?;
     }
+    let plain_sum = hex(&hasher.finalize());
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }
@@ -630,35 +997,45 @@ async fn download(
         return Err(Fail::Other(CHANGED.into()));
     }
     if let Some(sum) = same_as
-        && sha256(staged.path())?.eq_ignore_ascii_case(sum)
+        && plain_sum.eq_ignore_ascii_case(sum)
     {
-        return Ok(false);
+        // The plain copy's checksum is the download's; a sealed copy's is of its sealed bytes.
+        return Ok(Got::Kept(seal.is_none().then_some(plain_sum)));
     }
-    let ready = ready_copy(staged, local, seal, phone_time)?;
-    rec.keep_old(local)?;
-    // A plain copy left from before the password moves aside too, so the backup never holds
-    // the file both plain and sealed.
-    if seal.is_some() {
-        rec.move_old(&plain)?;
-    }
-    if let Err(e) = ready.commit() {
-        // With no sealed copy in its place, the plain one comes back from history.
-        if seal.is_some()
-            && let Err(back) = rec.put_back(&plain)
-        {
-            return Err(Fail::Other(format!(
-                "{e}; the older copy is in this run's history ({back})"
-            )));
-        }
-        return Err(e.into());
-    }
-    Ok(true)
+    let (ready, sum) = ready_copy(staged, &plain_sum, local, seal, phone_time)?;
+    Ok(Got::Ready(ready, sum))
+}
+
+/// What became of a whole download, with the checksum of the copy the backup keeps, as
+/// `checksums.sha256` lists it, when it is known without reading the copy again.
+enum Got {
+    /// It held what the backup's copy holds, so that copy stays.
+    Kept(Option<String>),
+    /// It differs, and waits beside the copy to take its place (see `Walked::replace`).
+    Ready(Staged, String),
+}
+
+/// Puts the whole download `ready` in its place at `local`, `size` bytes on the phone, after
+/// the older copy has moved into history; `new` when the backup had no copy of it. The change
+/// is in the run's log before it happens, so a crash right after still finds it in this run.
+/// A copy moved into history comes back when the download cannot take its place.
+fn place(
+    ready: Staged,
+    local: &Path,
+    sealed: bool,
+    size: u64,
+    new: bool,
+    rec: &Recorder,
+) -> io::Result<()> {
+    rec.expect(&[(local, size, new)]);
+    let plain = plain_path(local);
+    rec.replace(local, sealed.then_some(plain.as_path()), || ready.commit())
 }
 
 /// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
 /// A phone that sends more than it listed is stopped before the extra is written.
 fn counted(got: u64, chunk: usize, size: u64) -> Result<u64, Fail> {
-    let got = got + chunk as u64;
+    let got = got.saturating_add(u64::try_from(chunk).unwrap_or(u64::MAX));
     if got > size {
         return Err(Fail::Other(format!(
             "sent more than the {size} bytes the phone listed"
@@ -680,6 +1057,15 @@ fn no_room(local: &Path, needed: u64, free: Option<u64>) -> Option<String> {
     ))
 }
 
+/// The room on this computer a download of `size` bytes takes while it is made: the download
+/// itself, its sealed copy beside it while it is `sealed`, and the `kept_copy` bytes of a full
+/// copy that history keeps of the file it replaces, on a drive without hard links (FAT, exFAT).
+fn room_needed(size: u64, sealed: bool, kept_copy: Option<u64>) -> u64 {
+    let sealed_copy = if sealed { size } else { 0 };
+    size.saturating_add(sealed_copy)
+        .saturating_add(kept_copy.unwrap_or(0))
+}
+
 /// True when a file's size and phone time after its download are those the walk listed. A
 /// phone that gives no time is judged by size alone.
 fn unchanged_during_copy(before: (u64, Option<i64>), after: (u64, Option<i64>)) -> bool {
@@ -689,12 +1075,15 @@ fn unchanged_during_copy(before: (u64, Option<i64>), after: (u64, Option<i64>)) 
 /// The whole download in `staged`, made ready to take its place at `local`: sealed with `seal`
 /// when given, and dated with the phone's time when the phone gave one, as a copy over USB
 /// debugging is. Without a phone time a plain copy keeps its own and a sealed one is dated now.
+/// Also the checksum of the copy as stored: `plain_sum`, the download's, for a plain copy, and
+/// that of the sealed bytes, made as they are written, for a sealed one.
 fn ready_copy(
     mut staged: Staged,
+    plain_sum: &str,
     local: &Path,
     seal: Option<&crypt::Key>,
     phone_time: Option<i64>,
-) -> std::io::Result<Staged> {
+) -> std::io::Result<(Staged, String)> {
     match seal {
         Some(key) => {
             let now = || {
@@ -702,13 +1091,17 @@ fn ready_copy(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64)
             };
-            seal_into(staged.path(), local, key, phone_time.unwrap_or_else(now))
+            let (mut sealed, sum) = seal_staged_hashed(staged.path(), local, key)?;
+            if let Some(t) = system_time(phone_time.unwrap_or_else(now)) {
+                sealed.file()?.set_modified(t)?;
+            }
+            Ok((sealed, sum))
         }
         None => {
             if let Some(t) = phone_time.and_then(system_time) {
                 staged.file()?.set_modified(t)?;
             }
-            Ok(staged)
+            Ok((staged, plain_sum.to_string()))
         }
     }
 }
@@ -767,62 +1160,83 @@ fn phone_time_seconds(
 }
 
 fn local_phone_time_seconds(modified: Option<&mtp_rs::mtp::DateTime>) -> Option<i64> {
-    use mtp_rs::mtp::UtcOffset;
-
-    let utc_seconds = phone_time_seconds(modified, UtcOffset::UTC)?;
-    let offset = pc_utc_offset_minutes_at(utc_seconds)?;
-    phone_time_seconds(modified, UtcOffset::from_minutes(offset)?)
+    phone_moment(modified, pc_utc_offset_minutes_at)
 }
 
-#[cfg(windows)]
-fn pc_utc_offset_minutes_at(utc_seconds: i64) -> Option<i16> {
-    use mtp_rs::mtp::{DateTime, UtcOffset};
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-
-    let ticks = u64::try_from(
-        utc_seconds
-            .checked_add(11_644_473_600)?
-            .checked_mul(10_000_000)?,
-    )
-    .ok()?;
-    let file_time = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    // SAFETY: both calls only read and fill the structs they are given; null means the current time zone.
-    let local = unsafe {
-        let mut utc = std::mem::zeroed();
-        if FileTimeToSystemTime(&file_time, &mut utc) == 0 {
-            return None;
-        }
-        let mut local = utc;
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
-            return None;
-        }
-        local
-    };
-    let local_as_utc = DateTime::new(
-        local.wYear,
-        u8::try_from(local.wMonth).ok()?,
-        u8::try_from(local.wDay).ok()?,
-        u8::try_from(local.wHour).ok()?,
-        u8::try_from(local.wMinute).ok()?,
-        u8::try_from(local.wSecond).ok()?,
-    )?
-    .to_unix_seconds_with_fallback(UtcOffset::UTC)?;
-    let offset_seconds = local_as_utc.checked_sub(utc_seconds)?;
-    i16::try_from(offset_seconds / 60).ok()
-}
-
-#[cfg(not(windows))]
-fn pc_utc_offset_minutes_at(_: i64) -> Option<i16> {
-    None
+/// The moment of a phone's file time. A time that carries its own offset from UTC is already a
+/// moment; one with none is the clock time where this computer is, `offset_at` giving its offset.
+fn phone_moment(
+    modified: Option<&mtp_rs::mtp::DateTime>,
+    offset_at: impl Fn(i64) -> Option<i16>,
+) -> Option<i64> {
+    let at = phone_time_seconds(modified, mtp_rs::mtp::UtcOffset::UTC)?;
+    if modified?.offset.is_some() {
+        return Some(at);
+    }
+    utc_of_local(at, offset_at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
+    use crate::disk::{After, Killable, cut_off};
+
+    /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
+    /// on 25 October.
+    const SPRING: i64 = 1_774_746_000;
+    const AUTUMN: i64 = 1_792_890_000;
+
+    /// Central Europe's offset from UTC in minutes, in 2026.
+    fn europe(utc: i64) -> Option<i16> {
+        Some(if (SPRING..AUTUMN).contains(&utc) {
+            120
+        } else {
+            60
+        })
+    }
+
+    #[test]
+    fn a_phone_time_near_a_clock_change_reads_as_its_own_moment() {
+        let hour = 3600;
+        // 01:30 on the clock in spring, half an hour before it moves on: 00:30 UTC.
+        assert_eq!(
+            utc_of_local(SPRING + hour / 2, europe),
+            Some(SPRING - hour / 2)
+        );
+        // 03:30, after it moved on: 01:30 UTC.
+        assert_eq!(
+            utc_of_local(SPRING + 5 * hour / 2, europe),
+            Some(SPRING + hour / 2)
+        );
+        // 01:30 on the clock in autumn, an hour and a half before it moves back: 23:30 UTC.
+        assert_eq!(
+            utc_of_local(AUTUMN + hour / 2, europe),
+            Some(AUTUMN - 3 * hour / 2)
+        );
+        // Far from any change.
+        assert_eq!(
+            utc_of_local(SPRING + 100 * hour, europe),
+            Some(SPRING + 98 * hour)
+        );
+    }
+
+    #[test]
+    fn a_phone_time_with_its_own_offset_is_not_shifted_again() {
+        use mtp_rs::mtp::{DateTime, UtcOffset};
+        let at = |hour, offset: Option<i16>| {
+            let mut t = DateTime::new(2026, 6, 15, hour, 0, 0).unwrap();
+            t.offset = offset.map(|m| UtcOffset::from_minutes(m).unwrap());
+            t
+        };
+        // 12:00 in central Europe in summer is 10:00 UTC, whatever this computer's offset.
+        let moment = at(10, Some(0)).to_unix_seconds_with_fallback(UtcOffset::UTC);
+
+        assert_eq!(phone_moment(Some(&at(12, Some(120))), europe), moment);
+        assert_eq!(phone_moment(Some(&at(10, Some(0))), europe), moment);
+        // With no offset it is the clock time here: 12:00 in summer.
+        assert_eq!(phone_moment(Some(&at(12, None)), europe), moment);
+    }
 
     const PHONE_TIME: i64 = 1_600_000_000;
 
@@ -838,24 +1252,468 @@ mod tests {
     }
 
     #[test]
+    fn a_download_cut_off_at_any_step_leaves_one_whole_copy_and_its_history_agrees() {
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let local = root.join("files/a.jpg");
+            fs::create_dir_all(root.join("files")).unwrap();
+            fs::write(&local, "old").unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+            let ready = downloaded(&local, b"new");
+
+            let (placed, cut) = cut_off(n, After::Works, || {
+                place(ready, &local, false, 3, false, &rec)
+            });
+            rec.finish();
+
+            let kept = root.join("history/r1/files/a.jpg");
+            let listed = runs(root).iter().any(|r| !r.replaced.is_empty());
+            if placed.is_ok() {
+                assert_eq!(fs::read_to_string(&local).unwrap(), "new", "step {n}");
+                assert_eq!(fs::read_to_string(&kept).unwrap(), "old", "step {n}");
+                assert!(listed, "step {n}");
+            } else {
+                assert_eq!(fs::read_to_string(&local).unwrap(), "old", "step {n}");
+                assert!(
+                    !kept.exists(),
+                    "step {n}: history kept a copy nothing replaced"
+                );
+                assert!(!listed, "step {n}: the run lists a copy nothing replaced");
+            }
+            let names: Vec<_> = fs::read_dir(root.join("files"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["a.jpg"], "step {n}");
+            if !cut {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn sums_that_cannot_be_written_stay_as_the_checksum_file_still_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("files/a.jpg");
+        let mut sums = BTreeMap::from([(BackupRel::fixed("files/a.jpg"), "1".repeat(64))]);
+        // A folder where the checksum file goes: nothing can be written there.
+        fs::create_dir_all(root.join(crate::backup::CHECKSUMS).join("x")).unwrap();
+
+        assert!(drop_sums(root, &mut sums, &[&local], &mut Held::default()).is_err());
+        assert!(sums.contains_key("files/a.jpg"));
+    }
+
+    #[test]
+    fn a_walk_stopped_after_the_first_file_of_a_folder_keeps_every_other_sum() {
+        // With "check contents" on, every file of the folder is listed to compare, so all their
+        // sums leave the checksum file before the first download. Stop comes after the first.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| root.join(format!("files/DCIM/{n}.jpg")))
+            .collect();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        for p in &paths {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &paths, &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let disk = Disk::read(root);
+        let rec = Recorder::named(root, "r1", 1);
+        let mut w = Walked::default();
+
+        let replacing: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        w.drop_sums(root, &mut sums, &replacing).unwrap();
+        place(
+            downloaded(&paths[0], b"new"),
+            &paths[0],
+            false,
+            3,
+            false,
+            &rec,
+        )
+        .unwrap();
+        w.sums.insert(paths[0].clone(), sha256(&paths[0]).unwrap());
+        w.copied.push(paths[0].clone());
+        // Stopped here: b and c were never downloaded.
+        let (_, saved) = w
+            .save_sums(root, sums, false, &disk, &rec, &|_| {})
+            .unwrap();
+
+        // A restore leaves out any file with no sum (`not_whole`), so each keeps one.
+        for p in &paths {
+            let key = backup_rel(root, p).unwrap();
+            assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+        }
+        assert_eq!(load_sums(root).unwrap(), saved);
+        let checked = crate::backup::checksums::verify(root, &|_| {});
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    /// A folder's three files `a`, `b` and `c` in the backup at `root`, with their sums, each
+    /// listed to download as a copy the quick check calls the same: "check contents" is on.
+    fn compared_folder(root: &Path) -> (Vec<PathBuf>, BTreeMap<BackupRel, String>) {
+        let paths: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|n| root.join(format!("files/DCIM/{n}.jpg")))
+            .collect();
+        fs::create_dir_all(root.join("files/DCIM")).unwrap();
+        for p in &paths {
+            fs::write(p, "old").unwrap();
+        }
+        update_sums(root, &[], &paths, &|_| {}).unwrap();
+        (paths, load_sums(root).unwrap())
+    }
+
+    fn compared(local: &Path) -> Wanted<'static> {
+        let mut obj = mtp_rs::mtp::ObjectInfo::default();
+        obj.size = 3;
+        let had = Some((3, PHONE_TIME));
+        Wanted {
+            obj,
+            local: local.to_path_buf(),
+            seal: None,
+            had,
+            phone_time: Some(PHONE_TIME),
+            same: had,
+        }
+    }
+
+    #[test]
+    fn a_folder_only_compared_for_its_contents_leaves_the_checksum_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (paths, mut sums) = compared_folder(root);
+        let before = fs::read(root.join(CHECKSUMS)).unwrap();
+        let wanted: Vec<Wanted> = paths.iter().map(|p| compared(p)).collect();
+        let mut w = Walked::default();
+
+        w.drop_sums(root, &mut sums, &sure_to_change(&wanted))
+            .unwrap();
+
+        // Each download may match its copy, so no sum is taken out before one differs.
+        assert!(w.held.is_empty());
+        assert!(!w.sums_written);
+        assert_eq!(fs::read(root.join(CHECKSUMS)).unwrap(), before);
+    }
+
+    #[test]
+    fn a_compared_copy_that_differs_loses_its_sum_just_before_it_is_replaced() {
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let (paths, mut sums) = compared_folder(root);
+                let disk = Disk::read(root);
+                let mut w = Walked::default();
+
+                let (_, cut) = cut_off(n, after, || -> io::Result<()> {
+                    let rec = Recorder::named(root, "r1", 1);
+                    let wanted: Vec<Wanted> = paths.iter().map(|p| compared(p)).collect();
+                    w.drop_sums(root, &mut sums, &sure_to_change(&wanted))
+                        .map_err(io::Error::other)?;
+                    for (n, f) in wanted.into_iter().enumerate() {
+                        // b differs on the phone; a and c match their copies and are kept.
+                        if n != 1 {
+                            w.kept.push(f.local);
+                            continue;
+                        }
+                        let mut staged = Staged::new(&f.local)?;
+                        staged.file()?.write_all(b"new")?;
+                        let sum = hex(&sha2::Sha256::digest(b"new"));
+                        w.replace(root, &mut sums, f, staged, sum, &rec)
+                            .map_err(io::Error::other)?;
+                    }
+                    w.save_sums(root, sums.clone(), false, &disk, &rec, &|_| {})?;
+                    Ok(())
+                });
+
+                assert_eq!(refused_by_sha256sum(root), None, "step {n}, {after:?}");
+                if !cut {
+                    assert!(w.errors.is_empty(), "{:?}", w.errors);
+                    let saved = load_sums(root).unwrap();
+                    for p in &paths {
+                        let key = backup_rel(root, p).unwrap();
+                        assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
+                    }
+                    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "new");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_replaced_file_never_keeps_its_old_sum_when_the_run_ends_before_saving_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let local = root.join("files/a.jpg");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(&local, "old").unwrap();
+        update_sums(root, &[], std::slice::from_ref(&local), &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+
+        drop_sums(root, &mut sums, &[&local], &mut Held::default()).unwrap();
+        place(downloaded(&local, b"new"), &local, false, 3, false, &rec).unwrap();
+        // The app ends here. The next run finds the copy up to date, so it is only kept.
+        drop(rec);
+        update_sums(root, &[], std::slice::from_ref(&local), &|_| {}).unwrap();
+
+        let checked = crate::backup::checksums::verify(root, &|_| {});
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    /// Why `sha256sum -c` would refuse the backup's checksum file, as GNU Coreutils reads it: no
+    /// line to check, a line it cannot read, or a file whose contents differ. None when it passes,
+    /// or when there is no checksum file, as in a backup with no checksums yet. Where the
+    /// `sha256sum` command is found, it checks the file too.
+    fn refused_by_sha256sum(root: &Path) -> Option<String> {
+        let text = fs::read_to_string(root.join(crate::backup::CHECKSUMS)).ok()?;
+        if text.is_empty() {
+            return Some("the checksum file is empty".into());
+        }
+        for line in text.lines() {
+            let Some((sum, path)) = line.split_once("  ") else {
+                return Some(format!("cannot read the line {line:?}"));
+            };
+            match sha256(&root.join(path)) {
+                Ok(s) if s == sum => {}
+                found => return Some(format!("{path}: {found:?} is not {sum}")),
+            }
+        }
+        let gnu = std::process::Command::new("sha256sum")
+            .args(["--quiet", "-c", crate::backup::CHECKSUMS])
+            .current_dir(root)
+            .output();
+        match gnu {
+            Ok(out) if !out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stderr).into_owned())
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_run_cut_off_while_replacing_every_listed_file_leaves_checksums_sha256sum_accepts() {
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                fs::create_dir_all(root.join("files")).unwrap();
+                let all = [root.join("files/a.jpg"), root.join("files/b.jpg")];
+                for path in &all {
+                    fs::write(path, "old").unwrap();
+                }
+                update_sums(root, &[], &all, &|_| {}).unwrap();
+                let mut sums = load_sums(root).unwrap();
+
+                let (_, cut) = cut_off(n, after, || -> io::Result<()> {
+                    let rec = Recorder::named(root, "r1", 1);
+                    drop_sums(root, &mut sums, &[&all[0], &all[1]], &mut Held::default())?;
+                    for path in &all {
+                        let mut staged = Staged::new(path)?;
+                        staged.file()?.write_all(b"new")?;
+                        place(staged, path, false, 3, false, &rec)?;
+                    }
+                    update_sums(root, &all, &all, &|_| {})?;
+                    Ok(())
+                });
+
+                let refused = refused_by_sha256sum(root);
+                assert_eq!(refused, None, "step {n}, {after:?}");
+                if !cut {
+                    assert!(root.join(crate::backup::CHECKSUMS).exists());
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Every line of the backup's checksum file that `sha256sum -c` would call FAILED: a file
+    /// that is not there, or whose SHA-256 is not the one the line gives.
+    fn sha256sum_c_fails(root: &Path) -> Vec<String> {
+        fs::read_to_string(root.join(CHECKSUMS))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                let (sum, path) = l.split_at(64);
+                let path = path.strip_prefix("  ").unwrap();
+                sha256(&root.join(path)).ok().as_deref() != Some(sum)
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_walk_cut_short_after_some_replaced_files_leaves_a_checksum_file_sha256sum_passes() {
+        // Four folders of three files each, all changed on the phone. The walk drops each
+        // folder's sums, then downloads its files, as `walk` does; it is cut off at every file.
+        let folders: Vec<Vec<String>> = (0..4)
+            .map(|f| (0..3).map(|n| format!("files/{f}/{n}.jpg")).collect())
+            .collect();
+        let all: Vec<&String> = folders.iter().flatten().collect();
+        for cut in 0..=all.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let paths: Vec<PathBuf> = all.iter().map(|p| root.join(p)).collect();
+            for p in &paths {
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "old").unwrap();
+            }
+            update_sums(root, &[], &paths, &|_| {}).unwrap();
+            let mut sums = load_sums(root).unwrap();
+            let rec = Recorder::named(root, "r1", 1);
+            let mut placed = 0;
+
+            'walk: for folder in &folders {
+                let locals: Vec<PathBuf> = folder.iter().map(|p| root.join(p)).collect();
+                let replacing: Vec<&Path> = locals.iter().map(PathBuf::as_path).collect();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
+                for local in &locals {
+                    if placed == cut {
+                        break 'walk;
+                    }
+                    place(downloaded(local, b"new"), local, false, 3, false, &rec).unwrap();
+                    placed += 1;
+                }
+            }
+            // The app ends here, before the sums of the new copies are saved.
+            std::mem::forget(rec);
+
+            assert_eq!(
+                sha256sum_c_fails(root),
+                Vec::<String>::new(),
+                "cut at {cut}"
+            );
+            // With no line left the file is gone, since `sha256sum -c` refuses an empty one.
+            let listed = fs::read_to_string(root.join(CHECKSUMS)).unwrap_or_default();
+            // Only the folders the walk never reached keep their lines, and those still hold.
+            let reached = (cut / 3 + 1).min(folders.len());
+            assert_eq!(
+                listed.lines().count(),
+                3 * (folders.len() - reached),
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn sums_are_dropped_in_one_write_for_each_folder_with_files_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files: Vec<PathBuf> = (0..5)
+            .map(|n| root.join(format!("files/{n}/a.jpg")))
+            .collect();
+        for f in &files {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, "old").unwrap();
+        }
+        update_sums(root, &[], &files, &|_| {}).unwrap();
+        let mut sums = load_sums(root).unwrap();
+
+        let written: usize = files
+            .iter()
+            .map(|f| usize::from(drop_sums(root, &mut sums, &[f], &mut Held::default()).unwrap()))
+            .sum();
+        // A folder with nothing listed to replace writes nothing.
+        let none = drop_sums(
+            root,
+            &mut sums,
+            &[&root.join("files/new.jpg")],
+            &mut Held::default(),
+        )
+        .unwrap();
+
+        assert_eq!((written, none), (5, false));
+        assert!(load_sums(root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_file_killed_right_after_it_took_its_place_is_still_listed_as_added() {
+        let app = Killable::new(
+            "backup::mtp::tests::a_new_file_killed_right_after_it_took_its_place_is_still_listed_as_added",
+            |root| {
+                let local = root.join("files/b.jpg");
+                let rec = Recorder::named(root, "r1", 1);
+                place(downloaded(&local, b"new"), &local, false, 3, true, &rec).unwrap();
+                rec.added(&local, 3);
+                rec.finish();
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("files")).unwrap();
+
+            let killed = app.run(n, root);
+
+            if root.join("files/b.jpg").exists() {
+                let added: Vec<String> = runs(root)
+                    .iter()
+                    .flat_map(|r| r.added.iter().map(|(p, _)| p.to_string()))
+                    .collect();
+                assert_eq!(added, ["files/b.jpg"], "step {n}");
+            }
+            if !killed {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn an_mtp_copy_keeps_the_phone_file_time() {
         let dir = tempfile::tempdir().unwrap();
+        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
         let plain = dir.path().join("a.jpg");
         let sealed = dir.path().join("b.jpg.pbenc");
         let key = crypt::Key::random();
 
-        ready_copy(downloaded(&plain, b"photo"), &plain, None, Some(PHONE_TIME))
-            .unwrap()
-            .commit()
-            .unwrap();
+        ready_copy(
+            downloaded(&plain, b"photo"),
+            "",
+            &plain,
+            None,
+            Some(PHONE_TIME),
+        )
+        .unwrap()
+        .0
+        .commit()
+        .unwrap();
         let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
-        ready_copy(staged, &sealed, Some(&key), Some(PHONE_TIME))
+        ready_copy(staged, "", &sealed, Some(&key), Some(PHONE_TIME))
             .unwrap()
+            .0
             .commit()
             .unwrap();
 
         assert_eq!(Some(time_of(&plain)), system_time(PHONE_TIME));
         assert_eq!(Some(time_of(&sealed)), system_time(PHONE_TIME));
+    }
+
+    #[test]
+    fn the_checksum_made_while_downloading_is_the_one_of_the_copy_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
+        let plain = dir.path().join("a.jpg");
+        let sealed = dir.path().join("b.jpg.pbenc");
+        let key = crypt::Key::random();
+        let photo_sum = hex(&sha2::Sha256::digest(b"photo"));
+
+        let (staged, plain_sum) =
+            ready_copy(downloaded(&plain, b"photo"), &photo_sum, &plain, None, None).unwrap();
+        staged.commit().unwrap();
+        let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
+        let (staged, sealed_sum) =
+            ready_copy(staged, &photo_sum, &sealed, Some(&key), None).unwrap();
+        staged.commit().unwrap();
+
+        assert_eq!(plain_sum, sha256(&plain).unwrap());
+        assert_eq!(sealed_sum, sha256(&sealed).unwrap());
+        assert_ne!(sealed_sum, photo_sum);
     }
 
     #[test]
@@ -865,8 +1723,9 @@ mod tests {
         let staged = downloaded(&local, b"photo");
         let written = time_of(staged.path());
 
-        ready_copy(staged, &local, None, None)
+        ready_copy(staged, "", &local, None, None)
             .unwrap()
+            .0
             .commit()
             .unwrap();
 
@@ -1014,6 +1873,15 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_that_shows_no_storage_is_asked_to_be_unlocked() {
+        assert_eq!(some_storage(Vec::<u8>::new()), Err(NO_STORAGE.to_string()));
+        assert_eq!(some_storage(vec![1u8]), Ok(vec![1]));
+        assert!(
+            NO_STORAGE.contains("Unlock the phone") && NO_STORAGE.ends_with("press Try again.")
+        );
+    }
+
+    #[test]
     fn a_file_whose_time_changed_during_download_is_not_kept() {
         let before = (10, Some(PHONE_TIME));
 
@@ -1051,6 +1919,157 @@ mod tests {
     }
 
     #[test]
+    fn a_file_never_takes_the_name_of_a_folder_beside_it() {
+        let mut names = Names::new(Default::default(), []);
+        hold_listed_folders(&mut names, "files", "Docs", ["a_b"]);
+
+        let file = names.claim(
+            "/sdcard/Docs/a:b",
+            "files/Docs/a:b",
+            &natural("files", "Docs/a:b"),
+        );
+        let inside = names.claim(
+            "/sdcard/Docs/a_b/x.txt",
+            "files/Docs/a_b/x.txt",
+            &natural("files", "Docs/a_b/x.txt"),
+        );
+
+        assert_eq!(file, "files/Docs/a_b (2)");
+        assert_eq!(inside, "files/Docs/a_b/x.txt");
+    }
+
+    /// One run's naming of `CON.txt` on an SD card, the way a backup reads and saves the card
+    /// list, with `on_disk` the files the backup holds before it.
+    fn name_card_file(root: &Path, on_disk: &[&str]) -> String {
+        let (before, bad) = load_names_counted(root, CARD_NAMES).unwrap();
+        assert_eq!(bad, 0);
+        let mut cards = Names::new(before, on_disk.iter().copied());
+        let own = "storage_SD/Docs/CON.txt";
+        let local = cards.claim(own, own, &natural("storage_SD", "Docs/CON.txt"));
+        save_names(root, CARD_NAMES, &cards.renamed()).unwrap();
+        local
+    }
+
+    #[test]
+    fn a_name_list_that_cannot_be_saved_before_a_copy_stops_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut names = Names::new(BTreeMap::new(), std::iter::empty());
+        let mut cards = Names::new(BTreeMap::new(), std::iter::empty());
+        let mut lists = Journals::open(root).unwrap();
+        names.claim(
+            "/sdcard/Docs/CON.txt",
+            "files/Docs/CON.txt",
+            &natural("files", "Docs/CON.txt"),
+        );
+        // A folder where the journal goes: it cannot be written.
+        fs::create_dir(root.join(RENAMED_JOURNAL)).unwrap();
+
+        let failed = lists.save_first(root, &mut names, &mut cards);
+
+        let why = failed.unwrap_err();
+        assert!(
+            why.starts_with("Cannot save the list of renamed files"),
+            "{why}"
+        );
+        fs::remove_dir(root.join(RENAMED_JOURNAL)).unwrap();
+        assert!(load_renamed_counted(root).unwrap().0.is_empty());
+        // Tried again, it saves the name it could not save before.
+        lists.save_first(root, &mut names, &mut cards).unwrap();
+        assert_eq!(load_renamed_counted(root).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn a_renamed_sd_card_file_keeps_its_name_from_run_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let first = name_card_file(dir.path(), &[]);
+        let second = name_card_file(dir.path(), &[&first]);
+        let third = name_card_file(dir.path(), &[&first]);
+
+        assert_eq!(first, "storage_SD/Docs/_CON.txt");
+        assert_eq!(
+            (second.as_str(), third.as_str()),
+            (first.as_str(), first.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(CARD_NAMES)).unwrap(),
+            "storage_SD/Docs/_CON.txt\tstorage_SD/Docs/CON.txt\n"
+        );
+        // Restore puts phone files back from the other list; the card's never goes in it.
+        assert!(!dir.path().join(RENAMED).exists());
+    }
+
+    #[test]
+    fn a_name_given_in_a_folder_is_saved_before_its_files_are_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut names = Names::new(Default::default(), []);
+        let mut cards = Names::new(Default::default(), []);
+        let mut lists = Journals::open(root).unwrap();
+        let (phone, own) = ("/sdcard/Docs/CON.txt", "files/Docs/CON.txt");
+        let local = names.claim(phone, own, &natural("files", "Docs/CON.txt"));
+
+        lists.save_names(root, &mut names, &mut cards).unwrap();
+        // The copy takes its place, then the app ends before the walk does.
+        fs::create_dir_all(root.join("files/Docs")).unwrap();
+        fs::write(root.join(&local), "x").unwrap();
+
+        let (before, _) = load_renamed_counted(root).unwrap();
+        let mut again = Names::new(before, [local.as_str()]);
+        assert_eq!(local, "files/Docs/_CON.txt");
+        assert_eq!(
+            again.claim(phone, own, &natural("files", "Docs/CON.txt")),
+            local
+        );
+    }
+
+    #[test]
+    fn a_card_without_renamed_files_writes_no_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cards = Names::new(Default::default(), []);
+        let own = "storage_SD/Docs/plain.txt";
+        cards.claim(own, own, &natural("storage_SD", "Docs/plain.txt"));
+
+        save_names(dir.path(), CARD_NAMES, &cards.renamed()).unwrap();
+
+        assert!(!dir.path().join(CARD_NAMES).exists());
+    }
+
+    #[test]
+    fn card_list_notes_say_what_happens_to_the_files() {
+        assert_eq!(card_names_damage_note(0), None);
+        assert_eq!(
+            card_names_damage_note(1).as_deref(),
+            Some(
+                "1 line of the list of SD card names could not be read and was left out, so the file it named may be copied again under a new name."
+            )
+        );
+        assert!(
+            card_names_damage_note(3)
+                .unwrap()
+                .starts_with("3 lines of the list")
+        );
+    }
+
+    #[test]
+    fn a_top_folder_the_backup_skips_whole_is_not_offered() {
+        let mut tops = BTreeSet::new();
+        add_tops(
+            &mut tops,
+            [
+                ("DCIM", true),
+                (".cache", true),
+                (".pending-1700000000-a", true),
+                (".trash", true),
+            ],
+        );
+
+        let names: Vec<&str> = tops.iter().map(String::as_str).collect();
+        assert_eq!(names, [".trash", "DCIM"]);
+    }
+
+    #[test]
     fn junk_alone_at_the_top_is_not_a_loose_file() {
         let mut tops = BTreeSet::new();
         add_tops(
@@ -1059,6 +2078,43 @@ mod tests {
         );
 
         assert!(!tops.contains(""), "{tops:?}");
+    }
+
+    #[test]
+    fn only_top_folders_that_can_hold_a_picked_file_are_walked() {
+        let walks = |pick: &Pick, folder: &str| {
+            walked_tops(pick).is_none_or(|t| t.contains(&top_in_backup(folder)))
+        };
+        let mut pick = Pick::default();
+        assert!(walks(&pick, "Android"));
+
+        pick.folders = ["DCIM".to_string(), "Music_".to_string()].into();
+        assert!(walks(&pick, "DCIM"));
+        assert!(!walks(&pick, "Android"));
+        assert!(!walks(&pick, "Pictures"));
+        // Saved in the same backup folder as a picked one, so walked for their names.
+        assert!(walks(&pick, "dcim"));
+        assert!(walks(&pick, "Music."));
+        assert!(walks(&pick, "music:"));
+
+        pick.only = ["Download/a.pdf".to_string(), "b.txt".to_string()].into();
+        assert!(walks(&pick, "Download"));
+        assert!(!walks(&pick, "DCIM"));
+    }
+
+    #[test]
+    fn the_walk_skips_folders_whose_every_file_is_skipped() {
+        for junk in [
+            ".cache",
+            "DCIM/.thumbnails",
+            "Android/data/com.x/cache",
+            "WhatsApp/Media/WhatsApp Stickers",
+        ] {
+            assert!(junk_folder(junk), "{junk}");
+        }
+        for kept in ["DCIM", "Documents/cache", "Android/data/com.x/files"] {
+            assert!(!junk_folder(kept), "{kept}");
+        }
     }
 
     #[test]
@@ -1101,6 +2157,17 @@ mod tests {
         // Room left, or a drive that does not say: the download goes ahead.
         assert_eq!(no_room(file, 5_000, Some(1_000_000_000)), None);
         assert_eq!(no_room(file, 5_000_000_000, None), None);
+    }
+
+    #[test]
+    fn a_download_needs_room_for_every_copy_it_makes_at_once() {
+        assert_eq!(room_needed(100, false, None), 100);
+        // Plain and sealed staging copies side by side.
+        assert_eq!(room_needed(100, true, None), 200);
+        // A drive without hard links keeps a full copy of the file it replaces.
+        assert_eq!(room_needed(100, false, Some(80)), 180);
+        assert_eq!(room_needed(100, true, Some(80)), 280);
+        assert_eq!(room_needed(u64::MAX, true, Some(1)), u64::MAX);
     }
 
     #[test]
@@ -1234,6 +2301,103 @@ mod tests {
                 (copy_time - phone_time).abs() <= 2,
                 "copy {copy_time}, phone {phone_time}"
             );
+        }
+    }
+
+    /// Timing runs: `cargo speed`. Each prints its numbers.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// A backup of 200,000 sums where 100 folders each replace 10 files, their sums
+        /// dropped before each folder's downloads as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_dropped_in_100_folders_of_200_000() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = |i: usize| format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+            let mut sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| (BackupRel::new(&path(i)).unwrap(), format!("{i:064x}")))
+                .collect();
+            write_sums(root, &sums).unwrap();
+            let folders: Vec<Vec<PathBuf>> = (0..100)
+                .map(|f| (0..10).map(|n| root.join(path(f * 1000 + n))).collect())
+                .collect();
+
+            let started = Instant::now();
+            for folder in &folders {
+                let replacing: Vec<&Path> = folder.iter().map(PathBuf::as_path).collect();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
+            }
+            let took = started.elapsed();
+
+            assert_eq!(sums.len(), 199_000);
+            println!("mtpsums: 1,000 sums dropped in 100 folders of 200,000 sums in {took:?}");
+        }
+
+        /// A backup of 200,000 sums with "check contents" on, where 100 folders of 1,000 files
+        /// each are compared and none differs: the sums dropped before each folder's downloads
+        /// as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn sums_kept_in_100_folders_compared_for_contents_of_200_000() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = |i: usize| format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000);
+            let mut sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| (BackupRel::new(&path(i)).unwrap(), format!("{i:064x}")))
+                .collect();
+            write_sums(root, &sums).unwrap();
+            let folders: Vec<Vec<Wanted>> = (0..100)
+                .map(|f| {
+                    (0..1000)
+                        .map(|n| compared(&root.join(path(f * 1000 + n))))
+                        .collect()
+                })
+                .collect();
+            let mut w = Walked::default();
+
+            let started = Instant::now();
+            for wanted in &folders {
+                w.drop_sums(root, &mut sums, &sure_to_change(wanted))
+                    .unwrap();
+            }
+            let took = started.elapsed();
+
+            println!(
+                "mtpcompared: 100 folders of 1,000 compared in 200,000 sums, {} sums left, in {took:?}",
+                sums.len()
+            );
+        }
+
+        /// 150,000 phone files in 3,000 folders, one renamed in each, their names given and the
+        /// lists of renamed files saved before each folder's downloads as the walk does.
+        #[test]
+        #[ignore = "timing run"]
+        fn names_given_in_3_000_folders_of_150_000_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut names = Names::new(BTreeMap::new(), []);
+            let mut cards = Names::new(BTreeMap::new(), []);
+            let mut lists = Journals::open(root).unwrap();
+
+            let started = Instant::now();
+            for f in 0..3_000 {
+                for n in 0..50 {
+                    let file = match n {
+                        0 => format!("DCIM/{f:04}/a:{n}.jpg"),
+                        n => format!("DCIM/{f:04}/IMG_{n:02}.jpg"),
+                    };
+                    let own = format!("files/{file}");
+                    names.claim(&format!("/sdcard/{file}"), &own, &natural("files", &file));
+                }
+                lists.save_names(root, &mut names, &mut cards).unwrap();
+            }
+            let took = started.elapsed();
+
+            assert_eq!(load_renamed_counted(root).unwrap().0.len(), 3_000);
+            println!("mtpnames: 150,000 names in 3,000 folders, 3,000 renamed, in {took:?}");
         }
     }
 }

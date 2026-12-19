@@ -9,36 +9,29 @@ use std::path::Path;
 /// Writes `data/contacts-merged.vcf` with contacts of the same name that share a phone number
 /// or email merged into one. `contacts.vcf` is left as it is, so deleting the merged file undoes it.
 pub fn merge_contacts(folder: &Path) -> Result<String, String> {
+    let _only_run = crate::disk::lock_backup(folder)?;
     let src = folder.join("data").join("contacts.vcf");
     let text = match store::read_file(&src) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(e.to_string()),
-        Err(_) => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             return Err(
                 "This backup has no contacts.vcf. Back up with contacts ticked first.".into(),
             );
         }
+        Err(e) => {
+            return Err(format!(
+                "Cannot read contacts.vcf: {e}. Verify tells whether it is damaged."
+            ));
+        }
     };
     let (merged, before, after) = merge_vcards(&text);
     let out = folder.join("data").join(MERGED);
-    let at = store::write_file(folder, &out, merged.as_bytes())
+    // Writing it also removes a copy of the other kind, left from before the backup's password
+    // changed, so the file just written is the only one: a plain copy left in a protected
+    // backup would be a leak.
+    store::write_file(folder, &out, merged.as_bytes())
         .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
-    // A copy of the other kind, left from before the backup's password changed, goes, so the
-    // file just written is the only one. A plain copy left in a protected backup is a leak.
-    let other = if store::is_sealed(&at) {
-        out.clone()
-    } else {
-        password::crypt::sealed_path(&out)
-    };
-    match fs::remove_file(&other) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            return Err(format!(
-                "Saved {MERGED}, but cannot remove an older copy, {}: {e}",
-                other.display()
-            ));
-        }
-        _ => {}
-    }
     Ok(if before == after {
         format!(
             "No duplicates among {} contacts. {MERGED} is a plain copy.",
@@ -57,6 +50,7 @@ pub const MERGED: &str = "contacts-merged.vcf";
 
 /// Removes the merged contacts file, plain and sealed.
 pub fn unmerge_contacts(folder: &Path) -> Result<String, String> {
+    let _only_run = crate::disk::lock_backup(folder)?;
     let out = folder.join("data").join(MERGED);
     let mut removed = false;
     for at in [out.clone(), password::crypt::sealed_path(&out)] {
@@ -115,20 +109,31 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
         })
         .collect();
     let named: Vec<bool> = names.iter().map(|n| !n.is_empty()).collect();
-    let mut join = |parent: &mut Vec<usize>, i: usize, j: usize| {
+    // Joins the groups of `i` and `j` unless their names disagree. A group with no name has none
+    // to disagree, but it joins no one through a key that people of different names share: it
+    // cannot tell which of them it belongs to.
+    fn join(
+        parent: &mut [usize],
+        names: &mut [HashSet<String>],
+        shared_by_many: bool,
+        i: usize,
+        j: usize,
+    ) {
         let (a, b) = (root(parent, i), root(parent, j));
         if a == b {
             return;
         }
-        // A card with no name has none to disagree.
         if names[a].union(&names[b]).count() > 1 {
+            return;
+        }
+        if shared_by_many && (names[a].is_empty() || names[b].is_empty()) {
             return;
         }
         let (keep, gone) = (a.min(b), a.max(b));
         parent[gone] = keep;
         let moved = std::mem::take(&mut names[gone]);
         names[keep].extend(moved);
-    };
+    }
     // Every card that holds each key, in a fixed order so the result does not vary.
     let mut holders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, card) in cards.iter().enumerate() {
@@ -147,9 +152,19 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
                 0 => !k.starts_with("FN:") && h.len() == 2,
                 _ => !k.starts_with("FN:") && h.len() > 2,
             };
+            // Each card tries every card before it: one whose name differs refuses, and the
+            // cards after it may still agree with each other.
             if wanted {
-                for &j in &h[1..] {
-                    join(&mut parent, h[0], j);
+                let mut held_by: HashSet<&String> = HashSet::new();
+                for &i in h {
+                    let r = root(&mut parent, i);
+                    held_by.extend(names[r].iter());
+                }
+                let shared_by_many = held_by.len() > 1;
+                for (n, &j) in h.iter().enumerate().skip(1) {
+                    for &i in &h[..n] {
+                        join(&mut parent, &mut names, shared_by_many, i, j);
+                    }
                 }
             }
         }
@@ -173,7 +188,7 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
     for group in &groups {
         out += "BEGIN:VCARD\r\nVERSION:3.0\r\n";
         for line in card_lines(group.iter().map(|&i| cards[i].as_slice())) {
-            out += &line;
+            out += &folded(&line);
             out += "\r\n";
         }
         out += "END:VCARD\r\n";
@@ -181,7 +196,15 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
     (out, cards.len(), groups.len())
 }
 
-/// The property lines of each card in a vCard file, unfolded, without BEGIN, END and VERSION.
+/// For the fuzz targets in fuzz/: merges the cards in any text. There are never more after.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_vcards(text: &str) {
+    let (_, before, after) = merge_vcards(text);
+    assert!(after <= before, "{before} cards became {after}");
+}
+
+/// The property lines of each card in a vCard file, unfolded, without BEGIN, END and VERSION,
+/// and without lines outside a card.
 fn cards(text: &str) -> Vec<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
@@ -191,11 +214,16 @@ fn cards(text: &str) -> Vec<Vec<String>> {
         }
     }
     let mut cards: Vec<Vec<String>> = Vec::new();
+    // END:VCARD closes the card: blank or stray lines before the next BEGIN belong to none.
+    let mut open = false;
     for line in lines {
         let upper = line.to_ascii_uppercase();
         if upper == "BEGIN:VCARD" {
             cards.push(Vec::new());
-        } else if upper != "END:VCARD"
+            open = true;
+        } else if upper == "END:VCARD" {
+            open = false;
+        } else if open
             && !upper.starts_with("VERSION:")
             && let Some(card) = cards.last_mut()
         {
@@ -205,12 +233,41 @@ fn cards(text: &str) -> Vec<Vec<String>> {
     cards
 }
 
+/// A vCard line folded so that no part is longer than 75 bytes, as the format asks: each part
+/// after the first starts with a space. A character is never split.
+fn folded(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + line.len() / 70 * 3);
+    let mut room = 75;
+    let mut used = 0;
+    for c in line.chars() {
+        if used + c.len_utf8() > room {
+            out += "\r\n ";
+            // The space counts.
+            room = 74;
+            used = 0;
+        }
+        out.push(c);
+        used += c.len_utf8();
+    }
+    out
+}
+
+/// Whether a line's value holds nothing but separators, as `N:;;;;` for a contact with no name.
+fn is_blank(line: &str) -> bool {
+    line.split_once(':')
+        .is_none_or(|(_, v)| v.chars().all(|c| c == ';' || c.is_whitespace()))
+}
+
 /// The lines of one merged card: the first name, the other names as nicknames, and one copy
-/// of everything else.
+/// of everything else. A number written with its country code wins over the same number
+/// without, and a filled-in structured name over a blank one.
 fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     let mut nicknames = Vec::new();
+    // Where the kept structured name and each kept number are in `lines`.
+    let mut name_at: Option<usize> = None;
+    let mut number_at: HashMap<String, usize> = HashMap::new();
     for line in cards.flatten() {
         let prop = line
             .split([':', ';'])
@@ -231,9 +288,40 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
                 seen.extend(key(line));
                 lines.push(line.clone());
             }
-            "N" => {
-                if seen.insert("N".to_string()) {
+            "N" => match name_at {
+                None => {
+                    name_at = Some(lines.len());
                     lines.push(line.clone());
+                }
+                Some(at) if is_blank(&lines[at]) && !is_blank(line) => lines[at] = line.clone(),
+                Some(_) => {}
+            },
+            "TEL" if key(line).is_some() => {
+                let k = key(line).unwrap_or_default();
+                let has_code = |l: &str| {
+                    l.split_once(':')
+                        .is_some_and(|(_, v)| v.trim().starts_with('+'))
+                };
+                let digits = |l: &str| -> String {
+                    l.split_once(':')
+                        .map(|(_, v)| v.chars().filter(char::is_ascii_digit).collect())
+                        .unwrap_or_default()
+                };
+                match number_at.get(&k) {
+                    None => {
+                        number_at.insert(k, lines.len());
+                        lines.push(line.clone());
+                    }
+                    Some(&at) if has_code(line) && !has_code(&lines[at]) => {
+                        lines[at] = line.clone();
+                    }
+                    // Two numbers with country codes that differ are two numbers.
+                    Some(&at) if has_code(line) && digits(line) != digits(&lines[at]) => {
+                        if seen.insert(format!("TEL+{}", digits(line))) {
+                            lines.push(line.clone());
+                        }
+                    }
+                    Some(_) => {}
                 }
             }
             _ => {
@@ -298,6 +386,24 @@ mod tests {
         password::forget(dir.path());
 
         assert!(merge_contacts(dir.path()).unwrap_err().contains("password"));
+    }
+
+    #[test]
+    fn a_damaged_contacts_file_is_called_damaged_not_missing() {
+        let dir = backup_with_contacts(Some(password::Scope::Data));
+        let root = dir.path();
+        let sealed = password::crypt::sealed_path(&root.join("data/contacts.vcf"));
+        let mut bytes = fs::read(&sealed).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&sealed, bytes).unwrap();
+
+        let said = merge_contacts(root).unwrap_err();
+        password::forget(root);
+
+        assert!(said.starts_with("Cannot read contacts.vcf"), "{said}");
+        assert!(!said.contains("no contacts.vcf"), "{said}");
+        assert!(store::stored(&root.join("data").join(MERGED)).is_none());
     }
 
     #[test]
@@ -450,9 +556,130 @@ mod tests {
     }
 
     #[test]
+    fn two_copies_of_one_person_merge_when_someone_else_shares_their_number() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000|EMAIL:bob@x.com"),
+            card("FN:Bob|TEL:020 7946 0000"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (3, 2), "{out}");
+        assert_eq!(out.matches("FN:Bob").count(), 1, "{out}");
+        assert!(out.contains("FN:Ann"), "{out}");
+    }
+
+    #[test]
+    fn a_card_with_no_name_stays_apart_when_two_people_share_its_number() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000"),
+            card("TEL:020 7946 0000|EMAIL:someone@x.com"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (3, 3), "{out}");
+    }
+
+    #[test]
+    fn a_card_with_no_name_still_joins_the_one_it_alone_shares_a_key_with() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000|EMAIL:ann@x.com"),
+            card("FN:Bob|TEL:020 7946 0000"),
+            card("TEL:020 7946 0000|EMAIL:ann@x.com"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (3, 2), "{out}");
+        assert_eq!(out.matches("FN:Ann").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_number_with_its_country_code_wins_over_the_same_number_without() {
+        let vcf = [
+            card("FN:Ann|TEL:555 010 0100"),
+            card("FN:Ann|TEL:+1 555 010 0100"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 1));
+        assert!(out.contains("TEL:+1 555 010 0100\r\n"), "{out}");
+        assert_eq!(out.matches("TEL:").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn numbers_in_two_countries_with_the_same_last_digits_are_both_kept() {
+        let vcf = [
+            card("FN:Ann|TEL:+1 555 010 0100"),
+            card("FN:Ann|TEL:+44 555 010 0100"),
+        ]
+        .concat();
+
+        let (out, ..) = merge_vcards(&vcf);
+
+        assert!(out.contains("TEL:+1 555 010 0100\r\n"), "{out}");
+        assert!(out.contains("TEL:+44 555 010 0100\r\n"), "{out}");
+    }
+
+    #[test]
+    fn a_filled_in_structured_name_wins_over_a_blank_one() {
+        let vcf = [
+            card("FN:Ann Lee|N:;;;;|TEL:5550100100"),
+            card("FN:Ann Lee|N:Lee;Ann;;;|TEL:5550100100"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (2, 1));
+        assert!(out.contains("\r\nN:Lee;Ann;;;\r\n"), "{out}");
+        assert!(!out.contains("N:;;;;"), "{out}");
+    }
+
+    #[test]
+    fn long_lines_are_folded_at_75_bytes_without_splitting_a_letter() {
+        let note = format!("NOTE:{}", "é".repeat(60));
+        let vcf = card(&format!("FN:Ann|{note}"));
+
+        let (out, ..) = merge_vcards(&vcf);
+
+        for line in out.split("\r\n") {
+            assert!(line.len() <= 75, "{} bytes: {line}", line.len());
+        }
+        // Read back, the note is whole again.
+        assert!(cards(&out)[0].contains(&note), "{out}");
+    }
+
+    #[test]
     fn keeps_folded_lines_whole() {
         let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nNOTE:a long\r\n  note\r\nEND:VCARD\r\n";
         let (out, ..) = merge_vcards(vcf);
         assert!(out.contains("NOTE:a long note\r\n"), "{out}");
+    }
+
+    #[test]
+    fn lines_between_cards_join_no_card() {
+        let vcf = format!(
+            "{}\r\n\r\nNOTE:stray\r\n{}",
+            card("FN:Ann|TEL:5551234567"),
+            card("FN:Ann|EMAIL:ann@example.com")
+        );
+        assert_eq!(
+            cards(&vcf),
+            [
+                vec!["FN:Ann".to_string(), "TEL:5551234567".into()],
+                vec!["FN:Ann".to_string(), "EMAIL:ann@example.com".into()]
+            ]
+        );
+        let (out, ..) = merge_vcards(&vcf);
+        assert!(!out.contains("stray") && !out.contains("\r\n\r\n"), "{out}");
     }
 }

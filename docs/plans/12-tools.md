@@ -1,6 +1,6 @@
 # 12 Tools
 
-**Branch:** `plan/12-tools` · **Depends on:** nothing · **Size:** small
+**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** nothing · **Size:** small
 
 ## Why
 

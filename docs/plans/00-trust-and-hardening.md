@@ -48,7 +48,7 @@ token. The problems below are the ones that remain.
   lose data.
 - **Animation for its own sake.** Each animation must explain something (a change of page, a
   job's progress, a result arriving) and stop when the app is idle.
-- **Anything already ruled out in PLAN.md**: telemetry, accounts, cloud, starting with
+- **Anything already ruled out in README's Not planned list**: telemetry, accounts, cloud, starting with
   Windows, reminder pop-ups.
 
 ---
@@ -287,7 +287,7 @@ Read every UI file in full first (the skimmed ones listed above).
 ### 6.1 Edge-case list
 
 Keep `docs/edge-cases.md`: each case, what the app does, and the test that proves it. Start
-from PLAN.md's E1 to E11 and add every item in phases 1 and 2.
+from the 1.0 plan's E1 to E11 and add every item in phases 1 and 2.
 
 ### 6.2 Tests to add
 

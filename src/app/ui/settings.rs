@@ -39,18 +39,18 @@ impl App {
     }
 
     /// Things you set on the left; facts and links, which are not settings, on the right.
-    /// Read-only while a job runs: a change of folder or tools mid-job could pull the job's
-    /// ground away, so everything waits for it to end.
+    /// Settings are read-only while a job runs: a change of folder or tools mid-job could pull
+    /// the job's ground away, so they wait for it to end. Help, Privacy and License still open.
     pub(crate) fn settings_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.running();
         if busy {
             ui.add(egui::Label::new(txt(SETTINGS_WAIT, 13.0, 600.0, t.ink)).wrap());
             ui.add_space(10.0);
         }
-        ui.add_enabled_ui(!busy, |ui| self.settings_body(ui, t));
+        self.settings_body(ui, t, busy);
     }
 
-    fn settings_body(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    fn settings_body(&mut self, ui: &mut egui::Ui, t: &Tokens, busy: bool) {
         let w = ui.available_width();
         if w >= 640.0 {
             let side = (w * 0.3).clamp(240.0, 380.0);
@@ -58,17 +58,17 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 28.0;
                 ui.allocate_ui(vec2(w - side - 28.0, 0.0), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.vertical(|ui| self.settings_rows(ui, t));
+                    ui.vertical(|ui| ui.add_enabled_ui(!busy, |ui| self.settings_rows(ui, t)));
                 });
                 ui.allocate_ui(vec2(side, 0.0), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.vertical(|ui| self.settings_side(ui, t));
+                    ui.vertical(|ui| self.settings_side(ui, t, busy));
                 });
             });
         } else {
-            self.settings_rows(ui, t);
+            ui.add_enabled_ui(!busy, |ui| self.settings_rows(ui, t));
             ui.add_space(12.0);
-            self.settings_side(ui, t);
+            self.settings_side(ui, t, busy);
         }
     }
 
@@ -225,7 +225,7 @@ impl App {
     }
 
     /// The app itself, then where to get help.
-    fn settings_side(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    fn settings_side(&mut self, ui: &mut egui::Ui, t: &Tokens, busy: bool) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let muted = |ui: &mut egui::Ui, s: &str| {
             ui.add(egui::Label::new(txt(s, 12.0, 400.0, t.muted)).wrap());
@@ -256,12 +256,17 @@ impl App {
             if let Some(note) = store_updates_note(disk::is_packaged()) {
                 muted(ui, note);
                 ui.add_space(6.0);
-            } else if side_row(ui, t, "\u{E895}", "Check for updates") && !self.update_working {
+            } else if ui
+                .add_enabled_ui(!busy, |ui| side_row(ui, t, "\u{E895}", "Check for updates"))
+                .inner
+                && !self.update_working
+            {
                 self.update_working = true;
                 self.update = None;
                 let (tx, ctx) = (self.tx.clone(), ui.ctx().clone());
                 thread::spawn(move || {
-                    let _ = tx.send(Event::Msg(0, Msg::Update(phone::check_update())));
+                    let found = crate::jobs::caught(phone::check_update).and_then(|r| r);
+                    let _ = tx.send(Event::Msg(0, Msg::Update(found)));
                     ctx.request_repaint();
                 });
             }
@@ -305,7 +310,10 @@ impl App {
                 self.help_from = Tab::Settings;
                 self.go(Tab::Help);
             }
-            if side_row(ui, t, "\u{E897}", "Show the intro") {
+            if ui
+                .add_enabled_ui(!busy, |ui| side_row(ui, t, "\u{E897}", "Show the intro"))
+                .inner
+            {
                 self.intro = Some(0);
                 self.tab_at = Instant::now();
             }
@@ -315,6 +323,9 @@ impl App {
                     ui.add(egui::Spinner::new().size(16.0));
                     ui.label("Saving diagnostics…");
                 });
+            } else if self.running() {
+                // It asks adb about the phones, which a job may be using.
+                muted(ui, "Save diagnostics is ready when the job ends.");
             } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("phone-backup-diagnostics.txt")
@@ -325,7 +336,7 @@ impl App {
                 let dest = self.dest.clone();
                 let file = path.clone();
                 self.later(
-                    move || fs::write(&file, backup::diagnostics(&dest)),
+                    move || disk::write_whole(&file, backup::diagnostics(&dest).as_bytes()),
                     move |app, r| {
                         app.diag_working = false;
                         match r.and_then(|r| r.map_err(|e| e.to_string())) {
@@ -459,6 +470,50 @@ fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_privacy_and_license_open_while_a_job_runs() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let ctx = app.ctx.clone();
+        ctx.enable_accesskit();
+        let t = tokens(false);
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| app.settings_page(ui, &t));
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                nodes = update.nodes;
+            }
+        }
+        let live = |name: &str| {
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(name) && !n.is_disabled())
+        };
+
+        for name in ["Privacy", "License", "Turn on USB debugging"] {
+            assert!(live(name), "{name}");
+        }
+        // A setting still waits for the job.
+        assert!(!live("Show the intro"));
+        // The pages open, and lead back to the job's page.
+        app.tab = Tab::Backup;
+        app.go(Tab::Settings);
+        app.go(Tab::Privacy);
+        assert!(app.tab == Tab::Privacy);
+        app.go(Tab::Settings);
+        app.go(Tab::License);
+        assert!(app.tab == Tab::License);
+        app.go(Tab::Backup);
+        assert!(app.tab == Tab::Backup);
+        assert!(app.job_page == Tab::Backup);
+        app.busy.store(false, Ordering::Relaxed);
+    }
 
     #[test]
     fn the_store_version_says_updates_come_from_the_store() {

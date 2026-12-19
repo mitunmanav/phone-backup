@@ -1,0 +1,6 @@
+1234 1700000000 /sdcard/DCIM/Camera/IMG_0001.jpg
+0 1700000001 /sdcard/Documents/empty file.txt
+find: '/sdcard/Android/data/com.example': Permission denied
+__pb_end=1
+__pb_names_start
+__pb_names_end

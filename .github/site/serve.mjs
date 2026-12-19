@@ -1,6 +1,8 @@
 // Serves docs/ the way Vercel does, for the site check: "/guide" is guide.html, unknown pages get
 // 404.html, and every answer carries the headers from docs/vercel.json (so the security policy is
-// tested too). Files that .vercelignore keeps off are not served. Run: node .github/site/serve.mjs [port]   (default 4173, no packages needed).
+// tested too). Files that .vercelignore keeps off are not served. Only this computer can reach it.
+// Needs its packages (live.mjs reads .vercelignore with one): npm ci --prefix .github/site
+// Run: node .github/site/serve.mjs [port]   (default 4173)
 import { createServer } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { join, extname, normalize, relative } from "node:path";
@@ -40,4 +42,4 @@ createServer((req, res) => {
   const body = readFileSync(file ?? join(root, "404.html"));
   res.writeHead(status, { "Content-Type": types[file ? extname(file) : ".html"] ?? "application/octet-stream" });
   res.end(body);
-}).listen(port, () => console.log(`Serving docs/ on http://localhost:${port}`));
+}).listen(port, "127.0.0.1", () => console.log(`Serving docs/ on http://127.0.0.1:${port}`));

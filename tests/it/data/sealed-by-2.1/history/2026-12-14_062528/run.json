@@ -1,0 +1,24 @@
+{
+  "added": [
+    {
+      "path": "files/DCIM/a.jpg.pbenc",
+      "size": 11
+    },
+    {
+      "path": "files/DCIM/b.jpg.pbenc",
+      "size": 12
+    },
+    {
+      "path": "files/Documents/note.txt.pbenc",
+      "size": 6
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [],
+  "seq": 1,
+  "started": 1797229528,
+  "version": 1
+}
