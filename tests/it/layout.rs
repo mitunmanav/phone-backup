@@ -1326,6 +1326,37 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
 }
 
 #[test]
+fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debugging() {
+    let rule = read("packaging/linux/70-phone-backup.rules");
+    let lines: Vec<&str> = rule
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            r#"SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess""#
+        ],
+        "packaging/linux/70-phone-backup.rules must give the uaccess tag to every USB device with \
+         adb's interface (class ff, subclass 42, protocol 01), and do nothing else: no group, no \
+         mode open to every account."
+    );
+    // The tag only works when it is set before the system's 73-seat-late.rules applies it, and
+    // the system runs rules in the order of their file names.
+    let rules: Vec<String> = std::fs::read_dir(repo().join("packaging/linux"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".rules"))
+        .collect();
+    assert_eq!(rules, ["70-phone-backup.rules"]);
+    assert!(rules[0].as_str() < "73-seat-late.rules");
+    assert!(
+        read("packaging/linux/README.md").contains("70-phone-backup.rules"),
+        "packaging/linux/README.md says where the rule goes."
+    );
+}
+
+#[test]
 fn the_store_app_check_passes_only_on_an_explicit_pass() {
     let wack = read("packaging/msix/wack.ps1");
     assert!(
