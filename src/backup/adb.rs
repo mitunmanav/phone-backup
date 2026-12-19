@@ -2060,6 +2060,7 @@ mod tests {
     }
 
     /// An old piece that cannot be moved (another program holds it open) is named in a problem.
+    /// Windows only: Linux lets a file be moved while another program has it open.
     #[cfg(windows)]
     #[test]
     fn an_old_piece_that_cannot_be_moved_is_reported() {

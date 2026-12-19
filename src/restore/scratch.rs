@@ -269,6 +269,7 @@ mod tests {
         );
     }
 
+    /// Windows only: its old 260-letter limit on a path has no match on Linux.
     #[cfg(windows)]
     #[test]
     fn a_read_only_file_with_a_long_path_still_gets_a_dated_copy() {

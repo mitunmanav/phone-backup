@@ -672,6 +672,7 @@ mod tests {
     use std::io::Write;
 
     /// On Windows, a sharing violation (error 32) is what a scanner holding the file gives.
+    /// Linux has no such error.
     #[cfg(windows)]
     #[test]
     fn a_file_held_for_a_moment_is_tried_again() {
@@ -875,7 +876,8 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    /// As when antivirus scans the old file the moment the new one is to replace it.
+    /// As when antivirus scans the old file the moment the new one is to replace it. Windows
+    /// only: Linux lets a file be replaced while another program has it open.
     #[cfg(windows)]
     #[test]
     fn commit_waits_for_a_file_held_open_for_a_moment() {
