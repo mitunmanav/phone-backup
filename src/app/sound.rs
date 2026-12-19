@@ -1,4 +1,4 @@
-//! The tunes played when a job ends, and playing them on Windows.
+//! The tunes played when a job ends, and playing them on Windows and Linux.
 
 /// Notes: pitch in Hz, then start and length in seconds.
 pub type Tune = &'static [(f32, f32, f32)];
@@ -46,11 +46,11 @@ pub const SOUNDS: [(&str, Tune); 6] = [
 ];
 
 /// Samples a second.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const RATE: usize = 22050;
 
-/// A 16-bit mono WAV in memory, ready for Windows to play.
-#[cfg(any(windows, test))]
+/// A 16-bit mono WAV in memory, ready for Windows or Linux's sound player to play.
+#[cfg(any(windows, target_os = "linux", test))]
 fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
     let end = notes.iter().map(|n| n.1 + n.2).fold(0.0, f32::max);
     let mut mixed = vec![0.0f32; (end * RATE as f32) as usize + 1];
@@ -86,16 +86,84 @@ fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
 
 /// Builds every tune ahead of time, so the first sound is not late. Call once at start.
 pub fn warm() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _ = player();
 }
 
 /// Plays without the window waiting; a new sound cuts off the last one.
 pub fn play_sound(tune: Tune) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _ = player().send(tune);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = tune;
+}
+
+/// The sound players Linux desktops come with, newest sound system first: PipeWire's, then
+/// PulseAudio's, then ALSA's. Each reads a WAV from its input with these words.
+#[cfg(any(target_os = "linux", test))]
+const PLAYERS: [(&str, &[&str]); 3] = [
+    ("/usr/bin/pw-play", &["-"]),
+    ("/usr/bin/paplay", &[]),
+    ("/usr/bin/aplay", &["-q"]),
+];
+
+/// The first of [`PLAYERS`] this computer has, as `has` says.
+#[cfg(any(target_os = "linux", test))]
+fn pick_player(has: impl Fn(&str) -> bool) -> Option<(&'static str, &'static [&'static str])> {
+    PLAYERS.into_iter().find(|(program, _)| has(program))
+}
+
+/// The player's thread on Linux, started on first use, which holds every tune built. Each sound
+/// is handed to the desktop's own sound player (see [`PLAYERS`]); a new one stops the last.
+#[cfg(target_os = "linux")]
+fn player() -> &'static std::sync::mpsc::Sender<Tune> {
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{OnceLock, mpsc};
+    static PLAYER: OnceLock<mpsc::Sender<Tune>> = OnceLock::new();
+    PLAYER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Tune>();
+        std::thread::spawn(move || {
+            let built: Vec<(Tune, std::sync::Arc<Vec<u8>>)> = SOUNDS
+                .iter()
+                .map(|s| s.1)
+                .chain([PROBLEM])
+                .map(|t| (t, std::sync::Arc::new(wav(t))))
+                .collect();
+            let Some((program, words)) = pick_player(|p| std::path::Path::new(p).is_file()) else {
+                // No player on this computer: the app stays quiet.
+                for _ in rx {}
+                return;
+            };
+            let mut playing: Option<Child> = None;
+            for tune in rx {
+                if let Some(mut last) = playing.take() {
+                    let _ = last.kill();
+                    let _ = last.wait();
+                }
+                let Some((_, bytes)) = built.iter().find(|(t, _)| *t == tune) else {
+                    continue;
+                };
+                let started = Command::new(program)
+                    .args(words)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+                if let Ok(mut child) = started {
+                    if let Some(mut input) = child.stdin.take() {
+                        let bytes = std::sync::Arc::clone(bytes);
+                        // Fed on a thread of its own: the next sound may stop this one first.
+                        std::thread::spawn(move || {
+                            let _ = input.write_all(&bytes);
+                        });
+                    }
+                    playing = Some(child);
+                }
+            }
+        });
+        tx
+    })
 }
 
 /// The player's thread, started on first use, which holds every tune built and the sound
@@ -247,6 +315,27 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         out.close();
         assert!(!out.is_open());
+    }
+
+    #[test]
+    fn linux_plays_through_pipewire_then_pulseaudio_then_alsa() {
+        let player = |has: &[&str]| pick_player(|p| has.contains(&p)).map(|(p, _)| p);
+        let all = ["/usr/bin/aplay", "/usr/bin/paplay", "/usr/bin/pw-play"];
+        assert_eq!(player(&all), Some("/usr/bin/pw-play"));
+        assert_eq!(player(&all[..2]), Some("/usr/bin/paplay"));
+        assert_eq!(player(&all[..1]), Some("/usr/bin/aplay"));
+        assert_eq!(player(&[]), None);
+    }
+
+    /// Plays the chime, cut off by the problem sound, on this computer's speakers.
+    #[test]
+    #[ignore = "needs a sound device and someone listening"]
+    #[cfg(target_os = "linux")]
+    fn linux_plays_a_sound_and_a_new_one_cuts_off_the_last() {
+        play_sound(SOUNDS[0].1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        play_sound(PROBLEM);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
     }
 
     #[test]
