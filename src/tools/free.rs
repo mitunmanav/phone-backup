@@ -633,22 +633,13 @@ mod tests {
         assert!(!msg.contains("because it changed there"), "{msg}");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root() {
         let (_dir, dir) = real_dir();
         let real = dir.join("real");
         fs::create_dir_all(&real).unwrap();
         let root = dir.join("linked");
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&root)
-            .arg(&real)
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
+        crate::disk::link_folder(&real, &root);
         let file = saved(&root, "/sdcard/a", "abc");
 
         assert!(local_copy_matches(&root, &file));
