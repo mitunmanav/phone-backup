@@ -2245,7 +2245,9 @@ mod tests {
         assert!(!lost(&mtp_rs::Error::NotFound));
     }
 
-    #[cfg(windows)]
+    /// Against a real phone, plugged in with USB debugging and File transfer both on. On Linux
+    /// the file manager must not hold the phone: press Eject next to it first.
+    #[cfg(any(windows, target_os = "linux"))]
     mod on_phone {
         use super::super::*;
         use crate::phone::shell;
