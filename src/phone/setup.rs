@@ -7,6 +7,7 @@ use std::time::Duration;
 
 /// Google publishes no checksum for this download; besides HTTPS, adb.exe and its two DLLs
 /// must carry Google's own valid code signature (see `signed_by_google`).
+#[cfg(windows)]
 const PLATFORM_TOOLS: &str =
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
 
@@ -67,6 +68,7 @@ fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
     }
 }
 
+#[cfg(windows)]
 fn get_adb_into(dir: &Path) -> Result<(), String> {
     let part = dir.join("platform-tools.part");
     let _ = fs::remove_dir_all(&part);
@@ -110,10 +112,17 @@ pub(crate) fn signed_by_google(path: &Path) -> bool {
     windows::signer(path).as_deref() == Some(GOOGLE)
 }
 
-/// Code signatures are a Windows matter: elsewhere nothing is downloaded.
+/// Code signatures are a Windows matter: on Linux the download is checked against the size and
+/// sum in Google's list instead.
 #[cfg(not(windows))]
 pub(crate) fn signed_by_google(_: &Path) -> bool {
     false
+}
+
+/// Elsewhere, where only tests run, nothing is downloaded.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn get_adb_into(_: &Path) -> Result<(), String> {
+    Err("Getting adb works on Windows and Linux only.".into())
 }
 
 #[cfg(windows)]
@@ -194,6 +203,222 @@ mod windows {
     }
 }
 
+/// Downloads Google's Platform Tools for Linux into `dir`. Google's list of SDK downloads names
+/// the newest stable Platform Tools with its size and SHA-1 sum; the download is installed only
+/// when both match (Linux programs carry no code signature to check instead).
+#[cfg(target_os = "linux")]
+fn get_adb_into(dir: &Path) -> Result<(), String> {
+    let part = dir.join("platform-tools.part");
+    let _ = fs::remove_dir_all(&part);
+    fs::create_dir_all(&part).map_err(|e| cannot_save(dir, &e))?;
+    let result = download_linux_adb(dir, &part);
+    let _ = fs::remove_dir_all(&part);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn download_linux_adb(dir: &Path, part: &Path) -> Result<(), String> {
+    let no_net = |e: String| {
+        format!("Could not download adb ({e}). Check the internet connection, then try again.")
+    };
+    let list = part.join("repository.xml");
+    // The list is about half a megabyte.
+    run_tool(&mut fetch(linux::SDK_LIST, &list, 20_000_000)).map_err(no_net)?;
+    let list = fs::read_to_string(&list).map_err(|e| no_net(e.to_string()))?;
+    let archive = linux::newest_stable(&list).ok_or(
+        "Google's list of downloads does not name a Platform Tools for Linux. Try again later.",
+    )?;
+    let zip = part.join("platform-tools.zip");
+    let address = format!("{}{}", linux::SDK_FILES, archive.file);
+    run_tool(&mut fetch(&address, &zip, 200_000_000)).map_err(no_net)?;
+    linux::install(&zip, part, &archive)?;
+    move_into_place(&part.join("platform-tools"), dir)
+}
+
+/// curl, from the system's own folder, saving `address` to `to`: HTTPS only, at most `most`
+/// bytes, giving up on a dead connection but not on a slow one.
+#[cfg(target_os = "linux")]
+fn fetch(address: &str, to: &Path, most: u64) -> Command {
+    let mut c = Command::new(linux::CURL);
+    c.args(["--fail", "--location", "--silent", "--show-error"])
+        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args([
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
+        ])
+        .arg("--max-filesize")
+        .arg(most.to_string())
+        .arg("--output")
+        .arg(to)
+        .arg(address);
+    c
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use sha1::{Digest, Sha1};
+    use std::fs;
+    use std::io::{self, Read};
+    use std::path::Path;
+
+    /// curl from the system's own folder: never searched for on PATH, which may hold anything.
+    /// The app's package needs the curl package.
+    pub(super) const CURL: &str = "/usr/bin/curl";
+
+    /// Google's list of every Android SDK download, with its size and checksum.
+    pub(super) const SDK_LIST: &str = "https://dl.google.com/android/repository/repository2-3.xml";
+
+    /// Where the files the list names are downloaded from.
+    pub(super) const SDK_FILES: &str = "https://dl.google.com/android/repository/";
+
+    /// One download the list names.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct Archive {
+        /// The file's name, as the list gives it: `platform-tools_r37.0.3-linux.zip`.
+        pub file: String,
+        pub size: u64,
+        /// The SHA-1 sum, in lower-case hex.
+        pub sha1: String,
+    }
+
+    /// The Platform Tools for Linux on this computer's processor in Google's list `list`: of
+    /// the stable ones, the newest. None when the list names none, or names it oddly.
+    pub(super) fn newest_stable(list: &str) -> Option<Archive> {
+        let packages = list.split("<remotePackage ").skip(1);
+        packages
+            .filter(|p| p.starts_with("path=\"platform-tools\""))
+            .map(|p| p.split("</remotePackage>").next().unwrap_or_default())
+            .filter(|p| within(p, "<channelRef ref=\"", "\"") == Some("channel-0"))
+            .filter_map(|p| Some((revision(p)?, linux_archive(p)?)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, archive)| archive)
+    }
+
+    /// The text between `open` and the next `close` in `text`.
+    fn within<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+        let (_, after) = text.split_once(open)?;
+        Some(after.split_once(close)?.0)
+    }
+
+    fn revision(package: &str) -> Option<[u32; 3]> {
+        let revision = within(package, "<revision>", "</revision>")?;
+        let part = |name: &str| {
+            within(revision, &format!("<{name}>"), &format!("</{name}>"))
+                .map_or(Some(0), |n| n.trim().parse().ok())
+        };
+        Some([part("major")?, part("minor")?, part("micro")?])
+    }
+
+    fn linux_archive(package: &str) -> Option<Archive> {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x64"
+        };
+        package.split("<archive>").skip(1).find_map(|a| {
+            let host = within(a, "<host-os>", "</host-os>")?;
+            let fits = within(a, "<host-arch>", "</host-arch>").is_none_or(|h| h == arch);
+            if host != "linux" || !fits {
+                return None;
+            }
+            let file = within(a, "<url>", "</url>")?.trim().to_string();
+            let size = within(a, "<size>", "</size>")?.trim().parse().ok()?;
+            let sha1 = within(a, "<checksum type=\"sha1\">", "</checksum>")?
+                .trim()
+                .to_lowercase();
+            // A bare file name in Google's own folder: never another place.
+            let plain = file.starts_with("platform-tools_")
+                && file.ends_with(".zip")
+                && file
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+            let sum = sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit());
+            (plain && sum).then_some(Archive { file, size, sha1 })
+        })
+    }
+
+    /// Checks the download `zip` against `archive`, unpacks it into `part` and makes adb
+    /// runnable. Nothing is unpacked from a download that does not match.
+    pub(super) fn install(zip: &Path, part: &Path, archive: &Archive) -> Result<(), String> {
+        let changed = "The downloaded adb does not match Google's list, so it was not installed. Try again later.";
+        let (size, sum) = size_and_sha1(zip)
+            .map_err(|e| format!("Could not read the download ({e}). Try again."))?;
+        if size != archive.size || sum != archive.sha1 {
+            return Err(changed.into());
+        }
+        unpack(zip, part).map_err(|e| format!("Could not unpack adb ({e}). Try again."))?;
+        let adb = part.join("platform-tools").join("adb");
+        if !fs::symlink_metadata(&adb).is_ok_and(|m| m.is_file()) {
+            return Err("The download did not contain adb. Try again.".into());
+        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&adb, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Could not make adb runnable ({e}). Try again."))
+    }
+
+    /// The most the unpacked files may hold together: Platform Tools is about 20 MB unpacked.
+    const UNPACKED_MOST: u64 = 500_000_000;
+
+    /// Unpacks the zip at `zip` into `part`: folders and plain files only, each inside `part`,
+    /// with a file's run bit kept. A link in the zip, or a name leading outside, is refused.
+    fn unpack(zip: &Path, part: &Path) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut z = zip::ZipArchive::new(fs::File::open(zip)?).map_err(io::Error::other)?;
+        let mut total = 0u64;
+        for i in 0..z.len() {
+            let mut entry = z.by_index(i).map_err(io::Error::other)?;
+            let shown = entry.name().map(|n| n.to_string()).unwrap_or_default();
+            let refused = |why: &str| io::Error::other(format!("{why}: {shown}"));
+            let name = entry
+                .enclosed_name()
+                .ok_or_else(|| refused("a name leading outside"))?;
+            let to = part.join(name);
+            if entry.is_dir() {
+                fs::create_dir_all(&to)?;
+                continue;
+            }
+            if entry.is_symlink() || !entry.is_file() {
+                return Err(refused("not a plain file"));
+            }
+            total = total.saturating_add(entry.size());
+            if total > UNPACKED_MOST {
+                return Err(io::Error::other(
+                    "it unpacks to far more than Platform Tools",
+                ));
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let runs = entry.unix_mode().is_some_and(|m| m & 0o111 != 0);
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(if runs { 0o755 } else { 0o644 })
+                .open(&to)?;
+            io::copy(&mut entry.by_ref().take(UNPACKED_MOST), &mut out)?;
+        }
+        Ok(())
+    }
+
+    fn size_and_sha1(path: &Path) -> io::Result<(u64, String)> {
+        let mut file = fs::File::open(path)?;
+        let (mut hash, mut size, mut buf) = (Sha1::new(), 0u64, vec![0u8; 1 << 16]);
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(buf.get(..n).unwrap_or_default());
+            size = size.saturating_add(n as u64);
+        }
+        Ok((size, crate::password::hex(&hash.finalize())))
+    }
+}
+
 /// Asks GitHub where its latest-release address points. Some(version) when that is newer than
 /// this app. Only ever called from a click.
 pub fn check_update() -> Result<Option<String>, String> {
@@ -239,6 +464,7 @@ fn newer_release(address: &str, current: &str) -> Result<Option<String>, String>
 /// Unpacks the download into `part`, a folder of its own, and moves it into place only once
 /// adb.exe is there and `signed` vouches for it and its DLLs, so a broken or changed download
 /// never leaves a tool behind.
+#[cfg(windows)]
 fn install_adb(
     zip: &Path,
     part: &Path,
@@ -271,13 +497,6 @@ fn install_adb(
                 .into(),
         );
     }
-    let target = dir.join("platform-tools");
-    if target.exists() {
-        return Err(format!(
-            "{} already exists without adb.exe in it. Move or rename that folder, then try again.",
-            target.display()
-        ));
-    }
     // Only the checked files go into place: the download holds other programs and DLLs, and
     // a DLL beside adb.exe would be loaded by it.
     let checked = part.join("checked");
@@ -287,15 +506,33 @@ fn install_adb(
         crate::disk::rename_patiently(&unpacked.join(f), &kept.join(f))
             .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))?;
     }
+    move_into_place(&kept, dir)
+}
+
+/// Moves the checked `platform-tools` folder `unpacked` into the tools folder `dir`, where
+/// `adb_path` looks.
+fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
+    let target = dir.join("platform-tools");
+    if target.exists() {
+        return Err(format!(
+            "{} already exists without {} in it. Move or rename that folder, then try again.",
+            target.display(),
+            ADB
+        ));
+    }
     // A virus scanner may hold the new files for a moment while it looks at them.
     // On the same drive, a folder rename is all or nothing.
     let moved = retried(5, Duration::from_millis(500), || {
-        crate::disk::rename_patiently(&kept, &target)
+        crate::disk::rename_patiently(unpacked, &target)
     });
     moved.map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))
 }
 
+/// adb's file name.
+const ADB: &str = if cfg!(windows) { "adb.exe" } else { "adb" };
+
 /// The files adb.exe will not start without, shipped beside it.
+#[cfg(windows)]
 const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
 
 /// Runs `step` up to `tries` times, `nap` apart, until it works; its last error otherwise.
@@ -505,12 +742,265 @@ mod tests {
         assert_eq!((moved, tries), (Err("in use"), 5));
     }
 
+    #[cfg(target_os = "linux")]
+    mod linux_download {
+        use super::super::linux::{Archive, install, newest_stable};
+        use super::*;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// One package in Google's list, as the list writes it.
+        fn package(revision: [u32; 3], channel: u32, archives: &str) -> String {
+            let [major, minor, micro] = revision;
+            format!(
+                "<remotePackage path=\"platform-tools\"><revision><major>{major}</major>\
+                 <minor>{minor}</minor><micro>{micro}</micro></revision>\
+                 <channelRef ref=\"channel-{channel}\"/><archives>{archives}</archives>\
+                 </remotePackage>"
+            )
+        }
+
+        fn archive(os: &str, arch: Option<&str>, file: &str, sum: char) -> String {
+            let arch = arch.map_or(String::new(), |a| format!("<host-arch>{a}</host-arch>"));
+            let sha1 = sum.to_string().repeat(40);
+            format!(
+                "<archive><complete><size>12</size><checksum type=\"sha1\">{sha1}</checksum>\
+                 <url>{file}</url></complete><host-os>{os}</host-os>{arch}</archive>"
+            )
+        }
+
+        fn wanted(file: &str, sum: char) -> Option<Archive> {
+            Some(Archive {
+                file: file.into(),
+                size: 12,
+                sha1: sum.to_string().repeat(40),
+            })
+        }
+
+        #[test]
+        fn the_newest_stable_platform_tools_for_linux_is_picked() {
+            let list = [
+                package(
+                    [37, 0, 4],
+                    2,
+                    &archive("linux", None, "platform-tools_r37.0.4-linux.zip", 'a'),
+                ),
+                package(
+                    [37, 0, 3],
+                    0,
+                    &(archive("windows", None, "platform-tools_r37.0.3-win.zip", 'b')
+                        + &archive("linux", None, "platform-tools_r37.0.3-linux.zip", 'c')),
+                ),
+                package(
+                    [36, 0, 0],
+                    0,
+                    &archive("linux", None, "platform-tools_r36.0.0-linux.zip", 'd'),
+                ),
+            ]
+            .concat();
+
+            assert_eq!(
+                newest_stable(&list),
+                wanted("platform-tools_r37.0.3-linux.zip", 'c')
+            );
+        }
+
+        #[test]
+        fn a_download_for_another_processor_is_passed_over() {
+            let list = package(
+                [37, 0, 3],
+                0,
+                &(archive(
+                    "linux",
+                    Some("aarch64"),
+                    "platform-tools_r37.0.3-linux-arm.zip",
+                    'a',
+                ) + &archive(
+                    "linux",
+                    Some("x64"),
+                    "platform-tools_r37.0.3-linux.zip",
+                    'b',
+                )),
+            );
+            let expected = match cfg!(target_arch = "aarch64") {
+                true => wanted("platform-tools_r37.0.3-linux-arm.zip", 'a'),
+                false => wanted("platform-tools_r37.0.3-linux.zip", 'b'),
+            };
+            assert_eq!(newest_stable(&list), expected);
+        }
+
+        #[test]
+        fn a_list_naming_another_place_or_an_odd_sum_gives_nothing() {
+            let elsewhere = package(
+                [37, 0, 3],
+                0,
+                &archive(
+                    "linux",
+                    None,
+                    "https://example.com/platform-tools_r37.zip",
+                    'a',
+                ),
+            );
+            let climbs = package(
+                [37, 0, 3],
+                0,
+                &archive("linux", None, "../platform-tools_r37.zip", 'a'),
+            );
+            let odd_sum = package(
+                [37, 0, 3],
+                0,
+                &archive("linux", None, "platform-tools_r37.0.3-linux.zip", 'g'),
+            );
+            for list in [
+                elsewhere,
+                climbs,
+                odd_sum,
+                String::new(),
+                "<remotePackage".into(),
+            ] {
+                assert_eq!(newest_stable(&list), None, "{list}");
+            }
+        }
+
+        /// A zip as Google ships Platform Tools: adb and a file beside it, in `platform-tools`.
+        fn platform_tools_zip(at: &Path, adb: bool) -> Archive {
+            let mut zip = zip::ZipWriter::new(
+                fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(at)
+                    .unwrap(),
+            );
+            let runs = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+            let plain = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            zip.add_directory("platform-tools/", plain).unwrap();
+            if adb {
+                zip.start_file("platform-tools/adb", runs).unwrap();
+                zip.write_all(b"adb").unwrap();
+            }
+            zip.start_file("platform-tools/NOTICE.txt", plain).unwrap();
+            zip.write_all(b"notice").unwrap();
+            zip.finish().unwrap();
+            let bytes = fs::read(at).unwrap();
+            let sum = crate::password::hex(&<sha1::Sha1 as sha1::Digest>::digest(&bytes));
+            Archive {
+                file: "platform-tools_r37.0.3-linux.zip".into(),
+                size: bytes.len() as u64,
+                sha1: sum,
+            }
+        }
+
+        #[test]
+        fn a_download_that_matches_the_list_is_installed_and_runnable() {
+            let dir = tempfile::tempdir().unwrap();
+            let (zip, part) = (dir.path().join("pt.zip"), dir.path().join("part"));
+            fs::create_dir(&part).unwrap();
+            let listed = platform_tools_zip(&zip, true);
+
+            install(&zip, &part, &listed).unwrap();
+            move_into_place(&part.join("platform-tools"), dir.path()).unwrap();
+
+            let adb = dir.path().join("platform-tools/adb");
+            assert_eq!(fs::read_to_string(&adb).unwrap(), "adb");
+            assert_eq!(
+                fs::metadata(&adb).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let notice = dir.path().join("platform-tools/NOTICE.txt");
+            assert_eq!(
+                fs::metadata(notice).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        #[test]
+        fn a_download_that_differs_from_the_list_is_not_unpacked() {
+            let dir = tempfile::tempdir().unwrap();
+            let (zip, part) = (dir.path().join("pt.zip"), dir.path().join("part"));
+            fs::create_dir(&part).unwrap();
+            let listed = platform_tools_zip(&zip, true);
+            let wrong_sum = Archive {
+                sha1: "0".repeat(40),
+                ..listed
+            };
+            let wrong_size = Archive {
+                size: 1,
+                ..platform_tools_zip(&dir.path().join("b.zip"), true)
+            };
+
+            for listed in [wrong_sum, wrong_size] {
+                let said = install(&zip, &part, &listed).unwrap_err();
+                assert!(said.contains("does not match Google's list"), "{said}");
+            }
+            assert_eq!(fs::read_dir(&part).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn a_download_without_adb_is_not_installed() {
+            let dir = tempfile::tempdir().unwrap();
+            let (zip, part) = (dir.path().join("pt.zip"), dir.path().join("part"));
+            fs::create_dir(&part).unwrap();
+            let listed = platform_tools_zip(&zip, false);
+
+            let said = install(&zip, &part, &listed).unwrap_err();
+
+            assert_eq!(said, "The download did not contain adb. Try again.");
+        }
+
+        /// A zip with one entry: a link, or a file named to land outside the folder.
+        fn zip_with(at: &Path, link: bool, name: &str) -> Archive {
+            let mut zip = zip::ZipWriter::new(
+                fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(at)
+                    .unwrap(),
+            );
+            let plain = zip::write::SimpleFileOptions::default();
+            if link {
+                zip.add_symlink(name, "/etc/passwd", plain).unwrap();
+            } else {
+                zip.start_file(name, plain).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+            let bytes = fs::read(at).unwrap();
+            let sum = crate::password::hex(&<sha1::Sha1 as sha1::Digest>::digest(&bytes));
+            Archive {
+                file: "platform-tools_r1-linux.zip".into(),
+                size: bytes.len() as u64,
+                sha1: sum,
+            }
+        }
+
+        #[test]
+        fn a_link_or_a_name_leading_outside_is_never_unpacked() {
+            let dir = tempfile::tempdir().unwrap();
+            for (n, (link, name)) in [(true, "platform-tools/adb"), (false, "../adb")]
+                .into_iter()
+                .enumerate()
+            {
+                let zip = dir.path().join(format!("{n}.zip"));
+                let part = dir.path().join(format!("part{n}"));
+                fs::create_dir(&part).unwrap();
+                let listed = zip_with(&zip, link, name);
+
+                let said = install(&zip, &part, &listed).unwrap_err();
+
+                assert!(said.starts_with("Could not unpack adb"), "{said}");
+                assert!(!part.join("platform-tools/adb").exists());
+                assert!(!dir.path().join("adb").exists());
+            }
+        }
+    }
+
     /// Checks that Google's and GitHub's addresses still work. `cargo full` runs them.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     mod online {
         use super::*;
 
         /// Downloads about 8 MB from Google.
+        #[cfg(windows)]
         #[test]
         #[ignore = "needs internet"]
         fn downloads_google_adb() {
@@ -529,6 +1019,23 @@ mod tests {
             assert!(!dir.join("platform-tools.part").exists());
         }
 
+        /// Downloads Google's list of SDK downloads and about 10 MB of Platform Tools.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "needs internet"]
+        fn downloads_google_adb_for_linux() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            get_adb_into(dir).unwrap();
+            let adb = dir.join("platform-tools/adb");
+            let out = Command::new(&adb).arg("version").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.starts_with("Android Debug Bridge version"), "{said}");
+            assert!(!dir.join("platform-tools.part").exists());
+        }
+
+        #[cfg(windows)]
         #[test]
         #[ignore = "needs internet"]
         fn github_update_address_answers() {

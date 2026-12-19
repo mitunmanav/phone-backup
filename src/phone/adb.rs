@@ -52,7 +52,7 @@ fn trusted_once(path: &Path) -> bool {
 }
 
 /// Windows checks the code signature (see `setup::signed_by_google`). Elsewhere there is none to
-/// check, and this app downloads nothing.
+/// check: the adb this app downloads on Linux was checked against the sum in Google's list.
 fn trusted(path: &Path) -> bool {
     if cfg!(windows) {
         crate::phone::setup::signed_by_google(path)
