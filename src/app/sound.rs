@@ -327,17 +327,6 @@ mod tests {
         assert_eq!(player(&[]), None);
     }
 
-    /// Plays the chime, cut off by the problem sound, on this computer's speakers.
-    #[test]
-    #[ignore = "needs a sound device and someone listening"]
-    #[cfg(target_os = "linux")]
-    fn linux_plays_a_sound_and_a_new_one_cuts_off_the_last() {
-        play_sound(SOUNDS[0].1);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        play_sound(PROBLEM);
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-    }
-
     #[test]
     fn sounds_are_valid_wav() {
         for notes in SOUNDS.iter().map(|s| s.1).chain([PROBLEM]) {
