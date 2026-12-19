@@ -78,6 +78,54 @@ fn backup_sealed_by_2_1() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn the_run_records_an_older_version_wrote_read_as_written() {
+    let (_dest, root) = backup_sealed_by_2_1();
+
+    let runs = runs(&root);
+
+    let named = |p: &str| p.to_string();
+    assert_eq!(runs.len(), 2);
+    let (first, second) = (&runs[0], &runs[1]);
+    assert_eq!(
+        (
+            first.name.as_str(),
+            first.when,
+            first.seq,
+            first.how.as_str()
+        ),
+        ("2026-12-14_062528", 1797229528, 1, "USB or Wi-Fi")
+    );
+    assert_eq!(
+        first
+            .added
+            .iter()
+            .map(|(p, size)| (named(p.as_str()), *size))
+            .collect::<Vec<_>>(),
+        [
+            (named("files/DCIM/a.jpg.pbenc"), 11),
+            (named("files/DCIM/b.jpg.pbenc"), 12),
+            (named("files/Documents/note.txt.pbenc"), 6),
+        ]
+    );
+    assert!(first.replaced.is_empty() && first.gone.is_empty());
+    assert_eq!((second.when, second.seq), (1797229529, 2));
+    assert_eq!(second.replaced.len(), 1);
+    let kept = &second.replaced[0];
+    assert_eq!(
+        (kept.path.as_str(), kept.size, kept.sum.as_deref()),
+        (
+            "files/DCIM/a.jpg.pbenc",
+            63,
+            Some("1a672cd0024f051e39fb23dacbf2f45e3121b15003a722810a4fcc307f56ca29")
+        )
+    );
+    for run in &runs {
+        assert!(run.finished && !run.phone_times, "{run:?}");
+        assert_eq!((run.bad_paths, run.damaged), (0, false), "{run:?}");
+    }
+}
+
+#[test]
 fn a_backup_sealed_by_an_older_version_still_opens_verifies_and_restores() {
     let (_dest, root) = backup_sealed_by_2_1();
     unlock(&root, "pw").unwrap();
