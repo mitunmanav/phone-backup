@@ -452,7 +452,10 @@ impl App {
                 "scrcpy" if self.scrcpy.is_none() => hint(
                     ui,
                     "scrcpy is not on this computer",
-                    "Unzip it next to this app to use it from here.",
+                    phone_backup::by_system!(
+                        "Unzip it next to this app to use it from here.",
+                        "Install the scrcpy package from your system's software store to use it from here."
+                    ),
                 ),
                 "scrcpy" if serial.is_none() => {
                     hint(ui, "Connect the phone with USB debugging on", "")
