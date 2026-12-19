@@ -182,6 +182,53 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # The Linux packages, built on the oldest supported system (Ubuntu 24.04) so they run on newer
+  # ones, with the very phone helper the Windows build signed and embedded.
+  linux-release:
+    name: Build Linux packages
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.new == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: stable
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/windows
+
+      - name: Build and package
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          # build.rs fails rather than build a program without its phone helper.
+          PB_REQUIRE_HELPER: 1
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
+          mkdir -p companion/build/outputs/apk/release
+          cp "$RUNNER_TEMP/windows/PhoneBackupHelper-$VERSION.apk" companion/build/outputs/apk/release/companion-release.apk
+          cargo build --locked --release
+          bash packaging/linux/build.sh
+          cd dist
+          sha256sum "phone-backup_${VERSION}_amd64.deb" "phone-backup-${VERSION}-1.x86_64.rpm" > SHA256SUMS-linux.txt
+
+      # Handed to the publish job, which signs the build proof and publishes them.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-files
+          path: |
+            dist/phone-backup_${{ needs.release.outputs.version }}_amd64.deb
+            dist/phone-backup-${{ needs.release.outputs.version }}-1.x86_64.rpm
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 1
+
   # Run beside the build, as CI runs them: the tests only Linux runs (the delete-safety races)
   # and the check of every crate against published security advisories.
   linux-tests:
@@ -296,12 +343,14 @@ jobs:
 
   publish:
     name: Publish release
-    # Nothing is published until the build, the Linux tests, the advisory check, the emulator
-    # tests, the fuzz build and, for a plain version, the Store package checks have all passed.
-    needs: [release, linux-tests, audit, phone, fuzz-build, store-check]
+    # Nothing is published until the Windows and Linux builds, the Linux tests, the advisory
+    # check, the emulator tests, the fuzz build and, for a plain version, the Store package checks
+    # have all passed.
+    needs: [release, linux-release, linux-tests, audit, phone, fuzz-build, store-check]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       needs.release.result == 'success' && needs.release.outputs.new == 'true' &&
+      needs.linux-release.result == 'success' &&
       needs.linux-tests.result == 'success' && needs.audit.result == 'success' &&
       needs.phone.result == 'success' && needs.fuzz-build.result == 'success' &&
       (needs.store-check.result == 'success' ||
@@ -325,6 +374,10 @@ jobs:
         with:
           name: release-files
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-files
+
       # Anyone can then check a download with `gh attestation verify <file> --repo <owner>/phone-backup`.
       - name: Record build proof
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -333,6 +386,9 @@ jobs:
             PhoneBackup-${{ env.VERSION }}-windows-x64.exe
             PhoneBackupHelper-${{ env.VERSION }}.apk
             SHA256SUMS.txt
+            phone-backup_${{ env.VERSION }}_amd64.deb
+            phone-backup-${{ env.VERSION }}-1.x86_64.rpm
+            SHA256SUMS-linux.txt
 
       # The same proof for the Store package, in its own step because a pre-release has none.
       - name: Record build proof for the Store package
@@ -364,3 +420,6 @@ jobs:
             PhoneBackup-${{ env.VERSION }}-windows-x64.exe
             PhoneBackupHelper-${{ env.VERSION }}.apk
             SHA256SUMS.txt
+            phone-backup_${{ env.VERSION }}_amd64.deb
+            phone-backup-${{ env.VERSION }}-1.x86_64.rpm
+            SHA256SUMS-linux.txt
