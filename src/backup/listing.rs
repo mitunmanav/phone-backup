@@ -160,10 +160,30 @@ pub(super) fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> 
     )
 }
 
-/// For the fuzz targets in fuzz/: reads any text as a phone's file listing.
+/// For the fuzz targets in fuzz/: reads any text as a phone's file listing, and checks the
+/// answer: complete only when a line gave exit code 0, or 1 beside an app's folder refused, and
+/// every file listed is in the text.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_listing(out: &str) {
-    let _ = parse_listing(out);
+    let Some(listing) = parse_listing(out) else {
+        return;
+    };
+    let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let ended = |code: i32| {
+        lines.iter().any(|l| {
+            l.strip_prefix(END)
+                .and_then(|c| c.trim().parse::<i32>().ok())
+                == Some(code)
+        })
+    };
+    let denied = lines.iter().any(|l| app_folder_denied(l));
+    assert!(
+        !listing.complete || ended(0) || (ended(1) && denied),
+        "complete without exit code 0, or 1 with an app's folder refused"
+    );
+    for (_, _, path) in &listing.rows {
+        assert!(out.contains(path.as_str()), "{path:?}");
+    }
 }
 
 #[cfg(test)]

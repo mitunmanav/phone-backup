@@ -286,10 +286,29 @@ impl SumFile {
     }
 }
 
-/// For the fuzz targets in fuzz/: reads any text as a checksum file.
+/// For the fuzz targets in fuzz/: reads any text as a checksum file, and checks the answer:
+/// each sum is 64 lower-case hex digits beside a path inside the backup that the text holds, and
+/// every line it has is counted once, as a sum, a bad line or a path listed twice.
 #[cfg(feature = "fuzzing")]
 pub fn fuzz_sums(text: &str) {
-    let _ = parse_sums(text);
+    let read = parse_sums(text);
+    for (path, sum) in &read.sums {
+        assert!(
+            sum.len() == 64 && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{sum:?}"
+        );
+        assert!(
+            BackupRel::new(path.as_str()).is_some(),
+            "{:?}",
+            path.as_str()
+        );
+        assert!(text.contains(path.as_str()), "{:?}", path.as_str());
+    }
+    let lines = text
+        .lines()
+        .filter(|l| !l.trim_end_matches('\r').is_empty())
+        .count();
+    assert!(read.sums.len() + read.bad_lines + read.twice <= lines);
 }
 
 /// For the fuzz targets in fuzz/: reads any text as a list of renamed files.
