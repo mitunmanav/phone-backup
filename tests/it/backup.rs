@@ -10,7 +10,7 @@ use phone_backup::backup::{
     adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
     update_sums, verify, write_sums,
 };
-use phone_backup::disk::{is_staging, walk};
+use phone_backup::disk::{FAT32_MOST, is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
@@ -966,6 +966,56 @@ fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
     assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
     assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
     assert_eq!(text(&root, "apps/com.x/pieces.txt"), pieces);
+    assert!(
+        s.problems.iter().any(|p| p.contains("com.x")),
+        "{:?}",
+        s.problems
+    );
+}
+
+/// A file that grew to 4 GB or more, and an app with such a piece, are left out on a FAT32
+/// drive: the file still counts as seen (not gone), and the app keeps its old pieces and list.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_and_an_app_left_out_for_their_size_keep_their_last_backup() {
+    use phone_backup::disk::force_fat32;
+
+    let phone = FakePhone::new();
+    phone.put_at("/sdcard/DCIM/photo.jpg", "small photo", TIME);
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    let list = text(&root, "apps/com.x/pieces.txt");
+
+    phone.put_at("/sdcard/DCIM/photo.jpg", "big photo", TIME + 60);
+    phone.claim_size("/sdcard/DCIM/photo.jpg", FAT32_MOST + 1);
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.put_at("/data/app/com.x/split.apk", "new split!", TIME + 60);
+    phone.claim_size("/data/app/com.x/split.apk", FAT32_MOST + 1);
+    force_fat32(Some(true));
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+    force_fat32(None);
+
+    assert_eq!(text(&root, "files/DCIM/photo.jpg"), "small photo");
+    assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
+    assert_eq!(text(&root, "apps/com.x/pieces.txt"), list);
+    let kept = runs(&root).pop().unwrap();
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
+    assert!(
+        s.problems.iter().any(|p| p.contains("photo.jpg")),
+        "{:?}",
+        s.problems
+    );
     assert!(
         s.problems.iter().any(|p| p.contains("com.x")),
         "{:?}",

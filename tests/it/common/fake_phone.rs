@@ -73,6 +73,9 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
+    /// Sizes a test claims for files, larger than their bytes: a file of 4 GB or more without
+    /// writing 4 GB. Used by the listings only, never by a pull.
+    claimed: BTreeMap<String, u64>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
     /// Times the helper app was started.
@@ -150,6 +153,13 @@ pub struct FakePhone {
     personal: Arc<Mutex<Personal>>,
     /// Whether the helper app installs and answers.
     helper: bool,
+}
+
+impl State {
+    /// The size a listing gives for `p`: a test's claim, else its bytes.
+    fn size(&self, p: &str, bytes: &[u8]) -> u64 {
+        self.claimed.get(p).copied().unwrap_or(bytes.len() as u64)
+    }
 }
 
 impl Default for FakePhone {
@@ -450,6 +460,12 @@ impl FakePhone {
     }
 
     /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
+    /// Lists `path` with `size` bytes from now on, whatever its contents: for a file of
+    /// 4 GB or more that a test never copies.
+    pub fn claim_size(&self, path: &str, size: u64) {
+        self.state().claimed.insert(path.into(), size);
+    }
+
     pub fn put_at(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
         self.state()
             .files
@@ -1352,7 +1368,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .files
             .iter()
             .filter(|(p, _)| p.starts_with(&root))
-            .map(|(p, (b, t))| format!("{} {t} {p}\n", b.len()))
+            .map(|(p, (b, t))| format!("{} {t} {p}\n", s.size(p, b)))
             .collect();
         return names(out + "__pb_end=0\n");
     }
@@ -1381,7 +1397,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
                 out += &match s.unstat.contains(p) {
                     true => format!("__pb_app_failed {pkg}\n"),
-                    false => format!("{} {t} {pkg} {p}\n", b.len()),
+                    false => format!("{} {t} {pkg} {p}\n", s.size(p, b)),
                 };
             }
         }
@@ -1469,8 +1485,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .filter_map(|p| {
                 let (bytes, t) = s.files.get(p)?;
                 Some(match arg(2) {
-                    "%s %Y %n" => format!("{} {t} {p}\n", bytes.len()),
-                    _ => format!("{} {p}\n", bytes.len()),
+                    "%s %Y %n" => format!("{} {t} {p}\n", s.size(p, bytes)),
+                    _ => format!("{} {p}\n", s.size(p, bytes)),
                 })
             })
             .collect(),

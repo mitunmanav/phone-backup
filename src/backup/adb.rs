@@ -8,8 +8,8 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
-    CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, backup_sum, checked_here, contents_differ,
-    kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
+    CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, app_too_big_for_fat32, backup_sum, checked_here,
+    contents_differ, kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
 };
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
@@ -264,14 +264,12 @@ fn leave_out_too_big(
             true
         }
     });
-    let mut failed = BTreeSet::new();
     for dir in &left.apps {
         if let Some(name) = dir.file_name() {
-            failed.insert(name.to_string_lossy().into_owned());
+            problems.push(app_too_big_for_fat32(&name.to_string_lossy()));
         }
         apps.remove(dir);
     }
-    problems.push(apps_unlisted(&failed));
     left
 }
 
@@ -299,7 +297,7 @@ fn seen_paths(
 fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) -> u64 {
     let kept = jobs
         .iter()
-        .filter_map(|j| kept_bytes(&j.local, &stamp, fat))
+        .filter_map(|j| kept_bytes(stamp(&j.local), fat))
         .fold(0u64, u64::saturating_add);
     jobs_size(jobs).saturating_add(kept)
 }
@@ -1787,9 +1785,9 @@ mod tests {
         }
     }
 
-    /// A drive without hard links keeps a full copy of each old copy a new one replaces,
-    /// sealed and plain beside it, so the space check counts both; a drive with hard links
-    /// counts only the new copies.
+    /// A drive without hard links keeps a full copy of the old copy at each job's path, so
+    /// the space check counts it; the plain copy beside a sealed one is only moved, so it is
+    /// not counted; a drive with hard links counts only the new copies.
     #[test]
     fn a_fat_drive_counts_the_copies_history_keeps() {
         let dir = tempfile::tempdir().unwrap();
@@ -1812,7 +1810,7 @@ mod tests {
         };
 
         assert_eq!(room_needed(&jobs, stamp, false), 250);
-        assert_eq!(room_needed(&jobs, stamp, true), 345);
+        assert_eq!(room_needed(&jobs, stamp, true), 320);
     }
 
     /// On a FAT32 drive a file of 4 GB or more is left out, named, instead of failing at copy
@@ -1870,9 +1868,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&copy).unwrap(), "small");
     }
 
-    /// An app with a piece of 4 GB or more left out on FAT32 is left out whole, like one whose
-    /// installers the phone could not all list: its old copies stay, no list is written for it,
-    /// and its name is in the problems.
+    /// An app with a piece of 4 GB or more left out is left out whole: its old copies stay, no
+    /// list is written for it, and it is named as keeping its last backup.
     #[test]
     fn an_app_with_a_piece_too_big_for_fat32_is_left_out_whole() {
         let dir = tempfile::tempdir().unwrap();
@@ -1911,7 +1908,13 @@ mod tests {
             "{problems:?}"
         );
         assert!(
-            problems.contains(&apps_unlisted(&BTreeSet::from(["com.x".to_string()]))),
+            problems.contains(&app_too_big_for_fat32("com.x")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.contains("did not list every installer")),
             "{problems:?}"
         );
         let pieces = app_pieces(&jobs, &apps);

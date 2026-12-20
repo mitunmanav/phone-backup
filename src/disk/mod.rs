@@ -35,6 +35,8 @@ pub use walk::{Found, Walk, walk};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Gives the file at `from` a second name `to` (a hard link), never over a file already
 /// named `to`. Fails on a drive without hard links (exFAT, FAT32); callers fall back to a copy.
@@ -124,7 +126,32 @@ fn fat_limited(kind: &str) -> bool {
 /// True when the drive holding `path` is FAT32 or older FAT, which cannot hold a file of more
 /// than `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only
 /// when the drive is surely such a FAT drive.
+#[cfg(debug_assertions)]
+static FORCED_FAT32: AtomicU8 = AtomicU8::new(0);
+
+/// Makes [`is_fat32`] answer `on` for the rest of this run, or the drive's own answer with
+/// None. For the tests: a temporary folder cannot be on a real FAT32 drive. Only in builds with
+/// debug assertions, so the shipped app has no such switch.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn force_fat32(on: Option<bool>) {
+    FORCED_FAT32.store(
+        match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
 pub fn is_fat32(path: &Path) -> bool {
+    #[cfg(debug_assertions)]
+    match FORCED_FAT32.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     file_system(path).is_some_and(|kind| fat_limited(&kind))
 }
 
