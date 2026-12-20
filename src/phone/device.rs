@@ -69,6 +69,16 @@ pub trait Device: Send + Sync {
     /// so far. Err when it could not run or the phone is gone.
     fn shell(&self, line: &str) -> Result<String, String>;
 
+    /// `shell`, telling `on_lines` how many lines it has printed so far, as they come where the
+    /// phone allows, else once at the end: for a listing long enough to count out loud.
+    fn shell_counted(&self, line: &str, on_lines: &dyn Fn(usize)) -> Result<String, String> {
+        let out = self.shell(line);
+        if let Ok(said) = &out {
+            on_lines(said.lines().count());
+        }
+        out
+    }
+
     /// `shell`, run to the end even after Stop (a delete or a clean-up must report what it did),
     /// given up after a minute. Err when it could not run or the phone is gone.
     fn shell_to_end(&self, line: &str) -> Result<String, String>;
@@ -309,6 +319,13 @@ impl Device for AdbDevice {
     /// shows, so this is always Ok.
     fn shell(&self, line: &str) -> Result<String, String> {
         let out = self.link.run(&self.serial, Line::Shell(line), TEXT);
+        Ok(printed_text(out))
+    }
+
+    fn shell_counted(&self, line: &str, on_lines: &dyn Fn(usize)) -> Result<String, String> {
+        let out = self
+            .link
+            .run_counted(&self.serial, Line::Shell(line), TEXT, on_lines);
         Ok(printed_text(out))
     }
 

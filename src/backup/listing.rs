@@ -188,10 +188,14 @@ pub(super) fn parse_listing(out: &str) -> Option<Listing> {
 }
 
 /// The files under `remote_root`, or None when the phone did not finish the list.
-pub(super) fn listing(phone: &dyn Device, remote_root: &str) -> Option<Listing> {
+pub(super) fn listing(
+    phone: &dyn Device,
+    remote_root: &str,
+    on_lines: &dyn Fn(usize),
+) -> Option<Listing> {
     parse_listing(
         &phone
-            .shell(&listing_command(remote_root))
+            .shell_counted(&listing_command(remote_root), on_lines)
             .unwrap_or_default(),
     )
 }

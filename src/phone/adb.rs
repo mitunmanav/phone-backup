@@ -175,9 +175,18 @@ pub(crate) fn said_success(said: &str) -> bool {
 }
 
 /// `run_with`, with the command in the debug log.
-pub(super) fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
+pub(super) fn run_logged(c: Command, watch: Watch) -> Vec<u8> {
+    run_logged_counted(c, watch, &|_| {})
+}
+
+/// `run_logged`, telling `on_lines` how many lines the command has printed so far as they come.
+pub(super) fn run_logged_counted(
+    mut c: Command,
+    watch: Watch,
+    on_lines: &dyn Fn(usize),
+) -> Vec<u8> {
     let started = Instant::now();
-    let ran = run_with(&mut c, watch);
+    let ran = run_counted(&mut c, watch, on_lines);
     let err = match ran.stalled {
         true => format!("{} (ended: no answer)", ran.err),
         false => ran.err,
@@ -276,6 +285,11 @@ const ERR_TAIL: usize = 4096;
 /// when it prints nothing for longer than `watch` allows and the phone then does not answer;
 /// in the last two cases the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
+    run_counted(c, watch, &|_| {})
+}
+
+/// `run_with`, telling `on_lines` how many lines the command has printed so far as they come.
+fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
     // No input: a command that waits for some would otherwise wait on this app's own.
     let Ok(mut child) = c
         .stdin(Stdio::null())
@@ -289,8 +303,9 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
     let printed = Arc::new(AtomicUsize::new(0));
+    let lines = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
-    let counter = printed.clone();
+    let (counter, line_counter) = (printed.clone(), lines.clone());
     let (closed, mut ending) = closing();
     let reader = std::thread::spawn(move || {
         let _closed = closed;
@@ -299,7 +314,10 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
         if let Some(s) = stdout.as_mut() {
             while let Ok(n @ 1..) = s.read(&mut buf) {
                 let room = watch.most - out.len();
-                out.extend_from_slice(&buf[..n.min(room)]);
+                let kept = &buf[..n.min(room)];
+                let more = kept.iter().filter(|b| **b == b'\n').count();
+                line_counter.fetch_add(more, Ordering::Relaxed);
+                out.extend_from_slice(kept);
                 if n > room {
                     // One past the most marks the answer as too long.
                     counter.store(watch.most + 1, Ordering::Relaxed);
@@ -313,10 +331,19 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     let errors = tail(child.stderr.take(), ERR_TAIL);
     let (mut code, mut stalled) = (None, false);
     let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
+    let mut told = 0;
+    let mut tell = || {
+        let now = lines.load(Ordering::Relaxed);
+        if now != told {
+            told = now;
+            on_lines(now);
+        }
+    };
     let mut nap = FIRST_NAP;
     loop {
         match child.try_wait() {
             Ok(None) => {
+                tell();
                 let now = printed.load(Ordering::Relaxed);
                 if now != seen {
                     (seen, heard) = (now, Instant::now());
@@ -353,8 +380,10 @@ fn run_with(c: &mut Command, watch: Watch) -> Ran {
     if stalled && let Some(serial) = &serial {
         stall(serial);
     }
+    let out = reader.join().unwrap_or_default();
+    tell();
     Ran {
-        out: reader.join().unwrap_or_default(),
+        out,
         code,
         err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
         stalled,
@@ -1021,6 +1050,16 @@ mod tests {
             c.arg("hi");
             c
         }
+    }
+
+    #[test]
+    fn a_command_tells_how_many_lines_it_printed() {
+        let told = std::cell::Cell::new(0);
+
+        let ran = run_counted(&mut quick(), COPY, &|n| told.set(n));
+
+        assert!(String::from_utf8_lossy(&ran.out).contains("hi"));
+        assert_eq!(told.get(), 1);
     }
 
     /// A command that says "oops" on its error output and exits with code 3.

@@ -9,7 +9,9 @@ use crate::backup::checksums::{
     update_sums_before,
 };
 use crate::backup::data::sums_lost;
-use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
+use crate::backup::local::{
+    CHECKING_HERE, Disk, backup_sum, checked_here, system_time, times_differ,
+};
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
@@ -267,6 +269,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
     // These lists are rewritten by this run; one that cannot be read must not be replaced.
+    report(Msg::Status(CHECKING_HERE.into()));
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let (cards_before, cards_bad) =
@@ -282,7 +285,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     // The one walk of the backup also removes the copies other runs left half written.
-    let (mut disk, left) = Disk::read_and_clean(&root);
+    let (mut disk, left) = Disk::read_and_clean(&root, &|n| report(Msg::Status(checked_here(n))));
     let stale = stale_staging_note(&left);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);

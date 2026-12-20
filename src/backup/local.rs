@@ -10,6 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The folder of a backup that holds contacts, calls, messages and the calendar.
 pub(crate) const DATA: &str = "data";
+/// A count said out loud while a long list is read goes up in steps of this many.
+pub(crate) const COUNT_EVERY: usize = 500;
+/// What a backup says while it reads what the backup folder on this computer holds.
+pub(crate) const CHECKING_HERE: &str = "Checking the backup on this computer…";
+
+/// [`CHECKING_HERE`] with the number of files found so far.
+pub(crate) fn checked_here(n: usize) -> String {
+    format!("{CHECKING_HERE} {}", crate::words::files(n))
+}
+
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
 /// The pull folder as named before each program had its own; removed when a backup starts
@@ -84,29 +94,32 @@ pub(crate) struct Disk {
 
 impl Disk {
     pub(crate) fn read(root: &Path) -> Disk {
-        Disk::walk(root, false, None)
+        Disk::walk(root, false, None, &|_| {})
     }
 
     /// [`Disk::read`] at the start of a backup: the same walk also removes the copies other runs
     /// left half written, as [`disk::remove_stale_staging`] does, so the folder is walked once,
     /// not twice. Their rules are the same: history is looked in for them too, but its files are
     /// not listed. Returns the copies that could not be removed too.
-    pub(crate) fn read_and_clean(root: &Path) -> (Disk, Vec<PathBuf>) {
+    pub(crate) fn read_and_clean(root: &Path, on_files: &dyn Fn(usize)) -> (Disk, Vec<PathBuf>) {
         let mut left = Vec::new();
-        let disk = Disk::walk(root, false, Some(&mut left));
+        let disk = Disk::walk(root, false, Some(&mut left), on_files);
         (disk, left)
     }
 
     /// [`Disk::read`] of [`DATA`] alone.
     pub(crate) fn read_data(root: &Path) -> Disk {
-        Disk::walk(root, true, None)
+        Disk::walk(root, true, None, &|_| {})
     }
 
     /// [`Disk::read_and_clean`] of [`DATA`] alone, for a backup that writes nothing outside it:
     /// the rest of the backup is neither read nor cleaned.
-    pub(crate) fn read_and_clean_data(root: &Path) -> (Disk, Vec<PathBuf>) {
+    pub(crate) fn read_and_clean_data(
+        root: &Path,
+        on_files: &dyn Fn(usize),
+    ) -> (Disk, Vec<PathBuf>) {
         let mut left = Vec::new();
-        let disk = Disk::walk(root, true, Some(&mut left));
+        let disk = Disk::walk(root, true, Some(&mut left), on_files);
         (disk, left)
     }
 
@@ -117,7 +130,12 @@ impl Disk {
 
     /// The walk of [`Disk::read`], of [`DATA`] alone when `data_only`, removing stale copies
     /// into `clean` when it is given.
-    fn walk(root: &Path, data_only: bool, mut clean: Option<&mut Vec<PathBuf>>) -> Disk {
+    fn walk(
+        root: &Path,
+        data_only: bool,
+        mut clean: Option<&mut Vec<PathBuf>>,
+        on_files: &dyn Fn(usize),
+    ) -> Disk {
         #[cfg(test)]
         disk::count_walk();
         let start = if data_only {
@@ -177,6 +195,9 @@ impl Disk {
                         match entry.metadata() {
                             Ok(meta) => {
                                 disk.files.insert(entry.path(), stamp(&meta));
+                                if disk.files.len().is_multiple_of(COUNT_EVERY) {
+                                    on_files(disk.files.len());
+                                }
                             }
                             Err(_) => disk.complete = false,
                         }
@@ -186,6 +207,7 @@ impl Disk {
                 }
             }
         }
+        on_files(disk.files.len());
         disk
     }
 
@@ -515,7 +537,7 @@ mod tests {
         }
         let walks = crate::disk::walks();
 
-        let (disk, _) = Disk::read_and_clean_data(root);
+        let (disk, _) = Disk::read_and_clean_data(root, &|_| {});
 
         assert_eq!(crate::disk::walks() - walks, 1);
         assert_eq!(disk.plain_rels(root), ["data/contacts.vcf"]);
@@ -545,7 +567,7 @@ mod tests {
         let mine = crate::disk::Staged::new(&root.join("files/b.jpg")).unwrap();
         let walks = crate::disk::walks();
 
-        let (disk, left) = Disk::read_and_clean(root);
+        let (disk, left) = Disk::read_and_clean(root, &|_| {});
 
         assert_eq!(crate::disk::walks() - walks, 1);
         assert!(left.is_empty(), "{left:?}");

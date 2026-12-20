@@ -680,6 +680,65 @@ fn checking_contents_counts_the_files_hashed_on_the_phone_and_here() {
     assert_eq!(here.last().map(|(done, ..)| *done), Some(3), "{here:?}");
 }
 
+/// The status lines a backup of `phone` into `dest` with `pick` says.
+fn statuses(phone: &FakePhone, dest: &Path, pick: Pick) -> Vec<String> {
+    let said = std::cell::RefCell::new(Vec::new());
+    adb_backup(phone, "Pixel", dest, pick, &|m| {
+        if let Msg::Status(s) = m {
+            said.borrow_mut().push(s);
+        }
+    })
+    .unwrap();
+    said.into_inner()
+}
+
+#[test]
+fn reading_the_phones_file_list_counts_the_files_found() {
+    let phone = FakePhone::new();
+    for i in 0..1200 {
+        phone.put(&format!("/sdcard/DCIM/{i}.jpg"), "photo");
+    }
+    let dest = folder();
+    // Nothing is copied: each file is over the size limit.
+    let pick = Pick {
+        max_size: Some(0),
+        ..files_only()
+    };
+
+    let said = statuses(&phone, dest.path(), pick);
+
+    let reading = "Reading the file list on Pixel…";
+    let at = |s: &str| said.iter().position(|l| l == s);
+    let first = at(reading).expect("reading said");
+    let counted = at(&format!("{reading} 1,000 files found")).expect("a count");
+    let all = at(&format!("{reading} 1,200 files found")).expect("the whole count");
+    assert!(first < counted && counted < all, "{said:?}");
+}
+
+#[test]
+fn checking_the_backup_on_this_computer_counts_its_files() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    for i in 0..600 {
+        put(&root, &[(&format!("files/Old/{i}.jpg"), "old")]);
+    }
+
+    let said = statuses(&phone, dest.path(), files_only());
+
+    let checking = "Checking the backup on this computer…";
+    assert_eq!(said.first().map(String::as_str), Some(checking), "{said:?}");
+    assert!(said.contains(&format!("{checking} 500 files")), "{said:?}");
+    let last = said.iter().rfind(|s| s.starts_with(checking)).unwrap();
+    let n: usize = last[checking.len()..]
+        .trim()
+        .trim_end_matches(" files")
+        .replace(',', "")
+        .parse()
+        .unwrap();
+    assert!(n > 600, "{last}");
+}
+
 #[test]
 fn the_sizes_on_the_phone_come_from_its_listing() {
     let phone = FakePhone::new();

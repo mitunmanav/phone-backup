@@ -8,7 +8,8 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
-    DATA, Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling,
+    CHECKING_HERE, COUNT_EVERY, DATA, Disk, backup_sum, checked_here, contents_differ, phone_sums,
+    remove_stale_pulling,
 };
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
@@ -29,8 +30,9 @@ use crate::phone::{
     storage_names,
 };
 use crate::store::plain_path;
-use crate::words::size;
+use crate::words::{self, size};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -420,6 +422,7 @@ pub fn adb_backup_run(
     let unmarked = !root.at(&BackupRel::fixed(PHONE_TAG)).exists()
         && !root.at(&BackupRel::fixed(PHONE_ID)).exists();
     // Both lists are rewritten by this run; one that cannot be read must not be replaced.
+    status(CHECKING_HERE.into());
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let sum_file = load_sum_file(&root).map_err(|e| cannot(CHECKSUMS, e))?;
@@ -458,10 +461,11 @@ pub fn adb_backup_run(
     }
     // The one walk of the backup also removes the copies other runs left half written. A backup
     // of personal data alone writes only in data/, so it walks only that.
+    let counted = |n| status(checked_here(n));
     let (disk, left) = if pick.files || pick.apps {
-        Disk::read_and_clean(&root)
+        Disk::read_and_clean(&root, &counted)
     } else {
-        Disk::read_and_clean_data(&root)
+        Disk::read_and_clean_data(&root, &counted)
     };
     let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
@@ -474,17 +478,31 @@ pub fn adb_backup_run(
         if !checked {
             plan.problems.push(NO_CARD_CHECK.into());
         }
+        let reading = format!("Reading the file list on {model}…");
+        let found_so_far = |n: usize| status(format!("{reading} {} found", words::files(n)));
+        // Files listed in the storages before this one, and the step last said.
+        let (before, told) = (Cell::new(0usize), Cell::new(0usize));
         for (remote_root, top) in found {
-            status(format!("Reading the file list on {model}…"));
-            plan_storage(
+            status(reading.clone());
+            let on_lines = |lines: usize| {
+                let n = before.get().saturating_add(lines);
+                // Rounded down: the lines hold a few that are not files.
+                if n / COUNT_EVERY > told.get() {
+                    told.set(n / COUNT_EVERY);
+                    found_so_far(told.get().saturating_mul(COUNT_EVERY));
+                }
+            };
+            let listed = plan_storage(
                 phone,
                 &root,
-                &remote_root,
-                &top,
+                (&remote_root, &top),
                 &pick,
                 &mut names,
                 &mut plan,
+                &on_lines,
             )?;
+            before.set(before.get().saturating_add(listed));
+            found_so_far(before.get());
         }
     }
     if pick.apps {
@@ -768,18 +786,20 @@ fn changed_inside(
     Ok(changed)
 }
 
-/// Lists one storage of the phone and plans its picked files. Every listed file is named, picked
-/// or not, so each keeps its path in the backup whatever is picked.
+/// Lists one storage of the phone, its folder there and in the backup, and plans its picked
+/// files, telling `on_lines` how many lines the listing printed so far. Every listed file is
+/// named, picked or not, so each keeps its path in the backup whatever is picked. Returns how
+/// many files the listing held.
 fn plan_storage(
     phone: &dyn Device,
     root: &Path,
-    remote_root: &str,
-    top: &str,
+    (remote_root, top): (&str, &str),
     pick: &Pick,
     names: &mut Names,
     plan: &mut Plan,
-) -> Result<(), String> {
-    let list = match listing(phone, remote_root) {
+    on_lines: &dyn Fn(usize),
+) -> Result<usize, String> {
+    let list = match listing(phone, remote_root, on_lines) {
         Some(list) if !list.rows.is_empty() || list.complete => list,
         _ => {
             if let Some(why) = phone.interrupted() {
@@ -792,7 +812,7 @@ fn plan_storage(
                 "The SD card {} could not be read, so its files were not backed up this time.",
                 remote_root.trim_start_matches("/storage/")
             ));
-            return Ok(());
+            return Ok(0);
         }
     };
     if list.complete {
@@ -803,6 +823,7 @@ fn plan_storage(
     plan.problems
         .extend(list.broken_names.iter().map(|n| not_backed_up(n)));
     let mut rows = list.rows;
+    let listed = rows.len();
     // The same order on every run, so new clashes are numbered the same way.
     rows.sort_by(|a, b| a.2.cmp(&b.2));
     // A file sorted before a folder that gets its name on Windows must not take that name, nor
@@ -831,7 +852,7 @@ fn plan_storage(
             });
         }
     }
-    Ok(())
+    Ok(listed)
 }
 
 /// Plans the app installers: each app's files go to `apps/<package>/`. The apps that `failed`
@@ -2401,7 +2422,7 @@ mod tests {
             }
 
             let started = Instant::now();
-            let (disk, _) = Disk::read_and_clean(root);
+            let (disk, _) = Disk::read_and_clean(root, &|_| {});
             let walk = started.elapsed();
             let started = Instant::now();
             let sum_file = load_sum_file(root).unwrap();

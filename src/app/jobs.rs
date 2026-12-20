@@ -76,15 +76,7 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            let prune = |s: &mut backup::Summary| {
-                if may_prune(s)
-                    && let Err(e) = disk::lock_backup(&s.root)
-                        .and_then(|_only_run| library::prune(&s.root, keep, months))
-                {
-                    s.notes
-                        .push(format!("Older versions could not all be removed: {e}"));
-                }
-            };
+            let prune = |s: &mut backup::Summary| prune_older(s, keep, months, report);
             let (mut done, mut failed) = (Vec::new(), Vec::new());
             if let Err(e) = fs::create_dir_all(&dest) {
                 failed.push(format!(
@@ -634,6 +626,24 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
     out
 }
 
+/// What a backup says while it removes older versions.
+const REMOVING_OLDER: &str = "Removing older versions…";
+
+/// Removes the older versions of the backup `s` beyond `keep` or `months`, when it may, saying
+/// so first; a removal that fails is noted in `s`.
+fn prune_older(s: &mut Summary, keep: Option<usize>, months: Option<u32>, report: &dyn Fn(Msg)) {
+    if !may_prune(s) {
+        return;
+    }
+    report(Msg::Status(REMOVING_OLDER.into()));
+    if let Err(e) =
+        disk::lock_backup(&s.root).and_then(|_only_run| library::prune(&s.root, keep, months))
+    {
+        s.notes
+            .push(format!("Older versions could not all be removed: {e}"));
+    }
+}
+
 /// Older versions go only after a backup that copied everything it was asked to, with nothing
 /// else gone wrong: a backup with a problem may be the only place an older version is whole.
 fn may_prune(s: &Summary) -> bool {
@@ -807,6 +817,31 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn removing_older_versions_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary("One");
+        s.root = dir.path().to_path_buf();
+        let said = std::cell::RefCell::new(Vec::new());
+
+        prune_older(&mut s, Some(1), None, &|m| said.borrow_mut().push(m));
+
+        let said = said.into_inner();
+        assert!(matches!(&said[..], [Msg::Status(s)] if s == REMOVING_OLDER));
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn nothing_is_said_of_older_versions_kept_after_a_problem() {
+        let mut s = summary("One");
+        s.problems.push("A list could not be saved.".into());
+        let said = std::cell::RefCell::new(Vec::new());
+
+        prune_older(&mut s, Some(1), None, &|m| said.borrow_mut().push(m));
+
+        assert!(said.into_inner().is_empty());
     }
 
     #[test]
