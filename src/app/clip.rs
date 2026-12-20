@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// history (Win+V) and the cloud clipboard leave it out, as password managers do, and taken off
 /// again after [`KEEP_FOR`] or when the app closes (see [`clear_secret_when_due`]). On Linux it
 /// carries the mark KDE's Klipper and GNOME's clipboard tools read for the same
-/// (`x-kde-passwordManagerHint`). False when it could not be copied so: the key is then not
+/// (`x-kde-passwordManagerHint`), and is taken off in the same way. False when it could not be copied so: the key is then not
 /// copied the ordinary way, where a clipboard history would keep it, and the caller says the copy
 /// failed. Elsewhere it is copied the ordinary way.
 pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
@@ -25,7 +25,12 @@ pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let _ = ctx;
-        linux::copy_unkept(text)
+        let copied = linux::copy_unkept(text);
+        if copied {
+            // Linux has no sequence number: `linux` keeps a hash of the key to compare instead.
+            *COPIED.lock().unwrap_or_else(PoisonError::into_inner) = Some((0, Instant::now()));
+        }
+        copied
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -38,7 +43,8 @@ pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
 const KEEP_FOR: Duration = Duration::from_secs(60);
 
 /// The clipboard's sequence number just after a recovery key was copied, and when. Windows
-/// counts every change of the clipboard, so the same number means it still holds the key.
+/// counts every change of the clipboard, so the same number means it still holds the key. On
+/// Linux the number is unused: what the clipboard holds is compared with the key instead.
 static COPIED: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
 /// What to do with a key copied at `at`, now: take it off, or look again after the time left.
@@ -94,13 +100,23 @@ pub(crate) fn clear_secret_now() {
     }
 }
 
-/// Empties the clipboard when it still holds what it held at `sequence`: anything copied since
-/// is kept.
+/// Empties the clipboard when it still holds what it held at `sequence` (on Linux: the copied
+/// key itself): anything copied since is kept.
 fn clear_if_still(sequence: u32) {
     #[cfg(windows)]
     windows::clear_if_still(sequence);
     #[cfg(not(windows))]
     let _ = sequence;
+    #[cfg(target_os = "linux")]
+    linux::clear_if_still();
+}
+
+/// True when `now`, the text on the clipboard, is the key whose SHA-256 is `kept`. Only the hash
+/// is kept, so the key itself is not held in memory for the minute it waits.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn still_the_key(kept: &[u8], now: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    now.is_some_and(|text| Sha256::digest(text.as_bytes()).as_slice() == kept)
 }
 
 /// On the open clipboard: empties it with `empty` when `now`, its sequence number, is still
@@ -119,6 +135,9 @@ mod linux {
     /// it, for as long as it holds the clipboard.
     static CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
 
+    /// The SHA-256 of the key last copied, until it is taken off the clipboard.
+    static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
     /// True once `text` is on the clipboard with the mark that keeps it out of histories.
     pub(super) fn copy_unkept(text: &str) -> bool {
         let Some(clipboard) = CLIPBOARD.get_or_init(|| Clipboard::new().ok().map(Mutex::new))
@@ -126,11 +145,33 @@ mod linux {
             return false;
         };
         let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
-        clipboard
+        let copied = clipboard
             .set()
             .exclude_from_history()
             .text(text.to_string())
-            .is_ok()
+            .is_ok();
+        if copied {
+            use sha2::{Digest, Sha256};
+            *KEPT.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Sha256::digest(text.as_bytes()).to_vec());
+        }
+        copied
+    }
+
+    /// Empties the clipboard when it still holds the key last copied; anything copied since is
+    /// kept. Touches no clipboard when no key was copied.
+    pub(super) fn clear_if_still() {
+        let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let Some(Some(clipboard)) = CLIPBOARD.get() else {
+            return;
+        };
+        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        let now = clipboard.get_text().ok();
+        if super::still_the_key(&kept, now.as_deref()) {
+            let _ = clipboard.clear();
+        }
     }
 }
 
@@ -292,6 +333,17 @@ mod tests {
         assert!(names.contains(&"CanUploadToCloudClipboard"));
         assert!(names.contains(&"ExcludeClipboardContentFromMonitorProcessing"));
         assert!(UNKEPT.iter().all(|(_, v)| *v == 0));
+    }
+
+    #[test]
+    fn only_the_copied_key_itself_is_taken_off_the_clipboard() {
+        use sha2::{Digest, Sha256};
+        let kept = Sha256::digest(b"ABCD-EFGH").to_vec();
+
+        assert!(still_the_key(&kept, Some("ABCD-EFGH")));
+        assert!(!still_the_key(&kept, Some("something copied since")));
+        assert!(!still_the_key(&kept, Some("")));
+        assert!(!still_the_key(&kept, None));
     }
 
     #[test]

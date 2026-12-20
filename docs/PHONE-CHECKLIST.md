@@ -648,7 +648,9 @@ app installed from its `.deb` or `.rpm` and built with its phone helper (`build-
 145. [manual] Show in folder from the backup result, the Restore page and the file picker. Look for:
      the file manager opens at the file.
 146. [manual] Recovery key: copy it. Look for: KDE's Klipper and GNOME's clipboard history do not
-     keep it.
+     keep it, and a minute later pasting gives nothing. Copy it again, then copy other text
+     within the minute: that text is still there after the minute.
+     `only_the_copied_key_itself_is_taken_off_the_clipboard` checks the comparison.
 147. [manual] Look: dark mode follows the desktop; the window is sharp and sized right at 100%,
      150% and 200% scaling, on X11 and on Wayland.
 148. [manual] Unplug the phone halfway through a backup, plug it in and back up again. Look for: the
