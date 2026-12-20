@@ -17,6 +17,7 @@ use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::helper_version;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1116,6 +1117,38 @@ fn a_backup_of_personal_data_alone_leaves_the_files_outside_data_unread() {
     let sums = load_sums(&root).unwrap();
     assert!(sums.keys().any(|k| k.as_str() == "files/DCIM/a.jpg"));
     assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
+fn contacts_vcf_holds_every_saved_contact_and_detail() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact_rows(&[json!({
+        "mimetype": "vnd.android.cursor.item/name",
+        "data1": "Meera Nair"
+    })]);
+    phone.add_contact_rows(&[
+        json!({"mimetype": "vnd.android.cursor.item/name", "data1": "Priya Sharma", "data2": "Priya", "data3": "Sharma"}),
+        json!({"mimetype": "vnd.android.cursor.item/postal-address_v2", "data1": "12 MG Road, Bengaluru", "data4": "12 MG Road", "data7": "Bengaluru", "data9": "560001", "data10": "India"}),
+        json!({"mimetype": "vnd.android.cursor.item/organization", "data1": "Acme Labs", "data4": "Engineer", "data5": "R&D"}),
+        json!({"mimetype": "vnd.android.cursor.item/contact_event", "data1": "1990-05-12", "data2": "3"}),
+        json!({"mimetype": "vnd.android.cursor.item/note", "data1": "Call after 6pm"}),
+    ]);
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    let vcf = text(&s.root, "data/contacts.vcf");
+    assert!(vcf.contains("FN:Meera Nair"), "{vcf}");
+    assert!(vcf.contains("FN:Priya Sharma"), "{vcf}");
+    assert!(vcf.contains("N:Sharma;Priya;;;"), "{vcf}");
+    assert!(
+        vcf.contains("ADR:;;12 MG Road;Bengaluru;;560001;India"),
+        "{vcf}"
+    );
+    assert!(vcf.contains("ORG:Acme Labs;R&D"), "{vcf}");
+    assert!(vcf.contains("TITLE:Engineer"), "{vcf}");
+    assert!(vcf.contains("BDAY:1990-05-12"), "{vcf}");
+    assert!(vcf.contains("NOTE:Call after 6pm"), "{vcf}");
 }
 
 #[test]

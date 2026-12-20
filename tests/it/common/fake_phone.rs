@@ -265,6 +265,11 @@ impl FakePhone {
         self.personal().add_contact(&rows);
     }
 
+    /// Adds a contact from its Android data rows, with any `data1` to `data15` columns.
+    pub fn add_contact_rows(&self, rows: &[Value]) {
+        self.personal().add_contact(rows);
+    }
+
     /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
     /// Android's call type: 1 incoming, 2 outgoing, 3 missed.
     pub fn add_call(&self, number: &str, date: i64, secs: u32, kind: u8) {

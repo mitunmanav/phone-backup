@@ -1673,7 +1673,7 @@ fn write_kind(
         written.push(keep_data(
             rec,
             &dir.at(&BackupRel::fixed("contacts.vcf")),
-            &vcard(text),
+            &vcard(json, text),
         )?);
     }
     Ok(())
