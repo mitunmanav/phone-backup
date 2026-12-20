@@ -152,6 +152,7 @@ impl App {
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
         self.lookout.set_busy(uses_phone(job));
+        self.end_sizes_reading();
         self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
@@ -864,6 +865,36 @@ mod tests {
             egui::Context::default(),
             prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         )
+    }
+
+    #[test]
+    fn a_job_that_starts_ends_the_reading_of_the_phones_sizes() {
+        let mut app = app();
+        let reading = app.sizes_cancel.clone();
+
+        assert!(app.begin(Job::Backup));
+
+        assert!(reading.stopped());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_sizes_are_not_read_while_only_personal_data_is_picked() {
+        let mut app = app();
+        app.phones = Some(vec![Phone::Adb {
+            serial: "S1".into(),
+            model: "Pixel".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            form: Default::default(),
+        }]);
+        app.pick.files = false;
+        app.pick.apps = false;
+
+        app.measure();
+
+        assert!(app.sizes.is_none());
     }
 
     #[test]

@@ -456,12 +456,6 @@ pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Ou
     logged_up_to(c, limit, MAX_QUICK_OUTPUT)
 }
 
-/// `logged_for`, for a command that may print as much as a listing of the whole phone: up to
-/// the same most as a backup's own listing.
-pub(crate) fn logged_listing(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    logged_up_to(c, limit, MAX_OUTPUT)
-}
-
 /// `logged_for`, ended once it prints more than `most` bytes to one output.
 pub(super) fn logged_up_to(
     c: &mut Command,
@@ -1236,38 +1230,6 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut)
         );
         assert!(started.elapsed() < Duration::from_secs(4));
-    }
-
-    /// A command that prints the file at `path`.
-    fn print(path: &std::path::Path) -> Command {
-        if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.arg("/c").arg("type").arg(path);
-            c
-        } else {
-            let mut c = Command::new("cat");
-            c.arg(path);
-            c
-        }
-    }
-
-    #[test]
-    fn a_listing_longer_than_a_quick_answer_is_read_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("listing.txt");
-        // A phone of about 250,000 files prints this much.
-        let line = "1234 1767225600 /sdcard/DCIM/Camera/IMG_20260101_123456.jpg\n";
-        let text = line.repeat(MAX_QUICK_OUTPUT / line.len() + 1);
-        fs::write(&path, &text).unwrap();
-
-        let quick = logged_for(&mut print(&path), Duration::from_secs(60));
-        let listing = logged_listing(&mut print(&path), Duration::from_secs(60)).unwrap();
-
-        assert_eq!(
-            quick.err().map(|e| e.kind()),
-            Some(std::io::ErrorKind::InvalidData)
-        );
-        assert_eq!(listing.stdout.len(), text.len());
     }
 
     #[test]

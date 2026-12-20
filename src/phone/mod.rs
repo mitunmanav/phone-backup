@@ -21,7 +21,7 @@ pub use adb::{
     interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,
     storage_names,
 };
-pub(crate) use adb::{QUICK, logged_for, logged_listing, printed_text};
+pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
 pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};

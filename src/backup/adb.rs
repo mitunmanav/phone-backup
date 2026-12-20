@@ -25,8 +25,8 @@ use crate::job::{JobError, Msg, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
-    Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, logged_listing,
-    printed_text, sh_quote, storage_names,
+    Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, sh_quote,
+    storage_names,
 };
 use crate::store::plain_path;
 use crate::words::size;
@@ -156,36 +156,39 @@ fn storages(ask: &dyn Fn(&str) -> String) -> (Vec<(String, String)>, bool) {
 const NO_CARD_CHECK: &str =
     "Could not check for an SD card, so any SD card was not backed up this time.";
 
-/// The longest one reading for `read_sizes` may take, so a phone that hangs does not keep the
-/// sizes "being read" for ever.
-const MEASURE_MOST: Duration = Duration::from_secs(300);
-
 const NOT_MEASURED: &str =
     "The sizes on the phone could not be read. Unlock the phone and keep it unlocked.";
 
 /// What the phone holds, to show the size of each choice before a backup: every file as
-/// (path inside its storage, size), and the total size of the installed apps. Stop does not cut
-/// it short, as it runs beside the jobs; a reading the phone did not finish is an error, never
-/// a smaller size. A phone with hundreds of thousands of files prints far more than a quick
-/// command may, so its listing may be as long as a backup's own.
-pub fn read_sizes(serial: &str) -> Result<(Vec<(String, u64)>, u64), String> {
-    let ask = |cmd: &str| {
-        logged_listing(adb().args(["-s", serial, "shell", cmd]), MEASURE_MOST)
-            .map(|o| printed_text(o.stdout))
-            .unwrap_or_default()
+/// (path inside its storage, size), and the total size of the installed apps. A reading the
+/// phone did not finish is an error, never a smaller size. It runs under buttons of its own
+/// (see `job::Cancel::enter`): a job that starts presses its Stop, which kills the phone
+/// command running and asks nothing more, so the phone is never read twice at once.
+pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), String> {
+    let ended = || match stopped() {
+        true => Err(JobError::Stopped.into()),
+        false => phone
+            .interrupted()
+            .map_or(Ok(()), |why| Err(String::from(why))),
+    };
+    let ask = |cmd: &str| -> Result<String, String> {
+        ended()?;
+        let out = phone.shell(cmd).unwrap_or_default();
+        ended().map(|()| out)
     };
     let mut files = Vec::new();
-    let (found, checked) = storages(&ask);
+    let storages_said = ask(STORAGES)?;
+    let (found, checked) = storages(&|_| storages_said.clone());
     if !checked {
         return Err(NOT_MEASURED.into());
     }
     for (remote_root, _) in found {
         files.extend(measured(
-            &ask(&listing_command(&remote_root)),
+            &ask(&listing_command(&remote_root))?,
             &remote_root,
         )?);
     }
-    let apps = parse_apps(&ask(APPS)).ok_or(NOT_MEASURED)?;
+    let apps = parse_apps(&ask(APPS)?).ok_or(NOT_MEASURED)?;
     Ok((files, apps_size(&apps.0)))
 }
 
@@ -2633,7 +2636,7 @@ mod tests {
             assert!(!sums.contains(&format!("  {REPORT}\n")), "{sums}");
 
             // Sizes before a backup see the same files, without the junk.
-            let (sizes, apps) = read_sizes(&serial).unwrap();
+            let (sizes, apps) = read_sizes(&AdbDevice::new(serial.as_str())).unwrap();
             assert_eq!(apps > 0, has_apps);
             assert!(sizes.contains(&("E2E/Camera/big.bin".into(), 20 << 20)));
             assert!(!sizes.iter().any(|(p, _)| p.starts_with("E2E/.cache/")));

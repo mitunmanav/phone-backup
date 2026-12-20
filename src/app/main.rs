@@ -382,6 +382,8 @@ struct App {
     size_gen: u64,
     /// No reading of the phone's sizes before this time: the last one was cut short or failed.
     measure_after: Option<Instant>,
+    /// The buttons of the reading of the phone's sizes: any job that starts presses its Stop.
+    sizes_cancel: job::Cancel,
     /// Why the phone with this serial could not tell its sizes, until a reading works.
     sizes_err: Option<(String, String)>,
     /// The number of the newest Wi-Fi request; older answers are dropped.
@@ -797,6 +799,7 @@ impl App {
             size_cache: HashMap::new(),
             size_gen: 0,
             measure_after: None,
+            sizes_cancel: job::Cancel::new(),
             sizes_err: None,
             wifi_req: 0,
             diag_working: false,

@@ -6,8 +6,8 @@ use crate::common::{
 };
 use phone_backup::backup::{
     CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
-    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, sha256, update_sums, verify,
-    write_sums,
+    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256, update_sums,
+    verify, write_sums,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -678,6 +678,35 @@ fn checking_contents_counts_the_files_hashed_on_the_phone_and_here() {
     assert_eq!(on_phone.last(), Some(&(3, 3)), "{on_phone:?}");
     assert!(here.iter().all(|(_, total, _)| *total == 3), "{here:?}");
     assert_eq!(here.last().map(|(done, ..)| *done), Some(3), "{here:?}");
+}
+
+#[test]
+fn the_sizes_on_the_phone_come_from_its_listing() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/notes.txt", "notes!");
+
+    let (files, _) = read_sizes(&phone).unwrap();
+
+    assert!(files.contains(&("DCIM/a.jpg".to_string(), 5)), "{files:?}");
+    assert!(files.contains(&("notes.txt".to_string(), 6)), "{files:?}");
+}
+
+/// A job that starts presses Stop on the reading of the sizes: it ends at once and asks the
+/// phone nothing more, so it never reads the phone beside the job.
+#[test]
+fn a_size_reading_ended_for_a_job_lists_nothing_more() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let cancel = Cancel::new();
+    let _reading = cancel.enter();
+    cancel.stop();
+
+    let read = read_sizes(&phone);
+
+    assert_eq!(read.unwrap_err(), JobError::Stopped.to_string());
+    let lines = phone.shell_lines();
+    assert!(!lines.iter().any(|l| l.contains("find ")), "{lines:?}");
 }
 
 #[test]

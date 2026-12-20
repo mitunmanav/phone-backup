@@ -949,15 +949,20 @@ impl App {
         };
         if self.fixture != Fixture::Real
             || self.running()
+            || !self.pick.files && !self.pick.apps
             || self.sizes.as_ref().is_some_and(|(s, _)| *s == serial)
             || self.measure_after.is_some_and(|t| Instant::now() < t)
         {
             return;
         }
         self.sizes = Some((serial.clone(), None));
-        let (started, asked) = (self.job_id, serial.clone());
+        self.sizes_cancel = job::Cancel::new();
+        let (started, asked, cancel) = (self.job_id, serial.clone(), self.sizes_cancel.clone());
         self.later(
-            move || backup::read_sizes(&asked),
+            move || {
+                let _reading = cancel.enter();
+                backup::read_sizes(&phone::AdbDevice::new(asked))
+            },
             move |app, r| {
                 let undisturbed = started == app.job_id && !app.running();
                 match sizes_reading(undisturbed, r.and_then(|r| r)) {
@@ -981,6 +986,12 @@ impl App {
                 }
             },
         );
+    }
+
+    /// Ends a reading of the phone's sizes under way, as a job starts: its phone command is
+    /// killed, so the job is the only one reading the phone. The sizes are read again after.
+    pub(crate) fn end_sizes_reading(&self) {
+        self.sizes_cancel.stop();
     }
 
     /// Why the sizes of the one USB-debugging phone could not be read, while none are known.
