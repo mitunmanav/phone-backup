@@ -37,6 +37,8 @@
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+/* While a theme change lands, no element fades on its own: the page changes once (theme.js). */
+html.switching *, html.switching *::before, html.switching *::after { transition: none !important; }
 a, button { touch-action: manipulation; }
 body {
   margin: 0; background: var(--bg); color: var(--ink);
@@ -475,12 +477,10 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
   header { view-transition-name: site-header; }
   ::view-transition-old(root) { animation: 120ms steps(2) both show reverse; }
   ::view-transition-new(root) { animation: 240ms steps(3) both rise; }
-  /* Changing the theme: the new colors wipe across in eight pixel steps (theme.js). */
+  /* Changing the theme: one wipe over the whole page, header included, so nothing changes twice (theme.js). */
+  .wipe header { view-transition-name: none; }
   .wipe::view-transition-old(root) { animation: none; }
-  .wipe::view-transition-new(root) { animation: wipe 400ms steps(8) both; }
-  .wipe::view-transition-group(site-header) { animation: none; }
-  .wipe::view-transition-old(site-header) { animation: none; opacity: 0; }
-  .wipe::view-transition-new(site-header) { animation: wipe 400ms steps(8) both; }
+  .wipe::view-transition-new(root) { animation: wipe 300ms var(--ease-out) both; }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 @keyframes reveal { from { clip-path: inset(0 0 100% 0); transform: translateY(16px); } }
