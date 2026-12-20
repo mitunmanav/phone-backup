@@ -10,7 +10,7 @@ use crate::backup::checksums::{
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{
-    CHECKING_HERE, Disk, backup_sum, checked_here, system_time, times_differ,
+    CHECKING_HERE, Disk, backup_sum, checked_here, kept_bytes, system_time, times_differ,
 };
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
@@ -753,7 +753,7 @@ async fn walk(
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = f.had.filter(|_| disk.fat).map(|(len, _)| len);
+                let kept_copy = kept_bytes(f.had, disk.fat);
                 let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
                 if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);

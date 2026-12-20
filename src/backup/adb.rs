@@ -8,8 +8,8 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
-    CHECKING_HERE, COUNT_EVERY, DATA, Disk, backup_sum, checked_here, contents_differ, phone_sums,
-    remove_stale_pulling,
+    CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, backup_sum, checked_here, contents_differ,
+    kept_bytes, phone_sums, remove_stale_pulling,
 };
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
@@ -207,6 +207,17 @@ fn apps_size(apks: &[Apk]) -> u64 {
 /// The size of the files `jobs` copy.
 fn jobs_size(jobs: &[Job]) -> u64 {
     jobs.iter().map(|j| j.size).sum::<Bytes>().0
+}
+
+/// The room the copies of `jobs` take on the backup drive: each file's size, plus the old copy
+/// history keeps of each one it replaces on a drive without hard links (FAT, exFAT), where that
+/// copy is made by copying the whole file.
+fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) -> u64 {
+    let kept: u64 = jobs
+        .iter()
+        .filter_map(|j| kept_bytes(stamp(&j.local), fat))
+        .sum();
+    jobs_size(jobs).saturating_add(kept)
 }
 
 /// The files of one storage's listing, as (path inside it, size). A listing the phone did not
@@ -585,7 +596,7 @@ pub fn adb_backup_run(
         HashSet::new()
     };
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
-    let needed = jobs_size(&jobs);
+    let needed = room_needed(&jobs, |p| disk.stamp(p), disk.fat);
     // The drive the backup folder is on, which may be another one than `dest`'s when the
     // folder is a link to it.
     if let Some(free) = free_on(&root)
@@ -1683,6 +1694,22 @@ mod tests {
         for j in [&sealed, &plain] {
             assert_eq!(copied.ready[&j.local], sha256(&j.local).unwrap());
         }
+    }
+
+    /// A drive without hard links keeps a full copy of each file a copy replaces, so the
+    /// space check counts that copy too; a drive with them counts only the new copies.
+    #[test]
+    fn a_fat_drive_counts_the_copies_history_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jobs = vec![
+            job(root, "/sdcard/a.jpg", "files/a.jpg", 100),
+            job(root, "/sdcard/b.jpg", "files/b.jpg", 50),
+        ];
+        let stamp = |p: &Path| p.ends_with("a.jpg").then_some((30, 0));
+
+        assert_eq!(room_needed(&jobs, stamp, false), 150);
+        assert_eq!(room_needed(&jobs, stamp, true), 180);
     }
 
     #[test]

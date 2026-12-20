@@ -74,6 +74,13 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
 
+/// The bytes history keeps of an existing copy that a new one replaces: on a drive without
+/// hard links (FAT, exFAT) the whole old copy, since it is kept by copying it; elsewhere a hard
+/// link costs no room.
+pub(crate) fn kept_bytes(stamp: Option<Stamp>, fat: bool) -> Option<u64> {
+    stamp.filter(|_| fat).map(|(len, _)| len)
+}
+
 /// Every file in a backup folder with its size and time, from one walk of its folders. On
 /// Windows a folder listing already holds both, so this is many times faster than asking for
 /// each file. Older versions (`history`) and unfinished copies and staging folders are left
