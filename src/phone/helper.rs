@@ -38,6 +38,11 @@ const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
 
 const PACKAGE: &str = "org.phonebackup.companion";
 
+/// True for the helper app's package, which is never saved as one of the phone's apps.
+pub(crate) fn is_helper(package: &str) -> bool {
+    package == PACKAGE
+}
+
 /// The port the helper listens on, on the phone.
 const PORT: u16 = 47621;
 

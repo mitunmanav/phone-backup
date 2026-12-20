@@ -105,9 +105,13 @@ fn parse_apps(out: &str) -> Option<(Vec<Apk>, BTreeSet<String>)> {
         }
         ended |= line.starts_with(END);
         if let Some(pkg) = line.strip_prefix(APP_FAILED) {
-            failed.insert(pkg.trim().to_string());
+            // The helper this app puts on the phone is not one of the user's apps.
+            if !helper::is_helper(pkg.trim()) {
+                failed.insert(pkg.trim().to_string());
+            }
         } else if let Some((size, mtime, rest)) = parse_stat(line)
             && let Some((pkg, path)) = rest.trim().split_once(' ')
+            && !helper::is_helper(pkg)
         {
             apks.push((size, mtime, pkg.to_string(), path.to_string()));
         }
@@ -1916,6 +1920,18 @@ mod tests {
             parse_apps("__pb_end=0\n"),
             Some((Vec::new(), BTreeSet::new()))
         );
+    }
+
+    #[test]
+    fn the_helper_app_is_never_saved_as_one_of_the_phones_apps() {
+        let out = "100 1700000000 org.phonebackup.companion /data/app/helper/base.apk\n\
+                   5 1700000000 com.x /data/app/x/base.apk\n\
+                   __pb_app_failed org.phonebackup.companion\n__pb_end=0\n";
+        let (apps, failed) = parse_apps(out).unwrap();
+
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].2, "com.x");
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     #[test]
