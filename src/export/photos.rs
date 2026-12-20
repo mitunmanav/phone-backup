@@ -117,13 +117,16 @@ pub(crate) fn sort_photos(
         let mut tries: u8 = 0;
         let copied = loop {
             tries = tries.saturating_add(1);
-            let one = target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)).and_then(
-                |(target, there)| match there {
-                    true => Ok(()),
-                    false => fs::create_dir_all(&dir)
-                        .and_then(|()| copy_out(&inside, path, &target, time, want)),
-                },
-            );
+            let one = match crate::disk::no_link_below(root, &dir) {
+                true => target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)).and_then(
+                    |(target, there)| match there {
+                        true => Ok(()),
+                        false => fs::create_dir_all(&dir)
+                            .and_then(|()| copy_out(&inside, path, &target, time, want)),
+                    },
+                ),
+                false => Err(io::Error::other(crate::disk::LINK_IN_THE_WAY)),
+            };
             match one {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 3 => {}
                 done_one => break done_one,
