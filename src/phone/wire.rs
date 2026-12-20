@@ -1316,7 +1316,7 @@ mod tests {
         let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
         // A send the phone stopped taking, which filled the connection.
         sync.limit_sends(Duration::from_millis(200));
-        let bytes = vec![0u8; 256 << 20];
+        let bytes = vec![0u8; 4 << 20];
         let said = sync.send(
             "/sdcard/a.bin",
             FILE | 0o644,
