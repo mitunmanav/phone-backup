@@ -140,6 +140,25 @@ pub fn fuzz_apps(out: &str) {
     let _ = parse_apps(out);
 }
 
+/// The command that lists the phone's Android users. A work profile, Secure Folder or a
+/// dual-app copy is another user, whose apps and files are not the main user's.
+const USERS: &str = "pm list users";
+
+/// The note of a backup on a phone with another user, such as a work profile or a dual-app copy.
+const OTHER_USERS_NOTE: &str = "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up.";
+
+/// True when `pm list users` printed a user other than the main user 0. Anything unexpected,
+/// including a failed command, counts as no other user, so the check never fails a backup.
+fn has_other_users(out: &str) -> bool {
+    out.lines().any(|line| {
+        line.trim()
+            .strip_prefix("UserInfo{")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(id, _)| id.parse::<u32>().ok())
+            .is_some_and(|id| id != 0)
+    })
+}
+
 /// The phone's shared storage and any SD cards: (folder on the phone, folder in the backup),
 /// and false when the phone did not say which SD cards it has. `ask` runs a command on the
 /// phone.
@@ -644,6 +663,11 @@ pub fn adb_backup_run(
     }
     if !phone.connected() {
         return Err(JobError::Disconnected.into());
+    }
+    // Another Android user, such as a work profile or a dual-app copy, is not read: say so.
+    // A failed check is ignored, never an error.
+    if (pick.files || pick.apps) && has_other_users(&phone.shell(USERS).unwrap_or_default()) {
+        notes.push(OTHER_USERS_NOTE.into());
     }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
     save_renamed(&root, &names.renamed()).map_err(|e| cannot(RENAMED, e))?;
@@ -2121,6 +2145,17 @@ mod tests {
         let ended = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         // `read` at the end of its input gives up at once.
         assert!(!ended.success());
+    }
+
+    #[test]
+    fn other_users_are_read_from_the_pm_list_users_output() {
+        assert!(!has_other_users("Users:\n\tUserInfo{0:Owner:13} running\n"));
+        assert!(has_other_users(
+            "Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{10:Work profile:30} running\n"
+        ));
+        assert!(has_other_users("\tUserInfo{11:Secure Folder:100}\r\n"));
+        assert!(!has_other_users("Unknown command: users\n"));
+        assert!(!has_other_users(""));
     }
 
     #[test]

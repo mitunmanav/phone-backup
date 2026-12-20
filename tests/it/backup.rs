@@ -1055,6 +1055,22 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
     assert!(s.notes.is_empty(), "{:?}", s.notes);
 }
 
+#[test]
+fn a_backup_says_when_the_phone_has_a_work_profile() {
+    let phone = phone_with_photos();
+    phone.add_work_profile();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(
+        s.notes.iter().any(|n| n
+            == "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up."),
+        "{:?}",
+        s.notes
+    );
+}
+
 #[cfg(unix)]
 #[cfg_attr(
     as_root,

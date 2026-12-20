@@ -52,6 +52,8 @@ struct State {
     apps: BTreeSet<String>,
     /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
     work_apps: BTreeSet<String>,
+    /// Other Android users beside the main user 0, such as a work profile: id and name.
+    extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
     pulls: usize,
@@ -573,6 +575,11 @@ impl FakePhone {
     /// Installs an app in the phone's work profile only.
     pub fn add_work_app(&self, package: &str) {
         self.state().work_apps.insert(package.into());
+    }
+
+    /// Gives the phone a work profile as Android user 10, as a managed profile is.
+    pub fn add_work_profile(&self) {
+        self.state().extra_users.push((10, "Work profile".into()));
     }
 
     pub fn remove(&self, path: &str) {
@@ -1494,6 +1501,13 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         return out + "__pb_end=0\n";
     }
     match (arg(0), arg(1)) {
+        ("pm", "list") if arg(2) == "users" => {
+            let mut out = "Users:\n\tUserInfo{0:Owner:13} running\n".to_string();
+            for (id, name) in &s.extra_users {
+                out += &format!("\tUserInfo{{{id}:{name}:30}} running\n");
+            }
+            out
+        }
         ("pm", "list") => {
             let mut out = "package:android\n".to_string();
             for pkg in &s.apps {
