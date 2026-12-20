@@ -11,6 +11,7 @@
   --outline: #141414; --sky: #DFE8EF; --ground: #CFC6B8; --cloud: #FFFFFF;
   --jacket: #2F3440; --pants: #4A4D55; --skin: #E8B996;
   --pixel: "Pixelify Sans", "Segoe UI", system-ui, sans-serif;
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   /* A 4 px pixel frame with stepped corners. */
   --frame: 0 -4px 0 0 var(--outline), 0 4px 0 0 var(--outline), -4px 0 0 0 var(--outline), 4px 0 0 0 var(--outline);
@@ -39,7 +40,7 @@ html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent;
 a, button { touch-action: manipulation; }
 body {
   margin: 0; background: var(--bg); color: var(--ink);
-  font: 17px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font: 17px/1.6 var(--sans);
 }
 a { color: var(--accent); text-underline-offset: 3px; }
 :focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
@@ -80,14 +81,11 @@ nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
 /* Keeps all four pages on one row at 320 px. */
 @media (max-width: 420px) { nav { gap: 0 12px; } .nav-link { padding: 0 2px; } .nav-link svg { display: none; } }
 
-h1 {
-  /* At 500 the pixel C keeps a clear gap; bolder, it reads as O. */
-  font: 500 clamp(2.3rem, 6.5vw, 4.2rem)/1.05 var(--pixel);
-  margin: 0 0 20px; text-wrap: balance;
-}
-h2 { font: 500 clamp(1.6rem, 3.5vw, 2.1rem)/1.2 var(--pixel); margin: 0 0 12px; }
+/* Headings use the body font: the pixel font stays for the brand and the small labels, and is hard to read at heading sizes on a phone. */
+h1 { font: 700 clamp(2.3rem, 6.5vw, 4.2rem)/1.08 var(--sans); letter-spacing: -0.02em; margin: 0 0 20px; text-wrap: balance; }
+h2 { font: 700 clamp(1.6rem, 3.5vw, 2.1rem)/1.2 var(--sans); letter-spacing: -0.01em; margin: 0 0 12px; }
 /* A section title's icon sits on the title's first line. */
-h2 > [data-px] { width: 32px; height: 32px; vertical-align: -4px; margin-right: 12px; }
+h2 > [data-px] { width: 32px; height: 32px; vertical-align: -6px; margin-right: 12px; }
 /* Marks a part that is still in beta, as the app's own "Beta" tag does. */
 .beta { display: inline-block; margin-left: 8px; padding: 0 6px; border: 2px solid var(--accent); color: var(--accent); font: 500 .8rem/1.5 var(--pixel); vertical-align: middle; }
 h3 { font-size: 1.1rem; margin: 0 0 6px; }
@@ -133,9 +131,11 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 @keyframes blink { 50% { visibility: hidden; } }
 
 /* Home: the headline, then the courier's world: the phone, the cable on the ground and the PC with a shelf per kind of file. */
-.intro { padding-block: 56px 40px; }
-@media (min-width: 900px) { .intro { padding-block: 88px 56px; } }
-.intro h1 { max-width: 12em; }
+.intro { padding-block: 40px 32px; }
+@media (min-width: 900px) { .intro { padding-block: 40px 24px; } }
+/* The headline may use the whole width, so the first screen is not half empty on a wide monitor. */
+.intro h1 { max-width: 16em; }
+.intro .lead { max-width: 34em; }
 .world {
   position: relative; height: 200px; background: var(--sky); overflow: hidden; container-type: inline-size;
   border-bottom: 20px solid var(--ground); box-shadow: inset 0 -4px 0 var(--outline);
@@ -168,7 +168,8 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .world .pause { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; padding: 10px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; box-shadow: var(--frame); }
 .world .pause[aria-pressed="true"] { color: var(--accent); box-shadow: 0 -4px 0 0 var(--accent), 0 4px 0 0 var(--accent), -4px 0 0 0 var(--accent), 4px 0 0 0 var(--accent); }
 .world .pause [data-px] { width: 24px; height: 24px; color: inherit; }
-.world.paused .walker, .world.paused .walker *, .world.paused .cloud, .world.away .walker, .world.away .walker *, .world.away .cloud { animation-play-state: paused; }
+/* Off screen, or in a hidden tab, nothing keeps moving: the walker, his legs and the clouds pause. */
+.world.paused .walker, .world.paused .walker *, .away .walker, .away .walker *, .away .cloud, .tab-hidden .cloud, .tab-hidden .walker, .tab-hidden .walker * { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .world .pause { display: none; } }
 @keyframes route { 0%, 100% { transform: translateX(var(--run)); } 50% { transform: translateX(0); } }
 @keyframes turn { 0% { transform: scaleX(-1); } 50% { transform: none; } }
@@ -274,11 +275,18 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 /* The real app mid-backup; the picture follows the visitor's light or dark setting. */
 .shot { margin: 24px 4px 0; }
 .shot img { display: block; width: 100%; height: auto; box-shadow: var(--frame); }
+/* On a phone the picture would shrink to an unreadable strip: it keeps a readable width and the frame scrolls instead. */
+@media (max-width: 640px) {
+  .shot { overflow-x: auto; }
+  .shot picture { display: block; width: max-content; }
+  .shot img { width: 720px; max-width: none; }
+}
 
 /* Guide, FAQ and download: the page opens in the courier's world, the name in the sky and his scene for that page on the ground. */
 .page-world { position: relative; overflow: hidden; background: var(--sky); border-bottom: 20px solid var(--ground); box-shadow: inset 0 -4px 0 var(--outline); }
 .page-world .cloud { position: absolute; width: 64px; height: 24px; }
-.page-head { position: relative; display: grid; gap: 8px; align-items: end; padding-top: 48px; }
+.page-head { position: relative; display: grid; gap: 8px; align-items: end; padding-top: 32px; }
+@media (max-width: 640px) { .page-head { padding-top: 24px; } }
 @media (min-width: 900px) { .page-head { grid-template-columns: 1fr auto; gap: 48px; padding-top: 80px; } .page-head > div:first-child { padding-bottom: 48px; } }
 .page-head .lead { margin-bottom: 0; }
 .scene { display: flex; align-items: flex-end; justify-content: center; gap: 20px; min-width: 240px; height: 112px; padding-bottom: 4px; }
@@ -286,6 +294,8 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .scene .flag { width: 48px; height: 48px; }
 .scene .ask { width: 40px; height: 40px; align-self: flex-start; margin: 12px 0 0 -16px; }
 .scene .pc { width: 72px; height: 66px; }
+/* On a phone the scene takes less sky, so the page's first words come sooner. */
+@media (max-width: 640px) { .scene { height: 88px; } }
 /* Once on load the courier walks in side on, then turns to face you: on the guide he waves, on the FAQ a question pops up. */
 @media (prefers-reduced-motion: no-preference) {
   .scene { overflow: hidden; }
@@ -375,6 +385,7 @@ pre[data-title]::before {
 @media (max-width: 420px) { .release { padding: 32px 16px 20px; } }
 .release .note[role="status"]:empty { display: none; }
 section.after { margin-top: 72px; }
+@media (max-width: 640px) { section.after { margin-top: 40px; } }
 .after + .after { margin-top: 0; }
 
 /* Download: the two ways to get the app, side by side once the Store one shows. */
@@ -425,7 +436,7 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 
 @media (prefers-reduced-motion: reduce) {
   .theme:active, .btn:active { transform: none; }
-  .tree li > span { animation-name: fade; }
+  .tree li > span { animation: none; }
 }
 @keyframes fade { from { opacity: 0; } }
 
@@ -507,4 +518,4 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 .tree .row-12 { --i: 12; }
 
 /* The pixel font's web copy has no "fi" ligature glyph. Last, because each font shorthand above resets this. */
-h1, h2, .brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }
+.brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }
