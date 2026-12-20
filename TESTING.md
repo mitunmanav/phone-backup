@@ -137,7 +137,7 @@ inputs are made changes.
 
 ## Fuzzing
 
-Sixteen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
+Seventeen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
 phone answers or what a backup holds. None may crash or hang, whatever comes in. CI builds them
 all on every push; the "Fuzz" workflow builds them once, then runs each for ten minutes every
 Monday, and by hand for as long as asked. They need Linux and nightly Rust to run;
