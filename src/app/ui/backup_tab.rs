@@ -68,7 +68,12 @@ const INSTALL_CARD: (&str, &str) = (
 const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
 const HELPER_NOTE: &str =
-    "For contacts and messages, a helper app goes on the phone and is removed after";
+    "To save personal data, a helper app goes on the phone and is removed after.";
+
+/// The bottom bar with nothing picked, and with nothing to copy.
+const NOTHING_PICKED: &str = "Tick at least one tile above.";
+const NOTHING_TO_COPY: &str =
+    "The folders picked hold no files of the types picked. Choose other folders or tiles.";
 
 /// The window that picks folders, single files, a size limit and checking, and its button.
 const CHOOSE_TITLE: &str = "Choose folders and files";
@@ -110,6 +115,47 @@ fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
                 }
             )
         })
+}
+
+/// The line under the tiles: which folders the photos and files come from, and the size limit,
+/// in plain words. The types are on the tiles themselves. Empty with no files picked.
+fn folders_line(pick: &Pick) -> String {
+    match pick.only.len() {
+        0 => {}
+        1 => return "Only 1 picked file.".into(),
+        n => return format!("Only {n} picked files."),
+    }
+    if !pick.files || !pick.kinds.contains(&true) {
+        return String::new();
+    }
+    let folders = if pick.folders.is_empty() {
+        "All folders".to_string()
+    } else {
+        let mut names: Vec<String> = pick
+            .folders
+            .iter()
+            .filter(|f| !f.is_empty())
+            .cloned()
+            .collect();
+        if pick.folders.contains("") {
+            names.push("files not in any folder".into());
+        }
+        format!("Only {}", words::and_list(&names))
+    };
+    match pick.max_size {
+        Some(most) => format!("{folders}, skipping files over {}", size(most)),
+        None => folders,
+    }
+}
+
+/// What a backup takes, for the bottom bar: the size of its files and apps when known (`bytes`),
+/// then the kinds of personal data picked, `kinds`. None when there is nothing to say.
+fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
+    let parts: Vec<String> = bytes.into_iter().chain(kinds.iter().cloned()).collect();
+    let said = words::and_list(&parts);
+    let mut letters = said.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
 }
 
 /// Ticks or unticks the folder `name`. Unticking the last one leaves files out of the backup
@@ -692,6 +738,11 @@ impl App {
         } else {
             None
         };
+        let file_count = if adb.len() == 1 {
+            self.measured().map(|(_, t)| t.count)
+        } else {
+            None
+        };
         let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
         let lock_warning = self.lock_warning(ready, mtp_only, busy);
 
@@ -720,7 +771,7 @@ impl App {
             + f32::from(u8::from(lock_warning.is_some()));
         let limits_row = 24.0
             * f32::from(
-                u8::from(!self.pick.limits().is_empty()) + u8::from(self.pick.check_contents),
+                u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
             );
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
@@ -761,9 +812,9 @@ impl App {
                 });
             });
             self.tiles(ui, t, rest - hero, phase, mtp_only, measured);
-            let limits = self.pick.limits();
-            if !limits.is_empty() {
-                ui.add(egui::Label::new(txt(&limits, 12.0, 400.0, t.muted)).wrap());
+            let line = folders_line(&self.pick);
+            if !line.is_empty() {
+                ui.add(egui::Label::new(txt(&line, 12.0, 400.0, t.muted)).wrap());
             }
             if self.pick.check_contents {
                 ui.label(txt(CHECKING_EVERY_FILE, 12.0, 400.0, t.muted));
@@ -845,23 +896,35 @@ impl App {
             (_, Some(name)) => name,
             _ => String::new(),
         };
+        let personal_on = !mtp_only && self.pick.saves_personal();
+        // Picked, but the folders and types picked hold no file and nothing else is picked.
+        let nothing_to_copy = files_on && file_count == Some(0) && !apps_on && !personal_on;
         // Words only, never a block: a repeat backup copies just what changed, and the backup
-        // itself checks the exact room it needs.
-        let needs = measured.map(|(apps, _, total)| {
+        // itself checks the exact room it needs. Nothing is said of no bytes at all.
+        let bytes = measured.and_then(|(apps, _, total)| {
             let bytes = if files_on { total } else { 0 } + if apps_on { apps } else { 0 };
-            match self.free.as_ref().and_then(|f| f.1) {
+            (bytes > 0).then(|| match self.free.as_ref().and_then(|f| f.1) {
                 Some(free) if bytes > free => {
-                    format!("Needs up to {}, only {} free", size(bytes), size(free))
+                    format!("needs up to {}, only {} free", size(bytes), size(free))
                 }
-                _ => format!("About {}", size(bytes)),
-            }
+                _ => format!("about {}", size(bytes)),
+            })
         });
-        // Said before the phone shows its install screen, so the user expects it.
-        let needs = match (needs, !mtp_only && self.pick.saves_personal()) {
-            (needs, false) => needs,
-            (None, true) => Some(HELPER_NOTE.into()),
-            (Some(n), true) => Some(format!("{n}. {HELPER_NOTE}")),
+        let kinds: Vec<String> = if personal_on {
+            PERSONAL_TILES
+                .iter()
+                .zip(&TILES[FIRST_PERSONAL..])
+                .filter(|(p, _)| self.pick.personal[**p])
+                .map(|(_, tile)| tile.1.to_lowercase())
+                .collect()
+        } else {
+            Vec::new()
         };
+        // The helper is said before the phone shows its install screen, so the user expects it.
+        let needs = what_goes(bytes, &kinds).map(|what| match personal_on {
+            true => format!("{what}. {HELPER_NOTE}"),
+            false => what,
+        });
         // A phone that failed has no report: its reason is on screen.
         let report_saved = self.phones_failed.is_empty()
             && matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
@@ -881,7 +944,8 @@ impl App {
             ),
             Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
             Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
-            Phase::Idle if !picked => ("Pick something to back up".into(), String::new()),
+            Phase::Idle if !picked => ("Pick something to back up".into(), NOTHING_PICKED.into()),
+            Phase::Idle if nothing_to_copy => ("Nothing to back up".into(), NOTHING_TO_COPY.into()),
             Phase::Idle if adb.len() > 1 => (
                 format!("Ready to back up {name}"),
                 needs.unwrap_or_default(),
@@ -910,7 +974,11 @@ impl App {
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
             enabled: open.is_some()
-                || ready && picked && !two_mtp && !(mtp_only && self.mtp_reading),
+                || ready
+                    && picked
+                    && !nothing_to_copy
+                    && !two_mtp
+                    && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -1233,11 +1301,6 @@ impl App {
             }
             // Greyed out while single files are picked: they decide alone.
             ui.add_enabled_ui(pick.only.is_empty(), |ui| {
-                heading(ui, "Types");
-                for (k, name) in KINDS.iter().enumerate() {
-                    let bytes = tally.as_ref().map(|t| t.1[k]);
-                    row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
-                }
                 heading(ui, "Folders");
                 match &known {
                     Some(sizes) => {
@@ -1620,6 +1683,83 @@ mod tests {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
             _ => {}
         }
+    }
+
+    /// The bottom bar of the Backup page for the phone of the test data, with `set` changing
+    /// what is picked, and the text of the page.
+    fn bar(set: impl FnOnce(&mut Pick)) -> (Cmd, String) {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        set(&mut app.pick);
+        let mut cmd = None;
+        let text = drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        (cmd.expect("the page was drawn"), text)
+    }
+
+    #[test]
+    fn the_bottom_bar_names_the_personal_data_picked_alone() {
+        let (cmd, _) = bar(|p| {
+            (p.files, p.apps) = (false, false);
+            p.personal = [true, false, true, false];
+        });
+
+        assert!(
+            cmd.note.starts_with("Contacts and calendar."),
+            "{}",
+            cmd.note
+        );
+        assert!(cmd.enabled);
+    }
+
+    #[test]
+    fn the_bottom_bar_names_the_size_and_the_personal_data() {
+        let (cmd, _) = bar(|p| {
+            p.apps = false;
+            p.personal = [true, false, false, false];
+        });
+
+        assert!(cmd.note.starts_with("About "), "{}", cmd.note);
+        assert!(cmd.note.contains(" and contacts."), "{}", cmd.note);
+    }
+
+    #[test]
+    fn with_nothing_picked_back_up_now_is_off_and_says_why() {
+        let (cmd, _) = bar(|p| (p.files, p.apps, p.data) = (false, false, false));
+
+        assert!(!cmd.enabled);
+        assert_eq!(cmd.title, "Pick something to back up");
+        assert_eq!(cmd.note, NOTHING_PICKED);
+    }
+
+    #[test]
+    fn with_nothing_to_copy_back_up_now_is_off_and_says_why() {
+        let (cmd, _) = bar(|p| {
+            (p.apps, p.data) = (false, false);
+            p.folders = ["No such folder".to_string()].into();
+        });
+
+        assert!(!cmd.enabled);
+        assert_eq!(cmd.note, NOTHING_TO_COPY);
+    }
+
+    #[test]
+    fn the_line_under_the_tiles_names_the_folders_plainly() {
+        let (_, all) = bar(|_| {});
+        let (_, some) = bar(|p| p.folders = ["DCIM".to_string(), "Download".to_string()].into());
+
+        assert!(all.contains("All folders"), "{all}");
+        assert!(some.contains("Only DCIM and Download"), "{some}");
+        assert!(!some.contains("No files."), "{some}");
+    }
+
+    #[test]
+    fn types_are_picked_on_the_tiles_alone() {
+        let text = choose_text("pixel choose");
+
+        assert!(!text.contains("Types"), "{text}");
+        assert!(!text.contains("Photos"), "{text}");
     }
 
     #[test]
