@@ -128,6 +128,28 @@ and leaves the app usable.
     (each marked auto or manual), a run recorded in `docs/checklist-runs/`, and release notes
     in plain words.
 
+## Step 1 numbers
+
+`cargo test --release --lib -- --ignored --nocapture backup::adb::tests::speed::` (`ready`),
+three runs on the owner's Windows PC (NVMe drive, files just written so partly cached), middle
+number of each part, on a made-up backup of 100,000 files and 50 past runs:
+
+| Part | Time |
+|---|---|
+| Walk of the backup folder (`Disk::read_and_clean`) | 0.18 s |
+| Checksum file read (`load_sum_file`) | 0.10 s |
+| Run records read at the start (`Recorder::start`, which reads the checksum file again too) | 0.12 s |
+| Run records read at the end to note what is gone (`gone_from`, `Recorder::gone`) | 0.07 s |
+| Checksum file saved at the end (`write_sums`) | 0.15 s |
+| Removing the 10 oldest versions (`prune`) | 0.34 s |
+
+Together under one second. On a slow or spinning drive, or with Defender reading each file for
+the first time, these could take ten times longer, still far short of the minutes the tester
+waited. So the waits are on the phone's side: the connect-time listing, each of whose commands
+may run five minutes (`MEASURE_MOST`) and which read the phone beside the backup (step 3), the
+backup's own listing (step 4) and saving personal data (step 5). No slow part outside steps 2
+to 4 showed. Checklist step 119 times connect-to-copy on a real phone.
+
 ## Not in this group
 
 - Reusing the connect-time listing for the backup (see Design).

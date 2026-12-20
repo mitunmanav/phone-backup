@@ -2338,6 +2338,91 @@ mod tests {
         assert_eq!(complete(&format!("{rows}\r\n__pb_end=0\r\n")), Some(rows));
     }
 
+    mod speed {
+        use super::*;
+        use crate::library::{HISTORY, prune};
+        use std::time::Instant;
+
+        /// The path inside a backup of made-up file `i`.
+        fn file(i: usize) -> String {
+            format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000)
+        }
+
+        /// What a backup reads and writes on this computer around the copy, on a made-up backup
+        /// of 100,000 files and 50 past runs: the walk of its folder, its checksum file, the
+        /// records of its runs (read when the run starts and when it notes what is gone), the
+        /// checksum file saved at the end and the removal of its 10 oldest versions.
+        #[test]
+        #[ignore = "timing run"]
+        fn getting_ready_on_a_backup_of_100_000_files_and_50_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut sums = BTreeMap::new();
+            for i in 0..100_000 {
+                let path = at(root, &file(i));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"x").unwrap();
+                sums.insert(BackupRel::new(&file(i)).unwrap(), format!("{i:064x}"));
+            }
+            write_sums(root, &sums).unwrap();
+            // The first run added 60,000 files, each later one 800 and kept 100 older copies.
+            for n in 1..=50usize {
+                let name = format!("2026-01-{:02}_{:06}", n % 28 + 1, n);
+                let rec = Recorder::named(root, &name, n as i64);
+                let (from, added) = if n == 1 {
+                    (0, 60_000)
+                } else {
+                    (60_000 + (n - 2) * 800, 800)
+                };
+                for i in from..from + added {
+                    rec.added(&at(root, &file(i)), 1);
+                }
+                let kept = root.join(HISTORY).join(&name).join("files");
+                fs::create_dir_all(&kept).unwrap();
+                for k in 0..100 {
+                    fs::write(kept.join(format!("old_{k}.jpg")), b"x").unwrap();
+                }
+                rec.gone(
+                    (0..20)
+                        .map(|g| BackupRel::new(&file(n * 20 + g)).unwrap())
+                        .collect(),
+                );
+                assert!(rec.finish().is_none());
+            }
+
+            let started = Instant::now();
+            let (disk, _) = Disk::read_and_clean(root);
+            let walk = started.elapsed();
+            let started = Instant::now();
+            let sum_file = load_sum_file(root).unwrap();
+            let sum_read = started.elapsed();
+            let started = Instant::now();
+            let rec = Recorder::start(root, "USB or Wi-Fi").unwrap();
+            let start = started.elapsed();
+            let started = Instant::now();
+            rec.gone(gone_from(
+                root,
+                &sum_file.sums,
+                &["files".to_string()],
+                &HashSet::new(),
+            ));
+            let gone = started.elapsed();
+            let started = Instant::now();
+            write_sums(root, &sum_file.sums).unwrap();
+            let sum_save = started.elapsed();
+            assert!(rec.finish().is_none());
+            let started = Instant::now();
+            let pruned = prune(root, Some(41), None).unwrap();
+            let prune = started.elapsed();
+
+            assert!(disk.files.len() > 100_000);
+            assert_eq!((sum_file.sums.len(), pruned), (100_000, 10));
+            println!(
+                "ready: 100,000 files, 50 runs: walk {walk:?}, checksum file read {sum_read:?}, run records at start {start:?}, gone at end {gone:?}, checksum file saved {sum_save:?}, 10 oldest versions removed {prune:?}"
+            );
+        }
+    }
+
     mod on_phone {
         use super::super::*;
         use crate::backup::checksums::verify;

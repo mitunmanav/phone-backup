@@ -67,6 +67,7 @@ which `docs/plans/17-speed.md` uses in its Targets table:
 | `send` | 1 GiB sent over an adb sync connection to a local listener | `src/phone/wire.rs` |
 | `courier` | one frame of the courier walking, drawn when he asks | `src/app/ui/courier.rs` |
 | `helper` | 100,000 text messages from the helper saved as text and JSON, and a restore's requests | `src/phone/helper.rs` |
+| `ready` | what a backup reads and writes on this computer around the copy, on a backup of 100,000 files and 50 past runs | `src/backup/adb.rs` |
 
 Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
 Run it three times and take the middle number. `runjson` and `runs` start a process of their

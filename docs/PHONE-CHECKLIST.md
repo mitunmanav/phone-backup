@@ -530,3 +530,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      Helper its messages app. Plug it back in, then back up, or restore only files. Look for: the
      result says Phone Backup Helper is still the messages app and how to choose yours again, and
      says it once.
+119. [manual] Getting ready on a big backup (plan 18, step 1): on a phone with thousands of photos
+     and a backup folder that already holds them, plug in over USB and wait until the sizes on the
+     Backup page show. Press Back up now with everything picked. Look for: write down the time
+     from pressing Back up now until the first file is copied, and what the status line said
+     meanwhile. Then back up with only Contacts picked and write down the same.
