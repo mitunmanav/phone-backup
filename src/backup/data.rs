@@ -73,6 +73,7 @@ pub(crate) fn mms_attachments(
     dir: &Path,
     rec: &Recorder,
     mms: &str,
+    saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let parts = phone
         .shell(&ended(
@@ -87,7 +88,7 @@ pub(crate) fn mms_attachments(
             None => Ok(bytes),
         }
     };
-    save_attachments(&parts, mms, dir, rec, &read)
+    save_attachments(&parts, mms, dir, rec, &read, saving)
 }
 
 /// The list in `data/mms` of the attachments saved there: one line per part, `<part id>`,
@@ -235,6 +236,7 @@ fn save_attachments(
     dir: &Path,
     rec: &Recorder,
     read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
+    saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let mut out = Attachments {
         all_saved: true,
@@ -274,6 +276,12 @@ fn save_attachments(
             by_id.entry(id).or_default().push(entry.path());
         }
     }
+    // Each picture is counted as it is reached, whether it is read or already saved.
+    let total = parts
+        .lines()
+        .filter(|row| matches!(mms_part(row), PartRow::File(..)))
+        .count();
+    let mut reached = 0usize;
     for row in parts.lines() {
         let (id, mid, name) = match mms_part(row) {
             PartRow::File(id, mid, name) => (id, mid, name),
@@ -283,6 +291,8 @@ fn save_attachments(
                 continue;
             }
         };
+        saving(reached, total);
+        reached = reached.saturating_add(1);
         let Some(part) = BackupRel::new(&file_name(&format!("{id}_{name}"))) else {
             out.all_saved = false;
             continue;
@@ -345,6 +355,9 @@ fn save_attachments(
                 file: file.into_owned(),
             },
         );
+    }
+    if out.stop.is_none() && total > 0 {
+        saving(total, total);
     }
     // Also after a Stop: the list must name the files saved so far.
     if list != before {
@@ -531,7 +544,7 @@ mod tests {
             _ => Ok(whole(format!("part {id}").as_bytes())),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
 
         assert!(got.all_saved && got.stop.is_none());
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
@@ -549,7 +562,7 @@ mod tests {
             panic!("part {id} is read with no list to keep it in")
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
 
         assert!(!got.all_saved);
         assert!(got.written.is_empty(), "{:?}", got.written);
@@ -570,7 +583,7 @@ mod tests {
             _ => Ok(whole(format!("part {id}").as_bytes())),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
         rec.finish();
 
         assert!(got.all_saved);
@@ -589,7 +602,14 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=3, mid=4, ct=application/octet-stream, cl=x.pbenc\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"not sealed")));
+        let got = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"not sealed")),
+            &|_, _| {},
+        );
 
         assert!(got.all_saved);
         assert_eq!(
@@ -605,7 +625,14 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+        let got = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &|_, _| {},
+        );
 
         assert!(got.all_saved);
         assert_eq!(
@@ -657,7 +684,14 @@ mod tests {
         Recorder::named(root.path(), "r1", 1).finish();
         let rec = Recorder::named(root.path(), "r2", 2);
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
-        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+        save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &|_, _| {},
+        );
         rec.finish();
         let first = crate::library::as_of(root.path(), "r1").unwrap();
 
@@ -674,7 +708,14 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
+        save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &|_, _| {},
+        );
         rec.finish();
 
         let runs = crate::library::runs(root.path());
@@ -687,7 +728,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         fs::write(dir.join("1_old.jpg"), "old photo").unwrap();
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"new")));
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"new")), &|_, _| {});
 
         assert!(got.all_saved);
         assert!(!dir.join("1_old.jpg").exists());
@@ -698,7 +739,7 @@ mod tests {
     fn an_empty_attachment_that_read_cleanly_is_saved() {
         let (_root, dir, rec) = backup();
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"")));
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"")), &|_, _| {});
 
         assert!(got.all_saved);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
@@ -709,7 +750,14 @@ mod tests {
     fn a_read_without_its_end_line_is_not_saved() {
         let (_root, dir, rec) = backup();
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(b"half a pho".to_vec()));
+        let got = save_attachments(
+            LISTING,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(b"half a pho".to_vec()),
+            &|_, _| {},
+        );
 
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
@@ -721,7 +769,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |_| Ok(b"half a pho\n__pb_read=1\n".to_vec());
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
 
         assert!(!got.all_saved);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
@@ -732,7 +780,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |_| Ok(whole(b"Error while accessing provider:mms"));
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
 
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
@@ -744,7 +792,14 @@ mod tests {
         let (_root, dir, rec) = backup();
         let failed = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=1\n";
 
-        let got = save_attachments(failed, MMS, &dir, &rec, &|_| panic!("nothing to read"));
+        let got = save_attachments(
+            failed,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("nothing to read"),
+            &|_, _| {},
+        );
 
         assert!(!got.all_saved);
     }
@@ -754,7 +809,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=?, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"b")));
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"b")), &|_, _| {});
 
         assert!(!got.all_saved);
         assert_eq!(got.held[0], dir.join("2_b.png"));
@@ -765,7 +820,14 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=1, mid=4, ct=application/smil, cl=smil.xml\nRow: 1 _id=2, mid=4, ct=text/plain, cl=text_0.txt\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, MMS, &dir, &rec, &|_| panic!("nothing to read"));
+        let got = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("nothing to read"),
+            &|_, _| {},
+        );
 
         assert!(got.all_saved);
         assert!(got.held.is_empty());
@@ -779,7 +841,7 @@ mod tests {
             _ => Err(JobError::Stopped),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
 
         assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.written, [dir.join("1_a.jpg"), dir.join(PARTS)]);
@@ -917,7 +979,7 @@ mod tests {
             let rec = Recorder::start(root.path(), "test").unwrap();
 
             let phone = AdbDevice::new(serial.as_str());
-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "");
+            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             // Android 6 does not let the shell add messages, so the seed may have none.

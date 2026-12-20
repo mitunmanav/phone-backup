@@ -1117,6 +1117,58 @@ fn picture_messages_saved_without_some_pictures_are_partly_saved() {
     );
 }
 
+/// The lines of each step a backup of `phone`'s personal data says, with its count of parts.
+fn steps(phone: &FakePhone) -> Vec<(String, usize, usize)> {
+    let dest = folder();
+    let said = std::cell::RefCell::new(Vec::new());
+    adb_backup(phone, "Pixel", dest.path(), personal_only(), &|m| {
+        if let Msg::Step { done, total, line } = m {
+            said.borrow_mut().push((line, done, total));
+        }
+    })
+    .unwrap();
+    said.into_inner()
+}
+
+#[test]
+fn saving_personal_data_says_which_kind_of_four_it_saves() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+
+    let said = steps(&phone);
+
+    let lines: Vec<(&str, usize)> = said.iter().map(|(l, d, _)| (l.as_str(), *d)).collect();
+    assert_eq!(
+        lines,
+        [
+            ("Saving contacts (1 of 4)…", 0),
+            ("Saving call history (2 of 4)…", 1),
+            ("Saving calendar (3 of 4)…", 2),
+            ("Saving messages (4 of 4)…", 3),
+            ("Saving picture messages (4 of 4)…", 3),
+        ]
+    );
+    assert!(said.iter().all(|(_, _, total)| *total == 4));
+}
+
+#[test]
+fn saving_picture_messages_counts_their_pictures() {
+    let phone = with_picture_messages(FakePhone::with_helper(), 2);
+    phone.add_picture_message("+919900054322", TIME + 9, "Again", "IMG_0002.jpg", b"jpeg2");
+
+    let said = steps(&phone);
+
+    let pictures: Vec<_> = said
+        .iter()
+        .filter(|(l, ..)| l.starts_with("Saving picture messages:"))
+        .collect();
+    assert_eq!(
+        pictures.last().map(|(l, d, t)| (l.as_str(), *d, *t)),
+        Some(("Saving picture messages: 2 of 2", 2, 2)),
+        "{said:?}"
+    );
+}
+
 /// `phone` with picture messages: one picture with its text, then `texts` with text only.
 fn with_picture_messages(phone: FakePhone, texts: i64) -> FakePhone {
     phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");

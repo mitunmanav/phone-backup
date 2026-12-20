@@ -677,7 +677,10 @@ struct Paced {
 impl Paced {
     /// The messages to send now for `m`, which came at `now`.
     fn pass(&mut self, m: Msg, now: Instant) -> Vec<Msg> {
-        let (Msg::Progress { done, total, .. } | Msg::Checking { done, total, .. }) = &m else {
+        let (Msg::Progress { done, total, .. }
+        | Msg::Checking { done, total, .. }
+        | Msg::Step { done, total, .. }) = &m
+        else {
             return self.held.take().into_iter().chain([m]).collect();
         };
         // A count with no total yet (0) is never the last.

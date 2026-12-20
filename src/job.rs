@@ -310,6 +310,13 @@ pub enum Msg {
         total: usize,
         now: String,
     },
+    /// A step of a job that is not a copy of files, such as saving personal data: its line for
+    /// the user, and how many of its parts are done of how many, for a progress bar.
+    Step {
+        done: usize,
+        total: usize,
+        line: String,
+    },
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
     Phones(Vec<Phone>),

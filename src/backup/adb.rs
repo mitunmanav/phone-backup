@@ -29,6 +29,7 @@ use crate::phone::{
     Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, sh_quote,
     storage_names,
 };
+use crate::restore::PERSONAL;
 use crate::store::plain_path;
 use crate::words::{self, size};
 use serde_json::Value;
@@ -1226,14 +1227,14 @@ const QUERIES: [(&str, &str, &str); 5] = [
         "content query --uri content://call_log/calls --projection number:name:date:duration:type",
     ),
     (
-        "Messages",
-        "sms.txt",
-        "content query --uri content://sms --projection address:date:type:body",
-    ),
-    (
         "Calendar",
         "calendar.txt",
         "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
+    ),
+    (
+        "Messages",
+        "sms.txt",
+        "content query --uri content://sms --projection address:date:type:body",
     ),
     // Senders live under each message (mms/<id>/addr), so they follow this line: see
     // `with_senders`.
@@ -1373,7 +1374,6 @@ fn save_personal(
         Ok(helper) => (Some(helper), None),
         Err(why) => (None, Some(why)),
     };
-    status("Saving contacts, calls, messages and calendar…");
     let dir = root.at(&BackupRel::fixed(DATA));
     let mut out = Personal::default();
     for (label, file, query) in QUERIES {
@@ -1381,6 +1381,16 @@ fn save_personal(
             out.stop = Some(e);
             break;
         }
+        let (done, total) = kind_step(label);
+        report(Msg::Step {
+            done,
+            total,
+            line: format!(
+                "Saving {} ({} of {total})…",
+                label.to_lowercase(),
+                done.saturating_add(1)
+            ),
+        });
         let said = phone.shell(&ended(query)).unwrap_or_default();
         // A list the phone broke off partway, or one cut short, must not replace the last full
         // copy: it is read as no answer.
@@ -1412,7 +1422,19 @@ fn save_personal(
         let mut kept = if ok { Kept::Saved } else { Kept::Refused };
         if ok {
             if file == "mms.txt" {
-                let att = mms_attachments(phone, &dir.at(&BackupRel::fixed("mms")), rec, &text);
+                let saving = |done: usize, total: usize| {
+                    report(Msg::Step {
+                        done,
+                        total,
+                        line: format!(
+                            "Saving picture messages: {} of {}",
+                            words::count(done),
+                            words::count(total)
+                        ),
+                    })
+                };
+                let mms = dir.at(&BackupRel::fixed("mms"));
+                let att = mms_attachments(phone, &mms, rec, &text, &saving);
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }
@@ -1437,6 +1459,19 @@ fn save_personal(
         out.notes.extend(helper.remove());
     }
     out
+}
+
+/// Where the list `label` of [`QUERIES`] stands among the kinds of personal data a backup saves
+/// (`restore::PERSONAL`), counted from 0, and how many kinds there are. Picture messages are
+/// part of Messages.
+fn kind_step(label: &str) -> (usize, usize) {
+    let kind = if label == "Picture messages" {
+        "Messages"
+    } else {
+        label
+    };
+    let at = PERSONAL.iter().position(|k| *k == kind).unwrap_or(0);
+    (at, PERSONAL.len())
 }
 
 /// Saves one kind of personal data in `dir`: the helper's JSON, then the text a restore reads,

@@ -401,7 +401,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     same holds, though each file is read again.
 94. [auto: `a_text_arriving_during_the_backup_is_saved_next_time`] A message during the backup: with USB debugging on and the helper installed, start a
     backup with Contacts, calls and messages ticked, and send the phone a text message while
-    it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
+    it says "Saving messages (4 of 4)…". Look for: the report has no line
     "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
     holds the new message.
 95. [manual] A folder with a line break: on the phone, make a folder whose name has a line break in it

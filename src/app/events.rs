@@ -89,6 +89,13 @@ impl App {
                 self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
             }
+            // Not a copy: no time left shows, as for a check of file contents.
+            Msg::Step { done, total, line } => {
+                self.timed = false;
+                self.now.clear();
+                self.status = line;
+                self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
+            }
             Msg::Progress { done, total, now } => {
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
@@ -708,7 +715,7 @@ mod tests {
         let mut app = app();
         assert!(app.begin(Job::Backup));
         let id = app.job_id;
-        // Every file copied, then contacts, calls and messages, which report no share done.
+        // Every file copied, then contacts, calls and messages, counted by kind, not by time.
         let all = [1_000, 0, 0, 0, 0, 0];
         app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
         app.on_event(Event::Msg(
@@ -722,7 +729,11 @@ mod tests {
         app.progress_from -= Duration::from_secs(3600);
         app.on_event(Event::Msg(
             id,
-            Msg::Status("Saving contacts, calls, messages and calendar…".into()),
+            Msg::Step {
+                done: 0,
+                total: 4,
+                line: "Saving contacts (1 of 4)…".into(),
+            },
         ));
 
         assert_eq!(app.time_left_now(), None);
