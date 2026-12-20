@@ -147,7 +147,7 @@ fn still_installed(listed: Option<&str>) -> bool {
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
 /// them. A first line, then a second one under it (see `running_words` in the app).
-pub const INSTALLING: &str = "Installing Phone Backup Helper on the phone…\nIf the phone asks, tap Install (on some phones: Install anyway). It is removed again at the end.";
+pub const INSTALLING: &str = "Installing the helper app…\nMost phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end.";
 pub const STARTING: &str = "Starting Phone Backup Helper on the phone…\nKeep the phone unlocked.";
 pub const REMOVING: &str = "Removing Phone Backup Helper from the phone…";
 

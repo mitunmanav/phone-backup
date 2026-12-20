@@ -56,10 +56,11 @@ pub(crate) struct Cord<'a> {
     pub(crate) coil: Option<Rect>,
 }
 
-/// The card in the middle of the page while the helper installs: the phone may wait for a tap.
+/// The card in the middle of the page while the helper installs. Most phones install it without a
+/// word; some ask first, and wait for a tap.
 const INSTALL_CARD: (&str, &str) = (
-    "Tap Install on your phone",
-    "Only if the phone asks. On some phones the button says Install anyway. Phone Backup Helper is removed again at the end.",
+    "Installing the helper app",
+    "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end.",
 );
 
 /// Under "Ready to back up" while contacts and messages are picked.
@@ -1621,11 +1622,15 @@ mod tests {
     }
 
     #[test]
-    fn while_the_helper_installs_a_card_says_what_to_tap_on_the_phone() {
+    fn while_the_helper_installs_a_card_says_most_phones_show_nothing() {
         let text = page_text("pixel busy install");
 
-        assert!(text.contains(INSTALL_CARD.0), "{text}");
-        assert!(text.contains(INSTALL_CARD.1), "{text}");
+        assert!(text.contains("Installing the helper app"), "{text}");
+        assert!(
+            text.contains("Most phones show nothing. If yours asks, tap Install."),
+            "{text}"
+        );
+        assert!(!text.contains("Tap Install on your phone"), "{text}");
     }
 
     #[test]
