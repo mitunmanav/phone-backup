@@ -530,8 +530,52 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      Helper its messages app. Plug it back in, then back up, or restore only files. Look for: the
      result says Phone Backup Helper is still the messages app and how to choose yours again, and
      says it once.
+## Release 2.1.2
+
 119. [manual] Getting ready on a big backup (plan 18, step 1): on a phone with thousands of photos
      and a backup folder that already holds them, plug in over USB and wait until the sizes on the
      Backup page show. Press Back up now with everything picked. Look for: write down the time
      from pressing Back up now until the first file is copied, and what the status line said
      meanwhile. Then back up with only Contacts picked and write down the same.
+120. [manual] Personal data in four (plan 18, step 6): on the Backup page untick Call history,
+     Messages and Calendar, keep Contacts, and back up. Look for: only Contacts is saved, the
+     backup's other personal data files keep their last copy, and the bottom bar says "Contacts."
+     before Back up now. Then untick all four and back up only photos. Look for: no helper app is
+     installed on the phone. `only_the_picked_kinds_of_personal_data_are_read_and_saved` and
+     `no_kind_of_personal_data_picked_puts_no_helper_on_the_phone` check this on a simulated
+     phone.
+121. [manual] Status while getting ready (plan 18, steps 4 and 5): back up a phone with
+     thousands of files into a folder that already holds an earlier backup. Look for, in order:
+     "Checking the backup on this computer…" with a count that grows, "Reading the file list on"
+     the phone with a count that grows, "Saving contacts (1 of 4)…" through "(4 of 4)", "Saving
+     picture messages: N of M" when there are picture messages, and "Removing older versions…"
+     at the end when older versions are removed. The screen never stays on "Starting…" for long.
+     `checking_the_backup_on_this_computer_counts_its_files`,
+     `reading_the_phones_file_list_counts_the_files_found` and
+     `saving_personal_data_says_which_kind_of_four_it_saves` check the words on a simulated phone.
+122. [manual] Sizes are read once (plan 18, step 3): plug in a phone with many photos and press
+     Back up now before the tile sizes show. Set `$env:PB_LOG = "1"` and start the app from that
+     window first. Open `%TEMP%\phone-backup-adb.log`. Look for: once the backup starts, no more
+     `find` commands from the size reading run beside the backup's own listing. With only
+     personal data picked, no size reading runs at all.
+123. [manual] Phone may lock (plan 18, step 8): unplug the charger (USB debugging over Wi-Fi, or a
+     cable to a computer port that does not charge) and open the Backup page. Look for: "Your
+     phone may lock during the backup…" above the bottom bar. Plug in a charger and plug the
+     phone in again: the warning goes. Turn USB debugging off (File transfer mode): the warning
+     shows, and a File transfer backup ends with the same warning. Over USB debugging, unplug
+     the charger during a long backup: the warning shows within 3 minutes.
+     `a_phone_may_lock_without_a_charger_or_in_file_transfer_mode` checks the page on fake
+     phones; only a real phone shows what `dumpsys battery` says.
+124. [manual] Stay awake refused (plan 18, step 8): on a phone whose maker blocks changing
+     Developer options from a computer (some Xiaomi and Huawei phones), back up over USB. Look
+     for: the result says the phone did not let Phone Backup keep it awake. On a phone that
+     allows it, nothing is said. `a_keep_awake_setting_the_phone_refused_is_said_not_dropped` checks
+     the words on a simulated phone.
+125. [manual] Helper message (plan 18, step 9): back up contacts on a phone that does not have
+     Phone Backup Helper. Look for: the card says "Installing the helper app", and what the phone
+     shows matches it: on most phones nothing, on some an Install or Install anyway button.
+126. [manual] Choose folders and files (plan 18, steps 10 and 11): open "Choose folders and
+     files…". Look for: the window has the same name, folder sizes are whole sizes, and there is
+     no list of types (types are picked on the tiles). Tick "Check file contents", close: the page
+     says "Checking every file: slower." under the tiles. Untick every folder: the window says
+     files are left out, and with nothing else picked Back up now is off and says why.
