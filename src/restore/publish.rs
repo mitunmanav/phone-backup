@@ -69,7 +69,9 @@ impl From<String> for Step {
 /// there counts, even one that leads nowhere. The copy and its size are quoted, so a name
 /// holding spaces, quotes or glob or case characters still matches itself and nothing else. A
 /// copy of the wrong size, or one the `stat` did not list, matches nothing, prints nothing and
-/// stays in the temp folder.
+/// stays in the temp folder. The match is exact only because no copy's name holds a line break:
+/// the temp name is the destination's last part, and `PhonePath::new` in src/disk/path.rs
+/// refuses control characters, so that check must stay.
 pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> Step {
     let (t, f) = (sh_quote(temp), sh_quote(to));
     Step {

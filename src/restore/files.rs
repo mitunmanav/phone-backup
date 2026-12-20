@@ -3012,16 +3012,18 @@ mod tests {
                 ))
                 .unwrap();
             let steps = [
-                publish_step(0, &format!("{temp}/whole"), &format!("{dir}/whole"), 8),
-                publish_step(1, &format!("{temp}/short"), &format!("{dir}/short"), 8),
-                publish_step(2, &format!("{temp}/taken"), &format!("{dir}/taken"), 8),
-                publish_step(3, &format!("{temp}/missing"), &format!("{dir}/missing"), 8),
+                // First, so the phone proves its one stat still prints the copies after one it
+                // cannot find.
+                publish_step(0, &format!("{temp}/missing"), &format!("{dir}/missing"), 8),
+                publish_step(1, &format!("{temp}/whole"), &format!("{dir}/whole"), 8),
+                publish_step(2, &format!("{temp}/short"), &format!("{dir}/short"), 8),
+                publish_step(3, &format!("{temp}/taken"), &format!("{dir}/taken"), 8),
             ];
 
             let done = publish(&device, &steps);
 
-            assert_eq!(done.moved, HashSet::from([0]));
-            assert_eq!(done.had, HashSet::from([2]));
+            assert_eq!(done.moved, HashSet::from([1]));
+            assert_eq!(done.had, HashSet::from([3]));
             assert!(done.unanswered.is_empty());
             let cat = |path: &str| device.shell(&format!("cat {path}")).unwrap();
             assert_eq!(cat(&format!("{dir}/whole")), "restored");

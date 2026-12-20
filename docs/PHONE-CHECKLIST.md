@@ -600,5 +600,5 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 129. [auto: `a_publish_line_moves_whole_copies_only_and_replaces_nothing`] Restore a batch of several
      files while one copy on the phone is short and one target is already taken by another app's
      file. Look for: the whole copies move into place, the short copy is not put in place and
-     goes with the temp folder, and the other app's file is left as it was. The test sets this
+     stays in the temp folder, and the other app's file is left as it was. The test sets this
      up on the phone directly.
