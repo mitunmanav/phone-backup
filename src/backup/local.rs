@@ -93,7 +93,7 @@ pub(crate) fn too_big_for_fat32(name: &str) -> String {
 /// The line for an app left out because one of its pieces is 4 GB or more.
 pub(crate) fn app_too_big_for_fat32(name: &str) -> String {
     format!(
-        "{name} was not backed up this time because one of its pieces is 4 GB or more, which the backup drive's format (FAT32 or older FAT) cannot hold. It keeps its copy from the last backup."
+        "{name} was not backed up this time because one of its pieces is 4 GB or more, which the backup drive's format (FAT32 or older FAT) cannot hold. Any copy from an earlier backup stays."
     )
 }
 

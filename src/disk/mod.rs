@@ -35,8 +35,6 @@ pub use walk::{Found, Walk, walk};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
-#[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Gives the file at `from` a second name `to` (a hard link), never over a file already
 /// named `to`. Fails on a drive without hard links (exFAT, FAT32); callers fall back to a copy.
@@ -123,34 +121,51 @@ fn fat_limited(kind: &str) -> bool {
     kind.starts_with("FAT")
 }
 
+/// Folders the tests treat as on a FAT32 drive: a temporary folder cannot be on a real one.
+/// Only in builds with debug assertions, so the shipped app has no such switch.
+#[cfg(debug_assertions)]
+static FORCED_FAT32: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While the value lives, [`is_fat32`] answers true for `folder` and everything in it. Only
+/// that folder: tests running at the same time keep their drives' own answers. Dropping it,
+/// also when the test panics, ends it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn force_fat32(folder: &Path) -> ForcedFat32 {
+    forced_fat32().push(folder.to_path_buf());
+    ForcedFat32(folder.to_path_buf())
+}
+
+/// What [`force_fat32`] gives: the folder counts as FAT32 until this is dropped.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub struct ForcedFat32(std::path::PathBuf);
+
+#[cfg(debug_assertions)]
+impl Drop for ForcedFat32 {
+    fn drop(&mut self) {
+        let mut forced = forced_fat32();
+        if let Some(at) = forced.iter().position(|f| *f == self.0) {
+            forced.remove(at);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn forced_fat32() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    FORCED_FAT32
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// True when the drive holding `path` is FAT32 or older FAT, which cannot hold a file of more
 /// than `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only
 /// when the drive is surely such a FAT drive.
-#[cfg(debug_assertions)]
-static FORCED_FAT32: AtomicU8 = AtomicU8::new(0);
-
-/// Makes [`is_fat32`] answer `on` for the rest of this run, or the drive's own answer with
-/// None. For the tests: a temporary folder cannot be on a real FAT32 drive. Only in builds with
-/// debug assertions, so the shipped app has no such switch.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn force_fat32(on: Option<bool>) {
-    FORCED_FAT32.store(
-        match on {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        },
-        Ordering::Relaxed,
-    );
-}
-
 pub fn is_fat32(path: &Path) -> bool {
     #[cfg(debug_assertions)]
-    match FORCED_FAT32.load(Ordering::Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
+    if forced_fat32().iter().any(|f| path.starts_with(f)) {
+        return true;
     }
     file_system(path).is_some_and(|kind| fat_limited(&kind))
 }

@@ -459,16 +459,17 @@ impl FakePhone {
         self.put_at(path, bytes, TIME);
     }
 
-    /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
-    /// Lists `path` with `size` bytes from now on, whatever its contents: for a file of
-    /// 4 GB or more that a test never copies.
+    /// Lists `path` with `size` bytes until the file is put again or removed, whatever its
+    /// contents: for a file of 4 GB or more that a test never copies.
     pub fn claim_size(&self, path: &str, size: u64) {
         self.state().claimed.insert(path.into(), size);
     }
 
+    /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
     pub fn put_at(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
-        self.state()
-            .files
+        let mut s = self.state();
+        s.claimed.remove(path);
+        s.files
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
@@ -541,7 +542,9 @@ impl FakePhone {
     }
 
     pub fn remove(&self, path: &str) {
-        self.state().files.remove(path);
+        let mut s = self.state();
+        s.files.remove(path);
+        s.claimed.remove(path);
     }
 
     /// The contents of the phone file at `path`.

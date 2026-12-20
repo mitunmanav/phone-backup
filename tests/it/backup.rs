@@ -1001,9 +1001,8 @@ fn a_file_and_an_app_left_out_for_their_size_keep_their_last_backup() {
     phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
     phone.put_at("/data/app/com.x/split.apk", "new split!", TIME + 60);
     phone.claim_size("/data/app/com.x/split.apk", FAT32_MOST + 1);
-    force_fat32(Some(true));
+    let _fat32 = force_fat32(dest.path());
     let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
-    force_fat32(None);
 
     assert_eq!(text(&root, "files/DCIM/photo.jpg"), "small photo");
     assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
