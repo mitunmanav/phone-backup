@@ -7,7 +7,7 @@ defined in `.cargo/config.toml`.
 |---|---|---|---|
 | `cargo quick` | unit tests inside `src/` (library and window program) | nothing; seconds | after every change |
 | `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone; about 40 seconds on a Windows PC after a change | before every commit |
-| `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::` and `speed::` | internet for the `online` tests | before a release |
+| `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::`, `speed::` and the manual sound test | internet for the `online` tests | before a release; the Release workflow runs the same tests |
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand; Release runs them on emulators too and publishes nothing if one fails |
 | `cargo speed` | only the `speed::` timing runs, in a release build, one at a time so they do not slow each other; each prints its numbers | a quiet computer | when a change may be slow |
 
