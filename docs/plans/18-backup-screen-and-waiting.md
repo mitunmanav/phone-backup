@@ -78,6 +78,17 @@ not at fault.
   files, size and checking, and is called the same as its button. Options that slow a backup
   show on the main page while they are on.
 
+## Phases
+
+The steps are built in four phases, each in its own session, one after another:
+
+1. **Waiting and reading:** steps 1, 2, 3, 4 and 5 (issues 3 to 9, 23, 24).
+2. **Personal data, helper and keep-awake:** steps 6, 8 (the honest parts only) and 9 (issues
+   1, 2, 11, 12, 14).
+3. **Choose window and bottom bar:** steps 10 and 11 (issues 15 to 22).
+4. **Personal data first and the real phone:** step 7 if the owner approves it (issues 10, 13),
+   and step 12: the phone checklist and release notes.
+
 ## Steps
 
 Each step is one commit that passes `cargo fmt`, `cargo clippy -D warnings` and `cargo medium`,
