@@ -65,17 +65,14 @@ pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
-/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
-/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
-/// it. A drive that does not say counts as FAT, so its allowances stay.
+/// The name the drive holding `path` gives its file system (`NTFS`, `FAT32`, `EXFAT`…), in
+/// capitals, or None when it does not say. `path` may not exist yet: the nearest folder that
+/// does answers for it.
 #[cfg(windows)]
-pub fn is_fat(path: &Path) -> bool {
+fn file_system(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-    let Some(at) = path.ancestors().find(|p| p.exists()) else {
-        return true;
-    };
+    let at = path.ancestors().find(|p| p.exists())?;
     let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
     let mut volume = [0u16; 1024];
     let mut kind = [0u16; 64];
@@ -95,12 +92,34 @@ pub fn is_fat(path: &Path) -> bool {
             ) != 0
     };
     if !ok {
-        return true;
+        return None;
     }
     let end = kind.iter().position(|&c| c == 0).unwrap_or(kind.len());
-    String::from_utf16_lossy(&kind[..end])
-        .to_ascii_uppercase()
-        .contains("FAT")
+    Some(String::from_utf16_lossy(&kind[..end]).to_ascii_uppercase())
+}
+
+#[cfg(not(windows))]
+fn file_system(_: &Path) -> Option<String> {
+    None
+}
+
+/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
+/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
+/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
+/// it. A drive that does not say counts as FAT, so its allowances stay.
+#[cfg(windows)]
+pub fn is_fat(path: &Path) -> bool {
+    file_system(path).is_none_or(|kind| kind.contains("FAT"))
+}
+
+/// The most a FAT32 drive can hold in one file: 4 GB less one byte.
+pub const FAT32_MOST: u64 = 4_294_967_295;
+
+/// True when the drive holding `path` is FAT32 or FAT, which cannot hold a file of more than
+/// `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only when
+/// the drive is surely FAT32.
+pub fn is_fat32(path: &Path) -> bool {
+    file_system(path).is_some_and(|kind| kind.starts_with("FAT"))
 }
 
 /// Other systems are only used for tests and development: their drives keep exact times.

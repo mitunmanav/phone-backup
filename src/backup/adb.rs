@@ -9,7 +9,7 @@ use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
     CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, backup_sum, checked_here, contents_differ,
-    kept_bytes, phone_sums, remove_stale_pulling,
+    kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
 };
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
@@ -18,8 +18,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, Bytes, fits, free_on, lock_backup, safe_name, stale_staging_note,
-    write_whole,
+    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, safe_name,
+    stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
 use crate::job::{JobError, Msg, par_map, stopped};
@@ -207,6 +207,21 @@ fn apps_size(apks: &[Apk]) -> u64 {
 /// The size of the files `jobs` copy.
 fn jobs_size(jobs: &[Job]) -> u64 {
     jobs.iter().map(|j| j.size).sum::<Bytes>().0
+}
+
+/// Leaves out of `jobs` the files of 4 GB or more when the backup drive is FAT32, which cannot
+/// hold them, naming each in `problems` as not backed up.
+fn leave_out_too_big(jobs: &mut Vec<Job>, fat32: bool, problems: &mut Vec<String>) {
+    if !fat32 {
+        return;
+    }
+    jobs.retain(|j| {
+        let fits = j.size <= FAT32_MOST;
+        if !fits {
+            problems.push(too_big_for_fat32(&j.remote));
+        }
+        fits
+    });
 }
 
 /// The room the copies of `jobs` take on the backup drive: each file's size, plus the old copy
@@ -582,6 +597,9 @@ pub fn adb_backup_run(
             j.local = crypt::sealed_path(&j.local);
         }
     }
+    // A FAT32 drive holds no file of 4 GB or more: those are left out, named, before any copy
+    // is planned, so none fails at copy time with a raw Windows error.
+    leave_out_too_big(&mut jobs, disk.fat32, &mut problems);
     let seal = rec
         .seal_for(&root.at(&BackupRel::fixed("files/x")))
         .cloned();
@@ -1710,6 +1728,28 @@ mod tests {
 
         assert_eq!(room_needed(&jobs, stamp, false), 150);
         assert_eq!(room_needed(&jobs, stamp, true), 180);
+    }
+
+    /// On a FAT32 drive a file of 4 GB or more is left out, named, instead of failing at copy
+    /// time; on any other drive nothing is left out.
+    #[test]
+    fn a_file_of_4_gb_or_more_is_left_out_on_a_fat32_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let most = usize::try_from(FAT32_MOST).unwrap();
+        let big = job(root, "/sdcard/movie.mp4", "files/movie.mp4", most + 1);
+        let edge = job(root, "/sdcard/just.mp4", "files/just.mp4", most);
+        let mut problems = Vec::new();
+
+        let mut jobs = vec![big.clone(), edge.clone()];
+        leave_out_too_big(&mut jobs, false, &mut problems);
+        assert_eq!(jobs, vec![big.clone(), edge.clone()]);
+        assert!(problems.is_empty());
+
+        leave_out_too_big(&mut jobs, true, &mut problems);
+        assert_eq!(jobs, vec![edge]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("/sdcard/movie.mp4"), "{problems:?}");
     }
 
     #[test]

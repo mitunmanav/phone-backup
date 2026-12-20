@@ -1,7 +1,7 @@
 //! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
 
 use crate::backup::Job;
-use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_staging};
+use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_fat32, is_staging};
 use crate::store::{plain_path, plain_sha256, plain_size};
 use std::collections::HashMap;
 use std::fs;
@@ -81,6 +81,14 @@ pub(crate) fn kept_bytes(stamp: Option<Stamp>, fat: bool) -> Option<u64> {
     stamp.filter(|_| fat).map(|(len, _)| len)
 }
 
+/// The line for a phone file left out because the backup drive is FAT32, which holds no file
+/// of 4 GB or more.
+pub(crate) fn too_big_for_fat32(name: &str) -> String {
+    format!(
+        "{name} was not backed up because the backup drive is FAT32, which cannot hold files of 4 GB or more. Use a drive formatted as exFAT or NTFS, then back up again."
+    )
+}
+
 /// Every file in a backup folder with its size and time, from one walk of its folders. On
 /// Windows a folder listing already holds both, so this is many times faster than asking for
 /// each file. Older versions (`history`) and unfinished copies and staging folders are left
@@ -92,6 +100,8 @@ pub(crate) struct Disk {
     pub(crate) complete: bool,
     /// True when the backup's drive is FAT or exFAT (see `times_differ`).
     pub(crate) fat: bool,
+    /// True when it is FAT32 or FAT, which cannot hold a file of 4 GB or more.
+    pub(crate) fat32: bool,
     /// True when only [`DATA`] was walked: files outside it were not looked at, so nothing is
     /// known about them.
     pub(crate) data_only: bool,
@@ -154,6 +164,7 @@ impl Disk {
             files: HashMap::new(),
             complete: true,
             fat: is_fat(root),
+            fat32: is_fat32(root),
             data_only,
             walked: start.clone(),
         };
