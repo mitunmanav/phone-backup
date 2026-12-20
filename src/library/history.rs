@@ -2349,6 +2349,38 @@ mod tests {
     }
 
     #[test]
+    fn a_prune_whose_signature_cannot_be_saved_still_removes_the_version_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::disk::fail_writes_at(None);
+            }
+        }
+        let _reset = Reset;
+        crate::disk::fail_writes_at(Some(crate::disk::WriteStep::Write));
+
+        let said = prune(root, Some(2), None).unwrap_err();
+
+        assert!(said.contains("older version r1 was removed"), "{said}");
+        assert!(said.contains("could not be updated"), "{said}");
+        assert_eq!(names(root), ["r2", "r3"]);
+        let left: Vec<_> = fs::read_dir(root.join("history"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(!left.iter().any(|n| n.contains("pruning")), "{left:?}");
+        let sigs = fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        assert!(sigs.contains("history/r1/run.json"), "{sigs}");
+        assert!(sigs.contains("history/r2/run.json"), "{sigs}");
+        assert!(sigs.contains("history/r3/run.json"), "{sigs}");
+    }
+
+    #[test]
     fn pruning_by_age_keeps_the_newest_run() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
