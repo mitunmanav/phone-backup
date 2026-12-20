@@ -7,7 +7,9 @@ use crate::backup::checksums::{
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
-use crate::backup::local::{Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling};
+use crate::backup::local::{
+    DATA, Disk, backup_sum, contents_differ, phone_sums, remove_stale_pulling,
+};
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
 use crate::backup::pull::{Arrived, Keep, pull};
@@ -451,8 +453,13 @@ pub fn adb_backup_run(
     if held {
         tag::mark(&root, &chosen.tag, model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
-    // The one walk of the backup also removes the copies other runs left half written.
-    let (disk, left) = Disk::read_and_clean(&root);
+    // The one walk of the backup also removes the copies other runs left half written. A backup
+    // of personal data alone writes only in data/, so it walks only that.
+    let (disk, left) = if pick.files || pick.apps {
+        Disk::read_and_clean(&root)
+    } else {
+        Disk::read_and_clean_data(&root)
+    };
     let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
@@ -1343,7 +1350,7 @@ fn save_personal(
         Err(why) => (None, Some(why)),
     };
     status("Saving contacts, calls, messages and calendar…");
-    let dir = root.at(&BackupRel::fixed("data"));
+    let dir = root.at(&BackupRel::fixed(DATA));
     let mut out = Personal::default();
     for (label, file, query) in QUERIES {
         if let Some(e) = phone.interrupted() {

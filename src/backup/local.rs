@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The folder of a backup that holds contacts, calls, messages and the calendar.
+pub(crate) const DATA: &str = "data";
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
 /// The pull folder as named before each program had its own; removed when a backup starts
@@ -73,11 +75,16 @@ pub(crate) struct Disk {
     pub(crate) complete: bool,
     /// True when the backup's drive is FAT or exFAT (see `times_differ`).
     pub(crate) fat: bool,
+    /// True when only [`DATA`] was walked: files outside it were not looked at, so nothing is
+    /// known about them.
+    pub(crate) data_only: bool,
+    /// The folder walked: the backup, or its [`DATA`].
+    walked: PathBuf,
 }
 
 impl Disk {
     pub(crate) fn read(root: &Path) -> Disk {
-        Disk::walk(root, None)
+        Disk::walk(root, false, None)
     }
 
     /// [`Disk::read`] at the start of a backup: the same walk also removes the copies other runs
@@ -86,22 +93,48 @@ impl Disk {
     /// not listed. Returns the copies that could not be removed too.
     pub(crate) fn read_and_clean(root: &Path) -> (Disk, Vec<PathBuf>) {
         let mut left = Vec::new();
-        let disk = Disk::walk(root, Some(&mut left));
+        let disk = Disk::walk(root, false, Some(&mut left));
         (disk, left)
     }
 
-    /// The walk of [`Disk::read`], removing stale copies into `clean` when it is given.
-    fn walk(root: &Path, mut clean: Option<&mut Vec<PathBuf>>) -> Disk {
+    /// [`Disk::read`] of [`DATA`] alone.
+    pub(crate) fn read_data(root: &Path) -> Disk {
+        Disk::walk(root, true, None)
+    }
+
+    /// [`Disk::read_and_clean`] of [`DATA`] alone, for a backup that writes nothing outside it:
+    /// the rest of the backup is neither read nor cleaned.
+    pub(crate) fn read_and_clean_data(root: &Path) -> (Disk, Vec<PathBuf>) {
+        let mut left = Vec::new();
+        let disk = Disk::walk(root, true, Some(&mut left));
+        (disk, left)
+    }
+
+    /// False for a file outside the folder walked: the walk says nothing about it.
+    pub(crate) fn covers(&self, rel: &str) -> bool {
+        !self.data_only || rel.strip_prefix(DATA).is_some_and(|r| r.starts_with('/'))
+    }
+
+    /// The walk of [`Disk::read`], of [`DATA`] alone when `data_only`, removing stale copies
+    /// into `clean` when it is given.
+    fn walk(root: &Path, data_only: bool, mut clean: Option<&mut Vec<PathBuf>>) -> Disk {
         #[cfg(test)]
         disk::count_walk();
+        let start = if data_only {
+            root.at(&BackupRel::fixed(DATA))
+        } else {
+            root.to_path_buf()
+        };
         let mut disk = Disk {
             files: HashMap::new(),
             complete: true,
             fat: is_fat(root),
+            data_only,
+            walked: start.clone(),
         };
         let history = root.at(&BackupRel::fixed(HISTORY));
         // Each folder to read, and whether it is in history: walked only for stale copies.
-        let mut todo = vec![(root.to_path_buf(), false)];
+        let mut todo = vec![(start.clone(), false)];
         while let Some((dir, old)) = todo.pop() {
             // Stop ends a long walk; the files not yet seen are then asked about one by one.
             if crate::job::stopped() {
@@ -112,7 +145,8 @@ impl Disk {
                 Ok(entries) => entries,
                 // A backup that does not exist yet holds nothing; any other error hides files.
                 Err(e) => {
-                    disk.complete &= old || e.kind() == std::io::ErrorKind::NotFound && dir == root;
+                    disk.complete &=
+                        old || e.kind() == std::io::ErrorKind::NotFound && dir == start;
                     continue;
                 }
             };
@@ -169,7 +203,7 @@ impl Disk {
     pub(crate) fn stamp(&self, path: &Path) -> Option<Stamp> {
         match self.files.get(path) {
             Some(s) => Some(*s),
-            None if self.complete => None,
+            None if self.complete && path.starts_with(&self.walked) => None,
             None => fs::symlink_metadata(path)
                 .ok()
                 .filter(fs::Metadata::is_file)
@@ -461,6 +495,33 @@ mod tests {
         rels.sort();
         assert_eq!(rels, ["files/a.jpg", "files/a.jpg.part"]);
         assert!(disk.complete);
+    }
+
+    #[test]
+    fn a_walk_of_data_alone_lists_and_cleans_nothing_outside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let all = [
+            "data/contacts.vcf",
+            "data/.phone-backup-999999-0.part",
+            "files/a.jpg",
+            "files/.phone-backup-999999-1.part",
+            "database/x",
+        ];
+        for p in all {
+            let path = root.join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let walks = crate::disk::walks();
+
+        let (disk, _) = Disk::read_and_clean_data(root);
+
+        assert_eq!(crate::disk::walks() - walks, 1);
+        assert_eq!(disk.plain_rels(root), ["data/contacts.vcf"]);
+        assert!(!root.join(all[1]).exists() && root.join(all[3]).exists());
+        assert!(disk.covers("data/sms.txt") && !disk.covers("database/x"));
+        assert!(disk.stamp(&root.join("files/a.jpg")).is_some());
     }
 
     #[test]

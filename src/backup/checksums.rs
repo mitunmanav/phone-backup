@@ -526,16 +526,26 @@ fn update_sums_by(
             .map(|p| rel(root, p))
             .any(|n| !there.contains(&n) && folded.contains(&disk::fold_case(&n)))
     });
+    // A run that walked its data alone walks it again alone.
+    let data_only = start.is_some_and(|disk| disk.data_only);
     let walked;
     let (disk, there, asked) = match at_start {
         Some((disk, there)) => (disk, there, true),
         None => {
-            walked = Disk::read(root);
+            walked = if data_only {
+                Disk::read_data(root)
+            } else {
+                Disk::read(root)
+            };
             let there = names(&walked);
             (&walked, there, false)
         }
     };
     let present = |key: &BackupRel| {
+        // A file outside the folder walked was not looked at: its line stays as it was.
+        if !disk.covers(key.as_str()) {
+            return true;
+        }
         let listed = there.contains(key.as_str());
         let ask = if asked {
             !listed || removed.contains(key)

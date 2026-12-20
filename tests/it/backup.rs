@@ -955,6 +955,31 @@ fn data_folder_blocked(dest: &Path) -> PathBuf {
 }
 
 #[test]
+fn a_backup_of_personal_data_alone_leaves_the_files_outside_data_unread() {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), Pick::default(), &quiet)
+        .unwrap()
+        .root;
+    fs::remove_file(root.join("files/DCIM/a.jpg")).unwrap();
+    // A copy a crashed run left half written: a walk of files/ would remove it.
+    let left = root.join("files/.phone-backup-4000000000-1.part");
+    fs::write(&left, "half").unwrap();
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    assert!(text(&root, "data/contacts.vcf").contains("Ravi Kumar"));
+    assert!(left.exists());
+    let sums = load_sums(&root).unwrap();
+    assert!(sums.keys().any(|k| k.as_str() == "files/DCIM/a.jpg"));
+    assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
 fn personal_data_this_computer_could_not_save_is_not_blamed_on_the_phone() {
     let phone = FakePhone::with_helper();
     phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
