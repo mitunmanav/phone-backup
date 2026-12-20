@@ -3,9 +3,9 @@
 # Phone Backup
 
 **A free, open-source alternative to Wondershare MobileTrans and Dr.Fone.**<br>
-Back up, restore and move your Android phone on Windows. Your backup is a plain folder, and every file in it can be checked.
+Back up, restore and move your Android phone on Windows, and on Linux in beta. Your backup is a plain folder, and every file in it can be checked.
 
-[**Get it from Microsoft Store**](https://apps.microsoft.com/detail/9P7VJDB8QS36) · [Download the exe](https://phonebackup.oddlybuilt.in/download) · [Website](https://phonebackup.oddlybuilt.in) · [Guide](https://phonebackup.oddlybuilt.in/guide) · [FAQ](https://phonebackup.oddlybuilt.in/faq)
+[**Get it from Microsoft Store**](https://apps.microsoft.com/detail/9P7VJDB8QS36) · [Download the exe](https://phonebackup.oddlybuilt.in/download) · [Linux (beta)](https://github.com/mitunmanav/phone-backup/releases/latest) · [Website](https://phonebackup.oddlybuilt.in) · [Guide](https://phonebackup.oddlybuilt.in/guide) · [FAQ](https://phonebackup.oddlybuilt.in/faq)
 
 [![Latest release](https://img.shields.io/github/v/release/mitunmanav/phone-backup?label=release)](https://github.com/mitunmanav/phone-backup/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/github/license/mitunmanav/phone-backup)](LICENSE)
@@ -74,9 +74,11 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 2. Plug in your phone, unlock it, and choose **File transfer** in its USB notification.
 3. Press **Back up now**.
 
-Needs Windows 10 or 11 (64-bit) and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
+On Linux (beta), download `phone-backup_<version>_amd64.deb` (Ubuntu, Debian, Linux Mint) or `phone-backup-<version>-1.x86_64.rpm` (Fedora) from the [latest release](https://github.com/mitunmanav/phone-backup/releases/latest) and install it with `sudo apt install ./phone-backup_<version>_amd64.deb` or `sudo dnf install ./phone-backup-<version>-1.x86_64.rpm`. The package adds the USB rule Linux needs to reach a phone, and a menu entry. Linux is in beta: it passes the automatic tests but has been tried on fewer real computers.
 
-To check that a download was built by this repository's release workflow, run `gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup` (the same works for the helper APK and `SHA256SUMS.txt`).
+Needs Windows 10 or 11 (64-bit), or a 64-bit Linux, and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
+
+To check that a download was built by this repository's release workflow, run `gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup` (the same works for the helper APK, the Linux `.deb` and `.rpm`, `SHA256SUMS.txt` and `SHA256SUMS-linux.txt`).
 
 ## Privacy
 
