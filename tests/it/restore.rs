@@ -1703,6 +1703,65 @@ fn messages_and_picture_messages_come_back_once() {
     );
 }
 
+#[test]
+fn a_second_restore_does_not_add_a_picture_message_twice_when_another_lost_a_picture() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_picture_message_pictures(
+        "+919900054321",
+        TIME,
+        "The view",
+        &[("a.jpg", b"jpeg a"), ("b.jpg", b"jpeg b")],
+    );
+    old.add_picture_message_pictures(
+        "+919900054321",
+        TIME,
+        "The view",
+        &[("a.jpg", b"jpeg a"), ("b.jpg", b"jpeg b")],
+    );
+    let s = adb_backup(&old, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let root = s.root;
+    // The first message's b.jpg was not saved; its a.jpg was.
+    let parts = fs::read_to_string(root.join("data/mms/parts.txt")).unwrap();
+    let unsaved = parts
+        .lines()
+        .find_map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            (cols.get(1) == Some(&"1") && cols.get(4).is_some_and(|name| name.ends_with("_b.jpg")))
+                .then(|| cols[4].to_string())
+        })
+        .expect("parts.txt lists the first message's b.jpg");
+    fs::remove_file(root.join("data/mms").join(unsaved)).unwrap();
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        pick.clone(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Picture messages: added 2 of 2."), "{said}");
+    assert_eq!(new.picture_messages().len(), 2, "{said}");
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Picture messages: added 0 of 2."), "{said}");
+    assert_eq!(new.picture_messages().len(), 2, "{said}");
+}
+
 /// A photo taken in July 2017, long before `TIME`.
 const TAKEN: i64 = 1_500_000_000;
 

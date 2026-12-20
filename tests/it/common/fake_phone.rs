@@ -369,6 +369,35 @@ impl FakePhone {
         });
     }
 
+    /// Adds a picture message from `address` dated `date` (seconds) with `text` and each
+    /// picture as `(name, bytes)`.
+    pub fn add_picture_message_pictures(
+        &self,
+        address: &str,
+        date: i64,
+        text: &str,
+        pictures: &[(&str, &[u8])],
+    ) {
+        let part = |ct: &str, cl: &str, text: &str, bytes: &[u8]| Part {
+            ct: ct.into(),
+            cl: cl.into(),
+            text: text.into(),
+            bytes: bytes.to_vec(),
+        };
+        let mut parts: Vec<Part> = pictures
+            .iter()
+            .map(|&(name, bytes)| part("image/jpeg", name, "", bytes))
+            .collect();
+        parts.push(part("text/plain", "text_0.txt", text, b""));
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts,
+        });
+    }
+
     /// Each contact as "name: detail, detail", the details sorted, the contacts sorted.
     pub fn contacts(&self) -> Vec<String> {
         let personal = self.personal();

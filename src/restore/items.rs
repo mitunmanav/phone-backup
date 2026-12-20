@@ -552,9 +552,9 @@ fn media_key(item: &Value, with_unsaved: bool) -> String {
 }
 
 /// The keys a saved item is matched by, the first that a phone item still free has wins, and
-/// whether they are the looser one of an event saved without its length. A picture message
-/// whose files were not all saved matches the one it came from, or a copy restored without
-/// those files.
+/// whether they are looser ones, tried after every exact key: of an event saved without its
+/// length, or of a picture message whose files were not all saved (its own media or a copy
+/// restored without them).
 fn saved_keys(kind: &str, item: &Value) -> (Vec<String>, bool) {
     if kind == "calendar" && event_length(item).is_none() {
         return (vec![event_key(item)], true);
@@ -562,7 +562,7 @@ fn saved_keys(kind: &str, item: &Value) -> (Vec<String>, bool) {
     let own = record_key(kind, item);
     if kind == "mms" && item.get("unsaved").is_some() {
         let restored = format!("{}|{}", message_key(item), media_key(item, false));
-        return (vec![own, restored], false);
+        return (vec![own, restored], true);
     }
     (vec![own], false)
 }
@@ -971,6 +971,69 @@ mod tests {
             "parts":[{"ct":"application/smil","cl":"smil.xml","text":"<smil/>"},{"ct":"text/plain","cl":"text_0.txt","text":"Look"},{"ct":"image/jpeg","cl":"a.jpg","text":""}]}]);
 
         let (_, new) = missing("mms", &saved, on_phone.as_array().unwrap());
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    /// A "Look" picture message with `media` pictures as (type, name); `unsaved` lists
+    /// media a saved backup item could not save.
+    fn look(media: &[(&str, &str)], unsaved: &[(&str, &str)]) -> Value {
+        let mut item = json!({"date":"100","msg_box":"1","addresses":[{"address":"+911","type":"137"}],
+            "parts":[{"ct":"text/plain","cl":"t.txt","text":"Look"}]});
+        for (ct, cl) in media {
+            let parts = item["parts"].as_array_mut().unwrap();
+            parts.push(json!({"ct":ct,"cl":cl,"text":""}));
+        }
+        if !unsaved.is_empty() {
+            item["unsaved"] = unsaved
+                .iter()
+                .map(|(ct, cl)| json!({"ct":ct,"cl":cl}))
+                .collect::<Vec<_>>()
+                .into();
+        }
+        item
+    }
+
+    #[test]
+    fn a_partly_saved_picture_message_does_not_take_a_fully_saved_ones_phone_copy() {
+        let saved = [
+            look(&[("image/jpeg", "a.jpg")], &[("image/jpeg", "b.jpg")]),
+            look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+        ];
+        // The phone holds both, the first without b.jpg, as an earlier restore left them.
+        let on_phone = [
+            look(&[("image/jpeg", "a.jpg")], &[]),
+            look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+        ];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    #[test]
+    fn a_fully_saved_picture_message_is_still_added_when_only_the_partly_saved_copy_is_on_the_phone()
+     {
+        let saved = [
+            look(&[("image/jpeg", "a.jpg")], &[("image/jpeg", "b.jpg")]),
+            look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+        ];
+        let on_phone = [look(&[("image/jpeg", "a.jpg")], &[])];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
+
+        assert_eq!(new, [&saved[1]]);
+    }
+
+    #[test]
+    fn a_partly_saved_picture_message_matches_a_full_phone_copy_when_it_is_the_only_saved_one() {
+        let saved = [look(&[("image/jpeg", "a.jpg")], &[("image/jpeg", "b.jpg")])];
+        let on_phone = [look(
+            &[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")],
+            &[],
+        )];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
 
         assert!(new.is_empty(), "{new:?}");
     }
