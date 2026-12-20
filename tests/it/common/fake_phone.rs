@@ -74,6 +74,8 @@ struct State {
     unstat: BTreeSet<String>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
+    /// Times the helper app was started.
+    helpers: usize,
     /// Reading the senders of picture messages on the phone fails, as when its provider throws.
     mms_senders_fail: bool,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
@@ -621,6 +623,11 @@ impl FakePhone {
         self.state().unstat.insert(path.into());
     }
 
+    /// How many times the helper app was started.
+    pub fn helpers_started(&self) -> usize {
+        self.state().helpers
+    }
+
     /// How many `content` programs were started on the phone to read picture messages.
     pub fn mms_programs(&self) -> usize {
         self.state().mms_programs
@@ -957,6 +964,7 @@ impl Device for FakePhone {
     }
 
     fn helper(&self, _say: &dyn Fn(&str)) -> Result<Helper, String> {
+        self.state().helpers += 1;
         if !self.helper || self.state().gone {
             return Err(
                 "The helper app on the phone did not answer. Unlock the phone, then try again."

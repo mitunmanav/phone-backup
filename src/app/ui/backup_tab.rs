@@ -5,17 +5,31 @@ use crate::*;
 use egui::{Pos2, pos2};
 
 const ICON_FOLDER: &str = "\u{E8B7}";
-/// Glyph, name and a note, for `KINDS` in order and then Apps and Contacts. The phone holds its
-/// contacts, texts, calls and calendar behind one switch, so they share a tile.
-const TILES: [(&str, &str, &str); 7] = [
+/// Glyph, name and a note, for `KINDS` in order, then Apps, then each kind of personal data in
+/// the order of [`PERSONAL_TILES`].
+const TILES: [(&str, &str, &str); 10] = [
     ("\u{E91B}", KINDS[0], "All pictures"),
     ("\u{E714}", KINDS[1], "Clips"),
     ("\u{E8D6}", KINDS[2], "Music, voice"),
     ("\u{E8A5}", KINDS[3], "PDFs, Office files"),
     ("\u{E8B7}", KINDS[4], "Everything else"),
     ("\u{E71D}", "Apps", "Without logins"),
-    ("\u{E77B}", "Contacts", "Texts, calls, more"),
+    ("\u{E77B}", "Contacts", "People, numbers"),
+    ("\u{E717}", "Call history", "Calls in and out"),
+    ("\u{E8BD}", "Messages", "Texts, pictures"),
+    ("\u{E787}", "Calendar", "Events"),
 ];
+
+/// Where the personal data tiles start in [`TILES`].
+const FIRST_PERSONAL: usize = 6;
+
+/// Which of `restore::PERSONAL` (Contacts, Call history, Calendar, Messages) each personal data
+/// tile stands for, in the order of the tiles.
+const PERSONAL_TILES: [usize; 4] = [0, 1, 3, 2];
+
+/// The most tiles in a row: the five types of file, then apps and the four kinds of personal
+/// data below them.
+const TILES_ACROSS: usize = 5;
 
 /// How the running or last backup stands; `Done` holds how many things went wrong.
 #[derive(Clone, Copy, PartialEq)]
@@ -70,6 +84,16 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
     } else {
         "Also copies a file that changed without a new size or date. Slower: every file is read again."
     }
+}
+
+/// Switches one kind of personal data, `p` of `restore::PERSONAL`. With personal data off
+/// altogether, turning one on means only that one.
+fn toggle_personal(pick: &mut Pick, p: usize) {
+    if !pick.saves_personal() {
+        pick.personal = [false; 4];
+    }
+    pick.personal[p] = !pick.personal[p];
+    pick.data = pick.personal.contains(&true);
 }
 
 /// Switches one type of file. With files off altogether, turning one on means only that one.
@@ -630,7 +654,7 @@ impl App {
         // The cable takes what the tiles leave, so it grows with the window. The same height with
         // or without a phone, so plugging one in moves nothing.
         let width = ui.available_width();
-        let (cols, small) = tile_grid(width, 0.0, TILES.len());
+        let (cols, small) = tile_grid_most(width, 0.0, TILES.len(), TILES_ACROSS);
         let block = TILES.len().div_ceil(cols) as f32 * (small.y + TILE_GAP);
         // Everything else the first screen must show: page margin, gap, the row above the tiles,
         // and any battery warnings and limits.
@@ -764,7 +788,7 @@ impl App {
 
         let files_on = self.pick.files && self.pick.kinds.contains(&true);
         let apps_on = !mtp_only && self.pick.apps;
-        let picked = files_on || apps_on || (!mtp_only && self.pick.data);
+        let picked = files_on || apps_on || (!mtp_only && self.pick.saves_personal());
         let name = match (adb.as_slice(), mtp) {
             ([(model, _)], _) => model.clone(),
             ([_, ..], _) => format!("{} phones", adb.len()),
@@ -783,7 +807,7 @@ impl App {
             }
         });
         // Said before the phone shows its install screen, so the user expects it.
-        let needs = match (needs, !mtp_only && self.pick.data) {
+        let needs = match (needs, !mtp_only && self.pick.saves_personal()) {
             (needs, false) => needs,
             (None, true) => Some(HELPER_NOTE.into()),
             (Some(n), true) => Some(format!("{n}. {HELPER_NOTE}")),
@@ -872,7 +896,7 @@ impl App {
         mtp_only: bool,
         measured: Option<(u64, [u64; 5], u64)>,
     ) {
-        let (cols, each) = tile_grid(ui.available_width(), room, TILES.len());
+        let (cols, each) = tile_grid_most(ui.available_width(), room, TILES.len(), TILES_ACROSS);
         let full = ui.available_width();
         let sized = |bytes: u64| match bytes {
             0 => "None found".to_string(),
@@ -890,7 +914,10 @@ impl App {
                     let dim = i >= KINDS.len() && mtp_only;
                     let on = match i {
                         5 => !dim && self.pick.apps,
-                        6 => !dim && self.pick.data,
+                        FIRST_PERSONAL.. => {
+                            !dim && self.pick.data
+                                && self.pick.personal[PERSONAL_TILES[i - FIRST_PERSONAL]]
+                        }
                         k => self.pick.files && self.pick.kinds[k],
                     };
                     let line = match (i, measured, progress) {
@@ -899,8 +926,8 @@ impl App {
                         (0..6, _, Some((done, total))) if on => {
                             tile_progress(done[i], total[i], stopped)
                         }
-                        // Contacts and messages are saved once the files are in.
-                        (6, _, Some((done, total))) if on => match stopped {
+                        // Personal data is saved once the files are in.
+                        (FIRST_PERSONAL.., _, Some((done, total))) if on => match stopped {
                             true => "Not copied".to_string(),
                             false if done == total => "Saving".to_string(),
                             false => "Waiting".to_string(),
@@ -919,7 +946,9 @@ impl App {
                     if tile(ui, t, item, on, phase != Phase::Idle, dim, this) {
                         match i {
                             5 => self.pick.apps = !self.pick.apps,
-                            6 => self.pick.data = !self.pick.data,
+                            FIRST_PERSONAL.. => {
+                                toggle_personal(&mut self.pick, PERSONAL_TILES[i - FIRST_PERSONAL])
+                            }
                             k => toggle_kind(&mut self.pick, k),
                         }
                     }
@@ -1687,5 +1716,31 @@ mod tests {
         assert_eq!(pick.kinds, [false, true, false, false, false]);
         toggle_kind(&mut pick, 1);
         assert!(pick.files && !pick.kinds.contains(&true));
+    }
+
+    #[test]
+    fn first_personal_tile_after_personal_data_off_means_only_that_kind() {
+        let mut pick = Pick {
+            data: false,
+            ..Pick::default()
+        };
+
+        toggle_personal(&mut pick, 1);
+
+        assert!(pick.saves_personal());
+        assert_eq!(pick.personal, [false, true, false, false]);
+        toggle_personal(&mut pick, 1);
+        assert!(!pick.data && !pick.saves_personal());
+    }
+
+    #[test]
+    fn each_personal_tile_stands_for_its_own_kind() {
+        let names: Vec<&str> = PERSONAL_TILES
+            .iter()
+            .map(|p| restore::PERSONAL[*p])
+            .collect();
+        let tiles: Vec<&str> = TILES[FIRST_PERSONAL..].iter().map(|t| t.1).collect();
+
+        assert_eq!(names, tiles);
     }
 }

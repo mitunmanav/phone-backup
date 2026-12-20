@@ -1117,6 +1117,92 @@ fn picture_messages_saved_without_some_pictures_are_partly_saved() {
     );
 }
 
+/// A phone with one of each kind of personal data.
+fn phone_with_personal_data() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    phone.add_call("+919845012345", TIME, 60, 1);
+    phone.add_event("Dentist", TIME, TIME + 3600, "");
+    phone.add_text("+919845012345", TIME, 1, "See you soon");
+    phone
+}
+
+/// Personal data alone, of the kinds of `restore::PERSONAL` turned on in `personal`.
+fn personal(personal: [bool; 4]) -> Pick {
+    Pick {
+        personal,
+        ..personal_only()
+    }
+}
+
+#[test]
+fn only_the_picked_kinds_of_personal_data_are_read_and_saved() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+    // Contacts and Messages, of Contacts, Call history, Calendar and Messages.
+    let pick = personal([true, false, false, true]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let kinds: Vec<&str> = s.data.iter().map(|(k, _)| *k).collect();
+    assert_eq!(kinds, ["Contacts", "Messages", "Picture messages"]);
+    assert!(s.root.join("data/contacts.vcf").exists() && s.root.join("data/sms.txt").exists());
+    assert!(!s.root.join("data/call_log.txt").exists());
+    assert!(!s.root.join("data/calendar.txt").exists());
+    let lines = phone.shell_lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("call_log") || l.contains("calendar"))
+    );
+}
+
+#[test]
+fn a_kind_of_personal_data_left_out_keeps_its_last_copy() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet)
+        .unwrap()
+        .root;
+    let calls = text(&root, "data/call_log.txt");
+    phone.add_call("+919845054321", TIME + 60, 30, 2);
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+
+    adb_backup(
+        &phone,
+        "Pixel",
+        dest.path(),
+        personal([true, false, false, false]),
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(text(&root, "data/call_log.txt"), calls);
+    assert!(text(&root, "data/contacts.vcf").contains("Ravi Kumar"));
+    let sums = load_sums(&root).unwrap();
+    assert!(sums.keys().any(|k| k.as_str() == "data/call_log.txt"));
+    assert!(verify(&root, &quiet).is_ok());
+    assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
+fn no_kind_of_personal_data_picked_puts_no_helper_on_the_phone() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let dest = folder();
+    let pick = Pick {
+        apps: false,
+        personal: [false; 4],
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(phone.helpers_started(), 0);
+    assert!(s.data.is_empty(), "{:?}", s.data);
+    assert!(!s.root.join("data").exists());
+}
+
 /// The lines of each step a backup of `phone`'s personal data says, with its count of parts.
 fn steps(phone: &FakePhone) -> Vec<(String, usize, usize)> {
     let dest = folder();

@@ -608,7 +608,7 @@ pub fn adb_backup_run(
         changing.push(path.clone());
         changing.push(crypt::sealed_path(path));
     }
-    if pick.data {
+    if pick.saves_personal() {
         changing.extend(
             copy.sums
                 .0
@@ -645,8 +645,8 @@ pub fn adb_backup_run(
         .cloned()
         .collect();
 
-    let data = if pick.data {
-        save_personal(phone, &root, &rec, report)
+    let data = if pick.saves_personal() {
+        save_personal(phone, &root, &rec, pick.personal, report)
     } else {
         Personal::default()
     };
@@ -1359,6 +1359,7 @@ fn save_personal(
     phone: &dyn Device,
     root: &Path,
     rec: &Recorder,
+    kinds: [bool; 4],
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
@@ -1376,12 +1377,17 @@ fn save_personal(
     };
     let dir = root.at(&BackupRel::fixed(DATA));
     let mut out = Personal::default();
-    for (label, file, query) in QUERIES {
+    // A kind left out is not read, and keeps its last copy in the backup.
+    let picked = QUERIES
+        .iter()
+        .filter(|(label, ..)| kinds.get(kind_of(label)).copied().unwrap_or(false));
+    let total = kinds.iter().filter(|on| **on).count();
+    for &(label, file, query) in picked {
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
             break;
         }
-        let (done, total) = kind_step(label);
+        let done = kinds.iter().take(kind_of(label)).filter(|on| **on).count();
         report(Msg::Step {
             done,
             total,
@@ -1461,17 +1467,15 @@ fn save_personal(
     out
 }
 
-/// Where the list `label` of [`QUERIES`] stands among the kinds of personal data a backup saves
-/// (`restore::PERSONAL`), counted from 0, and how many kinds there are. Picture messages are
-/// part of Messages.
-fn kind_step(label: &str) -> (usize, usize) {
+/// Which of the kinds of personal data (`restore::PERSONAL`) the list `label` of [`QUERIES`]
+/// belongs to. Picture messages are part of Messages.
+fn kind_of(label: &str) -> usize {
     let kind = if label == "Picture messages" {
         "Messages"
     } else {
         label
     };
-    let at = PERSONAL.iter().position(|k| *k == kind).unwrap_or(0);
-    (at, PERSONAL.len())
+    PERSONAL.iter().position(|k| *k == kind).unwrap_or(0)
 }
 
 /// Saves one kind of personal data in `dir`: the helper's JSON, then the text a restore reads,
@@ -1621,7 +1625,7 @@ mod tests {
         phone.pulls_before_stop = 0;
         phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let out = save_personal(&phone, dir.path(), &rec, &|_| {});
+        let out = save_personal(&phone, dir.path(), &rec, [true; 4], &|_| {});
 
         assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);

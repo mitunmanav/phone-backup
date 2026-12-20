@@ -113,7 +113,8 @@ pub struct Pick {
     /// Backup only: a file whose size and time are unchanged is still compared by contents, and
     /// copied when they differ. Off by default, as it reads every file again.
     pub check_contents: bool,
-    /// Restore only: which of `PERSONAL` to put back, when `data` is on.
+    /// Which of `PERSONAL` to save or put back, when `data` is on. A backup saves Messages with
+    /// its picture messages; a kind left out keeps its last copy in the backup.
     pub personal: [bool; 4],
     /// Restore only: copy files even though the phone did not say how much space is free, or
     /// the backup's lists were changed since they were signed, as the user chose after being
@@ -147,6 +148,12 @@ impl Default for Pick {
 }
 
 impl Pick {
+    /// True when the backup saves personal data: `data` is on with one of `personal` at least.
+    /// Otherwise the helper app never goes on the phone.
+    pub fn saves_personal(&self) -> bool {
+        self.data && self.personal.contains(&true)
+    }
+
     /// The top-level folders of the phone's storage that can hold a file to copy, or None when
     /// any can. "" stands for files that are not in any folder.
     pub(crate) fn wanted_tops(&self) -> Option<BTreeSet<&str>> {
