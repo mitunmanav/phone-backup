@@ -38,6 +38,8 @@ impl App {
             wifi,
             battery,
             level: battery.or(Some(82)),
+            // A phone low on battery is not charging; the others are.
+            charging: Some(battery.is_none()),
             form: if model.contains("TV") {
                 phone::Form::Tv
             } else {

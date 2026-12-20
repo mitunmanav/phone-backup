@@ -117,6 +117,10 @@ struct State {
     airplane_at_push: Vec<bool>,
     /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
     stay_on: Option<u8>,
+    /// The phone does not let "stay awake while charging" be changed.
+    stay_on_refused: bool,
+    /// Whether a charger powers the phone, as `dumpsys battery` says; None: it says nothing.
+    charging: Option<bool>,
     /// Stop is pressed on these buttons once a shell line holding this text has run.
     stop_after_line: Option<(String, Cancel)>,
     /// After this many shell lines, the phone is gone before it runs the next.
@@ -215,6 +219,16 @@ impl FakePhone {
     /// "Stay awake while charging" now; None while it is not set.
     pub fn stay_on(&self) -> Option<u8> {
         self.state().stay_on
+    }
+
+    /// The phone refuses to change "stay awake while charging", as some phones' makers set it.
+    pub fn refuse_stay_on(&self) {
+        self.state().stay_on_refused = true;
+    }
+
+    /// A charger powers the phone (true) or none does (false), as `dumpsys battery` says.
+    pub fn set_charging(&self, on: bool) {
+        self.state().charging = Some(on);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -863,11 +877,21 @@ impl FakePhone {
                 _ => "Unknown command\n".into(),
             });
         }
+        if line == "dumpsys battery" {
+            return Ok(s.charging.map_or(String::new(), |on| {
+                format!(
+                    "Current Battery Service state:\n  AC powered: false\n  USB powered: {on}\n  Wireless powered: false\n  level: 80\n"
+                )
+            }));
+        }
         if let Some(rest) = line.strip_prefix("settings ")
             && let Some((verb, rest)) = rest.split_once(" global stay_on_while_plugged_in")
         {
             return Ok(match (verb, rest.trim().parse()) {
                 ("get", _) => s.stay_on.map_or("null".into(), |v| v.to_string()) + "\n",
+                ("put", Ok(_)) if s.stay_on_refused => {
+                    "java.lang.SecurityException: Permission denial\n".into()
+                }
                 ("put", Ok(v)) => {
                     s.stay_on = Some(v);
                     String::new()

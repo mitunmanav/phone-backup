@@ -423,6 +423,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: Default::default(),
         }
     }

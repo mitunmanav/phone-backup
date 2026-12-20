@@ -86,6 +86,21 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
     }
 }
 
+/// True when nothing can keep the phone awake during a backup: in File transfer mode, or when no
+/// charger powers a phone, so "stay awake while charging" does nothing.
+fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
+    mtp_only
+        || phones.iter().any(|p| {
+            matches!(
+                p,
+                Phone::Adb {
+                    charging: Some(false),
+                    ..
+                }
+            )
+        })
+}
+
 /// Switches one kind of personal data, `p` of `restore::PERSONAL`. With personal data off
 /// altogether, turning one on means only that one.
 fn toggle_personal(pick: &mut Pick, p: usize) {
@@ -650,6 +665,7 @@ impl App {
             None
         };
         let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
+        let lock_warning = self.lock_warning(ready, mtp_only, busy);
 
         // The cable takes what the tiles leave, so it grows with the window. The same height with
         // or without a phone, so plugging one in moves nothing.
@@ -672,7 +688,8 @@ impl App {
                 )
             })
             .count() as f32
-            + f32::from(u8::from(sizes_err.is_some()));
+            + f32::from(u8::from(sizes_err.is_some()))
+            + f32::from(u8::from(lock_warning.is_some()));
         let limits_row = if self.pick.limits().is_empty() {
             0.0
         } else {
@@ -692,6 +709,9 @@ impl App {
         self.hero(ui, t, hero);
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
+        if let Some(w) = &lock_warning {
+            ui.add(egui::Label::new(RichText::new(w).color(t.warning)).wrap());
+        }
         if let Some(why) = sizes_err {
             ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
         }
@@ -1015,6 +1035,18 @@ impl App {
                 }
             },
         );
+    }
+
+    /// The warning that the phone may lock during the backup: while a backup runs, what it said;
+    /// before one, when nothing can keep the phone awake (File transfer mode, or a phone no
+    /// charger powers, where "stay awake while charging" does nothing).
+    fn lock_warning(&self, ready: bool, mtp_only: bool, busy: bool) -> Option<String> {
+        if busy {
+            return self.job_warning.clone().filter(|_| self.job == Job::Backup);
+        }
+        let phones = self.phones.as_deref().unwrap_or_default();
+        (ready && self.result.is_none() && may_lock(phones, mtp_only))
+            .then(|| phone::MAY_LOCK.to_string())
     }
 
     /// Ends a reading of the phone's sizes under way, as a job starts: its phone command is
@@ -1716,6 +1748,27 @@ mod tests {
         assert_eq!(pick.kinds, [false, true, false, false, false]);
         toggle_kind(&mut pick, 1);
         assert!(pick.files && !pick.kinds.contains(&true));
+    }
+
+    fn phone(charging: Option<bool>) -> Phone {
+        Phone::Adb {
+            serial: "S1".into(),
+            model: "Pixel".into(),
+            wifi: false,
+            battery: None,
+            level: Some(80),
+            charging,
+            form: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_phone_may_lock_without_a_charger_or_in_file_transfer_mode() {
+        assert!(!may_lock(&[phone(Some(true))], false));
+        assert!(may_lock(&[phone(Some(false))], false));
+        // A phone that does not say is not warned of: a wrong warning is worse than none.
+        assert!(!may_lock(&[phone(None)], false));
+        assert!(may_lock(&[], true));
     }
 
     #[test]

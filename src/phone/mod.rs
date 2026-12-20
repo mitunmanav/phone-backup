@@ -22,7 +22,10 @@ pub use adb::{
     storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
-pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
+pub use awake::{
+    AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_left_on, awake_marked, awake_marks, charging,
+    stay_awake,
+};
 pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 #[cfg(feature = "fuzzing")]
@@ -63,6 +66,8 @@ pub enum Phone {
         battery: Option<u8>,
         /// The battery level whenever the phone gives it.
         level: Option<u8>,
+        /// Whether a charger powers the phone; None when it does not say.
+        charging: Option<bool>,
         form: Form,
     },
     /// Plugged in with USB debugging on, but "Allow" not tapped yet.

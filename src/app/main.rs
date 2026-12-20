@@ -386,6 +386,9 @@ struct App {
     sizes_cancel: job::Cancel,
     /// Why the phone with this serial could not tell its sizes, until a reading works.
     sizes_err: Option<(String, String)>,
+    /// What the running job said the user should know, such as a phone that may lock: shown
+    /// until the next job starts.
+    job_warning: Option<String>,
     /// The number of the newest Wi-Fi request; older answers are dropped.
     wifi_req: u64,
     /// Diagnostics are being written.
@@ -801,6 +804,7 @@ impl App {
             measure_after: None,
             sizes_cancel: job::Cancel::new(),
             sizes_err: None,
+            job_warning: None,
             wifi_req: 0,
             diag_working: false,
             diag_err: None,

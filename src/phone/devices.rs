@@ -22,6 +22,7 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             serial,
             battery,
             level,
+            charging,
             form,
             ..
         } = p
@@ -29,6 +30,7 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             let out = phone_state(serial);
             *battery = low_battery(&out);
             *level = battery_level(&out);
+            *charging = on_charger(&out);
             *form = form_in(&out);
         }
     }
@@ -269,6 +271,7 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
                     wifi,
                     battery: None,
                     level: None,
+                    charging: None,
                     form: Form::Phone,
                 });
             }
@@ -315,6 +318,21 @@ fn battery_level(dumpsys: &str) -> Option<u8> {
         .find_map(|l| l.trim().strip_prefix("level: ")?.parse().ok())
 }
 
+/// Whether a charger (AC, USB, wireless, dock) powers the phone, from `dumpsys battery`; None
+/// when it names no charger.
+pub(crate) fn on_charger(dumpsys: &str) -> Option<bool> {
+    let mut said = None;
+    for line in dumpsys.lines().map(str::trim) {
+        if line.ends_with("powered: true") {
+            return Some(true);
+        }
+        if line.ends_with("powered: false") {
+            said = Some(false);
+        }
+    }
+    said
+}
+
 /// The level from `dumpsys battery` when it is under 20% and no charger (AC, USB, wireless,
 /// dock) is powering the phone.
 fn low_battery(dumpsys: &str) -> Option<u8> {
@@ -351,6 +369,7 @@ mod tests {
                     wifi: false,
                     battery: None,
                     level: None,
+                    charging: None,
                     form: Form::Phone,
                 }
         );
@@ -402,6 +421,7 @@ mod tests {
             wifi: is_wifi(serial),
             battery: None,
             level: None,
+            charging: None,
             form: Form::Phone,
         }
     }
@@ -478,6 +498,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: Form::Tv,
         };
         for adb in [vec![Phone::Unauthorized], vec![tv], vec![Phone::Stuck]] {

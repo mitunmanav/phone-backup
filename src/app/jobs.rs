@@ -84,6 +84,8 @@ impl App {
                     dest.display()
                 ));
             } else if adb.is_empty() {
+                // Over File transfer nothing can keep the phone awake.
+                report(Msg::Warning(phone::MAY_LOCK.into()));
                 match backup::mtp_backup(&dest, &pick, report) {
                     Ok(mut s) => {
                         prune(&mut s);
@@ -95,9 +97,27 @@ impl App {
                 // One phone failing (say, unplugged) must not skip the others.
                 for (serial, model) in &adb {
                     let device = phone::AdbDevice::new(serial.as_str());
-                    let _awake = phone::stay_awake(&device, &phone::awake_marks());
-                    match backup::adb_backup(&device, model, &dest, pick.clone(), report) {
+                    let (_awake, warning) = phone::awake_for_job(&device, &phone::awake_marks());
+                    if let Some(w) = warning {
+                        report(Msg::Warning(w.into()));
+                    }
+                    // The charger is read again every few minutes while the backup runs; what
+                    // it finds goes out with the backup's next message.
+                    let (stop_watch, watched) = watch_charging(serial.to_string());
+                    let with_charger = |m: Msg| {
+                        if let Ok(w) = watched.try_recv() {
+                            report(Msg::Warning(w.into()));
+                        }
+                        report(m);
+                    };
+                    let backed_up =
+                        backup::adb_backup(&device, model, &dest, pick.clone(), &with_charger);
+                    drop(stop_watch);
+                    match backed_up {
                         Ok(mut s) => {
+                            if warning == Some(phone::AWAKE_REFUSED) {
+                                s.notes.push(phone::AWAKE_REFUSED.into());
+                            }
                             prune(&mut s);
                             done.push(s)
                         }
@@ -159,6 +179,7 @@ impl App {
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;
+        self.job_warning = None;
         true
     }
 
@@ -626,6 +647,32 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
     out
 }
 
+/// How often the phone's charger is read again while a backup runs.
+const CHARGING_EVERY: Duration = Duration::from_secs(180);
+
+/// Reads every [`CHARGING_EVERY`] whether a charger still powers the phone `serial`, until the
+/// returned sender is dropped. The receiver hears [`phone::MAY_LOCK`] each time none does.
+fn watch_charging(
+    serial: String,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<&'static str>,
+) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (stop, stopped) = channel::<()>();
+    let (tell, told) = channel();
+    thread::spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(CHARGING_EVERY) {
+            if phone::charging(&phone::AdbDevice::new(serial.as_str())) == Some(false)
+                && tell.send(phone::MAY_LOCK).is_err()
+            {
+                break;
+            }
+        }
+    });
+    (stop, told)
+}
+
 /// What a backup says while it removes older versions.
 const REMOVING_OLDER: &str = "Removing older versions…";
 
@@ -906,6 +953,21 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_from_a_backup_shows_until_the_next_job_starts() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+
+        app.on_event(Event::Msg(id, Msg::Warning(phone::MAY_LOCK.into())));
+
+        assert_eq!(app.job_warning.as_deref(), Some(phone::MAY_LOCK));
+        app.busy.store(false, Ordering::Relaxed);
+        assert!(app.begin(Job::Backup));
+        assert_eq!(app.job_warning, None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn a_job_that_starts_ends_the_reading_of_the_phones_sizes() {
         let mut app = app();
         let reading = app.sizes_cancel.clone();
@@ -925,6 +987,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: Default::default(),
         }]);
         app.pick.files = false;
@@ -1031,6 +1094,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: phone::Form::Phone,
         }]);
         app.from = Some("old".into());

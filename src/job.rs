@@ -348,6 +348,9 @@ pub enum Msg {
     FolderSizes(Vec<(PathBuf, u64)>),
     /// The job needs this backup's password first.
     Locked(PathBuf),
+    /// What the user should know while the job runs, such as a phone that may lock during it:
+    /// shown until the job ends.
+    Warning(String),
 }
 
 /// Keeps Windows from sleeping while this thread runs a job; `false` lets it sleep again.

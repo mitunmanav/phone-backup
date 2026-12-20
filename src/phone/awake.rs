@@ -6,7 +6,7 @@
 
 use super::Device;
 use super::changed::{Changed, mark_of, put_back_left};
-use super::devices::is_wifi;
+use super::devices::{is_wifi, on_charger};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -93,6 +93,39 @@ pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a
         // Not put back when the phone did not take it: the guard does that at the end.
         true
     })
+}
+
+/// What a backup tells the user when the phone may lock during it: it is not charging, so "stay
+/// awake while charging" does nothing.
+pub const MAY_LOCK: &str = "Your phone may lock during the backup. Plug it into a charger, or set the screen timeout to its longest.";
+
+/// What a job tells the user when the phone would not take "stay awake while charging".
+pub const AWAKE_REFUSED: &str = "The phone did not let Phone Backup keep it awake, so it may lock during the backup. Keep it unlocked, or set the screen timeout to its longest.";
+
+/// Whether a charger powers the phone, from `dumpsys battery`; None when the phone does not say.
+pub fn charging(device: &dyn Device) -> Option<bool> {
+    on_charger(&device.shell_to_end("dumpsys battery").ok()?)
+}
+
+/// [`stay_awake`] for a job, with what to tell the user, if anything: [`AWAKE_REFUSED`] when the
+/// phone did not take the setting, else [`MAY_LOCK`] when no charger powers it, so the setting
+/// does nothing. Nothing when the phone gives no answer on its charger: no warning is better
+/// than a wrong one.
+pub fn awake_for_job<'a>(
+    device: &'a dyn Device,
+    marks: &Path,
+) -> (Option<Changed<'a>>, Option<&'static str>) {
+    let awake = stay_awake(device, marks);
+    let held = awake.is_some()
+        && get(device).is_some_and(|v| v.unwrap_or(0) & EVERY_CHARGER == EVERY_CHARGER);
+    let warning = if !held {
+        Some(AWAKE_REFUSED)
+    } else if charging(device) == Some(false) {
+        Some(MAY_LOCK)
+    } else {
+        None
+    };
+    (awake, warning)
 }
 
 /// When a job left the setting changed (see `stay_awake`), puts it back: Some(true) when it did,
