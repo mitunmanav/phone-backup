@@ -64,7 +64,7 @@ header .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-cont
 .logo { display: inline-grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; }
 .logo > * { max-width: 100%; max-height: 100%; }
 nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
-.nav-link { color: var(--ink); min-height: 44px; min-width: 44px; justify-content: center; display: inline-flex; align-items: center; gap: 8px; padding: 0 4px; text-decoration: none; font: 500 1.05rem var(--pixel); }
+.nav-link { color: var(--ink); min-height: 44px; min-width: 44px; justify-content: center; display: inline-flex; align-items: center; gap: 8px; padding: 0 4px; text-decoration: none; font: 500 1.05rem var(--pixel); transition: color 150ms ease; }
 .nav-link[aria-current="page"] { color: var(--accent); text-decoration: underline; text-decoration-thickness: 4px; text-underline-offset: 6px; }
 @media (hover: hover) and (pointer: fine) { .nav-link:hover { color: var(--accent); } }
 .nav-link svg { flex-shrink: 0; }
@@ -75,8 +75,9 @@ nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
 .theme {
   display: inline-grid; place-items: center; width: 44px; height: 44px; padding: 0; margin-left: 4px;
   border: 0; background: transparent; color: var(--ink); cursor: pointer;
+  transition: transform 120ms var(--ease-out), background-color 150ms ease;
 }
-.theme:active { transform: translateY(2px); }
+.theme:active { transform: translateY(2px); transition-duration: 60ms; }
 @media (hover: hover) and (pointer: fine) { .theme:hover { background: var(--surface); } }
 .theme [data-px] { display: none; width: 24px; height: 24px; }
 :root:not([data-theme]) .theme .auto, [data-theme="light"] .theme .sun, [data-theme="dark"] .theme .moon { display: block; }
@@ -102,10 +103,11 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   font: 700 1.1rem var(--pixel); text-decoration: none; color: var(--ink); background: var(--face);
   box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge), 0 8px 0 0 var(--edge);
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  transition: transform 120ms var(--ease-out);
 }
 .btn.primary { --edge: var(--deep); --face: var(--accent); color: var(--on-accent); }
 .btn [data-px] { width: 20px; height: 20px; }
-.btn:active { transform: translateY(4px); box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge); }
+.btn:active { transform: translateY(4px); transition-duration: 60ms; box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge); }
 @media (hover: hover) and (pointer: fine) {
   .btn:hover { --face: var(--surface); }
   /* Mixing toward ink darkens copper in light mode and lightens it in dark, so label contrast only improves. */
@@ -164,10 +166,12 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   .walker > span { animation: turn 6s steps(1) infinite; }
   .walker .c-load, .walker .c-up { animation: carry 6s steps(1) infinite; }
   .walker .c-body { display: inline; animation: empty 6s steps(1) infinite; }
-  .walker.waving, .walker.waving * { animation-play-state: paused; }
+  .walker.waving, .walker.waving > span, .walker.waving .c-load, .walker.waving .c-up, .walker.waving .c-body, .walker.waving .c-legs > g { animation-play-state: paused; }
+  .walker.waving .c-wave { animation: blink .4s steps(1) 4 both; }
 }
 /* Pause: top right of the scene; pressed, it shows the copper frame and the courier stops where he is. */
-.world .pause { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; padding: 10px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; box-shadow: var(--frame); }
+.world .pause { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; padding: 10px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; box-shadow: var(--frame); transition: transform 120ms var(--ease-out); }
+.world .pause:active { transform: translateY(2px); transition-duration: 60ms; }
 .world .pause[aria-pressed="true"] { color: var(--accent); box-shadow: 0 -4px 0 0 var(--accent), 0 4px 0 0 var(--accent), -4px 0 0 0 var(--accent), 4px 0 0 0 var(--accent); }
 .world .pause [data-px] { width: 24px; height: 24px; color: inherit; }
 /* Off screen, or in a hidden tab, nothing keeps moving: the walker, his legs and the clouds pause. */
@@ -264,8 +268,11 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .tree ul ul { padding-left: 22px; border-left: 4px solid var(--line); margin-left: 8px; }
 /* Long phone names and paths wrap instead of being cut off at large text sizes. */
 .tree li { overflow-wrap: anywhere; }
-/* Rows arrive top to bottom once on load, like files landing in the backup. --i is the row number. */
-.tree li > span { display: inline-block; max-width: 100%; line-height: 1.5; animation: arrive 360ms var(--ease-out) both; animation-delay: calc(1.2s + var(--i) * 50ms); }
+/* Rows arrive top to bottom when the tree is first seen, like files landing in the backup. --i is the row number, set when pixel.js adds .in. */
+.tree li > span { display: inline-block; max-width: 100%; line-height: 1.5; }
+@media (prefers-reduced-motion: no-preference) {
+  .tree.in li > span { animation: arrive 360ms var(--ease-out) both; animation-delay: calc(var(--i) * 45ms); }
+}
 @keyframes arrive { from { opacity: 0; transform: translateX(-8px); } }
 .tree .dir { font-weight: 700; }
 /* A pixel folder before each folder name. */
@@ -328,7 +335,8 @@ section { padding: 72px 0; border-top: 4px solid var(--line); }
   background: var(--surface); box-shadow: var(--frame); color: var(--ink); text-decoration: none; font: 500 1rem var(--pixel);
 }
 .map [data-px] { width: 24px; height: 24px; }
-.map a:active { transform: translateY(4px); }
+.map a { transition: transform 120ms var(--ease-out), color 150ms ease; }
+.map a:active { transform: translateY(4px); transition-duration: 60ms; }
 @media (hover: hover) and (pointer: fine) { .map a:hover { color: var(--accent); } }
 /* On a phone the signs stack in two columns; a cable through wrapped rows would read as a strike-through. */
 @media (max-width: 600px) { .map { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .map::before { display: none; } .map a { font-size: .9rem; padding: 8px 10px; } }
@@ -437,8 +445,8 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .theme:active, .btn:active { transform: none; }
-  .tree li > span { animation: none; }
+  .theme:active, .btn:active, .map a:active, .world .pause:active { transform: none; }
+  .map a:active { color: var(--accent); }
 }
 @keyframes fade { from { opacity: 0; } }
 

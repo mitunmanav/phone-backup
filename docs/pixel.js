@@ -71,6 +71,17 @@
 
   const still = matchMedia("(prefers-reduced-motion: reduce)");
 
+  // The folder tree's rows arrive when the tree is first seen, not while it waits far below the page.
+  const tree = document.querySelector(".tree");
+  if (tree) {
+    const seen = new IntersectionObserver((entries, watcher) => entries.forEach(e => {
+      if (!e.isIntersecting) return;
+      tree.classList.add("in");
+      watcher.disconnect();
+    }));
+    seen.observe(tree);
+  }
+
   // A scene that is off screen, or a tab that is hidden, stops moving, so it costs nothing while you read or switch away.
   const watcher = new IntersectionObserver(entries => entries.forEach(e => e.target.classList.toggle("away", !e.isIntersecting)));
   for (const scene of document.querySelectorAll(".world, .page-world")) watcher.observe(scene);
@@ -97,11 +108,11 @@
       pause.setAttribute("aria-pressed", on);
       walker.parentElement.classList.toggle("paused", on);
     });
-    // Click him and he waves, as in the app.
+    // Click him and he waves, as in the app. The arm blinks for about a second and a half (site.css), then he walks on.
     walker.addEventListener("click", () => {
-      if (still.matches || walker.classList.contains("waving")) return;
+      if (walker.classList.contains("waving")) return;
       walker.classList.add("waving");
-      setTimeout(() => walker.classList.remove("waving"), 1200);
+      setTimeout(() => walker.classList.remove("waving"), 1700);
     });
   }
 
