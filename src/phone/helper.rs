@@ -1749,8 +1749,10 @@ mod tests {
     #[test]
     fn the_carried_version_is_the_one_in_the_helpers_build_file() {
         let gradle = include_str!("../../companion/build.gradle.kts");
+        let wanted = format!("versionCode = {}", carried_version());
+        // A Windows checkout may have CRLF line endings, so compare each line without its end.
         assert!(
-            gradle.contains(&format!("versionCode = {}\n", carried_version())),
+            gradle.lines().any(|line| line.trim() == wanted),
             "{}",
             carried_version()
         );
