@@ -2658,8 +2658,11 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dest = tmp.path();
             let all = Pick::default();
-            // A phone has apps of its own to save; a fresh emulator may have none.
-            let has_apps = !shell(&serial, "pm list packages -3").trim().is_empty();
+            // A phone has apps of its own to save; a fresh emulator may have none. The
+            // helper app this backup installs is not one of them.
+            let has_apps = shell(&serial, "pm list packages -3")
+                .lines()
+                .any(|l| !l.trim().is_empty() && l.trim() != "package:org.phonebackup.companion");
             let first = adb_backup(&phone(), "E2E", dest, all.clone(), &quiet).unwrap();
             println!(
                 "first: files {} copied {} errors {:?} data {:?}",
@@ -3141,7 +3144,7 @@ mod tests {
             let cancel = Cancel::new();
             let _job = cancel.enter();
             let stop_when_saving = |m: Msg| {
-                if matches!(&m, Msg::Status(s) if s.starts_with("Saving contacts")) {
+                if matches!(&m, Msg::Step { line, .. } if line.starts_with("Saving contacts")) {
                     cancel.stop();
                 }
             };
@@ -3534,7 +3537,9 @@ mod tests {
             };
             let sent = std::cell::Cell::new(false);
             let send_while_saving = |m: Msg| {
-                if !sent.get() && matches!(&m, Msg::Status(s) if s.starts_with("Saving contacts")) {
+                if !sent.get()
+                    && matches!(&m, Msg::Step { line, .. } if line.starts_with("Saving contacts"))
+                {
                     sent.set(true);
                     let _ = adb()
                         .args(["-s", &serial, "emu", "sms", "send", "5550123", &text])
