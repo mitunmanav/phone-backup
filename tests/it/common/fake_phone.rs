@@ -1569,30 +1569,50 @@ fn clean_up(s: &mut State, line: &str) -> String {
     out
 }
 
-/// A restore's publish line: each step moves `T` to `F` when `T` has the given size and no
-/// file is at `F`, printing `OK:i`, or `HAD:i` when one is.
+/// A restore's publish line: one `stat` of the line's copies, then a `case` step per copy
+/// that moves `T` to `F` when the `stat` found `T` with the given size and no file is at `F`,
+/// printing `OK:i`, or `HAD:i` when one is.
 fn publish(s: &mut State, line: &str) -> String {
+    // What the line's one `stat` prints for the copies it finds: `path|size`, a line each,
+    // with a line break on each side as the `case`s see it.
+    let mut seen = String::from("\n");
+    if let Some((_, rest)) = line.split_once("s=$(stat -c '%n|%s' ")
+        && let Some((args, _)) = rest.split_once(" 2>/dev/null);")
+    {
+        for temp in words(args) {
+            if let Some((bytes, _)) = s.files.get(&temp) {
+                let size = s.size(&temp, bytes);
+                seen += &format!("{temp}|{size}\n");
+            }
+        }
+    }
+    seen += "\n";
     let mut out = String::new();
-    for step in line.split("[ \"$(stat").skip(1) {
-        let w = words(step);
+    for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
+        // The pattern holds the copy and its size, quoted; the body names its place and step.
+        let Some((pattern, body)) = step.split_once("\"$nl\"*) ") else {
+            continue;
+        };
+        let Some((pattern, size)) = pattern
+            .strip_prefix("*\"$nl\"")
+            .and_then(|p| p.rsplit_once("\"|\""))
+        else {
+            continue;
+        };
+        let temp = words(pattern).into_iter().next().unwrap_or_default();
+        let size = words(size).into_iter().next().unwrap_or_default();
+        let w = words(body);
         let after = |key: &str| {
             let at = w.iter().position(|x| x == key)?;
             w.get(at + 1).cloned()
         };
-        let (Some(size), Some(to), Some(n)) = (after("="), after("-e"), after("echo")) else {
+        let (Some(to), Some(n)) = (after("-e"), after("echo")) else {
             continue;
         };
         let Some(i) = n.strip_prefix("HAD:") else {
             continue;
         };
-        let Some(temp) = after("mv") else {
-            continue;
-        };
-        let whole = s
-            .files
-            .get(&temp)
-            .is_some_and(|(b, _)| b.len().to_string() == size);
-        if !whole {
+        if !seen.contains(&format!("\n{temp}|{size}\n")) {
             continue;
         }
         if exists(s, &to) {
