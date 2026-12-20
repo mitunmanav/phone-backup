@@ -115,11 +115,17 @@ pub fn is_fat(path: &Path) -> bool {
 /// The most a FAT32 drive can hold in one file: 4 GB less one byte.
 pub const FAT32_MOST: u64 = 4_294_967_295;
 
-/// True when the drive holding `path` is FAT32 or FAT, which cannot hold a file of more than
-/// `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only when
-/// the drive is surely FAT32.
+/// True when a drive's file-system name is FAT32 or older FAT, which cannot hold a file of
+/// more than `FAT32_MOST` bytes.
+fn fat_limited(kind: &str) -> bool {
+    kind.starts_with("FAT")
+}
+
+/// True when the drive holding `path` is FAT32 or older FAT, which cannot hold a file of more
+/// than `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only
+/// when the drive is surely such a FAT drive.
 pub fn is_fat32(path: &Path) -> bool {
-    file_system(path).is_some_and(|kind| kind.starts_with("FAT"))
+    file_system(path).is_some_and(|kind| fat_limited(&kind))
 }
 
 /// Other systems are only used for tests and development: their drives keep exact times.
@@ -1255,6 +1261,18 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    /// FAT32 and older FAT cannot hold a file of 4 GB or more; exFAT, NTFS, an empty name or
+    /// one that does not say is not such a drive.
+    #[test]
+    fn only_a_fat_or_fat32_name_cannot_hold_4_gb_files() {
+        for name in ["FAT32", "FAT", "FAT16", "FAT12"] {
+            assert!(fat_limited(name), "{name}");
+        }
+        for name in ["exFAT", "EXFAT", "NTFS", "", "ReFS", "UNKNOWN"] {
+            assert!(!fat_limited(name), "{name}");
+        }
     }
 
     /// The drive of a path that does not exist, or that no drive letter names, gets one flush

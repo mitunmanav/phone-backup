@@ -74,18 +74,33 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
 
-/// The bytes history keeps of an existing copy that a new one replaces: on a drive without
-/// hard links (FAT, exFAT) the whole old copy, since it is kept by copying it; elsewhere a hard
-/// link costs no room.
-pub(crate) fn kept_bytes(stamp: Option<Stamp>, fat: bool) -> Option<u64> {
-    stamp.filter(|_| fat).map(|(len, _)| len)
+/// The bytes history keeps of the old copies a new one replaces: on a drive without hard links
+/// (FAT, exFAT) the whole old copy at `local` and a plain copy beside a sealed one, since
+/// history keeps both by copying them; elsewhere a hard link costs no room.
+pub(crate) fn kept_bytes(
+    local: &Path,
+    stamp: impl Fn(&Path) -> Option<Stamp>,
+    fat: bool,
+) -> Option<u64> {
+    if !fat {
+        return None;
+    }
+    let kept = stamp(local);
+    let plain = plain_path(local);
+    let beside = if plain == local { None } else { stamp(&plain) };
+    if kept.is_none() && beside.is_none() {
+        return None;
+    }
+    let kept = kept.map_or(0, |(len, _)| len);
+    let beside = beside.map_or(0, |(len, _)| len);
+    Some(kept.saturating_add(beside))
 }
 
-/// The line for a phone file left out because the backup drive is FAT32, which holds no file
-/// of 4 GB or more.
+/// The line for a phone file left out because the backup drive's format cannot hold files of
+/// 4 GB or more.
 pub(crate) fn too_big_for_fat32(name: &str) -> String {
     format!(
-        "{name} was not backed up because the backup drive is FAT32, which cannot hold files of 4 GB or more. Use a drive formatted as exFAT or NTFS, then back up again."
+        "{name} was not backed up because the backup drive's format (FAT32 or older FAT) cannot hold files of 4 GB or more. Use a drive formatted as exFAT or NTFS, then back up again."
     )
 }
 
@@ -481,6 +496,30 @@ mod tests {
                 "{local_len} bytes, phone {phone_time}, local {local_time}"
             );
         }
+    }
+
+    /// On a drive without hard links history keeps a job's old sealed copy and the plain copy
+    /// beside it when both are there, so the space check counts both; with hard links, neither.
+    #[test]
+    fn kept_bytes_counts_a_sealed_copy_and_the_plain_one_beside_it() {
+        let sealed = Path::new("root/files/a.jpg.pbenc");
+        let plain = Path::new("root/files/a.jpg");
+        let stamp = |p: &Path| match p {
+            p if p == sealed => Some((42, 0)),
+            p if p == plain => Some((30, 0)),
+            _ => None,
+        };
+        assert_eq!(kept_bytes(sealed, stamp, true), Some(72));
+        assert_eq!(kept_bytes(plain, stamp, true), Some(30));
+        assert_eq!(kept_bytes(sealed, stamp, false), None);
+        let sealed_only = |p: &Path| (p == sealed).then_some((42, 0));
+        assert_eq!(kept_bytes(sealed, sealed_only, true), Some(42));
+        let plain_only = |p: &Path| (p == plain).then_some((30, 0));
+        assert_eq!(kept_bytes(sealed, plain_only, true), Some(30));
+        let none = |_: &Path| None;
+        assert_eq!(kept_bytes(sealed, none, true), None);
+        let huge = |p: &Path| (p == sealed || p == plain).then_some((u64::MAX, 0));
+        assert_eq!(kept_bytes(sealed, huge, true), Some(u64::MAX));
     }
 
     #[test]

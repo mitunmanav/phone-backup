@@ -763,7 +763,7 @@ async fn walk(
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = kept_bytes(f.had, disk.fat);
+                let kept_copy = kept_bytes(&f.local, |p| disk.stamp(p), disk.fat);
                 let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
                 if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);
