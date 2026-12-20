@@ -14,6 +14,7 @@ use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
+use phone_backup::phone::helper_version;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use std::fs;
@@ -1271,6 +1272,89 @@ fn the_backup_notice_closes_when_an_error_ends_the_backup() {
     assert!(r.is_err());
     assert_eq!(at_listing, ["backup"]);
     assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+/// Backs up `phone`'s personal data, with the helper kept between backups when `keep`, and
+/// gives what the backup said as it went.
+fn back_up_personal(phone: &FakePhone, dest: &Path, keep: bool) -> Vec<String> {
+    let said = std::cell::RefCell::new(Vec::new());
+    let pick = Pick {
+        keep_helper: keep,
+        ..personal_only()
+    };
+    let s = adb_backup(phone, "Pixel", dest, pick, &|m| {
+        if let Msg::Status(s) = m {
+            said.borrow_mut().push(s);
+        }
+    })
+    .unwrap();
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    said.into_inner()
+}
+
+#[test]
+fn the_helper_is_installed_for_each_backup_and_removed_after_unless_kept() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+
+    let said = back_up_personal(&phone, dest.path(), false);
+    back_up_personal(&phone, dest.path(), false);
+
+    assert_eq!(phone.helper_installs(), 2);
+    assert_eq!(phone.helper_on_phone(), None);
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("Removing Phone Backup Helper"))
+    );
+}
+
+#[test]
+fn a_kept_helper_of_this_apps_version_is_not_installed_again() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+
+    let said = back_up_personal(&phone, dest.path(), true);
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+    back_up_personal(&phone, dest.path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+    assert!(!said.iter().any(|s| s.starts_with("Removing")), "{said:?}");
+    // Each backup still shows its notice, and closes it at the end.
+    assert_eq!(phone.notices(), ["backup", "closed", "backup", "closed"]);
+}
+
+#[test]
+fn a_kept_helper_older_than_this_apps_is_installed_over() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version() - 1, true);
+
+    back_up_personal(&phone, folder().path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+}
+
+#[test]
+fn a_kept_helper_that_lost_its_permissions_is_installed_again_to_get_them_back() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version(), false);
+
+    back_up_personal(&phone, folder().path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+}
+
+#[test]
+fn turning_the_switch_off_removes_a_kept_helper_after_the_next_backup() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version(), true);
+
+    back_up_personal(&phone, folder().path(), false);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), None);
 }
 
 /// The lines of each step a backup of `phone`'s personal data says, with its count of parts.

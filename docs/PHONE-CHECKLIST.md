@@ -587,3 +587,13 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      stays until you leave it, and the next backup closes it.
      `the_backup_notice_stays_open_through_the_file_part_and_closes_at_the_end` and the other
      `the_backup_notice_closes_…` tests check the open and close on a simulated phone.
+128. [manual] Keep the helper (helper version 7): in Settings turn on "Keep the helper app on the
+     phone between backups", then back up contacts twice. Look for: the first backup installs
+     Phone Backup Helper and leaves it on the phone (it shows under Apps); the second shows no
+     "Installing the helper app" card and still saves contacts. Then take a permission back,
+     `adb shell pm revoke org.phonebackup.companion android.permission.READ_CONTACTS`, and back
+     up again: the helper is installed again and contacts are saved in full, not with fewer
+     fields. Turn the switch off and back up: the helper is removed at the end.
+     `a_kept_helper_of_this_apps_version_is_not_installed_again` and the other kept-helper tests
+     check the choices on a simulated phone; only a real phone shows that the install grants the
+     permission again.

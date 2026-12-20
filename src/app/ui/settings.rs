@@ -4,6 +4,10 @@ use crate::*;
 pub(crate) const SETTINGS_WAIT: &str =
     "A job is running. Settings can be looked at now and changed when it ends.";
 
+/// The switch that keeps Phone Backup Helper on the phone between backups, and its line.
+const KEEP_HELPER: &str = "Keep the helper app on the phone between backups";
+const KEEP_HELPER_NOTE: &str = "Phone Backup Helper stays on the phone after a backup of contacts, calls, messages or calendar, so the next one needs no new install. Off: it is removed after each backup.";
+
 impl App {
     fn change_folder(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
@@ -203,6 +207,23 @@ impl App {
                     });
                 }
             }
+        });
+        ui.add_space(6.0);
+
+        plate_frame(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if switch(ui, t, self.pick.keep_helper, KEEP_HELPER) {
+                        self.pick.keep_helper = !self.pick.keep_helper;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(txt(KEEP_HELPER, 13.0, 600.0, t.ink)).wrap());
+                    });
+                });
+            });
+            ui.add(egui::Label::new(txt(KEEP_HELPER_NOTE, 12.0, 400.0, t.muted)).wrap());
         });
         ui.add_space(6.0);
 

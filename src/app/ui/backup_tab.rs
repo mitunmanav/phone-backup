@@ -60,7 +60,7 @@ pub(crate) struct Cord<'a> {
 /// word; some ask first, and wait for a tap.
 const INSTALL_CARD: (&str, &str) = (
     "Installing the helper app",
-    "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end.",
+    "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
 );
 
 /// Under "Ready to back up" while contacts and messages are picked.

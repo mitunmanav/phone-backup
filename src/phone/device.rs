@@ -7,7 +7,7 @@ use crate::phone::adb::{
     COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
     run_said, said_success, sh_quote, stalled,
 };
-use crate::phone::helper::{self, Helper, Notice};
+use crate::phone::helper::{self, Helper, Notice, Put};
 use crate::phone::link::{Line, Link};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -113,11 +113,22 @@ pub trait Device: Send + Sync {
         run(c)
     }
 
-    /// Installs the helper app, starts it and connects to it, for contacts, calls, calendar and
-    /// messages. Dropping the returned `Helper` removes the app again. Err says why it did not
-    /// start, in words for the user. `say` hears each step, in words for the user.
-    fn helper(&self, say: &dyn Fn(&str)) -> Result<Helper, String> {
-        helper::start(self.serial(), say)
+    /// Puts the helper app on the phone as `put` says (see `helper_put`), starts it and connects
+    /// to it, for contacts, calls, calendar and messages. Dropping the returned `Helper` removes
+    /// the app again, unless told to keep it. Err says why it did not start, in words for the
+    /// user. `say` hears each step, in words for the user.
+    fn helper(&self, put: Put, say: &dyn Fn(&str)) -> Result<Helper, String> {
+        helper::start(self.serial(), put, say)
+    }
+
+    /// How the helper goes on the phone for a job: fresh, unless the user `keep`s it between
+    /// backups; then the copy already there is used when it is this app's version with its
+    /// permissions, and installed over otherwise.
+    fn helper_put(&self, keep: bool) -> Put {
+        if !keep {
+            return Put::Fresh;
+        }
+        helper::put_for(self.shell_to_end(helper::DUMPSYS).ok().as_deref())
     }
 
     /// Installs the helper app and opens its full-screen notice asking the user to leave the phone

@@ -123,6 +123,7 @@ impl Prefs {
             // On unless the user turned it off.
             check_before_restore: text("check_before_restore") != "0",
             check_after_restore: text("check_after_restore") != "0",
+            keep_helper: text("keep_helper") == "1",
             ..Pick::default()
         };
         Prefs {
@@ -180,6 +181,7 @@ impl Prefs {
                 "check_after_restore",
                 bit(p.check_after_restore).to_string(),
             ),
+            ("keep_helper", bit(p.keep_helper).to_string()),
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
@@ -224,6 +226,7 @@ mod tests {
                 check_contents: true,
                 check_before_restore: false,
                 check_after_restore: false,
+                keep_helper: true,
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),

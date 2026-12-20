@@ -48,6 +48,15 @@ fn main() {
         );
         std::fs::write(&embedded, b"").unwrap();
     }
+    // The helper's versionCode, so a helper kept on the phone between backups is replaced only
+    // when this app carries another version (see `helper::carried_version`).
+    let gradle = std::fs::read_to_string("companion/build.gradle.kts").unwrap();
+    let version = gradle
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("versionCode = "))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("companion/build.gradle.kts has no versionCode = <number>"));
+    println!("cargo::rustc-env=HELPER_VERSION={version}");
     // A test that makes a file unreadable cannot run as root, who reads any file: there it is
     // skipped with that reason (`cfg_attr(as_root, ignore = ...)`) rather than passing unchecked.
     println!("cargo::rustc-check-cfg=cfg(as_root)");

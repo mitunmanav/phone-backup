@@ -63,6 +63,10 @@ Rust client  <== JSON lines over TCP ==>      TCP server on 127.0.0.1:P
 5. Connect and send `hello` with the token. The service rejects any connection without it, so other apps on the phone cannot use the channel.
 6. When done: `adb forward --remove` and `adb uninstall`, which also stops the service. Nothing of ours stays on the phone, unless the helper is still its messages app (see 3.4).
 
+A backup that reads personal data also opens the helper's notice with `--ez backup true` right after step 5. It keeps the screen on and stays open to the end of the whole backup, files included; the PC closes it with `--ez done true` however the backup ends.
+
+With the Settings switch "Keep the helper app on the phone between backups" on, a backup skips step 6's uninstall. The next backup first reads `dumpsys package org.phonebackup.companion`: a copy whose `versionCode` matches the one this PC app carries (read from `companion/build.gradle.kts` at build time) and whose four read permissions show `granted=true` is used as it is, with no install. One that is older, or lost its permissions (Android 11 and later take them back from an app unused for months), is installed over with `adb install -r -g`, without step 2's uninstall, which grants them again. One that is missing or newer goes through step 2 as usual. Restore and phone to phone always use steps 2 and 6.
+
 ### 3.3 Protocol
 
 Newline-delimited JSON, UTF-8, one object per line. JSON escapes newlines inside strings, so a line is always exactly one message and no length prefix is needed. Every request has an `id`. Lists stream as `item` lines followed by one `end` line.

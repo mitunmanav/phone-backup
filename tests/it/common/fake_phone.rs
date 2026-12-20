@@ -8,7 +8,8 @@ use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
-    Device, Helper, Landed, Listed, Notice, Outgoing, Sent, pull_listed_by_streams,
+    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
+    helper_version, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -76,6 +77,11 @@ struct State {
     mms_programs: usize,
     /// Times the helper app was started.
     helpers: usize,
+    /// The helper app left on the phone: its versionCode, and whether it still has its
+    /// permissions. None while the phone has none.
+    helper_on_phone: Option<(u32, bool)>,
+    /// Times the helper app was installed.
+    helper_installs: usize,
     /// Reading the senders of picture messages on the phone fails, as when its provider throws.
     mms_senders_fail: bool,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
@@ -647,6 +653,22 @@ impl FakePhone {
         self.state().helpers
     }
 
+    /// Leaves a helper app of `version` on the phone, as an earlier backup kept it, with its
+    /// permissions or, with `granted` false, after Android took them back.
+    pub fn keeps_helper(&self, version: u32, granted: bool) {
+        self.state().helper_on_phone = Some((version, granted));
+    }
+
+    /// The versionCode of the helper app on the phone, if it has one.
+    pub fn helper_on_phone(&self) -> Option<u32> {
+        self.state().helper_on_phone.map(|(v, _)| v)
+    }
+
+    /// How many times the helper app was installed.
+    pub fn helper_installs(&self) -> usize {
+        self.state().helper_installs
+    }
+
     /// How many `content` programs were started on the phone to read picture messages.
     pub fn mms_programs(&self) -> usize {
         self.state().mms_programs
@@ -866,6 +888,12 @@ impl FakePhone {
                 None => "__pb_tag=0\n".into(),
             });
         }
+        if line == HELPER_DUMPSYS {
+            return Ok(match s.helper_on_phone {
+                Some((version, granted)) => dumpsys_helper(version, granted),
+                None => "Unable to find package: org.phonebackup.companion\n".into(),
+            });
+        }
         if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
             return Ok(match (s.airplane, rest.trim()) {
                 // What an older phone prints for a command its shell does not have.
@@ -992,13 +1020,19 @@ impl Device for FakePhone {
         }
     }
 
-    fn helper(&self, _say: &dyn Fn(&str)) -> Result<Helper, String> {
+    fn helper(&self, put: Put, _say: &dyn Fn(&str)) -> Result<Helper, String> {
         self.state().helpers += 1;
         if !self.helper || self.state().gone {
             return Err(
                 "The helper app on the phone did not answer. Unlock the phone, then try again."
                     .into(),
             );
+        }
+        // Installed as the job asked; a kept copy that is ready is used as it is.
+        if put != Put::Ready {
+            let mut s = self.state();
+            s.helper_installs += 1;
+            s.helper_on_phone = Some((helper_version(), true));
         }
         let state = Arc::clone(&self.state);
         let inbox = move |name: &str| {
@@ -1008,7 +1042,15 @@ impl Device for FakePhone {
         let (token, proof) = ("fake-token", "fake-proof");
         let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
         let personal = Arc::clone(&self.personal);
+        let phone = Arc::clone(&self.state);
         let shell = move |line: &str| {
+            if line == HELPER_UNINSTALL {
+                phone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .helper_on_phone = None;
+                return String::new();
+            }
             let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
             p.role.shell(line)
         };
@@ -1616,4 +1658,16 @@ fn words(line: &str) -> Vec<String> {
     }
     out.extend(word);
     out
+}
+
+/// What `dumpsys package` prints about a helper app of `version`, shortened to the parts the
+/// app reads, with its read permissions `granted` or taken back.
+fn dumpsys_helper(version: u32, granted: bool) -> String {
+    let perms: String = ["READ_CONTACTS", "READ_SMS", "READ_CALL_LOG", "READ_CALENDAR"]
+        .iter()
+        .map(|p| format!("        android.permission.{p}: granted={granted}, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]\n"))
+        .collect();
+    format!(
+        "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode={version} minSdk=23 targetSdk=36\n    versionName=0.1\n    requested permissions:\n      android.permission.READ_CONTACTS\n      android.permission.READ_SMS\n    User 0: ceDataInode=0 installed=true hidden=false\n      runtime permissions:\n{perms}"
+    )
 }

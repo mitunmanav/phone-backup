@@ -126,6 +126,10 @@ pub struct Pick {
     /// Restore only: each copied file is hashed on the phone and compared with what was sent;
     /// one that differs is removed and counted as not copied. On by default.
     pub check_after_restore: bool,
+    /// Backup only: Phone Backup Helper stays on the phone after a backup, and the next one
+    /// installs it only when it is missing, older than this app's or lost its permissions. Off
+    /// by default: it is installed for each job and removed after.
+    pub keep_helper: bool,
 }
 
 impl Default for Pick {
@@ -143,6 +147,7 @@ impl Default for Pick {
             space_unknown_ok: false,
             check_before_restore: true,
             check_after_restore: true,
+            keep_helper: false,
         }
     }
 }

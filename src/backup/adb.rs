@@ -483,7 +483,7 @@ pub fn adb_backup_run(
             (sums_before, sums_damaged),
             &disk,
             &rec,
-            pick.personal,
+            (pick.personal, pick.keep_helper),
             report,
         )?;
         (sums_before, sums_damaged, unread) = (sums, false, n);
@@ -698,9 +698,12 @@ pub fn adb_backup_run(
     rec.gone(gone_from(&root, sums, &tops, &everything));
     problems.extend(rec.finish());
 
-    // The backup is done: the notice closes and the helper leaves the phone.
+    // The backup is done: the notice closes and the helper leaves the phone, unless the user
+    // keeps it there between backups.
     if let Some(mut helper) = data.helper.take() {
-        status(helper::REMOVING.into());
+        if !pick.keep_helper {
+            status(helper::REMOVING.into());
+        }
         notes.extend(helper.remove());
     }
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
@@ -1375,7 +1378,7 @@ fn personal_first(
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
     disk: &Disk,
     rec: &Recorder,
-    kinds: [bool; 4],
+    picked: ([bool; 4], bool),
     report: &dyn Fn(Msg),
 ) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
@@ -1387,7 +1390,7 @@ fn personal_first(
     let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
     let mut held = Held::default();
     let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
-    let data = save_personal(phone, root, rec, kinds, report);
+    let data = save_personal(phone, root, rec, picked, report);
     // Nothing was copied: only the personal data's sums change.
     let mut step = Copied {
         arrived: Vec::new(),
@@ -1415,7 +1418,7 @@ fn save_personal(
     phone: &dyn Device,
     root: &Path,
     rec: &Recorder,
-    kinds: [bool; 4],
+    (kinds, keep_helper): ([bool; 4], bool),
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
@@ -1427,8 +1430,12 @@ fn save_personal(
         };
     }
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
-    let (helper, why) = match phone.helper(&status) {
+    let put = phone.helper_put(keep_helper);
+    let (helper, why) = match phone.helper(put, &status) {
         Ok(mut helper) => {
+            if keep_helper {
+                helper.keep();
+            }
             // Open until the end of the whole backup, so the phone stays awake through the file
             // part too.
             helper.show_backup_notice();
@@ -1683,7 +1690,7 @@ mod tests {
         phone.pulls_before_stop = 0;
         phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let out = save_personal(&phone, dir.path(), &rec, [true; 4], &|_| {});
+        let out = save_personal(&phone, dir.path(), &rec, ([true; 4], false), &|_| {});
 
         assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);
