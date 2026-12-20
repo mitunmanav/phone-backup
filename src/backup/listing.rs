@@ -93,8 +93,11 @@ const BATCH: u32 = 65536;
 /// What `listing_command` printed, split into the listing, which ends with the line of the exit
 /// code, and the names with a line break, each ending in NUL; None when it was cut short. The
 /// names end the output. File names may hold the marker's text, in the listing and among the
-/// names, so the marker taken is the first that starts a line right after the exit code's line
-/// and is followed by nothing but whole names.
+/// names, so the marker taken is the first that starts a line right after the exit code's line,
+/// is followed by nothing but whole names, and holds every name as a whole file line in the
+/// listing before it. A false marker in the listing is followed by the rest of the listing,
+/// which is no file's line there, so it is passed over; a false marker in a name in the names
+/// section comes after the real marker, which is taken first.
 fn split_at_names(out: &str) -> Option<(&str, &str)> {
     let body = out.trim_end_matches(['\r', '\n']).strip_suffix(NAMES_END)?;
     body.match_indices(NAMES).find_map(|(at, _)| {
@@ -108,29 +111,28 @@ fn split_at_names(out: &str) -> Option<(&str, &str)> {
             .or_else(|| rest.strip_prefix('\n'))?;
         let whole = names.is_empty()
             || (names.ends_with('\0') && !names.starts_with('\0') && !names.contains("\0\0"));
-        whole.then_some((listed, names))
+        if !whole {
+            return None;
+        }
+        let parts: Vec<&str> = names.split('\0').filter(|n| !n.is_empty()).collect();
+        without_named_lines(listed, &parts)?;
+        Some((listed, names))
     })
 }
 
-/// What `listing_command` printed, split into the listing and the names with a line break, the
-/// lines those names made taken out of the listing; None when it was cut short.
-fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
-    let (listed, names) = split_at_names(out)?;
-    let names: Vec<String> = names
-        .split('\0')
-        .filter(|n| !n.is_empty())
-        .map(String::from)
-        .collect();
-    // Copied only when a line is taken out: most phones have no such name.
+/// The listing with each name's line (`<size> <time> <name>`, with the name's line breaks in
+/// it) taken out; None when some name has no whole line. Copied only when a line is taken out:
+/// most phones have no such name.
+fn without_named_lines<'a>(listed: &'a str, names: &[&str]) -> Option<Cow<'a, str>> {
     let mut listed = Cow::Borrowed(listed);
     // Longest first: a name can begin another one ("a\nb" and "a\nb\nc"), and the shorter must
     // not be found inside the longer's line.
-    let mut longest_first: Vec<&String> = names.iter().collect();
+    let mut longest_first: Vec<&str> = names.to_vec();
     longest_first.sort_by_key(|n| std::cmp::Reverse(n.len()));
     for name in longest_first {
-        // Its line is `<size> <time> <name>`, with the name's line breaks in it.
         let spaced = format!(" {name}");
         let mut from = 0;
+        let mut found = false;
         while let Some(at) = listed
             .get(from..)
             .and_then(|rest| rest.find(&spaced))
@@ -151,11 +153,29 @@ fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
             );
             if numbers && whole {
                 listed.to_mut().replace_range(start..end, "");
+                found = true;
                 break;
             }
             from = end;
         }
+        if !found {
+            return None;
+        }
     }
+    Some(listed)
+}
+
+/// What `listing_command` printed, split into the listing and the names with a line break, the
+/// lines those names made taken out of the listing; None when it was cut short.
+fn without_broken_names(out: &str) -> Option<(Cow<'_, str>, Vec<String>)> {
+    let (listed, names) = split_at_names(out)?;
+    let names: Vec<String> = names
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let listed = without_named_lines(listed, &refs)?;
     Some((listed, names))
 }
 
@@ -699,5 +719,64 @@ mod tests {
 
         assert_eq!(list.rows, [(3, 1_700_000_000, "/sdcard/z.jpg".to_string())]);
         assert_eq!(list.broken_names.len(), 2);
+    }
+
+    #[test]
+    fn a_name_like_the_end_and_marker_does_not_hide_the_files_after_it() {
+        let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start";
+        let out = printed(
+            &format!(
+                "5 1700000000 /sdcard/a.jpg\n6 1700000000 {craft}\n7 1700000000 /sdcard/later.jpg\n__pb_end=0\n"
+            ),
+            &format!("{craft}\0"),
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(
+            list.rows,
+            [
+                (5, 1_700_000_000, "/sdcard/a.jpg".to_string()),
+                (7, 1_700_000_000, "/sdcard/later.jpg".to_string())
+            ]
+        );
+        assert_eq!(list.broken_names, [craft]);
+        assert!(list.complete);
+    }
+
+    #[test]
+    fn a_marker_and_a_path_in_a_name_do_not_move_the_names_section() {
+        let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start\n/sdcard/y";
+        let out = printed(
+            &format!(
+                "5 1700000000 /sdcard/y\n6 1700000000 {craft}\n7 1700000000 /sdcard/z.jpg\n__pb_end=0\n"
+            ),
+            &format!("{craft}\0"),
+        );
+
+        let list = parse_listing(&out).unwrap();
+
+        assert_eq!(
+            list.rows,
+            [
+                (5, 1_700_000_000, "/sdcard/y".to_string()),
+                (7, 1_700_000_000, "/sdcard/z.jpg".to_string())
+            ]
+        );
+        assert_eq!(list.broken_names, [craft]);
+        assert!(list.complete);
+    }
+
+    #[test]
+    fn a_cut_short_listing_with_a_crafted_name_still_returns_none() {
+        let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start";
+        let out = printed(
+            &format!(
+                "5 1700000000 /sdcard/a.jpg\n6 1700000000 {craft}\n7 1700000000 /sdcard/later.jpg\n"
+            ),
+            &format!("{craft}\0"),
+        );
+
+        assert_eq!(parse_listing(&out), None);
     }
 }
