@@ -2,7 +2,8 @@
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
 use crate::common::{
-    FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put,
+    FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
+    put,
 };
 use phone_backup::backup::{
     CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
@@ -1235,6 +1236,57 @@ fn saving_personal_data_says_which_kind_of_four_it_saves() {
         ]
     );
     assert!(said.iter().all(|(_, _, total)| *total == 4));
+}
+
+/// Personal data is saved, with its checksums, before the phone's files are listed, so it is
+/// safe even if the file part stalls; at the end the lines of `data/` and `files/` both match.
+#[test]
+fn personal_data_is_saved_with_its_checksums_before_the_files_are_listed() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    phone.put("/sdcard/DCIM/Camera/b.jpg", "photo b");
+    let dest = folder();
+    let pick = all_but_apps();
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+    phone.put_at("/sdcard/DCIM/Camera/a.jpg", "photo a, edited", TIME + 60);
+    // What the backup folder held when the file list was first read.
+    let at_listing = std::cell::RefCell::new(None);
+    let saw_step = std::cell::Cell::new(false);
+    let each = |m: Msg| match m {
+        Msg::Step { .. } => saw_step.set(true),
+        Msg::Status(s)
+            if s == "Reading the file list on Pixel…" && at_listing.borrow().is_none() =>
+        {
+            let contacts = text(&root, "data/contacts.vcf");
+            at_listing.replace(Some((saw_step.get(), contacts, sha256sum_c_fails(&root))));
+        }
+        _ => {}
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &each).unwrap();
+
+    let (stepped, contacts, fails) = at_listing.into_inner().expect("the file list read");
+    assert!(stepped, "personal data saved after the file list");
+    assert!(contacts.contains("Ravi Kumar"), "{contacts}");
+    assert!(fails.is_empty(), "{fails:?}");
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    let sums = load_sums(&root).unwrap();
+    for rel in [
+        "data/contacts.txt",
+        "data/calendar.txt",
+        "files/DCIM/Camera/a.jpg",
+    ] {
+        assert_eq!(
+            sums.get(rel).map(String::as_str),
+            sha256(&root.join(rel)).ok().as_deref(),
+            "{rel}"
+        );
+    }
+    assert!(sha256sum_c_fails(&root).is_empty());
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
 
 #[test]

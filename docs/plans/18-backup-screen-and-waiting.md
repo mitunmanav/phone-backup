@@ -117,7 +117,9 @@ and leaves the app usable.
    kind picked means no helper.
 7. **Personal data first** (issue 10). After the owner's go. Personal data is saved before the
    file listing and copy; checksums stay right whatever order, proven by the existing checksum
-   scenario tests plus one for this order.
+   scenario tests plus one for this order. Built: the checksums of `data/` are saved as soon as
+   personal data is, so a backup with both picked saves the checksum file once more, about
+   0.15 s on the made-up backup of Step 1 numbers.
 8. **Keep-awake that tells the truth** (issues 11, 12, 13). Charging read before the backup and
    every few minutes; a warning on the page when the phone may lock; `stay_awake` failing is
    shown, not dropped. The owner chooses whether the helper's notice also keeps the screen on

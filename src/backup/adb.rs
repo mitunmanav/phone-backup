@@ -472,6 +472,26 @@ pub fn adb_backup_run(
     let saved = disk.plain_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
 
+    // Personal data comes first and its checksums are saved at once, so contacts, calls,
+    // messages and calendar are safe even if the long file part stalls or the phone locks.
+    let (mut sums_before, mut sums_damaged) = (sums_before, sums_damaged);
+    let mut unread = 0;
+    let data = if pick.saves_personal() {
+        let (data, sums, n) = personal_first(
+            phone,
+            &root,
+            (sums_before, sums_damaged),
+            &disk,
+            &rec,
+            pick.personal,
+            report,
+        )?;
+        (sums_before, sums_damaged, unread) = (sums, false, n);
+        data
+    } else {
+        Personal::default()
+    };
+
     let mut plan = Plan::default();
     if pick.files {
         // Shared storage (photos, videos, downloads, documents, app media) plus any SD cards.
@@ -608,15 +628,6 @@ pub fn adb_backup_run(
         changing.push(path.clone());
         changing.push(crypt::sealed_path(path));
     }
-    if pick.saves_personal() {
-        changing.extend(
-            copy.sums
-                .0
-                .keys()
-                .filter(|k| k.as_str().starts_with("data/"))
-                .map(|k| root.at(k)),
-        );
-    }
     let mut held = Held::default();
     copy.drop_sums(&root, &changing, &mut held)
         .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
@@ -645,29 +656,20 @@ pub fn adb_backup_run(
         .cloned()
         .collect();
 
-    let data = if pick.saves_personal() {
-        save_personal(phone, &root, &rec, pick.personal, report)
-    } else {
-        Personal::default()
-    };
     notes.extend(data.notes);
-    let mut written = lists.clone();
-    written.extend(data.written.iter().cloned());
+    let written = lists.clone();
     copy.give_back_sums(held, &written);
-    if let Some(why) = data.stop {
-        copy.save_sums(&root, &written, report);
-        return Err(why.into());
-    }
     ran.extend(data.written.iter().cloned());
     let mut listed = listed;
     listed.extend(lists);
-    let mut known = listed.clone();
-    known.extend(data.held.iter().cloned());
+    let known = listed.clone();
     status("Saving checksums…".into());
     let saved_sums = match copy.save_sums_after(&root, &written, &known, &disk, &rec, report) {
-        Ok((0, sums)) => Some(sums),
         Ok((n, sums)) => {
-            problems.push(unhashed(n));
+            let n = n.saturating_add(unread);
+            if n > 0 {
+                problems.push(unhashed(n));
+            }
             Some(sums)
         }
         Err(e) => {
@@ -1351,6 +1353,52 @@ pub(crate) fn complete(said: &str) -> Option<&str> {
 /// True for a whole answer of `content query`: rows, or none.
 pub(crate) fn listed(text: &str) -> bool {
     text.starts_with("Row:") || text.starts_with("No result")
+}
+
+/// Saves the personal data before anything else of the backup, with its checksums: the sums of
+/// `data/` leave the checksum file (`sums`, with whether it has damaged lines) before anything
+/// there changes; then each file written gets its new sum and each one left as it was its old
+/// one back, all saved before the file part starts. Returns what the step did, the sums as
+/// saved and how many files could not be read for theirs. Err when Stop or an unplug ended the
+/// step, or the checksum file could not be written.
+fn personal_first(
+    phone: &dyn Device,
+    root: &Path,
+    (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
+    disk: &Disk,
+    rec: &Recorder,
+    kinds: [bool; 4],
+    report: &dyn Fn(Msg),
+) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
+    let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
+    let changing: Vec<PathBuf> = sums
+        .keys()
+        .filter(|k| k.as_str().starts_with("data/"))
+        .map(|k| root.at(k))
+        .collect();
+    let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
+    let mut held = Held::default();
+    let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
+    let data = save_personal(phone, root, rec, kinds, report);
+    // Nothing was copied: only the personal data's sums change.
+    let mut step = Copied {
+        arrived: Vec::new(),
+        tried: Vec::new(),
+        given_back: Vec::new(),
+        errors: Vec::new(),
+        ready: HashMap::new(),
+        // Written again, the file has no damaged lines left.
+        sums: (sums, damaged && !wrote),
+    };
+    step.give_back_sums(held, &data.written);
+    if let Some(why) = data.stop {
+        step.save_sums(root, &data.written, report);
+        return Err(why.into());
+    }
+    let (unread, sums) = step
+        .save_sums_after(root, &data.written, &data.held, disk, rec, report)
+        .map_err(cannot)?;
+    Ok((data, sums, unread))
 }
 
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
