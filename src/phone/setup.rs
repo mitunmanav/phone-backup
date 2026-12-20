@@ -293,7 +293,7 @@ fn install_adb(
 }
 
 /// The files adb.exe will not start without, shipped beside it.
-const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
+pub(crate) const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
 
 /// Runs `step` up to `tries` times, `nap` apart, until it works; its last error otherwise.
 fn retried<T, E>(
