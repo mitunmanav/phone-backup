@@ -579,3 +579,11 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      no list of types (types are picked on the tiles). Tick "Check file contents", close: the page
      says "Checking every file: slower." under the tiles. Untick every folder: the window says
      files are left out, and with nothing else picked Back up now is off and says why.
+127. [manual] Backup notice (helper version 7): back up contacts and a folder of big videos over
+     USB debugging, with the phone set to lock after 30 seconds. Look for: once personal data
+     starts, the phone shows "Backup in progress" and its screen stays on through the file part;
+     the notice closes by itself when the backup ends, and also after Stop. Press Home while it
+     shows: the phone can be used, and the backup goes on. Pull the cable mid-backup: the notice
+     stays until you leave it, and the next backup closes it.
+     `the_backup_notice_stays_open_through_the_file_part_and_closes_at_the_end` and the other
+     `the_backup_notice_closes_…` tests check the open and close on a simulated phone.

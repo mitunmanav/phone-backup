@@ -6,9 +6,9 @@ use crate::common::{
     put,
 };
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
-    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256, update_sums,
-    verify, write_sums,
+    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, Summary,
+    adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
+    update_sums, verify, write_sums,
 };
 use phone_backup::disk::{is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -1200,8 +1200,77 @@ fn no_kind_of_personal_data_picked_puts_no_helper_on_the_phone() {
     let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
 
     assert_eq!(phone.helpers_started(), 0);
+    assert!(phone.notices().is_empty(), "{:?}", phone.notices());
     assert!(s.data.is_empty(), "{:?}", s.data);
     assert!(!s.root.join("data").exists());
+}
+
+/// Backs up `phone`'s files and personal data, and gives how it ended with what the helper's
+/// notice had done when the file list was first read.
+fn notices_by_listing(phone: &FakePhone) -> (Result<Summary, String>, Vec<String>) {
+    let dest = folder();
+    let at_listing = std::cell::RefCell::new(None);
+    let each = |m: Msg| {
+        if let Msg::Status(s) = m
+            && s == "Reading the file list on Pixel…"
+            && at_listing.borrow().is_none()
+        {
+            at_listing.replace(Some(phone.notices()));
+        }
+    };
+    let r = adb_backup(phone, "Pixel", dest.path(), all_but_apps(), &each);
+    (r, at_listing.into_inner().unwrap_or_default())
+}
+
+#[test]
+fn the_backup_notice_stays_open_through_the_file_part_and_closes_at_the_end() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_stop_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/DCIM/b.jpg", "photo b");
+    phone.stop_after_pulls(0);
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_an_unplug_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.unplug_after_pulls(0);
+
+    let (r, _) = notices_by_listing(&phone);
+
+    assert_eq!(r.err(), Some(JobError::Disconnected.to_string()));
+    // Asked of the phone even so: one that is back by then closes it.
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_an_error_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.unreadable("/sdcard");
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert!(r.is_err());
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
 }
 
 /// The lines of each step a backup of `phone`'s personal data says, with its count of parts.

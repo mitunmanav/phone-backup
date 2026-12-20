@@ -508,6 +508,11 @@ impl FakePhone {
         self.personal().role.screens.clone()
     }
 
+    /// What the helper's notice did, in order: "backup" when opened for a backup, "closed".
+    pub fn notices(&self) -> Vec<String> {
+        self.personal().role.notices.clone()
+    }
+
     /// Installs an app in the phone's work profile only.
     pub fn add_work_app(&self, package: &str) {
         self.state().work_apps.insert(package.into());

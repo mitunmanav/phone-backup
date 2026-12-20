@@ -127,6 +127,9 @@ pub struct Role {
     answer: String,
     /// Each screen the phone was asked to open: "ask" or "default apps".
     pub screens: Vec<String>,
+    /// What the helper's notice did, in order: "backup" when a backup opened it, "closed" when
+    /// the PC closed it.
+    pub notices: Vec<String>,
     /// The helper stops answering about the role once it has added messages, as one still busy
     /// with a batch that Stop cut short does; the phone's settings still answer.
     pub quiet_after_adding: bool,
@@ -145,6 +148,15 @@ impl Role {
                 Asked::Refuses => self.answer = format!("{ask}:denied"),
                 Asked::Ignores => {}
             }
+        } else if line.contains(".NoticeActivity") {
+            let what = if line.contains("--ez done true") {
+                "closed"
+            } else if line.contains("--ez backup true") {
+                "backup"
+            } else {
+                "restore"
+            };
+            self.notices.push(what.into());
         } else if line.contains("MANAGE_DEFAULT_APPS_SETTINGS") {
             self.screens.push("default apps".into());
             if self.switches_back && self.holder.is_empty() {

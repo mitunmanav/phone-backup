@@ -58,6 +58,8 @@ pub struct Helper {
     shell: Option<Shell>,
     /// The key the helper's screens are opened with (see `service_start`).
     key: String,
+    /// The backup notice is open on the phone (see `show_backup_notice`).
+    notice: bool,
 }
 
 /// Runs a shell line on a made-up phone (an `am start` that opens a screen, or the messages-app
@@ -223,15 +225,30 @@ fn service_start(am: &str, key: &str, serve: Option<(&str, &str)>) -> String {
     line
 }
 
-/// The shell line that opens the helper's notice (`transfer`: about a transfer, not a
-/// restore) or, with `done`, closes it.
-fn notice_line(key: &str, transfer: bool, done: bool) -> String {
-    let what = if done {
-        "--ez done true".to_string()
-    } else {
-        format!("--ez transfer {transfer}")
+/// What the helper's notice is about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shown {
+    Restore,
+    Transfer,
+    /// A backup only reads the phone: the notice keeps it awake and lets the user go on using it.
+    Backup,
+}
+
+/// The `am start` arguments that open the helper's notice about `shown` or, with `done`, close
+/// it.
+fn notice_args(key: &str, shown: Shown, done: bool) -> String {
+    let what = match (done, shown) {
+        (true, _) => "--ez done true",
+        (false, Shown::Restore) => "--ez transfer false",
+        (false, Shown::Transfer) => "--ez transfer true",
+        (false, Shown::Backup) => "--ez backup true",
     };
-    format!("am start -n {PACKAGE}/.NoticeActivity --es key {key} {what}")
+    format!("-n {PACKAGE}/.NoticeActivity --es key {key} {what}")
+}
+
+/// The shell line that opens the helper's notice about `shown` or, with `done`, closes it.
+fn notice_line(key: &str, shown: Shown, done: bool) -> String {
+    format!("am start {}", notice_args(key, shown, done))
 }
 
 /// Installs the helper, replacing an older copy. `name` makes the installer's file on this
@@ -301,7 +318,12 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
     let key = token();
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
     let _ = logged(adb().args(["-s", serial, "shell", &service_start(am, &key, None)]));
-    let open = notice_line(&key, transfer, false);
+    let shown = if transfer {
+        Shown::Transfer
+    } else {
+        Shown::Restore
+    };
+    let open = notice_line(&key, shown, false);
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
     SHOWING
         .lock()
@@ -332,7 +354,7 @@ impl Notice {
         // Removing the helper closes the notice. One that stays as the messages app is told to
         // close it; removing it afterwards asks again, and says why it stays.
         if !removable(sms_app(&serial)) {
-            let close = notice_line(&self.key, false, true);
+            let close = notice_line(&self.key, Shown::Restore, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
     }
@@ -441,6 +463,7 @@ impl Helper {
             clock: Clock::Real,
             shell: None,
             key: self::token(),
+            notice: false,
         })
     }
 
@@ -491,10 +514,11 @@ impl Helper {
 }
 
 impl Drop for Helper {
-    /// Says bye, so the helper ends at once. Without it, a helper left on the phone as its
-    /// messages app keeps waiting ten minutes for this connection to go quiet before it stops.
-    /// The answer is not waited for.
+    /// Closes the backup notice and says bye, so the helper ends at once. Without bye, a helper
+    /// left on the phone as its messages app keeps waiting ten minutes for this connection to go
+    /// quiet before it stops. The answer is not waited for.
     fn drop(&mut self) {
+        self.close_notice();
         self.bye();
     }
 }
@@ -511,10 +535,25 @@ impl Helper {
         conn.broken = true;
     }
 
+    /// Opens the helper's notice that a backup is running, which keeps the phone's screen on
+    /// until the helper is removed or dropped: either closes it. The user may still leave it.
+    pub fn show_backup_notice(&mut self) {
+        self.notice = self.open(&notice_args(&self.key, Shown::Backup, false));
+    }
+
+    /// Closes the backup notice, if open. Not cut short by Stop; a phone that is gone keeps it
+    /// until the user leaves it. Done once.
+    fn close_notice(&mut self) {
+        if std::mem::take(&mut self.notice) {
+            self.open(&notice_args(&self.key, Shown::Backup, true));
+        }
+    }
+
     /// Ends the helper and removes it from the phone now, as dropping it does. The note says
     /// when the phone may still have it afterwards; none when it stays on purpose, as the
     /// phone's messages app or for the restore's notice. Use it no more after.
     pub fn remove(&mut self) -> Option<String> {
+        self.close_notice();
         self.bye();
         self.installed.as_mut().and_then(Installed::remove)
     }
@@ -1282,6 +1321,7 @@ mod tests {
             clock: Clock::Real,
             shell: None,
             key: token(),
+            notice: false,
         };
 
         let role = helper.sms_role();
@@ -1369,6 +1409,7 @@ mod tests {
             clock: Clock::Real,
             shell: None,
             key: token(),
+            notice: false,
         });
 
         let (phone, _) = server.accept().unwrap();
@@ -1518,8 +1559,9 @@ mod tests {
         assert!(start.contains("--es token t0k --es proof pr0"), "{start}");
         for screen in [
             sms_role_screen("k3y", "ask-1"),
-            notice_line("k3y", true, false),
-            notice_line("k3y", false, true),
+            notice_line("k3y", Shown::Transfer, false),
+            notice_line("k3y", Shown::Backup, false),
+            notice_line("k3y", Shown::Restore, true),
         ] {
             assert!(screen.contains("--es key k3y "), "{screen}");
         }
@@ -1537,9 +1579,11 @@ mod tests {
 
     #[test]
     fn the_notice_is_opened_and_closed_as_asked() {
-        assert!(notice_line("k", true, false).ends_with("--ez transfer true"));
-        assert!(notice_line("k", false, false).ends_with("--ez transfer false"));
-        assert!(notice_line("k", false, true).ends_with("--ez done true"));
+        assert!(notice_line("k", Shown::Transfer, false).ends_with("--ez transfer true"));
+        assert!(notice_line("k", Shown::Restore, false).ends_with("--ez transfer false"));
+        assert!(notice_line("k", Shown::Backup, false).ends_with("--ez backup true"));
+        assert!(notice_line("k", Shown::Backup, true).ends_with("--ez done true"));
+        assert!(notice_line("k", Shown::Restore, true).ends_with("--ez done true"));
     }
 
     #[test]

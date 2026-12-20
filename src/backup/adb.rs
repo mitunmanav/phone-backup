@@ -476,7 +476,7 @@ pub fn adb_backup_run(
     // messages and calendar are safe even if the long file part stalls or the phone locks.
     let (mut sums_before, mut sums_damaged) = (sums_before, sums_damaged);
     let mut unread = 0;
-    let data = if pick.saves_personal() {
+    let mut data = if pick.saves_personal() {
         let (data, sums, n) = personal_first(
             phone,
             &root,
@@ -698,6 +698,11 @@ pub fn adb_backup_run(
     rec.gone(gone_from(&root, sums, &tops, &everything));
     problems.extend(rec.finish());
 
+    // The backup is done: the notice closes and the helper leaves the phone.
+    if let Some(mut helper) = data.helper.take() {
+        status(helper::REMOVING.into());
+        notes.extend(helper.remove());
+    }
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
     let mut s = Summary {
         name: model.to_string(),
@@ -1214,6 +1219,9 @@ struct Personal {
     held: Vec<PathBuf>,
     /// Set when Stop or an unplug ended the step.
     stop: Option<JobError>,
+    /// The helper, kept on the phone with its backup notice open until the whole backup ends:
+    /// dropping it closes the notice and removes the helper on every way out.
+    helper: Option<Helper>,
 }
 
 /// Each kind of personal data: its name, its file in `data`, and how `content query` lists it.
@@ -1420,7 +1428,12 @@ fn save_personal(
     }
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
     let (helper, why) = match phone.helper(&status) {
-        Ok(helper) => (Some(helper), None),
+        Ok(mut helper) => {
+            // Open until the end of the whole backup, so the phone stays awake through the file
+            // part too.
+            helper.show_backup_notice();
+            (Some(helper), None)
+        }
         Err(why) => (None, Some(why)),
     };
     let dir = root.at(&BackupRel::fixed(DATA));
@@ -1508,10 +1521,7 @@ fn save_personal(
         }
         out.saved.push((label, kept));
     }
-    if let Some(mut helper) = helper {
-        status(helper::REMOVING);
-        out.notes.extend(helper.remove());
-    }
+    out.helper = helper;
     out
 }
 
