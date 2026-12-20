@@ -263,7 +263,8 @@ pub(crate) fn kind(path: &str) -> usize {
 }
 
 /// Sizes of each choice, for the files on the phone: (path inside its storage, size).
-/// A folder's size counts the chosen types; a type's size counts the chosen folders.
+/// A folder's size is all it holds, so the user sees what ticking it adds; a type's size counts
+/// the chosen folders.
 pub struct Tally {
     pub folders: BTreeMap<String, Bytes>,
     pub kinds: [Bytes; 5],
@@ -282,10 +283,7 @@ pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
         let k = kind(rel);
         let fits = pick.max_size.is_none_or(|m| *size <= m);
         let top = rel.split_once('/').map_or("", |(top, _)| top);
-        let folder = t.folders.entry(top.to_string()).or_default();
-        if fits && pick.wants_kind(k) {
-            *folder += *size;
-        }
+        *t.folders.entry(top.to_string()).or_default() += *size;
         if fits
             && pick.in_folders(rel)
             && let Some(of_kind) = t.kinds.get_mut(k)
@@ -417,9 +415,9 @@ mod tests {
         assert!(!pick.wants("DCIM/v.mp4", 1) && !pick.wants("Music/s.mp3", 1));
         assert!(pick.wants("notes.txt", 1));
         let t = tally(&files, &pick);
-        // Unchosen folders still show their size, so the user sees what ticking them adds.
+        // Each folder shows its whole size, whatever is ticked, so the user sees what it holds.
         assert_eq!(t.folders["Music"], Bytes(30));
-        assert_eq!(t.folders["DCIM"], Bytes(10));
+        assert_eq!(t.folders["DCIM"], Bytes(2010));
         assert_eq!(t.kinds.map(u64::from), [10, 0, 0, 5, 0]);
         assert_eq!((t.total, t.count), (Bytes(15), 2));
         assert_eq!(

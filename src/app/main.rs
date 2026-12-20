@@ -415,7 +415,7 @@ struct App {
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
     tally: Option<(Pick, Tally)>,
-    /// The "Choose files to back up" dialog is open.
+    /// The "Choose folders and files" dialog is open.
     choosing: bool,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.

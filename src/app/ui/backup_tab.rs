@@ -70,6 +70,16 @@ const TWO_PHONES: &str =
 const HELPER_NOTE: &str =
     "For contacts and messages, a helper app goes on the phone and is removed after";
 
+/// The window that picks folders, single files, a size limit and checking, and its button.
+const CHOOSE_TITLE: &str = "Choose folders and files";
+const CHOOSE_BUTTON: &str = "Choose folders and files…";
+
+/// Under the tiles while "Check file contents" is on, as it makes a backup slower.
+const CHECKING_EVERY_FILE: &str = "Checking every file: slower.";
+
+/// In the choose window when no folder is ticked.
+const NO_FOLDERS: &str = "No folder is ticked, so no photos, videos or other files are backed up. Tick a folder, or All folders, to back them up.";
+
 /// How many files that could not be copied are named on screen when the report was not saved.
 const SHOWN_ERRORS: usize = 20;
 
@@ -100,6 +110,23 @@ fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
                 }
             )
         })
+}
+
+/// Ticks or unticks the folder `name`. Unticking the last one leaves files out of the backup
+/// altogether, as no folder means no files; ticking one then backs up that folder alone.
+fn tick_folder(pick: &mut Pick, name: &str, on: bool) {
+    if on {
+        if !pick.files {
+            pick.files = true;
+            pick.folders.clear();
+        }
+        pick.folders.insert(name.to_string());
+    } else {
+        pick.folders.remove(name);
+        if pick.folders.is_empty() {
+            pick.files = false;
+        }
+    }
 }
 
 /// Switches one kind of personal data, `p` of `restore::PERSONAL`. With personal data off
@@ -691,11 +718,10 @@ impl App {
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()));
-        let limits_row = if self.pick.limits().is_empty() {
-            0.0
-        } else {
-            24.0
-        };
+        let limits_row = 24.0
+            * f32::from(
+                u8::from(!self.pick.limits().is_empty()) + u8::from(self.pick.check_contents),
+            );
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
             - ui.cursor().top()
@@ -729,7 +755,7 @@ impl App {
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase == Phase::Idle && quiet(ui, t, "Choose folders…", true).clicked() {
+                    if phase == Phase::Idle && quiet(ui, t, CHOOSE_BUTTON, true).clicked() {
                         self.choosing = true;
                     }
                 });
@@ -738,6 +764,9 @@ impl App {
             let limits = self.pick.limits();
             if !limits.is_empty() {
                 ui.add(egui::Label::new(txt(&limits, 12.0, 400.0, t.muted)).wrap());
+            }
+            if self.pick.check_contents {
+                ui.label(txt(CHECKING_EVERY_FILE, 12.0, 400.0, t.muted));
             }
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));
@@ -1183,124 +1212,117 @@ impl App {
         // Single files need the phone's list, which only USB debugging reads.
         let listed = tally.is_some();
         let mut open_files = false;
-        let close = dialog(
-            ctx,
-            "choose",
-            "Choose files to back up",
-            480.0,
-            "Done",
-            |ui| {
-                let picked = pick.only.len();
-                if picked > 0 {
-                    ui.label(format!(
-                        "Only the {} you picked {} backed up. Types, folders and size do not apply.",
-                        files(picked),
-                        if picked == 1 { "is" } else { "are" }
-                    ));
-                    ui.horizontal(|ui| {
-                        if listed && ui.button("Change…").clicked() {
-                            open_files = true;
-                        }
-                        if ui.button("Back up by type and folder").clicked() {
-                            pick.only.clear();
-                        }
-                    });
-                } else if listed && ui.button("Pick single files…").clicked() {
-                    open_files = true;
-                }
-                // Greyed out while single files are picked: they decide alone.
-                ui.add_enabled_ui(pick.only.is_empty(), |ui| {
-                    heading(ui, "Types");
-                    for (k, name) in KINDS.iter().enumerate() {
-                        let bytes = tally.as_ref().map(|t| t.1[k]);
-                        row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
+        let close = dialog(ctx, "choose", CHOOSE_TITLE, 480.0, "Done", |ui| {
+            let picked = pick.only.len();
+            if picked > 0 {
+                ui.label(format!(
+                    "Only the {} you picked {} backed up. Types, folders and size do not apply.",
+                    files(picked),
+                    if picked == 1 { "is" } else { "are" }
+                ));
+                ui.horizontal(|ui| {
+                    if listed && ui.button("Change…").clicked() {
+                        open_files = true;
                     }
-                    heading(ui, "Folders");
-                    match &known {
-                        Some(sizes) => {
-                            let mut all = pick.folders.is_empty();
-                            if ui.checkbox(&mut all, "All folders").changed() {
-                                // Unticking starts with every folder ticked, so one can be left out.
-                                pick.folders = if all {
-                                    BTreeSet::new()
-                                } else {
-                                    sizes.keys().cloned().collect()
-                                };
-                            }
-                            // Folders chosen on an earlier run stay listed even when this phone lacks them.
-                            let mut names: Vec<String> = sizes
-                                .keys()
-                                .chain(&pick.folders)
-                                .cloned()
-                                .collect::<BTreeSet<_>>()
-                                .into_iter()
-                                .collect();
-                            // Files not in a folder go last, after the folders.
-                            names.sort_by_key(|n| n.is_empty());
-                            let last = pick.folders.len() == 1;
-                            for name in names {
-                                let mut on = all || pick.folders.contains(&name);
-                                // The last ticked folder stays: none ticked would mean all again.
-                                let enabled = !all && !(last && on);
-                                let bytes = sizes.get(&name).copied().flatten();
-                                let label = match name.as_str() {
-                                    "" => "Files not in a folder".into(),
-                                    n => n.into(),
-                                };
-                                if row(ui, &mut on, enabled, label, bytes) {
-                                    if on {
-                                        pick.folders.insert(name);
-                                    } else {
-                                        pick.folders.remove(&name);
-                                    }
-                                }
-                            }
-                        }
-                        None if reading => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Reading the phone…");
-                            });
-                        }
-                        None => {
-                            let why = mtp_err.as_deref().unwrap_or(
-                                "Turn on USB debugging to choose folders and see sizes.",
-                            );
-                            ui.add(egui::Label::new(RichText::new(why).color(t.muted)).wrap());
-                        }
+                    if ui.button("Back up by type and folder").clicked() {
+                        pick.only.clear();
                     }
-                    heading(ui, "Size");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Skip files over");
-                        let label = |m: Option<u64>| m.map_or("No limit".into(), size);
-                        egui::ComboBox::from_id_salt("max_size")
-                            .selected_text(label(pick.max_size))
-                            .show_ui(ui, |ui| {
-                                for m in [
-                                    None,
-                                    Some(100_000_000),
-                                    Some(500_000_000),
-                                    Some(1_000_000_000),
-                                    Some(4_000_000_000),
-                                ] {
-                                    ui.selectable_value(&mut pick.max_size, m, label(m));
-                                }
-                            });
-                    });
                 });
-                heading(ui, "Checking");
-                ui.checkbox(&mut pick.check_contents, "Check file contents");
-                ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
-                if let Some((.., total, n)) = tally {
-                    ui.add_space(8.0);
-                    ui.label(format!(
-                        "About {} in {} will be backed up.",
-                        size(total),
-                        files(n)
-                    ));
+            } else if listed && ui.button("Pick single files…").clicked() {
+                open_files = true;
+            }
+            // Greyed out while single files are picked: they decide alone.
+            ui.add_enabled_ui(pick.only.is_empty(), |ui| {
+                heading(ui, "Types");
+                for (k, name) in KINDS.iter().enumerate() {
+                    let bytes = tally.as_ref().map(|t| t.1[k]);
+                    row(ui, &mut pick.kinds[k], true, (*name).into(), bytes);
                 }
-            },
-        );
+                heading(ui, "Folders");
+                match &known {
+                    Some(sizes) => {
+                        let mut all = pick.files && pick.folders.is_empty();
+                        if ui.checkbox(&mut all, "All folders").changed() {
+                            // Unticking starts with every folder ticked, so one can be left out.
+                            pick.files = true;
+                            pick.folders = if all {
+                                BTreeSet::new()
+                            } else {
+                                sizes.keys().cloned().collect()
+                            };
+                        }
+                        if !pick.files {
+                            ui.add(
+                                egui::Label::new(RichText::new(NO_FOLDERS).color(t.warning)).wrap(),
+                            );
+                        }
+                        // Folders chosen on an earlier run stay listed even when this phone lacks them.
+                        let mut names: Vec<String> = sizes
+                            .keys()
+                            .chain(&pick.folders)
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        // Files not in a folder go last, after the folders.
+                        names.sort_by_key(|n| n.is_empty());
+                        for name in names {
+                            let mut on = all || pick.files && pick.folders.contains(&name);
+                            let enabled = !all;
+                            let bytes = sizes.get(&name).copied().flatten();
+                            let label = match name.as_str() {
+                                "" => "Files not in a folder".into(),
+                                n => n.into(),
+                            };
+                            if row(ui, &mut on, enabled, label, bytes) {
+                                tick_folder(pick, &name, on);
+                            }
+                        }
+                    }
+                    None if reading => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Reading the phone…");
+                        });
+                    }
+                    None => {
+                        let why = mtp_err
+                            .as_deref()
+                            .unwrap_or("Turn on USB debugging to choose folders and see sizes.");
+                        ui.add(egui::Label::new(RichText::new(why).color(t.muted)).wrap());
+                    }
+                }
+                heading(ui, "Size");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Skip files over");
+                    let label = |m: Option<u64>| m.map_or("No limit".into(), size);
+                    egui::ComboBox::from_id_salt("max_size")
+                        .selected_text(label(pick.max_size))
+                        .show_ui(ui, |ui| {
+                            for m in [
+                                None,
+                                Some(100_000_000),
+                                Some(500_000_000),
+                                Some(1_000_000_000),
+                                Some(4_000_000_000),
+                            ] {
+                                ui.selectable_value(&mut pick.max_size, m, label(m));
+                            }
+                        });
+                });
+            });
+            heading(ui, "Checking");
+            ui.checkbox(&mut pick.check_contents, "Check file contents");
+            ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
+            if let Some((.., total, n)) = tally {
+                ui.add_space(8.0);
+                ui.label(format!(
+                    "About {} in {} will be backed up.",
+                    size(total),
+                    files(n)
+                ));
+            }
+        });
         if open_files {
             self.open_phone_picker();
         }
@@ -1640,7 +1662,7 @@ mod tests {
         assert!(!text.contains(INSTALL_CARD.0), "{text}");
     }
 
-    /// Every line of text the "Choose files to back up" dialog draws for the test data `fixture`.
+    /// Every line of text the "Choose folders and files" dialog draws for the test data `fixture`.
     fn choose_text(fixture: &str) -> String {
         let mut app = after(backed_up(true));
         let ctx = app.ctx.clone();
@@ -1648,6 +1670,59 @@ mod tests {
         drawn_text(&mut app, |app, ui, t| {
             app.choose_dialog(&ui.ctx().clone(), t)
         })
+    }
+
+    #[test]
+    fn the_button_and_its_window_share_one_name() {
+        assert!(page_text("pixel").contains(CHOOSE_BUTTON));
+        assert!(choose_text("pixel choose").contains(CHOOSE_TITLE));
+        assert_eq!(CHOOSE_BUTTON, format!("{CHOOSE_TITLE}…"));
+    }
+
+    #[test]
+    fn checking_every_file_shows_on_the_page_while_it_is_on() {
+        let page = |on: bool| {
+            let mut app = after(backed_up(true));
+            app.result = None;
+            let ctx = app.ctx.clone();
+            assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+            app.pick.check_contents = on;
+            drawn_text(&mut app, |app, ui, t| {
+                app.content(ui, t);
+            })
+        };
+
+        assert!(page(true).contains(CHECKING_EVERY_FILE));
+        assert!(!page(false).contains(CHECKING_EVERY_FILE));
+    }
+
+    #[test]
+    fn unticking_the_last_folder_leaves_files_out_and_says_so() {
+        let mut pick = Pick {
+            folders: ["DCIM".to_string()].into(),
+            ..Pick::default()
+        };
+
+        tick_folder(&mut pick, "DCIM", false);
+
+        assert!(!pick.files && pick.folders.is_empty());
+        tick_folder(&mut pick, "Music", true);
+        assert!(pick.files);
+        assert_eq!(pick.folders, ["Music".to_string()].into());
+    }
+
+    #[test]
+    fn with_no_folder_ticked_the_window_says_files_are_left_out() {
+        let mut app = after(backed_up(true));
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
+        app.pick.files = false;
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.choose_dialog(&ui.ctx().clone(), t)
+        });
+
+        assert!(text.contains(NO_FOLDERS), "{text}");
     }
 
     #[test]

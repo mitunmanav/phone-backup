@@ -328,7 +328,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
     in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
     transfer (both phones stay on).
-79. [manual] Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
+79. [manual] Folders in File transfer mode: with USB debugging off, open "Choose folders and files…". Look for:
     the phone's top folders are listed (no sizes) within a second or two, with "Files not in a
     folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
     DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
@@ -341,7 +341,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     smooth. Click a photo's ⤢ button: it opens large; Esc goes back to the grid, a second Esc closes the
     picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
     are left out.
-82. [manual] Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
+82. [manual] Single files to back up: with USB debugging on, open "Choose folders and files…", then "Pick single
     files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
     the result's limits line says 2 picked files. Open the picker again and Select all, Done:
     the backup is by type and folder again.
