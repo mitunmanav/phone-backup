@@ -819,7 +819,9 @@ impl App {
             + f32::from(u8::from(whatsapp.is_some()));
         let limits_row = 24.0
             * f32::from(
-                u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
+                u8::from(!folders_line(&self.pick).is_empty())
+                    + u8::from(self.pick.check_contents)
+                    + u8::from(self.cloud_row_shown()),
             );
         // The switch for a phone that backs itself up, and what became of the last plug-in.
         let auto_folder = if busy { None } else { self.auto_folder() };
@@ -893,6 +895,9 @@ impl App {
                         self.auto.remove(&folder);
                     }
                 }
+            }
+            if self.cloud_row_shown() {
+                self.cloud_backup_row(ui, t, phase == Phase::Idle);
             }
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));

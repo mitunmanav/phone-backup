@@ -19,7 +19,7 @@ pub(crate) struct Account {
 }
 
 /// What the cloud part of Settings keeps between runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CloudPrefs {
     pub(crate) accounts: Vec<Account>,
     /// The last send of each backup to each account: (backup folder, cloud key, email) to
@@ -27,6 +27,20 @@ pub(crate) struct CloudPrefs {
     pub(crate) sent: BTreeMap<(String, String, String), (u64, String)>,
     /// Backup folders whose send was cut off by closing the app: sent again at the next start.
     pub(crate) pending: BTreeSet<String>,
+    /// Keep the backup on this PC too. Off: straight to cloud (beta), photos and files leave
+    /// this PC once every connected cloud holds them.
+    pub(crate) keep_pc: bool,
+}
+
+impl Default for CloudPrefs {
+    fn default() -> CloudPrefs {
+        CloudPrefs {
+            accounts: Vec::new(),
+            sent: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            keep_pc: true,
+        }
+    }
 }
 
 /// A field of a saved line: tabs and line breaks would split it, so they become spaces.
@@ -76,6 +90,8 @@ impl CloudPrefs {
             accounts,
             sent,
             pending,
+            // On unless the user turned it off.
+            keep_pc: text("cloud_keep_pc") != "0",
         }
     }
 
@@ -113,6 +129,7 @@ impl CloudPrefs {
             ("clouds", accounts),
             ("cloud_sent", sent),
             ("cloud_pending", pending),
+            ("cloud_keep_pc", bit(self.keep_pc).to_string()),
         ]
     }
 
@@ -131,6 +148,10 @@ pub(crate) struct Listed {
     pub(crate) email: String,
     pub(crate) folder: String,
 }
+
+/// One line of a send: the backup, the account it went to (None for straight to cloud's own
+/// step), and what came of it.
+type SendLine = (PathBuf, Option<Account>, Result<String, String>);
 
 /// Everything the cloud part of the window holds while it runs.
 pub(crate) struct CloudState {
@@ -209,6 +230,12 @@ pub(crate) fn sent_line(kind: Kind, when: Option<&(u64, String)>, now: u64) -> S
         }
     }
 }
+
+/// What unticking "Keep a copy on this PC" does.
+pub(crate) const KEEP_PC_NOTE: &str = "Straight to cloud (beta): after each backup, photos and files leave this PC once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first.";
+
+/// A backup that keeps some files only in the cloud, on the Restore page.
+pub(crate) const CLOUD_ONLY_NOTE: &str = "Some photos and files of this backup are kept only in the cloud. Download it from Backups in your cloud before restoring them.";
 
 /// Seconds since 1970, now.
 fn now_secs() -> u64 {
@@ -452,13 +479,25 @@ impl App {
             })
             .collect();
         let vault = self.cloud.vault.clone();
+        // Straight to cloud only when this send reaches every connected cloud: a file must not
+        // leave this PC while a cloud that should have it does not.
+        let release = !self.cloud.prefs.keep_pc && opened.len() == self.cloud.prefs.accounts.len();
         let names: Vec<&str> = opened.iter().map(|(a, _)| a.kind.name()).collect();
-        let what = format!("Sending to {}…", names.join(" and "));
+        let what = format!(
+            "{}Sending to {}…",
+            if auto {
+                "The phone can be unplugged. "
+            } else {
+                ""
+            },
+            names.join(" and ")
+        );
         self.cloud_job(
             what,
             move |report| {
                 let mut out = Vec::new();
                 for root in &roots {
+                    let mut all_sent = true;
                     for (a, cloud) in &opened {
                         if job::stopped() {
                             return out;
@@ -469,7 +508,20 @@ impl App {
                                 .map(|s| s.line(a.kind.name()))
                                 .map_err(|e| e.to_string()),
                         };
-                        out.push((root.clone(), a.clone(), line));
+                        all_sent &= line.is_ok();
+                        out.push((root.clone(), Some(a.clone()), line));
+                    }
+                    if release && all_sent && !job::stopped() {
+                        report(Msg::Status(
+                            "Checking each file in the cloud before it leaves this PC…".into(),
+                        ));
+                        let clouds: Vec<&dyn Remote> =
+                            opened.iter().map(|(_, c)| c.as_ref()).collect();
+                        let freed = cloud::release_sent(root, &clouds)
+                            .map(|r| r.line())
+                            .map_err(|e| e.to_string());
+                        let said = freed.map(|l| format!("Straight to cloud (beta): {l}"));
+                        out.push((root.clone(), None, said));
                     }
                 }
                 out
@@ -479,7 +531,7 @@ impl App {
     }
 
     /// A send ended: keeps each backup's line for the Restore page and says how it went.
-    fn cloud_sent(&mut self, r: Result<Vec<(PathBuf, Account, Result<String, String>)>, String>) {
+    fn cloud_sent(&mut self, r: Result<Vec<SendLine>, String>) {
         let results = match r {
             Ok(r) => r,
             Err(e) => {
@@ -492,14 +544,16 @@ impl App {
         let mut lines = Vec::new();
         let mut failed = false;
         for (root, a, line) in results {
-            let key = (
-                root.to_string_lossy().into_owned(),
-                a.kind.key().to_string(),
-                a.email.clone(),
-            );
             match line {
                 Ok(l) => {
-                    self.cloud.prefs.sent.insert(key, (now, l.clone()));
+                    if let Some(a) = a {
+                        let key = (
+                            root.to_string_lossy().into_owned(),
+                            a.kind.key().to_string(),
+                            a.email.clone(),
+                        );
+                        self.cloud.prefs.sent.insert(key, (now, l.clone()));
+                    }
                     if let Some(r) = root.to_str() {
                         self.cloud.prefs.pending.remove(r);
                     }
@@ -720,6 +774,40 @@ impl App {
         }
     }
 
+    /// True when the Backup page shows where new backups are also sent.
+    pub(crate) fn cloud_row_shown(&self) -> bool {
+        self.cloud.prefs.accounts.iter().any(|a| a.auto)
+    }
+
+    /// The Backup page's line: which clouds a new backup also goes to, and whether this PC
+    /// keeps a copy too. Changed only while nothing runs (`can`).
+    pub(crate) fn cloud_backup_row(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) {
+        let names: Vec<&str> = self
+            .cloud
+            .prefs
+            .accounts
+            .iter()
+            .filter(|a| a.auto)
+            .map(|a| a.kind.name())
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(txt(
+                &format!("Also sends to {}.", names.join(" and ")),
+                12.0,
+                400.0,
+                t.muted,
+            ));
+            ui.add_enabled(
+                can,
+                egui::Checkbox::new(&mut self.cloud.prefs.keep_pc, "Keep a copy on this PC"),
+            )
+            .on_hover_text(KEEP_PC_NOTE);
+        });
+        if !self.cloud.prefs.keep_pc {
+            ui.add(egui::Label::new(txt(KEEP_PC_NOTE, 12.0, 400.0, t.warning)).wrap());
+        }
+    }
+
     /// The Restore page's cloud line for the chosen backup, with Send to cloud.
     pub(crate) fn cloud_backup_rows(
         &mut self,
@@ -728,6 +816,9 @@ impl App {
         root: &Path,
         locked: bool,
     ) {
+        if phone_backup::library::Held::read(root).any_latest() {
+            ui.add(egui::Label::new(txt(CLOUD_ONLY_NOTE, 12.0, 400.0, t.warning)).wrap());
+        }
         let now = now_secs();
         let key_root = root.to_string_lossy().into_owned();
         for a in &self.cloud.prefs.accounts {
@@ -1005,6 +1096,7 @@ mod tests {
                 account(Kind::GoogleDrive, true, true),
                 account(Kind::Dropbox, false, false),
             ],
+            keep_pc: false,
             ..CloudPrefs::default()
         };
         saved.sent.insert(
@@ -1032,6 +1124,12 @@ mod tests {
         let back = read(&saved.to_kv());
         let ((root, _, _), (at, line)) = back.sent.into_iter().next().unwrap();
         assert_eq!((root.as_str(), at, line.as_str()), ("a b", 5, "one two"));
+    }
+
+    #[test]
+    fn a_first_run_keeps_a_copy_on_this_pc() {
+        assert!(read(&[]).keep_pc);
+        assert!(CloudPrefs::default().keep_pc);
     }
 
     #[test]
