@@ -3,6 +3,7 @@
 //! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
+use super::held::{keep_held, put_back_held};
 use super::record::{Record, RecordOut, Want, parse_record, read_log_line};
 use crate::backup::{backup_rel, load_sums, rel, sha256};
 use crate::disk::{
@@ -797,6 +798,9 @@ impl Recorder {
         path: &Path,
         link: impl Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        if self.keep_held(path)? {
+            return Ok(());
+        }
         let Some((kept, to, meta)) = self.place_in_history(path)? else {
             return Ok(());
         };
@@ -812,6 +816,10 @@ impl Recorder {
     /// latest folder. Same disk, so instant. Fails, leaving the file where it is, when it
     /// cannot be moved.
     pub(crate) fn move_old(&self, path: &Path) -> std::io::Result<()> {
+        if self.keep_held(path)? {
+            self.note_removed(path);
+            return Ok(());
+        }
         let Some((kept, to, _)) = self.place_in_history(path)? else {
             // Kept earlier in this run: only the latest name goes.
             if existing(path)?.is_some() {
@@ -826,6 +834,30 @@ impl Recorder {
         self.note_removed(path);
         self.note_replaced(kept);
         Ok(())
+    }
+
+    /// A file kept only in the cloud (see `held`) has no copy here to keep: its line in the
+    /// list moves to this run's older versions instead, and the cloud moves it there at the next
+    /// send. True when `path` was such a file.
+    fn keep_held(&self, path: &Path) -> std::io::Result<bool> {
+        let Ok(key) = self.key(path) else {
+            return Ok(false);
+        };
+        if self.kept.borrow().contains(&key) && existing(&self.dir.at(&key))?.is_none() {
+            return Ok(existing(path)?.is_none());
+        }
+        let name = self.run.borrow().name.clone();
+        let Some(file) = keep_held(&self.root, &key, &name)? else {
+            return Ok(false);
+        };
+        let kept = Replaced {
+            sum: self.sums.get(&key).cloned().or(Some(file.sha256)),
+            path: key,
+            size: file.len,
+        };
+        self.log_replaced(&kept);
+        self.note_replaced(kept);
+        Ok(true)
     }
 
     fn note_removed(&self, path: &Path) {
@@ -855,9 +887,18 @@ impl Recorder {
         // renaming one name of a file over another does nothing on Linux and macOS, so both
         // stay, and then the kept name, a second name of what `path` holds, goes.
         let kept = self.dir.at(&key);
-        rename_patiently(&kept, path)?;
-        if existing(&kept)?.is_some() {
-            delete(&kept)?;
+        let name = self.run.borrow().name.clone();
+        if existing(&kept)?.is_none() && put_back_held(&self.root, &key, &name)? {
+            // Kept only in the cloud: the list names it as the latest file again, so the copy
+            // that could not take its place goes.
+            if existing(path)?.is_some() {
+                delete(path)?;
+            }
+        } else {
+            rename_patiently(&kept, path)?;
+            if existing(&kept)?.is_some() {
+                delete(&kept)?;
+            }
         }
         self.removed.borrow_mut().remove(&key);
         self.kept.borrow_mut().remove(&key);
@@ -2715,7 +2756,8 @@ mod tests {
             HistoryCheck {
                 checked: 0,
                 no_sum: 1,
-                lines: Vec::new()
+                lines: Vec::new(),
+                in_cloud: 0,
             }
         );
     }
