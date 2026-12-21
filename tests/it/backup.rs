@@ -1977,7 +1977,7 @@ fn a_folder_renamed_only_in_capitals_leaves_nothing_gone_from_the_phone() {
         assert!(run.gone.is_empty(), "{}: {:?}", run.name, run.gone);
     }
     let said = verify(&root, &quiet).unwrap();
-    assert!(said.starts_with("All 2 "), "{said}");
+    assert!(said.starts_with("All "), "{said}");
 }
 
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).

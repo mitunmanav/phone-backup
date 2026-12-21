@@ -1818,6 +1818,13 @@ mod tests {
         });
         assert_eq!(from_start, fresh_look);
         assert_eq!(from_start.lines().count(), 1);
+        // The line names the file as the drive does: in its new capitals on Windows, while Linux's
+        // FAT and exFAT drivers keep a name's old capitals through a rename that changes only them.
+        assert!(
+            from_start.to_lowercase().ends_with("  files/img.jpg\n"),
+            "{from_start}"
+        );
+        #[cfg(windows)]
         assert!(from_start.ends_with("  files/IMG.JPG\n"), "{from_start}");
     }
 
