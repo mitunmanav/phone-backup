@@ -136,6 +136,22 @@ fn an_archive_opened_elsewhere_merges_back_as_already_there() {
     assert!(verify(&root, &|_| {}).is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_opened_archive_can_be_opened_by_no_other_account_on_the_computer() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, out) = (folder(), folder());
+    let root = dir.path().join("Pixel_1");
+    backup(&root, &PHONE);
+    let zip = out.path().join("Pixel.zip");
+    save_archive(&root, &zip, None, &|_| {}, &|| false).unwrap();
+
+    let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+    let mode = fs::metadata(&opened.folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+}
+
 #[test]
 fn a_file_damaged_before_archiving_is_listed_by_verify_after_opening() {
     let (dir, out) = (folder(), folder());

@@ -753,13 +753,14 @@ fn unpack_name(pid: u32, id: &str) -> String {
         .into_owned()
 }
 
-/// Reserves a new, empty staging folder in `dest` for an unpack.
+/// Reserves a new, empty staging folder in `dest` for an unpack. Off Windows it is for this user
+/// alone, as every backup folder is: it becomes the backup.
 fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dest)?;
     for _ in 0..16 {
         let id = hex(&crypt::random::<8>());
         let at = unpack_path(dest, std::process::id(), &id);
-        match fs::create_dir(&at) {
+        match own_folder(&at) {
             Ok(()) => return Ok(at),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -769,6 +770,23 @@ fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
         io::ErrorKind::AlreadyExists,
         "Could not reserve a unique folder",
     ))
+}
+
+/// Makes the folder `at`, which must not be there yet: off Windows for this user alone, where
+/// the drive keeps who may read what.
+fn own_folder(at: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().mode(0o700).create(at)?;
+        let mode = fs::metadata(at)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            let _ = fs::set_permissions(at, fs::Permissions::from_mode(mode & 0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(at)
 }
 
 /// Renames the whole unpack to `stem`, or "stem (2)" and so on when that name is taken.

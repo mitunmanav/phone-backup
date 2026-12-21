@@ -319,6 +319,7 @@ jobs:
               --skip backup::a_backup_with_an_unhashable_file_says_so
               --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
+              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
           - fs: exfat
@@ -328,6 +329,7 @@ jobs:
               --skip backup::a_backup_with_an_unhashable_file_says_so
               --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
+              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
     steps:
