@@ -201,6 +201,10 @@ const EXFAT: u64 = 0x2011_bab0;
 /// A drive run by a helper program: exfat-fuse, ntfs-3g and others.
 #[cfg(target_os = "linux")]
 const FUSE: u64 = 0x6573_5546;
+/// NTFS by the ntfs3 driver in the kernel, which gives its own number, and by the older ntfs
+/// driver, which gives the one statfs(2) lists.
+#[cfg(target_os = "linux")]
+const NTFS: [u64; 2] = [0x7366_746e, 0x5346_544e];
 
 /// The number Linux gives the kind of the drive holding `path` (statfs, `f_type`), or None when
 /// it cannot be asked. `path` may not exist yet: the nearest folder that does answers for it.
@@ -442,7 +446,7 @@ pub fn free_on(path: &Path) -> Option<u64> {
 }
 
 /// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
-/// On Linux it is bytes too: see [`name_len`].
+/// On Linux it is bytes too: see [`NameCount`].
 const NAME_MOST: usize = 240;
 
 /// Most a name may grow after `safe_name` made it: the app's own endings, such as " (kept)",
@@ -450,37 +454,82 @@ const NAME_MOST: usize = 240;
 #[cfg(test)]
 const NAME_GROWS: usize = 15;
 
-/// How long `name` is, as the drives it may be saved on count. Windows counts UTF-16 units. The
-/// drives Linux keeps its own files on (ext4, btrfs, XFS) count bytes, and a letter of Hindi or
-/// Chinese is three bytes, but one unit: there bytes are counted, which are never fewer.
-fn name_len(name: &str) -> usize {
+/// How a drive counts the length of a name against its most, 255. Windows and its drives (NTFS,
+/// FAT, exFAT) count UTF-16 units. The drives Linux keeps its own files on (ext4, btrfs, XFS)
+/// count bytes, and a letter of Hindi or Chinese is three bytes, but one unit: there bytes are
+/// counted, which are never fewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameCount {
+    Utf16,
+    Bytes,
+}
+
+impl NameCount {
+    /// How this system's own drives count.
+    pub const HERE: NameCount = if cfg!(target_os = "linux") {
+        NameCount::Bytes
+    } else {
+        NameCount::Utf16
+    };
+}
+
+/// How the drive holding `path` counts a name: as Windows does on Windows. On Linux a drive
+/// Windows can also use (FAT, exFAT, NTFS, or a FUSE drive, which runs exFAT and NTFS on older
+/// systems) counts as Windows does, so both systems cut a long name in the same place and find
+/// the same copy; any other drive, or one that does not say, counts bytes.
+pub fn name_count(path: &Path) -> NameCount {
     #[cfg(target_os = "linux")]
-    return name.len();
+    return drive_number(path).map_or(NameCount::Bytes, count_of_kind);
     #[cfg(not(target_os = "linux"))]
-    return name.encode_utf16().count();
+    {
+        let _ = path;
+        NameCount::HERE
+    }
+}
+
+/// How a drive of the kind Linux numbers `kind` counts a name.
+#[cfg(target_os = "linux")]
+fn count_of_kind(kind: u64) -> NameCount {
+    match [MSDOS, EXFAT, FUSE].contains(&kind) || NTFS.contains(&kind) {
+        true => NameCount::Utf16,
+        false => NameCount::Bytes,
+    }
+}
+
+/// How long `name` is, as `count` counts.
+fn name_len(name: &str, count: NameCount) -> usize {
+    match count {
+        NameCount::Bytes => name.len(),
+        NameCount::Utf16 => name.encode_utf16().count(),
+    }
 }
 
 /// How much one letter adds to [`name_len`].
-fn letter_len(c: char) -> usize {
-    #[cfg(target_os = "linux")]
-    return c.len_utf8();
-    #[cfg(not(target_os = "linux"))]
-    return c.len_utf16();
+fn letter_len(c: char, count: NameCount) -> usize {
+    match count {
+        NameCount::Bytes => c.len_utf8(),
+        NameCount::Utf16 => c.len_utf16(),
+    }
 }
 
 /// Makes a phone file name legal on Windows: no character in [`FORBIDDEN`], no trailing dot or
 /// space, no device names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can
-/// create it.
+/// create it, and this system's own drives too.
 pub fn safe_name(name: &str) -> String {
+    safe_name_on(name, NameCount::HERE)
+}
+
+/// [`safe_name`] for a drive that counts a name's length as `count` does ([`name_count`]).
+pub fn safe_name_on(name: &str, count: NameCount) -> String {
     let s: String = name
         .chars()
         .map(|c| if refused(c) { '_' } else { c })
         .collect();
-    let mut s = no_trailing_dot(shortened(s));
+    let mut s = no_trailing_dot(shortened(s, count));
     if is_device_name(&s) || s.is_empty() {
         s.insert(0, '_');
         // The `_` may take a long name one past the most: cut it again.
-        s = no_trailing_dot(shortened(s));
+        s = no_trailing_dot(shortened(s, count));
     }
     s
 }
@@ -516,22 +565,23 @@ pub fn is_device_name(name: &str) -> bool {
         || numbered("LPT")
 }
 
-/// `name` cut to `NAME_MOST` as [`name_len`] counts (UTF-16 units on Windows, bytes on Linux),
-/// keeping a short extension.
-fn shortened(name: String) -> String {
-    if name_len(&name) <= NAME_MOST {
+/// `name` cut to `NAME_MOST` as `count` counts, keeping a short extension.
+fn shortened(name: String, count: NameCount) -> String {
+    if name_len(&name, count) <= NAME_MOST {
         return name;
     }
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && name_len(ext) <= 16 => (stem, format!(".{ext}")),
+        Some((stem, ext)) if !stem.is_empty() && name_len(ext, count) <= 16 => {
+            (stem, format!(".{ext}"))
+        }
         _ => (name.as_str(), String::new()),
     };
-    let mut room = NAME_MOST - name_len(&ext);
+    let mut room = NAME_MOST - name_len(&ext, count);
     let mut out: String = stem
         .chars()
         .take_while(|c| {
-            let fits = letter_len(*c) <= room;
-            room = room.saturating_sub(letter_len(*c));
+            let fits = letter_len(*c, count) <= room;
+            room = room.saturating_sub(letter_len(*c, count));
             fits
         })
         .collect();
@@ -1222,6 +1272,38 @@ mod tests {
         assert!(chinese.len() + NAME_GROWS <= 255);
     }
 
+    /// On a drive Windows also uses, a long name is cut where Windows cuts it, whatever the
+    /// system: 100 Chinese letters are 100 units, so the name stays whole. A Linux drive counts
+    /// their 300 bytes and keeps 80.
+    #[test]
+    fn a_drive_shared_with_windows_cuts_names_where_windows_does() {
+        let name = format!("{}.jpg", "名".repeat(100));
+
+        assert_eq!(safe_name_on(&name, NameCount::Utf16), name);
+        let bytes = safe_name_on(&name, NameCount::Bytes);
+        assert_eq!(bytes, format!("{}.jpg", "名".repeat(78)));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(safe_name(&name), safe_name_on(&name, NameCount::Utf16));
+        #[cfg(target_os = "linux")]
+        assert_eq!(safe_name(&name), bytes);
+    }
+
+    /// Linux counts a name as Windows does on the drives Windows also uses: FAT, exFAT, NTFS
+    /// by either driver, and FUSE, which runs exFAT and NTFS on older systems. ext4, btrfs, XFS
+    /// and tmpfs count bytes, as does the drive the tests run on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drives_shared_with_windows_count_names_as_windows_does() {
+        for shared in [0x4d44, 0x2011_bab0, 0x7366_746e, 0x5346_544e, 0x6573_5546] {
+            assert_eq!(count_of_kind(shared), NameCount::Utf16, "{shared:#x}");
+        }
+        for own in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994] {
+            assert_eq!(count_of_kind(own), NameCount::Bytes, "{own:#x}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(name_count(dir.path()), NameCount::Bytes);
+    }
+
     /// Every name `safe_name` makes, with the most the app adds to it, can be made on every drive
     /// a backup may be kept on: 255 UTF-16 units on Windows, 255 bytes on Linux.
     fn made_names_fit_every_drive(name: &str) -> Result<(), TestCaseError> {
@@ -1229,6 +1311,12 @@ mod tests {
         prop_assert!(safe.encode_utf16().count() + NAME_GROWS <= 255, "{safe}");
         #[cfg(target_os = "linux")]
         prop_assert!(safe.len() + NAME_GROWS <= 255, "{safe}");
+        // A drive that counts as Windows does takes the name Windows would make.
+        let shared = safe_name_on(name, NameCount::Utf16);
+        prop_assert!(
+            shared.encode_utf16().count() + NAME_GROWS <= 255,
+            "{shared}"
+        );
         Ok(())
     }
 

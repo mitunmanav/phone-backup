@@ -13,14 +13,14 @@ use crate::backup::local::{
     CHECKING_HERE, Disk, backup_sum, checked_here, kept_bytes, system_time, times_differ,
     too_big_for_fat32,
 };
-use crate::backup::names::{Names, natural, unclashed};
+use crate::backup::names::{Names, natural, natural_on, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, FAT32_MOST, Staged, fits, fold_case, free_on, lock_backup, safe_name,
-    stale_staging_note,
+    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
+    name_count, safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
@@ -457,7 +457,7 @@ fn top_in_backup(name: &str) -> String {
 /// a folder "a_b", must not take that folder's place, or nothing inside it could be copied.
 fn hold_listed_folders<'a>(
     names: &mut Names,
-    top: &str,
+    (top, count): (&str, NameCount),
     rel: &str,
     folders: impl IntoIterator<Item = &'a str>,
 ) {
@@ -466,7 +466,7 @@ fn hold_listed_folders<'a>(
             "" => format!("{folder}/a"),
             rel => format!("{rel}/{folder}/a"),
         };
-        names.hold_folders(&natural(top, &inside));
+        names.hold_folders(&natural_on(top, &inside, count));
     }
 }
 
@@ -591,6 +591,7 @@ async fn walk(
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
     let tops = walked_tops(pick);
+    let count = name_count(root);
     // Locked since the start: a walk of no storage would find nothing and say every copy keeps
     // the phone's time.
     let storages = some_storage(storages(device).await.map_err(|e| {
@@ -647,7 +648,7 @@ async fn walk(
             objects.sort_by(|a, b| a.filename.cmp(&b.filename));
             hold_listed_folders(
                 if n == main { &mut *names } else { &mut *cards },
-                &top,
+                (&top, count),
                 &rel,
                 objects
                     .iter()
@@ -705,9 +706,13 @@ async fn walk(
                 // Every listed file is named, picked or not, so each keeps its path.
                 let own = format!("{top}/{path}");
                 let local = if n == main {
-                    names.claim(&format!("/sdcard/{path}"), &own, &natural(&top, &path))
+                    names.claim(
+                        &format!("/sdcard/{path}"),
+                        &own,
+                        &natural_on(&top, &path, count),
+                    )
                 } else {
-                    cards.claim(&own, &own, &natural(&top, &path))
+                    cards.claim(&own, &own, &natural_on(&top, &path, count))
                 };
                 if !pick.wants(&path, obj.size) {
                     continue;
@@ -1946,7 +1951,7 @@ mod tests {
     #[test]
     fn a_file_never_takes_the_name_of_a_folder_beside_it() {
         let mut names = Names::new(Default::default(), []);
-        hold_listed_folders(&mut names, "files", "Docs", ["a_b"]);
+        hold_listed_folders(&mut names, ("files", NameCount::HERE), "Docs", ["a_b"]);
 
         let file = names.claim(
             "/sdcard/Docs/a:b",

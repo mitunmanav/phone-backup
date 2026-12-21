@@ -12,13 +12,13 @@ use crate::backup::local::{
     contents_differ, kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
 };
 use crate::backup::mtp::shared_serial;
-use crate::backup::names::{Names, file_name, natural, unclashed};
+use crate::backup::names::{Names, file_name, natural_on, unclashed};
 use crate::backup::pull::{Arrived, Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, safe_name,
+    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, name_count, safe_name,
     stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
@@ -982,13 +982,14 @@ fn plan_storage(
         .extend(list.broken_names.iter().map(|n| not_backed_up(n)));
     let mut rows = list.rows;
     let listed = rows.len();
+    let count = name_count(root);
     // The same order on every run, so new clashes are numbered the same way.
     rows.sort_by(|a, b| a.2.cmp(&b.2));
     // A file sorted before a folder that gets its name on Windows must not take that name, nor
     // the saved copy of a file after it whose name differs only in letter case.
     for (_, _, path) in &rows {
         if let Some(rel) = under(path, remote_root) {
-            names.hold_folders(&natural(top, rel));
+            names.hold_folders(&natural_on(top, rel, count));
             names.hold_own(&format!("{top}/{rel}"));
         }
     }
@@ -996,7 +997,7 @@ fn plan_storage(
         let Some(rel) = under(&path, remote_root) else {
             continue;
         };
-        let local = names.claim(&path, &format!("{top}/{rel}"), &natural(top, rel));
+        let local = names.claim(&path, &format!("{top}/{rel}"), &natural_on(top, rel, count));
         let Some(local) = BackupRel::new(&local) else {
             plan.problems.push(not_saved_here(&path));
             continue;
