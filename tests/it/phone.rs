@@ -5,7 +5,9 @@
 //! put back after it, also after a crash or an unplug.
 
 use crate::common::{FakePhone, folder};
-use phone_backup::phone::{awake_left_on, awake_marked, stay_awake};
+use phone_backup::phone::{
+    AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_left_on, awake_marked, charging, stay_awake,
+};
 
 #[test]
 fn a_job_keeps_the_phone_awake_and_puts_the_setting_back() {
@@ -247,4 +249,58 @@ mod helper_protocol {
         let why = replay(&name, &lines).unwrap_err();
         assert!(why.starts_with("hello.jsonl line 3:"), "{why}");
     }
+}
+
+#[test]
+fn whether_a_charger_powers_the_phone_is_read_from_its_battery() {
+    let phone = FakePhone::new();
+    assert_eq!(charging(&phone), None);
+
+    phone.set_charging(true);
+    assert_eq!(charging(&phone), Some(true));
+    phone.set_charging(false);
+    assert_eq!(charging(&phone), Some(false));
+}
+
+#[test]
+fn a_phone_on_a_charger_is_kept_awake_with_nothing_to_warn_of() {
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.set_stay_on(Some(0));
+    phone.set_charging(true);
+
+    let (awake, warning) = awake_for_job(&phone, marks.path());
+
+    assert!(awake.is_some());
+    assert_eq!(warning, None);
+    assert_eq!(phone.stay_on(), Some(7));
+}
+
+#[test]
+fn a_phone_not_charging_is_warned_that_it_may_lock() {
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.set_stay_on(Some(0));
+    phone.set_charging(false);
+
+    let (awake, warning) = awake_for_job(&phone, marks.path());
+
+    assert!(awake.is_some());
+    assert_eq!(warning, Some(MAY_LOCK));
+}
+
+#[test]
+fn a_keep_awake_setting_the_phone_refused_is_said_not_dropped() {
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.set_stay_on(Some(0));
+    phone.set_charging(true);
+    phone.refuse_stay_on();
+
+    let (awake, warning) = awake_for_job(&phone, marks.path());
+
+    assert_eq!(warning, Some(AWAKE_REFUSED));
+    drop(awake);
+    assert_eq!(phone.stay_on(), Some(0));
+    assert!(!awake_marked(marks.path()));
 }

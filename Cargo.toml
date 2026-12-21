@@ -1,6 +1,6 @@
 [package]
 name = "phone-backup"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Windows app that backs up an Android phone over USB, Wi-Fi or MTP"
@@ -57,6 +57,33 @@ eframe = { version = "0.37.0", default-features = false, features = ["accesskit"
 # src/app/main.rs). Already in the build through eframe; named here to leave Vulkan out.
 wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles", "parking_lot", "std", "wgsl"], optional = true }
 
+# Linux asks the system about its drives (free space, what kind of drive) through rustix, a
+# safe wrapper of the system calls. Already in the build through nusb, which mtp-rs uses.
+# sha1 checks Google's adb download against the SHA-1 sum Google's SDK list gives for it; it is
+# in the build already, through zip. nusb tells when a USB device comes or goes; it is in the
+# build already, through mtp-rs.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+sha1 = "0.11"
+nusb = "0.2"
+
+# Asks the desktop itself to keep the computer awake during a job (see `keep_awake` in
+# src/job.rs), with the same version and features the window's screen-reader support already
+# builds in. Only with the window: the library alone, as in the fuzz targets, goes without.
+[target.'cfg(target_os = "linux")'.dependencies.zbus]
+version = "5.19.0"
+default-features = false
+features = ["async-io"]
+optional = true
+
+# The window's own clipboard crate, named here to mark a recovery key so Linux clipboard
+# managers leave it out of their history. Already in the build through eframe.
+[target.'cfg(target_os = "linux")'.dependencies.arboard]
+version = "3.7"
+default-features = false
+features = ["wayland-data-control"]
+optional = true
+
 # Elsewhere (the Linux tests in CI) the window is not shipped: eframe as it comes.
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.37.0", features = ["persistence"], optional = true }
@@ -64,7 +91,7 @@ eframe = { version = "0.37.0", features = ["persistence"], optional = true }
 [features]
 default = ["gui"]
 # The window program and the crates only it uses. Off for the fuzz targets and the Linux tests.
-gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen"]
+gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen", "dep:arboard", "dep:zbus"]
 # Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 fuzzing = []
 # Tiny Argon2id settings for new passwords, so tests run fast. Turned on only by the
@@ -82,6 +109,9 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 # a phone, for the MTP scenario tests. Cargo turns the feature on only in test builds; the app
 # itself is built without it.
 mtp-rs = { version = "0.38", features = ["virtual-device"] }
+# Reads the fonts the Linux app carries, to check they hold every icon and weight it uses.
+# Already in the build through eframe.
+ttf-parser = "0.25"
 
 [build-dependencies]
 winresource = "0.1.34"

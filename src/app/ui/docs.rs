@@ -38,7 +38,11 @@ impl App {
             t,
             USB,
             "Turn on USB debugging",
-            "A switch on the phone that lets this PC read apps, contacts and messages. Pick your phone's brand.",
+            concat!(
+                "A switch on the phone that lets ",
+                phone_backup::this_pc!(),
+                " read apps, contacts and messages. Pick your phone's brand."
+            ),
         );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -92,8 +96,11 @@ impl App {
                 ),
                 (
                     "\u{E896}",
-                    "USB driver",
-                    "Some phones need one on Windows. Get it from the phone maker's website.",
+                    phone_backup::by_system!("USB driver", "USB access"),
+                    phone_backup::by_system!(
+                        "Some phones need one on Windows. Get it from the phone maker's website.",
+                        "Linux needs a rule to let you use a phone's USB debugging. Phone Backup's package adds it."
+                    ),
                 ),
             ],
         );
@@ -146,11 +153,7 @@ impl App {
                         "Diagnostics",
                         "Save diagnostics writes a text file where you choose. Nothing is sent. Read it before you share it.",
                     ),
-                    (
-                        "\u{E74D}",
-                        "Removing your data",
-                        "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
-                    ),
+                    ("\u{E74D}", "Removing your data", REMOVING_YOUR_DATA),
                 ],
             )
         } else {
@@ -177,7 +180,10 @@ impl App {
                     (
                         "\u{E90F}",
                         "Other tools",
-                        "adb comes from Google under its own terms, which you accept before it downloads. The Microsoft Store version keeps adb in its own app data folder, and removing the app removes it. Screen mirroring uses scrcpy, under the Apache License 2.0.",
+                        phone_backup::by_system!(
+                            "adb comes from Google under its own terms, which you accept before it downloads. The Microsoft Store version keeps adb in its own app data folder, and removing the app removes it. Screen mirroring uses scrcpy, under the Apache License 2.0.",
+                            "adb comes from Google under its own terms, which you accept before it downloads. Screen mirroring uses scrcpy, under the Apache License 2.0. The text is set in Inter, under the SIL Open Font License 1.1, and the icons are Microsoft's Fluent UI System Icons, under the MIT License."
+                        ),
                     ),
                 ],
             )
@@ -265,7 +271,13 @@ impl App {
                     Stroke::new(3.0, t.border),
                 );
                 ui.add_space(20.0);
-                ui.add(egui::Label::new(big("Back up your Android phone to this PC")).wrap());
+                ui.add(
+                    egui::Label::new(big(concat!(
+                        "Back up your Android phone to ",
+                        phone_backup::this_pc!()
+                    )))
+                    .wrap(),
+                );
                 ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
                 ui.add(
                     egui::Label::new(muted(
@@ -347,5 +359,36 @@ impl App {
                 }
             });
         });
+    }
+}
+
+/// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
+/// home folder that uninstalling does not touch: the window's settings (eframe names their
+/// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
+/// changed on a phone (`disk::state_dir`).
+const REMOVING_YOUR_DATA: &str = phone_backup::by_system!(
+    "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
+    "Deleting the app does not delete your backups: delete the backup folder to remove them. It also leaves three hidden folders in your home folder: its settings in ~/.local/share/in.oddlybuilt.phonebackup, adb and scrcpy in ~/.local/share/Phone Backup, and its notes on phones in ~/.local/state/Phone Backup. Delete them to remove those too."
+);
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_your_data_names_every_folder_the_app_leaves_on_linux() {
+        let home = std::env::home_dir().unwrap();
+        let named = |folder: &std::path::Path| {
+            let shown = format!("~/{}", folder.strip_prefix(&home).unwrap().display());
+            assert!(super::REMOVING_YOUR_DATA.contains(&shown), "{shown}");
+        };
+        // Where the desktop's own defaults put them, as the page names them.
+        let set = |key| std::env::var_os(key).is_some();
+        if !set("XDG_DATA_HOME") {
+            named(&eframe::storage_dir(crate::lifecycle::APP_ID).unwrap());
+            named(phone_backup::disk::tools_dir().unwrap().parent().unwrap());
+        }
+        if !set("XDG_STATE_HOME") && !set("LOCALAPPDATA") {
+            named(&phone_backup::disk::state_dir());
+        }
     }
 }

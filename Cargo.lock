@@ -3000,9 +3000,10 @@ dependencies = [
 
 [[package]]
 name = "phone-backup"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "aes-gcm",
+ "arboard",
  "argon2",
  "bytes",
  "chrono",
@@ -3015,17 +3016,22 @@ dependencies = [
  "hmac",
  "image",
  "mtp-rs",
+ "nusb",
  "phone-backup",
  "proptest",
  "qrcodegen",
  "rfd",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tempfile",
+ "ttf-parser",
  "wgpu",
  "windows-sys 0.61.2",
  "winresource",
+ "zbus",
  "zeroize",
  "zip",
  "zune-heic",

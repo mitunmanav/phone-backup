@@ -63,7 +63,11 @@ fn backup_card(
             "Lock",
             "Protects the backup with a password, or changes or removes its password.",
         ),
-        ("\u{E74D}", "Delete", "Moves the backup to the Recycle Bin."),
+        (
+            "\u{E74D}",
+            "Delete",
+            concat!("Moves the backup to ", phone_backup::the_trash!(), "."),
+        ),
     ];
     let w = ui.available_width();
     let id = egui::Id::unique(("backup", &b.path));
@@ -228,7 +232,7 @@ fn history_list(
             ui.label(muted(&run.said()));
             if !run.replaced.is_empty() && ui.link("Show replaced copies").clicked() {
                 let dir = root.join(library::HISTORY).join(&run.name);
-                let _ = phone::explorer().arg(dir).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(dir));
             }
         });
     }
@@ -714,6 +718,18 @@ impl App {
         }
     }
 
+    /// Asks for another folder of backups, and lists it once one is chosen.
+    pub(crate) fn find_another(&mut self) {
+        let start = self.dest.clone();
+        self.choose_path(
+            move || rfd::FileDialog::new().set_directory(start).pick_folder(),
+            |app, dir| {
+                app.choose(Some(dir.clone()));
+                app.scan(&dir);
+            },
+        );
+    }
+
     /// The backups in the folder. Returns where the chosen one sits, so the cable can leave from it.
     fn backup_list(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Option<f32> {
         let locked = self.running() || self.restore_phase() != Phase::Idle;
@@ -727,13 +743,8 @@ impl App {
                     .clicked();
             });
         });
-        if find
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_directory(&self.dest)
-                .pick_folder()
-        {
-            self.choose(Some(dir.clone()));
-            self.scan(&dir);
+        if find {
+            self.find_another();
         }
         let (line, _) = ui.allocate_exact_size(vec2(w, 22.0), egui::Sense::hover());
         let y = line.center().y;
@@ -796,7 +807,7 @@ impl App {
         }
         match action {
             Some((0, path)) => {
-                let _ = phone::explorer().arg(path).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(path));
             }
             Some((1, path)) => {
                 let name = path
@@ -991,7 +1002,7 @@ impl App {
                 ui.label(text.as_str());
                 ui.add_space(4.0);
                 if ui.button("Open folder").clicked() {
-                    let _ = phone::explorer().arg(folder).spawn();
+                    let _ = phone::start_alone(phone::explorer().arg(folder));
                 }
             });
         }
@@ -1109,7 +1120,11 @@ impl App {
                     "Cancel",
                     true,
                     |ui| {
-                        ui.label("This moves the whole folder to the Recycle Bin:");
+                        ui.label(concat!(
+                            "This moves the whole folder to ",
+                            phone_backup::the_trash!(),
+                            ":"
+                        ));
                         ui.label(RichText::new(full).font(semibold(14.0)));
                         if older > 0 {
                             ui.label(format!(
@@ -1118,7 +1133,26 @@ impl App {
                                 if older == 1 { "version" } else { "versions" }
                             ));
                         }
-                        ui.label(muted("You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good."));
+                        ui.label(muted(phone_backup::by_system!(
+                            "You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good.",
+                            "You can bring it back from the Trash. If its drive has no Trash, you are asked before it is deleted for good."
+                        )));
+                    },
+                )
+            }
+            Ask::DeleteForGood(path) => {
+                let (name, _) = label_of(path);
+                let full = path.display().to_string();
+                confirm(
+                    ctx,
+                    &format!("Delete the backup of {name} for good?"),
+                    "Delete for good",
+                    "Keep it",
+                    true,
+                    |ui| {
+                        ui.label("Its drive has no Trash, so it cannot be moved there:");
+                        ui.label(RichText::new(full).font(semibold(14.0)));
+                        ui.label(muted("Deleted for good, it cannot be brought back."));
                     },
                 )
             }
@@ -1330,6 +1364,7 @@ impl App {
             Some(false) => self.ask = None,
             Some(true) => match self.ask.take() {
                 Some(Ask::Delete(path, _)) => self.tidy(Job::Delete, path, None),
+                Some(Ask::DeleteForGood(path)) => self.delete_for_good(path),
                 Some(Ask::History(path, _, pick)) => self.use_version(path, pick),
                 Some(Ask::Copy(from, into)) => self.tidy(Job::Copy, from, into),
                 Some(Ask::Password(path, step)) => self.password_step(path, step),
@@ -1642,7 +1677,7 @@ impl App {
         if let Some(path) = &self.restore_report {
             ui.add_space(4.0);
             if ui.button("Open report").clicked() {
-                let _ = phone::explorer().arg(path).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(path));
             }
         }
     }
@@ -1813,7 +1848,7 @@ fn archive_dialog(
             if let Some(e) = err {
                 ui.label(RichText::new(e).color(t.error));
             }
-            ui.label(RichText::new("With a password, 7-Zip opens the archive and asks for it; Windows' own zip folders cannot. Photos and videos are stored as they are, so the file is about as big as the backup.").color(t.muted));
+            ui.label(RichText::new(concat!("With a password, 7-Zip opens the archive and asks for it; ", phone_backup::by_system!("Windows' own zip folders cannot", "some file managers cannot"), ". Photos and videos are stored as they are, so the file is about as big as the backup.")).color(t.muted));
         },
     )
     .or((entered && ready).then_some(true))
@@ -1865,15 +1900,17 @@ fn password_dialog(
                 ui.add_space(6.0);
                 ui.label("What it protects:");
                 ui.radio_value(all, false, "Contacts, calls, messages and calendar");
-                ui.label(muted(
-                    "Photos, videos and files stay ordinary files that open in Explorer.",
-                ));
+                ui.label(muted(concat!(
+                    "Photos, videos and files stay ordinary files that open in ",
+                    phone_backup::file_manager!(),
+                    "."
+                )));
                 ui.radio_value(all, true, "Everything copied from the phone");
-                ui.label(muted("Photos, videos and files then open only through Phone Backup, not with a double-click in Explorer."));
+                ui.label(muted(concat!("Photos, videos and files then open only through Phone Backup, not with a double-click in ", phone_backup::file_manager!(), ".")));
                 ui.add_space(6.0);
                 ui.checkbox(sure, "I understand that without the password or the recovery key shown next, nobody can open this backup, not even Phone Backup.");
                 ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
-                ui.label(muted("To open a protected file in another program, Phone Backup puts an unprotected copy of it in Windows' temporary folder until Phone Backup closes."));
+                ui.label(muted(concat!("To open a protected file in another program, Phone Backup puts an unprotected copy of it in ", phone_backup::by_system!("Windows'", "the computer's"), " temporary folder until Phone Backup closes.")));
             })
             .or(enter(ready))
         }
@@ -2183,6 +2220,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: phone::Form::Phone,
         }
     }

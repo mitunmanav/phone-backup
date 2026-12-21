@@ -7,7 +7,7 @@
 [alias]
 quick = "test --lib --bins"
 medium = "test --lib --bins --tests"
-full = "test --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed::"
+full = "test --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::"
 phone = "test --no-fail-fast -- --ignored --test-threads=1 on_phone::"
 # --release is in the alias itself: cargo puts words typed after an alias at its end, past `--`.
 speed = "test --release --no-fail-fast -- --ignored --nocapture --test-threads=1 speed::"

@@ -38,6 +38,8 @@ impl App {
             wifi,
             battery,
             level: battery.or(Some(82)),
+            // A phone low on battery is not charging; the others are.
+            charging: Some(battery.is_none()),
             form: if model.contains("TV") {
                 phone::Form::Tv
             } else {
@@ -228,9 +230,9 @@ impl App {
 #[cfg(any(debug_assertions, test))]
 impl App {
     // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
-    // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
+    // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [noperm] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
     // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>] [frames]" opens
-    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose files to back up"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
+    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose folders and files"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; noperm shows a phone this user may not open (no udev rule on Linux); pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
     // picture of the window and closes; frames prints a line with the time of each frame drawn.
     // update=working|new|same|failed also shows that result of Check for updates.
     /// Returns the words it does not know.
@@ -293,7 +295,13 @@ impl App {
                         "rename" => Ask::Rename(
                             b,
                             "Mum's old phone: before the reset".into(),
-                            Some("Windows does not allow that name.".into()),
+                            Some(
+                                phone_backup::by_system!(
+                                    "Windows does not allow that name.",
+                                    "That name cannot be used."
+                                )
+                                .into(),
+                            ),
                         ),
                         "password" => Ask::Password(b, PwStep::new()),
                         "password-menu" => Ask::Password(
@@ -369,6 +377,7 @@ impl App {
                 "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
                 "badusb" => self.phones = Some(vec![Phone::UsbFailed]),
                 "stuck" => self.phones = Some(vec![Phone::Stuck]),
+                "noperm" => self.phones = Some(vec![Phone::NoPermission]),
                 _ if word.starts_with("noadb") => {
                     self.adb_ok = false;
                     self.adb_working = word == "noadb=working";

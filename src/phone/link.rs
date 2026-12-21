@@ -13,7 +13,7 @@
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::stopped;
 use crate::phone::adb::{
-    COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged,
+    COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged_counted,
     sh_quote, stall,
 };
 use crate::phone::tar;
@@ -177,11 +177,16 @@ impl Link {
 
     /// adb.exe with `args`, read as `watch` says.
     fn exe_run(&self, args: &[String], watch: Watch) -> Vec<u8> {
+        self.exe_run_counted(args, watch, &|_| {})
+    }
+
+    /// `exe_run`, telling `on_lines` how many lines it has printed so far as they come.
+    fn exe_run_counted(&self, args: &[String], watch: Watch, on_lines: &dyn Fn(usize)) -> Vec<u8> {
         match &self.exe {
             Exe::Real => {
                 let mut c = adb();
                 c.args(args);
-                run_logged(c, watch)
+                run_logged_counted(c, watch, on_lines)
             }
             #[cfg(test)]
             Exe::Fake(exe) => exe(args),
@@ -229,7 +234,9 @@ impl Link {
         line: Line,
         watch: Watch,
         limit: Option<Duration>,
+        on_lines: &dyn Fn(usize),
     ) -> Got<(Vec<u8>, End, Option<i32>)> {
+        let mut lines = 0;
         let started = Instant::now();
         // As adb.exe asks for them: with no terminal, and on a phone with protocol v2 with
         // the error output kept apart.
@@ -262,8 +269,15 @@ impl Link {
                 Ok(n) => {
                     heard = Instant::now();
                     let came = buf.get(..n).unwrap_or_default();
+                    let before = out.len();
                     if unpack.feed(came, &mut out).is_err() {
                         break End::Cut;
+                    }
+                    let more = out.get(before..).unwrap_or_default();
+                    let more = more.iter().filter(|b| **b == b'\n').count();
+                    if more > 0 {
+                        lines += more;
+                        on_lines(lines);
                     }
                     if out.len() > watch.most {
                         out.truncate(watch.most);
@@ -296,9 +310,20 @@ impl Link {
     /// What `line` printed, read as `watch` says, as `run_logged` gives it for adb.exe: cut
     /// short on Stop, on a phone that is gone or stalled, or past the most it may print.
     pub(crate) fn run(&self, serial: &str, line: Line, watch: Watch) -> Vec<u8> {
+        self.run_counted(serial, line, watch, &|_| {})
+    }
+
+    /// `run`, telling `on_lines` how many lines `line` has printed so far as they come.
+    pub(crate) fn run_counted(
+        &self,
+        serial: &str,
+        line: Line,
+        watch: Watch,
+        on_lines: &dyn Fn(usize),
+    ) -> Vec<u8> {
         let started = Instant::now();
         let args = line.args(serial);
-        match self.direct(serial, line, watch, None) {
+        match self.direct(serial, line, watch, None, on_lines) {
             Ok((out, end, code)) => {
                 if matches!(end, End::Stalled | End::TooLong) {
                     stall(serial);
@@ -308,7 +333,7 @@ impl Link {
             }
             Err(miss) => {
                 self.hand_over(&args, &miss, started);
-                self.exe_run(&args, watch)
+                self.exe_run_counted(&args, watch, on_lines)
             }
         }
     }
@@ -332,7 +357,7 @@ impl Link {
             most,
             stop: || false,
         };
-        match self.direct(serial, line, watch, Some(limit)) {
+        match self.direct(serial, line, watch, Some(limit), &|_| {}) {
             Ok((out, end, code)) => {
                 log_direct(&args, code, &said(end), started);
                 match end {
@@ -474,7 +499,13 @@ impl Link {
             most: PROBE_MOST,
             stop: stopped,
         };
-        let answer = self.direct(serial, Line::Exec(&line), watch, Some(PROBE_WITHIN));
+        let answer = self.direct(
+            serial,
+            Line::Exec(&line),
+            watch,
+            Some(PROBE_WITHIN),
+            &|_| {},
+        );
         let ok = matches!(&answer, Ok((stream, End::Done, _)) if tar::probe_passed(stream));
         let args = Line::Exec(&line).args(serial);
         let note = match &answer {
@@ -1125,6 +1156,21 @@ pub(crate) mod tests {
             assert_eq!(link.took_over(), 0);
             assert!(link.connected(SERIAL));
             assert_eq!(*fake.lines.lock().unwrap(), ["echo hi; echo end"]);
+        }
+    }
+
+    #[test]
+    fn a_shell_line_the_direct_way_tells_how_many_lines_came() {
+        for v2 in [true, false] {
+            let fake = FakeServer::start(&[], v2);
+            let link = link(&fake);
+            let told = std::cell::Cell::new(0);
+
+            link.run_counted(SERIAL, Line::Shell("echo hi; echo end"), TEXT, &|n| {
+                told.set(n)
+            });
+
+            assert_eq!(told.get(), 2);
         }
     }
 

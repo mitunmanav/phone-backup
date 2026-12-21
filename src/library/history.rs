@@ -1184,16 +1184,16 @@ fn copy_with_time(from: &Path, to: &Path, meta: &fs::Metadata) -> std::io::Resul
 }
 
 /// Paths in the backup's storage folders (and `apps` with `apps`) that a run did not list:
-/// the phone no longer has them. `listed` holds the run's files, with full paths. On Windows,
-/// where a name differing only in case is the same file, case does not count: a file the phone
-/// renamed from `IMG.JPG` to `img.jpg` is not gone.
+/// the phone no longer has them. `listed` holds the run's files, with full paths. On a drive
+/// where a name differing only in case is the same file (every drive on Windows; FAT and exFAT on
+/// Linux), case does not count: a file the phone renamed from `IMG.JPG` to `img.jpg` is not gone.
 pub fn gone_from(
     root: &Path,
     sums: &BTreeMap<BackupRel, String>,
     tops: &[String],
     listed: &HashSet<PathBuf>,
 ) -> Vec<BackupRel> {
-    gone_from_with(root, sums, tops, listed, cfg!(windows))
+    gone_from_with(root, sums, tops, listed, crate::disk::ignores_case(root))
 }
 
 fn gone_from_with(
@@ -1244,8 +1244,26 @@ fn stamp_now() -> String {
     )
 }
 
+/// The local date and time as a folder name, in the zone Linux names; UTC when it names none.
+#[cfg(target_os = "linux")]
+fn stamp_now() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    local_stamp(ms)
+}
+
+/// Unix time in ms as a folder name in local time: "2026-11-10_143205".
+#[cfg(target_os = "linux")]
+fn local_stamp(ms: i64) -> String {
+    crate::export::time::local(ms).map_or_else(
+        || stamp(ms.div_euclid(1000)),
+        |[y, mo, d, h, mi, s]| format!("{y}-{mo:02}-{d:02}_{h:02}{mi:02}{s:02}"),
+    )
+}
+
 /// The UTC date and time as a folder name, where the local time zone is not read.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn stamp_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1508,6 +1526,15 @@ mod tests {
         assert_eq!(*read(None).unwrap(), "two");
         assert_eq!(file_as_of(root, None, "data/none.txt"), Ok(None));
         forget(root);
+    }
+
+    /// A Linux user in India sees the clock on their wall in the folder name, not UTC.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_runs_by_local_time_on_linux() {
+        let _india = crate::export::time::hold_zone_named("Asia/Kolkata");
+        assert_eq!(local_stamp(1_794_407_525_000), "2026-11-11_200205");
+        assert_eq!(local_stamp(0), "1970-01-01_053000");
     }
 
     #[test]
@@ -2270,6 +2297,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        as_root,
+        ignore = "root deletes from any folder, so none can be made to refuse a delete"
+    )]
     #[test]
     fn a_prune_that_fails_part_way_leaves_no_half_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -2346,6 +2377,38 @@ mod tests {
 
         assert!(!sigs().contains("history/r1/"), "{}", sigs());
         assert!(sigs().contains("  history/r2/run.json\n"));
+    }
+
+    #[test]
+    fn a_prune_whose_signature_cannot_be_saved_still_removes_the_version_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::disk::fail_writes_at(None);
+            }
+        }
+        let _reset = Reset;
+        crate::disk::fail_writes_at(Some(crate::disk::WriteStep::Write));
+
+        let said = prune(root, Some(2), None).unwrap_err();
+
+        assert!(said.contains("older version r1 was removed"), "{said}");
+        assert!(said.contains("could not be updated"), "{said}");
+        assert_eq!(names(root), ["r2", "r3"]);
+        let left: Vec<_> = fs::read_dir(root.join("history"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(!left.iter().any(|n| n.contains("pruning")), "{left:?}");
+        let sigs = fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        assert!(sigs.contains("history/r1/run.json"), "{sigs}");
+        assert!(sigs.contains("history/r2/run.json"), "{sigs}");
+        assert!(sigs.contains("history/r3/run.json"), "{sigs}");
     }
 
     #[test]
@@ -2941,6 +3004,34 @@ mod tests {
         assert!(rec.keep_old(&unreadable).is_err());
         assert!(rec.move_old(&unreadable).is_err());
         rec.finish();
+    }
+
+    /// The same on Linux, where a file in a folder this user may not open gives an error other
+    /// than "not found".
+    #[cfg(unix)]
+    #[test]
+    fn a_file_in_a_folder_that_cannot_be_opened_is_not_taken_for_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/Locked/a.txt", "one")]);
+        let locked = root.join("files/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = locked.join("a.txt");
+        if fs::metadata(&unreadable).is_ok() {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("this user opens any folder: nothing checked");
+            return;
+        }
+
+        let rec = Recorder::named(root, "r2", 2);
+        let (kept, moved) = (rec.keep_old(&unreadable), rec.move_old(&unreadable));
+        rec.finish();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(kept.is_err());
+        assert!(moved.is_err());
+        assert_eq!(fs::read_to_string(&unreadable).unwrap(), "one");
     }
 
     mod big {

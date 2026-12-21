@@ -38,16 +38,31 @@ fn main() {
         },
     };
     if let Some(problem) = problem {
+        // The commands of the system the build runs on: the Windows ones, or their Linux twins.
+        let (gradle, script) = if cfg!(windows) {
+            (r"companion\gradlew.bat", "build-helper.ps1")
+        } else {
+            ("companion/gradlew", "./build-helper.sh")
+        };
         if required {
             panic!(
-                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: companion\\gradlew.bat -p companion assembleRelease"
+                "{apk} {problem}, and PB_REQUIRE_HELPER is set. Build it first: {gradle} -p companion assembleRelease"
             );
         }
         println!(
-            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\\gradlew.bat -p companion assembleRelease) first."
+            "cargo::warning=Built WITHOUT the phone helper ({apk} {problem}): contacts, calls, messages and calendar will not work in this copy. Run {script} (or {gradle} -p companion assembleRelease) first."
         );
         std::fs::write(&embedded, b"").unwrap();
     }
+    // The helper's versionCode, so a helper kept on the phone between backups is replaced only
+    // when this app carries another version (see `helper::carried_version`).
+    let gradle = std::fs::read_to_string("companion/build.gradle.kts").unwrap();
+    let version = gradle
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("versionCode = "))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or_else(|| panic!("companion/build.gradle.kts has no versionCode = <number>"));
+    println!("cargo::rustc-env=HELPER_VERSION={version}");
     // A test that makes a file unreadable cannot run as root, who reads any file: there it is
     // skipped with that reason (`cfg_attr(as_root, ignore = ...)`) rather than passing unchecked.
     println!("cargo::rustc-check-cfg=cfg(as_root)");

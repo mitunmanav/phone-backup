@@ -310,6 +310,13 @@ pub enum Msg {
         total: usize,
         now: String,
     },
+    /// A step of a job that is not a copy of files, such as saving personal data: its line for
+    /// the user, and how many of its parts are done of how many, for a progress bar.
+    Step {
+        done: usize,
+        total: usize,
+        line: String,
+    },
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
     Phones(Vec<Phone>),
@@ -341,10 +348,13 @@ pub enum Msg {
     FolderSizes(Vec<(PathBuf, u64)>),
     /// The job needs this backup's password first.
     Locked(PathBuf),
+    /// What the user should know while the job runs, such as a phone that may lock during it:
+    /// shown until the job ends.
+    Warning(String),
 }
 
 /// Keeps Windows from sleeping while this thread runs a job; `false` lets it sleep again.
-#[cfg_attr(not(windows), allow(unused_variables))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub fn keep_awake(on: bool) {
     // SAFETY: only sets a flag for the calling thread; no pointers involved.
     #[cfg(windows)]
@@ -355,6 +365,196 @@ pub fn keep_awake(on: bool) {
         } else {
             ES_CONTINUOUS
         });
+    }
+    #[cfg(target_os = "linux")]
+    awake::AWAKE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set(on, awake::inhibit, awake::desktop);
+}
+
+/// Keeping Linux awake. The system's login manager (logind) holds off sleep for as long as a
+/// program it was asked by runs: `systemd-inhibit` here, which in turn runs `cat` on a pipe this
+/// app holds. Ending the hold closes the pipe; if the app closes or crashes, the system closes it,
+/// so sleep is never held off after the app is gone. One hold serves every job running at once.
+///
+/// Before systemd 257 (Ubuntu 24.04, Mint 22, Fedora 41) logind ignores a hold for the user who
+/// took it, and the desktop's automatic suspend is asked for as that same user. So the desktop
+/// itself is asked too, through its portal: its hold ends when the request is closed or when the app's
+/// connection to it closes, so it too ends with the app.
+#[cfg(target_os = "linux")]
+mod awake {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+
+    pub(super) static AWAKE: Mutex<Awake> = Mutex::new(Awake {
+        jobs: 0,
+        hold: None,
+        desktop: None,
+    });
+
+    /// How many jobs want the computer awake, and what holds off sleep for them.
+    pub(super) struct Awake {
+        pub(super) jobs: usize,
+        pub(super) hold: Option<Child>,
+        pub(super) desktop: Option<DesktopHold>,
+    }
+
+    impl Awake {
+        /// One more job wants the computer awake (`on`), or one fewer. The first starts the
+        /// holds with `start` and `desktop`; the last one out ends them.
+        pub(super) fn set(
+            &mut self,
+            on: bool,
+            start: impl FnOnce() -> Option<Child>,
+            desktop: impl FnOnce() -> Option<DesktopHold>,
+        ) {
+            if on {
+                self.jobs += 1;
+                if self.jobs == 1 {
+                    self.hold = start();
+                    self.desktop = desktop();
+                }
+            } else {
+                self.jobs = self.jobs.saturating_sub(1);
+                if self.jobs == 0 {
+                    if let Some(mut hold) = self.hold.take() {
+                        drop(hold.stdin.take());
+                        let _ = hold.kill();
+                        let _ = hold.wait();
+                    }
+                    self.desktop = None;
+                }
+            }
+        }
+    }
+
+    /// Asks logind to hold off sleep until the pipe to `cat` closes. None when the system has
+    /// no logind (a computer without systemd): it then sleeps as it would.
+    pub(super) fn inhibit() -> Option<Child> {
+        Command::new(SYSTEMD_INHIBIT)
+            .args(INHIBIT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    }
+
+    /// systemd-inhibit from the system's own folder: never searched for on PATH, which may hold
+    /// anything, such as a program in ~/.local/bin run at every job.
+    pub(super) const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
+
+    /// What `systemd-inhibit` is told: sleep only, as Windows is told (the screen may still turn
+    /// off), and refused, not just put off, while the hold lasts.
+    pub(super) const INHIBIT: [&str; 5] = [
+        "--what=sleep",
+        "--who=Phone Backup",
+        "--why=A phone backup or restore is running",
+        "--mode=block",
+        "cat",
+    ];
+
+    /// What the desktop portal is asked to hold off: suspend (4) and going idle (8), which is
+    /// what starts the desktop's automatic suspend. The library built without the window never
+    /// asks the desktop (see `desktop`), so there only its tests use what follows.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(super) const DESKTOP_FLAGS: u32 = 4 | 8;
+
+    /// The reason the desktop may show for the hold.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(super) const WHY: &str = "A phone backup or restore is running";
+
+    /// A connection to the desktop portal, as the hold needs it.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub(super) trait Portal: Send {
+        /// Asks the portal to hold off what `flags` names; the request's handle, or None when it
+        /// refused or is not there.
+        fn inhibit(&self, flags: u32, why: &str) -> Option<String>;
+        /// Ends the hold asked for under `handle`.
+        fn close(&self, handle: &str);
+    }
+
+    /// The desktop's hold while it lasts: dropping it closes the request, then the connection.
+    pub(super) struct DesktopHold {
+        portal: Box<dyn Portal>,
+        handle: String,
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    impl DesktopHold {
+        /// Asks `portal` to keep the computer awake. None when it would not: the computer then
+        /// has only logind's hold.
+        pub(super) fn ask(portal: Box<dyn Portal>) -> Option<DesktopHold> {
+            let handle = portal.inhibit(DESKTOP_FLAGS, WHY)?;
+            Some(DesktopHold { portal, handle })
+        }
+    }
+
+    impl Drop for DesktopHold {
+        fn drop(&mut self) {
+            self.portal.close(&self.handle);
+        }
+    }
+
+    /// The desktop's hold, through the session's D-Bus. None without a desktop portal.
+    #[cfg(feature = "gui")]
+    pub(super) fn desktop() -> Option<DesktopHold> {
+        bus::connect().and_then(|bus| DesktopHold::ask(Box::new(bus)))
+    }
+
+    /// The library built without the window has no D-Bus library: logind's hold only.
+    #[cfg(not(feature = "gui"))]
+    pub(super) fn desktop() -> Option<DesktopHold> {
+        None
+    }
+
+    /// The portal over the session's D-Bus, through zbus.
+    #[cfg(feature = "gui")]
+    mod bus {
+        use futures_executor::block_on;
+        use std::collections::HashMap;
+        use std::time::Duration;
+        use zbus::Connection;
+        use zbus::zvariant::{OwnedObjectPath, Value};
+
+        const PORTAL: &str = "org.freedesktop.portal.Desktop";
+
+        /// A job's start waits on the desktop at most this long for each answer.
+        const WAIT: Duration = Duration::from_secs(5);
+
+        /// A connection of the app's own to the session's D-Bus. None when there is none, as
+        /// under su or on a computer without a desktop.
+        pub(super) fn connect() -> Option<Connection> {
+            let builder = zbus::connection::Builder::session().ok()?;
+            block_on(builder.method_timeout(WAIT).build()).ok()
+        }
+
+        impl super::Portal for Connection {
+            fn inhibit(&self, flags: u32, why: &str) -> Option<String> {
+                let options = HashMap::from([("reason", Value::from(why))]);
+                let reply = block_on(self.call_method(
+                    Some(PORTAL),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Inhibit"),
+                    "Inhibit",
+                    &("", flags, options),
+                ))
+                .ok()?;
+                let handle: OwnedObjectPath = reply.body().deserialize().ok()?;
+                Some(handle.as_str().to_owned())
+            }
+
+            fn close(&self, handle: &str) {
+                let _ = block_on(self.call_method(
+                    Some(PORTAL),
+                    handle,
+                    Some("org.freedesktop.portal.Request"),
+                    "Close",
+                    &(),
+                ));
+            }
+        }
     }
 }
 
@@ -604,6 +804,155 @@ mod tests {
                 "parnone: par_map_on of an empty list {:.2} µs per call ({calls} calls)",
                 took.as_secs_f64() * 1e6 / f64::from(calls)
             );
+        }
+    }
+
+    /// Keeping Linux awake, with a stand-in for systemd-inhibit and for the desktop portal.
+    #[cfg(target_os = "linux")]
+    mod awake {
+        use crate::job::awake::*;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::{Arc, Mutex};
+
+        /// A stand-in for systemd-inhibit that runs until its pipe closes, as the real one does.
+        fn held() -> Option<Child> {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .ok()
+        }
+
+        #[test]
+        fn one_hold_serves_every_job_and_ends_with_the_last() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+                desktop: None,
+            };
+
+            awake.set(true, held, || None);
+            let first = awake.hold.as_ref().map(Child::id);
+            awake.set(true, held, || None);
+            assert_eq!(awake.hold.as_ref().map(Child::id), first);
+            awake.set(false, held, || None);
+            assert!(awake.hold.is_some());
+            awake.set(false, held, || None);
+
+            assert!(awake.hold.is_none());
+            assert_eq!(awake.jobs, 0);
+        }
+
+        #[test]
+        fn a_job_ending_twice_does_not_end_another_jobs_hold() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+                desktop: None,
+            };
+
+            awake.set(false, held, || None);
+            awake.set(true, held, || None);
+
+            assert_eq!(awake.jobs, 1);
+            assert!(awake.hold.is_some());
+            awake.set(false, held, || None);
+        }
+
+        #[test]
+        fn a_computer_without_logind_runs_the_job_awake_or_not() {
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+                desktop: None,
+            };
+
+            awake.set(true, || None, || None);
+            awake.set(false, || None, || None);
+
+            assert_eq!(awake.jobs, 0);
+        }
+
+        /// A stand-in for the desktop portal that writes down what it is asked.
+        struct FakePortal(Arc<Mutex<Vec<String>>>);
+
+        impl Portal for FakePortal {
+            fn inhibit(&self, flags: u32, why: &str) -> Option<String> {
+                let mut asked = self.0.lock().unwrap();
+                asked.push(format!("inhibit {flags} {why}"));
+                Some(format!("/request/{}", asked.len()))
+            }
+
+            fn close(&self, handle: &str) {
+                self.0.lock().unwrap().push(format!("close {handle}"));
+            }
+        }
+
+        #[test]
+        fn the_desktop_is_asked_when_the_first_job_starts_and_let_go_when_the_last_ends() {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let desktop = || DesktopHold::ask(Box::new(FakePortal(asked.clone())));
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+                desktop: None,
+            };
+
+            awake.set(true, || None, desktop);
+            awake.set(true, || None, desktop);
+            awake.set(false, || None, desktop);
+            assert_eq!(
+                *asked.lock().unwrap(),
+                ["inhibit 12 A phone backup or restore is running"]
+            );
+
+            awake.set(false, || None, desktop);
+            assert_eq!(
+                *asked.lock().unwrap(),
+                [
+                    "inhibit 12 A phone backup or restore is running",
+                    "close /request/1"
+                ]
+            );
+            assert!(awake.desktop.is_none());
+        }
+
+        #[test]
+        fn a_desktop_that_refuses_leaves_loginds_hold_in_place() {
+            struct Refuses;
+            impl Portal for Refuses {
+                fn inhibit(&self, _: u32, _: &str) -> Option<String> {
+                    None
+                }
+                fn close(&self, _: &str) {
+                    unreachable!("nothing was held");
+                }
+            }
+            let mut awake = Awake {
+                jobs: 0,
+                hold: None,
+                desktop: None,
+            };
+
+            awake.set(true, held, || DesktopHold::ask(Box::new(Refuses)));
+
+            assert!(awake.desktop.is_none());
+            assert!(awake.hold.is_some());
+            awake.set(false, held, || None);
+            assert!(awake.hold.is_none());
+        }
+
+        #[test]
+        fn systemd_inhibit_is_run_from_the_systems_folder_not_found_on_path() {
+            assert!(std::path::Path::new(SYSTEMD_INHIBIT).is_absolute());
+            assert!(SYSTEMD_INHIBIT.starts_with("/usr/bin/"));
+        }
+
+        #[test]
+        fn logind_is_asked_to_refuse_sleep_and_to_wait_on_the_pipe() {
+            assert!(INHIBIT.contains(&"--what=sleep"));
+            assert!(INHIBIT.contains(&"--mode=block"));
+            assert_eq!(INHIBIT.last(), Some(&"cat"));
         }
     }
 }

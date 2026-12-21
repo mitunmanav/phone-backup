@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>Privacy policy: Phone Backup</title>
+<title>Privacy policy: Phone Backup keeps your data on your PC</title>
 <meta name="description" content="What Phone Backup reads, keeps and sends: your phone's data stays on your computer, with no account, ads or tracking.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/privacy">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
-<meta property="og:title" content="Privacy policy: Phone Backup">
+<meta property="og:title" content="Privacy policy: Phone Backup keeps your data on your PC">
 <meta property="og:description" content="What Phone Backup reads, keeps and sends: your phone's data stays on your computer, with no account, ads or tracking.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/privacy">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
@@ -78,7 +78,7 @@
       <div class="qa">
         <div>
           <h3>Who this covers</h3>
-          <p>This policy covers Phone Backup for Windows, version 2.0.0 and later. It covers both the download from GitHub and the Microsoft Store version, its helper app for Android, and this website. Phone Backup is free, open-source software made by Mitun Manav. Last updated 11 December 2026.</p>
+          <p>This policy covers Phone Backup for Windows, version 2.0.0 and later. It covers both the download from GitHub and the Microsoft Store version, its helper app for Android, and this website. Phone Backup is free, open-source software made by Mitun Manav. Last updated 20 December 2026.</p>
         </div>
         <div>
           <h3>The short version</h3>
@@ -110,7 +110,7 @@
         </div>
         <div>
           <h3>The helper app on your phone</h3>
-          <p>Android lets only an app on the phone read contacts, calls, messages and the calendar. So for those, Phone Backup installs a small open-source helper, "Phone Backup Helper", and removes it when the job ends. If the phone is unplugged first, the next backup removes it. The helper asks for permission to read and add contacts, call history, messages and calendar events. It also asks to receive messages while it is the messages app during a restore, and to show a notification while it works. During a restore it shows "Restore in progress" on the phone's screen. It has internet permission only so the computer can reach it: it listens on the phone's own internal address (127.0.0.1), and only the computer that started it, over the adb connection, can talk to it. It sends data to nothing else.</p>
+          <p>Android lets only an app on the phone read contacts, calls, messages and the calendar. So for those, Phone Backup installs a small open-source helper, "Phone Backup Helper", and removes it when the job ends. If the phone is unplugged first, the next backup removes it. Version 2.1.2 adds a setting, "Keep the helper app on the phone between backups", off by default. Turned on, the helper stays on the phone after a backup. The next backup installs it again only when this version of Phone Backup carries a newer helper, or when Android took back its permissions after months unused. A restore or phone to phone still installs it fresh and removes it after. The helper asks for permission to read and add contacts, call history, messages and calendar events. It also asks to receive messages while it is the messages app during a restore, and to show a notification while it works. During a restore it shows "Restore in progress" on the phone's screen. It has internet permission only so the computer can reach it: it listens on the phone's own internal address (127.0.0.1), and only the computer that started it, over the adb connection, can talk to it. It sends data to nothing else.</p>
         </div>
         <div>
           <h3>Restoring messages</h3>
@@ -175,7 +175,7 @@
         </div>
         <div>
           <h3>Removing your data</h3>
-          <p>Delete the backup folder to remove your backups. Uninstalling the app does not delete them. The GitHub download keeps its settings in AppData until you delete them; the Store version removes its settings and adb when you uninstall it. The app removes the helper from the phone after each job, and you can also uninstall it in the phone's settings.</p>
+          <p>Delete the backup folder to remove your backups. Uninstalling the app does not delete them. The GitHub download keeps its settings in AppData until you delete them; the Store version removes its settings and adb when you uninstall it. The app removes the helper from the phone after each job, unless you turned on "Keep the helper app on the phone between backups". You can also uninstall it in the phone's settings.</p>
         </div>
         <div>
           <h3>Diagnostics</h3>

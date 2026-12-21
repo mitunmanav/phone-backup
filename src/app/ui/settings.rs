@@ -4,15 +4,41 @@ use crate::*;
 pub(crate) const SETTINGS_WAIT: &str =
     "A job is running. Settings can be looked at now and changed when it ends.";
 
+/// The switch that keeps Phone Backup Helper on the phone between backups, and its line.
+const KEEP_HELPER: &str = "Keep the helper app on the phone between backups";
+const KEEP_HELPER_NOTE: &str = "Phone Backup Helper stays on the phone after a backup of contacts, calls, messages or calendar, so the next one needs no new install. Off: it is removed after each backup.";
+
 impl App {
     fn change_folder(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_directory(&self.dest)
-            .pick_folder()
-        {
-            self.dest = dir.clone();
-            self.scan(&dir);
-        }
+        let start = self.dest.clone();
+        self.choose_path(
+            move || rfd::FileDialog::new().set_directory(start).pick_folder(),
+            |app, dir| {
+                app.dest = dir.clone();
+                app.scan(&dir);
+            },
+        );
+    }
+
+    /// Writes the diagnostics to `path`, off the window's thread: asking adb about phones can
+    /// take seconds, or hang.
+    fn save_diagnostics(&mut self, path: PathBuf) {
+        self.diag_working = true;
+        self.diag_err = None;
+        let dest = self.dest.clone();
+        let file = path.clone();
+        self.later(
+            move || disk::write_whole(&file, backup::diagnostics(&dest).as_bytes()),
+            move |app, r| {
+                app.diag_working = false;
+                match r.and_then(|r| r.map_err(|e| e.to_string())) {
+                    Ok(()) => {
+                        let _ = phone::start_alone(phone::explorer().arg(&path));
+                    }
+                    Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
+                }
+            },
+        );
     }
 
     /// The backup folder in a read-only box, with Change… beside it.
@@ -75,7 +101,9 @@ impl App {
     fn settings_rows(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.running();
         let free = self.free_space();
-        let free = free.map_or(String::new(), |f| format!("{} free on this PC", size(f)));
+        let free = free.map_or(String::new(), |f| {
+            format!(concat!("{} free on ", phone_backup::this_pc!()), size(f))
+        });
         let full = self.dest.display().to_string();
         // Under 400 inside its frame a plate wraps its words, so only the wide one needs a cut.
         let room = ui.available_width() - 150.0;
@@ -104,7 +132,7 @@ impl App {
                 for (value, name, kinds) in [
                     (
                         egui::ThemePreference::System,
-                        "Follow Windows",
+                        phone_backup::by_system!("Follow Windows", "Follow the system"),
                         &[false, true][..],
                     ),
                     (egui::ThemePreference::Light, "Light", &[false][..]),
@@ -208,6 +236,23 @@ impl App {
 
         plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(36.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if switch(ui, t, self.pick.keep_helper, KEEP_HELPER) {
+                        self.pick.keep_helper = !self.pick.keep_helper;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(txt(KEEP_HELPER, 13.0, 600.0, t.ink)).wrap());
+                    });
+                });
+            });
+            ui.add(egui::Label::new(txt(KEEP_HELPER_NOTE, 12.0, 400.0, t.muted)).wrap());
+        });
+        ui.add_space(6.0);
+
+        plate_frame(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(txt("Phone connection tool (adb)", 13.0, 600.0, t.ink));
             let note = if self.adb_ok {
                 "Found. Apps, contacts and messages can be backed up over USB debugging."
@@ -245,6 +290,9 @@ impl App {
                     ui.label(txt("Phone Backup", 15.0, 600.0, t.ink));
                     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
                     ui.label(txt(&version, 12.0, 400.0, t.muted));
+                    if super::shell::TEST_VERSION {
+                        ui.label(txt("Test version for Linux", 12.0, 600.0, t.accent));
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -326,26 +374,14 @@ impl App {
             } else if self.running() {
                 // It asks adb about the phones, which a job may be using.
                 muted(ui, "Save diagnostics is ready when the job ends.");
-            } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("phone-backup-diagnostics.txt")
-                    .save_file()
-            {
-                self.diag_working = true;
-                self.diag_err = None;
-                let dest = self.dest.clone();
-                let file = path.clone();
-                self.later(
-                    move || disk::write_whole(&file, backup::diagnostics(&dest).as_bytes()),
-                    move |app, r| {
-                        app.diag_working = false;
-                        match r.and_then(|r| r.map_err(|e| e.to_string())) {
-                            Ok(()) => {
-                                let _ = phone::explorer().arg(&path).spawn();
-                            }
-                            Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
-                        }
+            } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…") {
+                self.choose_path(
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name("phone-backup-diagnostics.txt")
+                            .save_file()
                     },
+                    |app, path| app.save_diagnostics(path),
                 );
             }
             if let Some(e) = &self.diag_err {

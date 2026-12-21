@@ -5,7 +5,7 @@ use crate::backup::{
     RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
     load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
-use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
@@ -30,7 +30,11 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("Type a name.".into());
     }
     if safe_name(name) != name {
-        return Err(r#"Windows does not allow that name. Leave out \ / : * ? " < > | and do not end it with a dot."#.into());
+        return Err(crate::by_system!(
+            r#"Windows does not allow that name. Leave out \ / : * ? " < > | and do not end it with a dot."#,
+            r#"That name cannot be used: a backup's name must also work on Windows. Leave out \ / : * ? " < > | and do not end it with a dot."#
+        )
+        .into());
     }
     if !is_ours(path) {
         return Err(NOT_OURS.into());
@@ -46,21 +50,61 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     }
     // Never while another run uses the backup: it would go on writing under the old name.
     let mut only_run = crate::disk::lock_backup(path)?;
-    // A folder rename is all or nothing.
-    crate::disk::rename_patiently(path, &new).map_err(|e| {
-        format!("Windows could not rename it: {e}. Close any window showing files from it and try again.")
+    // A folder rename is all or nothing. On Linux a FAT or exFAT drive takes a name in other
+    // capitals for the folder itself and leaves the rename undone: it goes by another name.
+    #[cfg(target_os = "linux")]
+    let renamed = match itself {
+        true => rename_in_two(path, &new),
+        false => crate::disk::rename_patiently(path, &new),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let renamed = crate::disk::rename_patiently(path, &new);
+    renamed.map_err(|e| {
+        format!(
+            concat!(
+                crate::system_name!(),
+                " could not rename it: {}. Close any window showing files from it and try again."
+            ),
+            e
+        )
     })?;
     only_run.moved_to(&new);
     Ok(new)
 }
 
-/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not.
+/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not. On
+/// Linux a FAT or exFAT drive finds a folder by its name in any capitals, but names it as asked:
+/// there the folder itself tells.
 fn same_folder(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!((crate::disk::file_id(a), crate::disk::file_id(b)), (Ok(a), Ok(b)) if a == b) {
+        return true;
+    }
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Renames the folder `path` to `new`, its own name in other capitals, through a name of its
+/// own beside it, which a crash in between leaves as a backup anyone can see and rename.
+#[cfg(target_os = "linux")]
+fn rename_in_two(path: &Path, new: &Path) -> io::Result<()> {
+    let mut between = path.as_os_str().to_os_string();
+    between.push(" (renaming)");
+    let between = PathBuf::from(between);
+    if fs::symlink_metadata(&between).is_ok() {
+        return Err(io::Error::other(format!(
+            "{} is in the way",
+            between.display()
+        )));
+    }
+    crate::disk::rename_patiently(path, &between)?;
+    crate::disk::rename_patiently(&between, new).inspect_err(|_| {
+        let _ = crate::disk::rename_patiently(&between, path);
+    })
+}
+
 /// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
-/// drive has none, Windows asks before deleting it for good.
+/// drive has none, Windows asks before deleting it for good. On Linux it goes to the Trash, and
+/// stays where it is when it cannot.
 pub fn delete_backup(path: &Path) -> Result<String, String> {
     // Never anything but a backup, whatever the caller passes.
     if saved(path).is_none() {
@@ -71,14 +115,67 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     }
     // A key unlocked for it would otherwise stay in memory until the app closes.
     crate::password::forget(path);
-    recycle(path)?;
+    #[cfg(target_os = "linux")]
+    let trashed = crate::disk::move_to_trash(path)?;
+    #[cfg(not(target_os = "linux"))]
+    crate::disk::recycle(path)?;
     if path.exists() {
         return Err(format!(
             "Part of {} could not be deleted. Close any window showing files from it and try again.",
             path.display()
         ));
     }
-    Ok(format!("Moved {} to the Recycle Bin.", path.display()))
+    let said = format!(
+        concat!("Moved {} to ", crate::the_trash!(), "."),
+        path.display()
+    );
+    #[cfg(target_os = "linux")]
+    let said = trashed_words(said, &trashed);
+    Ok(said)
+}
+
+/// `said`, and for a backup in its drive's own Trash, when that drive's room comes back: a USB
+/// drive's Trash is a hidden folder on it, which the drive keeps until the Trash is emptied.
+#[cfg(target_os = "linux")]
+fn trashed_words(said: String, trashed: &crate::disk::Trashed) -> String {
+    match trashed.on_its_drive {
+        true => {
+            said + " It is in the Trash of the drive it was on: the room it takes there comes back only once the Trash is emptied."
+        }
+        false => said,
+    }
+}
+
+/// True when `said`, why a backup was not deleted, is only that its drive has no Trash. On Linux
+/// the user is then asked before it is deleted for good, as Windows asks when its Recycle Bin
+/// cannot take a folder.
+pub fn has_no_trash(said: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return said.starts_with(crate::disk::NO_TRASH);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = said;
+        false
+    }
+}
+
+/// Deletes a backup folder for good, once the user said so because its drive has no Trash.
+/// Never anything but a backup of this app, as for [`delete_backup`].
+pub fn delete_for_good(path: &Path) -> Result<String, String> {
+    if saved(path).is_none() {
+        return Err("This folder is not a phone backup, so it was left alone.".into());
+    }
+    if !is_ours(path) {
+        return Err(NOT_OURS.into());
+    }
+    crate::password::forget(path);
+    fs::remove_dir_all(path).map_err(|e| {
+        format!(
+            "Could not delete all of {}: {e}. What is left of it is still there.",
+            path.display()
+        )
+    })?;
+    Ok(format!("Deleted {} for good.", path.display()))
 }
 
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
@@ -460,7 +557,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     }
     if let Err(e) = names {
         msg += &format!(
-            " The list of renamed files could not be saved ({e}), so a restore may use the Windows names."
+            concat!(
+                " The list of renamed files could not be saved ({}), so a restore may use ",
+                crate::by_system!("the Windows names", "the names the backup gave the files"),
+                "."
+            ),
+            e
         );
     }
     match sums {
@@ -479,7 +581,7 @@ mod tests {
     use super::*;
     use crate::backup::update_sums;
     use crate::disk::folder_size;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
@@ -902,7 +1004,11 @@ mod tests {
         put(&b, &[("files/y.jpg", "")]);
 
         assert!(rename_backup(&a, "Pixel 8_B").is_err());
-        assert!(rename_backup(&a, "Mum: old").is_err());
+        let refused = rename_backup(&a, "Mum: old").unwrap_err();
+        assert!(refused.contains("Leave out"), "{refused}");
+        // Linux allows the name itself: it is refused so the backup also opens on Windows.
+        #[cfg(target_os = "linux")]
+        assert!(refused.starts_with("That name cannot be used"), "{refused}");
         assert!(rename_backup(&a, "  ").is_err());
         let moved = rename_backup(&a, " Mum's old phone ").unwrap();
 
@@ -939,16 +1045,73 @@ mod tests {
         assert_eq!(folder_size(&moved), 5);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("pixel 8");
+        put(&a, &[("files/x.jpg", "12345")]);
+        fs::create_dir(root.path().join("pixel 8 (renaming)")).unwrap();
+
+        assert!(rename_in_two(&a, &root.path().join("Pixel 8")).is_err());
+
+        assert_eq!(folder_size(&a), 5);
+        assert!(!root.path().join("Pixel 8").exists());
+    }
+
     #[test]
     fn never_deletes_a_folder_that_is_not_a_backup() {
         let root = tempfile::tempdir().unwrap();
         let other = root.path().join("Notes");
         put(&other, &[("keep.txt", "keep")]);
         assert!(delete_backup(&other).is_err());
+        assert!(delete_for_good(&other).is_err());
         assert!(other.join("keep.txt").exists());
     }
 
-    /// The Recycle Bin is Windows' own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_in_its_drives_own_trash_says_its_room_comes_back_once_the_trash_is_emptied() {
+        let said = "Moved /media/ann/USB/Pixel 8 to the Trash.".to_string();
+        let trashed = |on_its_drive| crate::disk::Trashed {
+            place: PathBuf::from("/media/ann/USB/.Trash-1000/files/Pixel 8"),
+            on_its_drive,
+        };
+
+        assert_eq!(trashed_words(said.clone(), &trashed(false)), said);
+        assert_eq!(
+            trashed_words(said.clone(), &trashed(true)),
+            said + " It is in the Trash of the drive it was on: the room it takes there comes back only once the Trash is emptied."
+        );
+    }
+
+    #[test]
+    fn a_backup_deleted_for_good_is_gone_and_the_one_beside_it_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Pixel 8_A"), root.path().join("Pixel 8_B"));
+        put(&a, &[("files/x.jpg", "x")]);
+        put(&b, &[("files/y.jpg", "y")]);
+
+        let said = delete_for_good(&a).unwrap();
+
+        assert_eq!(said, format!("Deleted {} for good.", a.display()));
+        assert!(!a.exists() && b.join("files/y.jpg").exists());
+    }
+
+    #[test]
+    fn only_a_drive_with_no_trash_is_a_reason_to_delete_for_good() {
+        assert!(!has_no_trash(
+            "Could not move /a to the Trash: busy. Nothing was deleted."
+        ));
+        #[cfg(target_os = "linux")]
+        assert!(has_no_trash(&format!(
+            "{}, so /a could not be moved there. Nothing was deleted.",
+            crate::disk::NO_TRASH
+        )));
+    }
+
+    /// The Recycle Bin is Windows' own. On Linux a test here would fill the user's own Trash;
+    /// the Trash is tested in `disk::trash`, with a Trash folder of the test's own.
     #[cfg(windows)]
     #[test]
     fn deletes_only_the_chosen_backup() {
@@ -993,7 +1156,8 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    /// On Linux the backup goes to a Trash of the test's own, never the user's.
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_deleted_backup_does_not_keep_its_key_in_memory() {
         let root = tempfile::tempdir().unwrap();
@@ -1003,6 +1167,9 @@ mod tests {
         let lock = lock_of(&a).unwrap().unwrap();
         assert!(crate::password::key_of(&lock).is_some());
 
+        #[cfg(target_os = "linux")]
+        crate::disk::with_home_trash(&root.path().join("Trash"), || delete_backup(&a)).unwrap();
+        #[cfg(windows)]
         delete_backup(&a).unwrap();
 
         assert!(crate::password::key_of(&lock).is_none());

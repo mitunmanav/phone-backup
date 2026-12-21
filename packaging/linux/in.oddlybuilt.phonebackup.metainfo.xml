@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centres show for Phone Backup (AppStream). The packages install it in
+     /usr/share/metainfo/. -->
+<component type="desktop-application">
+  <id>in.oddlybuilt.phonebackup</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Phone Backup</name>
+  <summary>Back up an Android phone to this computer</summary>
+  <description>
+    <p>
+      Back up an Android phone to this computer: photos, videos, files, contacts, messages,
+      call log and apps. Restore them, export them, and keep older versions. Free and open
+      source. No account, and none of your data is sent online.
+    </p>
+    <p>
+      USB backups use Google's free Android Platform Tools (adb). Phone Backup downloads them
+      from Google only after you accept Google's terms. Wi-Fi and File transfer backups need
+      nothing extra.
+    </p>
+  </description>
+  <launchable type="desktop-id">in.oddlybuilt.phonebackup.desktop</launchable>
+  <url type="homepage">https://phonebackup.oddlybuilt.in</url>
+  <url type="bugtracker">https://github.com/mitunmanav/phone-backup/issues</url>
+  <url type="vcs-browser">https://github.com/mitunmanav/phone-backup</url>
+  <developer id="in.oddlybuilt">
+    <name>Mitun Manav</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>Utility</category>
+    <category>Archiving</category>
+  </categories>
+  <keywords>
+    <keyword>Android</keyword>
+    <keyword>backup</keyword>
+    <keyword>restore</keyword>
+    <keyword>adb</keyword>
+  </keywords>
+  <provides>
+    <binary>phone-backup</binary>
+    <modalias>usb:v*p*d*dc*dsc*dp*icFFisc42ip01in*</modalias>
+  </provides>
+</component>

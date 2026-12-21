@@ -5,6 +5,7 @@
   const names = { auto: "Auto (follows your device)", light: "Light", dark: "Dark" };
   const bg = { light: "#F5F5F5", dark: "#000000" };
   let theme = "auto";
+  let wipes = 0;
   try { theme = order.includes(localStorage.getItem("theme")) ? localStorage.getItem("theme") : "auto"; } catch {}
 
   function apply() {
@@ -25,9 +26,20 @@
     if (!e.target.closest(".theme")) return;
     theme = order[(order.indexOf(theme) + 1) % order.length];
     try { localStorage.setItem("theme", theme); } catch {}
-    // The new colors wipe across where the browser can (site.css, "Motion"); elsewhere they just change.
-    if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) return apply();
-    root.classList.add("wipe");
-    document.startViewTransition(apply).finished.finally(() => root.classList.remove("wipe"));
+    // No motion under reduced motion, or in a hidden tab: change at once, with no element fading on its own.
+    const instant = () => {
+      root.classList.add("switching");
+      apply();
+      requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("switching")));
+    };
+    // The new colors wipe across as one page where the browser can (site.css, "Motion"); elsewhere they just change.
+    if (!document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return instant();
+    // A quick second click starts a new wipe: only the newest one takes the classes off when it ends.
+    const run = ++wipes;
+    root.classList.add("wipe", "switching");
+    document.startViewTransition(apply).finished.finally(() => {
+      if (run !== wipes) return;
+      root.classList.remove("wipe", "switching");
+    });
   });
 })();

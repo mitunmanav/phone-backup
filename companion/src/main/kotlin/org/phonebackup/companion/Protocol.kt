@@ -17,6 +17,39 @@ internal const val HELLO_MS = 10 * 1000
 /** The fields of a text message the helper lists and adds. */
 internal val SMS_FIELDS = arrayOf("address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
 
+/**
+ * The SIM a text was on, Android 5.1 and later: Telephony.TextBasedSmsColumns.SUBSCRIPTION_ID.
+ * Listed with each text, never added back: a subscription id belongs to one phone, and the helper
+ * cannot tell which SIMs this phone has.
+ */
+internal const val SUBSCRIPTION_ID = "sub_id"
+
+/** The fields `list` reads of a text: [SMS_FIELDS] and the SIM it was on. */
+internal val SMS_LIST_FIELDS = SMS_FIELDS + SUBSCRIPTION_ID
+
+/**
+ * Every row `query` gives with `columns`, or, when it throws before giving any row (a column
+ * the phone's provider lacks), every row with `fallback`. A failure after a row was given is
+ * thrown on, and a row is never given twice.
+ */
+internal fun listedRows(
+    columns: Array<String>,
+    fallback: Array<String>,
+    query: (Array<String>, (JSONObject) -> Unit) -> Unit,
+    each: (JSONObject) -> Unit,
+) {
+    var given = 0
+    try {
+        query(columns) {
+            given++
+            each(it)
+        }
+    } catch (e: Exception) {
+        if (given > 0) throw e
+        query(fallback, each)
+    }
+}
+
 /** The fields of a call the PC sends back; the helper adds `new` and `is_read` itself. */
 internal val CALL_FIELDS = arrayOf("number", "name", "date", "duration", "type", "presentation", "features")
 

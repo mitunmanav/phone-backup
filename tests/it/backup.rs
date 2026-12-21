@@ -2,19 +2,22 @@
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
 use crate::common::{
-    FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only, put,
+    FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
+    put,
 };
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, adb_backup,
-    load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, sha256, update_sums, verify,
-    write_sums,
+    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, Summary,
+    adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
+    update_sums, verify, write_sums,
 };
-use phone_backup::disk::{is_staging, walk};
+use phone_backup::disk::{FAT32_MOST, is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
+use phone_backup::phone::helper_version;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +224,19 @@ fn a_lock_left_a_day_ago_by_another_computer_is_taken_over() {
 
 #[cfg(unix)]
 #[test]
+fn a_backup_can_be_opened_by_no_other_account_on_the_computer() {
+    use std::os::unix::fs::PermissionsExt;
+    let phone = phone_with_photos();
+    let dest = folder();
+
+    let root = back_up(&phone, dest.path());
+
+    let mode = fs::metadata(&root).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0, "{mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_backup_never_writes_through_a_linked_folder() {
     let phone = FakePhone::new();
     phone.put("/sdcard/DCIM/a.jpg", "photo");
@@ -236,7 +252,7 @@ fn a_backup_never_writes_through_a_linked_folder() {
 
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     assert!(
-        s.errors.iter().any(|e| e.contains("link or junction")),
+        s.errors.iter().any(|e| e.contains(phone_backup::a_link!())),
         "{:?}",
         s.errors
     );
@@ -628,6 +644,28 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
 
+#[test]
+fn checking_contents_on_a_phone_without_sha256sum_copies_nothing_unchanged_and_says_so() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+    phone.drop_sha256sum();
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    assert_eq!(s.copied, 0);
+    let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+    assert!(s.notes.iter().any(|n| n == note), "{:?}", s.notes);
+    let report = fs::read_to_string(s.root.join(REPORT)).unwrap();
+    assert!(report.contains(note), "{report}");
+}
+
 /// What a backup with "Check file contents" said while it checked.
 struct Checked {
     ended: Result<(), String>,
@@ -678,6 +716,94 @@ fn checking_contents_counts_the_files_hashed_on_the_phone_and_here() {
     assert_eq!(on_phone.last(), Some(&(3, 3)), "{on_phone:?}");
     assert!(here.iter().all(|(_, total, _)| *total == 3), "{here:?}");
     assert_eq!(here.last().map(|(done, ..)| *done), Some(3), "{here:?}");
+}
+
+/// The status lines a backup of `phone` into `dest` with `pick` says.
+fn statuses(phone: &FakePhone, dest: &Path, pick: Pick) -> Vec<String> {
+    let said = std::cell::RefCell::new(Vec::new());
+    adb_backup(phone, "Pixel", dest, pick, &|m| {
+        if let Msg::Status(s) = m {
+            said.borrow_mut().push(s);
+        }
+    })
+    .unwrap();
+    said.into_inner()
+}
+
+#[test]
+fn reading_the_phones_file_list_counts_the_files_found() {
+    let phone = FakePhone::new();
+    for i in 0..1200 {
+        phone.put(&format!("/sdcard/DCIM/{i}.jpg"), "photo");
+    }
+    let dest = folder();
+    // Nothing is copied: each file is over the size limit.
+    let pick = Pick {
+        max_size: Some(0),
+        ..files_only()
+    };
+
+    let said = statuses(&phone, dest.path(), pick);
+
+    let reading = "Reading the file list on Pixel…";
+    let at = |s: &str| said.iter().position(|l| l == s);
+    let first = at(reading).expect("reading said");
+    let counted = at(&format!("{reading} 1,000 files found")).expect("a count");
+    let all = at(&format!("{reading} 1,200 files found")).expect("the whole count");
+    assert!(first < counted && counted < all, "{said:?}");
+}
+
+#[test]
+fn checking_the_backup_on_this_computer_counts_its_files() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    for i in 0..600 {
+        put(&root, &[(&format!("files/Old/{i}.jpg"), "old")]);
+    }
+
+    let said = statuses(&phone, dest.path(), files_only());
+
+    let checking = "Checking the backup on this computer…";
+    assert_eq!(said.first().map(String::as_str), Some(checking), "{said:?}");
+    assert!(said.contains(&format!("{checking} 500 files")), "{said:?}");
+    let last = said.iter().rfind(|s| s.starts_with(checking)).unwrap();
+    let n: usize = last[checking.len()..]
+        .trim()
+        .trim_end_matches(" files")
+        .replace(',', "")
+        .parse()
+        .unwrap();
+    assert!(n > 600, "{last}");
+}
+
+#[test]
+fn the_sizes_on_the_phone_come_from_its_listing() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/notes.txt", "notes!");
+
+    let (files, _) = read_sizes(&phone).unwrap();
+
+    assert!(files.contains(&("DCIM/a.jpg".to_string(), 5)), "{files:?}");
+    assert!(files.contains(&("notes.txt".to_string(), 6)), "{files:?}");
+}
+
+/// A job that starts presses Stop on the reading of the sizes: it ends at once and asks the
+/// phone nothing more, so it never reads the phone beside the job.
+#[test]
+fn a_size_reading_ended_for_a_job_lists_nothing_more() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let cancel = Cancel::new();
+    let _reading = cancel.enter();
+    cancel.stop();
+
+    let read = read_sizes(&phone);
+
+    assert_eq!(read.unwrap_err(), JobError::Stopped.to_string());
+    let lines = phone.shell_lines();
+    assert!(!lines.iter().any(|l| l.contains("find ")), "{lines:?}");
 }
 
 #[test]
@@ -883,6 +1009,55 @@ fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
     );
 }
 
+/// A file that grew to 4 GB or more, and an app with such a piece, are left out on a FAT32
+/// drive: the file still counts as seen (not gone), and the app keeps its old pieces and list.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_and_an_app_left_out_for_their_size_keep_their_last_backup() {
+    use phone_backup::disk::force_fat32;
+
+    let phone = FakePhone::new();
+    phone.put_at("/sdcard/DCIM/photo.jpg", "small photo", TIME);
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    let list = text(&root, "apps/com.x/pieces.txt");
+
+    phone.put_at("/sdcard/DCIM/photo.jpg", "big photo", TIME + 60);
+    phone.claim_size("/sdcard/DCIM/photo.jpg", FAT32_MOST + 1);
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.put_at("/data/app/com.x/split.apk", "new split!", TIME + 60);
+    phone.claim_size("/data/app/com.x/split.apk", FAT32_MOST + 1);
+    let _fat32 = force_fat32(dest.path());
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(text(&root, "files/DCIM/photo.jpg"), "small photo");
+    assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
+    assert_eq!(text(&root, "apps/com.x/pieces.txt"), list);
+    let kept = runs(&root).pop().unwrap();
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
+    assert!(
+        s.problems.iter().any(|p| p.contains("photo.jpg")),
+        "{:?}",
+        s.problems
+    );
+    assert!(
+        s.problems.iter().any(|p| p.contains("com.x")),
+        "{:?}",
+        s.problems
+    );
+}
+
 #[test]
 fn a_second_phone_with_the_same_serial_number_gets_its_own_folder() {
     let first = phone_with_photos();
@@ -913,6 +1088,22 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
 
     assert_eq!(s.root, root);
     assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
+
+#[test]
+fn a_backup_says_when_the_phone_has_a_work_profile() {
+    let phone = phone_with_photos();
+    phone.add_work_profile();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(
+        s.notes.iter().any(|n| n
+            == "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up."),
+        "{:?}",
+        s.notes
+    );
 }
 
 #[cfg(unix)]
@@ -952,6 +1143,63 @@ fn data_folder_blocked(dest: &Path) -> PathBuf {
     let root = dest.join("Pixel_FAKE0001");
     put(&root, &[("data", "a file where the data folder goes")]);
     root
+}
+
+#[test]
+fn a_backup_of_personal_data_alone_leaves_the_files_outside_data_unread() {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), Pick::default(), &quiet)
+        .unwrap()
+        .root;
+    fs::remove_file(root.join("files/DCIM/a.jpg")).unwrap();
+    // A copy a crashed run left half written: a walk of files/ would remove it.
+    let left = root.join("files/.phone-backup-4000000000-1.part");
+    fs::write(&left, "half").unwrap();
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    assert!(text(&root, "data/contacts.vcf").contains("Ravi Kumar"));
+    assert!(left.exists());
+    let sums = load_sums(&root).unwrap();
+    assert!(sums.keys().any(|k| k.as_str() == "files/DCIM/a.jpg"));
+    assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
+fn contacts_vcf_holds_every_saved_contact_and_detail() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact_rows(&[json!({
+        "mimetype": "vnd.android.cursor.item/name",
+        "data1": "Meera Nair"
+    })]);
+    phone.add_contact_rows(&[
+        json!({"mimetype": "vnd.android.cursor.item/name", "data1": "Priya Sharma", "data2": "Priya", "data3": "Sharma"}),
+        json!({"mimetype": "vnd.android.cursor.item/postal-address_v2", "data1": "12 MG Road, Bengaluru", "data4": "12 MG Road", "data7": "Bengaluru", "data9": "560001", "data10": "India"}),
+        json!({"mimetype": "vnd.android.cursor.item/organization", "data1": "Acme Labs", "data4": "Engineer", "data5": "R&D"}),
+        json!({"mimetype": "vnd.android.cursor.item/contact_event", "data1": "1990-05-12", "data2": "3"}),
+        json!({"mimetype": "vnd.android.cursor.item/note", "data1": "Call after 6pm"}),
+    ]);
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    let vcf = text(&s.root, "data/contacts.vcf");
+    assert!(vcf.contains("FN:Meera Nair"), "{vcf}");
+    assert!(vcf.contains("FN:Priya Sharma"), "{vcf}");
+    assert!(vcf.contains("N:Sharma;Priya;;;"), "{vcf}");
+    assert!(
+        vcf.contains("ADR:;;12 MG Road;Bengaluru;;560001;India"),
+        "{vcf}"
+    );
+    assert!(vcf.contains("ORG:Acme Labs;R&D"), "{vcf}");
+    assert!(vcf.contains("TITLE:Engineer"), "{vcf}");
+    assert!(vcf.contains("BDAY:1990-05-12"), "{vcf}");
+    assert!(vcf.contains("NOTE:Call after 6pm"), "{vcf}");
 }
 
 #[test]
@@ -1001,6 +1249,347 @@ fn picture_messages_saved_without_some_pictures_are_partly_saved() {
     assert!(
         report.contains("Picture messages: saved, but some of their pictures could not be"),
         "{report}"
+    );
+}
+
+/// A phone with one of each kind of personal data.
+fn phone_with_personal_data() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    phone.add_call("+919845012345", TIME, 60, 1);
+    phone.add_event("Dentist", TIME, TIME + 3600, "");
+    phone.add_text("+919845012345", TIME, 1, "See you soon");
+    phone
+}
+
+/// Personal data alone, of the kinds of `restore::PERSONAL` turned on in `personal`.
+fn personal(personal: [bool; 4]) -> Pick {
+    Pick {
+        personal,
+        ..personal_only()
+    }
+}
+
+#[test]
+fn only_the_picked_kinds_of_personal_data_are_read_and_saved() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+    // Contacts and Messages, of Contacts, Call history, Calendar and Messages.
+    let pick = personal([true, false, false, true]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let kinds: Vec<&str> = s.data.iter().map(|(k, _)| *k).collect();
+    assert_eq!(kinds, ["Contacts", "Messages", "Picture messages"]);
+    assert!(s.root.join("data/contacts.vcf").exists() && s.root.join("data/sms.txt").exists());
+    assert!(!s.root.join("data/call_log.txt").exists());
+    assert!(!s.root.join("data/calendar.txt").exists());
+    let lines = phone.shell_lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("call_log") || l.contains("calendar"))
+    );
+}
+
+#[test]
+fn a_kind_of_personal_data_left_out_keeps_its_last_copy() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet)
+        .unwrap()
+        .root;
+    let calls = text(&root, "data/call_log.txt");
+    phone.add_call("+919845054321", TIME + 60, 30, 2);
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+
+    adb_backup(
+        &phone,
+        "Pixel",
+        dest.path(),
+        personal([true, false, false, false]),
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(text(&root, "data/call_log.txt"), calls);
+    assert!(text(&root, "data/contacts.vcf").contains("Ravi Kumar"));
+    let sums = load_sums(&root).unwrap();
+    assert!(sums.keys().any(|k| k.as_str() == "data/call_log.txt"));
+    assert!(verify(&root, &quiet).is_ok());
+    assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
+fn no_kind_of_personal_data_picked_puts_no_helper_on_the_phone() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let dest = folder();
+    let pick = Pick {
+        apps: false,
+        personal: [false; 4],
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(phone.helpers_started(), 0);
+    assert!(phone.notices().is_empty(), "{:?}", phone.notices());
+    assert!(s.data.is_empty(), "{:?}", s.data);
+    assert!(!s.root.join("data").exists());
+}
+
+/// Backs up `phone`'s files and personal data, and gives how it ended with what the helper's
+/// notice had done when the file list was first read.
+fn notices_by_listing(phone: &FakePhone) -> (Result<Summary, String>, Vec<String>) {
+    let dest = folder();
+    let at_listing = std::cell::RefCell::new(None);
+    let each = |m: Msg| {
+        if let Msg::Status(s) = m
+            && s == "Reading the file list on Pixel…"
+            && at_listing.borrow().is_none()
+        {
+            at_listing.replace(Some(phone.notices()));
+        }
+    };
+    let r = adb_backup(phone, "Pixel", dest.path(), all_but_apps(), &each);
+    (r, at_listing.into_inner().unwrap_or_default())
+}
+
+#[test]
+fn the_backup_notice_stays_open_through_the_file_part_and_closes_at_the_end() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert!(r.is_ok(), "{:?}", r.err());
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_stop_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/DCIM/b.jpg", "photo b");
+    phone.stop_after_pulls(0);
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert_eq!(r.err(), Some(JobError::Stopped.to_string()));
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_an_unplug_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.unplug_after_pulls(0);
+
+    let (r, _) = notices_by_listing(&phone);
+
+    assert_eq!(r.err(), Some(JobError::Disconnected.to_string()));
+    // Asked of the phone even so: one that is back by then closes it.
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+#[test]
+fn the_backup_notice_closes_when_an_error_ends_the_backup() {
+    let phone = phone_with_personal_data();
+    phone.unreadable("/sdcard");
+
+    let (r, at_listing) = notices_by_listing(&phone);
+
+    assert!(r.is_err());
+    assert_eq!(at_listing, ["backup"]);
+    assert_eq!(phone.notices(), ["backup", "closed"]);
+}
+
+/// Backs up `phone`'s personal data, with the helper kept between backups when `keep`, and
+/// gives what the backup said as it went.
+fn back_up_personal(phone: &FakePhone, dest: &Path, keep: bool) -> Vec<String> {
+    let said = std::cell::RefCell::new(Vec::new());
+    let pick = Pick {
+        keep_helper: keep,
+        ..personal_only()
+    };
+    let s = adb_backup(phone, "Pixel", dest, pick, &|m| {
+        if let Msg::Status(s) = m {
+            said.borrow_mut().push(s);
+        }
+    })
+    .unwrap();
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    said.into_inner()
+}
+
+#[test]
+fn the_helper_is_installed_for_each_backup_and_removed_after_unless_kept() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+
+    let said = back_up_personal(&phone, dest.path(), false);
+    back_up_personal(&phone, dest.path(), false);
+
+    assert_eq!(phone.helper_installs(), 2);
+    assert_eq!(phone.helper_on_phone(), None);
+    assert!(
+        said.iter()
+            .any(|s| s.starts_with("Removing Phone Backup Helper"))
+    );
+}
+
+#[test]
+fn a_kept_helper_of_this_apps_version_is_not_installed_again() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+
+    let said = back_up_personal(&phone, dest.path(), true);
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+    back_up_personal(&phone, dest.path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+    assert!(!said.iter().any(|s| s.starts_with("Removing")), "{said:?}");
+    // Each backup still shows its notice, and closes it at the end.
+    assert_eq!(phone.notices(), ["backup", "closed", "backup", "closed"]);
+}
+
+#[test]
+fn a_kept_helper_older_than_this_apps_is_installed_over() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version() - 1, true);
+
+    back_up_personal(&phone, folder().path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), Some(helper_version()));
+}
+
+#[test]
+fn a_kept_helper_that_lost_its_permissions_is_installed_again_to_get_them_back() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version(), false);
+
+    back_up_personal(&phone, folder().path(), true);
+
+    assert_eq!(phone.helper_installs(), 1);
+}
+
+#[test]
+fn turning_the_switch_off_removes_a_kept_helper_after_the_next_backup() {
+    let phone = phone_with_personal_data();
+    phone.keeps_helper(helper_version(), true);
+
+    back_up_personal(&phone, folder().path(), false);
+
+    assert_eq!(phone.helper_installs(), 1);
+    assert_eq!(phone.helper_on_phone(), None);
+}
+
+/// The lines of each step a backup of `phone`'s personal data says, with its count of parts.
+fn steps(phone: &FakePhone) -> Vec<(String, usize, usize)> {
+    let dest = folder();
+    let said = std::cell::RefCell::new(Vec::new());
+    adb_backup(phone, "Pixel", dest.path(), personal_only(), &|m| {
+        if let Msg::Step { done, total, line } = m {
+            said.borrow_mut().push((line, done, total));
+        }
+    })
+    .unwrap();
+    said.into_inner()
+}
+
+#[test]
+fn saving_personal_data_says_which_kind_of_four_it_saves() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+
+    let said = steps(&phone);
+
+    let lines: Vec<(&str, usize)> = said.iter().map(|(l, d, _)| (l.as_str(), *d)).collect();
+    assert_eq!(
+        lines,
+        [
+            ("Saving contacts (1 of 4)…", 0),
+            ("Saving call history (2 of 4)…", 1),
+            ("Saving calendar (3 of 4)…", 2),
+            ("Saving messages (4 of 4)…", 3),
+            ("Saving picture messages (4 of 4)…", 3),
+        ]
+    );
+    assert!(said.iter().all(|(_, _, total)| *total == 4));
+}
+
+/// Personal data is saved, with its checksums, before the phone's files are listed, so it is
+/// safe even if the file part stalls; at the end the lines of `data/` and `files/` both match.
+#[test]
+fn personal_data_is_saved_with_its_checksums_before_the_files_are_listed() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    phone.put("/sdcard/DCIM/Camera/b.jpg", "photo b");
+    let dest = folder();
+    let pick = all_but_apps();
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    phone.add_contact("Ravi Kumar", &[("phone_v2", "+91 98450 54321")]);
+    phone.put_at("/sdcard/DCIM/Camera/a.jpg", "photo a, edited", TIME + 60);
+    // What the backup folder held when the file list was first read.
+    let at_listing = std::cell::RefCell::new(None);
+    let saw_step = std::cell::Cell::new(false);
+    let each = |m: Msg| match m {
+        Msg::Step { .. } => saw_step.set(true),
+        Msg::Status(s)
+            if s == "Reading the file list on Pixel…" && at_listing.borrow().is_none() =>
+        {
+            let contacts = text(&root, "data/contacts.vcf");
+            at_listing.replace(Some((saw_step.get(), contacts, sha256sum_c_fails(&root))));
+        }
+        _ => {}
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &each).unwrap();
+
+    let (stepped, contacts, fails) = at_listing.into_inner().expect("the file list read");
+    assert!(stepped, "personal data saved after the file list");
+    assert!(contacts.contains("Ravi Kumar"), "{contacts}");
+    assert!(fails.is_empty(), "{fails:?}");
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    let sums = load_sums(&root).unwrap();
+    for rel in [
+        "data/contacts.txt",
+        "data/calendar.txt",
+        "files/DCIM/Camera/a.jpg",
+    ] {
+        assert_eq!(
+            sums.get(rel).map(String::as_str),
+            sha256(&root.join(rel)).ok().as_deref(),
+            "{rel}"
+        );
+    }
+    assert!(sha256sum_c_fails(&root).is_empty());
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
+fn saving_picture_messages_counts_their_pictures() {
+    let phone = with_picture_messages(FakePhone::with_helper(), 2);
+    phone.add_picture_message("+919900054322", TIME + 9, "Again", "IMG_0002.jpg", b"jpeg2");
+
+    let said = steps(&phone);
+
+    let pictures: Vec<_> = said
+        .iter()
+        .filter(|(l, ..)| l.starts_with("Saving picture messages:"))
+        .collect();
+    assert_eq!(
+        pictures.last().map(|(l, d, t)| (l.as_str(), *d, *t)),
+        Some(("Saving picture messages: 2 of 2", 2, 2)),
+        "{said:?}"
     );
 }
 
@@ -1366,6 +1955,29 @@ fn two_files_whose_names_differ_only_in_case_are_both_kept_and_one_goes_back_wit
         new.file("/sdcard/DCIM/IMG.jpg").as_deref(),
         Some(&b"upper"[..])
     );
+}
+
+/// A phone folder renamed only in capitals, with a new file in it: on a drive that ignores case
+/// (FAT and exFAT, also on Linux) the new file lands in the old folder, and no later run says a
+/// file is gone from the phone while the phone still has it.
+#[test]
+fn a_folder_renamed_only_in_capitals_leaves_nothing_gone_from_the_phone() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "first");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.remove("/sdcard/DCIM/Camera/a.jpg");
+    phone.put("/sdcard/DCIM/camera/a.jpg", "first");
+    phone.put("/sdcard/DCIM/camera/b.jpg", "second");
+
+    back_up(&phone, dest.path());
+    back_up(&phone, dest.path());
+
+    for run in runs(&root) {
+        assert!(run.gone.is_empty(), "{}: {:?}", run.name, run.gone);
+    }
+    let said = verify(&root, &quiet).unwrap();
+    assert!(said.starts_with("All "), "{said}");
 }
 
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).

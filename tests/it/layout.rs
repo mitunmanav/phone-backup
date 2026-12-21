@@ -1220,6 +1220,67 @@ fn nothing_is_published_until_every_release_check_passed() {
     );
 }
 
+#[test]
+fn a_release_runs_the_ignored_tests() {
+    // The slow, big-file, internet and 100,000-case tests are ignored on every push and run
+    // only before a release. The sound test needs a speaker, which a hosted runner has not, and the
+    // tests across systems need the other system's CI job.
+    let release = read(".github/workflows/release.yml");
+    let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
+    assert!(
+        job(&release, "release").iter().any(|l| l.trim() == want),
+        "release.yml: the release job must run the ignored tests: `{want}`."
+    );
+}
+
+#[test]
+fn every_test_a_drive_job_leaves_out_is_still_there() {
+    // A test renamed or moved would run again on drives that cannot hold what it needs, or a
+    // misspelt name would leave it running: either way the drive job's list must follow.
+    let ci = read(".github/workflows/ci.yml");
+    let skipped: Vec<&str> = job(&ci, "real-drives")
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix("--skip "))
+        .collect();
+    assert!(
+        skipped.len() > 50,
+        "ci.yml: the drive jobs leave out the tests FAT and exFAT drives cannot run."
+    );
+    let tests: String = ["src", "tests/it"]
+        .iter()
+        .flat_map(|dir| rust_files(dir))
+        .map(|(_, path)| fs::read_to_string(path).unwrap())
+        .collect();
+    for name in skipped {
+        let last = name.rsplit("::").next().unwrap();
+        assert!(
+            tests.contains(&format!("fn {last}(")),
+            "ci.yml: a drive job leaves out `{name}`, which is no longer a test. Use its new name, or take it off the list."
+        );
+    }
+}
+
+#[test]
+fn linux_runs_the_slow_and_download_tests_windows_runs() {
+    // Only CI's across-systems job gives those two tests the other system's folders.
+    let release = read(".github/workflows/release.yml");
+    let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
+    assert!(
+        job(&release, "linux-tests")
+            .iter()
+            .any(|l| l.trim() == want),
+        "release.yml: the Linux tests must run the ignored tests too, as the Windows build does: `{want}`."
+    );
+    let download = "run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb";
+    let ci = read(".github/workflows/ci.yml");
+    for name in ["checks", "linux-tests"] {
+        assert!(
+            job(&ci, name).iter().any(|l| l.trim() == download),
+            "ci.yml: the `{name}` job must try the app's adb download on its system: `{download}`."
+        );
+    }
+}
+
 /// What goes into the released files besides `src/`: each change to one must start a release.
 const RELEASE_INPUTS: [&str; 10] = [
     "src/**",
@@ -1394,7 +1455,7 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
     let linux = job(&ci, "linux-tests");
     let has = |want: &str| linux.iter().any(|l| l.trim() == want);
     assert!(
-        has("run: cargo test --locked --no-fail-fast --no-default-features --lib --test it"),
+        has("run: cargo test --locked --no-fail-fast"),
         "ci.yml: the Linux tests must also run without coverage, so a problem with the coverage tool never hides a failed test."
     );
 
@@ -1417,6 +1478,157 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
         step.contains(&"continue-on-error: true") && !ci.contains("--fail-under"),
         "ci.yml: coverage is a report; it must not fail a run."
     );
+}
+
+#[test]
+fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debugging() {
+    let rule = read("packaging/linux/70-phone-backup.rules");
+    let lines: Vec<&str> = rule
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            r#"SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess""#
+        ],
+        "packaging/linux/70-phone-backup.rules must give the uaccess tag to every USB device with \
+         adb's interface (class ff, subclass 42, protocol 01), and do nothing else: no group, no \
+         mode open to every account."
+    );
+    // The tag only works when it is set before the system's 73-seat-late.rules applies it, and
+    // the system runs rules in the order of their file names.
+    let rules: Vec<String> = std::fs::read_dir(repo().join("packaging/linux"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".rules"))
+        .collect();
+    assert_eq!(rules, ["70-phone-backup.rules"]);
+    assert!(rules[0].as_str() < "73-seat-late.rules");
+    assert!(
+        read("packaging/linux/README.md").contains("70-phone-backup.rules"),
+        "packaging/linux/README.md says where the rule goes."
+    );
+}
+
+#[test]
+fn the_guide_installs_on_linux_with_the_download_pages_commands() {
+    // The README sends Linux users to the guide, which starts with the download.
+    let download = read("docs/download.html");
+    let guide = read("docs/guide.html");
+    let commands: Vec<&str> = download
+        .split("<code>")
+        .skip(1)
+        .filter_map(|c| c.split("</code>").next())
+        .filter(|c| c.starts_with("sudo apt install ") || c.starts_with("sudo dnf install "))
+        .collect();
+    assert_eq!(
+        commands.len(),
+        2,
+        "docs/download.html gives the apt and the dnf command."
+    );
+    for command in commands {
+        assert!(
+            guide.contains(&format!("<code>{command}</code>")),
+            "docs/guide.html must install the Linux package as docs/download.html does: `{command}`."
+        );
+    }
+}
+
+#[test]
+fn installing_the_linux_packages_wakes_only_phones_with_usb_debugging() {
+    // An "add" event for every USB device runs every other program's plug-in rules again.
+    let rule = read("packaging/linux/70-phone-backup.rules");
+    let interfaces = rule
+        .split("ENV{ID_USB_INTERFACES}==\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the rule matches ID_USB_INTERFACES");
+    let wanted = format!(
+        "udevadm trigger --subsystem-match=usb --property-match='ID_USB_INTERFACES={interfaces}' --action=change"
+    );
+    let build = read("packaging/linux/build.sh");
+    let triggers: Vec<&str> = build
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("udevadm trigger"))
+        .collect();
+    assert_eq!(
+        triggers.len(),
+        2,
+        "packaging/linux/build.sh: the .deb and the .rpm each wake the phones already plugged in."
+    );
+    for line in triggers {
+        assert!(
+            line.starts_with(&wanted),
+            "packaging/linux/build.sh: `{line}` must be `{wanted}`, so only devices the rule is for get an event, and no other device's plug-in rules run again."
+        );
+    }
+}
+
+#[test]
+fn the_linux_packages_and_the_website_name_the_same_oldest_systems() {
+    // glibc 2.39 is what Ubuntu 24.04 (and Linux Mint 22 on it) and Fedora 40 came with; Debian
+    // 12 had 2.36, so Debian starts at 13. A new floor needs new names here and on the website.
+    let (glibc, systems) = (
+        "2.39",
+        "Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer",
+    );
+    let build = read("packaging/linux/build.sh");
+    let lines: Vec<&str> = build.lines().collect();
+    assert!(
+        lines.contains(&format!("glibc_floor={glibc}").as_str()),
+        "packaging/linux/build.sh must refuse a program that needs a glibc newer than {glibc}: `glibc_floor={glibc}`."
+    );
+    for (field, wanted) in [
+        ("Depends:", format!("libc6 (>= {glibc})")),
+        ("Requires:", format!("glibc >= {glibc}")),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(field) && l.contains(&wanted)),
+            "packaging/linux/build.sh: the package's `{field}` line must ask for `{wanted}`, the glibc the website names."
+        );
+    }
+    for rel in [
+        "README.md",
+        "docs/download.html",
+        "docs/index.html",
+        "docs/faq.html",
+    ] {
+        assert!(
+            read(rel).contains(systems),
+            "{rel} must name the oldest Linux systems the packages install on: \"{systems}\"."
+        );
+    }
+}
+
+#[test]
+fn the_linux_menu_entry_starts_the_app_under_the_windows_own_app_id() {
+    let lifecycle = read("src/app/lifecycle.rs");
+    let id = lifecycle
+        .lines()
+        .find_map(|l| l.strip_prefix("pub(crate) const APP_ID: &str = \""))
+        .and_then(|l| l.strip_suffix("\";"))
+        .expect("src/app/lifecycle.rs names the app id in APP_ID");
+    let entry = read(&format!("packaging/linux/{id}.desktop"));
+    let lines: Vec<&str> = entry.lines().collect();
+    for wanted in [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Phone Backup",
+        "Exec=phone-backup",
+        &format!("Icon={id}"),
+        &format!("StartupWMClass={id}"),
+        "Terminal=false",
+    ] {
+        assert!(
+            lines.contains(&wanted),
+            "packaging/linux/{id}.desktop must have the line `{wanted}`: the dock matches the \
+             window to its menu entry and icon by the app id."
+        );
+    }
 }
 
 #[test]

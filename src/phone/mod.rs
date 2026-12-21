@@ -21,8 +21,11 @@ pub use adb::{
     interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,
     storage_names,
 };
-pub(crate) use adb::{QUICK, logged_for, logged_listing, printed_text};
-pub use awake::{awake_left_on, awake_marked, awake_marks, stay_awake};
+pub(crate) use adb::{QUICK, logged_for};
+pub use awake::{
+    AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_left_on, awake_marked, awake_marks, charging,
+    stay_awake,
+};
 pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 #[cfg(feature = "fuzzing")]
@@ -34,10 +37,13 @@ pub use devices::{TWO_MTP, detect, detect_in};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use helper::fuzz_helper;
-pub use helper::{HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING, Notice, SMS_APP};
+pub use helper::{
+    DUMPSYS as HELPER_DUMPSYS, HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING,
+    Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
+};
 #[doc(hidden)]
 pub use link::pull_listed_by_streams;
-pub use setup::{check_update, explorer, get_adb, windows_tool};
+pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use tar::fuzz_tar;
@@ -63,12 +69,17 @@ pub enum Phone {
         battery: Option<u8>,
         /// The battery level whenever the phone gives it.
         level: Option<u8>,
+        /// Whether a charger powers the phone; None when it does not say.
+        charging: Option<bool>,
         form: Form,
     },
     /// Plugged in with USB debugging on, but "Allow" not tapped yet.
     Unauthorized,
-    /// Plugged in by USB, but adb cannot talk to it: "offline" or "no permissions".
+    /// Plugged in by USB, but adb cannot talk to it: "offline".
     Stuck,
+    /// Plugged in by USB with USB debugging on, but this user may not open it ("no permissions"):
+    /// on Linux, the udev rule in packaging/linux is missing.
+    NoPermission,
     Mtp {
         name: String,
     },

@@ -76,15 +76,7 @@ impl App {
                     _ => None,
                 })
                 .collect();
-            let prune = |s: &mut backup::Summary| {
-                if may_prune(s)
-                    && let Err(e) = disk::lock_backup(&s.root)
-                        .and_then(|_only_run| library::prune(&s.root, keep, months))
-                {
-                    s.notes
-                        .push(format!("Older versions could not all be removed: {e}"));
-                }
-            };
+            let prune = |s: &mut backup::Summary| prune_older(s, keep, months, report);
             let (mut done, mut failed) = (Vec::new(), Vec::new());
             if let Err(e) = fs::create_dir_all(&dest) {
                 failed.push(format!(
@@ -92,6 +84,8 @@ impl App {
                     dest.display()
                 ));
             } else if adb.is_empty() {
+                // Over File transfer nothing can keep the phone awake.
+                report(Msg::Warning(phone::MAY_LOCK.into()));
                 match backup::mtp_backup(&dest, &pick, report) {
                     Ok(mut s) => {
                         prune(&mut s);
@@ -103,9 +97,27 @@ impl App {
                 // One phone failing (say, unplugged) must not skip the others.
                 for (serial, model) in &adb {
                     let device = phone::AdbDevice::new(serial.as_str());
-                    let _awake = phone::stay_awake(&device, &phone::awake_marks());
-                    match backup::adb_backup(&device, model, &dest, pick.clone(), report) {
+                    let (_awake, warning) = phone::awake_for_job(&device, &phone::awake_marks());
+                    if let Some(w) = warning {
+                        report(Msg::Warning(w.into()));
+                    }
+                    // The charger is read again every few minutes while the backup runs; what
+                    // it finds goes out with the backup's next message.
+                    let (stop_watch, watched) = watch_charging(serial.to_string());
+                    let with_charger = |m: Msg| {
+                        if let Ok(w) = watched.try_recv() {
+                            report(Msg::Warning(w.into()));
+                        }
+                        report(m);
+                    };
+                    let backed_up =
+                        backup::adb_backup(&device, model, &dest, pick.clone(), &with_charger);
+                    drop(stop_watch);
+                    match backed_up {
                         Ok(mut s) => {
+                            if warning == Some(phone::AWAKE_REFUSED) {
+                                s.notes.push(phone::AWAKE_REFUSED.into());
+                            }
                             prune(&mut s);
                             done.push(s)
                         }
@@ -152,6 +164,7 @@ impl App {
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
         self.lookout.set_busy(uses_phone(job));
+        self.end_sizes_reading();
         self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
@@ -166,6 +179,7 @@ impl App {
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;
+        self.job_warning = None;
         true
     }
 
@@ -214,6 +228,42 @@ impl App {
             let _ = tx.send(Event::Then(Box::new(move |app: &mut App| then(app, r))));
             ctx.request_repaint();
         });
+    }
+
+    /// Opens a file or folder dialog with `dialog` and hands what was chosen to `then`, never
+    /// when nothing was. On Linux the dialog opens off the window's thread (see [`ask_path`]);
+    /// Windows keeps it on the window's thread, where it belongs to the window.
+    pub(crate) fn choose_path(
+        &mut self,
+        dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+        then: impl FnOnce(&mut App, PathBuf) + Send + 'static,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = self.tx.clone();
+            ask_path(&self.ctx, dialog, move |picked| {
+                let _ = tx.send(Event::Then(Box::new(move |app: &mut App| {
+                    app.picked(picked, then)
+                })));
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(path) = dialog() {
+            then(self, path);
+        }
+    }
+
+    /// What a file or folder dialog of [`App::choose_path`] gave: the path chosen goes to `then`;
+    /// a dialog that could not open is said.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn picked(&mut self, picked: Picked, then: impl FnOnce(&mut App, PathBuf)) {
+        match picked {
+            Picked::Chosen(path) => then(self, path),
+            Picked::Nothing => {}
+            Picked::NoDialog => {
+                self.offer_ask(Ask::Note("No file dialog".into(), NO_FILE_DIALOG.into()))
+            }
+        }
     }
 
     /// The model of the ADB phone with this serial, or the serial when it is gone.
@@ -381,7 +431,7 @@ impl App {
         self.spawn_job(fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {
-                let _ = phone::explorer().arg(&out).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(&out));
             }
             End::Msg(Msg::Exported(out, result))
         });
@@ -601,7 +651,7 @@ impl App {
         }
         self.tidying = Some((from.clone(), into.clone()));
         if job == Job::Delete {
-            self.status = "Moving the backup to the Recycle Bin…".into();
+            self.status = concat!("Moving the backup to ", phone_backup::the_trash!(), "…").into();
         }
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
@@ -614,6 +664,21 @@ impl App {
                     disk::lock_backup(&from).and_then(|_only_run| library::delete_backup(&from))
                 }
             };
+            End::Msg(Msg::Tidied(r))
+        });
+    }
+
+    /// Deletes a backup for good, on a worker, once the user said so because its drive has no
+    /// Trash.
+    pub(crate) fn delete_for_good(&mut self, from: PathBuf) {
+        if !self.begin(Job::Delete) {
+            return;
+        }
+        self.tidying = Some((from.clone(), None));
+        self.status = "Deleting the backup for good…".into();
+        let fail = |e| End::Msg(Msg::Tidied(Err(e)));
+        self.spawn_job(fail, move |_| {
+            let r = disk::lock_backup(&from).and_then(|_only_run| library::delete_for_good(&from));
             End::Msg(Msg::Tidied(r))
         });
     }
@@ -631,6 +696,50 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// How often the phone's charger is read again while a backup runs.
+const CHARGING_EVERY: Duration = Duration::from_secs(180);
+
+/// Reads every [`CHARGING_EVERY`] whether a charger still powers the phone `serial`, until the
+/// returned sender is dropped. The receiver hears [`phone::MAY_LOCK`] each time none does.
+fn watch_charging(
+    serial: String,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::sync::mpsc::Receiver<&'static str>,
+) {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (stop, stopped) = channel::<()>();
+    let (tell, told) = channel();
+    thread::spawn(move || {
+        while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(CHARGING_EVERY) {
+            if phone::charging(&phone::AdbDevice::new(serial.as_str())) == Some(false)
+                && tell.send(phone::MAY_LOCK).is_err()
+            {
+                break;
+            }
+        }
+    });
+    (stop, told)
+}
+
+/// What a backup says while it removes older versions.
+const REMOVING_OLDER: &str = "Removing older versions…";
+
+/// Removes the older versions of the backup `s` beyond `keep` or `months`, when it may, saying
+/// so first; a removal that fails is noted in `s`.
+fn prune_older(s: &mut Summary, keep: Option<usize>, months: Option<u32>, report: &dyn Fn(Msg)) {
+    if !may_prune(s) {
+        return;
+    }
+    report(Msg::Status(REMOVING_OLDER.into()));
+    if let Err(e) =
+        disk::lock_backup(&s.root).and_then(|_only_run| library::prune(&s.root, keep, months))
+    {
+        s.notes
+            .push(format!("Older versions could not all be removed: {e}"));
+    }
 }
 
 /// Older versions go only after a backup that copied everything it was asked to, with nothing
@@ -651,6 +760,72 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// A file or folder dialog opened by [`ask_path`] is open on a thread of its own.
+static FILE_DIALOG: AtomicBool = AtomicBool::new(false);
+
+/// True while a file or folder dialog opened by [`ask_path`] is open: the window waits for it.
+pub(crate) fn file_dialog_open() -> bool {
+    FILE_DIALOG.load(Ordering::Acquire)
+}
+
+/// What a file or folder dialog gave.
+pub(crate) enum Picked {
+    Chosen(PathBuf),
+    /// It was closed with nothing chosen.
+    Nothing,
+    /// Linux only: it gave nothing at once, so no dialog could open. Linux has none of its own:
+    /// the desktop's portal shows one, or zenity, and a computer may have neither.
+    NoDialog,
+}
+
+/// A dialog that gives nothing sooner than this never opened: nobody closes one that fast.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NO_DIALOG_WITHIN: Duration = Duration::from_millis(500);
+
+/// What the user is told when no file dialog could open (Linux).
+pub(crate) const NO_FILE_DIALOG: &str = "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again.";
+
+/// What a dialog gave: `chosen` after it was open for `took`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn picked(chosen: Option<PathBuf>, took: Duration) -> Picked {
+    match chosen {
+        Some(path) => Picked::Chosen(path),
+        None if took < NO_DIALOG_WITHIN => Picked::NoDialog,
+        None => Picked::Nothing,
+    }
+}
+
+/// Opens a file or folder dialog with `dialog` and hands what it gave to `then`. On Linux the
+/// dialog runs on a thread of its own, `then` there too, and the window is woken when it
+/// closes: the desktop's dialog may stay open for minutes, and a window that draws nothing
+/// meanwhile is offered to be force quit. A second dialog does not open while one is.
+/// Elsewhere it runs at once, on the calling thread.
+pub(crate) fn ask_path(
+    ctx: &egui::Context,
+    dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    then: impl FnOnce(Picked) + Send + 'static,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if FILE_DIALOG.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let asked = Instant::now();
+            let chosen = caught(dialog).ok().flatten();
+            FILE_DIALOG.store(false, Ordering::Release);
+            then(picked(chosen, asked.elapsed()));
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        then(dialog().map_or(Picked::Nothing, Picked::Chosen));
+    }
+}
+
 /// The shortest time between two counts of files passed on to the window.
 const PROGRESS_GAP: Duration = Duration::from_millis(100);
 
@@ -666,7 +841,10 @@ struct Paced {
 impl Paced {
     /// The messages to send now for `m`, which came at `now`.
     fn pass(&mut self, m: Msg, now: Instant) -> Vec<Msg> {
-        let (Msg::Progress { done, total, .. } | Msg::Checking { done, total, .. }) = &m else {
+        let (Msg::Progress { done, total, .. }
+        | Msg::Checking { done, total, .. }
+        | Msg::Step { done, total, .. }) = &m
+        else {
             return self.held.take().into_iter().chain([m]).collect();
         };
         // A count with no total yet (0) is never the last.
@@ -809,6 +987,31 @@ mod tests {
     }
 
     #[test]
+    fn removing_older_versions_says_so_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = summary("One");
+        s.root = dir.path().to_path_buf();
+        let said = std::cell::RefCell::new(Vec::new());
+
+        prune_older(&mut s, Some(1), None, &|m| said.borrow_mut().push(m));
+
+        let said = said.into_inner();
+        assert!(matches!(&said[..], [Msg::Status(s)] if s == REMOVING_OLDER));
+        assert!(s.notes.is_empty(), "{:?}", s.notes);
+    }
+
+    #[test]
+    fn nothing_is_said_of_older_versions_kept_after_a_problem() {
+        let mut s = summary("One");
+        s.problems.push("A list could not be saved.".into());
+        let said = std::cell::RefCell::new(Vec::new());
+
+        prune_older(&mut s, Some(1), None, &|m| said.borrow_mut().push(m));
+
+        assert!(said.into_inner().is_empty());
+    }
+
+    #[test]
     fn older_versions_are_pruned_after_a_clean_backup() {
         assert!(may_prune(&summary("One")));
     }
@@ -864,6 +1067,95 @@ mod tests {
             egui::Context::default(),
             prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_dialog_on_linux_leaves_the_window_free_while_it_is_open() {
+        let mut app = app();
+        let (answer, asked) = mpsc::channel();
+
+        app.choose_path(move || asked.recv().ok(), |app, dir| app.dest = dir);
+
+        // Back on the window's thread with nothing chosen yet: the window waits for the dialog.
+        assert!(file_dialog_open());
+        answer.send(PathBuf::from("/media/jo/Backups")).unwrap();
+        let chosen = app.rx.recv().unwrap();
+        assert!(!file_dialog_open());
+        app.on_event(chosen);
+        assert_eq!(app.dest, Path::new("/media/jo/Backups"));
+    }
+
+    #[test]
+    fn a_dialog_that_gives_nothing_at_once_never_opened() {
+        let quick = Duration::from_millis(20);
+        assert!(matches!(picked(None, quick), Picked::NoDialog));
+        assert!(matches!(
+            picked(None, Duration::from_secs(4)),
+            Picked::Nothing
+        ));
+        assert!(matches!(
+            picked(Some("/home/jo".into()), quick),
+            Picked::Chosen(_)
+        ));
+    }
+
+    #[test]
+    fn a_file_dialog_that_could_not_open_says_what_to_install() {
+        let mut app = app();
+
+        app.picked(Picked::NoDialog, |_, _| panic!("nothing was chosen"));
+
+        let Some(Ask::Note(_, said)) = &app.ask else {
+            panic!("no note")
+        };
+        assert!(said.contains("zenity") && said.contains("xdg-desktop-portal-gtk"));
+    }
+
+    #[test]
+    fn a_warning_from_a_backup_shows_until_the_next_job_starts() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+
+        app.on_event(Event::Msg(id, Msg::Warning(phone::MAY_LOCK.into())));
+
+        assert_eq!(app.job_warning.as_deref(), Some(phone::MAY_LOCK));
+        app.busy.store(false, Ordering::Relaxed);
+        assert!(app.begin(Job::Backup));
+        assert_eq!(app.job_warning, None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_job_that_starts_ends_the_reading_of_the_phones_sizes() {
+        let mut app = app();
+        let reading = app.sizes_cancel.clone();
+
+        assert!(app.begin(Job::Backup));
+
+        assert!(reading.stopped());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_sizes_are_not_read_while_only_personal_data_is_picked() {
+        let mut app = app();
+        app.phones = Some(vec![Phone::Adb {
+            serial: "S1".into(),
+            model: "Pixel".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: Default::default(),
+        }]);
+        app.pick.files = false;
+        app.pick.apps = false;
+
+        app.measure();
+
+        assert!(app.sizes.is_none());
     }
 
     #[test]
@@ -962,6 +1254,7 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
+            charging: None,
             form: phone::Form::Phone,
         }]);
         app.from = Some("old".into());

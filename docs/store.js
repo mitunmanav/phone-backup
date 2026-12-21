@@ -4,7 +4,8 @@
 const STORE_ID = "9P7VJDB8QS36";
 
 (() => {
-  if (!STORE_ID) return;
+  // No Store page yet: keep every Store button hidden.
+  if (!STORE_ID) { for (const el of document.querySelectorAll("[data-store]")) el.hidden = true; return; }
   // Opens the Store app's page for the app; cid tells the Store's reports that the visit came from this site.
   const href = `https://apps.microsoft.com/detail/${encodeURIComponent(STORE_ID)}?referrer=appbadge&cid=website&mode=direct`;
   for (const el of document.querySelectorAll("[data-store]")) el.hidden = false;

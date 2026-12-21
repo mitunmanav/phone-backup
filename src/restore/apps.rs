@@ -6,7 +6,7 @@ use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold, par_map, stopped};
 use crate::phone::Device;
-use crate::phone::helper::refused_why;
+use crate::phone::helper::{is_helper, refused_why};
 use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
@@ -37,7 +37,8 @@ pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> 
         let apk = plain_path(&f.path)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
-        if apk {
+        // The helper app is never saved, so an old backup's copy of it is not offered either.
+        if apk && !is_helper(pkg) {
             by_package.entry(pkg.to_string()).or_default().push(f.path);
         }
     }
@@ -413,6 +414,19 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, "com.example");
         assert_eq!(found[0].1.len(), 2);
+    }
+
+    #[test]
+    fn the_helper_app_is_never_offered_for_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        for package in ["org.phonebackup.companion", "com.example"] {
+            let app = dir.path().join("apps").join(package);
+            fs::create_dir_all(&app).unwrap();
+            fs::write(app.join("base.apk"), "").unwrap();
+        }
+        let found = saved_apps(dir.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "com.example");
     }
 
     #[test]

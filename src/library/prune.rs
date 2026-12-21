@@ -70,14 +70,26 @@ pub(super) fn prune_at(
         rename_patiently(&dir, &staged)
             .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
         gone += 1;
-        forget_signature(root, &record_name(&run.name))
-            .map_err(|e| format!("Could not update {SIGNED_LISTS}: {e}"))?;
-        remove_run_folder(&staged).map_err(|e| {
+        let updated = forget_signature(root, &record_name(&run.name));
+        let removed = remove_run_folder(&staged).err().map(|e| {
             format!(
                 "Could not finish deleting the older version {}: {e}. It is no longer listed; the next tidy-up tries again.",
                 run.name
             )
-        })?;
+        });
+        match (updated, removed) {
+            (Ok(()), None) => {}
+            (Err(e), None) => {
+                return Err(format!(
+                    "The older version {} was removed, but {SIGNED_LISTS} could not be updated: {e}. The extra signature line does no harm.",
+                    run.name
+                ));
+            }
+            (Ok(()), Some(e)) => return Err(e),
+            (Err(sig), Some(e)) => {
+                return Err(format!("{e} {SIGNED_LISTS} could not be updated: {sig}."));
+            }
+        }
     }
     if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
         let _ = fs::remove_dir(&history);

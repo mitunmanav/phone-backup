@@ -197,7 +197,16 @@ fn now_text() -> String {
     )
 }
 
-#[cfg(not(windows))]
+/// The local date and time as "2026-10-31 14:05", in the zone Linux names; UTC when it names none.
+#[cfg(target_os = "linux")]
+fn now_text() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    crate::export::time::when_ms(ms)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn now_text() -> String {
     String::new()
 }
@@ -206,6 +215,11 @@ fn now_text() -> String {
 pub fn diagnostics(dest: &Path) -> String {
     let windows = if cfg!(windows) {
         said(windows_tool("cmd.exe").args(["/c", "ver"]).output())
+    } else if cfg!(target_os = "linux") {
+        linux_line(
+            &std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
+            &std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+        )
     } else {
         String::new()
     };
@@ -218,6 +232,22 @@ pub fn diagnostics(dest: &Path) -> String {
         said(logged_for(adb().arg("version"), QUICK)),
         said(logged_for(adb().args(["devices", "-l"]), QUICK)),
     )
+}
+
+/// The Linux system's line in the diagnostics, as Windows' version is in it: the system's own
+/// name for itself (`PRETTY_NAME` in `os_release`, /etc/os-release) and the kernel's version
+/// (`kernel`, /proc/sys/kernel/osrelease).
+fn linux_line(os_release: &str, kernel: &str) -> String {
+    let name = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim().trim_matches(['"', '\'']))
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Linux");
+    match kernel.trim() {
+        "" => name.to_string(),
+        kernel => format!("{name}, kernel {kernel}"),
+    }
 }
 
 /// What a command printed, or why it printed nothing.
@@ -237,6 +267,37 @@ mod tests {
     use crate::backup::Pick;
     use std::collections::BTreeSet;
     use std::fs;
+
+    /// The report says when it was written, as Windows does, so two reports can be told apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_report_says_when_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REPORT);
+        save_report(&path, "Backup finished", "All good.").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        let when = line.strip_prefix("Backup finished, ").unwrap_or_default();
+        let shape: String = when
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect();
+        assert_eq!(shape, "9999-99-99 99:99", "{line}");
+    }
+
+    #[test]
+    fn diagnostics_name_the_linux_system_and_its_kernel() {
+        let os = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            linux_line(os, "6.8.0-45-generic\n"),
+            "Ubuntu 24.04.1 LTS, kernel 6.8.0-45-generic"
+        );
+        assert_eq!(linux_line("ID=arch\n", ""), "Linux");
+        assert_eq!(
+            linux_line("PRETTY_NAME='Fedora Linux 41'", "6.11.4"),
+            "Fedora Linux 41, kernel 6.11.4"
+        );
+    }
 
     #[test]
     fn diagnostics_say_when_adb_did_not_answer_in_time() {

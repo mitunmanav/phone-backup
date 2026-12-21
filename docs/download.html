@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>Download Phone Backup for Windows</title>
-<meta name="description" content="Download Phone Backup for 64-bit Windows 10 and 11. Free, no account. Check your copy, or build it from source.">
+<title>Download Phone Backup for Windows and Linux: free Android backup</title>
+<meta name="description" content="Download Phone Backup for 64-bit Windows 10 and 11, or for Linux as a test version. Free, no account. Check your copy, or build it from source.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/download">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
-<meta property="og:title" content="Download Phone Backup for Windows">
-<meta property="og:description" content="Download Phone Backup for 64-bit Windows 10 and 11. Free, no account. Check your copy, or build it from source.">
+<meta property="og:title" content="Download Phone Backup for Windows and Linux: free Android backup">
+<meta property="og:description" content="Download Phone Backup for 64-bit Windows 10 and 11, or for Linux as a test version. Free, no account. Check your copy, or build it from source.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/download">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
@@ -59,7 +59,7 @@
   <div class="wrap page-head">
     <div>
       <h1>Download</h1>
-      <p class="lead">Free for 64-bit Windows 10 and 11. No account to make.</p>
+      <p class="lead">Free for 64-bit Windows 10 and 11, and for Linux as a test version. No account to make.</p>
     </div>
     <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
   </div>
@@ -72,7 +72,7 @@
       <p>The easiest way. It installs and updates by itself, with no Windows warning.</p>
       <div class="actions"><a class="store-badge" data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36"><picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark><img src="store/badge-light.svg" width="161" height="44" alt="Get it from Microsoft Store"></picture></a></div>
     </div>
-    <div class="release way" id="release" aria-busy="true">
+    <div class="release way" id="release">
       <h2>GitHub file</h2>
       <p>One file, nothing to install: download it and double-click. Windows may warn you once.</p>
       <div class="actions">
@@ -90,9 +90,17 @@
       </dl>
       <p class="note" id="status" role="status"></p>
     </div>
+    <div class="way" id="linux">
+      <h2>Linux <span class="test">Test version</span></h2>
+      <p>A package for Ubuntu, Debian and Linux Mint (.deb) or Fedora (.rpm), on the release page. It adds a menu entry and the USB rule Linux needs to reach a phone. It is a test version: back up first, and keep your files on the phone until you have checked the backup. <a href="faq#test-version">What test version means</a></p>
+      <div class="actions"><a class="btn" href="https://github.com/mitunmanav/phone-backup/releases/latest"><span data-px="down"></span>Get the Linux package</a></div>
+      <p>Then, in the folder you downloaded to:</p>
+      <pre data-title="Ubuntu, Debian, Linux Mint"><code>sudo apt install ./phone-backup_*_amd64.deb</code></pre>
+      <pre data-title="Fedora"><code>sudo dnf install ./phone-backup-*.x86_64.rpm</code></pre>
+    </div>
   </div>
   <div class="wrap">
-    <p class="note">Back up and Restore are ready for everyday use. Phone to phone <span class="beta">Beta</span> and Tools <span class="beta">Beta</span> work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></p>
+    <p class="note">Back up and Restore are ready for everyday use. Phone to phone <span class="beta">Beta</span> and Tools <span class="beta">Beta</span> work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a>. The Linux app is a <span class="test">Test version</span>. <a href="faq#test-version">What test version means</a></p>
     <p class="note">Older versions are on <a href="https://github.com/mitunmanav/phone-backup/releases">GitHub Releases</a>. See <a href="whats-new">what's new</a>.</p>
   </div>
 
@@ -101,7 +109,7 @@
       <div>
         <h2><span data-px="plug"></span>What you need</h2>
         <ul class="ticks">
-          <li>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11.</li>
+          <li>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11, or a Linux computer (test version). On Linux: a 64-bit Intel or AMD computer with Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer.</li>
           <li>An Android phone with Android 6 or newer.</li>
           <li>A USB cable that carries data, or the phone and PC on the same Wi-Fi.</li>
           <li>Enough free space on the PC for your phone's files.</li>
@@ -143,11 +151,15 @@
         <h2><span data-px="check"></span>Check your copy</h2>
         <p>Each release lists a checksum for its file in <a id="sums" href="https://github.com/mitunmanav/phone-backup/releases/latest">SHA256SUMS.txt</a>. A checksum is a long number that changes if even one byte changes. In PowerShell, run this in the folder you downloaded to. The number it prints should match.</p>
         <pre data-title="PowerShell"><code>Get-FileHash PhoneBackup-*.exe</code></pre>
+        <p>On Linux, the packages are in SHA256SUMS-linux.txt. Run this in the folder that holds both:</p>
+        <pre data-title="Terminal"><code>sha256sum --check --ignore-missing SHA256SUMS-linux.txt</code></pre>
       </div>
       <div>
         <h2><span data-px="wrench"></span>Build it yourself</h2>
         <p>Install <a href="https://rustup.rs/">Rust</a> and <a href="https://developer.android.com/studio">Android Studio</a>, and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder. It builds the phone helper first, then the app with the helper inside. A plain <code>cargo build</code> leaves the helper out, so contacts, calls, messages and calendar do not work.</p>
         <pre data-title="PowerShell"><code>powershell -ExecutionPolicy Bypass -File build-helper.ps1</code></pre>
+        <p>On Linux the same script is a shell script:</p>
+        <pre data-title="Terminal"><code>./build-helper.sh</code></pre>
       </div>
     </div>
   </section>

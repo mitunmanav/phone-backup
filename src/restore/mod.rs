@@ -23,6 +23,6 @@ pub(crate) use files::{backup_sums, rescan, storage_of};
 #[doc(hidden)]
 pub use items::fuzz_items;
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
-pub use scratch::sweep as remove_old_push_copies;
+pub use scratch::{homes as push_copy_folders, sweep as remove_old_push_copies};
 pub use takeover::{airplane_left_on, marked, marks_dir, take_over};
 pub use transfer::{transfer_check, transfer_now};

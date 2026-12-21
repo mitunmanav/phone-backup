@@ -7,7 +7,7 @@ defined in `.cargo/config.toml`.
 |---|---|---|---|
 | `cargo quick` | unit tests inside `src/` (library and window program) | nothing; seconds | after every change |
 | `cargo medium` | quick, plus the scenario tests in `tests/it/` and the layout check | nothing; real temp folders and a fake phone; about 40 seconds on a Windows PC after a change | before every commit |
-| `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::` and `speed::` | internet for the `online` tests | before a release |
+| `cargo full` | everything, ignored tests too, every failure listed; skips `on_phone::`, `speed::` and the manual sound test | internet for the `online` tests | before a release; the Release workflow runs the same tests |
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand; Release runs them on emulators too and publishes nothing if one fails |
 | `cargo speed` | only the `speed::` timing runs, in a release build, one at a time so they do not slow each other; each prints its numbers | a quiet computer | when a change may be slow |
 
@@ -67,6 +67,7 @@ which `docs/plans/17-speed.md` uses in its Targets table:
 | `send` | 1 GiB sent over an adb sync connection to a local listener | `src/phone/wire.rs` |
 | `courier` | one frame of the courier walking, drawn when he asks | `src/app/ui/courier.rs` |
 | `helper` | 100,000 text messages from the helper saved as text and JSON, and a restore's requests | `src/phone/helper.rs` |
+| `ready` | what a backup reads and writes on this computer around the copy, on a backup of 100,000 files and 50 past runs | `src/backup/adb.rs` |
 
 Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
 Run it three times and take the middle number. `runjson` and `runs` start a process of their
@@ -136,7 +137,7 @@ inputs are made changes.
 
 ## Fuzzing
 
-Sixteen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
+Seventeen fuzz targets in `fuzz/fuzz_targets/` feed random input to the code that reads what a
 phone answers or what a backup holds. None may crash or hang, whatever comes in. CI builds them
 all on every push; the "Fuzz" workflow builds them once, then runs each for ten minutes every
 Monday, and by hand for as long as asked. They need Linux and nightly Rust to run;
@@ -276,6 +277,14 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
 - Outside `on_phone`, no test sets the global Stop or Pause flag: tests run side by side. The
   fake phone's `stop_after_pulls` stands in for Stop.
 - A password test calls `password::forget(root)` at the end.
+
+## Linux build
+
+The Linux version is still being built. On Linux, `./build-helper.sh` builds the phone helper and
+then the release program with it inside, as `build-helper.ps1` does on Windows: it makes
+`target/release/phone-backup`. It needs the same Java and Android SDK, from Android Studio for
+Linux. Checking the Windows code from Linux (see the start of this file) also needs the MinGW
+compiler for the program's icon: `sudo apt install gcc-mingw-w64-x86-64` on Ubuntu or Debian.
 
 ## Store package
 

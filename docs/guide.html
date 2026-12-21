@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>Guide: Phone Backup</title>
+<title>Back up Android to PC: step-by-step guide</title>
 <meta name="description" content="How to back up an Android phone to Windows, restore it, and move to a new phone with Phone Backup.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/guide">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
-<meta property="og:title" content="Guide: Phone Backup">
+<meta property="og:title" content="Back up Android to PC: step-by-step guide">
 <meta property="og:description" content="How to back up an Android phone to Windows, restore it, and move to a new phone with Phone Backup.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/guide">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
@@ -81,6 +81,7 @@
         <li>
           <h3>Download the app</h3>
           <p>Get it from the <a href="https://apps.microsoft.com/detail/9P7VJDB8QS36">Microsoft Store</a>, which installs and updates it for you. Or get the file from the <a href="download">download page</a> and double-click it; there is nothing to install. If Windows says it protected your PC, choose More info, then Run anyway. Windows asks because the app has no paid code signature yet.</p>
+          <p>On Linux, a <a href="faq#test-version">test version</a>, get the package for your system from the <a href="download#linux">download page</a>. In the folder you saved it to, run <code>sudo apt install ./phone-backup_*_amd64.deb</code>, or <code>sudo dnf install ./phone-backup-*.x86_64.rpm</code> on Fedora. Phone Backup is then in your app menu.</p>
         </li>
         <li>
           <h3>Connect your phone</h3>
@@ -88,7 +89,8 @@
         </li>
         <li>
           <h3>Pick what to copy</h3>
-          <p>On Back up, your phone appears with a tile for each kind of file, with its size. Turn tiles on or off. Or press Choose folders to pick single folders, such as only your camera photos.</p>
+          <p>On Back up, your phone appears with a tile for each kind of file, with its size. Turn tiles on or off. Or press Choose folders and files to pick single folders, such as only your camera photos.</p>
+          <p>Apps and files in a work profile, Secure Folder or dual apps are not saved.</p>
         </li>
         <li>
           <h3>Press Back up now</h3>

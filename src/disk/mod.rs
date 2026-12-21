@@ -1,4 +1,5 @@
-//! Files and folders on this computer: free space, safe names, sizes, the Recycle Bin and safe writes.
+//! Files and folders on this computer: free space, safe names, sizes, the Recycle Bin (the Trash
+//! on Linux) and safe writes.
 #![expect(
     clippy::disallowed_methods,
     reason = "src/disk is where the plain file writes live, wrapped so the rest of the app cannot leave a half file"
@@ -11,6 +12,8 @@ pub(crate) mod odd;
 mod package;
 mod path;
 mod staging;
+#[cfg(target_os = "linux")]
+mod trash;
 mod walk;
 
 pub use bytes::Bytes;
@@ -20,6 +23,10 @@ pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use staging::drive_flushes;
+#[cfg(target_os = "linux")]
+pub use staging::flush_drive;
 #[cfg(test)]
 pub(crate) use staging::{
     After, Killable, Step as WriteStep, count_walk, cut_here, cut_off, fail_at as fail_writes_at,
@@ -28,8 +35,11 @@ pub(crate) use staging::{
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, create_copy, delete, flush_all,
     flush_all_open, is_staging, remove_if_stale, remove_stale_staging, rename_patiently, reserve,
-    staging_path, stale_staging_note, write_in_unfinished, write_streamed, write_whole,
+    staging_path, stale_staging_note, write_in_unfinished, write_private, write_streamed,
+    write_whole,
 };
+#[cfg(target_os = "linux")]
+pub use trash::{NO_TRASH, Trashed, put as move_to_trash, with_home_trash};
 pub use walk::{Found, Walk, walk};
 
 use std::fs;
@@ -60,22 +70,28 @@ pub fn free_space(path: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
+/// Bytes the current user may still write on the drive holding `path`: the blocks free to an
+/// ordinary user, not those kept back for the system.
+#[cfg(target_os = "linux")]
+pub fn free_space(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+/// Other systems are only used for tests and development: they do not say.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
-/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
-/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
-/// it. A drive that does not say counts as FAT, so its allowances stay.
+/// The name the drive holding `path` gives its file system (`NTFS`, `FAT32`, `EXFAT`…), in
+/// capitals, or None when it does not say. `path` may not exist yet: the nearest folder that
+/// does answers for it.
 #[cfg(windows)]
-pub fn is_fat(path: &Path) -> bool {
+fn file_system(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-    let Some(at) = path.ancestors().find(|p| p.exists()) else {
-        return true;
-    };
+    let at = path.ancestors().find(|p| p.exists())?;
     let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
     let mut volume = [0u16; 1024];
     let mut kind = [0u16; 64];
@@ -95,16 +111,347 @@ pub fn is_fat(path: &Path) -> bool {
             ) != 0
     };
     if !ok {
-        return true;
+        return None;
     }
     let end = kind.iter().position(|&c| c == 0).unwrap_or(kind.len());
-    String::from_utf16_lossy(&kind[..end])
-        .to_ascii_uppercase()
-        .contains("FAT")
+    Some(String::from_utf16_lossy(&kind[..end]).to_ascii_uppercase())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn file_system(_: &Path) -> Option<String> {
+    None
+}
+
+/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
+/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
+/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
+/// it. A drive that does not say counts as FAT, so its allowances stay.
+#[cfg(windows)]
+pub fn is_fat(path: &Path) -> bool {
+    file_system(path).is_none_or(|kind| kind.contains("FAT"))
+}
+
+/// The most a FAT32 drive can hold in one file: 4 GB less one byte.
+pub const FAT32_MOST: u64 = 4_294_967_295;
+
+/// True when a drive's file-system name is FAT32 or older FAT, which cannot hold a file of
+/// more than `FAT32_MOST` bytes.
+#[cfg(any(not(target_os = "linux"), test))]
+fn fat_limited(kind: &str) -> bool {
+    kind.starts_with("FAT")
+}
+
+/// Folders the tests treat as on a FAT32 drive: a temporary folder cannot be on a real one.
+/// Only in builds with debug assertions, so the shipped app has no such switch.
+#[cfg(debug_assertions)]
+static FORCED_FAT32: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While the value lives, [`is_fat32`] answers true for `folder` and everything in it. Only
+/// that folder: tests running at the same time keep their drives' own answers. Dropping it,
+/// also when the test panics, ends it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn force_fat32(folder: &Path) -> ForcedFat32 {
+    forced_fat32().push(folder.to_path_buf());
+    ForcedFat32(folder.to_path_buf())
+}
+
+/// What [`force_fat32`] gives: the folder counts as FAT32 until this is dropped.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub struct ForcedFat32(std::path::PathBuf);
+
+#[cfg(debug_assertions)]
+impl Drop for ForcedFat32 {
+    fn drop(&mut self) {
+        let mut forced = forced_fat32();
+        if let Some(at) = forced.iter().position(|f| *f == self.0) {
+            forced.remove(at);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn forced_fat32() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    FORCED_FAT32
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// True when the drive holding `path` is FAT32 or older FAT, which cannot hold a file of more
+/// than `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only
+/// when the drive is surely such a FAT drive.
+pub fn is_fat32(path: &Path) -> bool {
+    #[cfg(debug_assertions)]
+    if forced_fat32().iter().any(|f| path.starts_with(f)) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    return drive_number(path).is_some_and(fat32_kind);
+    #[cfg(not(target_os = "linux"))]
+    file_system(path).is_some_and(|kind| fat_limited(&kind))
+}
+
+/// FAT12, FAT16 and FAT32 as Linux numbers them (the vfat and msdos drivers).
+#[cfg(target_os = "linux")]
+const MSDOS: u64 = 0x4d44;
+/// The exfat driver in the kernel.
+#[cfg(target_os = "linux")]
+const EXFAT: u64 = 0x2011_bab0;
+/// A drive run by a helper program: exfat-fuse, ntfs-3g and others.
+#[cfg(target_os = "linux")]
+const FUSE: u64 = 0x6573_5546;
+/// NTFS by the ntfs3 driver in the kernel, which gives its own number, and by the older ntfs
+/// driver, which gives the one statfs(2) lists.
+#[cfg(target_os = "linux")]
+const NTFS: [u64; 2] = [0x7366_746e, 0x5346_544e];
+
+/// The number Linux gives the kind of the drive holding `path` (statfs, `f_type`), or None when
+/// it cannot be asked. `path` may not exist yet: the nearest folder that does answers for it.
+/// A FUSE drive gives the number of the kind it runs, where that is found ([`fuse_kind`]).
+#[cfg(target_os = "linux")]
+fn drive_number(path: &Path) -> Option<u64> {
+    let at = path.ancestors().find(|p| p.exists())?;
+    match rustix::fs::statfs(at).ok()?.f_type as u64 {
+        FUSE => Some(fuse_kind(at).unwrap_or(FUSE)),
+        kind => Some(kind),
+    }
+}
+
+/// How long a FUSE drive's kind, once found, is taken as known: a backup asks for each file,
+/// and finding it reads the system's list of drives. A drive is not swapped for another under
+/// one name that fast.
+#[cfg(target_os = "linux")]
+const FUSE_KIND_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// FUSE drives' kinds found lately, by device number: when each was found, and the kind.
+#[cfg(target_os = "linux")]
+type FuseKinds = std::collections::HashMap<u64, (std::time::Instant, Option<u64>)>;
+
+#[cfg(target_os = "linux")]
+static FUSE_KINDS: std::sync::Mutex<Option<FuseKinds>> = std::sync::Mutex::new(None);
+
+/// The number of the kind the FUSE drive holding the folder `at` runs (NTFS, exFAT or FAT), as
+/// the kernel's own driver for it gives; None when it is not found. The helper program does not
+/// say: the kind comes from the drive's line in /proc/self/mountinfo ([`kind_of_fuse_mount`]).
+#[cfg(target_os = "linux")]
+fn fuse_kind(at: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = fs::metadata(at).ok()?.dev();
+    let mut kinds = FUSE_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let kinds = kinds.get_or_insert_with(Default::default);
+    if let Some((when, kind)) = kinds.get(&dev)
+        && when.elapsed() < FUSE_KIND_KEPT
+    {
+        return *kind;
+    }
+    let kind = (|| {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let real = fs::canonicalize(at).ok()?;
+        let number = (rustix::fs::major(dev), rustix::fs::minor(dev));
+        kind_of_fuse_mount(&mounts, number, &real, &read_start)
+    })();
+    kinds.insert(dev, (std::time::Instant::now(), kind));
+    kind
+}
+
+/// Up to the first `most` bytes of the file at `path`; None when it cannot be read.
+#[cfg(target_os = "linux")]
+fn read_start(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let mut start = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(most)
+        .read_to_end(&mut start)
+        .ok()?;
+    Some(start)
+}
+
+/// The kind of the FUSE drive whose device number is `number` and that holds `real` (a path
+/// with every link followed), from `mounts`, the text of /proc/self/mountinfo, and `read`, which
+/// reads the start of a file. In order: the mount's own type, as `fuseblk.ntfs-3g`; else, for a
+/// drive on a disk (`fuseblk`), the kind the system's device manager (udev) found on that disk;
+/// else the disk's first sector, or that of the file a loop drive is made from, when they can
+/// be read.
+#[cfg(target_os = "linux")]
+fn kind_of_fuse_mount(
+    mounts: &str,
+    (major, minor): (u32, u32),
+    real: &Path,
+    read: &dyn Fn(&Path, u64) -> Option<Vec<u8>>,
+) -> Option<u64> {
+    let (fstype, source) = mount_of(mounts, &format!("{major}:{minor}"), real)?;
+    let (base, subtype) = fstype.split_once('.').unwrap_or((&fstype, ""));
+    if let Some(kind) = kind_named(subtype) {
+        return Some(kind);
+    }
+    if base != "fuseblk" {
+        return None;
+    }
+    let udev = read(
+        Path::new(&format!("/run/udev/data/b{major}:{minor}")),
+        64 * 1024,
+    )
+    .and_then(|text| {
+        String::from_utf8_lossy(&text)
+            .lines()
+            .find_map(|l| l.strip_prefix("E:ID_FS_TYPE=").and_then(kind_named))
+    });
+    let loop_file = || {
+        let named = read(
+            Path::new(&format!("/sys/dev/block/{major}:{minor}/loop/backing_file")),
+            4096,
+        )?;
+        let named = String::from_utf8(named).ok()?;
+        read(Path::new(named.trim_end_matches('\n')), 512)
+    };
+    udev.or_else(|| {
+        let sector = match source.starts_with("/dev/") {
+            true => read(Path::new(&source), 512),
+            false => None,
+        };
+        sector.or_else(loop_file).and_then(|s| kind_of_sector(&s))
+    })
+}
+
+/// The type and the source of the drive in `mounts` (the text of /proc/self/mountinfo) whose
+/// device number is `number` (`major:minor`) and that holds `real`: of those with that number,
+/// the one mounted on the longest folder above `real`, else the last listed.
+#[cfg(target_os = "linux")]
+fn mount_of(mounts: &str, number: &str, real: &Path) -> Option<(String, String)> {
+    let mut found: Option<(usize, String, String)> = None;
+    for line in mounts.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(&dev), Some(&point)) = (fields.get(2), fields.get(4)) else {
+            continue;
+        };
+        let after = fields.iter().position(|f| *f == "-").map(|at| at + 1);
+        let (Some(fstype), Some(source)) = (
+            after.and_then(|at| fields.get(at)),
+            after.and_then(|at| fields.get(at + 1)),
+        ) else {
+            continue;
+        };
+        if dev != number {
+            continue;
+        }
+        let point = unescaped(point);
+        let depth = match real.starts_with(&point) {
+            true => point.len(),
+            false => 0,
+        };
+        if found.as_ref().is_none_or(|(best, ..)| depth >= *best) {
+            found = Some((depth, fstype.to_string(), unescaped(source)));
+        }
+    }
+    found.map(|(_, fstype, source)| (fstype, source))
+}
+
+/// A path as /proc/self/mountinfo writes it, with a space, tab, line end or backslash as `\`
+/// and three octal digits, made plain again.
+#[cfg(target_os = "linux")]
+fn unescaped(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let code = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| b == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        match code {
+            Some(c) => {
+                out.push(c);
+                i += 4;
+            }
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The number of the kind a FUSE helper program or the device manager names (`ntfs`,
+/// `ntfs-3g`, `lowntfs-3g`, `exfat`, `vfat`…); None for any other.
+#[cfg(target_os = "linux")]
+fn kind_named(name: &str) -> Option<u64> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.contains("ntfs") {
+        Some(NTFS[0])
+    } else if name.contains("exfat") {
+        Some(EXFAT)
+    } else if ["vfat", "msdos", "fat", "fat32", "fusefat"].contains(&name.as_str()) {
+        Some(MSDOS)
+    } else {
+        None
+    }
+}
+
+/// The kind of drive whose first sector is `sector`: NTFS and exFAT name themselves at byte 3,
+/// FAT32 at byte 82 and older FAT at byte 54.
+#[cfg(target_os = "linux")]
+fn kind_of_sector(sector: &[u8]) -> Option<u64> {
+    let at = |from: usize, word: &[u8]| sector.get(from..from + word.len()) == Some(word);
+    if at(3, b"NTFS    ") {
+        Some(NTFS[0])
+    } else if at(3, b"EXFAT   ") {
+        Some(EXFAT)
+    } else if at(82, b"FAT32   ") || at(54, b"FAT1") {
+        Some(MSDOS)
+    } else {
+        None
+    }
+}
+
+/// True when the drive holding `path` is FAT or exFAT, as on Windows. Linux names the kind of
+/// drive by a number (statfs). A drive run by a helper program (FUSE: exFAT and NTFS drives on
+/// older systems) counts as the kind it runs; one whose kind is not found counts as FAT, as does
+/// a drive that cannot be asked: its allowances stay.
+#[cfg(target_os = "linux")]
+pub fn is_fat(path: &Path) -> bool {
+    drive_number(path).is_none_or(fat_kind)
+}
+
+/// True for the number Linux gives a FAT or exFAT drive, or a FUSE drive, which does not say.
+#[cfg(target_os = "linux")]
+fn fat_kind(kind: u64) -> bool {
+    [MSDOS, EXFAT, FUSE].contains(&kind)
+}
+
+/// True when the drive holding `path` takes two names that differ only in letter case for one
+/// file: every drive on Windows, as the app has always counted them. On Linux FAT and exFAT do,
+/// and a FUSE drive, which does not say its kind and may be exFAT, counts as one; ext4, btrfs,
+/// XFS and NTFS, which Linux keeps apart by case, do not, nor a drive that does not say.
+pub fn ignores_case(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return drive_number(path).is_some_and(case_blind_kind);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        cfg!(windows)
+    }
+}
+
+/// True for the number Linux gives a drive that ignores letter case in names (see
+/// [`ignores_case`]).
+#[cfg(target_os = "linux")]
+fn case_blind_kind(kind: u64) -> bool {
+    [MSDOS, EXFAT, FUSE].contains(&kind)
+}
+
+/// True for the number Linux gives a FAT32 or older FAT drive, the only kind that cannot hold a
+/// file of more than `FAT32_MOST` bytes. exFAT and NTFS can, and a FUSE drive does not say
+/// which kind it is, so it is not counted.
+#[cfg(target_os = "linux")]
+fn fat32_kind(kind: u64) -> bool {
+    kind == MSDOS
 }
 
 /// Other systems are only used for tests and development: their drives keep exact times.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_fat(_: &Path) -> bool {
     false
 }
@@ -240,9 +587,58 @@ fn storage_property(
     Some(out)
 }
 
+/// True when the drive holding `path` (or the nearest folder of it that exists) is inside the
+/// computer, not removable and does not spin, as the system describes it in /sys. A drive the
+/// system does not describe there, such as a btrfs volume or a network share, counts as one that
+/// does not say.
+#[cfg(target_os = "linux")]
+fn internal_ssd(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dev) = path
+        .ancestors()
+        .find_map(|p| fs::metadata(p).ok())
+        .map(|m| m.dev())
+    else {
+        return false;
+    };
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    block_is_internal_ssd(
+        &Path::new("/sys/dev/block").join(format!("{major}:{minor}")),
+        0,
+    )
+}
+
+/// True when the block device whose folder in /sys is `block` (or a link to it) is an internal
+/// SSD. A partition answers for its disk; a drive made of others (LVM, an encrypted drive, RAID)
+/// only when every drive under it is one, at most `UNDER_MOST` levels down.
+#[cfg(target_os = "linux")]
+fn block_is_internal_ssd(block: &Path, depth: usize) -> bool {
+    const UNDER_MOST: usize = 4;
+    let Ok(real) = block.canonicalize() else {
+        return false;
+    };
+    let disk = match real.join("partition").exists() {
+        true => real.parent().unwrap_or(&real),
+        false => &real,
+    };
+    let under: Vec<std::path::PathBuf> = fs::read_dir(disk.join("slaves"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    if !under.is_empty() {
+        return depth < UNDER_MOST && under.iter().all(|u| block_is_internal_ssd(u, depth + 1));
+    }
+    // USB drives and memory cards sit under their bus; memory drives (zram, loop) are virtual.
+    let outside = disk.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c == "virtual" || c == "mmc_host" || c.starts_with("usb")
+    });
+    let says = |name: &str| fs::read_to_string(disk.join(name)).is_ok_and(|t| t.trim() == "0");
+    !outside && says("queue/rotational") && says("removable")
+}
+
 /// Other systems are only used for tests and development: one at a time, as a drive that does
 /// not say.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn internal_ssd(_: &Path) -> bool {
     false
 }
@@ -263,24 +659,101 @@ pub fn free_on(path: &Path) -> Option<u64> {
 }
 
 /// Most UTF-16 units `safe_name` gives, leaving room under Windows' 255 for " (2)" and the like.
+/// On Linux it is bytes too: see [`NameCount`].
 const NAME_MOST: usize = 240;
+
+/// Most a name may grow after `safe_name` made it: the app's own endings, such as " (kept)",
+/// " (2)" and `.pbenc`.
+#[cfg(test)]
+const NAME_GROWS: usize = 15;
+
+/// How a drive counts the length of a name against its most, 255. Windows and its drives (NTFS,
+/// FAT, exFAT) count UTF-16 units. The drives Linux keeps its own files on (ext4, btrfs, XFS)
+/// count bytes, and a letter of Hindi or Chinese is three bytes, but one unit: there bytes are
+/// counted, which are never fewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameCount {
+    Utf16,
+    Bytes,
+}
+
+impl NameCount {
+    /// How this system's own drives count.
+    pub const HERE: NameCount = if cfg!(target_os = "linux") {
+        NameCount::Bytes
+    } else {
+        NameCount::Utf16
+    };
+}
+
+/// How the drive holding `path` counts a name: as Windows does on Windows. On Linux a drive
+/// Windows can also use (FAT, exFAT, NTFS, or a FUSE drive, which runs exFAT and NTFS on older
+/// systems) counts as Windows does, so both systems cut a long name in the same place and find
+/// the same copy; any other drive, or one that does not say, counts bytes.
+pub fn name_count(path: &Path) -> NameCount {
+    #[cfg(target_os = "linux")]
+    return drive_number(path).map_or(NameCount::Bytes, count_of_kind);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        NameCount::HERE
+    }
+}
+
+/// How a drive of the kind Linux numbers `kind` counts a name.
+#[cfg(target_os = "linux")]
+fn count_of_kind(kind: u64) -> NameCount {
+    match [MSDOS, EXFAT, FUSE].contains(&kind) || NTFS.contains(&kind) {
+        true => NameCount::Utf16,
+        false => NameCount::Bytes,
+    }
+}
+
+/// How long `name` is, as `count` counts.
+fn name_len(name: &str, count: NameCount) -> usize {
+    match count {
+        NameCount::Bytes => name.len(),
+        NameCount::Utf16 => name.encode_utf16().count(),
+    }
+}
+
+/// How much one letter adds to [`name_len`].
+fn letter_len(c: char, count: NameCount) -> usize {
+    match count {
+        NameCount::Bytes => c.len_utf8(),
+        NameCount::Utf16 => c.len_utf16(),
+    }
+}
 
 /// Makes a phone file name legal on Windows: no character in [`FORBIDDEN`], no trailing dot or
 /// space, no device names such as CON, NUL, COM1 or CONIN$, and short enough that Windows can
-/// create it.
+/// create it, and this system's own drives too.
 pub fn safe_name(name: &str) -> String {
+    safe_name_on(name, NameCount::HERE)
+}
+
+/// [`safe_name`] for a drive that counts a name's length as `count` does ([`name_count`]).
+pub fn safe_name_on(name: &str, count: NameCount) -> String {
     let s: String = name
         .chars()
         .map(|c| if refused(c) { '_' } else { c })
         .collect();
-    let mut s = shortened(s);
-    if s.ends_with(['.', ' ']) {
-        s = s.trim_end_matches(['.', ' ']).to_string() + "_";
-    }
+    let mut s = no_trailing_dot(shortened(s, count));
     if is_device_name(&s) || s.is_empty() {
         s.insert(0, '_');
+        // The `_` may take a long name one past the most: cut it again.
+        s = no_trailing_dot(shortened(s, count));
     }
     s
+}
+
+/// `name` with a trailing dot or space, which Windows drops, turned into `_`.
+fn no_trailing_dot(name: String) -> String {
+    if name.ends_with(['.', ' ']) {
+        name.trim_end_matches(['.', ' ']).to_string() + "_"
+    } else {
+        name
+    }
 }
 
 /// True for a name Windows takes for a device, such as CON, NUL, COM1 or CONIN$, with any
@@ -305,23 +778,23 @@ pub fn is_device_name(name: &str) -> bool {
         || numbered("LPT")
 }
 
-/// `name` cut to `NAME_MOST` UTF-16 units, as Windows counts them, keeping a short extension.
-fn shortened(name: String) -> String {
-    if name.encode_utf16().count() <= NAME_MOST {
+/// `name` cut to `NAME_MOST` as `count` counts, keeping a short extension.
+fn shortened(name: String, count: NameCount) -> String {
+    if name_len(&name, count) <= NAME_MOST {
         return name;
     }
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ext.encode_utf16().count() <= 16 => {
+        Some((stem, ext)) if !stem.is_empty() && name_len(ext, count) <= 16 => {
             (stem, format!(".{ext}"))
         }
         _ => (name.as_str(), String::new()),
     };
-    let mut room = NAME_MOST - ext.encode_utf16().count();
+    let mut room = NAME_MOST - name_len(&ext, count);
     let mut out: String = stem
         .chars()
         .take_while(|c| {
-            let fits = c.len_utf16() <= room;
-            room = room.saturating_sub(c.len_utf16());
+            let fits = letter_len(*c, count) <= room;
+            room = room.saturating_sub(letter_len(*c, count));
             fits
         })
         .collect();
@@ -367,8 +840,13 @@ pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// What [`no_link_to_write`] says of a copy with a link in its way.
-pub const LINK_IN_THE_WAY: &str =
-    "a link or junction is in its way in the backup folder, so it was not copied";
+pub const LINK_IN_THE_WAY: &str = concat!(
+    crate::a_link!(),
+    " is in its way in the backup folder, so it was not copied"
+);
+
+/// Why a file below the backup folder was not opened: a link on its way.
+const LINK_ON_THE_WAY: &str = concat!(crate::a_link!(), " is on its way");
 
 /// True when `path` lies inside `root` and climbs out nowhere on the way: the part of
 /// [`no_link_below`] that looks at the path's words, not at the drive.
@@ -384,7 +862,7 @@ pub fn plainly_below(root: &Path, path: &Path) -> bool {
 /// file is opened without following a link, and the folders are looked at again once it is
 /// open, so a link swapped in after the first look is refused too.
 pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
-    let refused = || io::Error::other("a link or junction is on its way");
+    let refused = || io::Error::other(LINK_ON_THE_WAY);
     if !no_link_below(root, path) {
         return Err(refused());
     }
@@ -396,27 +874,32 @@ pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
 }
 /// Opens many files below one `root` to read, refusing a link or junction on the way, as
 /// [`open_inside`] does, at a fraction of its cost (`cargo speed`, `verify`). Each folder on the
-/// way is looked at once, not twice for every file in it. Once a file is open, the path Windows
+/// way is looked at once, not twice for every file in it. Once a file is open, the path the system
 /// reached it by is compared with the one asked for, under the path it gives for `root`: a link
 /// swapped in after its folder was looked at leads elsewhere, so it is refused too. A file whose
 /// path does not compare, or whose folders were not all link-free, is looked at the slow way,
 /// as `open_inside` looks.
 pub struct Inside<'a> {
     root: &'a Path,
-    /// The path Windows gives for `root` itself, links followed, case folded ([`fold_case`]);
-    /// None when it gave none, and every file is then looked at the slow way.
+    /// The path the system gives for `root` itself, links followed, through [`as_compared`]; None
+    /// when it gave none, and every file is then looked at the slow way.
     real_root: Option<String>,
+    /// True when the drive of `root` ignores letter case ([`ignores_case`]): the system may then
+    /// give a path in the case it first met it in, not the one asked for.
+    fold: bool,
     /// Folders below `root` already looked at, and whether each is free of links.
     folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
 }
 
 impl<'a> Inside<'a> {
     pub fn new(root: &'a Path) -> Inside<'a> {
+        let fold = ignores_case(root);
         Inside {
             root,
             real_root: open_folder(root)
                 .and_then(|dir| real_path(&dir))
-                .map(|p| fold_case(&p)),
+                .map(|p| as_compared(&p, fold)),
+            fold,
             folders: Default::default(),
         }
     }
@@ -440,13 +923,17 @@ impl<'a> Inside<'a> {
         let file = open_no_follow(path)?;
         let reached = self.real_root.as_ref().zip(real_path(&file));
         match reached {
-            Some((root, real)) if fold_case(&real) == below_root(root, below) => Ok(file),
+            Some((root, real))
+                if as_compared(&real, self.fold) == below_root(root, below, self.fold) =>
+            {
+                Ok(file)
+            }
             // Reached elsewhere: refused even when the folders look free now, since a link
             // swapped in for the open may be gone again.
-            Some(_) => Err(io::Error::other("a link or junction is on its way")),
+            Some(_) => Err(io::Error::other(LINK_ON_THE_WAY)),
             // Not known where: the folders are looked at again, as by open_inside.
             None if no_link_below(self.root, path) => Ok(file),
-            None => Err(io::Error::other("a link or junction is on its way")),
+            None => Err(io::Error::other(LINK_ON_THE_WAY)),
         }
     }
 
@@ -471,13 +958,14 @@ impl<'a> Inside<'a> {
     }
 }
 
-/// `below` under `root`, a path [`real_path`] gave, case folded, as `real_path` would give it.
-fn below_root(root: &str, below: &Path) -> String {
+/// `below` under `root`, a path [`real_path`] gave and [`as_compared`] made comparable, as
+/// `real_path` would give it.
+fn below_root(root: &str, below: &Path, fold: bool) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let mut out = root.trim_end_matches(sep).to_string();
     for part in below.components() {
         out.push(sep);
-        out.push_str(&fold_case(&part.as_os_str().to_string_lossy()));
+        out.push_str(&as_compared(&part.as_os_str().to_string_lossy(), fold));
     }
     out
 }
@@ -527,10 +1015,34 @@ fn open_folder(path: &Path) -> Option<fs::File> {
     fs::File::open(path).ok()
 }
 
+/// The path Linux keeps for the open file or folder `file`, every link on the way followed, as
+/// /proc/self/fd shows it. None when it does not say, or the path is not valid UTF-8.
+#[cfg(target_os = "linux")]
+fn real_path(file: &fs::File) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let shown = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    // A file deleted since it was opened is shown with " (deleted)" after its path.
+    shown
+        .into_os_string()
+        .into_string()
+        .ok()
+        .filter(|p| p.starts_with('/'))
+}
+
 /// Elsewhere, where only tests run, the folders are always looked at again.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn real_path(_: &fs::File) -> Option<String> {
     None
+}
+
+/// `path` as it is compared with another: case folded ([`fold_case`]) when `fold`, on a drive
+/// that ignores case ([`ignores_case`]: every drive on Windows), as it is elsewhere, where
+/// `Photos` and `photos` are two folders.
+fn as_compared(path: &str, fold: bool) -> String {
+    match fold {
+        true => fold_case(path),
+        false => path.to_string(),
+    }
 }
 
 /// Opens the file at `path` to read, but not through a link: Err when `path` is one.
@@ -736,9 +1248,24 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// `path` as a `file://` address, as the desktop's file manager takes it: every byte but letters,
+/// digits, `/` and `-_.~` written as `%XX`, so no comma or space is left in it.
+#[cfg(target_os = "linux")]
+pub fn file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    format!("file://{}", trash::encode(path.as_os_str().as_bytes()))
+}
+
+/// Moves `path` to the Trash, home or the drive's own. When it cannot go there it is left as it
+/// is: never deleted for good.
+#[cfg(target_os = "linux")]
+pub fn recycle(path: &Path) -> Result<(), String> {
+    trash::put(path).map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn recycle(_: &Path) -> Result<(), String> {
-    Err("Deleting backups works on Windows only.".into())
+    Err("Deleting backups works on Windows and Linux only.".into())
 }
 
 /// Opens `path` so that, on Windows, no other program can change, move or delete it until the
@@ -852,6 +1379,9 @@ pub(crate) fn link_folder(to: &Path, link: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
 
     #[cfg(windows)]
     #[test]
@@ -939,10 +1469,13 @@ mod tests {
         let long = format!("{}.jpg", "a".repeat(300));
         let safe = safe_name(&long);
         assert_eq!(safe, format!("{}.jpg", "a".repeat(236)));
-        // Windows counts UTF-16 units: an emoji is two.
+        // Windows counts UTF-16 units: an emoji is two. Linux counts bytes: it is four.
         let emoji = safe_name(&format!("{}.mp4", "😀".repeat(200)));
         assert!(emoji.ends_with("😀.mp4"));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(emoji.encode_utf16().count(), 240);
+        #[cfg(target_os = "linux")]
+        assert_eq!(emoji.len(), 240);
         // No real extension: the name is just cut.
         assert_eq!(safe_name(&"b".repeat(300)), "b".repeat(240));
         // A cut that ends in a dot or space still ends legally.
@@ -950,6 +1483,89 @@ mod tests {
         assert_eq!(spaced, format!("{}_", "c".repeat(239)));
         // Short names are left alone.
         assert_eq!(safe_name(&"d".repeat(240)), "d".repeat(240));
+        // A device name gets its `_` within the most, so " (2)" still fits after it.
+        let device = safe_name(&format!("CON.{}", "e".repeat(300)));
+        assert_eq!(device, format!("_CON.{}", "e".repeat(235)));
+    }
+
+    /// A name of 85 Chinese letters is 85 UTF-16 units but 255 bytes: Windows takes it, and
+    /// with `.pbenc` added a Linux drive would not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuts_long_names_to_what_a_linux_drive_can_create() {
+        let chinese = safe_name(&format!("{}.jpg", "名".repeat(85)));
+
+        assert!(chinese.ends_with("名.jpg"));
+        assert_eq!(chinese, format!("{}.jpg", "名".repeat(78)));
+        assert!(chinese.len() + NAME_GROWS <= 255);
+    }
+
+    /// On a drive Windows also uses, a long name is cut where Windows cuts it, whatever the
+    /// system: 100 Chinese letters are 100 units, so the name stays whole. A Linux drive counts
+    /// their 300 bytes and keeps 80.
+    #[test]
+    fn a_drive_shared_with_windows_cuts_names_where_windows_does() {
+        let name = format!("{}.jpg", "名".repeat(100));
+
+        assert_eq!(safe_name_on(&name, NameCount::Utf16), name);
+        let bytes = safe_name_on(&name, NameCount::Bytes);
+        assert_eq!(bytes, format!("{}.jpg", "名".repeat(78)));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(safe_name(&name), safe_name_on(&name, NameCount::Utf16));
+        #[cfg(target_os = "linux")]
+        assert_eq!(safe_name(&name), bytes);
+    }
+
+    /// Linux counts a name as Windows does on the drives Windows also uses: FAT, exFAT, NTFS
+    /// by either driver, and FUSE, which runs exFAT and NTFS on older systems. ext4, btrfs, XFS
+    /// and tmpfs count bytes. The drive each CI drive job runs on is checked by the scenario test
+    /// `disk::the_drive_under_the_temporary_folder_is_told_apart`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drives_shared_with_windows_count_names_as_windows_does() {
+        for shared in [0x4d44, 0x2011_bab0, 0x7366_746e, 0x5346_544e, 0x6573_5546] {
+            assert_eq!(count_of_kind(shared), NameCount::Utf16, "{shared:#x}");
+        }
+        for own in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994] {
+            assert_eq!(count_of_kind(own), NameCount::Bytes, "{own:#x}");
+        }
+    }
+
+    /// Every name `safe_name` makes, with the most the app adds to it, can be made on every drive
+    /// a backup may be kept on: 255 UTF-16 units on Windows, 255 bytes on Linux.
+    fn made_names_fit_every_drive(name: &str) -> Result<(), TestCaseError> {
+        let safe = safe_name(name);
+        prop_assert!(safe.encode_utf16().count() + NAME_GROWS <= 255, "{safe}");
+        #[cfg(target_os = "linux")]
+        prop_assert!(safe.len() + NAME_GROWS <= 255, "{safe}");
+        // A drive that counts as Windows does takes the name Windows would make.
+        let shared = safe_name_on(name, NameCount::Utf16);
+        prop_assert!(
+            shared.encode_utf16().count() + NAME_GROWS <= 255,
+            "{shared}"
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn any_made_name_fits_every_drive(name in odd::name()) {
+            made_names_fit_every_drive(&name)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn any_made_name_fits_every_drive(name in odd::name()) {
+                made_names_fit_every_drive(&name)?;
+            }
+        }
     }
 
     #[test]
@@ -1220,6 +1836,36 @@ mod tests {
         assert!(inside.open(&files.join("a.txt")).is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_gives_the_path_a_file_was_reached_by_with_links_followed() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(outside.path().join("a.jpg"), "photo").unwrap();
+        link_folder(outside.path(), &dir.path().join("linked"));
+        let file = fs::File::open(dir.path().join("linked/a.jpg")).unwrap();
+        let real = outside.path().canonicalize().unwrap().join("a.jpg");
+        assert_eq!(real_path(&file).as_deref(), real.to_str());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_swapped_for_a_link_to_its_own_name_in_capitals_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, capitals) = (dir.path().join("dcim"), dir.path().join("DCIM"));
+        for at in [&folder, &capitals] {
+            fs::create_dir_all(at).unwrap();
+            fs::write(at.join("a.jpg"), "photo").unwrap();
+        }
+        let inside = Inside::new(dir.path());
+        inside.open(&folder.join("a.jpg")).unwrap();
+
+        fs::remove_dir_all(&folder).unwrap();
+        link_folder(&capitals, &folder);
+
+        // On a drive that tells capitals apart, DCIM is another folder than dcim.
+        assert!(inside.open(&folder.join("a.jpg")).is_err());
+    }
+
     #[test]
     fn a_path_that_climbs_out_of_the_root_is_not_below_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1236,6 +1882,293 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
 
         assert!(!is_fat(Path::new(&windows)));
+    }
+
+    /// The folder of the app's own tests sits on the build machine's own drive: ext4, btrfs,
+    /// XFS or the like, never FAT.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_build_drive_is_not_fat() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(!is_fat(dir.path()));
+        assert!(!is_fat(&dir.path().join("not/made/yet")));
+    }
+
+    /// A small copy of the system's /sys: each drive's folder with what it says about itself,
+    /// and the links /sys/dev/block keeps to them.
+    #[cfg(target_os = "linux")]
+    struct Sys(tempfile::TempDir);
+
+    #[cfg(target_os = "linux")]
+    impl Sys {
+        fn new() -> Sys {
+            Sys(tempfile::tempdir().unwrap())
+        }
+
+        /// A drive at `at` under devices/, saying whether it spins and whether it can be taken out.
+        fn drive(&self, at: &str, spins: bool, removable: bool) -> PathBuf {
+            let dir = self.0.path().join("devices").join(at);
+            fs::create_dir_all(dir.join("queue")).unwrap();
+            fs::write(
+                dir.join("queue/rotational"),
+                if spins { "1\n" } else { "0\n" },
+            )
+            .unwrap();
+            fs::write(dir.join("removable"), if removable { "1\n" } else { "0\n" }).unwrap();
+            dir
+        }
+
+        fn partition(&self, disk: &Path, name: &str) -> PathBuf {
+            let dir = disk.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("partition"), "1\n").unwrap();
+            dir
+        }
+
+        /// A drive made of `under`, as LVM and encrypted drives are.
+        fn made_of(&self, name: &str, under: &[&Path]) -> PathBuf {
+            let dir = self.drive(&format!("virtual/block/{name}"), false, false);
+            fs::create_dir_all(dir.join("slaves")).unwrap();
+            for (n, u) in under.iter().enumerate() {
+                std::os::unix::fs::symlink(u, dir.join("slaves").join(n.to_string())).unwrap();
+            }
+            dir
+        }
+
+        /// The /sys/dev/block entry for `dir`, as the system finds a drive by its number.
+        fn number(&self, dir: &Path) -> PathBuf {
+            let numbers = self.0.path().join("dev/block");
+            fs::create_dir_all(&numbers).unwrap();
+            let link = numbers.join(dir.file_name().unwrap());
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+            link
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const NVME: &str = "pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_internal_ssd_is_found_through_its_partition() {
+        let sys = Sys::new();
+        let disk = sys.drive(NVME, false, false);
+        let part = sys.partition(&disk, "nvme0n1p2");
+        assert!(block_is_internal_ssd(&sys.number(&part), 0));
+        assert!(block_is_internal_ssd(&sys.number(&disk), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spinning_removable_usb_and_card_drives_are_one_at_a_time() {
+        let sys = Sys::new();
+        let spins = sys.drive("pci0000:00/0000:00:17.0/ata1/host0/block/sda", true, false);
+        let removable = sys.drive("pci0000:00/0000:00:17.0/ata2/host1/block/sdb", false, true);
+        let usb = sys.drive(
+            "pci0000:00/0000:00:14.0/usb2/2-1/host2/block/sdc",
+            false,
+            false,
+        );
+        let card = sys.drive(
+            "pci0000:00/0000:00:1a.0/mmc_host/mmc0/block/mmcblk0",
+            false,
+            false,
+        );
+        let memory = sys.drive("virtual/block/zram0", false, false);
+        for drive in [spins, removable, usb, card, memory] {
+            assert!(!block_is_internal_ssd(&sys.number(&drive), 0), "{drive:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drive_made_of_others_is_as_quick_as_the_slowest() {
+        let sys = Sys::new();
+        let ssd = sys.drive(NVME, false, false);
+        let part = sys.partition(&ssd, "nvme0n1p3");
+        let spins = sys.drive("pci0000:00/0000:00:17.0/ata1/host0/block/sda", true, false);
+        let encrypted = sys.made_of("dm-0", &[&part]);
+        assert!(block_is_internal_ssd(&sys.number(&encrypted), 0));
+        // LVM on top of the encrypted drive.
+        let lvm = sys.made_of("dm-1", &[&encrypted]);
+        assert!(block_is_internal_ssd(&sys.number(&lvm), 0));
+        let mixed = sys.made_of("dm-2", &[&part, &spins]);
+        assert!(!block_is_internal_ssd(&sys.number(&mixed), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drive_the_system_does_not_describe_does_not_say() {
+        let sys = Sys::new();
+        assert!(!block_is_internal_ssd(
+            &sys.0.path().join("dev/block/0:42"),
+            0
+        ));
+        let silent = sys.0.path().join("devices").join(NVME);
+        fs::create_dir_all(&silent).unwrap();
+        assert!(!block_is_internal_ssd(&sys.number(&silent), 0));
+        // A missing folder, as for a network share, is not an internal SSD either.
+        assert!(!internal_ssd(Path::new("/proc/self")));
+    }
+
+    /// The numbers Linux gives FAT, exFAT and FUSE drives count as FAT; those of ext4, btrfs,
+    /// XFS, tmpfs and the NTFS driver in the kernel (ntfs3) do not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drive_kinds_that_count_as_fat() {
+        for fat in [0x4d44, 0x2011_bab0, 0x6573_5546] {
+            assert!(fat_kind(fat), "{fat:#x}");
+        }
+        for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
+            assert!(!fat_kind(exact), "{exact:#x}");
+        }
+    }
+
+    /// A small /proc/self/mountinfo: the system drive, a USB stick run by a FUSE helper that
+    /// does not say its kind (in a folder with a space), a network folder, and a stick whose
+    /// helper names itself.
+    #[cfg(target_os = "linux")]
+    const MOUNTS: &str = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+45 22 8:17 / /media/ann/My\\040Stick rw,nosuid,nodev shared:30 - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,allow_other,blksize=4096
+46 22 0:52 / /home/ann/remote rw shared:31 - fuse.sshfs ann@host:/ rw,user_id=1000
+47 22 8:33 / /media/ann/Other rw shared:32 - fuseblk.ntfs-3g /dev/sdc1 rw
+48 22 7:0 / /mnt/drive rw shared:33 - fuseblk /dev/loop0 rw
+";
+
+    /// A first sector with `word` at byte `at`.
+    #[cfg(target_os = "linux")]
+    fn sector(at: usize, word: &[u8]) -> Vec<u8> {
+        let mut sector = vec![0u8; 512];
+        sector[at..at + word.len()].copy_from_slice(word);
+        sector
+    }
+
+    /// A FUSE drive counts as the kind it runs: from its own type, from what the device
+    /// manager found on its disk, or from the disk's first sector, or that of the file a loop
+    /// drive is made from. A FUSE drive of a kind not found stays unknown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fuse_drive_counts_as_the_kind_it_runs() {
+        let stick = Path::new("/media/ann/My Stick/Backups");
+        let kind = |number, at: &Path, files: &[(&str, Vec<u8>)]| {
+            let files: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, b)| (p.to_string(), b.clone()))
+                .collect();
+            kind_of_fuse_mount(MOUNTS, number, at, &move |path: &Path, most: u64| {
+                files
+                    .iter()
+                    .find(|(p, _)| Path::new(p) == path)
+                    .map(|(_, b)| b.iter().take(most as usize).copied().collect())
+            })
+        };
+        let udev =
+            |fs: &str| format!("S:disk/by-uuid/1\nE:ID_FS_TYPE={fs}\nE:ID_FS_USAGE=filesystem\n");
+        let ntfs = Some(0x7366_746e);
+
+        assert_eq!(
+            kind(
+                (8, 17),
+                stick,
+                &[("/run/udev/data/b8:17", udev("ntfs").into())]
+            ),
+            ntfs
+        );
+        assert_eq!(
+            kind(
+                (8, 17),
+                stick,
+                &[("/run/udev/data/b8:17", udev("exfat").into())]
+            ),
+            Some(0x2011_bab0)
+        );
+        let exfat_disk = ("/dev/sdb1", sector(3, b"EXFAT   "));
+        assert_eq!(kind((8, 17), stick, &[exfat_disk]), Some(0x2011_bab0));
+        let fat32_disk = ("/dev/sdb1", sector(82, b"FAT32   "));
+        assert_eq!(kind((8, 17), stick, &[fat32_disk]), Some(0x4d44));
+        // Named by its helper: nothing else is read.
+        assert_eq!(kind((8, 33), Path::new("/media/ann/Other"), &[]), ntfs);
+        // A drive made from a file, as the CI drives are.
+        let image = [
+            (
+                "/sys/dev/block/7:0/loop/backing_file",
+                b"/tmp/drive.img\n".to_vec(),
+            ),
+            ("/tmp/drive.img", sector(3, b"NTFS    ")),
+        ];
+        assert_eq!(kind((7, 0), Path::new("/mnt/drive/tmp"), &image), ntfs);
+        // Not found: a disk that cannot be read, a network folder, a drive not listed.
+        assert_eq!(kind((8, 17), stick, &[]), None);
+        assert_eq!(kind((8, 17), stick, &[("/dev/sdb1", vec![0; 512])]), None);
+        assert_eq!(kind((0, 52), Path::new("/home/ann/remote/x"), &[]), None);
+        assert_eq!(kind((9, 9), stick, &[]), None);
+    }
+
+    /// The drive holding a path is the one mounted on the longest folder above it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mount_holding_a_path_is_the_nearest_above_it() {
+        let bind = "50 22 8:17 /Backups /home/ann/Backups rw - fuseblk /dev/sdb1 rw\n51 22 8:17 / /media/x rw - fuseblk.exfat /dev/sdb1 rw\n";
+        let at = |p: &str| mount_of(bind, "8:17", Path::new(p)).map(|(t, _)| t);
+
+        assert_eq!(at("/home/ann/Backups/Pixel"), Some("fuseblk".into()));
+        assert_eq!(at("/media/x/Backups"), Some("fuseblk.exfat".into()));
+        let (_, source) = mount_of(MOUNTS, "8:17", Path::new("/media/ann/My Stick")).unwrap();
+        assert_eq!(source, "/dev/sdb1");
+        assert_eq!(unescaped(r"/media/a\040b\134c\x"), r"/media/a b\c\x");
+    }
+
+    /// FAT, exFAT and FUSE drives ignore letter case in names on Linux; ext4, btrfs, XFS,
+    /// tmpfs and NTFS by either driver do not. The drive each CI drive job runs on is checked by
+    /// the scenario test `disk::the_drive_under_the_temporary_folder_is_told_apart`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drives_that_ignore_case() {
+        for blind in [0x4d44, 0x2011_bab0, 0x6573_5546] {
+            assert!(case_blind_kind(blind), "{blind:#x}");
+        }
+        for exact in [
+            0xef53,
+            0x9123_683e,
+            0x5846_5342,
+            0x0102_1994,
+            0x7366_746e,
+            0x5346_544e,
+        ] {
+            assert!(!case_blind_kind(exact), "{exact:#x}");
+        }
+    }
+
+    /// Only the number of the vfat and msdos drivers is FAT32: exFAT, FUSE, NTFS, ext4, btrfs,
+    /// XFS and tmpfs can hold a file of 4 GB or more, or do not say.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_fat_drivers_number_is_fat32_on_linux() {
+        assert!(fat32_kind(0x4d44));
+        for big in [
+            0x2011_bab0,
+            0x6573_5546,
+            0x7366_746e,
+            0xef53,
+            0x9123_683e,
+            0x5846_5342,
+            0x0102_1994,
+        ] {
+            assert!(!fat32_kind(big), "{big:#x}");
+        }
+    }
+
+    /// FAT32 and older FAT cannot hold a file of 4 GB or more; exFAT, NTFS, an empty name or
+    /// one that does not say is not such a drive.
+    #[test]
+    fn only_a_fat_or_fat32_name_cannot_hold_4_gb_files() {
+        for name in ["FAT32", "FAT", "FAT16", "FAT12"] {
+            assert!(fat_limited(name), "{name}");
+        }
+        for name in ["exFAT", "EXFAT", "NTFS", "", "ReFS", "UNKNOWN"] {
+            assert!(!fat_limited(name), "{name}");
+        }
     }
 
     /// The drive of a path that does not exist, or that no drive letter names, gets one flush
@@ -1273,7 +2206,7 @@ mod tests {
         assert_eq!(size, 7);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn reads_free_space() {
         let dir = tempfile::tempdir().unwrap();
