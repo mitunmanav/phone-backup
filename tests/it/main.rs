@@ -11,6 +11,7 @@
 )]
 
 mod backup;
+mod cloud;
 mod common;
 mod disk;
 mod export;

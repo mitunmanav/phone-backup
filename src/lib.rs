@@ -4,6 +4,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod backup;
+pub mod cloud;
 pub mod disk;
 pub mod export;
 pub mod job;

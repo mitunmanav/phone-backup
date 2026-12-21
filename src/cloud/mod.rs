@@ -1,0 +1,7 @@
+//! Cloud copies: sending backups to the user's own Google Drive, OneDrive or Dropbox, and
+//! getting them back. Nothing of ours sits in between: the app talks only to the company the
+//! user signed in to, and only while a send, download, check or clean-up runs.
+
+mod kind;
+
+pub use kind::Kind;

@@ -49,6 +49,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
 | Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
+| Cloud copies: sending a backup to the user's own Google Drive, OneDrive or Dropbox, getting it back | `src/cloud/` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
