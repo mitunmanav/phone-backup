@@ -6,6 +6,7 @@ mod error;
 mod hash;
 mod http;
 mod kind;
+mod manifest;
 mod remote;
 mod secret;
 mod signin;
@@ -14,5 +15,6 @@ mod test_server;
 
 pub use error::CloudError;
 pub use kind::Kind;
+pub use manifest::{MANIFEST, Manifest, Record};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
