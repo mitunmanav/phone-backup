@@ -792,7 +792,9 @@ impl App {
         thread::spawn(move || {
             jobs::caught(|| {
                 remove_old_open_copies(&env::temp_dir(), std::process::id());
-                restore::remove_old_push_copies(&env::temp_dir(), now);
+                for home in restore::push_copy_folders() {
+                    restore::remove_old_push_copies(&home, now);
+                }
                 library::remove_stale_unpacks(&dest)
             })
         });

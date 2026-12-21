@@ -1723,9 +1723,10 @@ fn write_kind(
 }
 
 /// Paths near Windows' 260-character limit, which adb.exe cannot write to. Windows counts
-/// UTF-16 units, so a character outside Latin counts once, not as its UTF-8 bytes.
+/// UTF-16 units, so a character outside Latin counts once, not as its UTF-8 bytes. adb on Linux
+/// has no such limit: there no path is too long.
 pub fn too_long(path: &Path) -> bool {
-    path.to_string_lossy().encode_utf16().count() > 240
+    !cfg!(target_os = "linux") && path.to_string_lossy().encode_utf16().count() > 240
 }
 
 #[cfg(test)]
@@ -2455,12 +2456,19 @@ mod tests {
         assert_eq!(pieces.len(), 1);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn counts_path_length_as_windows_does() {
         let cjk = "日".repeat(100);
         // 300 UTF-8 bytes, but 100 UTF-16 units.
         assert!(!too_long(Path::new(&cjk)));
         assert!(too_long(Path::new(&"a".repeat(241))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_path_is_too_long_for_adb_on_linux() {
+        assert!(!too_long(Path::new(&"a".repeat(1000))));
     }
 
     #[test]

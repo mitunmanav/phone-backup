@@ -3,6 +3,10 @@
 //! way; restored files only when the direct way (`Device::send`, which sends them as they are
 //! read) is missing or fails. Each is deleted when dropped; folders left by a crash or a killed
 //! app are deleted by a later restore once that app is gone, or once they are a day old.
+//!
+//! They are made in the system's temp folder, except on Linux, where that folder is often kept
+//! in memory and only half as big as it (Fedora, Debian 13): a big video or app would not fit.
+//! There they go in a folder of the user's own in their cache folder, on the disk.
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
@@ -34,9 +38,48 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    /// A new, empty folder in the system's temp folder. Old ones left behind are removed first.
+    /// A new, empty folder in the system's temp folder, or on Linux in the user's cache folder
+    /// (see the module notes; the temp folder when that cannot be used). Old ones left behind
+    /// are removed first.
     pub(super) fn new() -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(cache) = cache_home(|key| std::env::var_os(key))
+            && let Ok(made) = Self::new_private(&cache)
+        {
+            return Ok(made);
+        }
         Self::new_in(&std::env::temp_dir())
+    }
+
+    /// [`Scratch::new_in`] the folder `base`, made for the user alone when it is not there.
+    /// Err when `base` is a link, not a folder, or another user's.
+    #[cfg(target_os = "linux")]
+    fn new_private(base: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if let Some(parent) = base.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(base) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            made => made?,
+        }
+        let there = fs::symlink_metadata(base)?;
+        if !there.is_dir() {
+            return Err(std::io::Error::other(
+                "the folder for plain copies is not a folder",
+            ));
+        }
+        let made = Self::new_in(base)?;
+        // A new folder of a random name, made here: it is this user's.
+        if fs::metadata(&made.dir)?.uid() != there.uid() {
+            return Err(std::io::Error::other(
+                "the folder for plain copies is not this user's",
+            ));
+        }
+        if there.mode() & 0o077 != 0 {
+            fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(made)
     }
 
     /// The folder's name holds this app's process number, so a later sweep knows when its
@@ -79,6 +122,7 @@ impl Scratch {
         }
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
+        room_for(local, into)?;
         // A new file, written whole and opened if sealed: it never takes the original's
         // read-only mark, so it can take its time below.
         let sum = match need_sum {
@@ -110,6 +154,7 @@ impl Scratch {
     ) -> std::io::Result<Option<PathBuf>> {
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
+        room_for(local, into)?;
         let read = copy_read_hashed(local, &copy)?;
         if read.eq_ignore_ascii_case(sum) {
             return Ok(Some(copy));
@@ -123,6 +168,41 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// The folders scratch folders are made in, for [`sweep`]: the system's temp folder, and on
+/// Linux the user's cache folder as well.
+pub fn homes() -> Vec<PathBuf> {
+    let mut homes = vec![std::env::temp_dir()];
+    #[cfg(target_os = "linux")]
+    homes.extend(cache_home(|key| std::env::var_os(key)));
+    homes
+}
+
+/// `$XDG_CACHE_HOME/Phone Backup`, or `~/.cache/Phone Backup` when that is not set, as the XDG
+/// base directory rules say. A relative setting depends on where the app was started from, so it
+/// is not used.
+#[cfg(target_os = "linux")]
+fn cache_home(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    let cache = set("XDG_CACHE_HOME").or_else(|| set("HOME").map(|h| h.join(".cache")))?;
+    Some(cache.join("Phone Backup"))
+}
+
+/// Err, before anything is copied, when the drive of `into` has no room for a plain copy of
+/// `local` and the room it must keep free ([`crate::disk::SPARE`]). Only on Linux, where the
+/// copies go to the user's own drive; elsewhere the copy itself fails when the drive fills.
+fn room_for(local: &Path, into: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if !crate::disk::fits(fs::metadata(local)?.len(), crate::disk::free_on(into)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "this computer's drive has no room for a plain copy",
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (local, into);
+    Ok(())
 }
 
 /// Makes the folder `dir`, which must not be there yet: one already there may be another
@@ -248,6 +328,8 @@ mod tests {
         assert_eq!((at, sum), (file, None));
     }
 
+    /// Windows only: on Linux a long path needs no copy.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_copy_comes_with_the_sum_of_its_bytes_only_when_it_is_needed() {
         let temp = tempfile::tempdir().unwrap();
@@ -267,6 +349,101 @@ mod tests {
             with.as_deref(),
             Some("2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881")
         );
+    }
+
+    /// The copies go where the XDG rules put a user's cache; a relative setting is not used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_plain_copies_in_the_users_cache_folder() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let both = env(&[("XDG_CACHE_HOME", "/home/ann/cache"), ("HOME", "/home/ann")]);
+        let home = env(&[("HOME", "/home/ann")]);
+        let relative = env(&[("XDG_CACHE_HOME", "cache"), ("HOME", "/home/ann")]);
+
+        let at = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(cache_home(both), at("/home/ann/cache/Phone Backup"));
+        assert_eq!(cache_home(home), at("/home/ann/.cache/Phone Backup"));
+        assert_eq!(cache_home(relative), at("/home/ann/.cache/Phone Backup"));
+        assert_eq!(cache_home(env(&[("HOME", "ann")])), None);
+        assert!(homes().contains(&std::env::temp_dir()));
+    }
+
+    /// The cache folder is made for the user alone, and one made open to others is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cache_folder_for_plain_copies_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let base = temp.path().join("cache/Phone Backup");
+
+        let made = Scratch::new_private(&base).unwrap();
+        assert_eq!((mode(&base), mode(&made.dir)), (0o700, 0o700));
+        assert_eq!(made.dir.parent(), Some(base.as_path()));
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        drop(Scratch::new_private(&base).unwrap());
+        assert_eq!(mode(&base), 0o700);
+    }
+
+    /// A link where the cache folder should be may lead anywhere: it is not used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_place_of_the_cache_folder_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let base = temp.path().join("Phone Backup");
+        std::os::unix::fs::symlink(&elsewhere, &base).unwrap();
+
+        assert!(Scratch::new_private(&base).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// A copy the drive has no room for is refused before a byte is written, so the drive is
+    /// never filled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plain_copy_the_drive_has_no_room_for_is_not_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let sealed = temp.path().join("film.mp4.pbenc");
+        // A sparse file: as big as the drive is free, and more, but taking no room itself.
+        let free = crate::disk::free_on(temp.path()).unwrap();
+        fs::File::create(&sealed)
+            .unwrap()
+            .set_len(free + 1)
+            .unwrap();
+        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let into = scratch.batch().unwrap();
+
+        let pushed = Scratch::pushable(&sealed, "film.mp4", 0, Some(&into), false).unwrap_err();
+        let opened = Scratch::opened_if_whole(&sealed, "film.mp4", Some(&into), "00").unwrap_err();
+
+        assert_eq!(pushed.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(opened.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(fs::read_dir(&into).unwrap().count(), 0);
+    }
+
+    /// A path of any length is sent as it is on Linux, whose adb has no 260-letter limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_path_is_pushed_as_it_is_on_linux() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("d".repeat(240));
+        fs::create_dir(&deep).unwrap();
+        let file = deep.join("a.jpg");
+        fs::write(&file, "x").unwrap();
+
+        assert!(!needs_copy(&file));
+        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true).unwrap();
+        assert_eq!((at, sum), (file, None));
     }
 
     /// Windows only: its old 260-letter limit on a path has no match on Linux.
