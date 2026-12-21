@@ -4,7 +4,10 @@
 //! each file is encrypted with WinZip AES-256, which 7-Zip reads. Photos, videos and other
 //! files that are already compressed are stored as they are; text is compressed.
 
-use crate::backup::{CHECKSUMS, load_sums, rel, write_sums};
+use crate::backup::{
+    CARD_NAMES, CHECKSUMS, RENAMED, load_names_counted, load_renamed, load_sums, rel, save_names,
+    write_sums,
+};
 use crate::disk::{
     self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
     safe_name, walk,
@@ -18,7 +21,7 @@ use crate::password::{
 };
 use crate::store::{StoredFile, is_scratch_folder, one_form_each, plain_path, plain_size};
 use crate::words::{changed_since_backup, count, files, size, were};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -492,13 +495,22 @@ pub fn open_archive(
     // crash or a failed seal never leaves half a backup, nor one without its password.
     let staging = reserve_unpack_folder(dest)
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
-    let made = unpack(&mut a, &survey, &staging, pw, say, stop)
+    let shorter = shorter_names(&survey.names);
+    let mut shortened = 0;
+    let made = unpack(&mut a, &survey, &shorter, &staging, pw, say, stop)
         .and_then(|(n, fresh, mark)| {
             let contents = fresh
                 .iter()
                 .map(|(at, sum)| (rel(&staging, at), sum.clone()))
                 .collect();
-            Ok((n, list_unpacked(&staging, fresh)?, mark, contents))
+            // Only files: a folder entry is not unpacked by itself.
+            let moved: Vec<(&BackupRel, &BackupRel)> = shorter
+                .iter()
+                .filter(|(_, to)| fresh.contains_key(&staging.at(to)))
+                .filter_map(|(&i, to)| Some((survey.names.get(i)?, to)))
+                .collect();
+            shortened = moved.len();
+            Ok((n, list_unpacked(&staging, fresh, &moved)?, mark, contents))
         })
         .and_then(|(n, (mismatched, missing), mark, contents)| {
             let sealed = seal_again(
@@ -529,6 +541,17 @@ pub fn open_archive(
         }
     };
     let mut said = format!("Unpacked {} into {}.", files(n), folder.display());
+    if shortened > 0 {
+        let (it, was) = if shortened == 1 {
+            ("it", "was")
+        } else {
+            ("they", "were")
+        };
+        said += &format!(
+            " {} had names too long for this drive, so {it} {was} given shorter ones. A restore still puts phone files back under their own names.",
+            files(shortened)
+        );
+    }
     if mismatched > 0 {
         said += &format!(
             " {} did not match the archive's checksums; Verify will list them.",
@@ -781,6 +804,85 @@ fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBu
     ))
 }
 
+/// The most bytes one part of an unpacked name may have. Drives Linux keeps its files on take
+/// names of at most 255 bytes, and a sealed copy adds `.pbenc`. A zip made on Windows may hold
+/// longer ones: Windows counts a letter of Hindi or Chinese as one, where Linux counts three.
+/// Windows names are left as they are.
+const PART_MOST: usize = if cfg!(target_os = "linux") {
+    255 - 1 - crypt::EXT.len()
+} else {
+    usize::MAX
+};
+
+/// The entries of `names`, by their place there, whose name has a part too long for this
+/// drive, each with the shorter name it is unpacked under: each long part cut as a backup made
+/// here cuts it, and a file whose shorter name another entry has gets " (2)" and so on.
+fn shorter_names(names: &[BackupRel]) -> BTreeMap<usize, BackupRel> {
+    let long = |part: &str| part.len() > PART_MOST;
+    let mut out = BTreeMap::new();
+    if !names.iter().any(|n| n.split('/').any(long)) {
+        return out;
+    }
+    let mut taken: HashSet<String> = names.iter().map(|n| disk::fold_case(n)).collect();
+    for (i, name) in names.iter().enumerate() {
+        if !name.split('/').any(long) {
+            continue;
+        }
+        let parts: Vec<String> = name
+            .split('/')
+            .map(|p| if long(p) { safe_name(p) } else { p.to_string() })
+            .collect();
+        let (last, dirs) = parts
+            .split_last()
+            .map_or(("", &[][..]), |(l, d)| (l.as_str(), d));
+        let short = (1..1000)
+            .filter_map(|n| {
+                let last = match (n, last.rsplit_once('.')) {
+                    (1, _) => last.to_string(),
+                    (_, Some((stem, ext))) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+                    _ => format!("{last} ({n})"),
+                };
+                BackupRel::new(&[dirs, &[last]].concat().join("/"))
+            })
+            .find(|r| taken.insert(disk::fold_case(r)));
+        if let Some(short) = short {
+            out.insert(i, short);
+        }
+    }
+    out
+}
+
+/// Keeps the phone names of the files unpacked under shorter names, `moved` from their name in
+/// the archive to the one they have: in `renamed.txt` for a phone file, in the list of an SD
+/// card saved over File transfer for one of those, so a restore puts each back as it was.
+fn keep_names(folder: &Path, moved: &[(&BackupRel, &BackupRel)]) -> Result<(), String> {
+    let cannot = |e: io::Error| format!("Cannot save the list of renamed files: {e}");
+    let mut renamed = load_renamed(folder).map_err(cannot)?;
+    let mut cards = load_names_counted(folder, CARD_NAMES).map_err(cannot)?.0;
+    let plain =
+        |r: &BackupRel| BackupRel::new(&plain_path(Path::new(r.as_str())).to_string_lossy());
+    for (was, now) in moved {
+        let (Some(was), Some(now)) = (plain(was), plain(now)) else {
+            continue;
+        };
+        let (top, inner) = was.split_once('/').unwrap_or_default();
+        let phone = match top {
+            "files" => Some(format!("/sdcard/{inner}")),
+            _ => top
+                .strip_prefix("sdcard_")
+                .map(|card| format!("/storage/{card}/{inner}")),
+        };
+        if let Some(phone) = renamed.remove(&was).or(phone) {
+            renamed.insert(now, phone);
+        } else if top.starts_with("storage_") {
+            let real = cards.remove(&was).unwrap_or_else(|| was.to_string());
+            cards.insert(now, real);
+        }
+    }
+    save_names(folder, RENAMED, &renamed).map_err(cannot)?;
+    save_names(folder, CARD_NAMES, &cards).map_err(cannot)
+}
+
 /// What [`unpack`] gives: files unpacked, the SHA-256 of each, and the archive's mark.
 type Unpacked = (usize, HashMap<PathBuf, String>, Option<serde_json::Value>);
 
@@ -789,6 +891,7 @@ type Unpacked = (usize, HashMap<PathBuf, String>, Option<serde_json::Value>);
 fn unpack<R: Read + io::Seek>(
     a: &mut zip::ZipArchive<R>,
     survey: &Survey,
+    shorter: &BTreeMap<usize, BackupRel>,
     folder: &Path,
     pw: &[u8],
     say: &dyn Fn(String),
@@ -849,7 +952,7 @@ fn unpack<R: Read + io::Seek>(
             count(i + 1),
             count(survey.names.len())
         ));
-        let to = folder.at(name);
+        let to = folder.at(shorter.get(&i).unwrap_or(name));
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         }
@@ -906,13 +1009,19 @@ fn unpack<R: Read + io::Seek>(
 fn list_unpacked(
     folder: &Path,
     mut fresh: HashMap<PathBuf, String>,
+    moved: &[(&BackupRel, &BackupRel)],
 ) -> Result<(usize, usize), String> {
     let listed = load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
+    // A file unpacked under a shorter name is listed under that name.
+    let now: HashMap<&BackupRel, &BackupRel> = moved.iter().copied().collect();
     let kept: BTreeMap<BackupRel, String> = listed
         .iter()
         .filter(|(path, _)| path.contains('/') && !path.starts_with("history/"))
-        .map(|(p, s)| (p.clone(), s.clone()))
+        .map(|(p, s)| ((*now.get(p).unwrap_or(&p)).clone(), s.clone()))
         .collect();
+    if !moved.is_empty() {
+        keep_names(folder, moved)?;
+    }
     if kept != listed {
         write_sums(folder, &kept).map_err(|e| format!("Cannot save the checksums: {e}"))?;
     }
@@ -963,7 +1072,15 @@ pub fn fuzz_zip(data: &[u8]) {
     let Ok(folder) = reserve_unpack_folder(&std::env::temp_dir()) else {
         return;
     };
-    let made = unpack(&mut a, &found, &folder, b"password", &|_| {}, &|| false);
+    let made = unpack(
+        &mut a,
+        &found,
+        &BTreeMap::new(),
+        &folder,
+        b"password",
+        &|_| {},
+        &|| false,
+    );
     if let Ok((n, fresh, _)) = made {
         let places: std::collections::HashSet<String> = fresh
             .keys()
@@ -978,7 +1095,7 @@ pub fn fuzz_zip(data: &[u8]) {
             });
             assert!(inside, "{} is outside its folder", at.display());
         }
-        let _ = list_unpacked(&folder, fresh);
+        let _ = list_unpacked(&folder, fresh, &[]);
     }
     let _ = fs::remove_dir_all(&folder);
 }
@@ -1456,6 +1573,62 @@ mod tests {
         }
         assert!(entry_rel("sdcard_1234-AB/DCIM/IMG_1.jpg").is_some());
         assert!(entry_rel("history/2026-12-08_101010/files/a.txt.pbenc").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_too_long_for_a_linux_drive_is_unpacked_shorter_and_restores_as_it_was() {
+        use sha2::Digest;
+        let out = tempfile::tempdir().unwrap();
+        // 304 bytes on Linux, 100 letters on Windows, which keeps names of up to 255.
+        let long = format!("{}.jpg", "名".repeat(100));
+        let zip = out.path().join("Pixel.zip");
+        let mut w = zip::ZipWriter::new(fs::File::create(&zip).unwrap());
+        let sums = format!(
+            "{}  files/DCIM/{long}\n{}  files/a.jpg\n",
+            hex(&sha2::Sha256::digest(b"long")),
+            hex(&sha2::Sha256::digest(b"a")),
+        );
+        for (name, body) in [
+            (format!("files/DCIM/{long}"), "long"),
+            ("files/a.jpg".to_string(), "a"),
+            (CHECKSUMS.to_string(), sums.as_str()),
+        ] {
+            w.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+
+        let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap();
+
+        assert!(
+            opened
+                .said
+                .contains("1 file had names too long for this drive"),
+            "{}",
+            opened.said
+        );
+        let short: Vec<PathBuf> = fs::read_dir(opened.folder.join("files/DCIM"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(short.len(), 1);
+        assert!(
+            short[0].file_name().unwrap().len() <= PART_MOST,
+            "{short:?}"
+        );
+        assert_eq!(fs::read_to_string(&short[0]).unwrap(), "long");
+        assert!(verify(&opened.folder, &|_| {}).is_ok());
+        let (jobs, _) = crate::restore::saved_files(&opened.folder, None).unwrap();
+        let phone: Vec<&str> = jobs.iter().map(|j| j.remote.as_str()).collect();
+        assert_eq!(
+            phone,
+            [
+                "/sdcard/DCIM/".to_string() + &long,
+                "/sdcard/a.jpg".to_string()
+            ]
+        );
     }
 
     #[test]
