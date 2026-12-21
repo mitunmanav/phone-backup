@@ -225,7 +225,14 @@ impl Web {
         let request = request
             .body(call.body.as_slice())
             .map_err(|e| WebError::Other(e.to_string()))?;
-        let response = self.agent.run(request).map_err(failed)?;
+        let started = std::time::Instant::now();
+        let response = self.agent.run(request);
+        log_call(
+            call,
+            response.as_ref().map(|r| r.status().as_u16()),
+            started,
+        );
+        let response = response.map_err(failed)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -246,6 +253,55 @@ impl Web {
             response.into_body(),
         ))
     }
+}
+
+/// With PB_LOG set, adds each cloud request to `phone-backup-cloud.log` in the temp folder: its
+/// status, time and method, and its address as [`for_log`] shows it. Never a header or a body,
+/// so no sign-in key, upload link or file contents reaches the log.
+fn log_call(call: &Call, status: Result<u16, &ureq::Error>, started: std::time::Instant) {
+    if std::env::var_os("PB_LOG").is_none() {
+        return;
+    }
+    if let Ok(mut log) =
+        crate::disk::open_own_log(&std::env::temp_dir().join("phone-backup-cloud.log"))
+    {
+        let _ = writeln!(log, "{}", log_line(call, status, started.elapsed()));
+    }
+}
+
+/// One line of the cloud log.
+fn log_line(call: &Call, status: Result<u16, &ureq::Error>, took: Duration) -> String {
+    let status = match status {
+        Ok(code) => code.to_string(),
+        Err(e) => format!("failed ({})", failed_kind(e)),
+    };
+    format!(
+        "{status} {} ms {} {}",
+        took.as_millis(),
+        call.method,
+        for_log(&call.url)
+    )
+}
+
+/// What kind of failure `e` was, in a word, without the address or anything else it holds.
+fn failed_kind(e: &ureq::Error) -> &'static str {
+    match of_ureq(e) {
+        WebError::Offline => "offline",
+        WebError::TimedOut => "timed out",
+        _ => "error",
+    }
+}
+
+/// An address as the log shows it: the company's host and the parts of the path that name an
+/// API, with the query left out and every long part (an upload link's key, a file's id) as `…`.
+/// An upload session's address is a key in itself: whoever has it can write to the file.
+pub(crate) fn for_log(url: &str) -> String {
+    let no_query = url.split(['?', '#']).next().unwrap_or("");
+    let (scheme, rest) = no_query.split_once("://").unwrap_or(("", no_query));
+    let mut parts = rest.split('/');
+    let host = parts.next().unwrap_or("");
+    let path: Vec<&str> = parts.map(|p| if p.len() > 20 { "…" } else { p }).collect();
+    format!("{scheme}://{host}/{}", path.join("/"))
 }
 
 /// The pause between two tries of a request. The app waits for real, a little at a time so Stop
@@ -396,10 +452,14 @@ fn copy(from: &mut dyn Read, to: &mut dyn Write) -> Result<(), WebError> {
 
 /// A ureq error as one of ours.
 fn failed(e: ureq::Error) -> WebError {
+    of_ureq(&e)
+}
+
+fn of_ureq(e: &ureq::Error) -> WebError {
     match e {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => WebError::Offline,
         ureq::Error::Timeout(_) => WebError::TimedOut,
-        ureq::Error::Io(e) => of_io(&e),
+        ureq::Error::Io(e) => of_io(e),
         e => WebError::Other(e.to_string()),
     }
 }
@@ -667,6 +727,35 @@ mod tests {
         );
         assert_eq!(http_date("soon"), None);
         assert_eq!(http_date("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+    }
+
+    #[test]
+    fn the_log_shows_no_key_upload_link_or_file_id() {
+        let upload = Call::put(
+            "https://my.microsoftpersonalcontent.com/personal/abcdef0123456789/_api/v2.0/drive/items/01ABCDEFGHIJKLMNOPQRSTUVWXYZ/uploadSession?guid='0f7a'&tempauth=eyJ0eXAiOiJKV1Qi",
+        )
+        .bearer("ya29.secret-access-key")
+        .bytes("application/octet-stream", b"photo bytes".to_vec());
+        let drive = Call::put(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=ADPycdvsecret",
+        );
+
+        let lines = [
+            log_line(&upload, Ok(202), Duration::from_millis(12)),
+            log_line(&drive, Ok(308), Duration::from_millis(5)),
+        ];
+
+        assert_eq!(
+            lines[0],
+            "202 12 ms PUT https://my.microsoftpersonalcontent.com/personal/abcdef0123456789/_api/v2.0/drive/items/…/uploadSession"
+        );
+        assert_eq!(
+            lines[1],
+            "308 5 ms PUT https://www.googleapis.com/upload/drive/v3/files"
+        );
+        for secret in ["ya29", "tempauth", "eyJ0", "ADPycdv", "photo", "01ABCDEFGH"] {
+            assert!(lines.iter().all(|l| !l.contains(secret)), "{secret}");
+        }
     }
 
     #[test]
