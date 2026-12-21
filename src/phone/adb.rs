@@ -14,18 +14,27 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// adb (adb.exe on Windows) in this app's tools folders (see `disk::tool_dirs`), then on PATH,
 /// then in the Android SDK folders (see [`sdk_dirs`]). Most people never install the SDK, so the
-/// adb this app downloads is the normal case. On Windows only an adb signed by Google counts:
-/// this app's folder or PATH may hold any program of that name.
+/// adb this app downloads is the normal case. On Windows only an adb folder signed by Google
+/// counts, adb.exe and the DLLs it starts with: this app's folder or PATH may hold any program of
+/// that name.
 pub fn adb_path() -> Option<PathBuf> {
-    // Every adb command asks, so the last answer is kept while that file is still there,
-    // unchanged.
-    static FOUND: Mutex<Option<(PathBuf, SystemTime)>> = Mutex::new(None);
-    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    // Every adb command asks, so the last answer is kept while adb and its DLLs are unchanged.
+    static FOUND: Mutex<Option<(PathBuf, Vec<SystemTime>)>> = Mutex::new(None);
+    cached_adb(&FOUND, find_adb)
+}
+
+/// The last adb found, while adb and, on Windows, the DLLs beside it are all there and
+/// unchanged; another search otherwise.
+fn cached_adb(
+    cache: &Mutex<Option<(PathBuf, Vec<SystemTime>)>>,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let mut found = cache.lock().unwrap_or_else(|e| e.into_inner());
     if found
         .as_ref()
-        .is_none_or(|(p, time)| file_time(p) != Some(*time))
+        .is_none_or(|(p, times)| adb_file_times(p).as_ref() != Some(times))
     {
-        *found = find_adb().and_then(|p| Some((file_time(&p)?, p)).map(|(t, p)| (p, t)));
+        *found = find().and_then(|p| Some((adb_file_times(&p)?, p)).map(|(t, p)| (p, t)));
     }
     found.as_ref().map(|(p, _)| p.clone())
 }
@@ -38,8 +47,29 @@ fn file_time(path: &Path) -> Option<SystemTime> {
         .and_then(|m| m.modified().ok())
 }
 
-/// `trusted` for each adb file once while it is unchanged: checking a signature takes a moment,
-/// and with no good adb found the search runs on every adb command.
+/// The files an adb folder must hold: adb itself and, on Windows, the DLLs it loads from its
+/// own folder and will not start without.
+fn adb_files(adb: &Path) -> Vec<PathBuf> {
+    let mut files = vec![adb.to_path_buf()];
+    if cfg!(windows)
+        && let Some(dir) = adb.parent()
+    {
+        files.extend(
+            crate::phone::setup::ADB_DLLS
+                .iter()
+                .map(|dll| dir.join(dll)),
+        );
+    }
+    files
+}
+
+/// The change times of [`adb_files`], in the same order; None when any of them is not a file.
+fn adb_file_times(adb: &Path) -> Option<Vec<SystemTime>> {
+    adb_files(adb).iter().map(|p| file_time(p)).collect()
+}
+
+/// `trusted` for each file of an adb folder once while it is unchanged: checking a signature
+/// takes a moment, and with no good adb found the search runs on every adb command.
 fn trusted_once(path: &Path) -> bool {
     static SEEN: Mutex<BTreeMap<(PathBuf, SystemTime), bool>> = Mutex::new(BTreeMap::new());
     let Some(time) = file_time(path) else {
@@ -160,7 +190,7 @@ fn sdk_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
 }
 
 /// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
-/// the first file there that `trusted` vouches for.
+/// the first folder whose adb and, on Windows, DLLs all exist and `trusted` vouches for.
 fn find_adb_in(
     tools: &[PathBuf],
     on_path: Vec<PathBuf>,
@@ -173,7 +203,7 @@ fn find_adb_in(
         .chain(on_path)
         .chain(sdk)
         .map(|d| d.join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-        .find(|p| p.is_file() && trusted(p))
+        .find(|p| adb_files(p).iter().all(|f| f.is_file() && trusted(f)))
 }
 
 /// The program `adb()` starts. With no adb found it is an empty name, which fails to start
@@ -996,14 +1026,25 @@ mod tests {
         assert!(!stop_server_if(false));
     }
 
+    /// Writes adb in `dir`, and on Windows the DLLs beside it, as a made-up adb folder.
+    fn fake_adb_in(dir: &Path) -> PathBuf {
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let adb = dir.join(name);
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&adb, "MZ").unwrap();
+        if cfg!(windows) {
+            for dll in crate::phone::setup::ADB_DLLS {
+                fs::write(dir.join(dll), "MZ").unwrap();
+            }
+        }
+        adb
+    }
+
     #[test]
     fn adb_is_found_in_the_tools_folder() {
         let app = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
-        let adb_exe = tools.path().join("platform-tools").join(name);
-        fs::create_dir(adb_exe.parent().unwrap()).unwrap();
-        fs::write(&adb_exe, "").unwrap();
+        let adb_exe = fake_adb_in(&tools.path().join("platform-tools"));
 
         let dirs = [app.path().into(), tools.path().into()];
         assert_eq!(find_adb_in(&dirs, vec![], vec![], &|_| true), Some(adb_exe));
@@ -1013,14 +1054,12 @@ mod tests {
     fn an_adb_not_signed_by_google_beside_the_app_is_skipped() {
         let app = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
-        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
-        fs::write(app.path().join(name), "MZ").unwrap();
-        let good = tools.path().join("platform-tools").join(name);
-        fs::create_dir(good.parent().unwrap()).unwrap();
-        fs::write(&good, "MZ").unwrap();
+        fake_adb_in(app.path());
+        let good = fake_adb_in(&tools.path().join("platform-tools"));
 
         let dirs = [app.path().into(), tools.path().into()];
-        let only_good = |p: &Path| p == good;
+        let good_dir = good.parent().unwrap();
+        let only_good = |p: &Path| p.parent() == Some(good_dir);
         assert_eq!(
             find_adb_in(&dirs, vec![], vec![], &only_good),
             Some(good.clone())
@@ -1058,6 +1097,62 @@ mod tests {
         let relative = settings(&[("ANDROID_HOME", "sdk"), ("HOME", "/home/ann")]);
         assert_eq!(sdk_dirs(relative), [tools("/home/ann/Android/Sdk")]);
         assert!(sdk_dirs(settings(&[])).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_adb_beside_a_dll_not_signed_by_google_is_skipped() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        fake_adb_in(app.path());
+        let good = fake_adb_in(&tools.path().join("platform-tools"));
+        let bad_dll = app.path().join("AdbWinApi.dll");
+
+        let only_bad_dll_untrusted = |p: &Path| p != bad_dll;
+        let dirs = [app.path().into(), tools.path().into()];
+        assert_eq!(
+            find_adb_in(&dirs, vec![], vec![], &only_bad_dll_untrusted),
+            Some(good)
+        );
+        assert_eq!(
+            find_adb_in(&dirs[..1], vec![], vec![], &only_bad_dll_untrusted),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_adb_folder_without_a_dll_is_skipped() {
+        let app = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        fake_adb_in(app.path());
+        fs::remove_file(app.path().join("AdbWinApi.dll")).unwrap();
+        let good = fake_adb_in(&tools.path().join("platform-tools"));
+
+        let dirs = [app.path().into(), tools.path().into()];
+        let all = |_: &Path| true;
+        assert_eq!(find_adb_in(&dirs, vec![], vec![], &all), Some(good));
+        assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &all), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dll_missing_after_adb_was_found_makes_it_look_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = fake_adb_in(dir.path());
+        let cache = Mutex::new(None);
+        let looks = std::cell::Cell::new(0);
+        let find = || {
+            looks.set(looks.get() + 1);
+            Some(adb.clone())
+        };
+        assert_eq!(cached_adb(&cache, find), Some(adb.clone()));
+        assert_eq!(cached_adb(&cache, find), Some(adb.clone()));
+        assert_eq!(looks.get(), 1);
+
+        fs::remove_file(dir.path().join("AdbWinApi.dll")).unwrap();
+        assert_eq!(cached_adb(&cache, find), None);
+        assert_eq!(looks.get(), 2);
     }
 
     #[cfg(windows)]

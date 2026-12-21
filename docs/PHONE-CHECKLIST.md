@@ -278,11 +278,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
     (it turns `c2` into `X2`). Back up again with Check file
     contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
-    copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
-    off again and close and reopen the app: the setting stays off.
-    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`; the
-    emulator run leaves it out, as there the plain backup also copied files that did not change,
-    for a reason not yet found.
+    copies that one file, keeps its old copy in history, and copies nothing else. On a phone
+    that cannot make checksums (Android 6), on copies nothing and the result says file contents
+    were not checked, so files were compared by size and date only. Then turn it off again and
+    close and reopen the app: the setting stays off.
+    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`, and the
+    emulator run tests it too.
 68. [manual] Do step 67 again in File transfer mode (USB debugging off). Look for: with Check file
     contents on, the backup takes about as long as reading every file, copies only the changed
     file, and the history gets no copies of unchanged files.
@@ -597,6 +598,11 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      `a_kept_helper_of_this_apps_version_is_not_installed_again` and the other kept-helper tests
      check the choices on a simulated phone; only a real phone shows that the install grants the
      permission again.
+129. [auto: `a_publish_line_moves_whole_copies_only_and_replaces_nothing`] Restore a batch of several
+     files while one copy on the phone is short and one target is already taken by another app's
+     file. Look for: the whole copies move into place, the short copy is not put in place and
+     stays in the temp folder, and the other app's file is left as it was. The test sets this
+     up on the phone directly.
 
 ## Linux
 
@@ -604,57 +610,57 @@ On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fed
 app installed from its `.deb` or `.rpm` and built with its phone helper (`build-helper.sh`).
 `PB_LOG=1` in the terminal the app is started from writes adb's log to `phone-backup-adb.log` in the temporary folder (`/tmp`, unless `TMPDIR` names another).
 
-129. [manual] Install: install the `.deb` (or the `.rpm`). Look for: Phone Backup in the app menu
+130. [manual] Install: install the `.deb` (or the `.rpm`). Look for: Phone Backup in the app menu
      with its icon, and `/usr/lib/udev/rules.d/70-phone-backup.rules` in place.
-130. [manual] adb from Google: on a computer with no adb, start the app, tick Google's terms and
+131. [manual] adb from Google: on a computer with no adb, start the app, tick Google's terms and
      press Get adb. Look for: it downloads, the phone list starts working, and adb sits in
      `~/.local/share/Phone Backup/tools/platform-tools`. `downloads_google_adb_for_linux` checks
      the download itself.
-131. [manual] First phone: plug in a phone with USB debugging on. Look for: the app asks to allow
+132. [manual] First phone: plug in a phone with USB debugging on. Look for: the app asks to allow
      USB debugging on the phone, then lists the phone; nothing needs a terminal.
-132. [manual] No USB access: remove the udev rule
+133. [manual] No USB access: remove the udev rule
      (`sudo rm /usr/lib/udev/rules.d/70-phone-backup.rules`, then
      `sudo udevadm control --reload-rules`), unplug and plug the phone in again. Look for: the app
      says the computer does not let you use the phone yet and how to add the rule, not "Connect
      your phone". Put the rule back.
-133. [manual] Another adb running: start Android Studio (or run its `adb start-server`) before the
+134. [manual] Another adb running: start Android Studio (or run its `adb start-server`) before the
      app, back up, then close the app. Look for: no "server version doesn't match" in the log, the
      backup finishes, and Android Studio still sees the phone after the app closed.
-134. [manual] Home folder: a full backup into the home folder, then the same backup again. Look
+135. [manual] Home folder: a full backup into the home folder, then the same backup again. Look
      for: the second copies only what changed. `ls -ld` on the backup folder shows `drwx------`.
-135. [manual] FAT32 stick: back up to a FAT32 USB stick from a phone holding a video over 4 GB.
+136. [manual] FAT32 stick: back up to a FAT32 USB stick from a phone holding a video over 4 GB.
      Look for: the app says before copying that the stick cannot hold it, and leaves no half file.
-136. [manual] exFAT and NTFS drives: back up to an exFAT drive and to an NTFS drive made on
+137. [manual] exFAT and NTFS drives: back up to an exFAT drive and to an NTFS drive made on
      Windows; take the NTFS drive to the Windows app and open, verify and test-restore the backup
      there. The CI drive jobs run the scenario tests on all four kinds of drive.
-137. [manual] A backup from Windows: open a backup the Windows app made, verify it, test-restore it
+138. [manual] A backup from Windows: open a backup the Windows app made, verify it, test-restore it
      and restore it from Linux. `a_backup_made_on_the_other_system_restores_as_it_was` checks this
      with a fake phone in CI.
-138. [manual] Long names: phone files with long Hindi and Chinese names, backed up with a backup
+139. [manual] Long names: phone files with long Hindi and Chinese names, backed up with a backup
      password on. Look for: every file is copied, sealed and verified.
-139. [manual] File transfer on GNOME: USB debugging off, phone in File transfer mode, Files open on
+140. [manual] File transfer on GNOME: USB debugging off, phone in File transfer mode, Files open on
      it. Look for: the app asks to press Eject next to the phone; after Eject (cable still in) and
      Try again the backup works. `both_modes_back_a_phone_up_into_one_folder`,
      `a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so` and
      `mtp_backup_keeps_photo_dates` run against the phone with `cargo phone` on Linux too.
-140. [manual] File transfer on KDE: the same with Dolphin open on the phone.
-141. [manual] Staying awake: a laptop on battery with a short sleep time, a long backup. Look for:
+141. [manual] File transfer on KDE: the same with Dolphin open on the phone.
+142. [manual] Staying awake: a laptop on battery with a short sleep time, a long backup. Look for:
      the laptop stays awake while the backup runs and sleeps on its own time after.
-142. [manual] Delete a backup. Look for: it goes to the Trash (on a USB drive, that drive's own
+143. [manual] Delete a backup. Look for: it goes to the Trash (on a USB drive, that drive's own
      Trash), the file manager can put it back, and the app finds it again after that.
-143. [manual] Restore to the phone: files, contacts, messages and the calendar.
-144. [manual] Auto backup on plug-in, once the 2.2.0 auto backup is in this build: plug the phone
+144. [manual] Restore to the phone: files, contacts, messages and the calendar.
+145. [manual] Auto backup on plug-in, once the 2.2.0 auto backup is in this build: plug the phone
      in with the app open. Look for: the backup starts by itself.
-145. [manual] Show in folder from the backup result, the Restore page and the file picker. Look for:
+146. [manual] Show in folder from the backup result, the Restore page and the file picker. Look for:
      the file manager opens at the file.
-146. [manual] Recovery key: copy it. Look for: KDE's Klipper and GNOME's clipboard history do not
+147. [manual] Recovery key: copy it. Look for: KDE's Klipper and GNOME's clipboard history do not
      keep it, and a minute later pasting gives nothing. Copy it again, then copy other text
      within the minute: that text is still there after the minute.
      `only_the_copied_key_itself_is_taken_off_the_clipboard` checks the comparison.
-147. [manual] Look: dark mode follows the desktop; the window is sharp and sized right at 100%,
+148. [manual] Look: dark mode follows the desktop; the window is sharp and sized right at 100%,
      150% and 200% scaling, on X11 and on Wayland.
-148. [manual] Unplug the phone halfway through a backup, plug it in and back up again. Look for: the
+149. [manual] Unplug the phone halfway through a backup, plug it in and back up again. Look for: the
      next backup finishes and Verify passes.
-149. [manual] Wi-Fi: pair the phone for wireless debugging and back up over Wi-Fi.
-150. [manual] Uninstall the package. Look for: backups stay where they are; the program, the udev
+150. [manual] Wi-Fi: pair the phone for wireless debugging and back up over Wi-Fi.
+151. [manual] Uninstall the package. Look for: backups stay where they are; the program, the udev
      rule and the menu entry are gone.

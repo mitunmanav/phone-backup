@@ -77,17 +77,14 @@ pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
-/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
-/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
-/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
-/// it. A drive that does not say counts as FAT, so its allowances stay.
+/// The name the drive holding `path` gives its file system (`NTFS`, `FAT32`, `EXFAT`…), in
+/// capitals, or None when it does not say. `path` may not exist yet: the nearest folder that
+/// does answers for it.
 #[cfg(windows)]
-pub fn is_fat(path: &Path) -> bool {
+fn file_system(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
-    let Some(at) = path.ancestors().find(|p| p.exists()) else {
-        return true;
-    };
+    let at = path.ancestors().find(|p| p.exists())?;
     let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
     let mut volume = [0u16; 1024];
     let mut kind = [0u16; 64];
@@ -107,12 +104,82 @@ pub fn is_fat(path: &Path) -> bool {
             ) != 0
     };
     if !ok {
-        return true;
+        return None;
     }
     let end = kind.iter().position(|&c| c == 0).unwrap_or(kind.len());
-    String::from_utf16_lossy(&kind[..end])
-        .to_ascii_uppercase()
-        .contains("FAT")
+    Some(String::from_utf16_lossy(&kind[..end]).to_ascii_uppercase())
+}
+
+#[cfg(not(windows))]
+fn file_system(_: &Path) -> Option<String> {
+    None
+}
+
+/// True when the drive holding `path` is FAT or exFAT: such a drive keeps times in 2-second
+/// steps and in local time, which moves an hour when daylight saving starts or ends, and cannot
+/// keep a time before 1980. `path` may not exist yet: the nearest folder that does answers for
+/// it. A drive that does not say counts as FAT, so its allowances stay.
+#[cfg(windows)]
+pub fn is_fat(path: &Path) -> bool {
+    file_system(path).is_none_or(|kind| kind.contains("FAT"))
+}
+
+/// The most a FAT32 drive can hold in one file: 4 GB less one byte.
+pub const FAT32_MOST: u64 = 4_294_967_295;
+
+/// True when a drive's file-system name is FAT32 or older FAT, which cannot hold a file of
+/// more than `FAT32_MOST` bytes.
+fn fat_limited(kind: &str) -> bool {
+    kind.starts_with("FAT")
+}
+
+/// Folders the tests treat as on a FAT32 drive: a temporary folder cannot be on a real one.
+/// Only in builds with debug assertions, so the shipped app has no such switch.
+#[cfg(debug_assertions)]
+static FORCED_FAT32: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// While the value lives, [`is_fat32`] answers true for `folder` and everything in it. Only
+/// that folder: tests running at the same time keep their drives' own answers. Dropping it,
+/// also when the test panics, ends it.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn force_fat32(folder: &Path) -> ForcedFat32 {
+    forced_fat32().push(folder.to_path_buf());
+    ForcedFat32(folder.to_path_buf())
+}
+
+/// What [`force_fat32`] gives: the folder counts as FAT32 until this is dropped.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub struct ForcedFat32(std::path::PathBuf);
+
+#[cfg(debug_assertions)]
+impl Drop for ForcedFat32 {
+    fn drop(&mut self) {
+        let mut forced = forced_fat32();
+        if let Some(at) = forced.iter().position(|f| *f == self.0) {
+            forced.remove(at);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn forced_fat32() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    FORCED_FAT32
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// True when the drive holding `path` is FAT32 or older FAT, which cannot hold a file of more
+/// than `FAT32_MOST` bytes. A drive that does not say is not counted: files are left out only
+/// when the drive is surely such a FAT drive.
+pub fn is_fat32(path: &Path) -> bool {
+    #[cfg(debug_assertions)]
+    if forced_fat32().iter().any(|f| path.starts_with(f)) {
+        return true;
+    }
+    file_system(path).is_some_and(|kind| fat_limited(&kind))
 }
 
 /// True when the drive holding `path` is FAT or exFAT, as on Windows. Linux names the kind of
@@ -1613,6 +1680,18 @@ mod tests {
         }
         for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
             assert!(!fat_kind(exact), "{exact:#x}");
+        }
+    }
+
+    /// FAT32 and older FAT cannot hold a file of 4 GB or more; exFAT, NTFS, an empty name or
+    /// one that does not say is not such a drive.
+    #[test]
+    fn only_a_fat_or_fat32_name_cannot_hold_4_gb_files() {
+        for name in ["FAT32", "FAT", "FAT16", "FAT12"] {
+            assert!(fat_limited(name), "{name}");
+        }
+        for name in ["exFAT", "EXFAT", "NTFS", "", "ReFS", "UNKNOWN"] {
+            assert!(!fat_limited(name), "{name}");
         }
     }
 

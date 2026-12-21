@@ -52,6 +52,8 @@ struct State {
     apps: BTreeSet<String>,
     /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
     work_apps: BTreeSet<String>,
+    /// Other Android users beside the main user 0, such as a work profile: id and name.
+    extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
     pulls: usize,
@@ -73,6 +75,9 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
+    /// Sizes a test claims for files, larger than their bytes: a file of 4 GB or more without
+    /// writing 4 GB. Used by the listings only, never by a pull.
+    claimed: BTreeMap<String, u64>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
     /// Times the helper app was started.
@@ -150,6 +155,13 @@ pub struct FakePhone {
     personal: Arc<Mutex<Personal>>,
     /// Whether the helper app installs and answers.
     helper: bool,
+}
+
+impl State {
+    /// The size a listing gives for `p`: a test's claim, else its bytes.
+    fn size(&self, p: &str, bytes: &[u8]) -> u64 {
+        self.claimed.get(p).copied().unwrap_or(bytes.len() as u64)
+    }
 }
 
 impl Default for FakePhone {
@@ -255,6 +267,11 @@ impl FakePhone {
         self.personal().add_contact(&rows);
     }
 
+    /// Adds a contact from its Android data rows, with any `data1` to `data15` columns.
+    pub fn add_contact_rows(&self, rows: &[Value]) {
+        self.personal().add_contact(rows);
+    }
+
     /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
     /// Android's call type: 1 incoming, 2 outgoing, 3 missed.
     pub fn add_call(&self, number: &str, date: i64, secs: u32, kind: u8) {
@@ -354,6 +371,35 @@ impl FakePhone {
         });
     }
 
+    /// Adds a picture message from `address` dated `date` (seconds) with `text` and each
+    /// picture as `(name, bytes)`.
+    pub fn add_picture_message_pictures(
+        &self,
+        address: &str,
+        date: i64,
+        text: &str,
+        pictures: &[(&str, &[u8])],
+    ) {
+        let part = |ct: &str, cl: &str, text: &str, bytes: &[u8]| Part {
+            ct: ct.into(),
+            cl: cl.into(),
+            text: text.into(),
+            bytes: bytes.to_vec(),
+        };
+        let mut parts: Vec<Part> = pictures
+            .iter()
+            .map(|&(name, bytes)| part("image/jpeg", name, "", bytes))
+            .collect();
+        parts.push(part("text/plain", "text_0.txt", text, b""));
+        self.personal().mms.push(Mms {
+            date: date.to_string(),
+            msg_box: "1".into(),
+            sub: String::new(),
+            addresses: vec![(address.into(), "137".into())],
+            parts,
+        });
+    }
+
     /// Each contact as "name: detail, detail", the details sorted, the contacts sorted.
     pub fn contacts(&self) -> Vec<String> {
         let personal = self.personal();
@@ -449,10 +495,17 @@ impl FakePhone {
         self.put_at(path, bytes, TIME);
     }
 
+    /// Lists `path` with `size` bytes until the file is put again or removed, whatever its
+    /// contents: for a file of 4 GB or more that a test never copies.
+    pub fn claim_size(&self, path: &str, size: u64) {
+        self.state().claimed.insert(path.into(), size);
+    }
+
     /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
     pub fn put_at(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
-        self.state()
-            .files
+        let mut s = self.state();
+        s.claimed.remove(path);
+        s.files
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
@@ -524,8 +577,15 @@ impl FakePhone {
         self.state().work_apps.insert(package.into());
     }
 
+    /// Gives the phone a work profile as Android user 10, as a managed profile is.
+    pub fn add_work_profile(&self) {
+        self.state().extra_users.push((10, "Work profile".into()));
+    }
+
     pub fn remove(&self, path: &str) {
-        self.state().files.remove(path);
+        let mut s = self.state();
+        s.files.remove(path);
+        s.claimed.remove(path);
     }
 
     /// The contents of the phone file at `path`.
@@ -1352,7 +1412,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .files
             .iter()
             .filter(|(p, _)| p.starts_with(&root))
-            .map(|(p, (b, t))| format!("{} {t} {p}\n", b.len()))
+            .map(|(p, (b, t))| format!("{} {t} {p}\n", s.size(p, b)))
             .collect();
         return names(out + "__pb_end=0\n");
     }
@@ -1381,7 +1441,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
                 out += &match s.unstat.contains(p) {
                     true => format!("__pb_app_failed {pkg}\n"),
-                    false => format!("{} {t} {pkg} {p}\n", b.len()),
+                    false => format!("{} {t} {pkg} {p}\n", s.size(p, b)),
                 };
             }
         }
@@ -1441,6 +1501,13 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         return out + "__pb_end=0\n";
     }
     match (arg(0), arg(1)) {
+        ("pm", "list") if arg(2) == "users" => {
+            let mut out = "Users:\n\tUserInfo{0:Owner:13} running\n".to_string();
+            for (id, name) in &s.extra_users {
+                out += &format!("\tUserInfo{{{id}:{name}:30}} running\n");
+            }
+            out
+        }
         ("pm", "list") => {
             let mut out = "package:android\n".to_string();
             for pkg in &s.apps {
@@ -1469,8 +1536,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .filter_map(|p| {
                 let (bytes, t) = s.files.get(p)?;
                 Some(match arg(2) {
-                    "%s %Y %n" => format!("{} {t} {p}\n", bytes.len()),
-                    _ => format!("{} {p}\n", bytes.len()),
+                    "%s %Y %n" => format!("{} {t} {p}\n", s.size(p, bytes)),
+                    _ => format!("{} {p}\n", s.size(p, bytes)),
                 })
             })
             .collect(),
@@ -1550,30 +1617,50 @@ fn clean_up(s: &mut State, line: &str) -> String {
     out
 }
 
-/// A restore's publish line: each step moves `T` to `F` when `T` has the given size and no
-/// file is at `F`, printing `OK:i`, or `HAD:i` when one is.
+/// A restore's publish line: one `stat` of the line's copies, then a `case` step per copy
+/// that moves `T` to `F` when the `stat` found `T` with the given size and no file is at `F`,
+/// printing `OK:i`, or `HAD:i` when one is.
 fn publish(s: &mut State, line: &str) -> String {
+    // What the line's one `stat` prints for the copies it finds: `path|size`, a line each,
+    // with a line break on each side as the `case`s see it.
+    let mut seen = String::from("\n");
+    if let Some((_, rest)) = line.split_once("s=$(stat -c '%n|%s' ")
+        && let Some((args, _)) = rest.split_once(" 2>/dev/null);")
+    {
+        for temp in words(args) {
+            if let Some((bytes, _)) = s.files.get(&temp) {
+                let size = s.size(&temp, bytes);
+                seen += &format!("{temp}|{size}\n");
+            }
+        }
+    }
+    seen += "\n";
     let mut out = String::new();
-    for step in line.split("[ \"$(stat").skip(1) {
-        let w = words(step);
+    for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
+        // The pattern holds the copy and its size, quoted; the body names its place and step.
+        let Some((pattern, body)) = step.split_once("\"$nl\"*) ") else {
+            continue;
+        };
+        let Some((pattern, size)) = pattern
+            .strip_prefix("*\"$nl\"")
+            .and_then(|p| p.rsplit_once("\"|\""))
+        else {
+            continue;
+        };
+        let temp = words(pattern).into_iter().next().unwrap_or_default();
+        let size = words(size).into_iter().next().unwrap_or_default();
+        let w = words(body);
         let after = |key: &str| {
             let at = w.iter().position(|x| x == key)?;
             w.get(at + 1).cloned()
         };
-        let (Some(size), Some(to), Some(n)) = (after("="), after("-e"), after("echo")) else {
+        let (Some(to), Some(n)) = (after("-e"), after("echo")) else {
             continue;
         };
         let Some(i) = n.strip_prefix("HAD:") else {
             continue;
         };
-        let Some(temp) = after("mv") else {
-            continue;
-        };
-        let whole = s
-            .files
-            .get(&temp)
-            .is_some_and(|(b, _)| b.len().to_string() == size);
-        if !whole {
+        if !seen.contains(&format!("\n{temp}|{size}\n")) {
             continue;
         }
         if exists(s, &to) {

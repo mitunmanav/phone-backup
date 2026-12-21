@@ -3,8 +3,43 @@ use crate::*;
 
 /// What the file picker's worker sends back.
 pub(crate) enum Found {
-    List(Result<restore::Listing, String>),
+    List(Result<FoundList, String>),
     Thumb(PathBuf, Option<egui::ColorImage>),
+}
+
+/// A backup's files, with the work that needs no window done on the worker as it reads them.
+pub(crate) struct FoundList {
+    pub(crate) listing: restore::Listing,
+    pub(crate) made: Made,
+}
+
+/// What is worked out from a list of files once: a backup of 100,000 files would otherwise
+/// freeze the window as the list arrives.
+pub(crate) struct Made {
+    /// `restore::flags` of each file.
+    pub(crate) flags: Vec<u8>,
+    /// Each folder of the list with how many files it holds.
+    pub(crate) dirs: Vec<(PathBuf, usize)>,
+    /// The places of the files shown, in the order `by`.
+    pub(crate) rows: Vec<usize>,
+    /// The order `rows` is in.
+    pub(crate) by: Sort,
+    /// Every file of the list, ticked when nothing else was.
+    pub(crate) every: HashSet<PathBuf>,
+}
+
+impl Made {
+    fn of(list: &[(PathBuf, u64, i64)], by: Sort, now: i64) -> Self {
+        let mut rows = files_in(list, None);
+        sort_rows(&mut rows, list, by);
+        Self {
+            flags: restore::flags(list, now),
+            dirs: folders_of(list),
+            rows,
+            by,
+            every: list.iter().map(|(f, ..)| f.clone()).collect(),
+        }
+    }
 }
 
 /// The open "Choose files" dialog. Dropping it ends its worker thread.
@@ -766,32 +801,61 @@ fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
     }
 }
 
-/// The folders, each with how many files it holds: one shows only its own files.
-fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
+/// The folder rows `range`: row 0 is every file, then each folder of the list with how many
+/// files it holds. Returns the folder clicked, Some(None) for every file.
+fn folder_rows(
+    ui: &mut egui::Ui,
+    p: &Picker,
+    list: &[(PathBuf, u64, i64)],
+    range: std::ops::Range<usize>,
+) -> Option<Option<PathBuf>> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     let mut to = None;
-    let all = format!("All files ({})", count(list.len()));
-    if ui.selectable_label(p.dir.is_none(), all).clicked() {
-        to = Some(None);
-    }
-    for (dir, n) in &p.dirs {
-        let name = dir_name(dir, &p.folder);
-        let on = p.dir.as_ref() == Some(dir);
-        if ui
-            .selectable_label(on, format!("{name} ({})", count(*n)))
-            .on_hover_text(name)
-            .clicked()
-        {
-            to = Some(Some(dir.clone()));
+    for row in range {
+        if row == 0 {
+            let all = format!("All files ({})", count(list.len()));
+            if ui.selectable_label(p.dir.is_none(), all).clicked() {
+                to = Some(None);
+            }
+        } else if let Some((dir, n)) = p.dirs.get(row - 1) {
+            let name = dir_name(dir, &p.folder);
+            let on = p.dir.as_ref() == Some(dir);
+            if ui
+                .selectable_label(on, format!("{name} ({})", count(*n)))
+                .on_hover_text(name)
+                .clicked()
+            {
+                to = Some(Some(dir.clone()));
+            }
         }
     }
-    if let Some(dir) = to {
-        p.rows = files_in(list, dir.as_deref());
-        sort_rows(&mut p.rows, list, p.sort);
-        p.dir = dir;
-        p.big = None;
-        p.anchor = None;
-    }
+    to
+}
+
+/// The files of the folder clicked, if any: only its own, in the order chosen.
+fn show_folder(p: &mut Picker, list: &[(PathBuf, u64, i64)], to: Option<Option<PathBuf>>) {
+    let Some(dir) = to else { return };
+    p.rows = files_in(list, dir.as_deref());
+    sort_rows(&mut p.rows, list, p.sort);
+    p.dir = dir;
+    p.big = None;
+    p.anchor = None;
+}
+
+/// The folders, each with how many files it holds: one shows only its own files. Only the rows
+/// in view are built, so a backup with thousands of folders stays quick.
+fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], height: f32) {
+    // A row is a button, as tall as a control: show_rows needs that to know which rows show.
+    let row = ui.spacing().interact_size.y;
+    let mut to = None;
+    egui::ScrollArea::vertical()
+        .id_salt("picker folders")
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show_rows(ui, row, 1 + p.dirs.len(), |ui, range| {
+            to = folder_rows(ui, p, list, range);
+        });
+    show_folder(p, list, to);
 }
 
 /// The folder list as a drop-down `width` points wide, for a narrow window.
@@ -804,7 +868,11 @@ fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
         .selected_text(shown)
         .width(width)
         .truncate()
-        .show_ui(ui, |ui| folder_list(ui, p, list));
+        .show_ui(ui, |ui| {
+            // The drop-down scrolls by itself: every row is built here.
+            let to = folder_rows(ui, p, list, 0..1 + p.dirs.len());
+            show_folder(p, list, to);
+        });
 }
 
 /// The files shown, as tiles in rows, in a box `size` large; or the one chosen to be shown large.
@@ -858,7 +926,7 @@ fn grid(
 /// picker closes. A listing that fails inside is sent as an error, and a picture that makes
 /// the decoder fail inside has no preview, so the dialog never waits forever.
 fn picker_worker(
-    listing: impl FnOnce() -> Result<restore::Listing, String>,
+    listing: impl FnOnce() -> Result<FoundList, String>,
     picture: impl Fn(&Path) -> Option<egui::ColorImage>,
     asks: &mpsc::Receiver<Vec<PathBuf>>,
     send: impl Fn(Found) -> bool,
@@ -894,9 +962,18 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let (ctx, dir) = (ctx.clone(), folder.clone());
         let version = self.version_of(&folder);
+        // The list's flags, folders and order are worked out here, off the window's thread.
+        let sort = Sort::Name;
         thread::spawn(move || {
             picker_worker(
-                || restore::backup_listing(&dir, version.as_deref()),
+                || {
+                    let listing = restore::backup_listing(&dir, version.as_deref())?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let made = Made::of(&listing.files, sort, now);
+                    Ok(FoundList { listing, made })
+                },
                 |path| tile_picture(path).or_else(|| video_picture(path)),
                 &asks,
                 |f| {
@@ -928,7 +1005,7 @@ impl App {
             copies: Vec::new(),
             anchor: None,
             paint: None,
-            sort: Sort::Name,
+            sort,
         });
     }
 
@@ -992,31 +1069,44 @@ impl App {
         let Some(p) = &mut self.picker else { return };
         while let Ok(found) = p.rx.try_recv() {
             match found {
-                Found::List(listing) => {
-                    let list = listing.map(|l| {
-                        p.note = l.note();
-                        l.files
-                    });
-                    if let Ok(list) = &list {
-                        p.chosen.replace(match (&self.only, &self.free_pick) {
-                            // Nothing is chosen for deleting until the user ticks it.
-                            (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
-                                chosen.clone()
+                Found::List(listed) => {
+                    let list = match listed {
+                        Ok(FoundList { listing, made }) => {
+                            p.note = listing.note();
+                            let files = listing.files;
+                            let Made {
+                                flags,
+                                dirs,
+                                rows,
+                                by,
+                                every,
+                            } = made;
+                            p.chosen.replace(match (&self.only, &self.free_pick) {
+                                // Nothing is chosen for deleting until the user ticks it.
+                                (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
+                                    chosen.clone()
+                                }
+                                _ if p.delete => HashSet::new(),
+                                (Some((folder, chosen, _)), _) if *folder == p.folder => {
+                                    (**chosen).clone()
+                                }
+                                _ => every,
+                            });
+                            p.flags = flags;
+                            p.dirs = dirs;
+                            p.rows = rows;
+                            // A sort or a folder chosen before the files arrived still holds:
+                            // the worker knew only the one it started with.
+                            if by != p.sort || p.dir.is_some() {
+                                if let Some(dir) = &p.dir {
+                                    p.rows = files_in(&files, Some(dir));
+                                }
+                                sort_rows(&mut p.rows, &files, p.sort);
                             }
-                            _ if p.delete => HashSet::new(),
-                            (Some((folder, chosen, _)), _) if *folder == p.folder => {
-                                (**chosen).clone()
-                            }
-                            _ => list.iter().map(|(f, ..)| f.clone()).collect(),
-                        });
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs() as i64);
-                        p.flags = restore::flags(list, now);
-                        p.dirs = folders_of(list);
-                        p.rows = files_in(list, None);
-                        sort_rows(&mut p.rows, list, p.sort);
-                    }
+                            Ok(files)
+                        }
+                        Err(e) => Err(e),
+                    };
                     p.files = Some(list);
                 }
                 Found::Thumb(path, img) => {
@@ -1153,13 +1243,7 @@ impl App {
                                     ui.allocate_ui_with_layout(
                                         vec2(side, height),
                                         Layout::top_down(Align::Min),
-                                        |ui| {
-                                            egui::ScrollArea::vertical()
-                                                .id_salt("picker folders")
-                                                .max_height(height)
-                                                .auto_shrink([false, false])
-                                                .show(ui, |ui| folder_list(ui, p, list));
-                                        },
+                                        |ui| folder_list(ui, p, list, height),
                                     );
                                     ui.separator();
                                     grid(ui, t, p, list, vec2(grid_w, height), &mut seen);
@@ -1882,5 +1966,184 @@ mod tests {
         let camera = backup.join("files").join(inside("DCIM/Camera"));
         assert_eq!(files_in(&list, Some(&camera)), [0, 2]);
         assert_eq!(files_in(&list, None), [0, 1, 2, 3, 4]);
+    }
+
+    /// The names of the files at places `rows` of `list`.
+    fn names(list: &[(PathBuf, u64, i64)], rows: &[usize]) -> Vec<String> {
+        rows.iter()
+            .map(|&i| {
+                list[i]
+                    .0
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_files_arrive_with_their_folders_and_order_already_worked_out() {
+        let backup = tempfile::tempdir().unwrap();
+        let root = backup.path();
+        for (rel, body) in [
+            ("files/DCIM/Zed.jpg", "z"),
+            ("files/DCIM/Apple.jpg", "aa"),
+            ("files/Download/c.txt", ""),
+        ] {
+            fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            fs::write(root.join(rel), body).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.open_picker(&ctx, root.to_path_buf(), false);
+        let p = app.picker.as_mut().unwrap();
+        // The worker's message carries the folders, the rows in name order and every file.
+        let found =
+            p.rx.recv_timeout(Duration::from_secs(30))
+                .expect("the list arrived");
+        let Found::List(Ok(listed)) = &found else {
+            panic!("the list did not arrive");
+        };
+        assert_eq!(
+            names(&listed.listing.files, &listed.made.rows),
+            ["Apple.jpg", "c.txt", "Zed.jpg"]
+        );
+        assert_eq!(
+            listed.made.dirs,
+            [
+                (root.join("files/DCIM"), 2),
+                (root.join("files/Download"), 1)
+            ]
+        );
+        assert_eq!(listed.made.every.len(), 3);
+        assert_eq!(listed.made.flags.iter().filter(|&&f| f == 8).count(), 1);
+
+        // The same message reaches the open picker.
+        let (tx, rx) = mpsc::channel();
+        tx.send(found).unwrap();
+        app.picker.as_mut().unwrap().rx = rx;
+        let t = tokens(false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.picker_dialog(ui.ctx(), &t)
+        });
+        out.textures_delta.clear();
+        let p = app.picker.as_ref().unwrap();
+        let files = p.files.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(names(files, &p.rows), ["Apple.jpg", "c.txt", "Zed.jpg"]);
+        assert_eq!(p.dirs.len(), 2);
+        assert_eq!(p.chosen.len(), 3);
+    }
+
+    #[test]
+    fn a_sort_or_folder_chosen_before_the_files_arrive_is_kept() {
+        let backup = PathBuf::from(if cfg!(windows) { r"E:\b" } else { "/media/b" });
+        // A path inside the backup's files, one folder at a time, as each system writes it.
+        let inside = |p: &str| {
+            p.split('/')
+                .fold(backup.join("files"), |at, part| at.join(part))
+        };
+        let list = vec![
+            (inside("DCIM/small.jpg"), 1, 0),
+            (inside("DCIM/big.jpg"), 900, 0),
+            (inside("Download/x.pdf"), 50, 0),
+        ];
+        let mut p = picker_of(vec![]);
+        p.files = None;
+        p.phone = false;
+        p.folder = backup.clone();
+        p.sort = Sort::Size;
+        p.dir = Some(inside("DCIM"));
+        let (tx, rx) = mpsc::channel();
+        p.rx = rx;
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.picker = Some(p);
+        // The worker worked the list out in name order, with every file shown.
+        let made = Made::of(&list, Sort::Name, 0);
+        let listing = restore::Listing {
+            files: list.clone(),
+            ..Default::default()
+        };
+        tx.send(Found::List(Ok(FoundList { listing, made })))
+            .unwrap();
+        let t = tokens(false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.picker_dialog(ui.ctx(), &t)
+        });
+        out.textures_delta.clear();
+        let p = app.picker.as_ref().unwrap();
+        assert_eq!(names(&list, &p.rows), ["big.jpg", "small.jpg"]);
+    }
+
+    #[test]
+    fn a_click_on_a_folder_row_shows_that_folders_files() {
+        let backup = PathBuf::from(r"E:\b");
+        let list: Vec<_> = (0..200)
+            .map(|n| {
+                (
+                    backup.join("files").join(format!("d{n:03}")).join("f.jpg"),
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        let mut p = picker_of(list.clone());
+        p.folder = backup.clone();
+        p.phone = false;
+        let ctx = egui::Context::default();
+        // The app's style: a control is 32 px tall, with 8 px between rows.
+        ctx.all_styles_mut(|s| {
+            s.spacing.interact_size.y = 32.0;
+            s.spacing.item_spacing.y = 8.0;
+        });
+        // Row 5, the fifth folder, sits from 200 px down: only the rows in view are built.
+        let at = egui::pos2(20.0, 5.0 * 40.0 + 16.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ctx.enable_accesskit();
+        let mut nodes = 0;
+        for (n, events) in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerMoved(at), press(true)],
+            vec![egui::Event::PointerMoved(at), press(false)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    vec2(400.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| folder_list(ui, &mut p, &list, 400.0));
+            if n == 0 {
+                nodes = out
+                    .platform_output
+                    .accesskit_update
+                    .map_or(0, |u| u.nodes.len());
+            }
+            out.textures_delta.clear();
+        }
+        // Only the rows in view are built, not all 201.
+        assert!(
+            nodes > 0 && nodes < 100,
+            "{nodes} rows built for 200 folders"
+        );
+        assert_eq!(p.dir, Some(backup.join("files").join("d004")));
+        assert_eq!(p.rows, [4]);
     }
 }

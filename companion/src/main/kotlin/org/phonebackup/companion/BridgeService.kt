@@ -204,7 +204,7 @@ class BridgeService : Service() {
                         (1..15).map { "data$it" },
                     each,
                 )
-                "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
+                "sms" -> listSms(each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each)
                 "calendar" -> rows(
                     CalendarContract.Events.CONTENT_URI,
@@ -254,6 +254,11 @@ class BridgeService : Service() {
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
     private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
         rowsOf(uri, columns).use { eachRow(it, each) }
+    }
+
+    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
+    private fun listSms(each: (JSONObject) -> Unit) {
+        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, row) }, each)
     }
 
     /**

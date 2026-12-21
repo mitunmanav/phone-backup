@@ -548,8 +548,7 @@ fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
 const ADB: &str = if cfg!(windows) { "adb.exe" } else { "adb" };
 
 /// The files adb.exe will not start without, shipped beside it.
-#[cfg(windows)]
-const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
+pub(crate) const ADB_DLLS: [&str; 2] = ["AdbWinApi.dll", "AdbWinUsbApi.dll"];
 
 /// Runs `step` up to `tries` times, `nap` apart, until it works; its last error otherwise.
 fn retried<T, E>(

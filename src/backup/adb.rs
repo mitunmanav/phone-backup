@@ -8,8 +8,8 @@ use crate::backup::checksums::{
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
-    CHECKING_HERE, COUNT_EVERY, DATA, Disk, backup_sum, checked_here, contents_differ, phone_sums,
-    remove_stale_pulling,
+    CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, app_too_big_for_fat32, backup_sum, checked_here,
+    contents_differ, kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
 };
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural, unclashed};
@@ -18,8 +18,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, Bytes, fits, free_on, lock_backup, safe_name, stale_staging_note,
-    write_whole,
+    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, safe_name,
+    stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
 use crate::job::{JobError, Msg, par_map, stopped};
@@ -140,6 +140,28 @@ pub fn fuzz_apps(out: &str) {
     let _ = parse_apps(out);
 }
 
+/// The command that lists the phone's Android users. A work profile, Secure Folder or a
+/// dual-app copy is another user, whose apps and files are not the main user's.
+const USERS: &str = "pm list users";
+
+/// The note of a backup on a phone with another user, such as a work profile or a dual-app copy.
+const OTHER_USERS_NOTE: &str = "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up.";
+
+/// The note of a backup with "Check file contents" on a phone that has no `sha256sum`.
+const CANNOT_HASH_NOTE: &str = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+
+/// True when `pm list users` printed a user other than the main user 0. Anything unexpected,
+/// including a failed command, counts as no other user, so the check never fails a backup.
+fn has_other_users(out: &str) -> bool {
+    out.lines().any(|line| {
+        line.trim()
+            .strip_prefix("UserInfo{")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(id, _)| id.parse::<u32>().ok())
+            .is_some_and(|id| id != 0)
+    })
+}
+
 /// The phone's shared storage and any SD cards: (folder on the phone, folder in the backup),
 /// and false when the phone did not say which SD cards it has. `ask` runs a command on the
 /// phone.
@@ -207,6 +229,99 @@ fn apps_size(apks: &[Apk]) -> u64 {
 /// The size of the files `jobs` copy.
 fn jobs_size(jobs: &[Job]) -> u64 {
     jobs.iter().map(|j| j.size).sum::<Bytes>().0
+}
+
+/// What `leave_out_too_big` left out.
+#[derive(Default)]
+struct LeftOut {
+    /// Local paths of the files left out: the run still counts them as seen, so none is taken
+    /// for gone from the phone.
+    paths: Vec<PathBuf>,
+    /// App folders with a piece left out: the whole app is left out, like one whose installers
+    /// could not all be listed.
+    apps: BTreeSet<PathBuf>,
+}
+
+/// Leaves out of `jobs` the files of 4 GB or more when the backup drive is FAT32 or older FAT,
+/// which cannot hold them, naming each in `problems` as not backed up. An app with a piece left
+/// out is left out whole: none of its pieces is copied, its earlier copies stay, and it is named.
+fn leave_out_too_big(
+    jobs: &mut Vec<Job>,
+    fat32: bool,
+    apps: &mut HashMap<PathBuf, HashSet<String>>,
+    problems: &mut Vec<String>,
+) -> LeftOut {
+    let mut left = LeftOut::default();
+    if !fat32 {
+        return left;
+    }
+    let app_dir = |job: &Job| {
+        let plain = plain_path(&job.local);
+        plain
+            .parent()
+            .filter(|dir| apps.contains_key(*dir))
+            .map(Path::to_path_buf)
+    };
+    jobs.retain(|j| {
+        if j.size <= FAT32_MOST {
+            return true;
+        }
+        problems.push(too_big_for_fat32(&j.remote));
+        left.paths.push(j.local.clone());
+        if let Some(dir) = app_dir(j) {
+            left.apps.insert(dir);
+        }
+        false
+    });
+    if left.apps.is_empty() {
+        return left;
+    }
+    // The app's other pieces go too, so no part of its new set is copied over the old one.
+    jobs.retain(|j| {
+        let dir = app_dir(j);
+        if dir.as_ref().is_some_and(|d| left.apps.contains(d)) {
+            left.paths.push(j.local.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for dir in &left.apps {
+        if let Some(name) = dir.file_name() {
+            problems.push(app_too_big_for_fat32(&name.to_string_lossy()));
+        }
+        apps.remove(dir);
+    }
+    left
+}
+
+/// The files this run saw, as paths in the backup: the ones it listed, the piece lists it
+/// kept, and the ones it left out. A left-out file keeps its old copy under either name, so
+/// both the sealed and the plain name count as seen.
+fn seen_paths(
+    listed: Vec<PathBuf>,
+    kept_lists: Vec<PathBuf>,
+    left_out: Vec<PathBuf>,
+) -> HashSet<PathBuf> {
+    listed
+        .into_iter()
+        .chain(kept_lists)
+        .chain(left_out.into_iter().flat_map(|p| {
+            let plain = plain_path(&p);
+            [p, plain]
+        }))
+        .collect()
+}
+
+/// The room the copies of `jobs` take on the backup drive: each file's size, plus the old copies
+/// history keeps of each one it replaces on a drive without hard links (FAT, exFAT), where each
+/// copy is made by copying the whole file.
+fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) -> u64 {
+    let kept = jobs
+        .iter()
+        .filter_map(|j| kept_bytes(stamp(&j.local), fat))
+        .fold(0u64, u64::saturating_add);
+    jobs_size(jobs).saturating_add(kept)
 }
 
 /// The files of one storage's listing, as (path inside it, size). A listing the phone did not
@@ -552,13 +667,18 @@ pub fn adb_backup_run(
     if !phone.connected() {
         return Err(JobError::Disconnected.into());
     }
+    // Another Android user, such as a work profile or a dual-app copy, is not read: say so.
+    // A failed check is ignored, never an error.
+    if (pick.files || pick.apps) && has_other_users(&phone.shell(USERS).unwrap_or_default()) {
+        notes.push(OTHER_USERS_NOTE.into());
+    }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
     save_renamed(&root, &names.renamed()).map_err(|e| cannot(RENAMED, e))?;
 
     let Plan {
         mut jobs,
-        whole,
-        apps,
+        mut whole,
+        mut apps,
         mut problems,
     } = plan;
     problems.extend(damaged);
@@ -571,6 +691,13 @@ pub fn adb_backup_run(
             j.local = crypt::sealed_path(&j.local);
         }
     }
+    // A FAT32 drive holds no file of 4 GB or more: those are left out, named, before any copy
+    // is planned, so none fails at copy time with a raw Windows error.
+    let left_out = leave_out_too_big(&mut jobs, disk.fat32, &mut apps, &mut problems);
+    if !left_out.apps.is_empty() {
+        // Like an app whose installers the phone could not all list: its old copies are kept.
+        whole.retain(|top| top != "apps");
+    }
     let seal = rec
         .seal_for(&root.at(&BackupRel::fixed("files/x")))
         .cloned();
@@ -578,14 +705,17 @@ pub fn adb_backup_run(
     let files = jobs.len();
     // Every file this run looked at, copied or already there.
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-    let changed = if pick.check_contents {
+    let (changed, cannot_hash) = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
         changed_inside(phone, &jobs, &disk, report)?
     } else {
-        HashSet::new()
+        (HashSet::new(), false)
     };
+    if cannot_hash {
+        notes.push(CANNOT_HASH_NOTE.into());
+    }
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
-    let needed = jobs_size(&jobs);
+    let needed = room_needed(&jobs, |p| disk.stamp(p), disk.fat);
     // The drive the backup folder is on, which may be another one than `dest`'s when the
     // folder is a link to it.
     if let Some(free) = free_on(&root)
@@ -698,7 +828,7 @@ pub fn adb_backup_run(
             &read
         }
     };
-    let everything: HashSet<PathBuf> = listed.into_iter().chain(kept_lists).collect();
+    let everything = seen_paths(listed, kept_lists, left_out.paths);
     rec.gone(gone_from(&root, sums, &tops, &everything));
     problems.extend(rec.finish());
 
@@ -733,15 +863,28 @@ pub fn adb_backup_run(
 /// The phone paths of the `jobs` the quick check would skip (same size and time) whose
 /// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
 /// compared with that of the copy on this computer. A file the phone gave no sum for, or whose
-/// copy cannot be read, counts as changed. Err when Stop was pressed or the phone went away
-/// meanwhile.
+/// copy cannot be read, counts as changed. The second value is true, with nothing checked,
+/// when the phone cannot make checksums; it is false when the check ran or there was nothing
+/// to check.
+/// Err when Stop was pressed or the phone went away meanwhile.
 fn changed_inside(
     phone: &dyn Device,
     jobs: &[Job],
     disk: &Disk,
     report: &dyn Fn(Msg),
-) -> Result<HashSet<String>, String> {
+) -> Result<(HashSet<String>, bool), String> {
     let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
+    if same.is_empty() {
+        return Ok((HashSet::new(), false));
+    }
+    // A phone without sha256sum cannot check contents: ask once, so its files are not hashed
+    // in vain and the backup says that size and date were all it could compare.
+    if !phone.can_hash() {
+        if let Some(why) = phone.interrupted() {
+            return Err(why.into());
+        }
+        return Ok((HashSet::new(), true));
+    }
     let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
     let checked = |done: usize, total: usize, now: String| {
         if total > 0 {
@@ -798,7 +941,7 @@ fn changed_inside(
             changed.insert(j.remote.clone());
         }
     }
-    Ok(changed)
+    Ok((changed, false))
 }
 
 /// Lists one storage of the phone, its folder there and in the backup, and plans its picked
@@ -1573,7 +1716,7 @@ fn write_kind(
         written.push(keep_data(
             rec,
             &dir.at(&BackupRel::fixed("contacts.vcf")),
-            &vcard(text),
+            &vcard(json, text),
         )?);
     }
     Ok(())
@@ -1683,6 +1826,147 @@ mod tests {
         for j in [&sealed, &plain] {
             assert_eq!(copied.ready[&j.local], sha256(&j.local).unwrap());
         }
+    }
+
+    /// A drive without hard links keeps a full copy of the old copy at each job's path, so
+    /// the space check counts it; the plain copy beside a sealed one is only moved, so it is
+    /// not counted; a drive with hard links counts only the new copies.
+    #[test]
+    fn a_fat_drive_counts_the_copies_history_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jobs = vec![
+            job(root, "/sdcard/a.jpg", "files/a.jpg", 100),
+            job(root, "/sdcard/b.jpg", "files/b.jpg", 50),
+            job(root, "/sdcard/c.jpg", "files/c.jpg.pbenc", 100),
+        ];
+        let stamp = |p: &Path| {
+            if p.ends_with("a.jpg") {
+                Some((30, 0))
+            } else if p.ends_with("c.jpg.pbenc") {
+                Some((40, 0))
+            } else if p.ends_with("c.jpg") {
+                Some((25, 0))
+            } else {
+                None
+            }
+        };
+
+        assert_eq!(room_needed(&jobs, stamp, false), 250);
+        assert_eq!(room_needed(&jobs, stamp, true), 320);
+    }
+
+    /// On a FAT32 drive a file of 4 GB or more is left out, named, instead of failing at copy
+    /// time; on any other drive nothing is left out.
+    #[test]
+    fn a_file_of_4_gb_or_more_is_left_out_on_a_fat32_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let most = usize::try_from(FAT32_MOST).unwrap();
+        let big = job(root, "/sdcard/movie.mp4", "files/movie.mp4", most + 1);
+        let edge = job(root, "/sdcard/just.mp4", "files/just.mp4", most);
+        let mut problems = Vec::new();
+        let mut apps = HashMap::new();
+
+        let mut jobs = vec![big.clone(), edge.clone()];
+        let left = leave_out_too_big(&mut jobs, false, &mut apps, &mut problems);
+        assert_eq!(jobs, vec![big.clone(), edge.clone()]);
+        assert!(problems.is_empty() && left.paths.is_empty() && left.apps.is_empty());
+
+        let left = leave_out_too_big(&mut jobs, true, &mut apps, &mut problems);
+        assert_eq!(jobs, vec![edge]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("/sdcard/movie.mp4"), "{problems:?}");
+        assert_eq!(left.paths, [big.local]);
+    }
+
+    /// A file already in the backup that grew to 4 GB or more on the phone is left out on
+    /// FAT32, but still counts as seen: its smaller copy is not recorded as gone and stays.
+    #[test]
+    fn a_file_left_out_on_fat32_keeps_its_smaller_copy_and_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = "files/DCIM/movie.mp4";
+        let copy = at(root, rel);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, "small").unwrap();
+        let sums = BTreeMap::from([(BackupRel::new(rel).unwrap(), sha256(&copy).unwrap())]);
+        let most = usize::try_from(FAT32_MOST).unwrap();
+        // The old copy is plain, the new one would be sealed: both names are seen.
+        let mut jobs = vec![job(
+            root,
+            "/sdcard/DCIM/movie.mp4",
+            &format!("{rel}.pbenc"),
+            most + 1,
+        )];
+        let mut apps = HashMap::new();
+        let mut problems = Vec::new();
+
+        let left = leave_out_too_big(&mut jobs, true, &mut apps, &mut problems);
+
+        assert!(jobs.is_empty());
+        let everything = seen_paths(Vec::new(), Vec::new(), left.paths);
+        let gone = gone_from(root, &sums, &["files".to_string()], &everything);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "small");
+    }
+
+    /// An app with a piece of 4 GB or more left out is left out whole: its old copies stay, no
+    /// list is written for it, and it is named as keeping its last backup.
+    #[test]
+    fn an_app_with_a_piece_too_big_for_fat32_is_left_out_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let x = root.join("apps").join("com.x");
+        let y = root.join("apps").join("com.y");
+        let most = usize::try_from(FAT32_MOST).unwrap();
+        let base_x = job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 10);
+        let split_x = job(
+            root,
+            "/data/app/com.x/split.apk",
+            "apps/com.x/split.apk",
+            most + 1,
+        );
+        let base_y = job(root, "/data/app/com.y/base.apk", "apps/com.y/base.apk", 10);
+        let mut jobs = vec![base_x.clone(), split_x.clone(), base_y.clone()];
+        let mut apps = HashMap::from([
+            (
+                x.clone(),
+                HashSet::from(["base.apk".to_string(), "split.apk".to_string()]),
+            ),
+            (y.clone(), HashSet::from(["base.apk".to_string()])),
+        ]);
+        let mut problems = Vec::new();
+
+        let left = leave_out_too_big(&mut jobs, true, &mut apps, &mut problems);
+
+        assert_eq!(jobs, vec![base_y.clone()]);
+        assert_eq!(left.apps, BTreeSet::from([x.clone()]));
+        assert_eq!(left.paths.len(), 2, "{:?}", left.paths);
+        assert!(left.paths.contains(&base_x.local) && left.paths.contains(&split_x.local));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("/data/app/com.x/split.apk")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.contains(&app_too_big_for_fat32("com.x")),
+            "{problems:?}"
+        );
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.contains("did not list every installer")),
+            "{problems:?}"
+        );
+        let pieces = app_pieces(&jobs, &apps);
+        assert_eq!(
+            piece_lists(&pieces, &HashSet::new()),
+            [(y.join(PIECES), "base.apk\t10\n".to_string())]
+        );
+        let old = [x.join("base.apk"), x.join("split.apk")];
+        assert!(stale_apks(old.iter(), &apps, &HashSet::new()).is_empty());
     }
 
     #[test]
@@ -1901,6 +2185,17 @@ mod tests {
         let ended = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         // `read` at the end of its input gives up at once.
         assert!(!ended.success());
+    }
+
+    #[test]
+    fn other_users_are_read_from_the_pm_list_users_output() {
+        assert!(!has_other_users("Users:\n\tUserInfo{0:Owner:13} running\n"));
+        assert!(has_other_users(
+            "Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{10:Work profile:30} running\n"
+        ));
+        assert!(has_other_users("\tUserInfo{11:Secure Folder:100}\r\n"));
+        assert!(!has_other_users("Unknown command: users\n"));
+        assert!(!has_other_users(""));
     }
 
     #[test]
@@ -3484,7 +3779,8 @@ mod tests {
         }
 
         /// Checklist step 67: a file changed in place, with the same size and time, is copied
-        /// only when Check file contents is on.
+        /// only when Check file contents is on. On a phone that cannot make checksums, only
+        /// size and date are compared and the backup says so.
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn check_file_contents_finds_a_file_changed_in_place() {
@@ -3511,20 +3807,24 @@ mod tests {
             );
 
             let off = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
+            // Read this run's report before the next backup overwrites it.
+            let off_copied = copied_under(&off.root, "E2E-contents");
+            let can_hash = phone().can_hash();
             let on = Pick {
                 check_contents: true,
                 ..pick
             };
             let on = adb_backup(&phone(), "E2E", tmp.path(), on, &quiet).unwrap();
+            let on_copied = copied_under(&on.root, "E2E-contents");
 
-            assert_eq!(
-                copied_under(&off.root, "E2E-contents"),
-                Vec::<String>::new()
-            );
-            assert_eq!(
-                copied_under(&on.root, "E2E-contents"),
-                ["files/E2E-contents/a.txt"]
-            );
+            assert_eq!(off_copied, Vec::<String>::new());
+            if !can_hash {
+                assert_eq!(on_copied, Vec::<String>::new());
+                let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+                assert!(on.notes.iter().any(|n| n == note), "{:?}", on.notes);
+                return;
+            }
+            assert_eq!(on_copied, ["files/E2E-contents/a.txt"]);
             let path = "files/E2E-contents/a.txt";
             assert_eq!(fs::read_to_string(first.root.join(path)).unwrap(), "X2\n");
             let runs = runs(&first.root);

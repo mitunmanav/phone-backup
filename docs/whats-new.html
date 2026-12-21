@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>What's new in Phone Backup</title>
-<meta name="description" content="What changed in each version of Phone Backup, newest first. Version 2.1 lets you choose what to back up.">
+<title>What's new in Phone Backup: version history</title>
+<meta name="description" content="What changed in each version of Phone Backup, newest first. Version 2.1.2 makes the Backup page say what will be saved and adds a setting to keep the helper app on the phone.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/whats-new">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
-<meta property="og:title" content="What's new in Phone Backup">
-<meta property="og:description" content="What changed in each version of Phone Backup, newest first. Version 2.1 lets you choose what to back up.">
+<meta property="og:title" content="What's new in Phone Backup: version history">
+<meta property="og:description" content="What changed in each version of Phone Backup, newest first. Version 2.1.2 makes the Backup page say what will be saved and adds a setting to keep the helper app on the phone.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/whats-new">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
@@ -62,6 +62,75 @@
     <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
   </div>
   </div>
+
+  <section class="after" id="v2-1-2">
+    <div class="wrap aside">
+      <div class="side">
+        <h2><span data-px="box"></span>Version 2.1.2</h2>
+        <p class="section-lead">The Backup page says what will be saved, and shows what it is doing.</p>
+      </div>
+      <div class="qa">
+        <div>
+          <h3>Pick exactly what to back up</h3>
+          <ul class="ticks">
+            <li><strong>Contacts, Call history, Messages and Calendar are four tiles.</strong> Before, the Contacts tile also saved calls, texts, picture messages and calendar. Pick only the kinds you want; a kind you leave out keeps its last copy in the backup.</li>
+            <li><strong>The bottom bar says what will happen</strong>, with the size and the kinds of personal data, for example "About 12.4 GB and contacts." With nothing picked, Back up now is off and the bar says why.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Less waiting</h3>
+          <ul class="ticks">
+            <li><strong>Getting ready shows counts</strong> of the files it checks and reads, instead of a long "Starting…".</li>
+            <li><strong>Personal data is saved first</strong>, so contacts, calls, messages and calendar are safe even if the file part stalls or the phone locks.</li>
+            <li><strong>The Backup page warns when your phone may lock</strong> during a backup, in File transfer mode or when it is not charging.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>New setting</h3>
+          <ul class="ticks">
+            <li><strong>Keep the helper app on the phone between backups.</strong> Off by default: the helper is installed for each backup and removed after. Turned on, it stays, and the next backup installs it only when this version of Phone Backup carries a newer helper. Restore and phone to phone still install it fresh and remove it after.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="after" id="v2-1-1">
+    <div class="wrap aside">
+      <div class="side">
+        <h2><span data-px="box"></span>Version 2.1.1</h2>
+        <p class="section-lead">Faster backups of many small files, a lighter window, and many fixes.</p>
+      </div>
+      <div class="qa">
+        <div>
+          <h3>Faster and lighter</h3>
+          <ul class="ticks">
+            <li><strong>Many small files back up about 8 times faster</strong> over USB debugging on a real phone. Big photos and videos are limited by the cable, so they gain much less.</li>
+            <li><strong>Verify is 3 to 4 times faster.</strong></li>
+            <li><strong>The window is lighter.</strong> Open and waiting, it uses far less memory. Minimized, it draws nothing at all.</li>
+            <li><strong>Restoring a backup with a password</strong> no longer writes unlocked copies to your drive.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Safer</h3>
+          <ul class="ticks">
+            <li>If a backup with a password loses its signature file, it now counts as changed: Verify says so, and a restore asks before copying anything.</li>
+            <li>A copied recovery key is cleared from the clipboard after a minute.</li>
+            <li>The app runs only Google's own adb.</li>
+            <li>A locked phone in File transfer mode asks you to unlock it instead of backing up nothing.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Fixed</h3>
+          <ul class="ticks">
+            <li>A phone with very many files is listed in full over USB debugging, so the whole phone is backed up.</li>
+            <li>The time left is right for each phone and each step.</li>
+            <li>The window no longer freezes while renaming a backup or searching a large one.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <section class="after" id="v2-1-0">
     <div class="wrap aside">

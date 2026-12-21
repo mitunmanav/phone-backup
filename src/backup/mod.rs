@@ -80,7 +80,8 @@ pub struct Summary {
     pub errors: Vec<String>,
     /// What became of contacts, call history, messages and the calendar. Empty for MTP.
     pub data: Vec<(&'static str, Kept)>,
-    /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
+    /// What the user must know beyond saved or not: about contacts, calls, messages and calendar,
+    /// or about a part of the phone that was not backed up.
     pub notes: Vec<String>,
     /// What went wrong besides the copies, one sentence each: a list the backup could not save,
     /// or a part of the phone it could not read. Each counts as a problem, is shown for every

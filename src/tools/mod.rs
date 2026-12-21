@@ -6,6 +6,7 @@ mod dupes;
 mod free;
 mod heic;
 
+pub(crate) use contacts::folded;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use contacts::fuzz_vcards;

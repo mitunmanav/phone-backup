@@ -463,6 +463,20 @@ mod tests {
         assert!(!app.again);
         assert!(app.running() && app.job == Job::Backup);
         assert_eq!(app.job_id, 2);
+
+        // The started backup runs on a worker of its own: wait for it to end, or it outlives
+        // this test and leaves a temporary folder behind.
+        let ended = loop {
+            let ev = app
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the started backup ends");
+            if matches!(&ev, Event::End(2, _)) {
+                break ev;
+            }
+        };
+        app.on_event(ended);
+        assert!(!app.running());
     }
 
     #[test]

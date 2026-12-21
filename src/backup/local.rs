@@ -1,7 +1,7 @@
 //! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
 
 use crate::backup::Job;
-use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_staging};
+use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_fat32, is_staging};
 use crate::store::{plain_path, plain_sha256, plain_size};
 use std::collections::HashMap;
 use std::fs;
@@ -74,6 +74,29 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
 
+/// The bytes history keeps of an existing copy that a new one replaces: on a drive without
+/// hard links (FAT, exFAT) the whole old copy, since it is kept by copying it; elsewhere a hard
+/// link costs no room. A plain copy beside a sealed one is moved into history, not copied, so
+/// it takes no extra room and is not counted.
+pub(crate) fn kept_bytes(stamp: Option<Stamp>, fat: bool) -> Option<u64> {
+    stamp.filter(|_| fat).map(|(len, _)| len)
+}
+
+/// The line for a phone file left out because the backup drive's format cannot hold files of
+/// 4 GB or more.
+pub(crate) fn too_big_for_fat32(name: &str) -> String {
+    format!(
+        "{name} was not backed up because the backup drive's format (FAT32 or older FAT) cannot hold files of 4 GB or more. Use a drive formatted as exFAT or NTFS, then back up again."
+    )
+}
+
+/// The line for an app left out because one of its pieces is 4 GB or more.
+pub(crate) fn app_too_big_for_fat32(name: &str) -> String {
+    format!(
+        "{name} was not backed up this time because one of its pieces is 4 GB or more, which the backup drive's format (FAT32 or older FAT) cannot hold. Any copy from an earlier backup stays."
+    )
+}
+
 /// Every file in a backup folder with its size and time, from one walk of its folders. On
 /// Windows a folder listing already holds both, so this is many times faster than asking for
 /// each file. Older versions (`history`) and unfinished copies and staging folders are left
@@ -85,6 +108,8 @@ pub(crate) struct Disk {
     pub(crate) complete: bool,
     /// True when the backup's drive is FAT or exFAT (see `times_differ`).
     pub(crate) fat: bool,
+    /// True when it is FAT32 or FAT, which cannot hold a file of 4 GB or more.
+    pub(crate) fat32: bool,
     /// True when only [`DATA`] was walked: files outside it were not looked at, so nothing is
     /// known about them.
     pub(crate) data_only: bool,
@@ -147,6 +172,7 @@ impl Disk {
             files: HashMap::new(),
             complete: true,
             fat: is_fat(root),
+            fat32: is_fat32(root),
             data_only,
             walked: start.clone(),
         };
@@ -463,6 +489,17 @@ mod tests {
                 "{local_len} bytes, phone {phone_time}, local {local_time}"
             );
         }
+    }
+
+    /// On a drive without hard links history copies the old copy at the job's own path, so
+    /// the space check counts it; the plain copy beside a sealed one is only moved, so it is
+    /// not counted; with hard links, nothing is.
+    #[test]
+    fn kept_bytes_counts_only_the_old_copy_at_the_jobs_path() {
+        assert_eq!(kept_bytes(Some((42, 0)), true), Some(42));
+        assert_eq!(kept_bytes(Some((42, 0)), false), None);
+        assert_eq!(kept_bytes(None, true), None);
+        assert_eq!(kept_bytes(None, false), None);
     }
 
     #[test]

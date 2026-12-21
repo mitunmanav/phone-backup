@@ -10,13 +10,14 @@ use phone_backup::backup::{
     adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
     update_sums, verify, write_sums,
 };
-use phone_backup::disk::{is_staging, walk};
+use phone_backup::disk::{FAT32_MOST, is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::helper_version;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -643,6 +644,28 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
 
+#[test]
+fn checking_contents_on_a_phone_without_sha256sum_copies_nothing_unchanged_and_says_so() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+    phone.drop_sha256sum();
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    assert_eq!(s.copied, 0);
+    let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+    assert!(s.notes.iter().any(|n| n == note), "{:?}", s.notes);
+    let report = fs::read_to_string(s.root.join(REPORT)).unwrap();
+    assert!(report.contains(note), "{report}");
+}
+
 /// What a backup with "Check file contents" said while it checked.
 struct Checked {
     ended: Result<(), String>,
@@ -986,6 +1009,55 @@ fn an_app_whose_piece_the_phone_could_not_list_keeps_its_old_set() {
     );
 }
 
+/// A file that grew to 4 GB or more, and an app with such a piece, are left out on a FAT32
+/// drive: the file still counts as seen (not gone), and the app keeps its old pieces and list.
+#[cfg(debug_assertions)]
+#[test]
+fn a_file_and_an_app_left_out_for_their_size_keep_their_last_backup() {
+    use phone_backup::disk::force_fat32;
+
+    let phone = FakePhone::new();
+    phone.put_at("/sdcard/DCIM/photo.jpg", "small photo", TIME);
+    phone.add_app(
+        "com.x",
+        &[("base.apk", "old base"), ("split.apk", "old split")],
+    );
+    let dest = folder();
+    let pick = Pick {
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet)
+        .unwrap()
+        .root;
+    let list = text(&root, "apps/com.x/pieces.txt");
+
+    phone.put_at("/sdcard/DCIM/photo.jpg", "big photo", TIME + 60);
+    phone.claim_size("/sdcard/DCIM/photo.jpg", FAT32_MOST + 1);
+    phone.put_at("/data/app/com.x/base.apk", "new base!", TIME + 60);
+    phone.put_at("/data/app/com.x/split.apk", "new split!", TIME + 60);
+    phone.claim_size("/data/app/com.x/split.apk", FAT32_MOST + 1);
+    let _fat32 = force_fat32(dest.path());
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(text(&root, "files/DCIM/photo.jpg"), "small photo");
+    assert_eq!(text(&root, "apps/com.x/base.apk"), "old base");
+    assert_eq!(text(&root, "apps/com.x/split.apk"), "old split");
+    assert_eq!(text(&root, "apps/com.x/pieces.txt"), list);
+    let kept = runs(&root).pop().unwrap();
+    assert!(kept.gone.is_empty(), "{:?}", kept.gone);
+    assert!(
+        s.problems.iter().any(|p| p.contains("photo.jpg")),
+        "{:?}",
+        s.problems
+    );
+    assert!(
+        s.problems.iter().any(|p| p.contains("com.x")),
+        "{:?}",
+        s.problems
+    );
+}
+
 #[test]
 fn a_second_phone_with_the_same_serial_number_gets_its_own_folder() {
     let first = phone_with_photos();
@@ -1016,6 +1088,22 @@ fn the_same_phone_keeps_backing_up_into_its_folder() {
 
     assert_eq!(s.root, root);
     assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
+
+#[test]
+fn a_backup_says_when_the_phone_has_a_work_profile() {
+    let phone = phone_with_photos();
+    phone.add_work_profile();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(
+        s.notes.iter().any(|n| n
+            == "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up."),
+        "{:?}",
+        s.notes
+    );
 }
 
 #[cfg(unix)]
@@ -1080,6 +1168,38 @@ fn a_backup_of_personal_data_alone_leaves_the_files_outside_data_unread() {
     let sums = load_sums(&root).unwrap();
     assert!(sums.keys().any(|k| k.as_str() == "files/DCIM/a.jpg"));
     assert!(runs(&root).pop().unwrap().gone.is_empty());
+}
+
+#[test]
+fn contacts_vcf_holds_every_saved_contact_and_detail() {
+    let phone = FakePhone::with_helper();
+    phone.add_contact_rows(&[json!({
+        "mimetype": "vnd.android.cursor.item/name",
+        "data1": "Meera Nair"
+    })]);
+    phone.add_contact_rows(&[
+        json!({"mimetype": "vnd.android.cursor.item/name", "data1": "Priya Sharma", "data2": "Priya", "data3": "Sharma"}),
+        json!({"mimetype": "vnd.android.cursor.item/postal-address_v2", "data1": "12 MG Road, Bengaluru", "data4": "12 MG Road", "data7": "Bengaluru", "data9": "560001", "data10": "India"}),
+        json!({"mimetype": "vnd.android.cursor.item/organization", "data1": "Acme Labs", "data4": "Engineer", "data5": "R&D"}),
+        json!({"mimetype": "vnd.android.cursor.item/contact_event", "data1": "1990-05-12", "data2": "3"}),
+        json!({"mimetype": "vnd.android.cursor.item/note", "data1": "Call after 6pm"}),
+    ]);
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+
+    let vcf = text(&s.root, "data/contacts.vcf");
+    assert!(vcf.contains("FN:Meera Nair"), "{vcf}");
+    assert!(vcf.contains("FN:Priya Sharma"), "{vcf}");
+    assert!(vcf.contains("N:Sharma;Priya;;;"), "{vcf}");
+    assert!(
+        vcf.contains("ADR:;;12 MG Road;Bengaluru;;560001;India"),
+        "{vcf}"
+    );
+    assert!(vcf.contains("ORG:Acme Labs;R&D"), "{vcf}");
+    assert!(vcf.contains("TITLE:Engineer"), "{vcf}");
+    assert!(vcf.contains("BDAY:1990-05-12"), "{vcf}");
+    assert!(vcf.contains("NOTE:Call after 6pm"), "{vcf}");
 }
 
 #[test]

@@ -10,7 +10,8 @@ use crate::backup::checksums::{
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{
-    CHECKING_HERE, Disk, backup_sum, checked_here, system_time, times_differ,
+    CHECKING_HERE, Disk, backup_sum, checked_here, kept_bytes, system_time, times_differ,
+    too_big_for_fat32,
 };
 use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
@@ -18,7 +19,7 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, safe_name,
+    BackupRel, BackupRoot, FAT32_MOST, Staged, fits, fold_case, free_on, lock_backup, safe_name,
     stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
@@ -112,6 +113,9 @@ struct Walked {
     /// Kept copies whose time could not be set to the phone's.
     undated: usize,
     errors: Vec<String>,
+    /// Picked files left out because the drive is FAT32, which holds no file of 4 GB or more,
+    /// each named.
+    left_out: Vec<String>,
     /// The backup folders of the phone's storages.
     tops: Vec<String>,
     /// The checksums of copies made or checked this run, made as they were downloaded.
@@ -354,7 +358,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
-    let everything = pick.limits().is_empty() && w.errors.is_empty();
+    let everything = pick.limits().is_empty() && w.errors.is_empty() && w.left_out.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
         rec.gone(gone_from(&root, sums, &w.tops, &listed));
@@ -363,6 +367,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         rec.phone_times();
     }
     problems.extend(rec.finish());
+    problems.append(&mut w.left_out);
     let mut s = Summary {
         name,
         root,
@@ -707,6 +712,11 @@ async fn walk(
                 if !pick.wants(&path, obj.size) {
                     continue;
                 }
+                // A FAT32 drive holds no file of 4 GB or more: it is named, not tried.
+                if disk.fat32 && obj.size > FAT32_MOST {
+                    w.left_out.push(too_big_for_fat32(&on_phone));
+                    continue;
+                }
                 let Some(local) = BackupRel::new(&local) else {
                     w.errors.push(not_saved_here(&on_phone));
                     continue;
@@ -765,7 +775,7 @@ async fn walk(
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = f.had.filter(|_| disk.fat).map(|(len, _)| len);
+                let kept_copy = kept_bytes(f.had, disk.fat);
                 let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
                 if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);

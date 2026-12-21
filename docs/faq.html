@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<title>Questions: Phone Backup</title>
+<title>Phone Backup FAQ: Android to PC backup questions</title>
 <meta name="description" content="Answers about cost, setup, backups and privacy for Phone Backup, the free Android backup app for Windows.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/faq">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
-<meta property="og:title" content="Questions: Phone Backup">
+<meta property="og:title" content="Phone Backup FAQ: Android to PC backup questions">
 <meta property="og:description" content="Answers about cost, setup, backups and privacy for Phone Backup, the free Android backup app for Windows.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/faq">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
@@ -24,6 +24,222 @@
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
 <link rel="preload" href="fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "Is it really free?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. No paid version, no trial, no ads. It is open source under the GPL-3.0 license, so anyone can read and check the code."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What do I need?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11. An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Windows says it protected my PC. Is the app safe?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Windows shows this for apps without a code signature. A signature costs money every year, so the file from GitHub does not have one yet. Choose More info, then Run anyway. The Microsoft Store version does not show this warning. To be sure your copy is the real one, compare its checksum with the one on the download page . A checksum is a long number that changes if even one byte of the file changes."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Do I need USB debugging?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Only for apps, contacts, calls, messages, the calendar and Wi-Fi. USB debugging is a setting on the phone that lets your PC talk to it. Photos, videos and files copy without it, in File transfer mode. That is the normal way a phone shares files over USB."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What is adb?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Google's free tool for talking to Android phones. Backups over USB debugging and Wi-Fi need it. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups do not need it."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "My phone does not show up.",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Unlock it, choose File transfer in its USB notification, and try another cable or USB port; many cables only charge. With USB debugging, tap Allow on the phone. The phone card in the app shows the steps for Samsung, Xiaomi, OnePlus, Vivo, Pixel and others."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What does beta mean?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Phone to phone and the Tools page are in beta. They work, and automatic tests check them on every change. But they have been tried on fewer real phones than Back up and Restore. Your data stays safe. Transfer backs up the second phone first, unless you turn that off. Free up space deletes a file from the phone only when the backup holds an exact, checked copy of it. If something goes wrong, please report a problem ."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does it work with an iPhone or a Mac?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Not yet. It backs up Android phones on Windows PCs."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does every backup copy everything again?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. Each phone has its own folder, and later backups copy only new or changed files."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I go back to an older backup?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. When a file or your messages change, the copy that was replaced moves into the backup's history folder instead of being lost. On Restore, press Version to restore or read the backup as it was after any earlier backup. Settings says how many older versions to keep; the latest copy of every file always stays."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I open a backup without the app?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. It is a normal folder. Photos open as photos, contacts are in contacts.vcf for Google Contacts or any phone, and Export makes spreadsheets and pages you can print."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Are contact photos included?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Not yet. Names, numbers, emails, addresses and the other details of each contact are saved, but not the photo you gave a contact. A later version will save those too."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Are my app logins and WhatsApp chats included?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Apps are saved so they can be reinstalled, but without their logins and data, because Android does not let other apps read them. Photos and files in WhatsApp's folder come along with your other files. Apps and files in a work profile, Secure Folder or dual apps are not saved."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What if something fails halfway?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "What was copied stays copied. The app says which files failed in report.txt ; back up again to try those files again."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Where is the full privacy policy?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "On the privacy policy page. The answers below are the short version."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What does the app read?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "The phone you connect, to show what is on it. It copies only what you choose, and only when you start a backup, restore or tool."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What is the helper on my phone?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Android lets only an app on the phone read contacts, calls, messages and the calendar. So the app puts a small helper app on the phone. It removes it when the backup or restore ends, unless you turn on \"Keep the helper app on the phone between backups\". It sends data only to your computer, over the USB debugging connection. Its code is public too."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Why does the phone ask to change my messages app?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Android lets only the messages app add messages. To restore yours, the helper becomes the messages app for a few minutes, then the app opens Default apps so you can choose yours again. Texts that arrive meanwhile are kept; a picture message may need to be sent again. If you do not switch back, the helper stays on the phone until you do."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does the app go online?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Only when you click Get adb, to download it from Google, or Check for updates, to ask GitHub for the newest version. It never sends your data. There is no account, no ads and no tracking."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is my backup encrypted?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them. On Restore, Lock on a backup encrypts its contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What does the password not hide?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "File and folder names, sizes and dates stay visible, and so do the backup's checksums and its list of versions. Exports and opened attachments are ordinary files. With only personal data protected, photos and files stay ordinary files that open in Explorer."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What if I forget the password?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Use the recovery key shown when you set the password: the password prompt offers it, and you then choose a new password. Without the password or the recovery key, nobody can open the backup, not even Phone Backup. The password is never saved anywhere."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I check a protected backup without the password?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. Verify checks the encrypted files against their checksums, so it needs no password. Reading, exporting and restoring ask for it once; it stays unlocked until you close the app."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How do I remove everything?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Delete the backup folder to remove your backups; deleting the app keeps them. The app's settings are in your Windows user folder (AppData)."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does this website track me?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No cookies and no analytics. The download page asks GitHub for the newest version, so GitHub sees your internet address, as any website does."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "I found a bug.",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "The support page says how to report it on GitHub and what to include. Settings in the app can save a diagnostics file to attach. Read it before you share it. Report security problems privately, as the support page says."
+      }
+    }
+  ]
+}
+</script>
 <script src="theme.js"></script>
 <script src="pixel.js" defer></script>
 </head>
@@ -135,7 +351,7 @@
         </div>
         <div>
           <h3>Are my app logins and WhatsApp chats included?</h3>
-          <p>Apps are saved so they can be reinstalled, but without their logins and data, because Android does not let other apps read them. Photos and files in WhatsApp's folder come along with your other files.</p>
+          <p>Apps are saved so they can be reinstalled, but without their logins and data, because Android does not let other apps read them. Photos and files in WhatsApp's folder come along with your other files. Apps and files in a work profile, Secure Folder or dual apps are not saved.</p>
         </div>
         <div>
           <h3>What if something fails halfway?</h3>
@@ -161,7 +377,7 @@
         </div>
         <div>
           <h3>What is the helper on my phone?</h3>
-          <p>Android lets only an app on the phone read contacts, calls, messages and the calendar. So the app puts a small helper app on the phone, and removes it when the backup or restore ends. It sends data only to your computer, over the USB debugging connection. Its code is public too.</p>
+          <p>Android lets only an app on the phone read contacts, calls, messages and the calendar. So the app puts a small helper app on the phone. It removes it when the backup or restore ends, unless you turn on "Keep the helper app on the phone between backups". It sends data only to your computer, over the USB debugging connection. Its code is public too.</p>
         </div>
         <div>
           <h3>Why does the phone ask to change my messages app?</h3>

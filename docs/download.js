@@ -5,6 +5,8 @@
   const $ = id => document.getElementById(id);
   const box = $("release");
   if (!box) return;
+  // Marked busy only when the page can hear GitHub's answer; without scripts the placeholders stay readable.
+  box.setAttribute("aria-busy", "true");
   const key = "release", hour = 3600e3;
   // Only links into this project's own releases are put on the page.
   const ours = url => typeof url === "string" && url.startsWith("https://github.com/mitunmanav/phone-backup/releases/");
