@@ -58,6 +58,9 @@ fn test_run() -> bool {
 
 fn main() -> eframe::Result {
     dlls_from_system32_only();
+    // The desktop's settings are asked while the window is made, not before it shows.
+    #[cfg(target_os = "linux")]
+    ask_desktop_ahead();
     let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
         lifecycle::say_already_open();
         return Ok(());

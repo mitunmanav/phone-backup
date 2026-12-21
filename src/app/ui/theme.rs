@@ -140,18 +140,58 @@ pub(crate) fn motion_on() -> bool {
         on != 0
     }
     #[cfg(target_os = "linux")]
-    return desktop_setting("org.gnome.desktop.interface", "enable-animations")
-        .and_then(|reply| portal_bool(&reply))
-        .unwrap_or(true);
+    return *MOTION.get_or_init(desktop_motion);
     #[cfg(not(any(windows, target_os = "linux")))]
     true
 }
 
+/// The Linux desktop's two settings the window opens with, each asked once: a portal that is
+/// slow to answer costs up to a second a question.
+#[cfg(target_os = "linux")]
+static MOTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static DARK: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+
+/// Asks the Linux desktop for the settings the window opens with, each on a thread of its own,
+/// as the app starts: their answers come while the window is made, not one after another
+/// before it shows.
+#[cfg(target_os = "linux")]
+pub(crate) fn ask_desktop_ahead() {
+    ask_ahead(&MOTION, desktop_motion);
+    ask_ahead(&DARK, read_desktop_dark);
+}
+
+/// Starts `ask` on a thread of its own to fill `cell`: a first read of the cell meanwhile waits
+/// for that answer, and `ask` runs once however many read it.
+#[cfg(any(target_os = "linux", test))]
+fn ask_ahead<T: Send + Sync + 'static>(
+    cell: &'static std::sync::OnceLock<T>,
+    ask: impl FnOnce() -> T + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        cell.get_or_init(ask);
+    });
+}
+
+/// The Linux desktop's "Animations" setting; on when it does not say.
+#[cfg(target_os = "linux")]
+fn desktop_motion() -> bool {
+    desktop_setting("org.gnome.desktop.interface", "enable-animations")
+        .and_then(|reply| portal_bool(&reply))
+        .unwrap_or(true)
+}
+
 /// Whether the Linux desktop asks for dark, as its settings say (the desktop's standard
 /// `org.freedesktop.appearance color-scheme`). None when it has no wish or does not say; the
-/// window then follows what the window system says, or stays dark.
+/// window then follows what the window system says, or stays dark. Asked once (see
+/// [`ask_desktop_ahead`]); later changes come through [`follow_desktop_theme`].
 #[cfg(target_os = "linux")]
 pub(crate) fn desktop_dark() -> Option<bool> {
+    *DARK.get_or_init(read_desktop_dark)
+}
+
+#[cfg(target_os = "linux")]
+fn read_desktop_dark() -> Option<bool> {
     let reply = desktop_setting("org.freedesktop.appearance", "color-scheme")?;
     // 1 asks for dark, 2 for light, 0 says nothing.
     match portal_number(&reply)? {
@@ -305,6 +345,24 @@ mod tests {
         assert_eq!(portal_number(&still), None);
         assert_eq!(portal_bool(&dark), None);
         assert_eq!(portal_number("uint32"), None);
+    }
+
+    #[test]
+    fn a_setting_asked_ahead_is_asked_once_and_waited_for() {
+        static CELL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let (started, asking) = std::sync::mpsc::channel();
+        let (go, answer) = std::sync::mpsc::channel::<()>();
+
+        ask_ahead(&CELL, move || {
+            started.send(()).unwrap();
+            answer.recv().unwrap();
+            7
+        });
+        asking.recv().unwrap();
+        go.send(()).unwrap();
+
+        // Read while the question may still be out: its answer, never a second question.
+        assert_eq!(*CELL.get_or_init(|| panic!("asked twice")), 7);
     }
 
     #[test]
