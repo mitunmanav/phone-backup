@@ -768,3 +768,46 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      the file manager onto the Phone page. Look for: the file dialogs open, dropped files and
      folders arrive, and copying a video of 4 GB or more to a FAT32 USB stick names it at
      once as too big for that drive while the other files still copy.
+
+## Version 2.5.0: cloud backup (plan 19)
+
+These need a release build with the
+app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
+
+174. [manual] Google sign-in screen: Settings > Cloud > Google Drive, then I understand, connect.
+     Look for: the browser opens Google's own page, which names Phone Backup, shows its logo and
+     says it can see and change only the Drive files used with this app. After Allow, the page
+     says to go back to the app, and the app says "Connected as" your email and "My Drive >
+     Phone Backup".
+175. [manual] Store version sign-in: the same with the Microsoft Store version. Look for: no
+     firewall question from Windows, and the sign-in comes back to the app.
+176. [manual] Saved sign-in: open Windows Credential Manager, Windows Credentials. Look for: an
+     entry starting with PhoneBackup/ for the account. Remove it there, then press Send to cloud
+     on Restore: the app says to sign in again.
+177. [manual] A big file cut off: put a 4 GB video in a backup and send it to Google Drive. Turn
+     Wi-Fi off halfway, then on, and press Send to cloud again. Look for: the send carries on
+     where it stopped, finishes, and Check in cloud says every file matches.
+178. [manual] Sleep: close the laptop lid during a send, open it again and press Send to cloud.
+     Look for: it carries on and finishes; nothing is sent twice.
+179. [manual] Metered connection: connect the PC to a phone's hotspot, set it as metered in
+     Windows, and back up with Send every new backup here on. Look for: the app asks before
+     sending, and Not now sends nothing.
+180. [manual] What Google sees: open drive.google.com, My Drive, Phone Backup. Look for: the
+     backup's folder; with Lock off, photos open there; with Lock on and the backup locked, the
+     files end in .pbenc and do not open.
+181. [manual] Another PC: install Phone Backup on a second PC and connect the same account.
+     Look for: Restore, Backups in your cloud lists the backup; Download to this PC brings it
+     back, its checksums check out, and it restores to a phone.
+182. [manual] Access taken away: remove Phone Backup in your Google Account (Security,
+     Third-party access), then press Send to cloud. Look for: the app says to sign in again and
+     sends nothing.
+183. [manual] OneDrive and Dropbox: steps 174, 176, 177, 180 and 181 with each. Look for: the
+     folder is Apps > Phone Backup, and the sign-in page names Phone Backup.
+184. [manual] Work Microsoft account (if you have one): connect OneDrive with it. Look for: if the
+     organization has not approved the app, Microsoft's page says an admin must approve it, and
+     the Before you connect card had said so.
+185. [manual] Straight to cloud (beta): untick Keep a copy on this PC on the Backup page and back
+     up a phone with photos. Look for: after the send, the photos are gone from the backup
+     folder and Restore says some files are kept only in the cloud; Verify counts them apart;
+     back up again: nothing is copied again; change a photo on the phone and back up: the cloud
+     keeps the old one under history; Download to this PC brings every photo back.
