@@ -394,13 +394,8 @@ impl App {
                 quiet(ui, t, "Find another…", !running)
                     .on_disabled_hover_text("Wait for the job to finish.")
             };
-            if find.clicked()
-                && let Some(dir) = rfd::FileDialog::new()
-                    .set_directory(&self.dest)
-                    .pick_folder()
-            {
-                self.choose(Some(dir.clone()));
-                self.scan(&dir);
+            if find.clicked() {
+                self.find_another();
             }
             if self.backups.is_empty() {
                 wrapped(
@@ -522,12 +517,15 @@ impl App {
                         let must = password::has_password(&f);
                         self.show_ask(Ask::Archive(f, pw, again, None, must));
                     }
-                    if quiet(ui, t, "Open a .zip…", !running).clicked()
-                        && let Some(zip) = rfd::FileDialog::new()
-                            .add_filter("Zip archive", &["zip"])
-                            .pick_file()
-                    {
-                        self.open_zip_picked(zip);
+                    if quiet(ui, t, "Open a .zip…", !running).clicked() {
+                        self.choose_path(
+                            || {
+                                rfd::FileDialog::new()
+                                    .add_filter("Zip archive", &["zip"])
+                                    .pick_file()
+                            },
+                            |app, zip| app.open_zip_picked(zip),
+                        );
                     }
                 }
                 "heic" => {
@@ -800,13 +798,24 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Phone backup".into());
-        let Some(to) = rfd::FileDialog::new()
-            .set_file_name(format!("{name}.zip"))
-            .add_filter("Zip archive", &["zip"])
-            .save_file()
-        else {
-            return;
-        };
+        self.choose_path(
+            move || {
+                rfd::FileDialog::new()
+                    .set_file_name(format!("{name}.zip"))
+                    .add_filter("Zip archive", &["zip"])
+                    .save_file()
+            },
+            move |app, to| app.save_zip_to(folder, password, to),
+        );
+    }
+
+    /// Saves backup `folder` as the zip `to`, encrypted when `password` is given.
+    fn save_zip_to(
+        &mut self,
+        folder: PathBuf,
+        password: Option<zeroize::Zeroizing<String>>,
+        to: PathBuf,
+    ) {
         if inside(&folder, &to) {
             self.tool_msg = Some((
                 "zip",

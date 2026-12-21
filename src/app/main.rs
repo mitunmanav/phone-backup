@@ -984,6 +984,7 @@ impl App {
             || self.stop_tool
             || self.confirm_key_close
             || self.confirm_close
+            || jobs::file_dialog_open()
     }
 
     /// Esc leaves a page for the one it opened from, unless it closed a dialog in this frame
@@ -1072,6 +1073,10 @@ impl eframe::App for App {
         self.stop_tool_dialog(ui.ctx());
         // After the recovery key dialog, so this question shows on top of it.
         self.key_close_question(ui.ctx());
+        // A file dialog open off the window's thread (Linux) shows on top of everything.
+        if jobs::file_dialog_open() {
+            file_dialog_wait(ui.ctx());
+        }
 
         self.esc_after_dialogs(ui.ctx(), dialog_was_open);
         // A side rail when there is room, a strip across the top when not, nothing on the intro.
@@ -1121,6 +1126,17 @@ impl eframe::App for App {
             storage.set_string(key, value);
         }
     }
+}
+
+/// While a file dialog is open off the window's thread (Linux), the window waits for it: a note
+/// says where to look, and nothing behind it can be pressed, so the answer finds the window as
+/// it was when the dialog opened.
+fn file_dialog_wait(ctx: &egui::Context) {
+    egui::Modal::new(egui::Id::unique("file dialog open"))
+        .frame(dialog_frame(ctx))
+        .show(ctx, |ui| {
+            ui.label("Choose in the window that opened, or close it to come back here.");
+        });
 }
 
 #[cfg(test)]

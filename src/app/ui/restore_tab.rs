@@ -718,6 +718,18 @@ impl App {
         }
     }
 
+    /// Asks for another folder of backups, and lists it once one is chosen.
+    pub(crate) fn find_another(&mut self) {
+        let start = self.dest.clone();
+        self.choose_path(
+            move || rfd::FileDialog::new().set_directory(start).pick_folder(),
+            |app, dir| {
+                app.choose(Some(dir.clone()));
+                app.scan(&dir);
+            },
+        );
+    }
+
     /// The backups in the folder. Returns where the chosen one sits, so the cable can leave from it.
     fn backup_list(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Option<f32> {
         let locked = self.running() || self.restore_phase() != Phase::Idle;
@@ -731,13 +743,8 @@ impl App {
                     .clicked();
             });
         });
-        if find
-            && let Some(dir) = rfd::FileDialog::new()
-                .set_directory(&self.dest)
-                .pick_folder()
-        {
-            self.choose(Some(dir.clone()));
-            self.scan(&dir);
+        if find {
+            self.find_another();
         }
         let (line, _) = ui.allocate_exact_size(vec2(w, 22.0), egui::Sense::hover());
         let y = line.center().y;

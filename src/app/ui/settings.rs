@@ -10,13 +10,35 @@ const KEEP_HELPER_NOTE: &str = "Phone Backup Helper stays on the phone after a b
 
 impl App {
     fn change_folder(&mut self) {
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_directory(&self.dest)
-            .pick_folder()
-        {
-            self.dest = dir.clone();
-            self.scan(&dir);
-        }
+        let start = self.dest.clone();
+        self.choose_path(
+            move || rfd::FileDialog::new().set_directory(start).pick_folder(),
+            |app, dir| {
+                app.dest = dir.clone();
+                app.scan(&dir);
+            },
+        );
+    }
+
+    /// Writes the diagnostics to `path`, off the window's thread: asking adb about phones can
+    /// take seconds, or hang.
+    fn save_diagnostics(&mut self, path: PathBuf) {
+        self.diag_working = true;
+        self.diag_err = None;
+        let dest = self.dest.clone();
+        let file = path.clone();
+        self.later(
+            move || disk::write_whole(&file, backup::diagnostics(&dest).as_bytes()),
+            move |app, r| {
+                app.diag_working = false;
+                match r.and_then(|r| r.map_err(|e| e.to_string())) {
+                    Ok(()) => {
+                        let _ = phone::explorer().arg(&path).spawn();
+                    }
+                    Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
+                }
+            },
+        );
     }
 
     /// The backup folder in a read-only box, with Change… beside it.
@@ -352,26 +374,14 @@ impl App {
             } else if self.running() {
                 // It asks adb about the phones, which a job may be using.
                 muted(ui, "Save diagnostics is ready when the job ends.");
-            } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…")
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("phone-backup-diagnostics.txt")
-                    .save_file()
-            {
-                self.diag_working = true;
-                self.diag_err = None;
-                let dest = self.dest.clone();
-                let file = path.clone();
-                self.later(
-                    move || disk::write_whole(&file, backup::diagnostics(&dest).as_bytes()),
-                    move |app, r| {
-                        app.diag_working = false;
-                        match r.and_then(|r| r.map_err(|e| e.to_string())) {
-                            Ok(()) => {
-                                let _ = phone::explorer().arg(&path).spawn();
-                            }
-                            Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
-                        }
+            } else if side_row(ui, t, "\u{E9D9}", "Save diagnostics…") {
+                self.choose_path(
+                    || {
+                        rfd::FileDialog::new()
+                            .set_file_name("phone-backup-diagnostics.txt")
+                            .save_file()
                     },
+                    |app, path| app.save_diagnostics(path),
                 );
             }
             if let Some(e) = &self.diag_err {

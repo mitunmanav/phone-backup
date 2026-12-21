@@ -185,25 +185,34 @@ impl App {
                     "Reading the phone…"
                 })
                 .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_directory(&self.dest)
-                    .set_file_name("phone-report.txt")
-                    .save_file()
             {
-                self.report_working = true;
-                self.report_err = None;
-                let (tx, ctx, serial) = (self.tx.clone(), ui.ctx().clone(), serial.clone());
-                thread::spawn(move || {
-                    let r = crate::jobs::caught(|| backup::phone_report(&serial, &path))
-                        .and_then(|r| r);
-                    if r.is_ok() {
-                        let _ = phone::explorer().arg(&path).spawn();
-                    }
-                    let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
-                    ctx.request_repaint();
-                });
+                let (start, serial) = (self.dest.clone(), serial.clone());
+                self.choose_path(
+                    move || {
+                        rfd::FileDialog::new()
+                            .set_directory(start)
+                            .set_file_name("phone-report.txt")
+                            .save_file()
+                    },
+                    move |app, path| app.save_phone_report(serial, path),
+                );
             }
         }
+    }
+
+    /// Reads the phone with this serial and saves its report at `path`, off the window's thread.
+    fn save_phone_report(&mut self, serial: String, path: PathBuf) {
+        self.report_working = true;
+        self.report_err = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            let r = crate::jobs::caught(|| backup::phone_report(&serial, &path)).and_then(|r| r);
+            if r.is_ok() {
+                let _ = phone::explorer().arg(&path).spawn();
+            }
+            let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
+            ctx.request_repaint();
+        });
     }
 
     /// USB debugging only helps once adb is on this computer. Google's terms come before its

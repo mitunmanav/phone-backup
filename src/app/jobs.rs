@@ -230,6 +230,29 @@ impl App {
         });
     }
 
+    /// Opens a file or folder dialog with `dialog` and hands what was chosen to `then`, never
+    /// when nothing was. On Linux the dialog opens off the window's thread (see [`ask_path`]);
+    /// Windows keeps it on the window's thread, where it belongs to the window.
+    pub(crate) fn choose_path(
+        &mut self,
+        dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+        then: impl FnOnce(&mut App, PathBuf) + Send + 'static,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let tx = self.tx.clone();
+            ask_path(&self.ctx, dialog, move |chosen| {
+                if let Some(path) = chosen {
+                    let _ = tx.send(Event::Then(Box::new(move |app: &mut App| then(app, path))));
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(path) = dialog() {
+            then(self, path);
+        }
+    }
+
     /// The model of the ADB phone with this serial, or the serial when it is gone.
     pub(crate) fn model_of(&self, serial: &str) -> String {
         self.phones
@@ -724,6 +747,44 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
+/// A file or folder dialog opened by [`ask_path`] is open on a thread of its own.
+static FILE_DIALOG: AtomicBool = AtomicBool::new(false);
+
+/// True while a file or folder dialog opened by [`ask_path`] is open: the window waits for it.
+pub(crate) fn file_dialog_open() -> bool {
+    FILE_DIALOG.load(Ordering::Acquire)
+}
+
+/// Opens a file or folder dialog with `dialog` and hands what was chosen, or None, to `then`.
+/// On Linux the dialog runs on a thread of its own, `then` there too, and the window is woken
+/// when it closes: the desktop's dialog may stay open for minutes, and a window that draws
+/// nothing meanwhile is offered to be force quit. A second dialog does not open while one is.
+/// Elsewhere it runs at once, on the calling thread.
+pub(crate) fn ask_path(
+    ctx: &egui::Context,
+    dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    then: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if FILE_DIALOG.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let chosen = caught(dialog).ok().flatten();
+            FILE_DIALOG.store(false, Ordering::Release);
+            then(chosen);
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        then(dialog());
+    }
+}
+
 /// The shortest time between two counts of files passed on to the window.
 const PROGRESS_GAP: Duration = Duration::from_millis(100);
 
@@ -965,6 +1026,23 @@ mod tests {
             egui::Context::default(),
             prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_dialog_on_linux_leaves_the_window_free_while_it_is_open() {
+        let mut app = app();
+        let (answer, asked) = mpsc::channel();
+
+        app.choose_path(move || asked.recv().ok(), |app, dir| app.dest = dir);
+
+        // Back on the window's thread with nothing chosen yet: the window waits for the dialog.
+        assert!(file_dialog_open());
+        answer.send(PathBuf::from("/media/jo/Backups")).unwrap();
+        let chosen = app.rx.recv().unwrap();
+        assert!(!file_dialog_open());
+        app.on_event(chosen);
+        assert_eq!(app.dest, Path::new("/media/jo/Backups"));
     }
 
     #[test]

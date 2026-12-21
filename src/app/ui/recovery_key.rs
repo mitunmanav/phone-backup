@@ -30,25 +30,35 @@ pub(super) fn recovery_dialog(
                     ui.data_mut(|d| d.insert_temp(failed, why));
                 }
             }
-            if quiet(ui, t, "Save printable page…", true).clicked()
-                && let Some(file) = rfd::FileDialog::new()
-                    .set_file_name(format!("Phone Backup recovery key - {name}.html"))
-                    .add_filter("Web page", &["html"])
-                    .save_file()
-            {
-                match disk::write_whole(&file, recovery_page(name, key).as_bytes()) {
-                    Ok(()) => {
-                        ui.data_mut(|d| d.remove::<String>(failed));
-                        let _ = phone::explorer().arg(&file).spawn();
-                    }
-                    Err(e) => {
-                        let why = format!(
-                            "Could not save {}: {e}. Choose another folder, or use Copy instead.",
-                            file.display()
-                        );
-                        ui.data_mut(|d| d.insert_temp(failed, why));
-                    }
-                }
+            if quiet(ui, t, "Save printable page…", true).clicked() {
+                let file_name = format!("Phone Backup recovery key - {name}.html");
+                let page = zeroize::Zeroizing::new(recovery_page(name, key));
+                let ctx = ui.ctx().clone();
+                crate::jobs::ask_path(
+                    ui.ctx(),
+                    move || {
+                        rfd::FileDialog::new()
+                            .set_file_name(file_name)
+                            .add_filter("Web page", &["html"])
+                            .save_file()
+                    },
+                    move |chosen| {
+                        let Some(file) = chosen else { return };
+                        match disk::write_whole(&file, page.as_bytes()) {
+                            Ok(()) => {
+                                ctx.data_mut(|d| d.remove::<String>(failed));
+                                let _ = phone::explorer().arg(&file).spawn();
+                            }
+                            Err(e) => {
+                                let why = format!(
+                                    "Could not save {}: {e}. Choose another folder, or use Copy instead.",
+                                    file.display()
+                                );
+                                ctx.data_mut(|d| d.insert_temp(failed, why));
+                            }
+                        }
+                    },
+                );
             }
         });
         if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
