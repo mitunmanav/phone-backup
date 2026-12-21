@@ -76,7 +76,7 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 
 On Linux (test version), download `phone-backup_<version>_amd64.deb` (Ubuntu, Debian, Linux Mint) or `phone-backup-<version>-1.x86_64.rpm` (Fedora) from the [latest release](https://github.com/mitunmanav/phone-backup/releases/latest) and install it with `sudo apt install ./phone-backup_<version>_amd64.deb` or `sudo dnf install ./phone-backup-<version>-1.x86_64.rpm`. The package adds the USB rule Linux needs to reach a phone, and a menu entry. Linux is a test version: it passes the automatic tests but has not yet been tried on many real computers and phones.
 
-Needs Windows 10 or 11 (64-bit), or a 64-bit Linux (test version), and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
+Needs Windows 10 or 11 (64-bit), or Linux (test version) on a 64-bit Intel or AMD computer with Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer, and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
 
 To check that a download was built by this repository's release workflow, run `gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup` (the same works for the helper APK, the Linux `.deb` and `.rpm`, `SHA256SUMS.txt` and `SHA256SUMS-linux.txt`).
 

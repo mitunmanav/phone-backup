@@ -1463,6 +1463,44 @@ fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debuggin
 }
 
 #[test]
+fn the_linux_packages_and_the_website_name_the_same_oldest_systems() {
+    // glibc 2.39 is what Ubuntu 24.04 (and Linux Mint 22 on it) and Fedora 40 came with; Debian
+    // 12 had 2.36, so Debian starts at 13. A new floor needs new names here and on the website.
+    let (glibc, systems) = (
+        "2.39",
+        "Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer",
+    );
+    let build = read("packaging/linux/build.sh");
+    let lines: Vec<&str> = build.lines().collect();
+    assert!(
+        lines.contains(&format!("glibc_floor={glibc}").as_str()),
+        "packaging/linux/build.sh must refuse a program that needs a glibc newer than {glibc}: `glibc_floor={glibc}`."
+    );
+    for (field, wanted) in [
+        ("Depends:", format!("libc6 (>= {glibc})")),
+        ("Requires:", format!("glibc >= {glibc}")),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(field) && l.contains(&wanted)),
+            "packaging/linux/build.sh: the package's `{field}` line must ask for `{wanted}`, the glibc the website names."
+        );
+    }
+    for rel in [
+        "README.md",
+        "docs/download.html",
+        "docs/index.html",
+        "docs/faq.html",
+    ] {
+        assert!(
+            read(rel).contains(systems),
+            "{rel} must name the oldest Linux systems the packages install on: \"{systems}\"."
+        );
+    }
+}
+
+#[test]
 fn the_linux_menu_entry_starts_the_app_under_the_windows_own_app_id() {
     let lifecycle = read("src/app/lifecycle.rs");
     let id = lifecycle

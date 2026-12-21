@@ -2,8 +2,10 @@
 # Turns the release program into Linux packages: a .deb (Ubuntu, Linux Mint, Debian) and an
 # .rpm (Fedora), both in dist/.
 #   bash packaging/linux/build.sh [--allow-no-helper] [--version 2.2.0-beta.1]
-# Needs dpkg-deb, rpmbuild and rsvg-convert (packages dpkg, rpm and librsvg2-bin on Ubuntu).
-# The version comes from Cargo.toml. Build the program first with ./build-helper.sh.
+# Needs dpkg-deb, rpmbuild, rsvg-convert, readelf and objdump (packages dpkg, rpm, librsvg2-bin
+# and binutils on Ubuntu).
+# The version comes from Cargo.toml unless --version names another. Build the program first with
+# ./build-helper.sh.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +37,25 @@ fi
 # helper instead.
 if ! $allow_no_helper && ! grep -q --binary-files=binary 'classes.dex' "$program"; then
   echo "$program was built without its phone helper. Run ./build-helper.sh first." >&2
+  exit 1
+fi
+# The packages are for 64-bit Intel and AMD computers (amd64, x86_64) only.
+header="$(readelf --file-header "$program")"
+if ! grep -q 'Class: *ELF64' <<<"$header" || ! grep -q 'Machine: *Advanced Micro Devices X86-64' <<<"$header"; then
+  echo "$program is not a 64-bit Intel or AMD (x86-64) program, which is all the packages are for." >&2
+  exit 1
+fi
+# The newest glibc the program asks for decides the oldest system it starts on. The packages and
+# the website promise glibc 2.39: Ubuntu 24.04, Linux Mint 22, Debian 13 and Fedora 40 or newer.
+# A program built on a newer system can ask for more, and would then not start on those.
+glibc_floor=2.39
+needs="$(objdump --dynamic-syms "$program" | { grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+if [ -z "$needs" ]; then
+  echo "$program names no glibc version, so the oldest system it starts on is unknown." >&2
+  exit 1
+fi
+if [ "$(printf '%s\n' "$needs" "$glibc_floor" | sort -V | tail -n 1)" != "$glibc_floor" ]; then
+  echo "$program needs glibc $needs, newer than the $glibc_floor the packages promise. Build it on Ubuntu 24.04." >&2
   exit 1
 fi
 
