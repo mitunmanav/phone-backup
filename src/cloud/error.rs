@@ -16,6 +16,8 @@ pub enum CloudError {
     },
     /// Stop was pressed.
     Stopped,
+    /// The backup has a password that was not entered this session.
+    Locked,
     /// Anything else, in words for the user.
     Other(String),
 }
@@ -40,6 +42,7 @@ impl fmt::Display for CloudError {
             CloudError::Stopped => f.write_str(
                 "You stopped the send. Files sent so far are kept in the cloud; the next send carries on.",
             ),
+            CloudError::Locked => f.write_str(&crate::job::JobError::Locked.to_string()),
             CloudError::Other(words) => f.write_str(words),
         }
     }
