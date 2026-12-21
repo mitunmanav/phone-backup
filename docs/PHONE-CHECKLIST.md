@@ -667,3 +667,8 @@ app installed from its `.deb` or `.rpm` and built with its phone helper (`build-
 152. [manual] Back up to a USB stick, pull the stick out 2 seconds after Done, plug it back in and
      press Verify. Look for: Verify passes. Do the same with Free up space: every phone file it
      deleted is still in the backup.
+153. [manual] Staying awake on Ubuntu 24.04: a laptop on battery, Settings > Power > Automatic
+     Suspend on battery set to 1 minute, a backup that takes over 5 minutes, hands off the laptop.
+     Look for: the laptop stays awake until the backup ends and suspends about a minute after.
+     `the_desktop_is_asked_when_the_first_job_starts_and_let_go_when_the_last_ends` checks the
+     request with a stand-in desktop.
