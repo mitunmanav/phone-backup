@@ -35,7 +35,7 @@ Back up, restore and move your Android phone on Windows, and on Linux as a test 
 <table>
   <tr>
     <td width="25%" valign="top"><b>Free, no limits</b><br>No trial, no paid tier, no feature held back.</td>
-    <td width="25%" valign="top"><b>No account, no cloud</b><br>Your phone goes to your PC and nowhere else.</td>
+    <td width="25%" valign="top"><b>No account with us</b><br>Your phone goes to your PC. To your own Google Drive, OneDrive or Dropbox only if you choose.</td>
     <td width="25%" valign="top"><b>Every file checked</b><br>A SHA-256 checksum for each file, so you can prove the backup is intact.</td>
     <td width="25%" valign="top"><b>Open source</b><br>GPL-3.0. Anyone can read what it does.</td>
   </tr>
@@ -82,8 +82,8 @@ To check that a download was built by this repository's release workflow, run `g
 
 ## Privacy
 
-- No account, ads or tracking. Your data is never sent anywhere.
-- The app only goes online when you click **Get adb** (downloads it from Google) or **Check for updates** (asks GitHub).
+- No account, ads or tracking. We have no server and never see your data.
+- The app goes online only when you click **Get adb** (downloads it from Google), **Check for updates** (asks GitHub), or when you have connected your own cloud and a send or download runs. Then it talks only to that company.
 - To read contacts, calls, messages and the calendar, it installs a small open-source helper on the phone and removes it afterwards.
 - Backups are plain files unless you give one a password with **Lock**. The password is never saved; only the recovery key can stand in for it.
 
@@ -93,7 +93,7 @@ The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both
 
 Work after 1.0 is split into small groups. The plan for every group is in [docs/plans](docs/plans/README.md). How to build, test and check a change is in [AGENTS.md](AGENTS.md).
 
-Not planned: scheduled or cloud backups, app private data (Android blocks it without root), moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this), and anything that needs an account. Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
+Not planned: scheduled backups, app private data (Android blocks it without root), moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this), and anything that needs an account with us. Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
 
 ## Help and contributing
 

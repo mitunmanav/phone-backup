@@ -61,7 +61,6 @@ in parallel without touching the same files much.
 | From the catalog | Why not |
 |---|---|
 | Scheduled backups | Out of scope for a PC app; would need a resident phone app. A phone you choose can back itself up when plugged in while the app is open (`src/auto/`). |
-| Cloud destinations (Drive, Dropbox, WebDAV, SFTP) | Breaks "no cloud"; users can point the backup folder at a synced or network drive. |
 | App private data | Android blocks it without root. |
 | WhatsApp between Android and iPhone | WhatsApp has its own official transfer. |
 | Phone-to-phone without a PC | Every phone maker already ships this; ours is a PC app. |

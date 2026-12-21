@@ -281,7 +281,7 @@ impl App {
                 ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
                 ui.add(
                     egui::Label::new(muted(
-                        "No account and no cloud. Your backups stay on this computer.",
+                        "No account with us. Backups stay on this computer unless you send them to your own cloud.",
                     ))
                     .wrap(),
                 );
