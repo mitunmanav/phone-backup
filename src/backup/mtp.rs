@@ -31,7 +31,9 @@ use crate::store::{plain_path, plain_size, seal_staged_hashed};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
-use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
+use mtp_rs::mtp::{
+    ByteRange, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle, Storage, StorageType,
+};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -87,6 +89,28 @@ thread_local! {
 #[doc(hidden)]
 pub fn mtp_shows_no_storage(on: bool) {
     NO_STORAGE_SHOWN.with(|s| s.set(on));
+}
+
+thread_local! {
+    /// Set only by a scenario test (see [`mtp_lists_only`]).
+    static ONLY_LISTED: std::cell::RefCell<Option<Vec<MtpDeviceInfo>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes backups on this thread see `devices` alone in File transfer mode, never the computer's
+/// own USB devices, which some computers (containers) cannot list at all; None lists the
+/// computer's again. For the scenario tests' pretend phone only: the app never calls it.
+#[doc(hidden)]
+pub fn mtp_lists_only(devices: Option<Vec<MtpDeviceInfo>>) {
+    ONLY_LISTED.with(|l| *l.borrow_mut() = devices);
+}
+
+/// The devices in File transfer mode: the computer's, or those [`mtp_lists_only`] set.
+fn listed() -> Result<Vec<MtpDeviceInfo>, mtp_rs::Error> {
+    match ONLY_LISTED.with(|l| l.borrow().clone()) {
+        Some(devices) => Ok(devices),
+        None => MtpDevice::list_devices(),
+    }
 }
 
 /// The phone's storages, or none while [`mtp_shows_no_storage`] is on.
@@ -211,7 +235,7 @@ pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summ
 }
 
 async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
-    let devices = MtpDevice::list_devices().map_err(phone)?;
+    let devices = listed().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
     let found = only_phone(&devices, |d| d.vendor_id)?;
@@ -400,7 +424,7 @@ pub fn mtp_folders() -> Result<Vec<String>, String> {
 }
 
 async fn folders_mtp() -> Result<Vec<String>, String> {
-    let devices = MtpDevice::list_devices().map_err(phone)?;
+    let devices = listed().map_err(phone)?;
     let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)
         .await
