@@ -43,6 +43,56 @@ impl DropboxHash {
     }
 }
 
+/// Microsoft's QuickXorHash: a 160-bit shift-and-xor of the bytes with the length mixed into
+/// its last eight bytes, in standard base64 (learn.microsoft.com, "QuickXorHash").
+#[derive(Clone, Default)]
+pub(crate) struct QuickXor {
+    cells: [u64; 3],
+    length: u64,
+    shift: usize,
+}
+
+const WIDTH: usize = 160;
+const SHIFT: usize = 11;
+
+impl QuickXor {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        let mut cell = self.shift / 64;
+        let mut offset = self.shift % 64;
+        for i in 0..bytes.len().min(WIDTH) {
+            let last = cell == self.cells.len() - 1;
+            let bits = if last { 32 } else { 64 };
+            // Every WIDTH-th byte lands on the same bits, so those bytes are xored first.
+            let byte = bytes.iter().skip(i).step_by(WIDTH).fold(0u8, |x, b| x ^ b);
+            if offset <= bits - 8 {
+                self.cells[cell] ^= u64::from(byte) << offset;
+            } else {
+                let next = if last { 0 } else { cell + 1 };
+                self.cells[cell] ^= u64::from(byte) << offset;
+                self.cells[next] ^= u64::from(byte) >> (bits - offset);
+            }
+            offset += SHIFT;
+            while offset >= bits {
+                cell = if last { 0 } else { cell + 1 };
+                offset -= bits;
+            }
+        }
+        self.shift = (self.shift + SHIFT * (bytes.len() % WIDTH)) % WIDTH;
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+    }
+
+    pub(crate) fn finish(self) -> String {
+        let mut out = [0u8; 20];
+        out[..8].copy_from_slice(&self.cells[0].to_le_bytes());
+        out[8..16].copy_from_slice(&self.cells[1].to_le_bytes());
+        out[16..].copy_from_slice(&self.cells[2].to_le_bytes()[..4]);
+        for (i, b) in self.length.to_le_bytes().iter().enumerate() {
+            out[12 + i] ^= b;
+        }
+        base64(&out)
+    }
+}
+
 /// `bytes` in standard base64, with `=` padding.
 pub(crate) fn base64(bytes: &[u8]) -> String {
     let mut out = crate::cloud::signin::base64url(bytes)
@@ -57,6 +107,62 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn quick_xor(bytes: &[u8]) -> String {
+        let mut h = QuickXor::default();
+        h.update(bytes);
+        h.finish()
+    }
+
+    #[test]
+    fn quick_xor_matches_published_examples() {
+        // Test vectors from rclone's QuickXorHash, checked against OneDrive.
+        let cases = [
+            ("", "AAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("4a", "SgAAAAAAAAAAAAAAAQAAAAAAAAA="),
+            ("d2964f", "0rDEEwAAAAAAAAAAAwAAAAAAAAA="),
+            ("fda373cc214f4bf0", "/RjFHJgRgicsAR4ACAAAAAAAAAA="),
+            (
+                "d9fbb1841257b695857bc74e7dd19e1f",
+                "O9tHLAghgSvYohKFyMMxnNCHaHg=",
+            ),
+            (
+                "0d60005f9fc221fae612b8196bca2de99ada7926ee",
+                "LR2Z0PjuRYGKQB/mhQAuMrAGZbQ=",
+            ),
+            (
+                "d27ee7977609b62a72eb27946d53d6b5cda1e3959b17dbbc853cf9b4dc23ddd659c1f5d6924f863778",
+                "YJLNK7JR64j9aODWfqDvEe/u6NU=",
+            ),
+            (
+                "3dfc4c714774bc85ba55b1c6fee8ff6345baa84a0a9b2043d2761e6c429acca68a1be51a0ea0447264236df41e56754bba874ca0fa7b3fb4d1d61b57e67d959e41e1db6c43ca827c0bf6502a248da907d7be1f378ee75fe1156bf5ec490ae77c52f822a7a69565368fac91d58d084c0a9fdd1271afaa0d2837939590cdaaa805ef034b5e2940e180d33bd6c0c15410865f134e4766e96c3d62338767b93d1ecb82fe9685c41d32f47ea31e51c122d9ab202269e535a9307a70f3cf4c79eda070caadc0b29085181d67717e32602aff39a09c4b938a8bfd34587fb0350537",
+                "QX/YEpG0gDsmhEpCdWhsxDzsfVE=",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(quick_xor(&unhex(input)), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn quick_xor_is_the_same_however_the_bytes_arrive() {
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+        let whole = quick_xor(&bytes);
+        for piece in [1, 7, 159, 160, 161, 1000] {
+            let mut h = QuickXor::default();
+            for chunk in bytes.chunks(piece) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finish(), whole, "pieces of {piece}");
+        }
+    }
 
     fn dropbox(bytes: &[u8], piece: usize) -> String {
         let mut h = DropboxHash::default();
