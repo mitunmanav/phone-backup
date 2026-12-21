@@ -147,6 +147,9 @@ const USERS: &str = "pm list users";
 /// The note of a backup on a phone with another user, such as a work profile or a dual-app copy.
 const OTHER_USERS_NOTE: &str = "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up.";
 
+/// The note of a backup with "Check file contents" on a phone that has no `sha256sum`.
+const CANNOT_HASH_NOTE: &str = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+
 /// True when `pm list users` printed a user other than the main user 0. Anything unexpected,
 /// including a failed command, counts as no other user, so the check never fails a backup.
 fn has_other_users(out: &str) -> bool {
@@ -702,12 +705,15 @@ pub fn adb_backup_run(
     let files = jobs.len();
     // Every file this run looked at, copied or already there.
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
-    let changed = if pick.check_contents {
+    let (changed, cannot_hash) = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
         changed_inside(phone, &jobs, &disk, report)?
     } else {
-        HashSet::new()
+        (HashSet::new(), false)
     };
+    if cannot_hash {
+        notes.push(CANNOT_HASH_NOTE.into());
+    }
     jobs.retain(|j| changed.contains(&j.remote) || disk.needs_copy(j));
     let needed = room_needed(&jobs, |p| disk.stamp(p), disk.fat);
     // The drive the backup folder is on, which may be another one than `dest`'s when the
@@ -857,15 +863,27 @@ pub fn adb_backup_run(
 /// The phone paths of the `jobs` the quick check would skip (same size and time) whose
 /// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
 /// compared with that of the copy on this computer. A file the phone gave no sum for, or whose
-/// copy cannot be read, counts as changed. Err when Stop was pressed or the phone went away
-/// meanwhile.
+/// copy cannot be read, counts as changed. Returns false as the second value, with nothing
+/// checked, when the phone cannot make checksums; also false when there was nothing to check.
+/// Err when Stop was pressed or the phone went away meanwhile.
 fn changed_inside(
     phone: &dyn Device,
     jobs: &[Job],
     disk: &Disk,
     report: &dyn Fn(Msg),
-) -> Result<HashSet<String>, String> {
+) -> Result<(HashSet<String>, bool), String> {
     let same: Vec<&Job> = jobs.iter().filter(|j| !disk.needs_copy(j)).collect();
+    if same.is_empty() {
+        return Ok((HashSet::new(), false));
+    }
+    // A phone without sha256sum cannot check contents: ask once, so its files are not hashed
+    // in vain and the backup says that size and date were all it could compare.
+    if !phone.can_hash() {
+        if let Some(why) = phone.interrupted() {
+            return Err(why.into());
+        }
+        return Ok((HashSet::new(), true));
+    }
     let paths: Vec<&str> = same.iter().map(|j| j.remote.as_str()).collect();
     let checked = |done: usize, total: usize, now: String| {
         if total > 0 {
@@ -922,7 +940,7 @@ fn changed_inside(
             changed.insert(j.remote.clone());
         }
     }
-    Ok(changed)
+    Ok((changed, false))
 }
 
 /// Lists one storage of the phone, its folder there and in the backup, and plans its picked
@@ -3738,7 +3756,8 @@ mod tests {
         }
 
         /// Checklist step 67: a file changed in place, with the same size and time, is copied
-        /// only when Check file contents is on.
+        /// only when Check file contents is on. On a phone that cannot make checksums, only
+        /// size and date are compared and the backup says so.
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn check_file_contents_finds_a_file_changed_in_place() {
@@ -3765,20 +3784,24 @@ mod tests {
             );
 
             let off = adb_backup(&phone(), "E2E", tmp.path(), pick.clone(), &quiet).unwrap();
+            // Read this run's report before the next backup overwrites it.
+            let off_copied = copied_under(&off.root, "E2E-contents");
+            let can_hash = phone().can_hash();
             let on = Pick {
                 check_contents: true,
                 ..pick
             };
             let on = adb_backup(&phone(), "E2E", tmp.path(), on, &quiet).unwrap();
+            let on_copied = copied_under(&on.root, "E2E-contents");
 
-            assert_eq!(
-                copied_under(&off.root, "E2E-contents"),
-                Vec::<String>::new()
-            );
-            assert_eq!(
-                copied_under(&on.root, "E2E-contents"),
-                ["files/E2E-contents/a.txt"]
-            );
+            assert_eq!(off_copied, Vec::<String>::new());
+            if !can_hash {
+                assert_eq!(on_copied, Vec::<String>::new());
+                let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+                assert!(on.notes.iter().any(|n| n == note), "{:?}", on.notes);
+                return;
+            }
+            assert_eq!(on_copied, ["files/E2E-contents/a.txt"]);
             let path = "files/E2E-contents/a.txt";
             assert_eq!(fs::read_to_string(first.root.join(path)).unwrap(), "X2\n");
             let runs = runs(&first.root);

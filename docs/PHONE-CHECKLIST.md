@@ -278,11 +278,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
     (it turns `c2` into `X2`). Back up again with Check file
     contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
-    copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
-    off again and close and reopen the app: the setting stays off.
-    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`; the
-    emulator run leaves it out, as there the plain backup also copied files that did not change,
-    for a reason not yet found.
+    copies that one file, keeps its old copy in history, and copies nothing else. On a phone
+    that cannot make checksums (Android 6), on copies nothing and the result says file contents
+    were not checked, so files were compared by size and date only. Then turn it off again and
+    close and reopen the app: the setting stays off.
+    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`, and the
+    emulator run tests it too.
 68. [manual] Do step 67 again in File transfer mode (USB debugging off). Look for: with Check file
     contents on, the backup takes about as long as reading every file, copies only the changed
     file, and the history gets no copies of unchanged files.

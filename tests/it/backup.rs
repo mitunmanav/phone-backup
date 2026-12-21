@@ -631,6 +631,27 @@ fn checking_contents_copies_a_file_changed_without_a_new_size_or_time() {
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
 }
 
+#[test]
+fn checking_contents_on_a_phone_without_sha256sum_copies_nothing_unchanged_and_says_so() {
+    let phone = phone_with_photos();
+    let dest = folder();
+    back_up(&phone, dest.path());
+    phone.drop_sha256sum();
+    let pick = Pick {
+        check_contents: true,
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!(s.copied, 0);
+    let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
+    assert!(s.notes.iter().any(|n| n == note), "{:?}", s.notes);
+    let report = fs::read_to_string(s.root.join(REPORT)).unwrap();
+    assert!(report.contains(note), "{report}");
+}
+
 /// What a backup with "Check file contents" said while it checked.
 struct Checked {
     ended: Result<(), String>,
