@@ -97,8 +97,7 @@ impl OneWindow {
     /// system cannot tell, the window runs anyway: refusing to start would help no one.
     #[cfg(not(windows))]
     pub(crate) fn claim(name: &str) -> Option<OneWindow> {
-        let dir = lock_dir(|key| env::var_os(key), &env::temp_dir());
-        let path = dir.join(format!("{name}.lock"));
+        let path = lock_file(|key| env::var_os(key), &env::temp_dir(), user_id(), name);
         let Ok(file) = fs::File::options()
             .create(true)
             .truncate(false)
@@ -131,15 +130,40 @@ impl Drop for OneWindow {
     }
 }
 
-/// The folder the one-window lock is kept in off Windows: the user's own runtime folder
+/// The file the one-window lock `name` is kept in off Windows: in the user's own runtime folder
 /// (`XDG_RUNTIME_DIR`), which no other user can reach and which the system empties at sign-out.
-/// The temporary folder, shared by every user, only when that is not set.
+/// When that is not set, as after `su` or `startx`, in the temporary folder every user shares,
+/// under a name with the user's number (`user`): one user's lock never stands in another's way,
+/// and no user can take another's.
 #[cfg(not(windows))]
-fn lock_dir(env: impl Fn(&str) -> Option<std::ffi::OsString>, temp: &Path) -> std::path::PathBuf {
-    env("XDG_RUNTIME_DIR")
+fn lock_file(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    temp: &Path,
+    user: Option<u32>,
+    name: &str,
+) -> std::path::PathBuf {
+    match env("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| temp.to_path_buf())
+    {
+        Some(own) => own.join(format!("{name}.lock")),
+        None => match user {
+            Some(user) => temp.join(format!("{name}-{user}.lock")),
+            None => temp.join(format!("{name}.lock")),
+        },
+    }
+}
+
+/// The number of the user this app runs as: the owner of its own entry in /proc. None where
+/// the system does not say.
+#[cfg(not(windows))]
+fn user_id() -> Option<u32> {
+    #[cfg(unix)]
+    return fs::metadata("/proc/self")
+        .ok()
+        .map(|m| std::os::unix::fs::MetadataExt::uid(&m));
+    #[cfg(not(unix))]
+    None
 }
 
 /// Tells the user a window is already open, for a second window that will not start.
@@ -444,13 +468,31 @@ mod tests {
         let temp = Path::new("/tmp");
         let runtime =
             |set: &'static str| move |key: &str| (key == "XDG_RUNTIME_DIR").then(|| set.into());
+        let lock = |env: &dyn Fn(&str) -> Option<std::ffi::OsString>, user| {
+            lock_file(env, temp, user, "PhoneBackup-one-window")
+        };
         assert_eq!(
-            lock_dir(runtime("/run/user/1000"), temp),
-            Path::new("/run/user/1000")
+            lock(&runtime("/run/user/1000"), Some(1000)),
+            Path::new("/run/user/1000/PhoneBackup-one-window.lock")
         );
-        // A relative folder would depend on where the app was started from.
-        assert_eq!(lock_dir(runtime("run"), temp), temp);
-        assert_eq!(lock_dir(|_| None, temp), temp);
+        // A relative folder would depend on where the app was started from. In the shared
+        // temporary folder each user has a lock of their own.
+        assert_eq!(
+            lock(&runtime("run"), Some(1000)),
+            temp.join("PhoneBackup-one-window-1000.lock")
+        );
+        assert_eq!(
+            lock(&|_: &str| None, Some(1001)),
+            temp.join("PhoneBackup-one-window-1001.lock")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_user_this_app_runs_as_is_known_on_linux() {
+        use std::os::unix::fs::MetadataExt;
+        let mine = tempfile::tempfile().unwrap().metadata().unwrap().uid();
+        assert_eq!(user_id(), Some(mine));
     }
 
     /// A name no real window and no other test uses.
