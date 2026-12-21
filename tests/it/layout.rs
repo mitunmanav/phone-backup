@@ -1511,6 +1511,30 @@ fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debuggin
 }
 
 #[test]
+fn the_guide_installs_on_linux_with_the_download_pages_commands() {
+    // The README sends Linux users to the guide, which starts with the download.
+    let download = read("docs/download.html");
+    let guide = read("docs/guide.html");
+    let commands: Vec<&str> = download
+        .split("<code>")
+        .skip(1)
+        .filter_map(|c| c.split("</code>").next())
+        .filter(|c| c.starts_with("sudo apt install ") || c.starts_with("sudo dnf install "))
+        .collect();
+    assert_eq!(
+        commands.len(),
+        2,
+        "docs/download.html gives the apt and the dnf command."
+    );
+    for command in commands {
+        assert!(
+            guide.contains(&format!("<code>{command}</code>")),
+            "docs/guide.html must install the Linux package as docs/download.html does: `{command}`."
+        );
+    }
+}
+
+#[test]
 fn installing_the_linux_packages_wakes_only_phones_with_usb_debugging() {
     // An "add" event for every USB device runs every other program's plug-in rules again.
     let rule = read("packaging/linux/70-phone-backup.rules");
