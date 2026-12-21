@@ -81,8 +81,9 @@ pub trait Remote: Send + Sync {
     /// The folders directly in the app's folder: one per backup.
     fn folders(&self) -> Result<Vec<String>, CloudError>;
 
-    /// Sends `len` bytes from `src` to a new file at `rel`, making its folders as needed, and
-    /// gives the file as the cloud now lists it. A session saved in `resume` is carried on
+    /// Sends `len` bytes from `src` to the file `rel`, making its folders as needed and
+    /// replacing a file already there, and gives the file as the cloud now lists it. The file
+    /// appears under `rel` only once every byte arrived. A session saved in `resume` is carried on
     /// from the byte the company says it has. `sent` hears the bytes sent so far.
     fn upload(
         &self,
