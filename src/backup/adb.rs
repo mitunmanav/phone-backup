@@ -863,8 +863,9 @@ pub fn adb_backup_run(
 /// The phone paths of the `jobs` the quick check would skip (same size and time) whose
 /// contents differ from the backup's: the phone hashes them in batches and each SHA-256 is
 /// compared with that of the copy on this computer. A file the phone gave no sum for, or whose
-/// copy cannot be read, counts as changed. Returns false as the second value, with nothing
-/// checked, when the phone cannot make checksums; also false when there was nothing to check.
+/// copy cannot be read, counts as changed. The second value is true, with nothing checked,
+/// when the phone cannot make checksums; it is false when the check ran or there was nothing
+/// to check.
 /// Err when Stop was pressed or the phone went away meanwhile.
 fn changed_inside(
     phone: &dyn Device,

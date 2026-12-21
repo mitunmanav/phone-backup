@@ -645,6 +645,7 @@ fn checking_contents_on_a_phone_without_sha256sum_copies_nothing_unchanged_and_s
     let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
 
     assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
     assert_eq!(s.copied, 0);
     let note = "This phone cannot make checksums, so file contents were not checked: files were compared by size and date only.";
     assert!(s.notes.iter().any(|n| n == note), "{:?}", s.notes);
