@@ -5,8 +5,8 @@ use phone_backup::backup::adb_backup;
 use phone_backup::backup::{update_sums, verify};
 use phone_backup::job::JobError;
 use phone_backup::library::{
-    HISTORY, delete_backup, file_as_of, merge_backups, open_archive, runs, save_archive,
-    saved_backups,
+    HISTORY, delete_backup, file_as_of, merge_backups, open_archive, rename_backup, runs,
+    save_archive, saved_backups,
 };
 use phone_backup::password::{
     LOCK, Scope, forget, has_password, protect, set_password, unlock, unprotect,
@@ -134,6 +134,25 @@ fn an_archive_opened_elsewhere_merges_back_as_already_there() {
 
     assert!(said.starts_with("Copied 0 files. 5 files were"), "{said}");
     assert!(verify(&root, &|_| {}).is_ok());
+}
+
+/// On a FAT or exFAT drive the folder is found by its name in any capitals, so the rename
+/// must still change them.
+#[test]
+fn a_backup_renamed_only_in_capitals_takes_the_new_capitals() {
+    let dir = folder();
+    let old = dir.path().join("pixel 8");
+    backup(&old, &PHONE);
+
+    let moved = rename_backup(&old, "Pixel 8").unwrap();
+
+    assert_eq!(moved, dir.path().join("Pixel 8"));
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["Pixel 8"]);
+    assert!(verify(&moved, &|_| {}).is_ok());
 }
 
 #[cfg(unix)]

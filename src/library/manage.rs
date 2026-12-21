@@ -46,8 +46,16 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     }
     // Never while another run uses the backup: it would go on writing under the old name.
     let mut only_run = crate::disk::lock_backup(path)?;
-    // A folder rename is all or nothing.
-    crate::disk::rename_patiently(path, &new).map_err(|e| {
+    // A folder rename is all or nothing. On Linux a FAT or exFAT drive takes a name in other
+    // capitals for the folder itself and leaves the rename undone: it goes by another name.
+    #[cfg(target_os = "linux")]
+    let renamed = match itself {
+        true => rename_in_two(path, &new),
+        false => crate::disk::rename_patiently(path, &new),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let renamed = crate::disk::rename_patiently(path, &new);
+    renamed.map_err(|e| {
         format!(
             concat!(
                 crate::system_name!(),
@@ -60,9 +68,34 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(new)
 }
 
-/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not.
+/// True when `a` and `b` are known to be one folder. Two that cannot be looked at are not. On
+/// Linux a FAT or exFAT drive finds a folder by its name in any capitals, but names it as asked:
+/// there the folder itself tells.
 fn same_folder(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if matches!((crate::disk::file_id(a), crate::disk::file_id(b)), (Ok(a), Ok(b)) if a == b) {
+        return true;
+    }
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Renames the folder `path` to `new`, its own name in other capitals, through a name of its
+/// own beside it, which a crash in between leaves as a backup anyone can see and rename.
+#[cfg(target_os = "linux")]
+fn rename_in_two(path: &Path, new: &Path) -> io::Result<()> {
+    let mut between = path.as_os_str().to_os_string();
+    between.push(" (renaming)");
+    let between = PathBuf::from(between);
+    if fs::symlink_metadata(&between).is_ok() {
+        return Err(io::Error::other(format!(
+            "{} is in the way",
+            between.display()
+        )));
+    }
+    crate::disk::rename_patiently(path, &between)?;
+    crate::disk::rename_patiently(&between, new).inspect_err(|_| {
+        let _ = crate::disk::rename_patiently(&between, path);
+    })
 }
 
 /// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
@@ -997,6 +1030,20 @@ mod tests {
             .collect();
         assert_eq!(names, ["Pixel 8"]);
         assert_eq!(folder_size(&moved), 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("pixel 8");
+        put(&a, &[("files/x.jpg", "12345")]);
+        fs::create_dir(root.path().join("pixel 8 (renaming)")).unwrap();
+
+        assert!(rename_in_two(&a, &root.path().join("Pixel 8")).is_err());
+
+        assert_eq!(folder_size(&a), 5);
+        assert!(!root.path().join("Pixel 8").exists());
     }
 
     #[test]
