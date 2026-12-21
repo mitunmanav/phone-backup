@@ -237,6 +237,137 @@ impl OneDrive {
     }
 }
 
+impl OneDrive {
+    /// Sends a file in pieces through an upload session, carrying on a session saved in `resume`
+    /// from the byte Microsoft expects next. The session's address is the key to it, so it is
+    /// sent no sign-in key, as Microsoft asks.
+    fn upload_in_parts(
+        &self,
+        rel: &str,
+        src: &mut dyn Source,
+        len: u64,
+        resume: &dyn Resume,
+        sent: &dyn Fn(u64),
+    ) -> Result<Value, CloudError> {
+        let web = self.keys.web();
+        let read_failed =
+            |e: std::io::Error| CloudError::Other(format!("Could not read the file to send: {e}."));
+        let mut at = 0;
+        let mut session = resume.load();
+        if let Some(url) = &session {
+            match self.expected(url)? {
+                Some(next) => at = next,
+                None => session = None,
+            }
+        }
+        let session = match session {
+            Some(url) => url,
+            None => {
+                at = 0;
+                let made = self.ask(
+                    Call::post(format!("{}/createUploadSession", self.item(rel)))
+                        .json(&json!({"item": {"@microsoft.graph.conflictBehavior": "replace"}})),
+                )?;
+                let url = made["uploadUrl"]
+                    .as_str()
+                    .filter(|u| u.starts_with("https://") || cfg!(test))
+                    .ok_or_else(|| CloudError::Other("Microsoft gave no upload session.".into()))?
+                    .to_string();
+                resume.save(&url);
+                url
+            }
+        };
+        sent(at);
+        let mut part = vec![0u8; PART.min(len.max(1)) as usize];
+        let mut stalls = 0u32;
+        loop {
+            if crate::job::stopped() {
+                return Err(CloudError::Stopped);
+            }
+            src.seek(SeekFrom::Start(at)).map_err(read_failed)?;
+            let n = PART.min(len - at) as usize;
+            src.read_exact(&mut part[..n]).map_err(read_failed)?;
+            let end = (at + n as u64).saturating_sub(1);
+            let call = Call::put(&session)
+                .header("Content-Range", format!("bytes {at}-{end}/{len}"))
+                .bytes("application/octet-stream", part[..n].to_vec());
+            let next = match web.send(&call) {
+                Ok(reply) if reply.status == 200 || reply.status == 201 => {
+                    sent(len);
+                    return reply
+                        .json()
+                        .map_err(|e| CloudError::Other(e.words("Microsoft")));
+                }
+                Ok(reply) if reply.status == 202 => {
+                    next_expected(&reply.json().unwrap_or_default())
+                }
+                Ok(reply) if reply.status == 404 => {
+                    resume.clear();
+                    return Err(CloudError::Other(
+                        "Microsoft ended the upload session. Press Try again to start that file again.".into(),
+                    ));
+                }
+                Ok(reply) if reply.status < 500 && reply.status != 429 => {
+                    return Err(refused(&reply));
+                }
+                _ => {
+                    stalls += 1;
+                    if stalls > 8
+                        || !self
+                            .wait
+                            .wait(std::time::Duration::from_secs(1 << stalls.min(6)))
+                    {
+                        return Err(CloudError::Other(
+                            "The connection to Microsoft kept dropping. The upload carries on from where it stopped next time.".into(),
+                        ));
+                    }
+                    match self.expected(&session)? {
+                        Some(n) => Some(n),
+                        None => {
+                            resume.clear();
+                            return Err(CloudError::Other(
+                                "Microsoft ended the upload session. Press Try again to start that file again.".into(),
+                            ));
+                        }
+                    }
+                }
+            };
+            let next = next.unwrap_or(at);
+            if next > at {
+                stalls = 0;
+            }
+            at = next.min(len);
+            sent(at);
+        }
+    }
+
+    /// The byte the session `url` expects next, or None when Microsoft no longer knows it.
+    fn expected(&self, url: &str) -> Result<Option<u64>, CloudError> {
+        let reply = self
+            .keys
+            .web()
+            .send_retrying(&Call::get(url), &*self.wait)
+            .map_err(|e| CloudError::Other(e.words("Microsoft")))?;
+        match reply.status {
+            404 => Ok(None),
+            _ if reply.ok() => Ok(Some(
+                next_expected(&reply.json().unwrap_or_default()).unwrap_or(0),
+            )),
+            _ => Err(refused(&reply)),
+        }
+    }
+}
+
+/// The first byte of the first range in `nextExpectedRanges`.
+fn next_expected(json: &Value) -> Option<u64> {
+    json["nextExpectedRanges"][0]
+        .as_str()?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// A file as Microsoft lists it.
 fn entry_of(rel: &str, item: &Value) -> Entry {
     Entry {
@@ -283,7 +414,11 @@ impl Remote for OneDrive {
         resume: &dyn Resume,
         sent: &dyn Fn(u64),
     ) -> Result<Entry, CloudError> {
-        let _ = resume;
+        if len > ONE_REQUEST || resume.load().is_some() {
+            let item = self.upload_in_parts(rel, src, len, resume, sent)?;
+            resume.clear();
+            return Ok(entry_of(rel, &item));
+        }
         let mut bytes = Vec::with_capacity(len as usize);
         src.take(len)
             .read_to_end(&mut bytes)
@@ -598,6 +733,7 @@ pub(crate) mod tests {
                         .unwrap()
                         .parse()
                         .unwrap();
+                    session.total = range.rsplit('/').next().unwrap().parse().unwrap();
                     assert_eq!(from, session.got.len(), "pieces come in order");
                     let mut body = seen.body.clone();
                     assert!(body.len() < 60 << 20);
@@ -613,7 +749,7 @@ pub(crate) mod tests {
                     );
                     session.got.extend_from_slice(&body);
                 }
-                if session.got.len() as u64 == session.total {
+                if session.total > 0 && session.got.len() as u64 == session.total {
                     let done = sessions.remove(rest).unwrap();
                     drop(sessions);
                     return Answer::json(201, &self.put_file(&done.path, done.got).to_string());
@@ -903,6 +1039,111 @@ pub(crate) mod tests {
         assert_eq!((space.used, space.total), (1000, Some(5_368_709_120)));
         assert_eq!(space.account, "anna@outlook.com");
         assert_eq!(d.space().unwrap_err(), CloudError::SignInAgain("Microsoft"));
+    }
+
+    #[derive(Default)]
+    struct Kept(Mutex<Option<String>>);
+
+    impl Resume for Kept {
+        fn load(&self) -> Option<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, session: &str) {
+            *self.0.lock().unwrap() = Some(session.into());
+        }
+        fn clear(&self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    fn video(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 17 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_big_file_goes_up_in_pieces_of_320_kib_multiples_without_the_key() {
+        let (d, fake, _server) = onedrive_with(FakeOneDrive::default());
+        let bytes = video(ONE_REQUEST as usize + PART as usize + 999);
+
+        let got = d
+            .upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &Kept::default(),
+                &|_| {},
+            )
+            .unwrap();
+
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+        let mut h = crate::cloud::hash::QuickXor::default();
+        h.update(&bytes);
+        assert_eq!(got.print, Some(h.finish()));
+    }
+
+    #[test]
+    fn a_piece_cut_off_or_a_restart_carries_on_from_the_byte_microsoft_expects() {
+        let (mut d, fake, server) = onedrive_with(FakeOneDrive {
+            cut_next_part_at: Mutex::new(Some(123_456)),
+            ..FakeOneDrive::default()
+        });
+        let bytes = video(ONE_REQUEST as usize + 5);
+        let kept = Kept::default();
+        struct Stopped;
+        impl Wait for Stopped {
+            fn wait(&self, _: Duration) -> bool {
+                false
+            }
+        }
+        d.wait = Arc::new(Stopped);
+        let len = bytes.len() as u64;
+        assert!(
+            d.upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                len,
+                &kept,
+                &|_| {}
+            )
+            .is_err()
+        );
+        assert!(kept.load().is_some());
+
+        d.wait = Arc::new(NoWait);
+        let from = Mutex::new(None);
+        d.upload(
+            "Pixel_1/files/v.mp4",
+            &mut std::io::Cursor::new(bytes.clone()),
+            len,
+            &kept,
+            &|n| {
+                from.lock().unwrap().get_or_insert(n);
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*from.lock().unwrap(), Some(123_456));
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+        let sessions = server
+            .seen()
+            .iter()
+            .filter(|s| s.path.contains("createUploadSession"))
+            .count();
+        assert_eq!(sessions, 1);
+        assert!(kept.load().is_none());
+    }
+
+    #[test]
+    fn the_next_byte_is_read_from_next_expected_ranges() {
+        assert_eq!(
+            next_expected(&json!({"nextExpectedRanges": ["327680-"]})),
+            Some(327_680)
+        );
+        assert_eq!(
+            next_expected(&json!({"nextExpectedRanges": ["0-99", "200-"]})),
+            Some(0)
+        );
+        assert_eq!(next_expected(&json!({})), None);
     }
 
     #[test]
