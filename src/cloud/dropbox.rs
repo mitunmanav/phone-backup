@@ -240,7 +240,12 @@ impl Remote for Dropbox {
         resume: &dyn Resume,
         sent: &dyn Fn(u64),
     ) -> Result<Entry, CloudError> {
-        let _ = resume;
+        if len > ONE_REQUEST || resume.load().is_some() {
+            let file = self.upload_in_parts(rel, src, len, resume, sent)?;
+            resume.clear();
+            return entry_of(&file)
+                .ok_or_else(|| CloudError::Other("Dropbox listed the file oddly.".into()));
+        }
         let mut bytes = Vec::with_capacity(len as usize);
         src.take(len)
             .read_to_end(&mut bytes)
@@ -314,6 +319,117 @@ impl Remote for Dropbox {
             &*self.wait,
         );
         self.keys.forget()
+    }
+}
+
+impl Dropbox {
+    /// Sends a file in parts through an upload session, carrying on a session saved in
+    /// `resume`: Dropbox says which byte it expects when told the wrong one.
+    fn upload_in_parts(
+        &self,
+        rel: &str,
+        src: &mut dyn Source,
+        len: u64,
+        resume: &dyn Resume,
+        sent: &dyn Fn(u64),
+    ) -> Result<Value, CloudError> {
+        let read_failed =
+            |e: std::io::Error| CloudError::Other(format!("Could not read the file to send: {e}."));
+        let mut part = vec![0u8; PART.min(len.max(1)) as usize];
+        let mut read = |src: &mut dyn Source, at: u64, n: usize| -> Result<Vec<u8>, CloudError> {
+            src.seek(SeekFrom::Start(at)).map_err(read_failed)?;
+            src.read_exact(&mut part[..n]).map_err(read_failed)?;
+            Ok(part[..n].to_vec())
+        };
+        let (session, mut at) = match resume.load() {
+            // Dropbox tells the byte it expects at the first call.
+            Some(id) => (id, 0),
+            None => {
+                let n = PART.min(len) as usize;
+                let first = read(src, 0, n)?;
+                let reply = self.keys.send(
+                    &self
+                        .content("files/upload_session/start", &json!({"close": false}))
+                        .bytes("application/octet-stream", first),
+                    &*self.wait,
+                )?;
+                if !reply.ok() {
+                    return Err(refused(&reply));
+                }
+                let id = reply
+                    .json()
+                    .map_err(|e| CloudError::Other(e.words("Dropbox")))?["session_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| CloudError::Other("Dropbox gave no upload session.".into()))?;
+                resume.save(&id);
+                (id, n as u64)
+            }
+        };
+        sent(at);
+        let mut stalls = 0u32;
+        loop {
+            if crate::job::stopped() {
+                return Err(CloudError::Stopped);
+            }
+            let last = len - at <= PART;
+            let n = PART.min(len - at) as usize;
+            let body = read(src, at, n)?;
+            let cursor = json!({"session_id": session, "offset": at});
+            let call = match last {
+                true => self.content(
+                    "files/upload_session/finish",
+                    &json!({"cursor": cursor, "commit": commit(rel)}),
+                ),
+                false => self.content(
+                    "files/upload_session/append_v2",
+                    &json!({"cursor": cursor, "close": false}),
+                ),
+            }
+            .bytes("application/octet-stream", body);
+            match self.keys.send_once(&call)? {
+                Ok(reply) if reply.ok() && last => {
+                    sent(len);
+                    return reply
+                        .json()
+                        .map_err(|e| CloudError::Other(e.words("Dropbox")));
+                }
+                Ok(reply) if reply.ok() => {
+                    at += n as u64;
+                    stalls = 0;
+                }
+                Ok(reply) if reply.status == 409 => {
+                    let json = reply.json().unwrap_or_default();
+                    match json["error"]["lookup_failed"]["correct_offset"].as_u64() {
+                        Some(right) => at = right.min(len),
+                        None if summary(&reply).contains("not_found") => {
+                            resume.clear();
+                            return Err(CloudError::Other(
+                                "Dropbox ended the upload session. Press Try again to start that file again.".into(),
+                            ));
+                        }
+                        None => return Err(refused(&reply)),
+                    }
+                }
+                Ok(reply) if reply.status < 500 && reply.status != 429 => {
+                    return Err(refused(&reply));
+                }
+                // Cut off or busy: the next try is told which byte Dropbox expects.
+                _ => {
+                    stalls += 1;
+                    if stalls > 8
+                        || !self
+                            .wait
+                            .wait(std::time::Duration::from_secs(1 << stalls.min(6)))
+                    {
+                        return Err(CloudError::Other(
+                            "The connection to Dropbox kept dropping. The upload carries on from where it stopped next time.".into(),
+                        ));
+                    }
+                }
+            }
+            sent(at);
+        }
     }
 }
 
@@ -770,6 +886,88 @@ pub(crate) mod tests {
         assert_eq!((space.used, space.total), (2048, Some(2_147_483_648)));
         assert!(*fake.revoked.lock().unwrap());
         assert_eq!(d.space().unwrap_err(), CloudError::SignInAgain("Dropbox"));
+    }
+
+    #[derive(Default)]
+    struct Kept(Mutex<Option<String>>);
+
+    impl Resume for Kept {
+        fn load(&self) -> Option<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, session: &str) {
+            *self.0.lock().unwrap() = Some(session.into());
+        }
+        fn clear(&self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    fn video(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 13 % 241) as u8).collect()
+    }
+
+    #[test]
+    fn a_big_file_goes_up_in_parts_of_4_mib_multiples() {
+        let (d, fake, _server) = dropbox_with(FakeDropbox::default());
+        let bytes = video(2 * PART as usize + 4321);
+
+        let got = d
+            .upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &Kept::default(),
+                &|_| {},
+            )
+            .unwrap();
+
+        assert_eq!(fake.file("/Pixel_1/files/v.mp4").unwrap(), bytes);
+        let mut h = crate::cloud::hash::DropboxHash::default();
+        h.update(&bytes);
+        assert_eq!(got.print, Some(h.finish()));
+    }
+
+    #[test]
+    fn a_part_cut_off_or_a_restart_carries_on_from_the_byte_dropbox_expects() {
+        let (mut d, fake, _server) = dropbox_with(FakeDropbox {
+            cut_next_part_at: Mutex::new(Some(1_000_000)),
+            ..FakeDropbox::default()
+        });
+        let bytes = video(2 * PART as usize + 9);
+        let kept = Kept::default();
+        struct Stopped;
+        impl Wait for Stopped {
+            fn wait(&self, _: Duration) -> bool {
+                false
+            }
+        }
+        d.wait = Arc::new(Stopped);
+        let len = bytes.len() as u64;
+        assert!(
+            d.upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                len,
+                &kept,
+                &|_| {}
+            )
+            .is_err()
+        );
+        assert!(kept.load().is_some());
+
+        d.wait = Arc::new(NoWait);
+        d.upload(
+            "Pixel_1/files/v.mp4",
+            &mut std::io::Cursor::new(bytes.clone()),
+            len,
+            &kept,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(fake.file("/Pixel_1/files/v.mp4").unwrap(), bytes);
+        assert!(kept.load().is_none());
     }
 
     #[test]
