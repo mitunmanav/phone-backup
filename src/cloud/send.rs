@@ -252,6 +252,8 @@ pub fn send_backup(
         return Err(CloudError::Locked);
     }
     let folder = folder_of(root)?;
+    // No backup or other job changes the folder while it is sent.
+    let _only_run = crate::disk::lock_backup(root).map_err(CloudError::Other)?;
     report(Msg::Status(format!("Reading what {company} holds…")));
     let claim = Claim::take(cloud, &folder, &computer(), now())?;
     let result = send_claimed(cloud, root, &folder, vault, report, &claim);
@@ -300,7 +302,8 @@ fn send_claimed(
     let in_cloud = listed(cloud, folder)?;
     report(Msg::Status("Comparing the backup with the cloud…".into()));
     let sha = |rel: &str| crate::backup::sha256(&local_path(root, rel));
-    let todo = plan(&local, &record, &in_cloud, &sha)?;
+    let mut todo = plan(&local, &record, &in_cloud, &sha)?;
+    adopt_sent(cloud, root, &in_cloud, &mut todo)?;
     out.same = todo.same;
     if todo.nothing() && record == todo.record {
         return Ok(out);
@@ -390,6 +393,46 @@ fn send_claimed(
         now: String::new(),
     });
     Ok(out)
+}
+
+/// Files the cloud already holds with the same contents, though its record does not list them,
+/// as when a send was cut off before it could save its record: they are recorded, not sent
+/// again. The company's fingerprint decides, worked out here from the file.
+fn adopt_sent(
+    cloud: &dyn Remote,
+    root: &Path,
+    in_cloud: &[crate::cloud::remote::Entry],
+    todo: &mut crate::cloud::plan::Plan,
+) -> Result<(), CloudError> {
+    let listed: std::collections::BTreeMap<&str, &crate::cloud::remote::Entry> =
+        in_cloud.iter().map(|e| (e.rel.as_str(), e)).collect();
+    let mut left = Vec::new();
+    for upload in std::mem::take(&mut todo.uploads) {
+        let there = listed
+            .get(upload.rel.as_str())
+            .filter(|e| e.len == upload.len)
+            .and_then(|e| e.print.clone());
+        let same = match &there {
+            Some(print) => print_of(
+                cloud.print_kind(),
+                &local_path(root, &upload.rel),
+                &upload.sha256,
+            )
+            .is_ok_and(|mine| mine.eq_ignore_ascii_case(print)),
+            None => false,
+        };
+        match same {
+            true => {
+                todo.record
+                    .files
+                    .insert(upload.rel.clone(), record_of(&upload, there));
+                todo.same += 1;
+            }
+            false => left.push(upload),
+        }
+    }
+    todo.uploads = left;
+    Ok(())
 }
 
 /// The path on this computer of `rel`, a path the walk of the backup `root` gave.
