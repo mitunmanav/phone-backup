@@ -120,6 +120,25 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+
+      # The app's IDs with Google, Microsoft and Dropbox go into the release build alone, from
+      # the repository's secrets: they are not in the source (docs/CLOUD-DEV.md). Without them
+      # the release works as before, and Settings > Cloud says it cannot sign in.
+      - name: Build release
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        env:
+          PB_REQUIRE_HELPER: 1
+          PB_GOOGLE_CLIENT_ID: ${{ secrets.PB_GOOGLE_CLIENT_ID }}
+          PB_GOOGLE_CLIENT_SECRET: ${{ secrets.PB_GOOGLE_CLIENT_SECRET }}
+          PB_MICROSOFT_CLIENT_ID: ${{ secrets.PB_MICROSOFT_CLIENT_ID }}
+          PB_DROPBOX_APP_KEY: ${{ secrets.PB_DROPBOX_APP_KEY }}
+        run: |
+          foreach ($name in 'PB_GOOGLE_CLIENT_ID', 'PB_GOOGLE_CLIENT_SECRET', 'PB_MICROSOFT_CLIENT_ID', 'PB_DROPBOX_APP_KEY') {
+            if (-not [Environment]::GetEnvironmentVariable($name)) {
+              "::warning::Secret $name is not set: this release cannot sign in to that cloud."
+            }
+          }
           cargo build --locked --release
 
       # As in ci.yml: Path::join is banned where a path inside a backup is made.
