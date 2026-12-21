@@ -2,15 +2,15 @@
 
 - `70-phone-backup.rules`: the udev rule that lets the person signed in at the computer use
   USB debugging on any Android phone, so adb can reach it. The packages install it in
-  `/usr/lib/udev/rules.d/`. Without it adb lists a phone as "no permissions", and the app says
-  how to add the rule by hand:
+  `/usr/lib/udev/rules.d/`. Without it adb lists a phone as "no permissions", and the app shows
+  this one command, which adds the rule by hand, to run in a terminal:
 
   ```
-  sudo cp 70-phone-backup.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules
+  echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-phone-backup.rules > /dev/null && sudo udevadm control --reload-rules
   ```
 
-  then unplug the phone and plug it in again.
+  then unplug the phone and plug it in again. With the rule in place the phone is still refused
+  to anyone not signed in at the computer itself, such as over remote desktop or ssh.
 - `in.oddlybuilt.phonebackup.desktop`: the app menu entry. Its name, the icon's name and the
   window's app id (`APP_ID` in `src/app/lifecycle.rs`) are the same, so the dock shows the app's
   own icon for its window. The packages install it in `/usr/share/applications/`.

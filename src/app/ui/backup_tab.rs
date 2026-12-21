@@ -102,27 +102,6 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
     }
 }
 
-/// What a phone with USB debugging on that Linux keeps from this user needs: the computer's rule
-/// for adb phones.
-fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
-            )
-            .color(t.error),
-        )
-        .wrap(),
-    );
-    ui.hyperlink_to(
-        "Add the rule by hand",
-        concat!(
-            env!("CARGO_PKG_REPOSITORY"),
-            "/blob/main/packaging/linux/README.md"
-        ),
-    );
-}
-
 /// True when nothing can keep the phone awake during a backup: in File transfer mode, or when no
 /// charger powers a phone, so "stay awake while charging" does nothing.
 fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
@@ -1588,9 +1567,85 @@ impl App {
     }
 }
 
+/// Where the Linux packages put the rule that lets the person at the computer use a phone's USB
+/// debugging.
+#[cfg(any(target_os = "linux", test))]
+const USB_RULE_INSTALLED: &str = "/usr/lib/udev/rules.d/70-phone-backup.rules";
+
+/// That rule, as packaging/linux/70-phone-backup.rules holds it.
+#[cfg(any(target_os = "linux", test))]
+const USB_RULE: &str = r#"SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess""#;
+
+/// One command that adds [`USB_RULE`] by hand, for a copy of the app not installed from its
+/// package, and has the system read it.
+#[cfg(any(target_os = "linux", test))]
+fn usb_rule_command() -> String {
+    format!(
+        "echo '{USB_RULE}' | sudo tee /etc/udev/rules.d/70-phone-backup.rules > /dev/null && sudo udevadm control --reload-rules"
+    )
+}
+
+/// What to do about a phone plugged in with USB debugging on that this user may not open
+/// ("no permissions", Linux). With the package's rule in place, the phone was plugged in before
+/// it, or the user is not the one at the computer; without it, the rule is added by hand.
+fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
+    let said = |ui: &mut egui::Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).color(t.error)).wrap());
+    };
+    #[cfg(target_os = "linux")]
+    if Path::new(USB_RULE_INSTALLED).exists() {
+        said(
+            ui,
+            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar.",
+        );
+    } else {
+        said(
+            ui,
+            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. To allow it, run this in a terminal, then unplug the phone and plug it in again:",
+        );
+        let command = usb_rule_command();
+        ui.add(
+            egui::Label::new(RichText::new(&command).monospace())
+                .selectable(true)
+                .wrap(),
+        );
+        if quiet(ui, t, "Copy command", true).clicked() {
+            ui.ctx().copy_text(command);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        said(
+            ui,
+            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
+        );
+        ui.hyperlink_to(
+            "Add the rule by hand",
+            concat!(
+                env!("CARGO_PKG_REPOSITORY"),
+                "/blob/main/packaging/linux/README.md"
+            ),
+        );
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usb_rule_shown_is_the_one_the_package_installs() {
+        let file = include_str!("../../../packaging/linux/70-phone-backup.rules");
+        let rules: Vec<&str> = file
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .collect();
+        assert_eq!(rules, [USB_RULE]);
+        assert!(USB_RULE_INSTALLED.ends_with("/70-phone-backup.rules"));
+        // The packages' README gives the same command for adding it by hand.
+        let readme = include_str!("../../../packaging/linux/README.md");
+        assert!(readme.contains(&usb_rule_command()), "{readme}");
+        assert!(!USB_RULE.contains('\''));
+    }
 
     #[test]
     fn checking_contents_over_file_transfer_says_every_file_is_downloaded_again() {
