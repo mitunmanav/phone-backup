@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 mod archive;
+mod held;
 mod history;
 mod history_check;
 mod manage;
@@ -16,6 +17,7 @@ mod survey;
 #[doc(hidden)]
 pub use archive::fuzz_zip;
 pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+pub use held::{HELD, Held, HeldFile};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use history::fuzz_run;
