@@ -260,6 +260,21 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+/// [`write_whole`] for a file only this user may read, such as a page holding a recovery key. On
+/// Linux the new copy is made readable by its owner alone (0600) before a byte is written in it,
+/// so another account on the computer never reads it, even for a moment; elsewhere the file
+/// gets the folder's usual rights.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return write_streamed(path, |file| {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)
+    });
+    #[cfg(not(target_os = "linux"))]
+    write_whole(path, bytes)
+}
+
 /// Like [`write_whole`] for a payload written in parts: `write` gets the staging file.
 pub fn write_streamed(
     path: &Path,
@@ -680,6 +695,25 @@ impl Drop for Staged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_file_can_be_read_by_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("key.html");
+        // A copy saved before, readable by everyone, is replaced by an owner-only one.
+        fs::write(&page, "old").unwrap();
+        fs::set_permissions(&page, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&page, b"ABCD-EFGH").unwrap();
+
+        assert_eq!(fs::read(&page).unwrap(), b"ABCD-EFGH");
+        assert_eq!(
+            fs::metadata(&page).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn a_staging_path_is_one_staging_name() {

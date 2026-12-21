@@ -35,7 +35,8 @@ pub(crate) use staging::{
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, create_copy, delete, flush_all,
     flush_all_open, is_staging, remove_if_stale, remove_stale_staging, rename_patiently, reserve,
-    staging_path, stale_staging_note, write_in_unfinished, write_streamed, write_whole,
+    staging_path, stale_staging_note, write_in_unfinished, write_private, write_streamed,
+    write_whole,
 };
 #[cfg(target_os = "linux")]
 pub use trash::{NO_TRASH, Trashed, put as move_to_trash, with_home_trash};

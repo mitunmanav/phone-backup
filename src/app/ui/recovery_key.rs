@@ -52,7 +52,7 @@ pub(super) fn recovery_dialog(
                                 return;
                             }
                         };
-                        match disk::write_whole(&file, page.as_bytes()) {
+                        match disk::write_private(&file, page.as_bytes()) {
                             Ok(()) => {
                                 ctx.data_mut(|d| d.remove::<String>(failed));
                                 let _ = phone::start_alone(phone::explorer().arg(&file));
