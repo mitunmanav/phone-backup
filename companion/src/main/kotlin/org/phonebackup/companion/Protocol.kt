@@ -17,6 +17,16 @@ internal const val HELLO_MS = 10 * 1000
 /** The fields of a text message the helper lists and adds. */
 internal val SMS_FIELDS = arrayOf("address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
 
+/**
+ * The SIM a text was on, Android 5.1 and later: Telephony.TextBasedSmsColumns.SUBSCRIPTION_ID.
+ * Listed with each text, never added back: a subscription id belongs to one phone, and the helper
+ * cannot tell which SIMs this phone has.
+ */
+internal const val SUBSCRIPTION_ID = "sub_id"
+
+/** The fields `list` reads of a text: [SMS_FIELDS] and the SIM it was on. */
+internal val SMS_LIST_FIELDS = SMS_FIELDS + SUBSCRIPTION_ID
+
 /** The fields of a call the PC sends back; the helper adds `new` and `is_read` itself. */
 internal val CALL_FIELDS = arrayOf("number", "name", "date", "duration", "type", "presentation", "features")
 

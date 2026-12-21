@@ -204,7 +204,7 @@ class BridgeService : Service() {
                         (1..15).map { "data$it" },
                     each,
                 )
-                "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
+                "sms" -> listSms(each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each)
                 "calendar" -> rows(
                     CalendarContract.Events.CONTENT_URI,
@@ -254,6 +254,23 @@ class BridgeService : Service() {
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
     private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
         rowsOf(uri, columns).use { eachRow(it, each) }
+    }
+
+    /**
+     * Texts with the SIM each was on. A phone whose provider lacks that column is listed without
+     * it, so its messages are still saved: a refused column fails the query before its first row.
+     */
+    private fun listSms(each: (JSONObject) -> Unit) {
+        var given = 0
+        try {
+            rows(Telephony.Sms.CONTENT_URI, SMS_LIST_FIELDS) {
+                given++
+                each(it)
+            }
+        } catch (e: Exception) {
+            if (given > 0) throw e
+            rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
+        }
     }
 
     /**
