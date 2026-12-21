@@ -531,8 +531,12 @@ jobs:
           test "$(rpm --eval '%{lua:print(rpm.vercmp("9.9.9~beta.1", "9.9.9"))}')" = "-1"
           rm -r dist
 
+      # With the umask many desktops give, which lets a user's group write new files: the
+      # packages must still hold nothing another account could change.
       - name: Make the packages
-        run: bash packaging/linux/build.sh --allow-no-helper
+        run: |
+          umask 002
+          bash packaging/linux/build.sh --allow-no-helper
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

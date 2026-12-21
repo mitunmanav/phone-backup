@@ -7,6 +7,9 @@
 # The version comes from Cargo.toml unless --version names another. Build the program first with
 # ./build-helper.sh.
 set -euo pipefail
+# Folders and files made here are writable by their owner alone, whatever umask the shell has:
+# both formats keep each file's mode as the system gets it.
+umask 022
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -94,6 +97,12 @@ install -Dm644 "$root/assets/fonts/OFL-Inter.txt" "$tree/usr/share/doc/phone-bac
 install -Dm644 "$root/assets/fonts/MIT-Fluent-icons.txt" "$tree/usr/share/doc/phone-backup/MIT-Fluent-icons.txt"
 strip --strip-unneeded "$tree/usr/bin/phone-backup"
 mkdir -p "$out"
+writable="$(find "$tree" -perm /022)"
+if [ -n "$writable" ]; then
+  echo "These would be installed writable by other accounts:" >&2
+  echo "$writable" >&2
+  exit 1
+fi
 
 # .deb: the same tree with its control file. curl downloads adb and checks for updates;
 # xdg-utils opens folders; the display libraries are loaded when the window opens. The rest
