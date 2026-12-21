@@ -136,7 +136,26 @@ fn player() -> &'static std::sync::mpsc::Sender<Tune> {
                 return;
             };
             let mut playing: Option<Child> = None;
-            for tune in rx {
+            loop {
+                // While a sound plays, its player is looked at a few times a second, and waited
+                // for once it ends: a player never waited for stays behind as a dead process.
+                let tune = if let Some(child) = playing.as_mut() {
+                    match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                        Ok(tune) => tune,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if !matches!(child.try_wait(), Ok(None)) {
+                                playing = None;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(tune) => tune,
+                        Err(_) => break,
+                    }
+                };
                 if let Some(mut last) = playing.take() {
                     let _ = last.kill();
                     let _ = last.wait();

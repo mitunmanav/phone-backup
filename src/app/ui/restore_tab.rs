@@ -232,7 +232,7 @@ fn history_list(
             ui.label(muted(&run.said()));
             if !run.replaced.is_empty() && ui.link("Show replaced copies").clicked() {
                 let dir = root.join(library::HISTORY).join(&run.name);
-                let _ = phone::explorer().arg(dir).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(dir));
             }
         });
     }
@@ -807,7 +807,7 @@ impl App {
         }
         match action {
             Some((0, path)) => {
-                let _ = phone::explorer().arg(path).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(path));
             }
             Some((1, path)) => {
                 let name = path
@@ -1002,7 +1002,7 @@ impl App {
                 ui.label(text.as_str());
                 ui.add_space(4.0);
                 if ui.button("Open folder").clicked() {
-                    let _ = phone::explorer().arg(folder).spawn();
+                    let _ = phone::start_alone(phone::explorer().arg(folder));
                 }
             });
         }
@@ -1677,7 +1677,7 @@ impl App {
         if let Some(path) = &self.restore_report {
             ui.add_space(4.0);
             if ui.button("Open report").clicked() {
-                let _ = phone::explorer().arg(path).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(path));
             }
         }
     }

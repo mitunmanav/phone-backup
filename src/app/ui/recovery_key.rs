@@ -55,7 +55,7 @@ pub(super) fn recovery_dialog(
                         match disk::write_whole(&file, page.as_bytes()) {
                             Ok(()) => {
                                 ctx.data_mut(|d| d.remove::<String>(failed));
-                                let _ = phone::explorer().arg(&file).spawn();
+                                let _ = phone::start_alone(phone::explorer().arg(&file));
                             }
                             Err(e) => {
                                 let why = format!(

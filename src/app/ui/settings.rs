@@ -33,7 +33,7 @@ impl App {
                 app.diag_working = false;
                 match r.and_then(|r| r.map_err(|e| e.to_string())) {
                     Ok(()) => {
-                        let _ = phone::explorer().arg(&path).spawn();
+                        let _ = phone::start_alone(phone::explorer().arg(&path));
                     }
                     Err(e) => app.diag_err = Some(format!("Could not save it: {e}")),
                 }

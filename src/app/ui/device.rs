@@ -208,7 +208,7 @@ impl App {
         thread::spawn(move || {
             let r = crate::jobs::caught(|| backup::phone_report(&serial, &path)).and_then(|r| r);
             if r.is_ok() {
-                let _ = phone::explorer().arg(&path).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(&path));
             }
             let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
             ctx.request_repaint();

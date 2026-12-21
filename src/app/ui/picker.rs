@@ -727,9 +727,7 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
         std::io::ErrorKind::StorageFull => e.to_string(),
         _ => format!("It could not be opened: {e}"),
     })?;
-    phone::explorer()
-        .arg(&opened.path)
-        .spawn()
+    phone::start_alone(phone::explorer().arg(&opened.path))
         .map_err(|e| format!("It could not be opened: {e}"))?;
     Ok(opened.folder)
 }

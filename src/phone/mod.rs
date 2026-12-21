@@ -43,7 +43,7 @@ pub use helper::{
 };
 #[doc(hidden)]
 pub use link::pull_listed_by_streams;
-pub use setup::{check_update, explorer, get_adb, windows_tool};
+pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use tar::fuzz_tar;

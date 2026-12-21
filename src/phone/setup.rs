@@ -30,6 +30,27 @@ pub fn explorer() -> Command {
     Command::new("/usr/bin/xdg-open")
 }
 
+/// Starts `c` and lets it run on its own, as opening a folder, a file or scrcpy does. On Linux
+/// a thread waits for it to end: a program started and never waited for stays behind as a dead
+/// process for as long as the app runs.
+pub fn start_alone(c: &mut Command) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return start_waited(c, |_| {});
+    #[cfg(not(target_os = "linux"))]
+    c.spawn().map(drop)
+}
+
+/// Starts `c`, and on a thread of its own waits for it to end, then hands how it ended to `then`.
+#[cfg(target_os = "linux")]
+fn start_waited(
+    c: &mut Command,
+    then: impl FnOnce(std::io::Result<std::process::ExitStatus>) + Send + 'static,
+) -> std::io::Result<()> {
+    let mut child = c.spawn()?;
+    std::thread::spawn(move || then(child.wait()));
+    Ok(())
+}
+
 /// curl or tar from Windows itself. Never searched for: this app's folder may hold anything,
 /// such as a Downloads folder with a file of the same name.
 pub fn windows_tool(name: &str) -> Command {
@@ -570,6 +591,20 @@ fn retried<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_started_alone_is_waited_for_once_it_ends() {
+        let (tx, ended) = std::sync::mpsc::channel();
+
+        start_waited(&mut Command::new("/bin/true"), move |status| {
+            let _ = tx.send(status.map(|s| s.success()).ok());
+        })
+        .unwrap();
+
+        // Waited for, so it left no dead process behind.
+        assert_eq!(ended.recv().unwrap(), Some(true));
+    }
 
     #[test]
     fn a_tools_folder_that_cannot_be_made_names_the_way_out() {

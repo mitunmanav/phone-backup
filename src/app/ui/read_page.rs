@@ -610,7 +610,7 @@ fn show_in_folder(path: &Path) -> std::io::Result<()> {
     );
     #[cfg(not(windows))]
     let _ = path;
-    explorer.spawn().map(drop)
+    phone::start_alone(&mut explorer)
 }
 
 /// Opens the folder of `path` in the file manager with the file selected, without opening the
@@ -639,7 +639,7 @@ fn show_in_folder(path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let folder = path.parent().unwrap_or(path);
-    phone::explorer().arg(folder).spawn().map(drop)
+    phone::start_alone(phone::explorer().arg(folder))
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.

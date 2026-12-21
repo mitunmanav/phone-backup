@@ -1564,10 +1564,10 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if quiet(ui, t, "Open backup folder", true).clicked() {
-                                let _ = phone::explorer().arg(&s.root).spawn();
+                                let _ = phone::start_alone(phone::explorer().arg(&s.root));
                             }
                             if s.report_saved && quiet(ui, t, "Open report", true).clicked() {
-                                let _ = phone::explorer().arg(s.root.join(backup::REPORT)).spawn();
+                                let _ = phone::start_alone(phone::explorer().arg(s.root.join(backup::REPORT)));
                             }
                             // Copying shows nothing by itself, so the button says it worked for 2 s.
                             let id = egui::Id::unique("copied").with(&s.root);

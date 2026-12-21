@@ -431,7 +431,7 @@ impl App {
         self.spawn_job(fail, move |report| {
             let result = export::export(&folder, report);
             if result.is_ok() {
-                let _ = phone::explorer().arg(&out).spawn();
+                let _ = phone::start_alone(phone::explorer().arg(&out));
             }
             End::Msg(Msg::Exported(out, result))
         });

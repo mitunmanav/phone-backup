@@ -534,7 +534,7 @@ impl App {
                         && let Some(jpg) = folder.as_deref().and_then(|f| self.jpg_folder(f))
                         && primary(ui, t, "Open jpg folder", true)
                     {
-                        let _ = phone::explorer().arg(jpg).spawn();
+                        let _ = phone::start_alone(phone::explorer().arg(jpg));
                     }
                     let start = if done {
                         quiet(ui, t, "Convert to JPG", can).clicked()
@@ -563,7 +563,7 @@ impl App {
                             self.unmerge(f.clone());
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {
-                            let _ = phone::explorer().arg(&data).spawn();
+                            let _ = phone::start_alone(phone::explorer().arg(&data));
                         }
                     } else if primary(ui, t, "Merge duplicates", can)
                         && let Some(f) = folder.clone()
@@ -614,8 +614,7 @@ impl App {
                                 &mut c,
                                 0x0800_0000,
                             );
-                            self.tool_msg = c
-                                .spawn()
+                            self.tool_msg = phone::start_alone(&mut c)
                                 .err()
                                 .map(|e| ("scrcpy", Err(format!("scrcpy did not start: {e}"))));
                         }

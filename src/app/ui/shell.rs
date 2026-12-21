@@ -478,7 +478,7 @@ impl App {
                     } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {
                         match (cmd.open, cmd.plan) {
                             (Some(path), _) => {
-                                let _ = phone::explorer().arg(path).spawn();
+                                let _ = phone::start_alone(phone::explorer().arg(path));
                             }
                             (_, plan) if self.tab == Tab::Transfer => self.transfer(plan),
                             (_, Some((plan, check))) => self.restore(plan, check),
