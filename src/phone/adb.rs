@@ -190,13 +190,18 @@ fn sdk_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
 }
 
 /// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
-/// the first folder whose adb and, on Windows, DLLs all exist and `trusted` vouches for.
+/// the first folder whose adb and, on Windows, DLLs all exist and `trusted` vouches for. On Linux,
+/// where no signature is checked, a relative entry on PATH (an empty one is the folder the app
+/// was started in) is skipped: it would find an adb wherever the app happens to start.
 fn find_adb_in(
     tools: &[PathBuf],
     on_path: Vec<PathBuf>,
     sdk: Vec<PathBuf>,
     trusted: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    let on_path = on_path
+        .into_iter()
+        .filter(|d| !cfg!(target_os = "linux") || d.is_absolute());
     tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
@@ -1065,6 +1070,21 @@ mod tests {
             Some(good.clone())
         );
         assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &only_good), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn never_finds_adb_through_a_relative_path_entry() {
+        // The tests run in the crate folder; an adb planted in a folder of it is ignored.
+        let here = tempfile::tempdir_in(".").unwrap();
+        fake_adb_in(here.path());
+        let relative = here.path().file_name().unwrap().to_os_string();
+        let mut path = relative.clone();
+        path.push("::");
+        let on_path = std::env::split_paths(&path).collect();
+
+        assert!(Path::new(&relative).join("adb").is_file());
+        assert_eq!(find_adb_in(&[], on_path, vec![], &|_| true), None);
     }
 
     /// The settings `set`, as `std::env::var_os` would give them.
