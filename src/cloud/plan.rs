@@ -558,7 +558,10 @@ pub(crate) mod tests {
 
     /// A made-up backup's next state: some files changed, some new, some replaced into a new
     /// history run, older runs pruned.
-    fn any_backups() -> impl Strategy<Value = (Vec<(String, u8)>, Vec<(String, u8)>)> {
+    /// A backup as paths and a number standing for each file's contents.
+    type State = Vec<(String, u8)>;
+
+    fn any_backups() -> impl Strategy<Value = (State, State)> {
         let name = "[ab]/[a-c]";
         let state = proptest::collection::btree_map(name, 0u8..3, 0..8);
         (state.clone(), state, 0u8..3).prop_map(|(before, mut after, prune)| {

@@ -748,7 +748,7 @@ pub(crate) mod tests {
                     }
                     assert!(
                         from as u64 + body.len() as u64 == session.total
-                            || body.len() % (320 << 10) == 0,
+                            || body.len().is_multiple_of(320 << 10),
                         "pieces are multiples of 320 KiB"
                     );
                     session.got.extend_from_slice(&body);

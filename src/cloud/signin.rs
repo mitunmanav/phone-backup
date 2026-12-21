@@ -305,10 +305,6 @@ impl Keys {
         self.vault.read(&self.name)
     }
 
-    pub(crate) fn company(&self) -> &'static str {
-        self.oauth.company
-    }
-
     pub(crate) fn web(&self) -> &Web {
         &self.web
     }
@@ -529,7 +525,7 @@ pub(crate) fn browser(url: &str) -> Result<std::process::Command, String> {
 }
 
 /// Opens `url` in the user's browser (see [`browser`]).
-pub(crate) fn open_browser(url: &str) -> Result<(), String> {
+pub fn open_browser(url: &str) -> Result<(), String> {
     browser(url)?
         .spawn()
         .map(drop)

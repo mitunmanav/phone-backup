@@ -157,7 +157,7 @@ mod tests {
             len: n,
             sha256: format!("{n:064x}"),
             mtime: 1_700_000_000 + n as i64,
-            print: (n % 2 == 0).then(|| format!("print{n}")),
+            print: n.is_multiple_of(2).then(|| format!("print{n}")),
         }
     }
 

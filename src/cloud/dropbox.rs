@@ -754,7 +754,7 @@ pub(crate) mod tests {
                         return Answer::status(503);
                     }
                     assert!(
-                        body.len() % (4 << 20) == 0 || seen.path.ends_with("finish"),
+                        body.len().is_multiple_of(4 << 20) || seen.path.ends_with("finish"),
                         "parts are multiples of 4 MiB"
                     );
                     s.got.extend_from_slice(&body);
