@@ -27,9 +27,15 @@ case "$kind" in
   *) echo "Unknown package kind: $kind" >&2; exit 2 ;;
 esac
 
-for f in "${files[@]}" /usr/share/doc/phone-backup/copyright; do
+for f in "${files[@]}"; do
   test -f "$f" || { echo "Missing after install: $f" >&2; exit 1; }
 done
+# The licence is a document. Fedora's container images install no documents (dnf's nodocs),
+# so there the package is asked whether it holds it.
+case "$kind" in
+  deb) test -f /usr/share/doc/phone-backup/copyright ;;
+  rpm) grep -qx /usr/share/doc/phone-backup/copyright <<<"$(rpm -ql phone-backup)" ;;
+esac || { echo "The package does not hold its licence." >&2; exit 1; }
 # Every library the program loads at its start is there. The window's own libraries are
 # loaded later, as it opens: the package's dependencies bring those.
 if ldd /usr/bin/phone-backup | grep 'not found'; then
