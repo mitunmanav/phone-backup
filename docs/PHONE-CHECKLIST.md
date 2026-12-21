@@ -638,7 +638,8 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Look for: the app says before copying that the stick cannot hold it, and leaves no half file.
 137. [manual] exFAT and NTFS drives: back up to an exFAT drive and to an NTFS drive made on
      Windows; take the NTFS drive to the Windows app and open, verify and test-restore the backup
-     there. The CI drive jobs run the scenario tests on all four kinds of drive.
+     there. The CI drive jobs run the scenario and library tests on FAT32, exFAT, NTFS (through
+     the kernel's driver and through ntfs-3g) and btrfs (also inside a subvolume).
 138. [manual] A backup from Windows: open a backup the Windows app made, verify it, test-restore it
      and restore it from Linux. `a_backup_made_on_the_other_system_restores_as_it_was` checks this
      with a fake phone in CI.
