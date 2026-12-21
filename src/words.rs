@@ -98,6 +98,25 @@ macro_rules! file_manager {
     };
 }
 
+/// A folder entry that leads somewhere else: "a link or junction" on Windows, "a symbolic link"
+/// on Linux, which has no junctions.
+#[macro_export]
+macro_rules! a_link {
+    () => {
+        $crate::by_system!("a link or junction", "a symbolic link")
+    };
+}
+
+/// What the list of renamed files gives back: without it a restore uses the names a backup
+/// gave its files, "their Windows names" on Windows. On Linux too the backup gives each file a
+/// name Windows can keep, so it can be opened there.
+#[macro_export]
+macro_rules! changed_names {
+    () => {
+        $crate::by_system!("their Windows names", "the names the backup gave them")
+    };
+}
+
 /// The system's own name: "Windows", "Linux".
 #[macro_export]
 macro_rules! system_name {
@@ -136,6 +155,14 @@ macro_rules! __pick_system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_names_links_and_renamed_files_its_own_way() {
+        assert_eq!(crate::a_link!(), "a symbolic link");
+        assert!(!crate::changed_names!().contains("Windows"));
+        assert!(!crate::disk::LINK_IN_THE_WAY.contains("junction"));
+    }
 
     #[test]
     fn and_list_joins_the_last_with_and() {

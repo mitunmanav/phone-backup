@@ -105,6 +105,11 @@ pub(super) fn entry_rel(name: &str) -> Option<BackupRel> {
     BackupRel::new(name.replace('\\', "/").trim_end_matches('/'))
 }
 
+/// Why an archive's file name is refused: one that Windows cannot keep, which on Linux too a
+/// backup never holds, so it can be opened on Windows.
+pub(super) const CANNOT_KEEP: &str =
+    crate::by_system!("Windows cannot keep", "a backup cannot keep");
+
 /// Looks over every entry first: an archive mixing files with and without a password, or
 /// holding two entries whose names differ only in case (one would overwrite the other on
 /// Windows), or a name that would land outside the folder or that Windows cannot keep, or
@@ -159,7 +164,7 @@ fn survey_within<R: Read + io::Seek>(
             let why = if climbs || (outside && fit) {
                 "would land outside its folder"
             } else {
-                "Windows cannot keep"
+                CANNOT_KEEP
             };
             return Err(format!(
                 "This archive holds a file named {name} that {why}, so it was not opened."

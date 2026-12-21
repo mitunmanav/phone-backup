@@ -252,7 +252,7 @@ fn a_backup_never_writes_through_a_linked_folder() {
 
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     assert!(
-        s.errors.iter().any(|e| e.contains("link or junction")),
+        s.errors.iter().any(|e| e.contains(phone_backup::a_link!())),
         "{:?}",
         s.errors
     );

@@ -349,7 +349,12 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let _ = journals.save_names(&root, &mut names, &mut cards);
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
-            "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
+            concat!(
+                "The list of renamed files could not be saved ({}), so a restore would put some files back under ",
+                crate::changed_names!(),
+                "."
+            ),
+            e
         ));
     }
     if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {

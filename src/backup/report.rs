@@ -215,6 +215,11 @@ fn now_text() -> String {
 pub fn diagnostics(dest: &Path) -> String {
     let windows = if cfg!(windows) {
         said(windows_tool("cmd.exe").args(["/c", "ver"]).output())
+    } else if cfg!(target_os = "linux") {
+        linux_line(
+            &std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
+            &std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+        )
     } else {
         String::new()
     };
@@ -227,6 +232,22 @@ pub fn diagnostics(dest: &Path) -> String {
         said(logged_for(adb().arg("version"), QUICK)),
         said(logged_for(adb().args(["devices", "-l"]), QUICK)),
     )
+}
+
+/// The Linux system's line in the diagnostics, as Windows' version is in it: the system's own
+/// name for itself (`PRETTY_NAME` in `os_release`, /etc/os-release) and the kernel's version
+/// (`kernel`, /proc/sys/kernel/osrelease).
+fn linux_line(os_release: &str, kernel: &str) -> String {
+    let name = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim().trim_matches(['"', '\'']))
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Linux");
+    match kernel.trim() {
+        "" => name.to_string(),
+        kernel => format!("{name}, kernel {kernel}"),
+    }
 }
 
 /// What a command printed, or why it printed nothing.
@@ -262,6 +283,20 @@ mod tests {
             .map(|c| if c.is_ascii_digit() { '9' } else { c })
             .collect();
         assert_eq!(shape, "9999-99-99 99:99", "{line}");
+    }
+
+    #[test]
+    fn diagnostics_name_the_linux_system_and_its_kernel() {
+        let os = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            linux_line(os, "6.8.0-45-generic\n"),
+            "Ubuntu 24.04.1 LTS, kernel 6.8.0-45-generic"
+        );
+        assert_eq!(linux_line("ID=arch\n", ""), "Linux");
+        assert_eq!(
+            linux_line("PRETTY_NAME='Fedora Linux 41'", "6.11.4"),
+            "Fedora Linux 41, kernel 6.11.4"
+        );
     }
 
     #[test]

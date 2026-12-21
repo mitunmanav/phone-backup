@@ -295,7 +295,13 @@ impl App {
                         "rename" => Ask::Rename(
                             b,
                             "Mum's old phone: before the reset".into(),
-                            Some("Windows does not allow that name.".into()),
+                            Some(
+                                phone_backup::by_system!(
+                                    "Windows does not allow that name.",
+                                    "That name cannot be used."
+                                )
+                                .into(),
+                            ),
                         ),
                         "password" => Ask::Password(b, PwStep::new()),
                         "password-menu" => Ask::Password(

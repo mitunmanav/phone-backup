@@ -95,7 +95,11 @@ fn export_until(
     let out = root.join(EXPORTS);
     if !disk::no_link_below(root, &out) {
         return Err(format!(
-            "Cannot export to {}: a link or junction is in its way in the backup folder, so nothing was written.",
+            concat!(
+                "Cannot export to {}: ",
+                crate::a_link!(),
+                " is in its way in the backup folder, so nothing was written."
+            ),
             out.display()
         )
         .into());
@@ -356,7 +360,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(said.contains("link or junction"), "{said}");
+        assert!(said.contains(crate::a_link!()), "{said}");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -374,7 +378,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(said.contains("link or junction"), "{said}");
+        assert!(said.contains(crate::a_link!()), "{said}");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         assert!(root.join(EXPORTS).join("contacts.csv").is_file());
     }

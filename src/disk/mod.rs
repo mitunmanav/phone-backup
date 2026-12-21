@@ -840,8 +840,13 @@ pub fn no_link_to_write(root: &Path, path: &Path) -> Result<(), String> {
 }
 
 /// What [`no_link_to_write`] says of a copy with a link in its way.
-pub const LINK_IN_THE_WAY: &str =
-    "a link or junction is in its way in the backup folder, so it was not copied";
+pub const LINK_IN_THE_WAY: &str = concat!(
+    crate::a_link!(),
+    " is in its way in the backup folder, so it was not copied"
+);
+
+/// Why a file below the backup folder was not opened: a link on its way.
+const LINK_ON_THE_WAY: &str = concat!(crate::a_link!(), " is on its way");
 
 /// True when `path` lies inside `root` and climbs out nowhere on the way: the part of
 /// [`no_link_below`] that looks at the path's words, not at the drive.
@@ -857,7 +862,7 @@ pub fn plainly_below(root: &Path, path: &Path) -> bool {
 /// file is opened without following a link, and the folders are looked at again once it is
 /// open, so a link swapped in after the first look is refused too.
 pub fn open_inside(root: &Path, path: &Path) -> io::Result<fs::File> {
-    let refused = || io::Error::other("a link or junction is on its way");
+    let refused = || io::Error::other(LINK_ON_THE_WAY);
     if !no_link_below(root, path) {
         return Err(refused());
     }
@@ -925,10 +930,10 @@ impl<'a> Inside<'a> {
             }
             // Reached elsewhere: refused even when the folders look free now, since a link
             // swapped in for the open may be gone again.
-            Some(_) => Err(io::Error::other("a link or junction is on its way")),
+            Some(_) => Err(io::Error::other(LINK_ON_THE_WAY)),
             // Not known where: the folders are looked at again, as by open_inside.
             None if no_link_below(self.root, path) => Ok(file),
-            None => Err(io::Error::other("a link or junction is on its way")),
+            None => Err(io::Error::other(LINK_ON_THE_WAY)),
         }
     }
 

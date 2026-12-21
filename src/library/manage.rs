@@ -30,7 +30,11 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("Type a name.".into());
     }
     if safe_name(name) != name {
-        return Err(r#"Windows does not allow that name. Leave out \ / : * ? " < > | and do not end it with a dot."#.into());
+        return Err(crate::by_system!(
+            r#"Windows does not allow that name. Leave out \ / : * ? " < > | and do not end it with a dot."#,
+            r#"That name cannot be used: a backup's name must also work on Windows. Leave out \ / : * ? " < > | and do not end it with a dot."#
+        )
+        .into());
     }
     if !is_ours(path) {
         return Err(NOT_OURS.into());
@@ -553,7 +557,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     }
     if let Err(e) = names {
         msg += &format!(
-            " The list of renamed files could not be saved ({e}), so a restore may use the Windows names."
+            concat!(
+                " The list of renamed files could not be saved ({}), so a restore may use ",
+                crate::by_system!("the Windows names", "the names the backup gave the files"),
+                "."
+            ),
+            e
         );
     }
     match sums {
@@ -995,7 +1004,11 @@ mod tests {
         put(&b, &[("files/y.jpg", "")]);
 
         assert!(rename_backup(&a, "Pixel 8_B").is_err());
-        assert!(rename_backup(&a, "Mum: old").is_err());
+        let refused = rename_backup(&a, "Mum: old").unwrap_err();
+        assert!(refused.contains("Leave out"), "{refused}");
+        // Linux allows the name itself: it is refused so the backup also opens on Windows.
+        #[cfg(target_os = "linux")]
+        assert!(refused.starts_with("That name cannot be used"), "{refused}");
         assert!(rename_backup(&a, "  ").is_err());
         let moved = rename_backup(&a, " Mum's old phone ").unwrap();
 

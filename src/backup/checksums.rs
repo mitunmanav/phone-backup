@@ -177,9 +177,17 @@ pub(super) fn names_text(map: &BTreeMap<impl Display + Ord, String>) -> String {
 /// None.
 pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
     (bad > 0).then(|| match bad {
-        1 => "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.".to_string(),
+        1 => crate::by_system!(
+            "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.",
+            "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under the name the backup gave it."
+        )
+        .to_string(),
         n => format!(
-            "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names.",
+            concat!(
+                "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under ",
+                crate::changed_names!(),
+                "."
+            ),
             count(n)
         ),
     })
@@ -1449,9 +1457,11 @@ mod tests {
         assert_eq!(bad, 2);
         assert_eq!(
             renamed_damage_note(bad).as_deref(),
-            Some(
-                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names."
-            )
+            Some(concat!(
+                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under ",
+                crate::changed_names!(),
+                "."
+            ))
         );
         assert_eq!(renamed_damage_note(0), None);
     }

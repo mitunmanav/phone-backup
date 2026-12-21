@@ -1173,7 +1173,7 @@ pub(crate) mod tests {
         assert!(
             got.errors
                 .iter()
-                .any(|e| e.contains("c.jpg") && e.contains("link or junction")),
+                .any(|e| e.contains("c.jpg") && e.contains(crate::a_link!())),
             "{:?}",
             got.errors
         );

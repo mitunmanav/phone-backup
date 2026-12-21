@@ -1587,7 +1587,10 @@ mod tests {
             let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
                 .err()
                 .unwrap();
-            assert!(err.contains("Windows cannot keep"), "{bad}: {err}");
+            assert!(
+                err.contains(crate::library::survey::CANNOT_KEEP),
+                "{bad}: {err}"
+            );
         }
         assert!(entry_rel("sdcard_1234-AB/DCIM/IMG_1.jpg").is_some());
         assert!(entry_rel("history/2026-12-08_101010/files/a.txt.pbenc").is_some());
