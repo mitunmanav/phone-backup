@@ -70,8 +70,38 @@ pub fn plan(
 ) -> Result<Plan, CloudError> {
     let in_cloud: BTreeMap<&str, &Entry> = cloud.iter().map(|e| (e.rel.as_str(), e)).collect();
     let mut out = Plan::default();
+    // A record counts only while the cloud still lists its file at its size: one removed or
+    // changed in the company's own app is sent again.
+    let held = |rel: &str| {
+        record
+            .files
+            .get(rel)
+            .filter(|r| in_cloud.get(rel).is_some_and(|e| e.len == r.len))
+    };
     for file in local {
+        let kept = held(&file.rel);
+        if let Some(r) = kept
+            && r.len == file.len
+            && r.mtime == file.mtime
+        {
+            out.record.files.insert(file.rel.clone(), r.clone());
+            out.same += 1;
+            continue;
+        }
         let sha256 = sha(&file.rel).map_err(|e| cannot_read(&file.rel, &e))?;
+        if let Some(r) = kept
+            && r.len == file.len
+            && r.sha256 == sha256
+        {
+            // The same contents with another time, as after a copy to another computer.
+            let r = Record {
+                mtime: file.mtime,
+                ..r.clone()
+            };
+            out.record.files.insert(file.rel.clone(), r);
+            out.same += 1;
+            continue;
+        }
         out.uploads.push(Upload {
             rel: file.rel.clone(),
             len: file.len,
@@ -80,7 +110,13 @@ pub fn plan(
             replaces: in_cloud.contains_key(file.rel.as_str()),
         });
     }
-    let _ = record;
+    // Files the cloud holds that this computer's backup no longer has keep their records.
+    let here: std::collections::BTreeSet<&str> = local.iter().map(|f| f.rel.as_str()).collect();
+    for (rel, r) in &record.files {
+        if !here.contains(rel.as_str()) && held(rel).is_some() {
+            out.record.files.insert(rel.clone(), r.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -150,6 +186,99 @@ pub(crate) mod tests {
         assert_eq!(plan.bytes(), 4 + 5 + 4);
         assert!(plan.uploads.iter().all(|u| !u.replaces));
         assert!(plan.moves.is_empty() && plan.trash.is_empty());
+    }
+
+    /// The record and listing of a cloud that holds exactly `local`.
+    pub(crate) fn sent(local: &[Local], shas: &BTreeMap<String, String>) -> (Manifest, Vec<Entry>) {
+        let mut m = Manifest::default();
+        let mut listed = Vec::new();
+        for f in local {
+            m.files.insert(
+                f.rel.clone(),
+                Record {
+                    len: f.len,
+                    sha256: shas[&f.rel].clone(),
+                    mtime: f.mtime,
+                    print: None,
+                },
+            );
+            listed.push(Entry {
+                rel: f.rel.clone(),
+                len: f.len,
+                print: None,
+            });
+        }
+        (m, listed)
+    }
+
+    #[test]
+    fn a_later_send_sends_only_new_and_changed_files() {
+        let (before, shas) = backup(&[("files/a.jpg", "photo"), ("files/b.txt", "old")]);
+        let (record, listed) = sent(&before, &shas);
+        let (mut now, mut shas_now) = backup(&[
+            ("files/a.jpg", "photo"),
+            ("files/b.txt", "new"),
+            ("files/c.mp4", "video"),
+        ]);
+        now[1].mtime = 200;
+        shas_now.insert("files/z.txt".into(), "unused".into());
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas_now)).unwrap();
+
+        let sent: Vec<(&str, bool)> = plan
+            .uploads
+            .iter()
+            .map(|u| (u.rel.as_str(), u.replaces))
+            .collect();
+        assert_eq!(sent, [("files/b.txt", true), ("files/c.mp4", false)]);
+        assert_eq!(plan.same, 1);
+        assert_eq!(
+            plan.record.files.len(),
+            1,
+            "only a.jpg is recorded until the rest is sent"
+        );
+    }
+
+    #[test]
+    fn a_file_with_a_new_time_but_the_same_contents_is_not_sent_again() {
+        let (before, shas) = backup(&[("files/a.jpg", "photo")]);
+        let (record, listed) = sent(&before, &shas);
+        let mut now = before.clone();
+        now[0].mtime = 999;
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas)).unwrap();
+
+        assert!(plan.uploads.is_empty());
+        assert_eq!(plan.record.files["files/a.jpg"].mtime, 999);
+    }
+
+    #[test]
+    fn a_file_removed_from_the_cloud_in_the_companys_app_is_sent_again() {
+        let (local, shas) = backup(&[("files/a.jpg", "photo"), ("files/b.jpg", "other")]);
+        let (record, mut listed) = sent(&local, &shas);
+        listed.retain(|e| e.rel != "files/a.jpg");
+        listed[0].len = 1;
+
+        let plan = plan(&local, &record, &listed, &hasher(&shas)).unwrap();
+
+        let sent: Vec<(&str, bool)> = plan
+            .uploads
+            .iter()
+            .map(|u| (u.rel.as_str(), u.replaces))
+            .collect();
+        assert_eq!(sent, [("files/a.jpg", false), ("files/b.jpg", true)]);
+    }
+
+    #[test]
+    fn files_only_the_cloud_still_holds_keep_their_records() {
+        let (before, shas) = backup(&[("files/a.jpg", "photo"), ("files/gone.jpg", "x")]);
+        let (record, listed) = sent(&before, &shas);
+        let now = vec![before[0].clone()];
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas)).unwrap();
+
+        assert!(plan.nothing());
+        assert!(plan.record.files.contains_key("files/gone.jpg"));
     }
 
     #[test]
