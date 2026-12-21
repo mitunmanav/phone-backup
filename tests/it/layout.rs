@@ -1223,9 +1223,10 @@ fn nothing_is_published_until_every_release_check_passed() {
 #[test]
 fn a_release_runs_the_ignored_tests() {
     // The slow, big-file, internet and 100,000-case tests are ignored on every push and run
-    // only before a release. The sound test needs a speaker, which a hosted runner has not.
+    // only before a release. The sound test needs a speaker, which a hosted runner has not, and the
+    // tests across systems need the other system's CI job.
     let release = read(".github/workflows/release.yml");
-    let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last";
+    let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
     assert!(
         job(&release, "release").iter().any(|l| l.trim() == want),
         "release.yml: the release job must run the ignored tests: `{want}`."
