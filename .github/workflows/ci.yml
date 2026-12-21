@@ -321,7 +321,9 @@ jobs:
         # 1980, and take no : or line break in a name. The tests that need those test what such
         # a drive cannot do; the app's own FAT rules are tested by the rest. ntfs-3g lets every
         # account read and change every file and quietly ignores a change of who may: the tests
-        # of who may read a file are left out there.
+        # of who may read a file are left out there. FAT32, exFAT and the kernel's NTFS driver
+        # cannot hold a sparse file, which the test of a drive with no room uses: it would fill the
+        # drive for the tests beside it.
         include:
           - drive: vfat
             fs: vfat
@@ -394,6 +396,13 @@ jobs:
               --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one
               --skip password::protect::tests::two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails
               --skip password::protect::tests::two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step
+              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
+              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
+              --skip disk::trash::tests::a_shared_trash_that_cannot_be_used_gives_way_to_the_users_own
+              --skip library::manage::tests::a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken
+              --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
+              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
+              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
           - drive: exfat
             fs: exfat
             skip: >-
@@ -464,14 +473,27 @@ jobs:
               --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one
               --skip password::protect::tests::two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails
               --skip password::protect::tests::two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step
+              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
+              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
+              --skip disk::trash::tests::a_shared_trash_that_cannot_be_used_gives_way_to_the_users_own
+              --skip library::manage::tests::a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken
+              --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
+              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
+              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
           - drive: ntfs
             fs: ntfs
+            lib-skip: >-
+              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
           - drive: ntfs-3g
             fs: ntfs-3g
             skip: >-
               --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
               --skip backup::a_backup_with_an_unhashable_file_says_so
+              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
             lib-skip: >-
+              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
+              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
+              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
               --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
               --skip library::history::tests::an_unreadable_history_folder_is_an_error_for_versions

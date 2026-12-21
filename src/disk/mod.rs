@@ -1518,7 +1518,8 @@ mod tests {
 
     /// Linux counts a name as Windows does on the drives Windows also uses: FAT, exFAT, NTFS
     /// by either driver, and FUSE, which runs exFAT and NTFS on older systems. ext4, btrfs, XFS
-    /// and tmpfs count bytes, as does the drive the tests run on.
+    /// and tmpfs count bytes. The drive each CI drive job runs on is checked by the scenario test
+    /// `disk::the_drive_under_the_temporary_folder_is_told_apart`.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_drives_shared_with_windows_count_names_as_windows_does() {
@@ -1528,8 +1529,6 @@ mod tests {
         for own in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994] {
             assert_eq!(count_of_kind(own), NameCount::Bytes, "{own:#x}");
         }
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(name_count(dir.path()), NameCount::Bytes);
     }
 
     /// Every name `safe_name` makes, with the most the app adds to it, can be made on every drive
@@ -2121,7 +2120,8 @@ mod tests {
     }
 
     /// FAT, exFAT and FUSE drives ignore letter case in names on Linux; ext4, btrfs, XFS,
-    /// tmpfs and NTFS by either driver do not, nor the drive the tests run on.
+    /// tmpfs and NTFS by either driver do not. The drive each CI drive job runs on is checked by
+    /// the scenario test `disk::the_drive_under_the_temporary_folder_is_told_apart`.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_drives_that_ignore_case() {
@@ -2138,8 +2138,6 @@ mod tests {
         ] {
             assert!(!case_blind_kind(exact), "{exact:#x}");
         }
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!ignores_case(dir.path()));
     }
 
     /// Only the number of the vfat and msdos drivers is FAT32: exFAT, FUSE, NTFS, ext4, btrfs,
