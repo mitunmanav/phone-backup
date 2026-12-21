@@ -27,7 +27,7 @@ case "$kind" in
   *) echo "Unknown package kind: $kind" >&2; exit 2 ;;
 esac
 
-for f in "${files[@]}"; do
+for f in "${files[@]}" /usr/share/doc/phone-backup/copyright; do
   test -f "$f" || { echo "Missing after install: $f" >&2; exit 1; }
 done
 # Every library the program loads at its start is there. The window's own libraries are
@@ -50,7 +50,7 @@ case "$kind" in
   deb) apt-get remove -y -q phone-backup ;;
   rpm) dnf remove -y -q phone-backup ;;
 esac
-for f in "${files[@]}"; do
+for f in "${files[@]}" /usr/share/doc/phone-backup; do
   test ! -e "$f" || { echo "Left after removal: $f" >&2; exit 1; }
 done
 echo "Installed, checked and removed cleanly."

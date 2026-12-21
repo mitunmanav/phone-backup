@@ -130,7 +130,8 @@ SCRIPT
 chmod 755 "$deb/DEBIAN/postinst"
 dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/phone-backup_${version}_amd64.deb"
 
-# .rpm: the same tree, described by a spec file rpmbuild reads.
+# .rpm: the same tree, described by a spec file rpmbuild reads. The package owns its own doc
+# folder, so removing it removes the folder too; the other folders belong to the system.
 rpmtop="$work/rpm"
 mkdir -p "$rpmtop"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 files="$(cd "$tree" && find . -type f | sed 's|^\.||' | sort)"
@@ -161,6 +162,7 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 
 %files
+%dir /usr/share/doc/phone-backup
 $files
 SPEC
 rpmbuild --quiet --define "_topdir $rpmtop" --define "_build_id_links none" \
