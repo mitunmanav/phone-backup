@@ -2297,6 +2297,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        as_root,
+        ignore = "root deletes from any folder, so none can be made to refuse a delete"
+    )]
     #[test]
     fn a_prune_that_fails_part_way_leaves_no_half_run() {
         let dir = tempfile::tempdir().unwrap();
