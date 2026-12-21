@@ -207,15 +207,25 @@ fn phone_state(serial: &str) -> String {
 /// Whether Windows could not use some USB device, asked every 10 seconds at most: pnputil is
 /// slow to start, and it only matters while no phone shows up at all.
 fn usb_problem() -> bool {
-    static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
-    kept(&SEEN, &(), 10, || {
-        let problems = logged_for(
+    usb_problem_from(|| {
+        logged_for(
             windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]),
             QUICK,
         )
         .map(|o| o.stdout)
-        .unwrap_or_default();
-        usb_failed(&String::from_utf8_lossy(&problems))
+        .unwrap_or_default()
+    })
+}
+
+/// `usb_problem`, with pnputil's list of devices with a problem from `pnputil`. Only Windows has
+/// pnputil: elsewhere nothing is started, and the answer is no.
+fn usb_problem_from(pnputil: impl FnOnce() -> Vec<u8>) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
+    kept(&SEEN, &(), 10, || {
+        usb_failed(&String::from_utf8_lossy(&pnputil()))
     })
 }
 
@@ -569,6 +579,13 @@ mod tests {
         assert!(device_form("nosdcard,watch") == Form::Watch);
         assert!(device_form("default") == Form::Phone);
         assert!(device_form("") == Form::Phone);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn no_windows_tool_is_started_to_look_for_a_usb_problem_off_windows() {
+        let listed = usb_problem_from(|| unreachable!("pnputil was started"));
+        assert!(!listed);
     }
 
     #[test]
