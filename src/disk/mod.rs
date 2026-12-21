@@ -114,7 +114,7 @@ fn file_system(path: &Path) -> Option<String> {
     Some(String::from_utf16_lossy(&kind[..end]).to_ascii_uppercase())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn file_system(_: &Path) -> Option<String> {
     None
 }
@@ -133,6 +133,7 @@ pub const FAT32_MOST: u64 = 4_294_967_295;
 
 /// True when a drive's file-system name is FAT32 or older FAT, which cannot hold a file of
 /// more than `FAT32_MOST` bytes.
+#[cfg(any(not(target_os = "linux"), test))]
 fn fat_limited(kind: &str) -> bool {
     kind.starts_with("FAT")
 }
@@ -183,7 +184,28 @@ pub fn is_fat32(path: &Path) -> bool {
     if forced_fat32().iter().any(|f| path.starts_with(f)) {
         return true;
     }
+    #[cfg(target_os = "linux")]
+    return drive_number(path).is_some_and(fat32_kind);
+    #[cfg(not(target_os = "linux"))]
     file_system(path).is_some_and(|kind| fat_limited(&kind))
+}
+
+/// FAT12, FAT16 and FAT32 as Linux numbers them (the vfat and msdos drivers).
+#[cfg(target_os = "linux")]
+const MSDOS: u64 = 0x4d44;
+/// The exfat driver in the kernel.
+#[cfg(target_os = "linux")]
+const EXFAT: u64 = 0x2011_bab0;
+/// A drive run by a helper program: exfat-fuse, ntfs-3g and others.
+#[cfg(target_os = "linux")]
+const FUSE: u64 = 0x6573_5546;
+
+/// The number Linux gives the kind of the drive holding `path` (statfs, `f_type`), or None when
+/// it cannot be asked. `path` may not exist yet: the nearest folder that does answers for it.
+#[cfg(target_os = "linux")]
+fn drive_number(path: &Path) -> Option<u64> {
+    let at = path.ancestors().find(|p| p.exists())?;
+    rustix::fs::statfs(at).ok().map(|stat| stat.f_type as u64)
 }
 
 /// True when the drive holding `path` is FAT or exFAT, as on Windows. Linux names the kind of
@@ -192,22 +214,21 @@ pub fn is_fat32(path: &Path) -> bool {
 /// be asked: its allowances stay.
 #[cfg(target_os = "linux")]
 pub fn is_fat(path: &Path) -> bool {
-    let Some(at) = path.ancestors().find(|p| p.exists()) else {
-        return true;
-    };
-    rustix::fs::statfs(at).map_or(true, |stat| fat_kind(stat.f_type as u64))
+    drive_number(path).is_none_or(fat_kind)
 }
 
 /// True for the number Linux gives a FAT or exFAT drive, or a FUSE drive, which does not say.
 #[cfg(target_os = "linux")]
 fn fat_kind(kind: u64) -> bool {
-    /// FAT12, FAT16 and FAT32 (the vfat and msdos drivers).
-    const MSDOS: u64 = 0x4d44;
-    /// The exfat driver in the kernel.
-    const EXFAT: u64 = 0x2011_bab0;
-    /// A drive run by a helper program: exfat-fuse, ntfs-3g and others.
-    const FUSE: u64 = 0x6573_5546;
     [MSDOS, EXFAT, FUSE].contains(&kind)
+}
+
+/// True for the number Linux gives a FAT32 or older FAT drive, the only kind that cannot hold a
+/// file of more than `FAT32_MOST` bytes. exFAT and NTFS can, and a FUSE drive does not say
+/// which kind it is, so it is not counted.
+#[cfg(target_os = "linux")]
+fn fat32_kind(kind: u64) -> bool {
+    kind == MSDOS
 }
 
 /// Other systems are only used for tests and development: their drives keep exact times.
@@ -1684,6 +1705,25 @@ mod tests {
         }
         for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
             assert!(!fat_kind(exact), "{exact:#x}");
+        }
+    }
+
+    /// Only the number of the vfat and msdos drivers is FAT32: exFAT, FUSE, NTFS, ext4, btrfs,
+    /// XFS and tmpfs can hold a file of 4 GB or more, or do not say.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_fat_drivers_number_is_fat32_on_linux() {
+        assert!(fat32_kind(0x4d44));
+        for big in [
+            0x2011_bab0,
+            0x6573_5546,
+            0x7366_746e,
+            0xef53,
+            0x9123_683e,
+            0x5846_5342,
+            0x0102_1994,
+        ] {
+            assert!(!fat32_kind(big), "{big:#x}");
         }
     }
 
