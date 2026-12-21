@@ -23,7 +23,7 @@ mod test_server;
 pub use claim::{CLOUD_LOCK, Claim};
 pub use dropbox::{DROPBOX_PORT, Dropbox, DropboxEndpoints};
 pub use error::CloudError;
-pub use fetch::{Parts, download_backup, download_place};
+pub use fetch::{CloudCheck, Parts, check_cloud, download_backup, download_place};
 pub use gdrive::{GoogleDrive, GoogleEndpoints};
 pub use kind::{AppIds, Kind};
 pub use manifest::{

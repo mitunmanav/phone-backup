@@ -1,4 +1,4 @@
-//! Getting a backup back from the cloud.
+//! Getting a backup back from the cloud, and checking a cloud copy without downloading it.
 
 use crate::cloud::error::CloudError;
 use crate::cloud::manifest::{Checked, Manifest};
@@ -209,6 +209,98 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
+/// What checking a cloud copy found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudCheck {
+    pub checked: usize,
+    /// Files the record lists that the cloud no longer holds, or holds changed.
+    pub missing: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl CloudCheck {
+    pub fn line(&self, company: &str) -> String {
+        if self.missing.is_empty() && self.changed.is_empty() {
+            return format!(
+                "All {} in {company} match what was sent.",
+                files(self.checked)
+            );
+        }
+        format!(
+            "{} missing and {} changed in {company}. Send the backup again to put them back.",
+            files(self.missing.len()),
+            files(self.changed.len())
+        )
+    }
+}
+
+/// Checks the cloud copy of `folder` against its record. Without `whole`, by the fingerprints
+/// the company gives, downloading nothing; with it, by downloading every file and hashing it
+/// here, without saving it. `root` is the backup on this computer, for its password.
+pub fn check_cloud(
+    cloud: &dyn Remote,
+    folder: &str,
+    root: &Path,
+    whole: bool,
+    report: &dyn Fn(Msg),
+) -> Result<CloudCheck, CloudError> {
+    let record = match read_record(cloud, folder, root)? {
+        Checked::Trusted(m) => m,
+        Checked::None => {
+            return Err(CloudError::Other(
+                "Nothing of this backup was sent there yet.".into(),
+            ));
+        }
+        Checked::Untrusted(why) => {
+            return Err(CloudError::Other(format!(
+                "{why} Send the backup again to fix it."
+            )));
+        }
+    };
+    let listing: std::collections::BTreeMap<String, crate::cloud::remote::Entry> =
+        listed(cloud, folder)?
+            .into_iter()
+            .map(|e| (e.rel.clone(), e))
+            .collect();
+    let mut out = CloudCheck::default();
+    for (n, (rel, r)) in record.files.iter().enumerate() {
+        if crate::job::stopped() {
+            return Err(CloudError::Stopped);
+        }
+        report(Msg::Checking {
+            done: n,
+            total: record.files.len(),
+            now: rel.clone(),
+        });
+        let Some(e) = listing.get(rel) else {
+            out.missing.push(rel.clone());
+            continue;
+        };
+        let same = match whole {
+            true => {
+                let mut hashed = Hashing {
+                    to: std::io::sink(),
+                    sha: Sha256::new(),
+                };
+                cloud.download(&format!("{folder}/{rel}"), 0, &mut hashed)?;
+                crate::password::hex(&hashed.sha.finalize()) == r.sha256
+            }
+            false => {
+                e.len == r.len
+                    && match (&e.print, &r.print) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    }
+            }
+        };
+        if !same {
+            out.changed.push(rel.clone());
+        }
+        out.checked += 1;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +351,36 @@ mod tests {
             !local(&all, "cloud.json").exists(),
             "the cloud's own files stay there"
         );
+    }
+
+    #[test]
+    fn a_file_changed_in_the_cloud_is_found_without_downloading_and_never_restored() {
+        let (_dir, root) = backup();
+        let cloud = FakeCloud::default();
+        send_backup(&cloud, &root, &Vault::in_memory(), &|_| {}).unwrap();
+        cloud
+            .files
+            .lock()
+            .unwrap()
+            .insert("Pixel_1/files/DCIM/a.jpg".into(), b"tampered".to_vec());
+        cloud.files.lock().unwrap().remove("Pixel_1/apps/x.apk");
+
+        let quick = check_cloud(&cloud, "Pixel_1", &root, false, &|_| {}).unwrap();
+        let whole = check_cloud(&cloud, "Pixel_1", &root, true, &|_| {}).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let e = download_backup(
+            &cloud,
+            "Pixel_1",
+            &into.path().join("x"),
+            &Parts::default(),
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert_eq!(quick.changed, ["files/DCIM/a.jpg"]);
+        assert_eq!(quick.missing, ["apps/x.apk"]);
+        assert_eq!(whole, quick);
+        assert!(e.to_string().contains("changed since it was sent"), "{e}");
     }
 
     #[test]
