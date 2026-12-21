@@ -117,7 +117,66 @@ pub fn plan(
             out.record.files.insert(rel.clone(), r.clone());
         }
     }
+    move_replaced_into_history(&mut out, record, &here, &held);
     Ok(out)
+}
+
+/// When a backup replaces a file, its older copy moves into `history/<run>/` on this computer.
+/// The cloud already holds that copy under the file's own name, so it is moved there too
+/// instead of being sent again: one quick call in place of the whole file.
+fn move_replaced_into_history<'a>(
+    out: &mut Plan,
+    record: &'a Manifest,
+    here: &std::collections::BTreeSet<&str>,
+    held: &dyn Fn(&str) -> Option<&'a Record>,
+) {
+    let changing: std::collections::BTreeSet<String> =
+        out.uploads.iter().map(|u| u.rel.clone()).collect();
+    // Copies in the cloud this computer no longer has under their name, by contents.
+    let mut freed: BTreeMap<(String, u64), Vec<&str>> = BTreeMap::new();
+    for (rel, r) in &record.files {
+        let gone_here = !here.contains(rel.as_str()) || changing.contains(rel);
+        if !in_history(rel) && gone_here && held(rel).is_some() {
+            freed
+                .entry((r.sha256.clone(), r.len))
+                .or_default()
+                .push(rel);
+        }
+    }
+    let mut moved = std::collections::BTreeSet::new();
+    let mut uploads = Vec::new();
+    for upload in std::mem::take(&mut out.uploads) {
+        let key = (upload.sha256.clone(), upload.len);
+        let from = match in_history(&upload.rel) {
+            true => freed.get_mut(&key).and_then(Vec::pop),
+            false => None,
+        };
+        match from {
+            Some(from) => {
+                let r = Record {
+                    mtime: upload.mtime,
+                    ..record.files[from].clone()
+                };
+                out.record.files.remove(from);
+                out.record.files.insert(upload.rel.clone(), r);
+                out.moves.push((from.to_string(), upload.rel));
+                moved.insert(from.to_string());
+            }
+            None => uploads.push(upload),
+        }
+    }
+    // A file whose old copy moved away no longer replaces anything in the cloud.
+    for upload in &mut uploads {
+        if moved.contains(&upload.rel) {
+            upload.replaces = false;
+        }
+    }
+    out.uploads = uploads;
+}
+
+/// True for a path inside the backup's `history/` folder.
+pub(crate) fn in_history(rel: &str) -> bool {
+    rel.starts_with(&format!("{}/", crate::library::HISTORY))
 }
 
 fn cannot_read(rel: &str, e: &io::Error) -> CloudError {
@@ -279,6 +338,62 @@ pub(crate) mod tests {
 
         assert!(plan.nothing());
         assert!(plan.record.files.contains_key("files/gone.jpg"));
+    }
+
+    #[test]
+    fn a_replaced_files_old_copy_is_moved_into_history_in_the_cloud_not_sent_again() {
+        let (before, shas) = backup(&[("files/a.txt", "v1"), ("files/b.txt", "same")]);
+        let (record, listed) = sent(&before, &shas);
+        let (mut now, shas_now) = backup(&[
+            ("files/a.txt", "v2"),
+            ("files/b.txt", "same"),
+            ("history/2026-12-01_100000/files/a.txt", "v1"),
+            ("history/2026-12-01_100000/run.json", "{}"),
+        ]);
+        now[0].mtime = 200;
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas_now)).unwrap();
+
+        assert_eq!(
+            plan.moves,
+            [(
+                "files/a.txt".to_string(),
+                "history/2026-12-01_100000/files/a.txt".to_string()
+            )]
+        );
+        let sent: Vec<(&str, bool)> = plan
+            .uploads
+            .iter()
+            .map(|u| (u.rel.as_str(), u.replaces))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("files/a.txt", false),
+                ("history/2026-12-01_100000/run.json", false)
+            ]
+        );
+        assert_eq!(
+            plan.record.files["history/2026-12-01_100000/files/a.txt"].sha256,
+            shas["files/a.txt"]
+        );
+        assert!(!plan.record.files.contains_key("files/a.txt"));
+    }
+
+    #[test]
+    fn a_copy_still_in_use_under_its_name_is_never_moved_away() {
+        // The same contents saved twice: one copy stays current, so nothing is moved.
+        let (before, shas) = backup(&[("files/a.txt", "same")]);
+        let (record, listed) = sent(&before, &shas);
+        let (now, shas_now) = backup(&[
+            ("files/a.txt", "same"),
+            ("history/2026-12-01_100000/files/copy.txt", "same"),
+        ]);
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas_now)).unwrap();
+
+        assert!(plan.moves.is_empty());
+        assert_eq!(plan.uploads.len(), 1);
     }
 
     #[test]
