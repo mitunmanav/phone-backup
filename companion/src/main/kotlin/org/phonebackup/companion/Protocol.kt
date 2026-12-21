@@ -27,6 +27,29 @@ internal const val SUBSCRIPTION_ID = "sub_id"
 /** The fields `list` reads of a text: [SMS_FIELDS] and the SIM it was on. */
 internal val SMS_LIST_FIELDS = SMS_FIELDS + SUBSCRIPTION_ID
 
+/**
+ * Every row `query` gives with `columns`, or, when it throws before giving any row (a column
+ * the phone's provider lacks), every row with `fallback`. A failure after a row was given is
+ * thrown on, and a row is never given twice.
+ */
+internal fun listedRows(
+    columns: Array<String>,
+    fallback: Array<String>,
+    query: (Array<String>, (JSONObject) -> Unit) -> Unit,
+    each: (JSONObject) -> Unit,
+) {
+    var given = 0
+    try {
+        query(columns) {
+            given++
+            each(it)
+        }
+    } catch (e: Exception) {
+        if (given > 0) throw e
+        query(fallback, each)
+    }
+}
+
 /** The fields of a call the PC sends back; the helper adds `new` and `is_read` itself. */
 internal val CALL_FIELDS = arrayOf("number", "name", "date", "duration", "type", "presentation", "features")
 

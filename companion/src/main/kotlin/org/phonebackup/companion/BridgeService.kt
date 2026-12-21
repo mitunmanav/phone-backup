@@ -256,21 +256,9 @@ class BridgeService : Service() {
         rowsOf(uri, columns).use { eachRow(it, each) }
     }
 
-    /**
-     * Texts with the SIM each was on. A phone whose provider lacks that column is listed without
-     * it, so its messages are still saved: a refused column fails the query before its first row.
-     */
+    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
     private fun listSms(each: (JSONObject) -> Unit) {
-        var given = 0
-        try {
-            rows(Telephony.Sms.CONTENT_URI, SMS_LIST_FIELDS) {
-                given++
-                each(it)
-            }
-        } catch (e: Exception) {
-            if (given > 0) throw e
-            rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
-        }
+        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, row) }, each)
     }
 
     /**
