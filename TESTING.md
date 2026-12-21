@@ -112,7 +112,7 @@ what to fix.
 
 ## Property tests
 
-Seven rules every backup rests on are tried on thousands of made-up inputs each
+Eight rules every backup rests on are tried on thousands of made-up inputs each
 ([proptest](https://docs.rs/proptest)), because hand-picked examples kept missing names and
 checksums that went wrong:
 
@@ -125,6 +125,7 @@ checksums that went wrong:
 | A restore remembers all its own temporary folders and names no others | `src/restore/publish.rs` |
 | Pruning takes only the oldest versions and changes none it keeps | `src/library/history.rs` |
 | An archive opens strictly inside its folder or not at all | `src/library/archive.rs` |
+| A send to the cloud leaves every file there, loses none but pruned older versions, and a second send does nothing | `src/cloud/plan.rs` |
 
 `src/disk/odd.rs` makes the names: letters that differ only in case, device names, this app's
 own endings, marks Windows refuses. On Windows, two names are one file when Windows' own table

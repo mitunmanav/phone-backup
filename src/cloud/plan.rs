@@ -7,6 +7,7 @@
 use crate::cloud::error::CloudError;
 use crate::cloud::manifest::{Manifest, Record};
 use crate::cloud::remote::Entry;
+use crate::library::HISTORY;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -68,6 +69,7 @@ pub fn plan(
     cloud: &[Entry],
     sha: &dyn Fn(&str) -> io::Result<String>,
 ) -> Result<Plan, CloudError> {
+    looks_whole(local, record)?;
     let in_cloud: BTreeMap<&str, &Entry> = cloud.iter().map(|e| (e.rel.as_str(), e)).collect();
     let mut out = Plan::default();
     // A record counts only while the cloud still lists its file at its size: one removed or
@@ -117,8 +119,67 @@ pub fn plan(
             out.record.files.insert(rel.clone(), r.clone());
         }
     }
-    move_replaced_into_history(&mut out, record, &here, &held);
+    move_replaced_into_history(&mut out, record, &held);
+    trash_pruned_runs(&mut out, local);
     Ok(out)
+}
+
+/// The fewest files a record must list before a backup that lost most of them stops a send.
+const FEW: usize = 20;
+
+/// Stops the send when the backup on this computer looks emptied or damaged next to what was
+/// sent: its checksums gone, or most of its files. A send never removes files from the cloud
+/// for being missing here, so this only keeps a wrong folder from being taken for the backup;
+/// the user is asked to look first.
+fn looks_whole(local: &[Local], record: &Manifest) -> Result<(), CloudError> {
+    let current = |rel: &&str| !in_history(rel);
+    let sent = record
+        .files
+        .keys()
+        .map(String::as_str)
+        .filter(current)
+        .count();
+    let here = local.iter().map(|f| f.rel.as_str()).filter(current).count();
+    let sums = crate::backup::CHECKSUMS;
+    let lost_sums = record.files.contains_key(sums) && !local.iter().any(|f| f.rel == sums);
+    if lost_sums || sent >= FEW && here * 2 < sent {
+        return Err(CloudError::Other(format!(
+            "The backup on this computer holds far fewer files than its copy in the cloud{}, so nothing was sent. Check that the right backup folder is chosen and nothing was deleted from it.",
+            if lost_sums {
+                " and has lost its checksums"
+            } else {
+                ""
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// The cloud's copies of older versions the cleanup rule removed on this computer go to the
+/// company's bin. Nothing else is ever trashed for being missing here: a file the phone no
+/// longer has stays in the backup and in the cloud.
+fn trash_pruned_runs(out: &mut Plan, local: &[Local]) {
+    let runs_here: std::collections::BTreeSet<&str> =
+        local.iter().filter_map(|f| run_of(&f.rel)).collect();
+    let pruned: Vec<String> = out
+        .record
+        .files
+        .keys()
+        .filter(|rel| run_of(rel).is_some_and(|run| !runs_here.contains(run)))
+        .cloned()
+        .collect();
+    for rel in pruned {
+        out.record.files.remove(&rel);
+        out.trash.push(rel);
+    }
+}
+
+/// The run a path in `history/<run>/` belongs to.
+fn run_of(rel: &str) -> Option<&str> {
+    rel.strip_prefix(&format!("{HISTORY}/"))?
+        .split('/')
+        .next()
+        .filter(|run| !run.is_empty())
 }
 
 /// When a backup replaces a file, its older copy moves into `history/<run>/` on this computer.
@@ -127,40 +188,32 @@ pub fn plan(
 fn move_replaced_into_history<'a>(
     out: &mut Plan,
     record: &'a Manifest,
-    here: &std::collections::BTreeSet<&str>,
     held: &dyn Fn(&str) -> Option<&'a Record>,
 ) {
     let changing: std::collections::BTreeSet<String> =
         out.uploads.iter().map(|u| u.rel.clone()).collect();
-    // Copies in the cloud this computer no longer has under their name, by contents.
-    let mut freed: BTreeMap<(String, u64), Vec<&str>> = BTreeMap::new();
-    for (rel, r) in &record.files {
-        let gone_here = !here.contains(rel.as_str()) || changing.contains(rel);
-        if !in_history(rel) && gone_here && held(rel).is_some() {
-            freed
-                .entry((r.sha256.clone(), r.len))
-                .or_default()
-                .push(rel);
-        }
-    }
     let mut moved = std::collections::BTreeSet::new();
     let mut uploads = Vec::new();
     for upload in std::mem::take(&mut out.uploads) {
-        let key = (upload.sha256.clone(), upload.len);
-        let from = match in_history(&upload.rel) {
-            true => freed.get_mut(&key).and_then(Vec::pop),
-            false => None,
-        };
+        // `history/<run>/<path>` holds the copy that was at `<path>`. Only a copy whose own
+        // path now gets new contents moves: one the phone no longer has stays where it is.
+        let from = run_of(&upload.rel)
+            .and_then(|run| upload.rel.strip_prefix(&format!("{HISTORY}/{run}/")))
+            .filter(|from| changing.contains(*from) && !moved.contains(*from))
+            .filter(|from| {
+                held(from).is_some_and(|r| r.sha256 == upload.sha256 && r.len == upload.len)
+            })
+            .map(str::to_string);
         match from {
             Some(from) => {
                 let r = Record {
                     mtime: upload.mtime,
-                    ..record.files[from].clone()
+                    ..record.files[&from].clone()
                 };
-                out.record.files.remove(from);
+                out.record.files.remove(&from);
                 out.record.files.insert(upload.rel.clone(), r);
-                out.moves.push((from.to_string(), upload.rel));
-                moved.insert(from.to_string());
+                out.moves.push((from.clone(), upload.rel));
+                moved.insert(from);
             }
             None => uploads.push(upload),
         }
@@ -176,7 +229,7 @@ fn move_replaced_into_history<'a>(
 
 /// True for a path inside the backup's `history/` folder.
 pub(crate) fn in_history(rel: &str) -> bool {
-    rel.starts_with(&format!("{}/", crate::library::HISTORY))
+    rel.starts_with(&format!("{HISTORY}/"))
 }
 
 fn cannot_read(rel: &str, e: &io::Error) -> CloudError {
@@ -394,6 +447,222 @@ pub(crate) mod tests {
 
         assert!(plan.moves.is_empty());
         assert_eq!(plan.uploads.len(), 1);
+    }
+
+    #[test]
+    fn only_the_copies_of_older_versions_pruned_here_go_to_the_bin() {
+        let (before, shas) = backup(&[
+            ("files/a.txt", "v3"),
+            ("files/gone_from_phone.txt", "kept"),
+            ("history/2026-01-01_100000/files/a.txt", "v1"),
+            ("history/2026-01-01_100000/run.json", "{1}"),
+            ("history/2026-02-01_100000/files/a.txt", "v2"),
+            ("history/2026-02-01_100000/run.json", "{2}"),
+        ]);
+        let (record, listed) = sent(&before, &shas);
+        let now: Vec<Local> = before
+            .iter()
+            .filter(|f| !f.rel.starts_with("history/2026-01") && !f.rel.contains("gone"))
+            .cloned()
+            .collect();
+
+        let plan = plan(&now, &record, &listed, &hasher(&shas)).unwrap();
+
+        assert_eq!(
+            plan.trash,
+            [
+                "history/2026-01-01_100000/files/a.txt",
+                "history/2026-01-01_100000/run.json"
+            ]
+        );
+        assert!(plan.uploads.is_empty() && plan.moves.is_empty());
+        assert!(plan.record.files.contains_key("files/gone_from_phone.txt"));
+    }
+
+    #[test]
+    fn a_backup_that_lost_most_of_its_files_or_its_checksums_stops_the_send() {
+        let files: Vec<(String, String)> = (0..FEW)
+            .map(|i| (format!("files/{i}.jpg"), format!("photo {i}")))
+            .chain([("checksums.sha256".to_string(), "sums".to_string())])
+            .collect();
+        let named: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let (before, shas) = backup(&named);
+        let (record, listed) = sent(&before, &shas);
+
+        let emptied: Vec<Local> = before.iter().take(5).cloned().collect();
+        let no_sums: Vec<Local> = before
+            .iter()
+            .filter(|f| f.rel != "checksums.sha256")
+            .cloned()
+            .collect();
+
+        for local in [emptied, no_sums, Vec::new()] {
+            let e = plan(&local, &record, &listed, &hasher(&shas)).unwrap_err();
+            assert!(e.to_string().contains("far fewer files"), "{e}");
+        }
+        // A small backup that shrank is no sign of a wrong folder.
+        let (small, small_shas) = backup(&[("files/a.jpg", "a"), ("files/b.jpg", "b")]);
+        let (small_record, small_listed) = sent(&small, &small_shas);
+        assert!(
+            plan(
+                &small[..1],
+                &small_record,
+                &small_listed,
+                &hasher(&small_shas)
+            )
+            .is_ok()
+        );
+    }
+
+    /// The cloud after `plan` is carried out on it: path to contents' SHA-256.
+    fn carry_out(plan: &Plan, cloud: &mut BTreeMap<String, String>) {
+        for (from, to) in &plan.moves {
+            let sha = cloud.remove(from).expect("a move's file is in the cloud");
+            cloud.insert(to.clone(), sha);
+        }
+        for upload in &plan.uploads {
+            cloud.insert(upload.rel.clone(), upload.sha256.clone());
+        }
+        for rel in &plan.trash {
+            cloud.remove(rel);
+        }
+    }
+
+    fn record_after(plan: &Plan) -> Manifest {
+        let mut m = plan.record.clone();
+        for u in &plan.uploads {
+            m.files.insert(u.rel.clone(), record_of(u, None));
+        }
+        m
+    }
+
+    fn listing(cloud: &BTreeMap<String, String>, record: &Manifest) -> Vec<Entry> {
+        cloud
+            .keys()
+            .map(|rel| Entry {
+                rel: rel.clone(),
+                len: record.files.get(rel).map_or(0, |r| r.len),
+                print: None,
+            })
+            .collect()
+    }
+
+    /// A made-up backup's next state: some files changed, some new, some replaced into a new
+    /// history run, older runs pruned.
+    fn any_backups() -> impl Strategy<Value = (Vec<(String, u8)>, Vec<(String, u8)>)> {
+        let name = "[ab]/[a-c]";
+        let state = proptest::collection::btree_map(name, 0u8..3, 0..8);
+        (state.clone(), state, 0u8..3).prop_map(|(before, mut after, prune)| {
+            // What the backup moves into history when it replaces a file.
+            for (rel, v) in &before {
+                if after.get(rel).is_some_and(|w| w != v) {
+                    after.insert(format!("history/r2/{rel}"), *v);
+                }
+            }
+            let mut before: Vec<(String, u8)> = before
+                .into_iter()
+                .map(|(rel, v)| (format!("files/{rel}"), v))
+                .collect();
+            before.push(("history/r1/files/old".into(), 9));
+            let mut after: Vec<(String, u8)> = after
+                .into_iter()
+                .map(|(rel, v)| match rel.strip_prefix("history/r2/") {
+                    Some(r) => (format!("history/r2/files/{r}"), v),
+                    None => (format!("files/{rel}"), v),
+                })
+                .collect();
+            if prune == 0 {
+                after.push(("history/r1/files/old".into(), 9));
+            }
+            (before, after)
+        })
+    }
+
+    fn files_of(state: &[(String, u8)]) -> Vec<(String, String)> {
+        state
+            .iter()
+            .map(|(rel, v)| (rel.clone(), format!("contents {v}")))
+            .collect()
+    }
+
+    fn named(files: &[(String, String)]) -> Vec<(&str, &str)> {
+        files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect()
+    }
+
+    fn send_holds_every_file_and_loses_none(
+        before: &[(String, u8)],
+        after: &[(String, u8)],
+    ) -> Result<(), TestCaseError> {
+        let first = files_of(before);
+        let (local, shas) = backup(&named(&first));
+        let mut cloud = BTreeMap::new();
+        let p = plan(&local, &Manifest::default(), &[], &hasher(&shas)).unwrap();
+        carry_out(&p, &mut cloud);
+        let record = record_after(&p);
+
+        let next = files_of(after);
+        let (mut local2, shas2) = backup(&named(&next));
+        for f in &mut local2 {
+            f.mtime = 200;
+        }
+        let p2 = plan(&local2, &record, &listing(&cloud, &record), &hasher(&shas2)).unwrap();
+        let before_cloud = cloud.clone();
+        carry_out(&p2, &mut cloud);
+        let record2 = record_after(&p2);
+
+        // Every file of the backup is in the cloud as it is here.
+        for f in &local2 {
+            prop_assert_eq!(cloud.get(&f.rel), Some(&shas2[&f.rel]), "{}", f.rel);
+        }
+        // Nothing left the cloud but older versions pruned here.
+        for rel in before_cloud.keys() {
+            let pruned = rel.starts_with("history/") && !local2.iter().any(|f| &f.rel == rel);
+            prop_assert!(cloud.contains_key(rel) || pruned, "{} was lost", rel);
+        }
+        prop_assert!(p2.trash.iter().all(|rel| rel.starts_with("history/")));
+        // The record says what the cloud holds.
+        for (rel, r) in &record2.files {
+            prop_assert_eq!(cloud.get(rel), Some(&r.sha256), "{}", rel);
+        }
+        // A second send of the same backup does nothing.
+        let p3 = plan(
+            &local2,
+            &record2,
+            &listing(&cloud, &record2),
+            &hasher(&shas2),
+        )
+        .unwrap();
+        prop_assert!(p3.nothing(), "{:?}", p3);
+        Ok(())
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        #[test]
+        fn a_send_holds_every_file_loses_none_and_twice_changes_nothing((before, after) in any_backups()) {
+            send_holds_every_file_and_loses_none(&before, &after)?;
+        }
+    }
+
+    mod many {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100_000))]
+            #[test]
+            #[ignore = "100,000 cases: run with cargo full"]
+            fn a_send_holds_every_file_loses_none_and_twice_changes_nothing((before, after) in any_backups()) {
+                send_holds_every_file_and_loses_none(&before, &after)?;
+            }
+        }
     }
 
     #[test]
