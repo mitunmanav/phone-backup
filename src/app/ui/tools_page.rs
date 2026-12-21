@@ -1098,7 +1098,27 @@ fn inside(folder: &Path, path: &Path) -> bool {
             })
             .collect()
     };
-    parts(path).starts_with(&parts(folder))
+    parts(path).starts_with(&parts(folder)) || same_folder_above(folder, path)
+}
+
+/// Linux: whether `folder` is one of the folders above `path`, compared as the drive keeps
+/// them (device and file number), not by their names: on a FAT or exFAT drive two spellings in
+/// other capitals are one folder, and a link leads into a folder under another name.
+#[cfg(target_os = "linux")]
+fn same_folder_above(folder: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(target) = fs::metadata(folder) else {
+        return false;
+    };
+    path.ancestors()
+        .skip(1)
+        .filter_map(|above| fs::metadata(above).ok())
+        .any(|above| above.dev() == target.dev() && above.ino() == target.ino())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn same_folder_above(_: &Path, _: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1117,6 +1137,26 @@ mod tests {
         );
         assert!(!inside(&folder, &p(&["Backups", "Pixel_10.zip"])));
         assert!(!inside(&folder, &p(&["Backups", "all.zip"])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zip_saved_into_the_backup_through_a_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Backups/Pixel_1");
+        fs::create_dir_all(folder.join("files")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("Backups"), dir.path().join("Shortcut"))
+            .unwrap();
+
+        assert!(inside(
+            &folder,
+            &dir.path().join("Shortcut/Pixel_1/all.zip")
+        ));
+        assert!(inside(
+            &folder,
+            &dir.path().join("Shortcut/Pixel_1/files/all.zip")
+        ));
+        assert!(!inside(&folder, &dir.path().join("Shortcut/all.zip")));
     }
 
     #[test]
