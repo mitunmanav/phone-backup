@@ -369,12 +369,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Make the packages
+      - name: Build the program
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
           cargo build --locked --release
-          bash packaging/linux/build.sh --allow-no-helper
+
+      # A pre-release such as 2.2.0-beta.1 is packaged as 2.2.0~beta.1, which both formats put
+      # before 2.2.0. Its files are removed again, so only the real packages are kept below.
+      - name: Check a pre-release version is packaged
+        run: |
+          bash packaging/linux/build.sh --allow-no-helper --version 9.9.9-beta.1
+          test "$(dpkg-deb --field dist/phone-backup_9.9.9-beta.1_amd64.deb Version)" = "9.9.9~beta.1"
+          test "$(rpm --query --package --queryformat '%{VERSION}' dist/phone-backup-9.9.9-beta.1-1.x86_64.rpm)" = "9.9.9~beta.1"
+          dpkg --compare-versions 9.9.9~beta.1 lt 9.9.9
+          test "$(rpm --eval '%{lua:print(rpm.vercmp("9.9.9~beta.1", "9.9.9"))}')" = "-1"
+          rm -r dist
+
+      - name: Make the packages
+        run: bash packaging/linux/build.sh --allow-no-helper
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

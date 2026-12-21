@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turns the release program into Linux packages: a .deb (Ubuntu, Linux Mint, Debian) and an
 # .rpm (Fedora), both in dist/.
-#   bash packaging/linux/build.sh [--allow-no-helper]
+#   bash packaging/linux/build.sh [--allow-no-helper] [--version 2.2.0-beta.1]
 # Needs dpkg-deb, rpmbuild and rsvg-convert (packages dpkg, rpm and librsvg2-bin on Ubuntu).
 # The version comes from Cargo.toml. Build the program first with ./build-helper.sh.
 set -euo pipefail
@@ -15,11 +15,16 @@ id="in.oddlybuilt.phonebackup"
 # Only to try the packaging with a program built without Android tools. A release must carry
 # the helper.
 allow_no_helper=false
-case "${1:-}" in
-  --allow-no-helper) allow_no_helper=true ;;
-  "") ;;
-  *) echo "Unknown option: $1" >&2; exit 2 ;;
-esac
+# Only to try the packaging with another version than Cargo.toml's, such as a pre-release.
+version=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allow-no-helper) allow_no_helper=true ;;
+    --version) version="${2:?--version needs a version, like 2.2.0-beta.1}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 if [ ! -f "$program" ]; then
   echo "No program at $program. Build it first: ./build-helper.sh" >&2
@@ -33,11 +38,18 @@ if ! $allow_no_helper && ! grep -q --binary-files=binary 'classes.dex' "$program
   exit 1
 fi
 
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n 1)"
-if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Version '$version' in Cargo.toml is not like 2.1.0 (three numbers with dots)." >&2
+if [ -z "$version" ]; then
+  version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n 1)"
+fi
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "Version '$version' is not like 2.1.0 or 2.2.0-beta.1." >&2
   exit 1
 fi
+# Inside the packages a pre-release such as 2.2.0-beta.1 is written 2.2.0~beta.1. Neither format
+# takes a dash in a version, and both put a version with ~ before the same version without it, so
+# 2.2.0 later replaces it as an update. The file names keep the version as Cargo.toml writes it,
+# the name the release uploads and SHA256SUMS-linux.txt lists.
+package_version="$(printf '%s' "$version" | sed 's/-/~/g')"
 
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
@@ -71,7 +83,7 @@ mkdir -p "$deb/DEBIAN"
 size_kb="$(du -sk "$deb/usr" | cut -f1)"
 cat > "$deb/DEBIAN/control" <<CONTROL
 Package: phone-backup
-Version: $version
+Version: $package_version
 Architecture: amd64
 Maintainer: Mitun Manav <238927830+mitunmanav@users.noreply.github.com>
 Installed-Size: $size_kb
@@ -103,7 +115,7 @@ mkdir -p "$rpmtop"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 files="$(cd "$tree" && find . -type f | sed 's|^\.||' | sort)"
 cat > "$rpmtop/SPECS/phone-backup.spec" <<SPEC
 Name: phone-backup
-Version: $version
+Version: $package_version
 Release: 1
 Summary: Back up an Android phone to this computer
 License: GPL-3.0-or-later
@@ -132,6 +144,6 @@ $files
 SPEC
 rpmbuild --quiet --define "_topdir $rpmtop" --define "_build_id_links none" \
   --define "__strip /bin/true" -bb "$rpmtop/SPECS/phone-backup.spec"
-cp "$rpmtop"/RPMS/x86_64/*.rpm "$out/"
+cp "$rpmtop/RPMS/x86_64/phone-backup-$package_version-1.x86_64.rpm" "$out/phone-backup-$version-1.x86_64.rpm"
 
 ls -l "$out"/phone-backup*"$version"*
