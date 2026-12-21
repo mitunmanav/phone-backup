@@ -2,6 +2,9 @@
 //! getting them back. Nothing of ours sits in between: the app talks only to the company the
 //! user signed in to, and only while a send, download, check or clean-up runs.
 
+mod http;
 mod kind;
+#[cfg(test)]
+mod test_server;
 
 pub use kind::Kind;
