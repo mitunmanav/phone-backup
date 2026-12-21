@@ -1511,6 +1511,37 @@ fn the_linux_usb_rule_gives_the_person_at_the_computer_every_phones_usb_debuggin
 }
 
 #[test]
+fn installing_the_linux_packages_wakes_only_phones_with_usb_debugging() {
+    // An "add" event for every USB device runs every other program's plug-in rules again.
+    let rule = read("packaging/linux/70-phone-backup.rules");
+    let interfaces = rule
+        .split("ENV{ID_USB_INTERFACES}==\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the rule matches ID_USB_INTERFACES");
+    let wanted = format!(
+        "udevadm trigger --subsystem-match=usb --property-match='ID_USB_INTERFACES={interfaces}' --action=change"
+    );
+    let build = read("packaging/linux/build.sh");
+    let triggers: Vec<&str> = build
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("udevadm trigger"))
+        .collect();
+    assert_eq!(
+        triggers.len(),
+        2,
+        "packaging/linux/build.sh: the .deb and the .rpm each wake the phones already plugged in."
+    );
+    for line in triggers {
+        assert!(
+            line.starts_with(&wanted),
+            "packaging/linux/build.sh: `{line}` must be `{wanted}`, so only devices the rule is for get an event, and no other device's plug-in rules run again."
+        );
+    }
+}
+
+#[test]
 fn the_linux_packages_and_the_website_name_the_same_oldest_systems() {
     // glibc 2.39 is what Ubuntu 24.04 (and Linux Mint 22 on it) and Fedora 40 came with; Debian
     // 12 had 2.36, so Debian starts at 13. A new floor needs new names here and on the website.

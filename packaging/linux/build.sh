@@ -118,13 +118,15 @@ Description: Back up an Android phone to this computer
  transfer. Restore them, export them, and keep older versions. Free and open source; no
  account, and none of your data is sent online.
 CONTROL
-# The udev rule takes effect for the next phone plugged in, without a restart.
+# The udev rule takes effect for the next phone plugged in, without a restart, and for a phone
+# already plugged in: only devices with USB debugging get a "change" event, which gives the
+# person at the computer access, so no other device's plug-in rules run again.
 cat > "$deb/DEBIAN/postinst" <<'SCRIPT'
 #!/bin/sh
 set -e
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
-  udevadm trigger --subsystem-match=usb --action=add || true
+  udevadm trigger --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:ff4201:*' --action=change || true
 fi
 SCRIPT
 chmod 755 "$deb/DEBIAN/postinst"
@@ -158,7 +160,7 @@ cp -a "$tree/." %{buildroot}/
 %post
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || :
-  udevadm trigger --subsystem-match=usb --action=add || :
+  udevadm trigger --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:ff4201:*' --action=change || :
 fi
 
 %files

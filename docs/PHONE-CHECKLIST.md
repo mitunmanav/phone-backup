@@ -610,8 +610,10 @@ On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fed
 app installed from its `.deb` or `.rpm` and built with its phone helper (`build-helper.sh`).
 `PB_LOG=1` in the terminal the app is started from writes adb's log to `phone-backup-adb.log` in the temporary folder (`/tmp`, unless `TMPDIR` names another).
 
-130. [manual] Install: install the `.deb` (or the `.rpm`). Look for: Phone Backup in the app menu
-     with its icon, and `/usr/lib/udev/rules.d/70-phone-backup.rules` in place.
+130. [manual] Install: with a phone plugged in and USB debugging on, install the `.deb` (or the
+     `.rpm`). Look for: Phone Backup in the app menu with its icon,
+     `/usr/lib/udev/rules.d/70-phone-backup.rules` in place, and the app lists the phone without
+     it being unplugged first.
 131. [manual] adb from Google: on a computer with no adb, start the app, tick Google's terms and
      press Get adb. Look for: it downloads, the phone list starts working, and adb sits in
      `~/.local/share/Phone Backup/tools/platform-tools`. `downloads_google_adb_for_linux` checks
