@@ -31,4 +31,4 @@ pub use onedrive::{MicrosoftEndpoints, OneDrive};
 pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
-pub use send::{SENDING, send_file};
+pub use send::{SENDING, Sent, VaultResume, folder_of, send_backup, send_file};

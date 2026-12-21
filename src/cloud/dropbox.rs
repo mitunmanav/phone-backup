@@ -206,6 +206,10 @@ impl Remote for Dropbox {
         Kind::Dropbox
     }
 
+    fn account(&self) -> &str {
+        &self.account
+    }
+
     fn print_kind(&self) -> PrintKind {
         PrintKind::Dropbox
     }

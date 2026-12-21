@@ -71,6 +71,9 @@ impl Resume for NoResume {
 pub trait Remote: Send + Sync {
     fn kind(&self) -> Kind;
 
+    /// The account's email or name, as the user signed in.
+    fn account(&self) -> &str;
+
     /// The fingerprint the company gives for each file.
     fn print_kind(&self) -> PrintKind;
 
@@ -152,6 +155,10 @@ pub(crate) mod fake {
     impl Remote for FakeCloud {
         fn kind(&self) -> Kind {
             Kind::GoogleDrive
+        }
+
+        fn account(&self) -> &str {
+            "anna@example.com"
         }
 
         fn print_kind(&self) -> PrintKind {
