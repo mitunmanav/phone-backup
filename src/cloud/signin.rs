@@ -176,6 +176,26 @@ fn read_answer(target: &str, state: &str) -> (Option<Came>, &'static str) {
     (None, "This page is only for signing in to Phone Backup.")
 }
 
+/// The command that opens `url`, a company's sign-in page, in the user's own browser: Windows'
+/// Explorer hands a web address to the default browser. Only an `https` address is opened, so a
+/// mistake can never run a program or open a file.
+pub(crate) fn browser(url: &str) -> Result<std::process::Command, String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err("The sign-in page's address is not one the app opens.".into());
+    }
+    let mut c = crate::phone::explorer();
+    c.arg(url);
+    Ok(c)
+}
+
+/// Opens `url` in the user's browser (see [`browser`]).
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
+    browser(url)?
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not open the browser: {e}. Open it, then press Connect again."))
+}
+
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|e| format!("Could not make a sign-in secret: {e}."))?;
@@ -276,6 +296,23 @@ mod tests {
         let back = Loopback::open(None).unwrap();
         let e = back.wait("s", Duration::ZERO, &|| false).unwrap_err();
         assert!(e.starts_with("The sign-in took too long"), "{e}");
+    }
+
+    #[test]
+    fn only_a_web_address_is_handed_to_the_browser() {
+        let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=a&state=b";
+        let c = browser(url).unwrap();
+        assert!(c.get_program().to_string_lossy().ends_with("explorer.exe"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), [url]);
+
+        for bad in [
+            "http://accounts.google.com/",
+            "file:///C:/Windows/system32/calc.exe",
+            "C:\\Windows\\notepad.exe",
+            "https://a.com/\" --x",
+        ] {
+            assert!(browser(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
