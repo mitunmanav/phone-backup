@@ -4,7 +4,7 @@
 use crate::common::{FakeCloud, FakePhone, TIME, back_up, files_only, folder};
 use phone_backup::backup::{adb_backup, verify};
 use phone_backup::cloud::{
-    CloudError, Kind, Parts, Vault, check_cloud, download_backup, send_backup,
+    CloudError, Kind, Parts, Vault, check_cloud, download_backup, release_sent, send_backup,
 };
 use phone_backup::library::prune;
 use phone_backup::password::{Scope, forget, set_password};
@@ -217,4 +217,84 @@ fn a_file_changed_in_the_cloud_is_found_and_put_right_by_the_next_send() {
 
     assert_eq!(found.changed, ["files/DCIM/Camera/a.jpg"]);
     assert_eq!(cloud.file(&photo).unwrap(), b"photo a");
+}
+
+#[test]
+fn straight_to_cloud_keeps_photos_in_the_cloud_alone_and_still_keeps_their_older_versions() {
+    let phone = phone();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let cloud = FakeCloud::new();
+    send(&cloud, &root);
+    let top = name(&root);
+
+    let released = release_sent(&root, &[&cloud]).unwrap();
+
+    assert_eq!(released.files, 2, "{released:?}");
+    assert!(!root.join("files/DCIM/Camera/a.jpg").exists());
+    assert!(root.join("checksums.sha256").exists(), "the lists stay");
+    let checked = verify(&root, &|_| {}).unwrap();
+    assert!(
+        checked.contains("2 files kept only in the cloud"),
+        "{checked}"
+    );
+
+    // The next backup copies nothing the cloud already holds.
+    let again = adb_backup(&phone, "Pixel", dest.path(), files_only(), &|_| {}).unwrap();
+    assert_eq!(again.copied, 0, "nothing copied again");
+    assert!(!root.join("files/DCIM/Camera/a.jpg").exists());
+
+    // A changed file is copied, and the cloud keeps the one it replaced as an older version.
+    phone.put_at("/sdcard/Documents/notes.txt", "notes, edited", TIME + 60);
+    adb_backup(&phone, "Pixel", dest.path(), files_only(), &|_| {}).unwrap();
+    let sent = send(&cloud, &root);
+    assert_eq!(sent.moved, 1, "{sent:?}");
+    let old = cloud
+        .names()
+        .into_iter()
+        .find(|n| n.contains("/history/") && n.ends_with("files/Documents/notes.txt"))
+        .expect("the old copy is in history in the cloud");
+    assert_eq!(cloud.file(&old).unwrap(), b"notes");
+    assert_eq!(
+        cloud
+            .file(&format!("{top}/files/Documents/notes.txt"))
+            .unwrap(),
+        b"notes, edited"
+    );
+    assert!(cloud.binned().is_empty(), "nothing went to the bin");
+
+    // Downloaded, the backup is whole again.
+    let away = folder();
+    let back = away.path().join(&top);
+    download_backup(&cloud, &top, &back, &Parts::default(), &|_| {}).unwrap();
+    assert_eq!(
+        fs::read_to_string(back.join("files/DCIM/Camera/a.jpg")).unwrap(),
+        "photo a"
+    );
+    assert!(verify(&back, &|_| {}).is_ok());
+}
+
+#[test]
+fn nothing_leaves_this_computer_that_the_cloud_does_not_hold_the_same() {
+    let phone = phone();
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let cloud = FakeCloud::new();
+    send(&cloud, &root);
+    let top = name(&root);
+    cloud.tamper(&format!("{top}/files/DCIM/Camera/a.jpg"), b"not the photo");
+    // The photo changed on this computer after the send: the cloud's copy is older.
+    fs::write(root.join("files/Documents/notes.txt"), "newer notes").unwrap();
+
+    let released = release_sent(&root, &[&cloud]).unwrap();
+
+    assert_eq!((released.files, released.kept), (0, 2), "{released:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("files/DCIM/Camera/a.jpg")).unwrap(),
+        "photo a"
+    );
+    assert_eq!(
+        release_sent(&root, &[]).unwrap(),
+        phone_backup::cloud::Released::default()
+    );
 }

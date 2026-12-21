@@ -3,6 +3,7 @@
 //! user signed in to, and only while a send, download, check or clean-up runs.
 
 mod claim;
+mod direct;
 mod dropbox;
 mod error;
 mod fetch;
@@ -23,6 +24,7 @@ mod signin;
 mod test_server;
 
 pub use claim::{CLOUD_LOCK, Claim};
+pub use direct::{Released, may_leave, release_sent};
 pub use dropbox::{DROPBOX_PORT, Dropbox, DropboxEndpoints};
 pub use error::CloudError;
 pub use fetch::{CloudCheck, Parts, check_cloud, download_backup, download_place};
