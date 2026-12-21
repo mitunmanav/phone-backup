@@ -3,11 +3,77 @@
 //! computer that sent it. A send reads it to know what the cloud already holds without
 //! downloading anything; nothing else in the cloud is trusted to say so.
 
+use crate::cloud::error::CloudError;
+use crate::password::{self, crypt};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// The record's file name, at the top of the backup's folder in the cloud.
 pub const MANIFEST: &str = "cloud.json";
+/// Beside it on a backup with a password: its signature, made with the backup's key, so a
+/// record changed in the cloud is found out.
+pub const MANIFEST_SIG: &str = "cloud.sig";
+
+/// What reading the cloud's record against the backup on this computer found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// The record, trusted.
+    Trusted(Manifest),
+    /// No record: nothing was sent yet.
+    None,
+    /// A record that cannot be trusted: damaged, unsigned on a backup with a password, or
+    /// changed since it was signed. A send then sends everything again and moves or trashes
+    /// nothing, and the user is told why.
+    Untrusted(String),
+}
+
+/// The signature to save beside the record `bytes` of the backup `root`: None when the backup
+/// has no password. A backup with a password that was not entered this session cannot sign.
+pub fn sign_manifest(root: &Path, bytes: &[u8]) -> Result<Option<String>, CloudError> {
+    if !password::has_password(root) {
+        return Ok(None);
+    }
+    let key = password::key(root).ok_or(CloudError::Locked)?;
+    Ok(Some(password::hex(&crypt::sign_list(
+        &key, MANIFEST, bytes,
+    ))))
+}
+
+/// Reads the record `bytes` (None when the cloud has none) and its signature `sig` for the
+/// backup `root`. On a backup with a password a missing or wrong signature is never read as
+/// "no record" or "nothing sent": it is a record not to trust.
+pub fn check_manifest(
+    root: &Path,
+    bytes: Option<&[u8]>,
+    sig: Option<&[u8]>,
+) -> Result<Checked, CloudError> {
+    let Some(bytes) = bytes else {
+        return Ok(match sig {
+            // The signature of a record that is gone: the record was removed, not never made.
+            Some(_) => Checked::Untrusted(format!(
+                "The cloud's record of what was sent ({MANIFEST}) is missing."
+            )),
+            None => Checked::None,
+        });
+    };
+    if password::has_password(root) {
+        let key = password::key(root).ok_or(CloudError::Locked)?;
+        let signed = sig
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| password::unhex(s.trim()))
+            .is_some_and(|s| crypt::signed_list(&key, MANIFEST, bytes, &s));
+        if !signed {
+            return Ok(Checked::Untrusted(format!(
+                "The cloud's record of what was sent ({MANIFEST}) does not match its signature."
+            )));
+        }
+    }
+    Ok(match Manifest::from_bytes(bytes) {
+        Ok(m) => Checked::Trusted(m),
+        Err(why) => Checked::Untrusted(why),
+    })
+}
 
 /// One file as it was sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,6 +176,64 @@ mod tests {
             m.to_bytes(),
             bytes,
             "the same record saves as the same bytes"
+        );
+    }
+
+    #[test]
+    fn a_record_on_a_backup_without_a_password_needs_no_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = Manifest::default().to_bytes();
+
+        assert_eq!(sign_manifest(dir.path(), &bytes).unwrap(), None);
+        assert_eq!(
+            check_manifest(dir.path(), Some(&bytes), None).unwrap(),
+            Checked::Trusted(Manifest::default())
+        );
+        assert_eq!(
+            check_manifest(dir.path(), None, None).unwrap(),
+            Checked::None
+        );
+    }
+
+    #[test]
+    fn on_a_backup_with_a_password_only_a_signed_record_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        password::set_password(dir.path(), "pw", password::Scope::All).unwrap();
+        let mut m = Manifest::default();
+        m.files.insert("files/a.jpg".into(), record(1));
+        let bytes = m.to_bytes();
+        let sig = sign_manifest(dir.path(), &bytes).unwrap().unwrap();
+
+        assert_eq!(
+            check_manifest(dir.path(), Some(&bytes), Some(sig.as_bytes())).unwrap(),
+            Checked::Trusted(m.clone())
+        );
+        let changed = String::from_utf8(bytes.clone())
+            .unwrap()
+            .replace("\"len\":1", "\"len\":9");
+        for (bytes, sig) in [
+            (Some(bytes.as_slice()), None),
+            (Some(changed.as_bytes()), Some(sig.as_bytes())),
+            (Some(bytes.as_slice()), Some(b"00".as_slice())),
+            (None, Some(sig.as_bytes())),
+        ] {
+            assert!(
+                matches!(
+                    check_manifest(dir.path(), bytes, sig).unwrap(),
+                    Checked::Untrusted(_)
+                ),
+                "{sig:?}"
+            );
+        }
+
+        password::forget(dir.path());
+        assert_eq!(
+            sign_manifest(dir.path(), &bytes).unwrap_err(),
+            CloudError::Locked
+        );
+        assert_eq!(
+            check_manifest(dir.path(), Some(&bytes), Some(sig.as_bytes())).unwrap_err(),
+            CloudError::Locked
         );
     }
 

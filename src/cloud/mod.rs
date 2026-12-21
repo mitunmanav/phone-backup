@@ -15,6 +15,8 @@ mod test_server;
 
 pub use error::CloudError;
 pub use kind::Kind;
-pub use manifest::{MANIFEST, Manifest, Record};
+pub use manifest::{
+    Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
+};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
