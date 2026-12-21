@@ -7,6 +7,7 @@ mod hash;
 mod http;
 mod kind;
 mod manifest;
+mod plan;
 mod remote;
 mod secret;
 mod signin;
@@ -18,5 +19,6 @@ pub use kind::Kind;
 pub use manifest::{
     Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
 };
+pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
