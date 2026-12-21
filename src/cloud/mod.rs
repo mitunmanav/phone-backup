@@ -9,6 +9,7 @@ mod hash;
 mod http;
 mod kind;
 mod manifest;
+mod onedrive;
 mod plan;
 mod remote;
 mod secret;
@@ -24,6 +25,7 @@ pub use kind::{AppIds, Kind};
 pub use manifest::{
     Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
 };
+pub use onedrive::{MicrosoftEndpoints, OneDrive};
 pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
