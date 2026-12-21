@@ -306,7 +306,7 @@ fn send_claimed(
             path.display()
         )));
     }
-    let local: Vec<Local> = walked
+    let mut local: Vec<Local> = walked
         .files
         .iter()
         .map(|f| Local {
@@ -315,9 +315,27 @@ fn send_claimed(
             mtime: f.mtime,
         })
         .collect();
+    // Files kept only in the cloud count as the backup's own, as they were when they left.
+    let held = crate::library::Held::read(root);
+    let here: std::collections::HashSet<&str> =
+        walked.files.iter().map(|f| f.rel.as_str()).collect();
+    let held_only = |rel: &str| held.files.contains_key(rel) && !here.contains(rel);
+    local.extend(
+        held.files
+            .iter()
+            .filter(|(rel, _)| !here.contains(rel.as_str()))
+            .map(|(rel, h)| Local {
+                rel: rel.as_str().to_string(),
+                len: h.len,
+                mtime: h.mtime,
+            }),
+    );
     let in_cloud = listed(cloud, folder)?;
     report(Msg::Status("Comparing the backup with the cloud…".into()));
-    let sha = |rel: &str| crate::backup::sha256(&local_path(root, rel));
+    let sha = |rel: &str| match held.files.get(rel) {
+        Some(h) if held_only(rel) => Ok(h.sha256.clone()),
+        _ => crate::backup::sha256(&local_path(root, rel)),
+    };
     let mut todo = plan(&local, &record, &in_cloud, &sha)?;
     adopt_sent(cloud, root, &in_cloud, &mut todo)?;
     out.same = todo.same;
@@ -342,10 +360,16 @@ fn send_claimed(
     save_record(cloud, folder, root, &record)?;
     let (mut saved_at, mut renewed_at) = (Instant::now(), Instant::now());
     let total = todo.uploads.len();
+    let mut not_here = 0;
     for (n, upload) in todo.uploads.iter().enumerate() {
         if crate::job::stopped() {
             save_record(cloud, folder, root, &record)?;
             return Err(CloudError::Stopped);
+        }
+        // Kept only in another cloud: there is nothing on this computer to send.
+        if held_only(&upload.rel) {
+            not_here += 1;
+            continue;
         }
         let before = out.bytes;
         let line = |done: u64| {
@@ -396,6 +420,12 @@ fn send_claimed(
             claim.renew(now())?;
             renewed_at = Instant::now();
         }
+    }
+    if not_here > 0 {
+        out.notes.push(format!(
+            "{} kept only in another cloud could not be sent: download the backup to this PC, then send again.",
+            crate::words::files(not_here)
+        ));
     }
     for rel in &todo.trash {
         cloud.trash(&format!("{folder}/{rel}"))?;
