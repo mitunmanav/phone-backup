@@ -55,6 +55,7 @@ impl App {
         {
             self.use_version(folder, None);
         }
+        self.cloud_after_backup(&done);
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
         self.finished(clean);
