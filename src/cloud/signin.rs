@@ -261,6 +261,23 @@ impl Keys {
         }
     }
 
+    /// Sends `call` once, signed, without trying again when the company is busy: for a step
+    /// that must ask the company where it got to before it is repeated, such as a part of an
+    /// upload. A refused key is renewed and the call sent once more. The outer error is a
+    /// sign-in that no longer works; the inner result is what the company or the network said.
+    pub(crate) fn send_once(&self, call: &Call) -> Result<Result<Reply, WebError>, CloudError> {
+        let reply = self.web.send(&call.clone().bearer(&self.access()?));
+        if !matches!(&reply, Ok(r) if r.status == 401) {
+            return Ok(reply);
+        }
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let reply = self.web.send(&call.clone().bearer(&self.access()?));
+        match reply {
+            Ok(r) if r.status == 401 => Err(CloudError::SignInAgain(self.oauth.company)),
+            other => Ok(other),
+        }
+    }
+
     /// Like [`Keys::send`], writing a successful answer's body to `to` as it arrives.
     pub(crate) fn send_to(&self, call: &Call, to: &mut dyn Write) -> Result<Reply, CloudError> {
         let company = self.oauth.company;
