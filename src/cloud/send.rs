@@ -209,6 +209,22 @@ pub(crate) fn read_record(
     check_manifest(root, record.as_deref(), sig.as_deref())
 }
 
+/// A time no file has: a file recorded with it is read again at the next send.
+const RECHECK: i64 = i64::MIN;
+
+/// `record` as it can be saved at `now`: a file changed in the last two seconds could change
+/// again within the same second, keeping its size and time, so its time is not kept and the
+/// next send reads it again to see.
+fn settled(record: &Manifest, now: i64) -> Manifest {
+    let mut out = record.clone();
+    for r in out.files.values_mut() {
+        if r.mtime >= now.saturating_sub(2) {
+            r.mtime = RECHECK;
+        }
+    }
+    out
+}
+
 /// Saves `record` as the cloud's record of `folder`, signed when the backup `root` has a
 /// password.
 pub(crate) fn save_record(
@@ -217,7 +233,7 @@ pub(crate) fn save_record(
     root: &Path,
     record: &Manifest,
 ) -> Result<(), CloudError> {
-    let bytes = record.to_bytes();
+    let bytes = settled(record, now()).to_bytes();
     let sig = sign_manifest(root, &bytes)?;
     let put = |name: &str, bytes: Vec<u8>| {
         let len = bytes.len() as u64;
@@ -444,6 +460,27 @@ fn local_path(root: &Path, rel: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_changed_just_before_its_record_is_saved_is_read_again_next_time() {
+        let mut record = Manifest::default();
+        for (rel, mtime) in [("old", 100), ("new", 999), ("phone", 1_000 - 3)] {
+            record.files.insert(
+                rel.into(),
+                Record {
+                    len: 1,
+                    sha256: "a".repeat(64),
+                    mtime,
+                    print: None,
+                },
+            );
+        }
+        let saved = settled(&record, 1_000);
+        assert_eq!(saved.files["old"].mtime, 100);
+        assert_eq!(saved.files["phone"].mtime, 997);
+        assert_eq!(saved.files["new"].mtime, RECHECK);
+        assert_eq!(Manifest::from_bytes(&saved.to_bytes()).unwrap(), saved);
+    }
     use crate::cloud::kind::Kind;
     use crate::cloud::remote::fake::FakeCloud;
     use crate::cloud::remote::{Entry, NoResume, PrintKind, Source, Space};
