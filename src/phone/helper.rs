@@ -1,5 +1,4 @@
-//! Runs the Android helper app for one job: installed fresh, then removed again, unless the user
-//! keeps it on the phone between backups.
+//! Runs the Android helper app for one job: installed fresh, then removed again.
 //! See docs/android-design.md section 3.2.
 //!
 //! Three layers: installing and removing the helper (`start_with`, `Installed`, and
@@ -38,11 +37,6 @@ const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
 
 const PACKAGE: &str = "org.phonebackup.companion";
 
-/// True for the helper app's package, which is never saved as one of the phone's apps.
-pub(crate) fn is_helper(package: &str) -> bool {
-    package == PACKAGE
-}
-
 /// The port the helper listens on, on the phone.
 const PORT: u16 = 47621;
 
@@ -64,11 +58,6 @@ pub struct Helper {
     shell: Option<Shell>,
     /// The key the helper's screens are opened with (see `service_start`).
     key: String,
-    /// The backup notice is open on the phone (see `show_backup_notice`).
-    notice: bool,
-    /// Left on the phone after this job (see `keep`). Set once a made-up phone was told to
-    /// remove it, too.
-    stays: bool,
 }
 
 /// Runs a shell line on a made-up phone (an `am start` that opens a screen, or the messages-app
@@ -158,14 +147,13 @@ fn still_installed(listed: Option<&str>) -> bool {
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
 /// them. A first line, then a second one under it (see `running_words` in the app).
-pub const INSTALLING: &str = "Installing the helper app…\nMost phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.";
+pub const INSTALLING: &str = "Installing Phone Backup Helper on the phone…\nIf the phone asks, tap Install (on some phones: Install anyway). It is removed again at the end.";
 pub const STARTING: &str = "Starting Phone Backup Helper on the phone…\nKeep the phone unlocked.";
 pub const REMOVING: &str = "Removing Phone Backup Helper from the phone…";
 
-/// Puts the helper on the phone as `put` says, starts it and connects to it. `say` hears each
-/// step for the user.
-pub fn start(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<Helper, String> {
-    start_with(serial, &token(), &token(), put, say)
+/// Installs the helper, starts it and connects to it. `say` hears each step for the user.
+pub fn start(serial: &str, say: &dyn Fn(&str)) -> Result<Helper, String> {
+    start_with(serial, &token(), &token(), say)
 }
 
 /// `start` with the `token` the helper checks and the `proof` it echoes back; only the helper
@@ -174,7 +162,6 @@ fn start_with(
     serial: &str,
     token: &str,
     proof: &str,
-    put: Put,
     say: &dyn Fn(&str),
 ) -> Result<Helper, String> {
     if APK.is_empty() {
@@ -189,7 +176,7 @@ fn start_with(
         keep: borrowed.is_some(),
     };
     if borrowed.is_none() {
-        put_on(serial, put, say)?;
+        put_on(serial, say)?;
     }
     let key = borrowed.unwrap_or_else(self::token);
 
@@ -236,118 +223,24 @@ fn service_start(am: &str, key: &str, serve: Option<(&str, &str)>) -> String {
     line
 }
 
-/// What the helper's notice is about.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Shown {
-    Restore,
-    Transfer,
-    /// A backup only reads the phone: the notice keeps it awake and lets the user go on using it.
-    Backup,
-}
-
-/// The `am start` arguments that open the helper's notice about `shown` or, with `done`, close
-/// it.
-fn notice_args(key: &str, shown: Shown, done: bool) -> String {
-    let what = match (done, shown) {
-        (true, _) => "--ez done true",
-        (false, Shown::Restore) => "--ez transfer false",
-        (false, Shown::Transfer) => "--ez transfer true",
-        (false, Shown::Backup) => "--ez backup true",
+/// The shell line that opens the helper's notice (`transfer`: about a transfer, not a
+/// restore) or, with `done`, closes it.
+fn notice_line(key: &str, transfer: bool, done: bool) -> String {
+    let what = if done {
+        "--ez done true".to_string()
+    } else {
+        format!("--ez transfer {transfer}")
     };
-    format!("-n {PACKAGE}/.NoticeActivity --es key {key} {what}")
+    format!("am start -n {PACKAGE}/.NoticeActivity --es key {key} {what}")
 }
 
-/// The shell line that opens the helper's notice about `shown` or, with `done`, closes it.
-fn notice_line(key: &str, shown: Shown, done: bool) -> String {
-    format!("am start {}", notice_args(key, shown, done))
-}
-
-/// How the helper goes on the phone for a job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Put {
-    /// Removed first, where the phone allows it, then installed: for each job unless the user
-    /// keeps the helper, and for a kept copy that is missing or newer than this app's.
-    Fresh,
-    /// Installed over the copy the user keeps, which is older than this app's or lost its
-    /// permissions: the install grants them again.
-    Over,
-    /// The kept copy is this app's own version and still has its permissions: nothing to install.
-    Ready,
-}
-
-/// The shell line a made-up phone hears when the helper leaves it at the end of a job.
-pub const UNINSTALL: &str = "pm uninstall org.phonebackup.companion";
-
-/// The shell line that describes the helper on the phone, read by `put_for`.
-pub const DUMPSYS: &str = "dumpsys package org.phonebackup.companion";
-
-/// The helper's versionCode this app carries, read from companion/build.gradle.kts when the app
-/// was built (see build.rs).
-pub fn carried_version() -> u32 {
-    env!("HELPER_VERSION").parse().unwrap_or(0)
-}
-
-/// The helper's versionCode in what `DUMPSYS` printed; None when the phone has no helper or
-/// did not answer.
-fn version_on_phone(said: &str) -> Option<u32> {
-    said.split_whitespace()
-        .find_map(|word| word.strip_prefix("versionCode="))
-        .and_then(|v| v.parse().ok())
-}
-
-/// The permissions the helper reads a backup with. Android 11 and later take them back from an
-/// app left unused for months.
-const READS: [&str; 4] = [
-    "android.permission.READ_CONTACTS",
-    "android.permission.READ_SMS",
-    "android.permission.READ_CALL_LOG",
-    "android.permission.READ_CALENDAR",
-];
-
-/// Whether what `DUMPSYS` printed shows every one of `READS` granted: a line
-/// "<permission>: granted=true" for each, and none saying granted=false.
-fn reads_granted(said: &str) -> bool {
-    READS.iter().all(|perm| {
-        let states: Vec<&str> = said
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(perm)?.strip_prefix(": "))
-            .collect();
-        states.iter().any(|s| s.starts_with("granted=true"))
-            && !states.iter().any(|s| s.starts_with("granted=false"))
-    })
-}
-
-/// How a helper the user keeps between backups goes on the phone, from what `DUMPSYS` printed
-/// (None: the phone did not answer). One missing, or newer than this app's (an older Phone
-/// Backup cannot install over it), goes on fresh; one older, or that lost its permissions, is
-/// installed over; this app's own version with its permissions is used as it is.
-pub fn put_for(said: Option<&str>) -> Put {
-    let carried = carried_version();
-    let Some(said) = said else {
-        return Put::Fresh;
-    };
-    match version_on_phone(said) {
-        None => Put::Fresh,
-        Some(v) if v > carried => Put::Fresh,
-        Some(v) if v < carried => Put::Over,
-        Some(_) if reads_granted(said) => Put::Ready,
-        Some(_) => Put::Over,
-    }
-}
-
-/// Installs the helper as `put` says, replacing an older copy.
-fn put_on(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<(), String> {
+/// Installs the helper, replacing an older copy. `name` makes the installer's file on this
+/// computer its own.
+fn put_on(serial: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     // A copy left by an earlier job because it is still the messages app stays; the install
-    // below replaces it in place, so one the phone could not answer about stays too. A copy
-    // the user keeps between backups is replaced in place as well.
-    match put {
-        Put::Ready => return Ok(()),
-        Put::Over => {}
-        Put::Fresh => {
-            if removable(sms_app(serial)) {
-                let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
-            }
-        }
+    // below replaces it in place, so one the phone could not answer about stays too.
+    if removable(sms_app(serial)) {
+        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
     }
     // A name of its own: the job's token must not show up in the temp folder.
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
@@ -404,16 +297,11 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
         port: 0,
         keep: false,
     };
-    put_on(serial, Put::Fresh, say)?;
+    put_on(serial, say)?;
     let key = token();
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
     let _ = logged(adb().args(["-s", serial, "shell", &service_start(am, &key, None)]));
-    let shown = if transfer {
-        Shown::Transfer
-    } else {
-        Shown::Restore
-    };
-    let open = notice_line(&key, shown, false);
+    let open = notice_line(&key, transfer, false);
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
     SHOWING
         .lock()
@@ -444,7 +332,7 @@ impl Notice {
         // Removing the helper closes the notice. One that stays as the messages app is told to
         // close it; removing it afterwards asks again, and says why it stays.
         if !removable(sms_app(&serial)) {
-            let close = notice_line(&self.key, Shown::Restore, true);
+            let close = notice_line(&self.key, false, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
     }
@@ -553,8 +441,6 @@ impl Helper {
             clock: Clock::Real,
             shell: None,
             key: self::token(),
-            notice: false,
-            stays: false,
         })
     }
 
@@ -605,13 +491,11 @@ impl Helper {
 }
 
 impl Drop for Helper {
-    /// Closes the backup notice and says bye, so the helper ends at once. Without bye, a helper
-    /// left on the phone as its messages app keeps waiting ten minutes for this connection to go
-    /// quiet before it stops. The answer is not waited for.
+    /// Says bye, so the helper ends at once. Without it, a helper left on the phone as its
+    /// messages app keeps waiting ten minutes for this connection to go quiet before it stops.
+    /// The answer is not waited for.
     fn drop(&mut self) {
-        self.close_notice();
         self.bye();
-        self.leave_made_up_phone();
     }
 }
 
@@ -627,38 +511,11 @@ impl Helper {
         conn.broken = true;
     }
 
-    /// On a made-up phone, tells it the helper leaves, as `Installed` removes it from a real one,
-    /// unless it stays. Done once.
-    fn leave_made_up_phone(&mut self) {
-        if self.installed.is_some() || std::mem::replace(&mut self.stays, true) {
-            return;
-        }
-        if let Some(shell) = &self.shell {
-            shell(UNINSTALL);
-        }
-    }
-
-    /// Opens the helper's notice that a backup is running, which keeps the phone's screen on
-    /// until the helper is removed or dropped: either closes it. The user may still leave it.
-    pub fn show_backup_notice(&mut self) {
-        self.notice = self.open(&notice_args(&self.key, Shown::Backup, false));
-    }
-
-    /// Closes the backup notice, if open. Not cut short by Stop; a phone that is gone keeps it
-    /// until the user leaves it. Done once.
-    fn close_notice(&mut self) {
-        if std::mem::take(&mut self.notice) {
-            self.open(&notice_args(&self.key, Shown::Backup, true));
-        }
-    }
-
     /// Ends the helper and removes it from the phone now, as dropping it does. The note says
     /// when the phone may still have it afterwards; none when it stays on purpose, as the
     /// phone's messages app or for the restore's notice. Use it no more after.
     pub fn remove(&mut self) -> Option<String> {
-        self.close_notice();
         self.bye();
-        self.leave_made_up_phone();
         self.installed.as_mut().and_then(Installed::remove)
     }
 }
@@ -953,7 +810,6 @@ impl Helper {
 
     /// Leaves the helper on the phone after this job.
     pub fn keep(&mut self) {
-        self.stays = true;
         if let Some(installed) = &mut self.installed {
             installed.keep = true;
         }
@@ -1426,8 +1282,6 @@ mod tests {
             clock: Clock::Real,
             shell: None,
             key: token(),
-            notice: false,
-            stays: false,
         };
 
         let role = helper.sms_role();
@@ -1515,8 +1369,6 @@ mod tests {
             clock: Clock::Real,
             shell: None,
             key: token(),
-            notice: false,
-            stays: false,
         });
 
         let (phone, _) = server.accept().unwrap();
@@ -1666,9 +1518,8 @@ mod tests {
         assert!(start.contains("--es token t0k --es proof pr0"), "{start}");
         for screen in [
             sms_role_screen("k3y", "ask-1"),
-            notice_line("k3y", Shown::Transfer, false),
-            notice_line("k3y", Shown::Backup, false),
-            notice_line("k3y", Shown::Restore, true),
+            notice_line("k3y", true, false),
+            notice_line("k3y", false, true),
         ] {
             assert!(screen.contains("--es key k3y "), "{screen}");
         }
@@ -1686,81 +1537,9 @@ mod tests {
 
     #[test]
     fn the_notice_is_opened_and_closed_as_asked() {
-        assert!(notice_line("k", Shown::Transfer, false).ends_with("--ez transfer true"));
-        assert!(notice_line("k", Shown::Restore, false).ends_with("--ez transfer false"));
-        assert!(notice_line("k", Shown::Backup, false).ends_with("--ez backup true"));
-        assert!(notice_line("k", Shown::Backup, true).ends_with("--ez done true"));
-        assert!(notice_line("k", Shown::Restore, true).ends_with("--ez done true"));
-    }
-
-    /// What `dumpsys package` prints about the helper, cut to its kinds of lines: the helper of
-    /// `version` with its read permissions `granted` or taken back.
-    fn dumpsys(version: u32, granted: &str) -> String {
-        let perms: String = READS
-            .iter()
-            .map(|p| {
-                format!("        {p}: granted={granted}, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n")
-            })
-            .collect();
-        format!(
-            "Activity Resolver Table:\n  Non-Data Actions:\n      android.intent.action.MAIN:\n        5d1c2e org.phonebackup.companion/.MainActivity filter 9b2a\n\nPackages:\n  Package [org.phonebackup.companion] (2f3a1b8):\n    userId=10234\n    pkg=Package{{8c41d2 org.phonebackup.companion}}\n    versionCode={version} minSdk=23 targetSdk=36\n    versionName=0.1\n    requested permissions:\n      android.permission.READ_CONTACTS\n      android.permission.READ_SMS\n      android.permission.READ_CALL_LOG\n      android.permission.READ_CALENDAR\n    install permissions:\n      android.permission.INTERNET: granted=true\n    User 0: ceDataInode=401 installed=true hidden=false suspended=false\n      runtime permissions:\n{perms}"
-        )
-    }
-
-    #[test]
-    fn the_helpers_version_on_the_phone_is_read_from_dumpsys() {
-        assert_eq!(version_on_phone(&dumpsys(7, "true")), Some(7));
-        assert_eq!(version_on_phone(&dumpsys(12, "true")), Some(12));
-        for none in [
-            "",
-            "Unable to find package: org.phonebackup.companion\n",
-            "    versionCode= minSdk=23\n",
-            "    versionCode=seven\n",
-        ] {
-            assert_eq!(version_on_phone(none), None, "{none:?}");
-        }
-    }
-
-    #[test]
-    fn the_helper_has_its_permissions_only_when_dumpsys_shows_all_four_granted() {
-        assert!(reads_granted(&dumpsys(7, "true")));
-        assert!(!reads_granted(&dumpsys(7, "false")));
-        // Listed only as requested, not granted: an Android that took them back may say no more.
-        let requested_only = dumpsys(7, "true").replace("granted=true, flags", "flags");
-        assert!(!reads_granted(&requested_only));
-        let one_lost = dumpsys(7, "true").replace(
-            "android.permission.READ_SMS: granted=true",
-            "android.permission.READ_SMS: granted=false",
-        );
-        assert!(!reads_granted(&one_lost));
-    }
-
-    #[test]
-    fn a_kept_helper_is_installed_only_when_missing_older_newer_or_without_its_permissions() {
-        let now = carried_version();
-        assert!(now >= 7, "{now}: build.rs read no versionCode");
-        assert_eq!(put_for(Some(&dumpsys(now, "true"))), Put::Ready);
-        assert_eq!(put_for(Some(&dumpsys(now, "false"))), Put::Over);
-        assert_eq!(put_for(Some(&dumpsys(now - 1, "true"))), Put::Over);
-        // An older Phone Backup cannot install its helper over a newer one.
-        assert_eq!(put_for(Some(&dumpsys(now + 1, "true"))), Put::Fresh);
-        assert_eq!(
-            put_for(Some("Unable to find package: org.phonebackup.companion")),
-            Put::Fresh
-        );
-        assert_eq!(put_for(None), Put::Fresh);
-    }
-
-    #[test]
-    fn the_carried_version_is_the_one_in_the_helpers_build_file() {
-        let gradle = include_str!("../../companion/build.gradle.kts");
-        let wanted = format!("versionCode = {}", carried_version());
-        // A Windows checkout may have CRLF line endings, so compare each line without its end.
-        assert!(
-            gradle.lines().any(|line| line.trim() == wanted),
-            "{}",
-            carried_version()
-        );
+        assert!(notice_line("k", true, false).ends_with("--ez transfer true"));
+        assert!(notice_line("k", false, false).ends_with("--ez transfer false"));
+        assert!(notice_line("k", false, true).ends_with("--ez done true"));
     }
 
     #[test]
@@ -2084,7 +1863,7 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).into_owned()
             };
             let (token, proof) = (token(), token());
-            let mut helper = start_with(&serial, &token, &proof, Put::Fresh, &|_| {}).unwrap();
+            let mut helper = start_with(&serial, &token, &proof, &|_| {}).unwrap();
             let installed = helper
                 .installed
                 .take()
@@ -2150,7 +1929,7 @@ mod tests {
         fn a_disabled_calendar_provider_is_an_error_not_an_empty_calendar() {
             let serial = serial();
             let calendar = "com.android.providers.calendar";
-            let helper = start(&serial, Put::Fresh, &|_| {}).unwrap();
+            let helper = start(&serial, &|_| {}).unwrap();
             shell(&serial, &format!("pm disable-user --user 0 {calendar}"));
 
             let listed = helper.items("calendar");
@@ -2178,7 +1957,7 @@ mod tests {
                 })
                 .collect();
             let batch: Vec<&Value> = calls.iter().collect();
-            let helper = start(&serial, Put::Fresh, &|_| {}).unwrap();
+            let helper = start(&serial, &|_| {}).unwrap();
 
             let started = Instant::now();
             let added = helper.insert("calllog", &batch);
@@ -2208,7 +1987,7 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
             );
-            let items = start(&serial, Put::Fresh, &|_| {})
+            let items = start(&serial, &|_| {})
                 .unwrap()
                 .read("contacts.txt")
                 .unwrap();
@@ -2236,10 +2015,7 @@ mod tests {
                 &serial,
                 "content query --uri content://sms --projection address:date:type:body",
             );
-            let items = start(&serial, Put::Fresh, &|_| {})
-                .unwrap()
-                .read("sms.txt")
-                .unwrap();
+            let items = start(&serial, &|_| {}).unwrap().read("sms.txt").unwrap();
             let text = text_rows(&items, kind_of("sms.txt").unwrap().1);
             let keys = ["address", "date", "type", "body"];
             let old_rows = crate::export::rows(&old, &keys);
@@ -2264,7 +2040,7 @@ mod tests {
                 &serial,
                 "content query --uri content://call_log/calls --projection number:name:date:duration:type",
             );
-            let items = start(&serial, Put::Fresh, &|_| {})
+            let items = start(&serial, &|_| {})
                 .unwrap()
                 .read("call_log.txt")
                 .unwrap();
@@ -2292,7 +2068,7 @@ mod tests {
                 &serial,
                 "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
             );
-            let items = start(&serial, Put::Fresh, &|_| {})
+            let items = start(&serial, &|_| {})
                 .unwrap()
                 .read("calendar.txt")
                 .unwrap();

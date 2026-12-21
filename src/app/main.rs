@@ -58,20 +58,12 @@ fn test_run() -> bool {
 
 fn main() -> eframe::Result {
     dlls_from_system32_only();
-    // The desktop's settings are asked while the window is made, not before it shows.
-    #[cfg(target_os = "linux")]
-    ask_desktop_ahead();
     let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
         lifecycle::say_already_open();
         return Ok(());
     };
-    let viewport = egui::ViewportBuilder::default();
-    // Linux only: eframe also names the folder of the saved window size after it, which on
-    // Windows would lose the size saved so far.
-    #[cfg(target_os = "linux")]
-    let viewport = viewport.with_app_id(lifecycle::APP_ID);
     let options = eframe::NativeOptions {
-        viewport: viewport
+        viewport: egui::ViewportBuilder::default()
             .with_title("Phone Backup")
             .with_inner_size([960.0, 700.0])
             .with_min_inner_size([360.0, 540.0])
@@ -148,18 +140,11 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                 .min_by_key(|a| adapter_rank(&a.get_info()))
                 .cloned()
-                .ok_or_else(|| NO_ADAPTER.into())
+                .ok_or_else(|| "No DX12 or OpenGL graphics adapter can draw the window.".into())
         }));
     }
     config
 }
-
-/// Why the window cannot open, when no graphics adapter can draw it: in the graphics engines
-/// each system's window uses.
-const NO_ADAPTER: &str = phone_backup::by_system!(
-    "No DX12 or OpenGL graphics adapter can draw the window.",
-    "No Vulkan or OpenGL graphics adapter can draw the window."
-);
 
 /// The most textures the window can hold at once: each picture shown is one. Far above what it
 /// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
@@ -210,7 +195,7 @@ enum Job {
     Restore,
     /// Copying files from one backup into another.
     Copy,
-    /// Moving a backup to the Recycle Bin (the Trash on Linux); it cannot be stopped.
+    /// Moving a backup to the Recycle Bin; it cannot be stopped.
     Delete,
     /// Re-hashing a backup against its checksums.
     Verify,
@@ -300,9 +285,6 @@ const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
 enum Ask {
     /// The backup, and how many older versions go with it.
     Delete(PathBuf, usize),
-    /// A backup that could not go to the Trash because its drive has none (Linux): deleted for
-    /// good only once the user says so.
-    DeleteForGood(PathBuf),
     /// A backup's older versions, newest first, and the one ticked (None: the latest).
     History(PathBuf, Vec<library::Run>, Option<String>),
     /// The folder, the name being typed, and why the last try was refused.
@@ -400,13 +382,8 @@ struct App {
     size_gen: u64,
     /// No reading of the phone's sizes before this time: the last one was cut short or failed.
     measure_after: Option<Instant>,
-    /// The buttons of the reading of the phone's sizes: any job that starts presses its Stop.
-    sizes_cancel: job::Cancel,
     /// Why the phone with this serial could not tell its sizes, until a reading works.
     sizes_err: Option<(String, String)>,
-    /// What the running job said the user should know, such as a phone that may lock: shown
-    /// until the next job starts.
-    job_warning: Option<String>,
     /// The number of the newest Wi-Fi request; older answers are dropped.
     wifi_req: u64,
     /// Diagnostics are being written.
@@ -433,7 +410,7 @@ struct App {
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
     tally: Option<(Pick, Tally)>,
-    /// The "Choose folders and files" dialog is open.
+    /// The "Choose files to back up" dialog is open.
     choosing: bool,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
@@ -622,23 +599,6 @@ enum Confirm {
 /// older Segoe UI files, or egui's built-in font when both are missing. Every family the app
 /// names ("semibold", "icons") exists whatever is missing, because egui panics on one that does
 /// not.
-/// The fonts the Linux app carries (assets/fonts), in place of the Windows fonts `app_fonts`
-/// asks for by file name: Inter for Segoe UI Variable, whose weight and size settings it has too,
-/// and the Fluent icons for Segoe Fluent Icons, under the same characters.
-#[cfg(target_os = "linux")]
-fn linux_font(file: &str) -> Option<Vec<u8>> {
-    match file {
-        "SegUIVar.ttf" => Some(LINUX_TEXT_FONT.to_vec()),
-        "SegoeIcons.ttf" => Some(LINUX_ICON_FONT.to_vec()),
-        _ => None,
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-const LINUX_TEXT_FONT: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
-#[cfg(any(target_os = "linux", test))]
-const LINUX_ICON_FONT: &[u8] = include_bytes!("../../assets/fonts/linux-icons.ttf");
-
 fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let weight = |bytes: &'static [u8], wght: f32| {
@@ -715,30 +675,10 @@ impl App {
 
     fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = &cc.egui_ctx;
-        // When the window system does not say whether the desktop is dark, its settings may.
-        #[cfg(target_os = "linux")]
-        if let Some(dark) = desktop_dark() {
-            ctx.options_mut(|o| o.fallback_theme = fallback_theme(Some(dark)));
-        }
-        // And when the desktop changes it later, at once, as on Windows.
-        #[cfg(target_os = "linux")]
-        {
-            let ctx = ctx.clone();
-            follow_desktop_theme(move |dark| {
-                ctx.options_mut(|o| o.fallback_theme = fallback_theme(dark));
-                ctx.request_repaint();
-            });
-        }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            let font_dir =
-                PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
-                    .join("Fonts");
-            ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
-        }
-        #[cfg(target_os = "linux")]
-        ctx.set_fonts(app_fonts(linux_font));
+        let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("Fonts");
+        ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
 
         ctx.all_styles_mut(|s| {
             s.text_styles = [
@@ -805,9 +745,7 @@ impl App {
         thread::spawn(move || {
             jobs::caught(|| {
                 remove_old_open_copies(&env::temp_dir(), std::process::id());
-                for home in restore::push_copy_folders() {
-                    restore::remove_old_push_copies(&home, now);
-                }
+                restore::remove_old_push_copies(&env::temp_dir(), now);
                 library::remove_stale_unpacks(&dest)
             })
         });
@@ -859,9 +797,7 @@ impl App {
             size_cache: HashMap::new(),
             size_gen: 0,
             measure_after: None,
-            sizes_cancel: job::Cancel::new(),
             sizes_err: None,
-            job_warning: None,
             wifi_req: 0,
             diag_working: false,
             diag_err: None,
@@ -997,7 +933,6 @@ impl App {
             || self.stop_tool
             || self.confirm_key_close
             || self.confirm_close
-            || jobs::file_dialog_open()
     }
 
     /// Esc leaves a page for the one it opened from, unless it closed a dialog in this frame
@@ -1086,10 +1021,6 @@ impl eframe::App for App {
         self.stop_tool_dialog(ui.ctx());
         // After the recovery key dialog, so this question shows on top of it.
         self.key_close_question(ui.ctx());
-        // A file dialog open off the window's thread (Linux) shows on top of everything.
-        if jobs::file_dialog_open() {
-            file_dialog_wait(ui.ctx());
-        }
 
         self.esc_after_dialogs(ui.ctx(), dialog_was_open);
         // A side rail when there is room, a strip across the top when not, nothing on the intro.
@@ -1120,8 +1051,6 @@ impl eframe::App for App {
         store::remove_open_copies();
         // A recovery key still on the clipboard goes too, unless something was copied since.
         clip::clear_secret_now();
-        #[cfg(target_os = "linux")]
-        stop_following_desktop_theme();
         // An adb server the Store version started can keep its package "in use", so a Store
         // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
         if disk::is_packaged() {
@@ -1141,17 +1070,6 @@ impl eframe::App for App {
             storage.set_string(key, value);
         }
     }
-}
-
-/// While a file dialog is open off the window's thread (Linux), the window waits for it: a note
-/// says where to look, and nothing behind it can be pressed, so the answer finds the window as
-/// it was when the dialog opened.
-fn file_dialog_wait(ctx: &egui::Context) {
-    egui::Modal::new(egui::Id::unique("file dialog open"))
-        .frame(dialog_frame(ctx))
-        .show(ctx, |ui| {
-            ui.label("Choose in the window that opened, or close it to come back here.");
-        });
 }
 
 #[cfg(test)]
@@ -1252,23 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn with_no_graphics_adapter_the_window_names_the_engines_of_its_system() {
-        let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = graphics().wgpu_setup else {
-            panic!("the window makes its own graphics setup");
-        };
-        let choose = new.native_adapter_selector.unwrap();
-
-        let said = choose(&[], None).err().unwrap();
-
-        let engines = if cfg!(target_os = "linux") {
-            "Vulkan or OpenGL"
-        } else {
-            "DX12 or OpenGL"
-        };
-        assert!(said.contains(engines), "{said}");
-    }
-
-    #[test]
     fn without_any_windows_font_every_family_the_app_names_still_exists() {
         let fonts = app_fonts(|_| None);
         for family in ["semibold", "icons"] {
@@ -1282,76 +1183,6 @@ mod tests {
         assert_eq!(
             fonts.families[&FontFamily::Name("icons".into())],
             fonts.families[&FontFamily::Proportional]
-        );
-    }
-
-    /// Every icon character written anywhere in the window's code.
-    fn icons_the_app_uses() -> std::collections::BTreeSet<char> {
-        let mut found = std::collections::BTreeSet::new();
-        let mut folders = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app")];
-        while let Some(dir) = folders.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    folders.push(path);
-                    continue;
-                }
-                let text = fs::read_to_string(&path).unwrap();
-                for (at, _) in text.match_indices("\\u{E") {
-                    // Four hex digits, as every icon is written; this search's own text is not.
-                    let hex = text[at + 3..].split('}').next().unwrap_or_default();
-                    let icon = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
-                    found.extend(icon.filter(|_| hex.len() == 4));
-                }
-            }
-        }
-        found
-    }
-
-    #[test]
-    fn the_linux_icon_font_holds_every_icon_the_app_uses() {
-        let face = ttf_parser::Face::parse(LINUX_ICON_FONT, 0).unwrap();
-        let icons = icons_the_app_uses();
-        assert!(icons.len() > 30, "{icons:?}");
-        let missing: Vec<String> = icons
-            .iter()
-            .filter(|c| face.glyph_index(**c).is_none())
-            .map(|c| format!("{:X}", *c as u32))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "assets/fonts/linux-icons.ttf has no icon for {missing:?}: add each to the table in \
-             assets/fonts/make-linux-icons.py and run it again."
-        );
-    }
-
-    #[test]
-    fn the_linux_text_font_has_the_weights_and_size_the_app_asks_for() {
-        let face = ttf_parser::Face::parse(LINUX_TEXT_FONT, 0).unwrap();
-        let axis = |tag: &[u8; 4]| {
-            let tag = ttf_parser::Tag::from_bytes(tag);
-            face.variation_axes()
-                .into_iter()
-                .find(|a| a.tag == tag)
-                .unwrap()
-        };
-        let (weight, size) = (axis(b"wght"), axis(b"opsz"));
-        assert!(weight.min_value <= 400.0 && 600.0 <= weight.max_value);
-        assert!(size.min_value <= 14.0 && 14.0 <= size.max_value);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_draws_with_the_fonts_it_carries() {
-        let fonts = app_fonts(linux_font);
-        assert_eq!(fonts.families[&FontFamily::Proportional][0], "segoe");
-        assert_eq!(
-            fonts.families[&FontFamily::Name("semibold".into())][0],
-            "segoe-sb"
-        );
-        assert_eq!(
-            fonts.families[&FontFamily::Name("icons".into())][0],
-            "icons"
         );
     }
 

@@ -177,17 +177,9 @@ pub(super) fn names_text(map: &BTreeMap<impl Display + Ord, String>) -> String {
 /// None.
 pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
     (bad > 0).then(|| match bad {
-        1 => crate::by_system!(
-            "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.",
-            "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under the name the backup gave it."
-        )
-        .to_string(),
+        1 => "1 line of the list of renamed files could not be read and was left out, so a restore may put the file it named back under its Windows name.".to_string(),
         n => format!(
-            concat!(
-                "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under ",
-                crate::changed_names!(),
-                "."
-            ),
+            "{} lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names.",
             count(n)
         ),
     })
@@ -534,26 +526,16 @@ fn update_sums_by(
             .map(|p| rel(root, p))
             .any(|n| !there.contains(&n) && folded.contains(&disk::fold_case(&n)))
     });
-    // A run that walked its data alone walks it again alone.
-    let data_only = start.is_some_and(|disk| disk.data_only);
     let walked;
     let (disk, there, asked) = match at_start {
         Some((disk, there)) => (disk, there, true),
         None => {
-            walked = if data_only {
-                Disk::read_data(root)
-            } else {
-                Disk::read(root)
-            };
+            walked = Disk::read(root);
             let there = names(&walked);
             (&walked, there, false)
         }
     };
     let present = |key: &BackupRel| {
-        // A file outside the folder walked was not looked at: its line stays as it was.
-        if !disk.covers(key.as_str()) {
-            return true;
-        }
         let listed = there.contains(key.as_str());
         let ask = if asked {
             !listed || removed.contains(key)
@@ -1457,11 +1439,9 @@ mod tests {
         assert_eq!(bad, 2);
         assert_eq!(
             renamed_damage_note(bad).as_deref(),
-            Some(concat!(
-                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under ",
-                crate::changed_names!(),
-                "."
-            ))
+            Some(
+                "2 lines of the list of renamed files could not be read and were left out, so a restore may put the files they named back under their Windows names."
+            )
         );
         assert_eq!(renamed_damage_note(0), None);
     }
@@ -1818,14 +1798,7 @@ mod tests {
         });
         assert_eq!(from_start, fresh_look);
         assert_eq!(from_start.lines().count(), 1);
-        // The line names the file as the drive does: in its new capitals on Windows, while Linux's
-        // FAT and exFAT drivers keep a name's old capitals through a rename that changes only them.
-        assert!(
-            from_start.to_lowercase().ends_with("  files/img.jpg\n"),
-            "{from_start}"
-        );
-        #[cfg(windows)]
-        assert!(from_start.ends_with("  files/IMG.JPG\n"), "{from_start}");
+        assert!(from_start.ends_with("  files/IMG.JPG\n"));
     }
 
     #[test]

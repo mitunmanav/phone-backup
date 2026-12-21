@@ -235,7 +235,7 @@ fn cards(text: &str) -> Vec<Vec<String>> {
 
 /// A vCard line folded so that no part is longer than 75 bytes, as the format asks: each part
 /// after the first starts with a space. A character is never split.
-pub(crate) fn folded(line: &str) -> String {
+fn folded(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + line.len() / 70 * 3);
     let mut room = 75;
     let mut used = 0;

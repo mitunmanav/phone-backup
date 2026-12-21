@@ -12,29 +12,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-/// adb (adb.exe on Windows) in this app's tools folders (see `disk::tool_dirs`), then on PATH,
-/// then in the Android SDK folders (see [`sdk_dirs`]). Most people never install the SDK, so the
-/// adb this app downloads is the normal case. On Windows only an adb folder signed by Google
-/// counts, adb.exe and the DLLs it starts with: this app's folder or PATH may hold any program of
-/// that name.
+/// adb.exe in this app's tools folders (see `disk::tool_dirs`), then on PATH, then in the
+/// default Android SDK folder. Most people never install the SDK, so the adb this app downloads
+/// is the normal case. Only an adb signed by Google counts: this app's folder or PATH may hold
+/// any program of that name.
 pub fn adb_path() -> Option<PathBuf> {
-    // Every adb command asks, so the last answer is kept while adb and its DLLs are unchanged.
-    static FOUND: Mutex<Option<(PathBuf, Vec<SystemTime>)>> = Mutex::new(None);
-    cached_adb(&FOUND, find_adb)
-}
-
-/// The last adb found, while adb and, on Windows, the DLLs beside it are all there and
-/// unchanged; another search otherwise.
-fn cached_adb(
-    cache: &Mutex<Option<(PathBuf, Vec<SystemTime>)>>,
-    find: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    let mut found = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Every adb command asks, so the last answer is kept while that file is still there,
+    // unchanged.
+    static FOUND: Mutex<Option<(PathBuf, SystemTime)>> = Mutex::new(None);
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     if found
         .as_ref()
-        .is_none_or(|(p, times)| adb_file_times(p).as_ref() != Some(times))
+        .is_none_or(|(p, time)| file_time(p) != Some(*time))
     {
-        *found = find().and_then(|p| Some((adb_file_times(&p)?, p)).map(|(t, p)| (p, t)));
+        *found = find_adb().and_then(|p| Some((file_time(&p)?, p)).map(|(t, p)| (p, t)));
     }
     found.as_ref().map(|(p, _)| p.clone())
 }
@@ -47,29 +38,8 @@ fn file_time(path: &Path) -> Option<SystemTime> {
         .and_then(|m| m.modified().ok())
 }
 
-/// The files an adb folder must hold: adb itself and, on Windows, the DLLs it loads from its
-/// own folder and will not start without.
-fn adb_files(adb: &Path) -> Vec<PathBuf> {
-    let mut files = vec![adb.to_path_buf()];
-    if cfg!(windows)
-        && let Some(dir) = adb.parent()
-    {
-        files.extend(
-            crate::phone::setup::ADB_DLLS
-                .iter()
-                .map(|dll| dir.join(dll)),
-        );
-    }
-    files
-}
-
-/// The change times of [`adb_files`], in the same order; None when any of them is not a file.
-fn adb_file_times(adb: &Path) -> Option<Vec<SystemTime>> {
-    adb_files(adb).iter().map(|p| file_time(p)).collect()
-}
-
-/// `trusted` for each file of an adb folder once while it is unchanged: checking a signature
-/// takes a moment, and with no good adb found the search runs on every adb command.
+/// `trusted` for each adb file once while it is unchanged: checking a signature takes a moment,
+/// and with no good adb found the search runs on every adb command.
 fn trusted_once(path: &Path) -> bool {
     static SEEN: Mutex<BTreeMap<(PathBuf, SystemTime), bool>> = Mutex::new(BTreeMap::new());
     let Some(time) = file_time(path) else {
@@ -82,7 +52,7 @@ fn trusted_once(path: &Path) -> bool {
 }
 
 /// Windows checks the code signature (see `setup::signed_by_google`). Elsewhere there is none to
-/// check: the adb this app downloads on Linux was checked against the sum in Google's list.
+/// check, and this app downloads nothing.
 fn trusted(path: &Path) -> bool {
     if cfg!(windows) {
         crate::phone::setup::signed_by_google(path)
@@ -95,120 +65,26 @@ fn find_adb() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .unwrap_or_default();
-    let sdk = sdk_dirs(|key| std::env::var_os(key));
-    let found = find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once);
-    #[cfg(target_os = "linux")]
-    {
-        let running = running_server_adb(std::path::Path::new("/proc"), &server_port());
-        // Only the first look can tell: this app has started no server before it.
-        let _ = SHARED_SERVER.set(running.is_some());
-        if running.is_some() {
-            return running;
-        }
-    }
-    found
-}
-
-/// True when another program's adb server was already running the first time this app looked
-/// for adb. That server is theirs: the app uses it and leaves it running when it closes.
-#[cfg(target_os = "linux")]
-static SHARED_SERVER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// The adb whose server already runs for this user on this computer, found in `proc` (the
-/// system's list of running programs, `/proc`). On Linux an adb server is often running before
-/// the app starts: Android Studio's, the system's own `adb` package or scrcpy's. When two adb
-/// versions meet, the newer start kills the other's server, and a backup or transfer running
-/// through it is cut off. Using the very adb that started the running server keeps both. None
-/// when no server of this user's runs on `port`, or its program cannot be read.
-#[cfg(target_os = "linux")]
-fn running_server_adb(proc: &std::path::Path, port: &str) -> Option<PathBuf> {
-    std::fs::read_dir(proc).ok()?.flatten().find_map(|entry| {
-        let pid = entry.file_name();
-        if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-        if !is_adb_server(&cmdline, port) {
-            return None;
-        }
-        // Only this user's own programs can be read; another's server is left alone.
-        let exe = entry.path().join("exe");
-        let program = std::fs::read_link(&exe).ok()?;
-        // A program replaced since it started (an update) is still reached through `exe`.
-        Some(if program.is_file() { program } else { exe }).filter(|p| p.is_file())
-    })
-}
-
-/// True when `cmdline` (as `/proc/<pid>/cmdline` gives it, words ended by NUL) is an adb
-/// server listening on `port`: `adb -L tcp:5037 fork-server server --reply-fd 4`, as adb starts
-/// it. `-L` left out means adb's own port, 5037.
-#[cfg(target_os = "linux")]
-fn is_adb_server(cmdline: &[u8], port: &str) -> bool {
-    let words: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-    let named_adb = words
-        .first()
-        .is_some_and(|w| w.rsplit(|&b| b == b'/').next() == Some(b"adb"));
-    let serves = words
-        .windows(2)
-        .any(|w| w[0] == b"fork-server" && w[1] == b"server");
-    let listens = words
-        .windows(2)
-        .find(|w| w[0] == b"-L")
-        .map_or(port == "5037", |w| w[1] == format!("tcp:{port}").as_bytes());
-    named_adb && serves && listens
-}
-
-/// The port adb uses for its server: 5037 unless `ANDROID_ADB_SERVER_PORT` says another.
-#[cfg(target_os = "linux")]
-fn server_port() -> String {
-    std::env::var("ANDROID_ADB_SERVER_PORT")
-        .ok()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "5037".into())
-}
-
-/// The `platform-tools` folders of the Android SDKs this computer may have, where Android
-/// Studio puts adb: on Windows the default one in the user's AppData. On Linux the SDK the
-/// standard settings name (`ANDROID_HOME`, then the older `ANDROID_SDK_ROOT`), then Android
-/// Studio's default, `~/Android/Sdk`. A relative setting is not used.
-fn sdk_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let sdks: Vec<PathBuf> = if cfg!(target_os = "linux") {
-        let home = set("HOME").map(|h| h.join("Android").join("Sdk"));
-        [set("ANDROID_HOME"), set("ANDROID_SDK_ROOT"), home]
-            .into_iter()
-            .flatten()
-            .collect()
-    } else {
-        env("LOCALAPPDATA")
-            .map(|d| PathBuf::from(d).join("Android").join("Sdk"))
-            .into_iter()
-            .collect()
-    };
-    sdks.into_iter().map(|s| s.join("platform-tools")).collect()
+    let sdk = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join(r"Android\Sdk\platform-tools"));
+    find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once)
 }
 
 /// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
-/// the first folder whose adb and, on Windows, DLLs all exist and `trusted` vouches for. On Linux,
-/// where no signature is checked, a relative entry on PATH (an empty one is the folder the app
-/// was started in) is skipped: it would find an adb wherever the app happens to start.
+/// the first file there that `trusted` vouches for.
 fn find_adb_in(
     tools: &[PathBuf],
     on_path: Vec<PathBuf>,
-    sdk: Vec<PathBuf>,
+    sdk: Option<PathBuf>,
     trusted: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let on_path = on_path
-        .into_iter()
-        .filter(|d| !cfg!(target_os = "linux") || d.is_absolute());
     tools
         .iter()
         .flat_map(|d| [d.clone(), d.join("platform-tools")])
         .chain(on_path)
         .chain(sdk)
         .map(|d| d.join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-        .find(|p| adb_files(p).iter().all(|f| f.is_file() && trusted(f)))
+        .find(|p| p.is_file() && trusted(p))
 }
 
 /// The program `adb()` starts. With no adb found it is an empty name, which fails to start
@@ -234,17 +110,10 @@ pub fn adb() -> Command {
 static SERVER_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Ends the adb server running on this computer, if adb is there. Any error is ignored: there is
-/// nothing to do about it while the app closes. On Linux a server another program started (see
-/// `SHARED_SERVER`) is left running, so its own work goes on.
+/// nothing to do about it while the app closes.
 pub fn stop_server() {
     SERVER_ENDED.store(true, Ordering::Relaxed);
-    // Looking for adb first: on Linux that first look is what tells whose server runs.
-    let installed = adb_installed();
-    #[cfg(target_os = "linux")]
-    let ours = !SHARED_SERVER.get().copied().unwrap_or(false);
-    #[cfg(not(target_os = "linux"))]
-    let ours = true;
-    stop_server_if(installed && ours);
+    stop_server_if(adb_installed());
 }
 
 /// True once [`stop_server`] ran: the phone list stops looking, as asking adb.exe for the list
@@ -253,13 +122,12 @@ pub(crate) fn server_ended() -> bool {
     SERVER_ENDED.load(Ordering::Relaxed)
 }
 
-/// `stop_server` when adb is installed and the server is this app's to end (`ends`); true when
-/// adb was asked.
-fn stop_server_if(ends: bool) -> bool {
-    if ends {
+/// `stop_server` when adb is `installed`; true when adb was asked.
+fn stop_server_if(installed: bool) -> bool {
+    if installed {
         let _ = logged_for(adb().arg("kill-server"), Duration::from_secs(5));
     }
-    ends
+    installed
 }
 
 pub(crate) const NO_ADB: &str =
@@ -307,18 +175,9 @@ pub(crate) fn said_success(said: &str) -> bool {
 }
 
 /// `run_with`, with the command in the debug log.
-pub(super) fn run_logged(c: Command, watch: Watch) -> Vec<u8> {
-    run_logged_counted(c, watch, &|_| {})
-}
-
-/// `run_logged`, telling `on_lines` how many lines the command has printed so far as they come.
-pub(super) fn run_logged_counted(
-    mut c: Command,
-    watch: Watch,
-    on_lines: &dyn Fn(usize),
-) -> Vec<u8> {
+pub(super) fn run_logged(mut c: Command, watch: Watch) -> Vec<u8> {
     let started = Instant::now();
-    let ran = run_counted(&mut c, watch, on_lines);
+    let ran = run_with(&mut c, watch);
     let err = match ran.stalled {
         true => format!("{} (ended: no answer)", ran.err),
         false => ran.err,
@@ -417,11 +276,6 @@ const ERR_TAIL: usize = 4096;
 /// when it prints nothing for longer than `watch` allows and the phone then does not answer;
 /// in the last two cases the phone counts as stalled.
 fn run_with(c: &mut Command, watch: Watch) -> Ran {
-    run_counted(c, watch, &|_| {})
-}
-
-/// `run_with`, telling `on_lines` how many lines the command has printed so far as they come.
-fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
     // No input: a command that waits for some would otherwise wait on this app's own.
     let Ok(mut child) = c
         .stdin(Stdio::null())
@@ -435,9 +289,8 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
     let serial = serial_of(c);
     // Read in threads so a big listing cannot fill a pipe and stall the command.
     let printed = Arc::new(AtomicUsize::new(0));
-    let lines = Arc::new(AtomicUsize::new(0));
     let mut stdout = child.stdout.take();
-    let (counter, line_counter) = (printed.clone(), lines.clone());
+    let counter = printed.clone();
     let (closed, mut ending) = closing();
     let reader = std::thread::spawn(move || {
         let _closed = closed;
@@ -446,10 +299,7 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
         if let Some(s) = stdout.as_mut() {
             while let Ok(n @ 1..) = s.read(&mut buf) {
                 let room = watch.most - out.len();
-                let kept = &buf[..n.min(room)];
-                let more = kept.iter().filter(|b| **b == b'\n').count();
-                line_counter.fetch_add(more, Ordering::Relaxed);
-                out.extend_from_slice(kept);
+                out.extend_from_slice(&buf[..n.min(room)]);
                 if n > room {
                     // One past the most marks the answer as too long.
                     counter.store(watch.most + 1, Ordering::Relaxed);
@@ -463,19 +313,10 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
     let errors = tail(child.stderr.take(), ERR_TAIL);
     let (mut code, mut stalled) = (None, false);
     let (mut asked, mut heard, mut seen) = (Instant::now(), Instant::now(), 0);
-    let mut told = 0;
-    let mut tell = || {
-        let now = lines.load(Ordering::Relaxed);
-        if now != told {
-            told = now;
-            on_lines(now);
-        }
-    };
     let mut nap = FIRST_NAP;
     loop {
         match child.try_wait() {
             Ok(None) => {
-                tell();
                 let now = printed.load(Ordering::Relaxed);
                 if now != seen {
                     (seen, heard) = (now, Instant::now());
@@ -512,10 +353,8 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
     if stalled && let Some(serial) = &serial {
         stall(serial);
     }
-    let out = reader.join().unwrap_or_default();
-    tell();
     Ran {
-        out,
+        out: reader.join().unwrap_or_default(),
         code,
         err: String::from_utf8_lossy(&errors.join().unwrap_or_default()).into_owned(),
         stalled,
@@ -615,6 +454,12 @@ pub fn logged(c: &mut Command) -> std::io::Result<Output> {
 /// `logged`, given up after `limit`: the command is ended and the error is `TimedOut`.
 pub(crate) fn logged_for(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
     logged_up_to(c, limit, MAX_QUICK_OUTPUT)
+}
+
+/// `logged_for`, for a command that may print as much as a listing of the whole phone: up to
+/// the same most as a backup's own listing.
+pub(crate) fn logged_listing(c: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    logged_up_to(c, limit, MAX_OUTPUT)
 }
 
 /// `logged_for`, ended once it prints more than `most` bytes to one output.
@@ -1031,148 +876,36 @@ mod tests {
         assert!(!stop_server_if(false));
     }
 
-    /// Writes adb in `dir`, and on Windows the DLLs beside it, as a made-up adb folder.
-    fn fake_adb_in(dir: &Path) -> PathBuf {
-        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
-        let adb = dir.join(name);
-        fs::create_dir_all(dir).unwrap();
-        fs::write(&adb, "MZ").unwrap();
-        if cfg!(windows) {
-            for dll in crate::phone::setup::ADB_DLLS {
-                fs::write(dir.join(dll), "MZ").unwrap();
-            }
-        }
-        adb
-    }
-
     #[test]
     fn adb_is_found_in_the_tools_folder() {
         let app = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
-        let adb_exe = fake_adb_in(&tools.path().join("platform-tools"));
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let adb_exe = tools.path().join("platform-tools").join(name);
+        fs::create_dir(adb_exe.parent().unwrap()).unwrap();
+        fs::write(&adb_exe, "").unwrap();
 
         let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(find_adb_in(&dirs, vec![], vec![], &|_| true), Some(adb_exe));
+        assert_eq!(find_adb_in(&dirs, vec![], None, &|_| true), Some(adb_exe));
     }
 
     #[test]
     fn an_adb_not_signed_by_google_beside_the_app_is_skipped() {
         let app = tempfile::tempdir().unwrap();
         let tools = tempfile::tempdir().unwrap();
-        fake_adb_in(app.path());
-        let good = fake_adb_in(&tools.path().join("platform-tools"));
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        fs::write(app.path().join(name), "MZ").unwrap();
+        let good = tools.path().join("platform-tools").join(name);
+        fs::create_dir(good.parent().unwrap()).unwrap();
+        fs::write(&good, "MZ").unwrap();
 
         let dirs = [app.path().into(), tools.path().into()];
-        let good_dir = good.parent().unwrap();
-        let only_good = |p: &Path| p.parent() == Some(good_dir);
+        let only_good = |p: &Path| p == good;
         assert_eq!(
-            find_adb_in(&dirs, vec![], vec![], &only_good),
+            find_adb_in(&dirs, vec![], None, &only_good),
             Some(good.clone())
         );
-        assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &only_good), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn never_finds_adb_through_a_relative_path_entry() {
-        // The tests run in the crate folder; an adb planted in a folder of it is ignored.
-        let here = tempfile::tempdir_in(".").unwrap();
-        fake_adb_in(here.path());
-        let relative = here.path().file_name().unwrap().to_os_string();
-        let mut path = relative.clone();
-        path.push("::");
-        let on_path = std::env::split_paths(&path).collect();
-
-        assert!(Path::new(&relative).join("adb").is_file());
-        assert_eq!(find_adb_in(&[], on_path, vec![], &|_| true), None);
-    }
-
-    /// The settings `set`, as `std::env::var_os` would give them.
-    fn settings(set: &'static [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
-        move |key| {
-            set.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| std::ffi::OsString::from(v))
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_looks_for_adb_in_the_sdk_the_settings_name_then_android_studios() {
-        let tools = |sdk: &str| PathBuf::from(sdk).join("platform-tools");
-        let all = settings(&[
-            ("ANDROID_HOME", "/opt/android-sdk"),
-            ("ANDROID_SDK_ROOT", "/usr/lib/android-sdk"),
-            ("HOME", "/home/ann"),
-        ]);
-        assert_eq!(
-            sdk_dirs(all),
-            [
-                tools("/opt/android-sdk"),
-                tools("/usr/lib/android-sdk"),
-                tools("/home/ann/Android/Sdk")
-            ]
-        );
-        // A relative setting depends on where the app was started from.
-        let relative = settings(&[("ANDROID_HOME", "sdk"), ("HOME", "/home/ann")]);
-        assert_eq!(sdk_dirs(relative), [tools("/home/ann/Android/Sdk")]);
-        assert!(sdk_dirs(settings(&[])).is_empty());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_adb_beside_a_dll_not_signed_by_google_is_skipped() {
-        let app = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        fake_adb_in(app.path());
-        let good = fake_adb_in(&tools.path().join("platform-tools"));
-        let bad_dll = app.path().join("AdbWinApi.dll");
-
-        let only_bad_dll_untrusted = |p: &Path| p != bad_dll;
-        let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(
-            find_adb_in(&dirs, vec![], vec![], &only_bad_dll_untrusted),
-            Some(good)
-        );
-        assert_eq!(
-            find_adb_in(&dirs[..1], vec![], vec![], &only_bad_dll_untrusted),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_adb_folder_without_a_dll_is_skipped() {
-        let app = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        fake_adb_in(app.path());
-        fs::remove_file(app.path().join("AdbWinApi.dll")).unwrap();
-        let good = fake_adb_in(&tools.path().join("platform-tools"));
-
-        let dirs = [app.path().into(), tools.path().into()];
-        let all = |_: &Path| true;
-        assert_eq!(find_adb_in(&dirs, vec![], vec![], &all), Some(good));
-        assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &all), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_dll_missing_after_adb_was_found_makes_it_look_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let adb = fake_adb_in(dir.path());
-        let cache = Mutex::new(None);
-        let looks = std::cell::Cell::new(0);
-        let find = || {
-            looks.set(looks.get() + 1);
-            Some(adb.clone())
-        };
-        assert_eq!(cached_adb(&cache, find), Some(adb.clone()));
-        assert_eq!(cached_adb(&cache, find), Some(adb.clone()));
-        assert_eq!(looks.get(), 1);
-
-        fs::remove_file(dir.path().join("AdbWinApi.dll")).unwrap();
-        assert_eq!(cached_adb(&cache, find), None);
-        assert_eq!(looks.get(), 2);
+        assert_eq!(find_adb_in(&dirs[..1], vec![], None, &only_good), None);
     }
 
     #[cfg(windows)]
@@ -1182,72 +915,6 @@ mod tests {
         let planted = app.path().join("adb.exe");
         fs::write(&planted, "MZ").unwrap();
         assert!(!trusted_once(&planted));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_looks_for_adb_only_where_android_studio_puts_it() {
-        let all = settings(&[
-            ("ANDROID_HOME", r"D:\Sdk"),
-            ("LOCALAPPDATA", r"C:\Users\Ann\AppData\Local"),
-        ]);
-        let studio = PathBuf::from(r"C:\Users\Ann\AppData\Local\Android\Sdk\platform-tools");
-        assert_eq!(sdk_dirs(all), [studio]);
-    }
-
-    /// adb's own words when it starts its server, and words that only look like it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_adb_server_is_told_by_its_command_line() {
-        let server = b"/opt/android-sdk/platform-tools/adb\0-L\0tcp:5037\0fork-server\0server\0--reply-fd\x004\0";
-        assert!(is_adb_server(server, "5037"));
-        assert!(!is_adb_server(server, "5038"));
-        assert!(is_adb_server(b"adb\0fork-server\0server\0", "5037"));
-        assert!(!is_adb_server(b"adb\0devices\0", "5037"));
-        assert!(!is_adb_server(
-            b"/usr/bin/vim\0fork-server\0server\0",
-            "5037"
-        ));
-        assert!(!is_adb_server(
-            b"/usr/bin/notadb\0fork-server\0server\0",
-            "5037"
-        ));
-        assert!(!is_adb_server(b"", "5037"));
-    }
-
-    /// A made-up `/proc` with a shell, a client and a server: the server's program is used.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_adb_that_runs_the_server_is_used() {
-        let proc = tempfile::tempdir().unwrap();
-        let sdk = tempfile::tempdir().unwrap();
-        let theirs = sdk.path().join("adb");
-        fs::write(&theirs, "").unwrap();
-        let process = |pid: &str, cmdline: &[u8], exe: &std::path::Path| {
-            let dir = proc.path().join(pid);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("cmdline"), cmdline).unwrap();
-            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
-        };
-        process("12", b"/bin/sh\0", std::path::Path::new("/bin/sh"));
-        process("40", b"adb\0devices\0", &theirs);
-        process("41", b"adb\0-L\0tcp:5037\0fork-server\0server\0", &theirs);
-        fs::create_dir(proc.path().join("self")).unwrap();
-
-        assert_eq!(running_server_adb(proc.path(), "5037"), Some(theirs));
-        assert_eq!(running_server_adb(proc.path(), "6000"), None);
-    }
-
-    /// A server whose program cannot be read (another user's) is not taken.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_server_whose_program_cannot_be_read_is_left_alone() {
-        let proc = tempfile::tempdir().unwrap();
-        let dir = proc.path().join("77");
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("cmdline"), b"adb\0fork-server\0server\0").unwrap();
-
-        assert_eq!(running_server_adb(proc.path(), "5037"), None);
     }
 
     #[test]
@@ -1360,16 +1027,6 @@ mod tests {
             c.arg("hi");
             c
         }
-    }
-
-    #[test]
-    fn a_command_tells_how_many_lines_it_printed() {
-        let told = std::cell::Cell::new(0);
-
-        let ran = run_counted(&mut quick(), COPY, &|n| told.set(n));
-
-        assert!(String::from_utf8_lossy(&ran.out).contains("hi"));
-        assert_eq!(told.get(), 1);
     }
 
     /// A command that says "oops" on its error output and exits with code 3.
@@ -1579,6 +1236,38 @@ mod tests {
             Some(std::io::ErrorKind::TimedOut)
         );
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// A command that prints the file at `path`.
+    fn print(path: &std::path::Path) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.arg("/c").arg("type").arg(path);
+            c
+        } else {
+            let mut c = Command::new("cat");
+            c.arg(path);
+            c
+        }
+    }
+
+    #[test]
+    fn a_listing_longer_than_a_quick_answer_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listing.txt");
+        // A phone of about 250,000 files prints this much.
+        let line = "1234 1767225600 /sdcard/DCIM/Camera/IMG_20260101_123456.jpg\n";
+        let text = line.repeat(MAX_QUICK_OUTPUT / line.len() + 1);
+        fs::write(&path, &text).unwrap();
+
+        let quick = logged_for(&mut print(&path), Duration::from_secs(60));
+        let listing = logged_listing(&mut print(&path), Duration::from_secs(60)).unwrap();
+
+        assert_eq!(
+            quick.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidData)
+        );
+        assert_eq!(listing.stdout.len(), text.len());
     }
 
     #[test]

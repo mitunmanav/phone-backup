@@ -244,7 +244,7 @@ impl App {
         std::array::from_fn(|k| {
             let on = match k {
                 5 => !mtp_only && self.pick.apps,
-                6 => !mtp_only && self.pick.saves_personal(),
+                6 => !mtp_only && self.pick.data,
                 k => self.pick.files && self.pick.kinds[k],
             };
             match (phase, self.tiles) {

@@ -93,17 +93,6 @@ fn export_until(
     // Every time in the export is in one zone, asked for once.
     let _zone = time::hold_zone();
     let out = root.join(EXPORTS);
-    if !disk::no_link_below(root, &out) {
-        return Err(format!(
-            concat!(
-                "Cannot export to {}: ",
-                crate::a_link!(),
-                " is in its way in the backup folder, so nothing was written."
-            ),
-            out.display()
-        )
-        .into());
-    }
     fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
     // Everything is read first: a locked backup stops here, before any file changes.
     let data = |name: &str| read_data(root, &root.join("data").join(name));
@@ -337,50 +326,6 @@ mod tests {
                 .starts_with("You stopped the export.")
         );
         assert!(!root.path().join(EXPORTS).join("photos").exists());
-    }
-
-    /// Writes one contact as a backup data file under `root`.
-    fn one_contact(root: &Path) {
-        fs::create_dir_all(root.join("data")).unwrap();
-        fs::write(
-            root.join("data/contacts.txt"),
-            "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann, data1=+1 555 0100\n",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn an_exports_folder_that_is_a_link_is_refused_and_nothing_is_written_outside() {
-        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let root = dir.path();
-        one_contact(root);
-        crate::disk::link_folder(outside.path(), &root.join(EXPORTS));
-
-        let said = export_until(root, &|_| {}, &|| false)
-            .unwrap_err()
-            .to_string();
-
-        assert!(said.contains(crate::a_link!()), "{said}");
-        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn a_photos_folder_that_is_a_link_is_refused_and_nothing_is_written_outside() {
-        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let root = dir.path();
-        one_contact(root);
-        fs::create_dir_all(root.join("files/DCIM")).unwrap();
-        fs::write(root.join("files/DCIM/a.jpg"), "photo").unwrap();
-        fs::create_dir_all(root.join(EXPORTS)).unwrap();
-        crate::disk::link_folder(outside.path(), &root.join(EXPORTS).join("photos"));
-
-        let said = export_until(root, &|_| {}, &|| false)
-            .unwrap_err()
-            .to_string();
-
-        assert!(said.contains(crate::a_link!()), "{said}");
-        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-        assert!(root.join(EXPORTS).join("contacts.csv").is_file());
     }
 
     #[test]

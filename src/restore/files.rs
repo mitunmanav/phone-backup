@@ -1194,7 +1194,7 @@ fn restore_files_as(
         // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
         // temp folder and goes with it, in the same line, so broken copies never wait on the
         // phone for the rest of the restore. The folder stays listed until the end, in case.
-        let mut steps: Vec<_> = sending
+        let mut steps: Vec<String> = sending
             .iter()
             .enumerate()
             .map(|(i, j)| {
@@ -1202,7 +1202,7 @@ fn restore_files_as(
                 publish_step(i, &at, &j.remote, j.size)
             })
             .collect();
-        steps.push(format!("rm -rf {}", sh_quote(temp)).into());
+        steps.push(format!("rm -rf {}", sh_quote(temp)));
         let done = publish(device, &steps);
         for (i, job) in sending.into_iter().enumerate() {
             if done.moved.contains(&i) {
@@ -2995,47 +2995,6 @@ mod tests {
             assert_eq!(failed, 0, "{again}");
             let a = device.shell(&format!("cat {phone_dir}/a.jpg")).unwrap();
             assert_eq!(a, "AAAB");
-        }
-
-        /// Checklist step 129: one publish line checks each copy against its own size and moves
-        /// only whole copies into free places.
-        #[test]
-        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
-        fn a_publish_line_moves_whole_copies_only_and_replaces_nothing() {
-            let device = AdbDevice::new(serial());
-            let (dir, temp) = ("/sdcard/E2E-publish", "/sdcard/E2E-publish-temp");
-            let _gone = Gone(vec![dir.into(), temp.into()]);
-            device.shell(&format!("rm -rf {dir} {temp}")).unwrap();
-            device
-                .shell(&format!(
-                    "mkdir -p {dir} {temp} && printf restored > {temp}/whole && printf rest > {temp}/short && printf restored > {temp}/taken && printf kept > {dir}/taken"
-                ))
-                .unwrap();
-            let steps = [
-                // First, so the phone proves its one stat still prints the copies after one it
-                // cannot find.
-                publish_step(0, &format!("{temp}/missing"), &format!("{dir}/missing"), 8),
-                publish_step(1, &format!("{temp}/whole"), &format!("{dir}/whole"), 8),
-                publish_step(2, &format!("{temp}/short"), &format!("{dir}/short"), 8),
-                publish_step(3, &format!("{temp}/taken"), &format!("{dir}/taken"), 8),
-            ];
-
-            let done = publish(&device, &steps);
-
-            assert_eq!(done.moved, HashSet::from([1]));
-            assert_eq!(done.had, HashSet::from([3]));
-            assert!(done.unanswered.is_empty());
-            let cat = |path: &str| device.shell(&format!("cat {path}")).unwrap();
-            assert_eq!(cat(&format!("{dir}/whole")), "restored");
-            assert_eq!(cat(&format!("{dir}/taken")), "kept");
-            assert_eq!(cat(&format!("{temp}/short")), "rest");
-            assert_eq!(cat(&format!("{temp}/taken")), "restored");
-            let there = device
-                .shell(&format!(
-                    "[ -e {dir}/short ] && echo there; [ -e {dir}/missing ] && echo there; true"
-                ))
-                .unwrap();
-            assert_eq!(there, "");
         }
     }
 }

@@ -7,7 +7,7 @@ use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
 use crate::phone::Device;
 use crate::phone::conn::Failure;
-use crate::phone::helper::{self, Helper, Put};
+use crate::phone::helper::{self, Helper};
 use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
     unsendable,
@@ -218,7 +218,7 @@ pub(crate) fn restore_personal(
         return Ok((said.join("\n"), failed_all));
     }
     let say = |s: &str| report(Msg::Status(s.into()));
-    let helper = match device.helper(Put::Fresh, &say) {
+    let helper = match device.helper(&say) {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
         Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),

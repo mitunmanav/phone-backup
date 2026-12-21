@@ -45,11 +45,6 @@ pub(crate) fn tool_can_stop(tool: &str) -> bool {
 /// The name that lets only one Phone Backup window run at a time.
 pub(crate) const ONE_WINDOW: &str = "PhoneBackup-one-window";
 
-/// The app's name on Linux desktops, reversed from its website's address: the window's app id
-/// and the name of its desktop file and icon, so the dock shows the app's own icon.
-#[cfg(target_os = "linux")]
-pub(crate) const APP_ID: &str = "in.oddlybuilt.phonebackup";
-
 /// What a second window says before it closes.
 pub(crate) const ALREADY_OPEN: &str = "Phone Backup is already open. Only one window can run at a time, so two never change the same backup at once: use the window that is open.";
 
@@ -97,7 +92,7 @@ impl OneWindow {
     /// system cannot tell, the window runs anyway: refusing to start would help no one.
     #[cfg(not(windows))]
     pub(crate) fn claim(name: &str) -> Option<OneWindow> {
-        let path = lock_file(|key| env::var_os(key), &env::temp_dir(), user_id(), name);
+        let path = env::temp_dir().join(format!("{name}.lock"));
         let Ok(file) = fs::File::options()
             .create(true)
             .truncate(false)
@@ -130,42 +125,6 @@ impl Drop for OneWindow {
     }
 }
 
-/// The file the one-window lock `name` is kept in off Windows: in the user's own runtime folder
-/// (`XDG_RUNTIME_DIR`), which no other user can reach and which the system empties at sign-out.
-/// When that is not set, as after `su` or `startx`, in the temporary folder every user shares,
-/// under a name with the user's number (`user`): one user's lock never stands in another's way,
-/// and no user can take another's.
-#[cfg(not(windows))]
-fn lock_file(
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-    temp: &Path,
-    user: Option<u32>,
-    name: &str,
-) -> std::path::PathBuf {
-    match env("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        Some(own) => own.join(format!("{name}.lock")),
-        None => match user {
-            Some(user) => temp.join(format!("{name}-{user}.lock")),
-            None => temp.join(format!("{name}.lock")),
-        },
-    }
-}
-
-/// The number of the user this app runs as: the owner of its own entry in /proc. None where
-/// the system does not say.
-#[cfg(not(windows))]
-fn user_id() -> Option<u32> {
-    #[cfg(unix)]
-    return fs::metadata("/proc/self")
-        .ok()
-        .map(|m| std::os::unix::fs::MetadataExt::uid(&m));
-    #[cfg(not(unix))]
-    None
-}
-
 /// Tells the user a window is already open, for a second window that will not start.
 pub(crate) fn say_already_open() {
     #[cfg(windows)]
@@ -185,14 +144,6 @@ pub(crate) fn say_already_open() {
     }
     #[cfg(not(windows))]
     eprintln!("{ALREADY_OPEN}");
-    // Started from the app menu there is no terminal to read: the desktop shows a notification.
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("/usr/bin/notify-send")
-        .args(["--app-name=Phone Backup", &format!("--icon={APP_ID}")])
-        .args(["Phone Backup", ALREADY_OPEN])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 /// Deletes the folders of plain copies that earlier runs left behind in `temp`: a run that
@@ -418,10 +369,7 @@ impl App {
             ),
             Job::Delete => (
                 "Close when the delete ends?",
-                phone_backup::by_system!(
-                    "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
-                    "The backup is being moved to the Trash. The window closes when it has finished."
-                ),
+                "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
                 "Close when done",
                 "Keep open",
             ),
@@ -461,39 +409,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(not(windows))]
-    #[test]
-    fn the_one_window_lock_is_kept_in_the_users_own_runtime_folder() {
-        let temp = Path::new("/tmp");
-        let runtime =
-            |set: &'static str| move |key: &str| (key == "XDG_RUNTIME_DIR").then(|| set.into());
-        let lock = |env: &dyn Fn(&str) -> Option<std::ffi::OsString>, user| {
-            lock_file(env, temp, user, "PhoneBackup-one-window")
-        };
-        assert_eq!(
-            lock(&runtime("/run/user/1000"), Some(1000)),
-            Path::new("/run/user/1000/PhoneBackup-one-window.lock")
-        );
-        // A relative folder would depend on where the app was started from. In the shared
-        // temporary folder each user has a lock of their own.
-        assert_eq!(
-            lock(&runtime("run"), Some(1000)),
-            temp.join("PhoneBackup-one-window-1000.lock")
-        );
-        assert_eq!(
-            lock(&|_: &str| None, Some(1001)),
-            temp.join("PhoneBackup-one-window-1001.lock")
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_user_this_app_runs_as_is_known_on_linux() {
-        use std::os::unix::fs::MetadataExt;
-        let mine = tempfile::tempfile().unwrap().metadata().unwrap().uid();
-        assert_eq!(user_id(), Some(mine));
-    }
 
     /// A name no real window and no other test uses.
     fn test_name(what: &str) -> String {

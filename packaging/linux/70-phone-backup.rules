@@ -1,8 +1,0 @@
-# Phone Backup: lets the person signed in at this computer use USB debugging on any Android
-# phone, so adb can reach it. Without it adb lists the phone as "no permissions".
-#
-# A phone's USB debugging is the interface of class ff, subclass 42, protocol 01, whoever made
-# the phone. The uaccess tag gives the signed-in person access to the phone's USB device while
-# they are at the computer, and takes it back when they sign out. The rule runs before the
-# system's 73-seat-late.rules, which applies the tag.
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess"

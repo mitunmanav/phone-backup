@@ -599,7 +599,6 @@ fn not_shown(e: &std::io::Error) -> String {
 }
 
 /// Opens the folder of `path` in Explorer with the file selected, without opening the file.
-#[cfg(not(target_os = "linux"))]
 fn show_in_folder(path: &Path) -> std::io::Result<()> {
     let mut explorer = phone::explorer();
     // Explorer reads this argument itself and does not accept it quoted as a whole.
@@ -610,36 +609,7 @@ fn show_in_folder(path: &Path) -> std::io::Result<()> {
     );
     #[cfg(not(windows))]
     let _ = path;
-    phone::start_alone(&mut explorer)
-}
-
-/// Opens the folder of `path` in the file manager with the file selected, without opening the
-/// file: the desktop's standard request (`org.freedesktop.FileManager1.ShowItems`), which Files,
-/// Dolphin, Nemo, Caja and Thunar answer. A desktop with no such file manager gets the folder
-/// alone, through xdg-open.
-#[cfg(target_os = "linux")]
-fn show_in_folder(path: &Path) -> std::io::Result<()> {
-    let shown = std::process::Command::new("/usr/bin/dbus-send")
-        .args(["--session", "--print-reply", "--reply-timeout=5000"])
-        .arg("--dest=org.freedesktop.FileManager1")
-        .args([
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1.ShowItems",
-        ])
-        .arg(format!(
-            "array:string:{}",
-            phone_backup::disk::file_url(path)
-        ))
-        .arg("string:")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if shown {
-        return Ok(());
-    }
-    let folder = path.parent().unwrap_or(path);
-    phone::start_alone(phone::explorer().arg(folder))
+    explorer.spawn().map(drop)
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.

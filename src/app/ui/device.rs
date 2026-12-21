@@ -185,34 +185,25 @@ impl App {
                     "Reading the phone…"
                 })
                 .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&self.dest)
+                    .set_file_name("phone-report.txt")
+                    .save_file()
             {
-                let (start, serial) = (self.dest.clone(), serial.clone());
-                self.choose_path(
-                    move || {
-                        rfd::FileDialog::new()
-                            .set_directory(start)
-                            .set_file_name("phone-report.txt")
-                            .save_file()
-                    },
-                    move |app, path| app.save_phone_report(serial, path),
-                );
+                self.report_working = true;
+                self.report_err = None;
+                let (tx, ctx, serial) = (self.tx.clone(), ui.ctx().clone(), serial.clone());
+                thread::spawn(move || {
+                    let r = crate::jobs::caught(|| backup::phone_report(&serial, &path))
+                        .and_then(|r| r);
+                    if r.is_ok() {
+                        let _ = phone::explorer().arg(&path).spawn();
+                    }
+                    let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
+                    ctx.request_repaint();
+                });
             }
         }
-    }
-
-    /// Reads the phone with this serial and saves its report at `path`, off the window's thread.
-    fn save_phone_report(&mut self, serial: String, path: PathBuf) {
-        self.report_working = true;
-        self.report_err = None;
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        thread::spawn(move || {
-            let r = crate::jobs::caught(|| backup::phone_report(&serial, &path)).and_then(|r| r);
-            if r.is_ok() {
-                let _ = phone::start_alone(phone::explorer().arg(&path));
-            }
-            let _ = tx.send(Event::Msg(0, Msg::PhoneReport(r)));
-            ctx.request_repaint();
-        });
     }
 
     /// USB debugging only helps once adb is on this computer. Google's terms come before its
@@ -233,13 +224,7 @@ impl App {
             );
         });
         let get = ui
-            .add_enabled(
-                self.adb_agreed,
-                egui::Button::new(phone_backup::by_system!(
-                    "Get adb (8 MB)",
-                    "Get adb (10 MB)"
-                )),
-            )
+            .add_enabled(self.adb_agreed, egui::Button::new("Get adb (8 MB)"))
             .on_disabled_hover_text("Agree to Google's terms first");
         if get.clicked() {
             self.adb_working = true;
@@ -253,9 +238,8 @@ impl App {
         }
         if let Some(e) = &self.adb_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
-            if disk::is_packaged() || cfg!(target_os = "linux") {
-                // The Store version cannot change its own folder, and Linux never looks beside
-                // the program: name the folder that is looked in.
+            if disk::is_packaged() {
+                // The Store version cannot change its own folder: name the one it can.
                 ui.add(
                     egui::Label::new("Or put Google's platform-tools folder here yourself:").wrap(),
                 );

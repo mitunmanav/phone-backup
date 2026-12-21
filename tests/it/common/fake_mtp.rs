@@ -9,7 +9,6 @@ use std::time::Duration;
 use mtp_rs::virtual_device::{
     VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device, unregister_virtual_device,
 };
-use phone_backup::backup::mtp_lists_only;
 use tempfile::TempDir;
 
 /// The library keeps one list of pretend phones for the whole test run, and the backup refuses
@@ -63,11 +62,7 @@ impl FakeMtp {
             event_poll_interval: Duration::ZERO,
             ..Default::default()
         };
-        let listed = register_virtual_device(&config);
-        let location = listed.location_id;
-        // Backups on this thread see this phone alone, as if it were the only device plugged in:
-        // the computer's own USB devices are not listed, and need not be listable at all.
-        mtp_lists_only(Some(vec![listed]));
+        let location = register_virtual_device(&config).location_id;
         FakeMtp {
             location,
             storages,
@@ -89,7 +84,6 @@ impl FakeMtp {
 
 impl Drop for FakeMtp {
     fn drop(&mut self) {
-        mtp_lists_only(None);
         unregister_virtual_device(self.location);
     }
 }

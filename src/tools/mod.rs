@@ -6,7 +6,6 @@ mod dupes;
 mod free;
 mod heic;
 
-pub(crate) use contacts::folded;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use contacts::fuzz_vcards;
@@ -21,31 +20,6 @@ pub use heic::heic_to_jpg;
 use crate::job::JobError;
 use crate::library;
 use std::path::PathBuf;
-
-/// What a held file was when it was held: drive, file number, size and time of the last change.
-/// Windows keeps a held file from changing; Linux cannot, so there it is looked at again.
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq)]
-struct Seen(u64, u64, u64, i64, i64);
-
-#[cfg(target_os = "linux")]
-impl Seen {
-    /// What `held`, a file held open, is now; None when that cannot be read.
-    fn of(held: &std::fs::File) -> Option<Seen> {
-        held.metadata().ok().map(|m| Seen::from(&m))
-    }
-
-    fn from(m: &std::fs::Metadata) -> Seen {
-        use std::os::unix::fs::MetadataExt;
-        Seen(m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec())
-    }
-
-    /// True when the file at `path` is still the file seen: not another put in its place, and
-    /// of the same size and time. A link at `path` is not followed.
-    fn still_at(&self, path: &std::path::Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|m| Seen::from(&m) == *self)
-    }
-}
 
 /// Groups of identical files, each sorted by path, biggest waste first.
 pub type Groups = Vec<Vec<(PathBuf, u64)>>;

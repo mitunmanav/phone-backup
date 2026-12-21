@@ -38,9 +38,9 @@ pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
-pub use mtp::{mtp_backup, mtp_folders};
 #[doc(hidden)]
-pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
+pub use mtp::mtp_shows_no_storage;
+pub use mtp::{mtp_backup, mtp_folders};
 pub use report::{
     NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
@@ -80,8 +80,7 @@ pub struct Summary {
     pub errors: Vec<String>,
     /// What became of contacts, call history, messages and the calendar. Empty for MTP.
     pub data: Vec<(&'static str, Kept)>,
-    /// What the user must know beyond saved or not: about contacts, calls, messages and calendar,
-    /// or about a part of the phone that was not backed up.
+    /// What the user must know about the contacts, calls, messages and calendar beyond saved or not.
     pub notes: Vec<String>,
     /// What went wrong besides the copies, one sentence each: a list the backup could not save,
     /// or a part of the phone it could not read. Each counts as a problem, is shown for every
@@ -114,8 +113,7 @@ pub struct Pick {
     /// Backup only: a file whose size and time are unchanged is still compared by contents, and
     /// copied when they differ. Off by default, as it reads every file again.
     pub check_contents: bool,
-    /// Which of `PERSONAL` to save or put back, when `data` is on. A backup saves Messages with
-    /// its picture messages; a kind left out keeps its last copy in the backup.
+    /// Restore only: which of `PERSONAL` to put back, when `data` is on.
     pub personal: [bool; 4],
     /// Restore only: copy files even though the phone did not say how much space is free, or
     /// the backup's lists were changed since they were signed, as the user chose after being
@@ -127,10 +125,6 @@ pub struct Pick {
     /// Restore only: each copied file is hashed on the phone and compared with what was sent;
     /// one that differs is removed and counted as not copied. On by default.
     pub check_after_restore: bool,
-    /// Backup only: Phone Backup Helper stays on the phone after a backup, and the next one
-    /// installs it only when it is missing, older than this app's or lost its permissions. Off
-    /// by default: it is installed for each job and removed after.
-    pub keep_helper: bool,
 }
 
 impl Default for Pick {
@@ -148,18 +142,11 @@ impl Default for Pick {
             space_unknown_ok: false,
             check_before_restore: true,
             check_after_restore: true,
-            keep_helper: false,
         }
     }
 }
 
 impl Pick {
-    /// True when the backup saves personal data: `data` is on with one of `personal` at least.
-    /// Otherwise the helper app never goes on the phone.
-    pub fn saves_personal(&self) -> bool {
-        self.data && self.personal.contains(&true)
-    }
-
     /// The top-level folders of the phone's storage that can hold a file to copy, or None when
     /// any can. "" stands for files that are not in any folder.
     pub(crate) fn wanted_tops(&self) -> Option<BTreeSet<&str>> {
@@ -269,8 +256,7 @@ pub(crate) fn kind(path: &str) -> usize {
 }
 
 /// Sizes of each choice, for the files on the phone: (path inside its storage, size).
-/// A folder's size is all it holds, so the user sees what ticking it adds; a type's size counts
-/// the chosen folders.
+/// A folder's size counts the chosen types; a type's size counts the chosen folders.
 pub struct Tally {
     pub folders: BTreeMap<String, Bytes>,
     pub kinds: [Bytes; 5],
@@ -289,7 +275,10 @@ pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
         let k = kind(rel);
         let fits = pick.max_size.is_none_or(|m| *size <= m);
         let top = rel.split_once('/').map_or("", |(top, _)| top);
-        *t.folders.entry(top.to_string()).or_default() += *size;
+        let folder = t.folders.entry(top.to_string()).or_default();
+        if fits && pick.wants_kind(k) {
+            *folder += *size;
+        }
         if fits
             && pick.in_folders(rel)
             && let Some(of_kind) = t.kinds.get_mut(k)
@@ -421,9 +410,9 @@ mod tests {
         assert!(!pick.wants("DCIM/v.mp4", 1) && !pick.wants("Music/s.mp3", 1));
         assert!(pick.wants("notes.txt", 1));
         let t = tally(&files, &pick);
-        // Each folder shows its whole size, whatever is ticked, so the user sees what it holds.
+        // Unchosen folders still show their size, so the user sees what ticking them adds.
         assert_eq!(t.folders["Music"], Bytes(30));
-        assert_eq!(t.folders["DCIM"], Bytes(2010));
+        assert_eq!(t.folders["DCIM"], Bytes(10));
         assert_eq!(t.kinds.map(u64::from), [10, 0, 0, 5, 0]);
         assert_eq!((t.total, t.count), (Bytes(15), 2));
         assert_eq!(

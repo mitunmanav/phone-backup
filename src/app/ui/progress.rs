@@ -165,11 +165,11 @@ mod tests {
     #[test]
     fn a_step_with_a_second_line_shows_it_under_the_first() {
         let (title, note) = running_words(phone_backup::phone::HELPER_INSTALLING, "x/a.jpg");
-        assert_eq!(title, "Installing the helper app…");
         assert!(
-            note.starts_with("Most phones show nothing. If yours asks, tap Install."),
-            "{note}"
+            title.starts_with("Installing Phone Backup Helper"),
+            "{title}"
         );
+        assert!(note.contains("tap Install"), "{note}");
         let (title, note) = running_words("Copying 3 of 9 files…", "DCIM/a.jpg");
         assert_eq!(
             (title.as_str(), note.as_str()),

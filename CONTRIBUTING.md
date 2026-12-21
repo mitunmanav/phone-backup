@@ -59,7 +59,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Reading and writing files inside a backup, sealed or plain | `src/store.rs` |
 | Exports: contacts, calls, messages, calendar, photos by date | `src/export/` (`calendar.rs`, `format.rs`, `photos.rs`, `read.rs`, `text.rs`, `time.rs`); time zones for the calendar in `zone.rs` |
 | Tools page work: duplicates, HEIC to JPG, merging contacts, Free up space | `src/tools/` (`dupes.rs`, `heic.rs`, `contacts.rs`, `free.rs`) |
-| Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds with a warning, only the helper is missing. `build-helper.ps1` (`build-helper.sh` on Linux) does both steps, and fails rather than build without the helper |
+| Android helper app | `companion/`; build with `companion\gradlew.bat -p companion assembleRelease`, design in `docs/android-design.md`. The next `cargo build` embeds that APK; without it the app still builds with a warning, only the helper is missing. `build-helper.ps1` does both steps, and fails rather than build without the helper |
 | Starting, reading through and removing the helper | `src/phone/helper.rs`, its line protocol in `src/phone/conn.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 | A crate fixed here before its own release has the fix | `vendor/`; see its `README.md` |
 | The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |

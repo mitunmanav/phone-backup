@@ -741,13 +741,7 @@ pub(crate) fn info_cards(ui: &mut egui::Ui, t: &Tokens, parts: &[(&str, &str, &s
 /// How many tiles fit across, and how big each is. Three or more across never leave one tile
 /// alone on the last row.
 pub(crate) fn tile_grid(width: f32, room: f32, n: usize) -> (usize, egui::Vec2) {
-    tile_grid_most(width, room, n, n)
-}
-
-/// [`tile_grid`] with at most `most` tiles across.
-pub(crate) fn tile_grid_most(width: f32, room: f32, n: usize, most: usize) -> (usize, egui::Vec2) {
-    let fit = ((width + TILE_GAP) / (140.0 + TILE_GAP)) as usize;
-    let mut cols = fit.clamp(1, n.min(most).max(1));
+    let mut cols = (((width + TILE_GAP) / (140.0 + TILE_GAP)) as usize).clamp(1, n.max(1));
     if cols > 2 && n % cols == 1 {
         cols -= 1;
     }
@@ -977,9 +971,6 @@ pub(crate) fn short_path_in(ui: &egui::Ui, path: &str, size: f32, wght: f32, max
 
 /// `short_path` with the test of what fits given: the longest cut of `path` that `fits`.
 fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
-    if cfg!(target_os = "linux") && path.starts_with('/') {
-        return short_unix_path(path, fits);
-    }
     let parts: Vec<&str> = path.split('\\').collect();
     // A network path keeps "\\server\share" whole, "\\?\C:" its drive and "\\?\UNC\server\share"
     // its share; a drive path keeps "C:".
@@ -997,21 +988,6 @@ fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
     let cut = |keep: usize| format!("{head}\\…\\{}", parts[keep..].join("\\"));
     // Drop folders after the root one at a time; if even the last folder alone is too wide, the label truncates it.
     (root + 1..parts.len())
-        .map(cut)
-        .find(|s| fits(s))
-        .unwrap_or_else(|| cut(parts.len() - 1))
-}
-
-/// `short_path_fitting` for a Linux path: "/media/jo/My Passport/Phone backups/Pixel 8" becomes
-/// "/…/Phone backups/Pixel 8", keeping the last folders, which say the most.
-fn short_unix_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    // The first part is the empty one before the leading slash.
-    if fits(path) || parts.len() < 3 {
-        return path.into();
-    }
-    let cut = |keep: usize| format!("/…/{}", parts[keep..].join("/"));
-    (2..parts.len())
         .map(cut)
         .find(|s| fits(s))
         .unwrap_or_else(|| cut(parts.len() - 1))
@@ -1045,8 +1021,7 @@ pub(crate) fn time_left(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cut_to, days_ago, logo_pixels, short_path_fitting, short_unix_path, tile_grid, time_left,
-        typed_in,
+        cut_to, days_ago, logo_pixels, short_path_fitting, tile_grid, time_left, typed_in,
     };
     use crate::egui;
 
@@ -1183,27 +1158,6 @@ mod tests {
             r"\\?\UNC\server\share\…\Phone backups"
         );
         assert_eq!(cut(r"C:\Phone backups"), r"C:\Phone backups");
-    }
-
-    #[test]
-    fn a_long_linux_path_keeps_its_last_folders() {
-        let fits = |s: &str| s.chars().count() <= 26;
-        let cut = |p: &str| short_unix_path(p, fits);
-        assert_eq!(
-            cut("/media/jo/My Passport/Phone backups/Pixel 8"),
-            "/…/Phone backups/Pixel 8"
-        );
-        assert_eq!(cut("/home/jo/Phone backups"), "/home/jo/Phone backups");
-        // Even the last folder alone too wide: the label cuts it.
-        assert_eq!(
-            cut("/media/jo/A folder with a very long name"),
-            "/…/A folder with a very long name"
-        );
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            short_path_fitting("/media/jo/My Passport/Phone backups/Pixel 8", fits),
-            "/…/Phone backups/Pixel 8"
-        );
     }
 
     #[test]

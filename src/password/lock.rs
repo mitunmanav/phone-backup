@@ -351,15 +351,6 @@ fn cache_key(root: &Path) -> PathBuf {
     fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
-/// True when a file saved at `time` may have been saved again since with no change to its time:
-/// a FAT drive keeps times in 2-second steps, so a save within the same step, with the same
-/// size, looks unchanged. Such a file is read again rather than taken from the cache.
-fn just_saved(time: std::time::SystemTime) -> bool {
-    !time
-        .elapsed()
-        .is_ok_and(|since| since >= std::time::Duration::from_secs(3))
-}
-
 fn forget_read(root: &Path) {
     let key = cache_key(root);
     if let Some(cache) = read_cache().as_mut() {
@@ -401,7 +392,6 @@ pub(super) fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, St
         && let Some(key) = &key
         && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(key))
         && (*l, *t) == (len, time)
-        && !just_saved(time)
     {
         return Ok(Some(lock.clone()));
     }
@@ -1144,8 +1134,7 @@ mod tests {
         });
         let lock = lock_of(root).unwrap().unwrap();
 
-        let saved = fs::read_to_string(root.join(LOCK)).unwrap();
-        assert_eq!(lock.scope, Scope::Data, "{saved}");
+        assert_eq!(lock.scope, Scope::Data);
         assert!(key(root).is_none());
         assert!(changed_since_unlock(&lock));
         let e = crate::store::seal_in(root, &root.join("files/DCIM/a.jpg")).unwrap_err();
@@ -1319,42 +1308,6 @@ mod tests {
         make_recovery(root).unwrap();
 
         assert_eq!(lock_of(root).unwrap().unwrap().salt, other.salt);
-    }
-
-    #[test]
-    fn a_change_saved_again_within_the_same_step_is_seen_by_the_next_read() {
-        let root = Folder::new();
-        let root = root.path();
-        set_password(root, "pw", Scope::Data).unwrap();
-        let main = root.join(LOCK);
-        fs::File::options()
-            .write(true)
-            .open(&main)
-            .unwrap()
-            .set_modified(SystemTime::now())
-            .unwrap();
-        let when = fs::metadata(&main).unwrap().modified().unwrap();
-        let mut other = lock_of(root).unwrap().unwrap();
-        let before = other.salt.clone();
-        // Another program saves a change of the same size and puts the time back, as a FAT
-        // drive does for a save within the same 2-second step.
-        other.salt[0] ^= 1;
-        other.sign(&key(root).unwrap());
-        assert_eq!(
-            other.to_json().len(),
-            fs::read_to_string(&main).unwrap().len()
-        );
-        fs::write(&main, other.to_json()).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&main)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
-
-        let seen = lock_of(root).unwrap().unwrap();
-        assert_ne!(seen.salt, before);
-        assert_eq!(seen.salt, other.salt);
     }
 
     #[test]

@@ -112,18 +112,11 @@ impl Prefs {
             // One per line; none: by folder, type and size.
             only: lines_of(&text("only")),
             kinds: std::array::from_fn(|k| on(3 + k)),
-            // As 0/1 digits in the order of `restore::PERSONAL`. Settings saved before backups
-            // picked each kind have none: all four are on, as personal data was then.
-            personal: {
-                let personal = text("personal");
-                std::array::from_fn(|k| personal.chars().nth(k).is_none_or(|c| c != '0'))
-            },
             max_size: text("max_size").parse().ok(),
             check_contents: text("check_contents") == "1",
             // On unless the user turned it off.
             check_before_restore: text("check_before_restore") != "0",
             check_after_restore: text("check_after_restore") != "0",
-            keep_helper: text("keep_helper") == "1",
             ..Pick::default()
         };
         Prefs {
@@ -163,7 +156,6 @@ impl Prefs {
                     .map(|&b| bit(b))
                     .collect(),
             ),
-            ("personal", p.personal.iter().map(|&b| bit(b)).collect()),
             // Each folder ends its line, so {""} (top-level files only) saves as a blank line,
             // not as nothing, which would load back as all folders.
             ("folders", as_lines(&p.folders)),
@@ -181,7 +173,6 @@ impl Prefs {
                 "check_after_restore",
                 bit(p.check_after_restore).to_string(),
             ),
-            ("keep_helper", bit(p.keep_helper).to_string()),
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
@@ -215,7 +206,6 @@ mod tests {
                 data: true,
                 folders: [String::new(), "DCIM".into(), "Two\nlines".into()].into(),
                 kinds: [true, false, true, false, true],
-                personal: [true, false, false, true],
                 max_size: Some(4_000_000_000),
                 only: [
                     "DCIM/a.jpg".into(),
@@ -226,7 +216,6 @@ mod tests {
                 check_contents: true,
                 check_before_restore: false,
                 check_after_restore: false,
-                keep_helper: true,
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),
@@ -240,14 +229,6 @@ mod tests {
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(read(&pairs) == saved);
-    }
-
-    #[test]
-    fn settings_from_before_each_kind_of_personal_data_was_picked_turn_all_four_on() {
-        let p = read(&[("pick", "11111111")]);
-
-        assert!(p.pick.data);
-        assert_eq!(p.pick.personal, [true; 4]);
     }
 
     #[test]

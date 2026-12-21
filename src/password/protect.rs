@@ -1374,8 +1374,7 @@ mod tests {
     }
 
     /// A copy a killed app left, open to anyone, held by another program: it cannot go, so the
-    /// message names it and the backup is not taken for wholly protected. Windows only: Linux
-    /// lets a file be removed while another program has it open.
+    /// message names it and the backup is not taken for wholly protected.
     #[cfg(windows)]
     #[test]
     fn a_half_copy_that_cannot_be_removed_is_named_when_the_files_are_sealed() {

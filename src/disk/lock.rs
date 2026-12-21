@@ -22,9 +22,6 @@ struct Holder {
     computer: String,
     /// Unix seconds when it was taken.
     since: u64,
-    /// The computer's machine ID ([`machine_id`]); "" in a lock that names none, as one written
-    /// on Windows or by an older version.
-    machine: String,
 }
 
 impl Holder {
@@ -35,7 +32,6 @@ impl Holder {
             since: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
-            machine: machine_id(),
         }
     }
 
@@ -45,21 +41,14 @@ impl Holder {
             pid: 0,
             computer: String::new(),
             since: 0,
-            machine: String::new(),
         }
     }
 
-    /// The lock's text. The machine ID goes on a line of its own after the others, only when
-    /// there is one: older versions read the lines they know and pass over it.
     fn text(&self) -> String {
-        let mut text = format!(
+        format!(
             "Phone Backup is using this backup folder.\npid {}\ncomputer {}\nsince {}\n",
             self.pid, self.computer, self.since
-        );
-        if !self.machine.is_empty() {
-            text.push_str(&format!("machine {}\n", self.machine));
-        }
-        text
+        )
     }
 
     fn read(text: &str) -> Option<Holder> {
@@ -72,23 +61,11 @@ impl Holder {
             pid: field("pid")?.parse().ok()?,
             computer: field("computer")?.to_string(),
             since: field("since")?.parse().ok()?,
-            machine: field("machine").unwrap_or_default().to_string(),
         })
     }
 
     fn here(&self) -> bool {
-        self.here_on(&computer_name(), &machine_id())
-    }
-
-    /// True when the lock was taken on the computer named `name` whose machine ID is `machine`.
-    /// When the lock and this computer both have a machine ID, it decides: a computer's name
-    /// can change (a laptop given another by its network) and two computers can share one (many
-    /// Linux systems are named after themselves). Otherwise the names do.
-    fn here_on(&self, name: &str, machine: &str) -> bool {
-        match self.machine.is_empty() || machine.is_empty() {
-            true => self.computer.eq_ignore_ascii_case(name),
-            false => self.machine == machine,
-        }
+        self.computer.eq_ignore_ascii_case(&computer_name())
     }
 
     /// True when the run that took the lock has ended without removing it.
@@ -98,43 +75,13 @@ impl Holder {
     }
 }
 
-/// The name of this computer, as Windows gives it; "" when it does not say. Read once for the
-/// whole run: on Linux the name can change while the app runs, and this run's own locks must
-/// still read as its own.
+/// The name of this computer, as Windows gives it; "" when it does not say.
 pub(crate) fn computer_name() -> String {
-    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
-            .map(|n| n.trim().to_string())
-            .unwrap_or_default()
-    })
-    .clone()
-}
-
-/// The ID Linux gives this installation of the system (/etc/machine-id, or the copy D-Bus kept
-/// before systemd), which stays the same when the computer's name changes; "" when there is
-/// none, as on Windows. Read once for the whole run.
-fn machine_id() -> String {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
-        if !cfg!(target_os = "linux") {
-            return String::new();
-        }
-        ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-            .iter()
-            .filter_map(|p| fs::read_to_string(p).ok())
-            .map(|id| id.trim().to_ascii_lowercase())
-            .find(|id| is_machine_id(id))
-            .unwrap_or_default()
-    })
-    .clone()
-}
-
-/// True for a machine ID as machine-id(5) describes it: 32 hexadecimal letters, not all zeros.
-fn is_machine_id(id: &str) -> bool {
-    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) && id.contains(|c| c != '0')
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
+        .map(|n| n.trim().to_string())
+        .unwrap_or_default()
 }
 
 /// The lock file of the backup folder `root`.
@@ -156,31 +103,6 @@ pub struct BackupLock {
 static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Makes the backup folder `root` when it is not there yet. Off Windows it is for this user
-/// alone: there a backup on a second internal drive can otherwise be read by every account on
-/// the computer. A backup folder made before this is closed to others too, where the drive
-/// allows it (FAT32 and exFAT drives do not keep who may read what); a link is left alone.
-fn make_backup_folder(root: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        if let Some(parent) = root.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::DirBuilder::new().mode(0o700).create(root) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            made => made?,
-        }
-        let there = fs::symlink_metadata(root)?;
-        if there.is_dir() && there.mode() & 0o077 != 0 {
-            let _ = fs::set_permissions(root, fs::Permissions::from_mode(there.mode() & 0o700));
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    fs::create_dir_all(root)
-}
-
 /// Locks the backup folder `root` for this run, making the folder when it is not there yet. Err,
 /// with what to do, while another run holds it. A lock left by a run that ended without
 /// removing it is taken over. A job of this run may take a folder another job of this run
@@ -192,7 +114,7 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
             root.display()
         )
     };
-    make_backup_folder(root).map_err(cannot)?;
+    fs::create_dir_all(root).map_err(cannot)?;
     let path = lock_path(root);
     // The folder as Windows names it, so one folder named two ways counts as one.
     let key = fs::canonicalize(root).map_or_else(|_| path.clone(), |r| lock_path(&r));
@@ -343,12 +265,6 @@ impl Drop for BackupLock {
         if last && mine() {
             let _ = fs::remove_file(&self.path);
         }
-        // Linux keeps writes to a USB drive in memory for a while: once no job uses the backup,
-        // its drive writes everything out, so a drive pulled out after Done holds the whole job.
-        #[cfg(target_os = "linux")]
-        if last {
-            let _ = super::flush_drive(&self.path);
-        }
     }
 }
 
@@ -368,65 +284,6 @@ mod tests {
         assert_eq!(Holder::read("pid 12\ncomputer A"), None);
     }
 
-    /// A lock names the machine ID when there is one, and a lock without one, written on
-    /// Windows or by an older version, still reads.
-    #[test]
-    fn a_lock_without_a_machine_id_still_reads() {
-        let old = "Phone Backup is using this backup folder.\npid 12\ncomputer A\nsince 3\n";
-        let held = Holder::read(old).unwrap();
-        assert_eq!((held.pid, held.since), (12, 3));
-        assert_eq!((held.computer.as_str(), held.machine.as_str()), ("A", ""));
-        assert_eq!(held.text(), old);
-
-        let id = "0123456789abcdef0123456789abcdef";
-        let named = Holder {
-            machine: id.into(),
-            ..held
-        };
-        assert!(named.text().starts_with(old), "{}", named.text());
-        assert_eq!(Holder::read(&named.text()), Some(named));
-    }
-
-    /// The machine ID tells this computer apart when both sides have one, whatever the names
-    /// say; without one on either side, the names do.
-    #[test]
-    fn a_lock_is_this_computers_by_its_machine_id_before_its_name() {
-        let (mine, other) = (
-            "0123456789abcdef0123456789abcdef",
-            "fedcba9876543210fedcba9876543210",
-        );
-        let lock = |computer: &str, machine: &str| Holder {
-            pid: 1,
-            computer: computer.into(),
-            since: 0,
-            machine: machine.into(),
-        };
-
-        // Renamed since the lock was taken: still this computer.
-        assert!(lock("laptop-old", mine).here_on("laptop-new", mine));
-        // Two computers of one name: not this one.
-        assert!(!lock("ubuntu", other).here_on("ubuntu", mine));
-        // A lock written on Windows or by an older version, or a computer without an ID.
-        assert!(lock("OFFICE-PC", "").here_on("office-pc", mine));
-        assert!(!lock("OFFICE-PC", "").here_on("HOME-PC", mine));
-        assert!(lock("laptop", other).here_on("laptop", ""));
-    }
-
-    #[test]
-    fn only_a_machine_id_as_the_system_writes_it_counts() {
-        assert!(is_machine_id("0123456789abcdef0123456789abcdef"));
-        for not in [
-            "",
-            "uninitialized",
-            &"0".repeat(32),
-            &"g".repeat(32),
-            &"a".repeat(31),
-        ] {
-            assert!(!is_machine_id(not), "{not}");
-        }
-        assert_eq!(computer_name(), computer_name());
-    }
-
     #[test]
     fn a_folder_is_locked_once_and_free_again_after() {
         let dir = tempfile::tempdir().unwrap();
@@ -442,47 +299,12 @@ mod tests {
         assert!(!lock_path(&root).exists());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_backup_folder_is_made_for_this_user_alone() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
-        let root = dir.path().join("Backups").join("Pixel_1");
-
-        drop(lock_backup(&root).unwrap());
-        assert_eq!(mode(&root), 0o700);
-
-        // One made before, open to everyone, is closed to others.
-        let older = dir.path().join("Pixel_2");
-        fs::create_dir(&older).unwrap();
-        fs::set_permissions(&older, fs::Permissions::from_mode(0o755)).unwrap();
-        drop(lock_backup(&older).unwrap());
-        assert_eq!(mode(&older), 0o700);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_backup_folder_that_is_a_link_leaves_its_target_as_it_was() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let link = dir.path().join("Pixel_1");
-        std::os::unix::fs::symlink(target.path(), &link).unwrap();
-
-        make_backup_folder(&link).unwrap();
-
-        let mode = fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
-    }
-
     #[test]
     fn a_lock_of_another_computer_ends_only_after_a_day() {
         let other = |ago: u64| Holder {
             pid: 1,
             computer: "OTHER-PC-0".into(),
             since: now() - ago,
-            machine: String::new(),
         };
 
         assert!(!other(60).ended(now()));
@@ -574,20 +396,5 @@ mod tests {
         drop(lock);
         let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_drive_writes_everything_out_once_the_last_job_lets_go_of_a_backup() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = lock_backup(dir.path()).unwrap();
-        let second = lock_backup(dir.path()).unwrap();
-        let before = crate::disk::drive_flushes();
-
-        drop(second);
-        assert_eq!(crate::disk::drive_flushes(), before);
-        drop(first);
-
-        assert_eq!(crate::disk::drive_flushes(), before + 1);
     }
 }

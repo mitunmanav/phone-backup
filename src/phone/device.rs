@@ -7,7 +7,7 @@ use crate::phone::adb::{
     COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
     run_said, said_success, sh_quote, stalled,
 };
-use crate::phone::helper::{self, Helper, Notice, Put};
+use crate::phone::helper::{self, Helper, Notice};
 use crate::phone::link::{Line, Link};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -69,16 +69,6 @@ pub trait Device: Send + Sync {
     /// so far. Err when it could not run or the phone is gone.
     fn shell(&self, line: &str) -> Result<String, String>;
 
-    /// `shell`, telling `on_lines` how many lines it has printed so far, as they come where the
-    /// phone allows, else once at the end: for a listing long enough to count out loud.
-    fn shell_counted(&self, line: &str, on_lines: &dyn Fn(usize)) -> Result<String, String> {
-        let out = self.shell(line);
-        if let Ok(said) = &out {
-            on_lines(said.lines().count());
-        }
-        out
-    }
-
     /// `shell`, run to the end even after Stop (a delete or a clean-up must report what it did),
     /// given up after a minute. Err when it could not run or the phone is gone.
     fn shell_to_end(&self, line: &str) -> Result<String, String>;
@@ -113,22 +103,11 @@ pub trait Device: Send + Sync {
         run(c)
     }
 
-    /// Puts the helper app on the phone as `put` says (see `helper_put`), starts it and connects
-    /// to it, for contacts, calls, calendar and messages. Dropping the returned `Helper` removes
-    /// the app again, unless told to keep it. Err says why it did not start, in words for the
-    /// user. `say` hears each step, in words for the user.
-    fn helper(&self, put: Put, say: &dyn Fn(&str)) -> Result<Helper, String> {
-        helper::start(self.serial(), put, say)
-    }
-
-    /// How the helper goes on the phone for a job: fresh, unless the user `keep`s it between
-    /// backups; then the copy already there is used when it is this app's version with its
-    /// permissions, and installed over otherwise.
-    fn helper_put(&self, keep: bool) -> Put {
-        if !keep {
-            return Put::Fresh;
-        }
-        helper::put_for(self.shell_to_end(helper::DUMPSYS).ok().as_deref())
+    /// Installs the helper app, starts it and connects to it, for contacts, calls, calendar and
+    /// messages. Dropping the returned `Helper` removes the app again. Err says why it did not
+    /// start, in words for the user. `say` hears each step, in words for the user.
+    fn helper(&self, say: &dyn Fn(&str)) -> Result<Helper, String> {
+        helper::start(self.serial(), say)
     }
 
     /// Installs the helper app and opens its full-screen notice asking the user to leave the phone
@@ -330,13 +309,6 @@ impl Device for AdbDevice {
     /// shows, so this is always Ok.
     fn shell(&self, line: &str) -> Result<String, String> {
         let out = self.link.run(&self.serial, Line::Shell(line), TEXT);
-        Ok(printed_text(out))
-    }
-
-    fn shell_counted(&self, line: &str, on_lines: &dyn Fn(usize)) -> Result<String, String> {
-        let out = self
-            .link
-            .run_counted(&self.serial, Line::Shell(line), TEXT, on_lines);
         Ok(printed_text(out))
     }
 

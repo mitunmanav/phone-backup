@@ -11,7 +11,6 @@
   --outline: #141414; --sky: #DFE8EF; --ground: #CFC6B8; --cloud: #FFFFFF;
   --jacket: #2F3440; --pants: #4A4D55; --skin: #E8B996;
   --pixel: "Pixelify Sans", "Segoe UI", system-ui, sans-serif;
-  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   /* A 4 px pixel frame with stepped corners. */
   --frame: 0 -4px 0 0 var(--outline), 0 4px 0 0 var(--outline), -4px 0 0 0 var(--outline), 4px 0 0 0 var(--outline);
@@ -37,12 +36,10 @@
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
-/* While a theme change lands, no element fades on its own: the page changes once (theme.js). */
-html.switching *, html.switching *::before, html.switching *::after { transition: none !important; }
 a, button { touch-action: manipulation; }
 body {
   margin: 0; background: var(--bg); color: var(--ink);
-  font: 17px/1.6 var(--sans);
+  font: 17px/1.6 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 a { color: var(--accent); text-underline-offset: 3px; }
 :focus-visible { outline: 4px solid var(--accent); outline-offset: 4px; }
@@ -64,7 +61,7 @@ header .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-cont
 .logo { display: inline-grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; }
 .logo > * { max-width: 100%; max-height: 100%; }
 nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
-.nav-link { color: var(--ink); min-height: 44px; min-width: 44px; justify-content: center; display: inline-flex; align-items: center; gap: 8px; padding: 0 4px; text-decoration: none; font: 500 1.05rem var(--pixel); transition: color 150ms ease; }
+.nav-link { color: var(--ink); min-height: 44px; min-width: 44px; justify-content: center; display: inline-flex; align-items: center; gap: 8px; padding: 0 4px; text-decoration: none; font: 500 1.05rem var(--pixel); }
 .nav-link[aria-current="page"] { color: var(--accent); text-decoration: underline; text-decoration-thickness: 4px; text-underline-offset: 6px; }
 @media (hover: hover) and (pointer: fine) { .nav-link:hover { color: var(--accent); } }
 .nav-link svg { flex-shrink: 0; }
@@ -75,24 +72,24 @@ nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
 .theme {
   display: inline-grid; place-items: center; width: 44px; height: 44px; padding: 0; margin-left: 4px;
   border: 0; background: transparent; color: var(--ink); cursor: pointer;
-  transition: transform 120ms var(--ease-out), background-color 150ms ease;
 }
-.theme:active { transform: translateY(2px); transition-duration: 60ms; }
+.theme:active { transform: translateY(2px); }
 @media (hover: hover) and (pointer: fine) { .theme:hover { background: var(--surface); } }
 .theme [data-px] { display: none; width: 24px; height: 24px; }
 :root:not([data-theme]) .theme .auto, [data-theme="light"] .theme .sun, [data-theme="dark"] .theme .moon { display: block; }
 /* Keeps all four pages on one row at 320 px. */
 @media (max-width: 420px) { nav { gap: 0 12px; } .nav-link { padding: 0 2px; } .nav-link svg { display: none; } }
 
-/* Headings use the body font: the pixel font stays for the brand and the small labels, and is hard to read at heading sizes on a phone. */
-h1 { font: 700 clamp(2.3rem, 6.5vw, 4.2rem)/1.08 var(--sans); letter-spacing: -0.02em; margin: 0 0 20px; text-wrap: balance; }
-h2 { font: 700 clamp(1.6rem, 3.5vw, 2.1rem)/1.2 var(--sans); letter-spacing: -0.01em; margin: 0 0 12px; }
+h1 {
+  /* At 500 the pixel C keeps a clear gap; bolder, it reads as O. */
+  font: 500 clamp(2.3rem, 6.5vw, 4.2rem)/1.05 var(--pixel);
+  margin: 0 0 20px; text-wrap: balance;
+}
+h2 { font: 500 clamp(1.6rem, 3.5vw, 2.1rem)/1.2 var(--pixel); margin: 0 0 12px; }
 /* A section title's icon sits on the title's first line. */
-h2 > [data-px] { width: 32px; height: 32px; vertical-align: -6px; margin-right: 12px; }
+h2 > [data-px] { width: 32px; height: 32px; vertical-align: -4px; margin-right: 12px; }
 /* Marks a part that is still in beta, as the app's own "Beta" tag does. */
 .beta { display: inline-block; margin-left: 8px; padding: 0 6px; border: 2px solid var(--accent); color: var(--accent); font: 500 .8rem/1.5 var(--pixel); vertical-align: middle; }
-/* Marks the Linux app, a test version: it looks like the beta tag, but is told apart from it. */
-.test { display: inline-block; margin-left: 8px; padding: 0 6px; border: 2px solid var(--accent); color: var(--accent); font: 500 .8rem/1.5 var(--pixel); vertical-align: middle; }
 h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .lead { font-size: 1.2rem; color: var(--muted); margin: 0 0 32px; max-width: 30em; }
 .note { margin: 16px 0 0; font-size: .9rem; color: var(--muted); }
@@ -105,11 +102,10 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   font: 700 1.1rem var(--pixel); text-decoration: none; color: var(--ink); background: var(--face);
   box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge), 0 8px 0 0 var(--edge);
   user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
-  transition: transform 120ms var(--ease-out);
 }
 .btn.primary { --edge: var(--deep); --face: var(--accent); color: var(--on-accent); }
 .btn [data-px] { width: 20px; height: 20px; }
-.btn:active { transform: translateY(4px); transition-duration: 60ms; box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge); }
+.btn:active { transform: translateY(4px); box-shadow: 0 -4px 0 0 var(--edge), 0 4px 0 0 var(--edge), -4px 0 0 0 var(--edge), 4px 0 0 0 var(--edge); }
 @media (hover: hover) and (pointer: fine) {
   .btn:hover { --face: var(--surface); }
   /* Mixing toward ink darkens copper in light mode and lightens it in dark, so label contrast only improves. */
@@ -137,11 +133,9 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 @keyframes blink { 50% { visibility: hidden; } }
 
 /* Home: the headline, then the courier's world: the phone, the cable on the ground and the PC with a shelf per kind of file. */
-.intro { padding-block: 40px 32px; }
-@media (min-width: 900px) { .intro { padding-block: 40px 24px; } }
-/* The headline may use the whole width, so the first screen is not half empty on a wide monitor. */
-.intro h1 { max-width: 16em; }
-.intro .lead { max-width: 34em; }
+.intro { padding-block: 56px 40px; }
+@media (min-width: 900px) { .intro { padding-block: 88px 56px; } }
+.intro h1 { max-width: 12em; }
 .world {
   position: relative; height: 200px; background: var(--sky); overflow: hidden; container-type: inline-size;
   border-bottom: 20px solid var(--ground); box-shadow: inset 0 -4px 0 var(--outline);
@@ -168,16 +162,13 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
   .walker > span { animation: turn 6s steps(1) infinite; }
   .walker .c-load, .walker .c-up { animation: carry 6s steps(1) infinite; }
   .walker .c-body { display: inline; animation: empty 6s steps(1) infinite; }
-  .walker.waving, .walker.waving > span, .walker.waving .c-load, .walker.waving .c-up, .walker.waving .c-body, .walker.waving .c-legs > g { animation-play-state: paused; }
-  .walker.waving .c-wave { animation: blink .4s steps(1) 4 both; }
+  .walker.waving, .walker.waving * { animation-play-state: paused; }
 }
 /* Pause: top right of the scene; pressed, it shows the copper frame and the courier stops where he is. */
-.world .pause { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; padding: 10px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; box-shadow: var(--frame); transition: transform 120ms var(--ease-out); }
-.world .pause:active { transform: translateY(2px); transition-duration: 60ms; }
+.world .pause { position: absolute; top: 12px; right: 12px; width: 44px; height: 44px; padding: 10px; border: 0; background: var(--surface); color: var(--ink); cursor: pointer; box-shadow: var(--frame); }
 .world .pause[aria-pressed="true"] { color: var(--accent); box-shadow: 0 -4px 0 0 var(--accent), 0 4px 0 0 var(--accent), -4px 0 0 0 var(--accent), 4px 0 0 0 var(--accent); }
 .world .pause [data-px] { width: 24px; height: 24px; color: inherit; }
-/* Off screen, or in a hidden tab, nothing keeps moving: the walker, his legs and the clouds pause. */
-.world.paused .walker, .world.paused .walker *, .away .walker, .away .walker *, .away .cloud, .tab-hidden .cloud, .tab-hidden .walker, .tab-hidden .walker * { animation-play-state: paused; }
+.world.paused .walker, .world.paused .walker *, .world.paused .cloud, .world.away .walker, .world.away .walker *, .world.away .cloud { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .world .pause { display: none; } }
 @keyframes route { 0%, 100% { transform: translateX(var(--run)); } 50% { transform: translateX(0); } }
 @keyframes turn { 0% { transform: scaleX(-1); } 50% { transform: none; } }
@@ -270,11 +261,8 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .tree ul ul { padding-left: 22px; border-left: 4px solid var(--line); margin-left: 8px; }
 /* Long phone names and paths wrap instead of being cut off at large text sizes. */
 .tree li { overflow-wrap: anywhere; }
-/* Rows arrive top to bottom when the tree is first seen, like files landing in the backup. --i is the row number, set when pixel.js adds .in. */
-.tree li > span { display: inline-block; max-width: 100%; line-height: 1.5; }
-@media (prefers-reduced-motion: no-preference) {
-  .tree.in li > span { animation: arrive 360ms var(--ease-out) both; animation-delay: calc(var(--i) * 45ms); }
-}
+/* Rows arrive top to bottom once on load, like files landing in the backup. --i is the row number. */
+.tree li > span { display: inline-block; max-width: 100%; line-height: 1.5; animation: arrive 360ms var(--ease-out) both; animation-delay: calc(1.2s + var(--i) * 50ms); }
 @keyframes arrive { from { opacity: 0; transform: translateX(-8px); } }
 .tree .dir { font-weight: 700; }
 /* A pixel folder before each folder name. */
@@ -286,18 +274,11 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 /* The real app mid-backup; the picture follows the visitor's light or dark setting. */
 .shot { margin: 24px 4px 0; }
 .shot img { display: block; width: 100%; height: auto; box-shadow: var(--frame); }
-/* On a phone the picture would shrink to an unreadable strip: it keeps a readable width and the frame scrolls instead. */
-@media (max-width: 640px) {
-  .shot { overflow-x: auto; }
-  .shot picture { display: block; width: max-content; }
-  .shot img { width: 720px; max-width: none; }
-}
 
 /* Guide, FAQ and download: the page opens in the courier's world, the name in the sky and his scene for that page on the ground. */
 .page-world { position: relative; overflow: hidden; background: var(--sky); border-bottom: 20px solid var(--ground); box-shadow: inset 0 -4px 0 var(--outline); }
 .page-world .cloud { position: absolute; width: 64px; height: 24px; }
-.page-head { position: relative; display: grid; gap: 8px; align-items: end; padding-top: 32px; }
-@media (max-width: 640px) { .page-head { padding-top: 24px; } }
+.page-head { position: relative; display: grid; gap: 8px; align-items: end; padding-top: 48px; }
 @media (min-width: 900px) { .page-head { grid-template-columns: 1fr auto; gap: 48px; padding-top: 80px; } .page-head > div:first-child { padding-bottom: 48px; } }
 .page-head .lead { margin-bottom: 0; }
 .scene { display: flex; align-items: flex-end; justify-content: center; gap: 20px; min-width: 240px; height: 112px; padding-bottom: 4px; }
@@ -305,8 +286,6 @@ h3 { font-size: 1.1rem; margin: 0 0 6px; }
 .scene .flag { width: 48px; height: 48px; }
 .scene .ask { width: 40px; height: 40px; align-self: flex-start; margin: 12px 0 0 -16px; }
 .scene .pc { width: 72px; height: 66px; }
-/* On a phone the scene takes less sky, so the page's first words come sooner. */
-@media (max-width: 640px) { .scene { height: 88px; } }
 /* Once on load the courier walks in side on, then turns to face you: on the guide he waves, on the FAQ a question pops up. */
 @media (prefers-reduced-motion: no-preference) {
   .scene { overflow: hidden; }
@@ -337,8 +316,7 @@ section { padding: 72px 0; border-top: 4px solid var(--line); }
   background: var(--surface); box-shadow: var(--frame); color: var(--ink); text-decoration: none; font: 500 1rem var(--pixel);
 }
 .map [data-px] { width: 24px; height: 24px; }
-.map a { transition: transform 120ms var(--ease-out), color 150ms ease; }
-.map a:active { transform: translateY(4px); transition-duration: 60ms; }
+.map a:active { transform: translateY(4px); }
 @media (hover: hover) and (pointer: fine) { .map a:hover { color: var(--accent); } }
 /* On a phone the signs stack in two columns; a cable through wrapped rows would read as a strike-through. */
 @media (max-width: 600px) { .map { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .map::before { display: none; } .map a { font-size: .9rem; padding: 8px 10px; } }
@@ -397,7 +375,6 @@ pre[data-title]::before {
 @media (max-width: 420px) { .release { padding: 32px 16px 20px; } }
 .release .note[role="status"]:empty { display: none; }
 section.after { margin-top: 72px; }
-@media (max-width: 640px) { section.after { margin-top: 40px; } }
 .after + .after { margin-top: 0; }
 
 /* Download: the two ways to get the app, side by side once the Store one shows. */
@@ -447,8 +424,8 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .theme:active, .btn:active, .map a:active, .world .pause:active { transform: none; }
-  .map a:active { color: var(--accent); }
+  .theme:active, .btn:active { transform: none; }
+  .tree li > span { animation-name: fade; }
 }
 @keyframes fade { from { opacity: 0; } }
 
@@ -487,10 +464,12 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
   header { view-transition-name: site-header; }
   ::view-transition-old(root) { animation: 120ms steps(2) both show reverse; }
   ::view-transition-new(root) { animation: 240ms steps(3) both rise; }
-  /* Changing the theme: one wipe over the whole page, header included, so nothing changes twice (theme.js). */
-  .wipe header { view-transition-name: none; }
+  /* Changing the theme: the new colors wipe across in eight pixel steps (theme.js). */
   .wipe::view-transition-old(root) { animation: none; }
-  .wipe::view-transition-new(root) { animation: wipe 300ms var(--ease-out) both; }
+  .wipe::view-transition-new(root) { animation: wipe 400ms steps(8) both; }
+  .wipe::view-transition-group(site-header) { animation: none; }
+  .wipe::view-transition-old(site-header) { animation: none; opacity: 0; }
+  .wipe::view-transition-new(site-header) { animation: wipe 400ms steps(8) both; }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 @keyframes reveal { from { clip-path: inset(0 0 100% 0); transform: translateY(16px); } }
@@ -528,4 +507,4 @@ footer { border-top: 4px solid var(--outline); box-shadow: inset 0 12px 0 var(--
 .tree .row-12 { --i: 12; }
 
 /* The pixel font's web copy has no "fi" ligature glyph. Last, because each font shorthand above resets this. */
-.brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }
+h1, h2, .brand, .nav-link, .foot-links a, .btn, .skip, .steps li::before { font-feature-settings: "liga" 0, "clig" 0; }

@@ -1,24 +1,12 @@
 //! What the backup folder holds now, read in one walk, and whether a phone file needs copying.
 
 use crate::backup::Job;
-use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_fat32, is_staging};
+use crate::disk::{self, BackupRel, BackupRoot, is_fat, is_staging};
 use crate::store::{plain_path, plain_sha256, plain_size};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// The folder of a backup that holds contacts, calls, messages and the calendar.
-pub(crate) const DATA: &str = "data";
-/// A count said out loud while a long list is read goes up in steps of this many.
-pub(crate) const COUNT_EVERY: usize = 500;
-/// What a backup says while it reads what the backup folder on this computer holds.
-pub(crate) const CHECKING_HERE: &str = "Checking the backup on this computer…";
-
-/// [`CHECKING_HERE`] with the number of files found so far.
-pub(crate) fn checked_here(n: usize) -> String {
-    format!("{CHECKING_HERE} {}", crate::words::files(n))
-}
 
 /// The backup's own folder of older versions.
 pub(crate) const HISTORY: &str = "history";
@@ -74,29 +62,6 @@ pub(crate) fn remove_stale_pulling(root: &Path) {
 /// Size and modified time (Unix seconds) of a file on this computer.
 pub(crate) type Stamp = (u64, i64);
 
-/// The bytes history keeps of an existing copy that a new one replaces: on a drive without
-/// hard links (FAT, exFAT) the whole old copy, since it is kept by copying it; elsewhere a hard
-/// link costs no room. A plain copy beside a sealed one is moved into history, not copied, so
-/// it takes no extra room and is not counted.
-pub(crate) fn kept_bytes(stamp: Option<Stamp>, fat: bool) -> Option<u64> {
-    stamp.filter(|_| fat).map(|(len, _)| len)
-}
-
-/// The line for a phone file left out because the backup drive's format cannot hold files of
-/// 4 GB or more.
-pub(crate) fn too_big_for_fat32(name: &str) -> String {
-    format!(
-        "{name} was not backed up because the backup drive's format (FAT32 or older FAT) cannot hold files of 4 GB or more. Use a drive formatted as exFAT or NTFS, then back up again."
-    )
-}
-
-/// The line for an app left out because one of its pieces is 4 GB or more.
-pub(crate) fn app_too_big_for_fat32(name: &str) -> String {
-    format!(
-        "{name} was not backed up this time because one of its pieces is 4 GB or more, which the backup drive's format (FAT32 or older FAT) cannot hold. Any copy from an earlier backup stays."
-    )
-}
-
 /// Every file in a backup folder with its size and time, from one walk of its folders. On
 /// Windows a folder listing already holds both, so this is many times faster than asking for
 /// each file. Older versions (`history`) and unfinished copies and staging folders are left
@@ -108,77 +73,35 @@ pub(crate) struct Disk {
     pub(crate) complete: bool,
     /// True when the backup's drive is FAT or exFAT (see `times_differ`).
     pub(crate) fat: bool,
-    /// True when it is FAT32 or FAT, which cannot hold a file of 4 GB or more.
-    pub(crate) fat32: bool,
-    /// True when only [`DATA`] was walked: files outside it were not looked at, so nothing is
-    /// known about them.
-    pub(crate) data_only: bool,
-    /// The folder walked: the backup, or its [`DATA`].
-    walked: PathBuf,
 }
 
 impl Disk {
     pub(crate) fn read(root: &Path) -> Disk {
-        Disk::walk(root, false, None, &|_| {})
+        Disk::walk(root, None)
     }
 
     /// [`Disk::read`] at the start of a backup: the same walk also removes the copies other runs
     /// left half written, as [`disk::remove_stale_staging`] does, so the folder is walked once,
     /// not twice. Their rules are the same: history is looked in for them too, but its files are
     /// not listed. Returns the copies that could not be removed too.
-    pub(crate) fn read_and_clean(root: &Path, on_files: &dyn Fn(usize)) -> (Disk, Vec<PathBuf>) {
+    pub(crate) fn read_and_clean(root: &Path) -> (Disk, Vec<PathBuf>) {
         let mut left = Vec::new();
-        let disk = Disk::walk(root, false, Some(&mut left), on_files);
+        let disk = Disk::walk(root, Some(&mut left));
         (disk, left)
     }
 
-    /// [`Disk::read`] of [`DATA`] alone.
-    pub(crate) fn read_data(root: &Path) -> Disk {
-        Disk::walk(root, true, None, &|_| {})
-    }
-
-    /// [`Disk::read_and_clean`] of [`DATA`] alone, for a backup that writes nothing outside it:
-    /// the rest of the backup is neither read nor cleaned.
-    pub(crate) fn read_and_clean_data(
-        root: &Path,
-        on_files: &dyn Fn(usize),
-    ) -> (Disk, Vec<PathBuf>) {
-        let mut left = Vec::new();
-        let disk = Disk::walk(root, true, Some(&mut left), on_files);
-        (disk, left)
-    }
-
-    /// False for a file outside the folder walked: the walk says nothing about it.
-    pub(crate) fn covers(&self, rel: &str) -> bool {
-        !self.data_only || rel.strip_prefix(DATA).is_some_and(|r| r.starts_with('/'))
-    }
-
-    /// The walk of [`Disk::read`], of [`DATA`] alone when `data_only`, removing stale copies
-    /// into `clean` when it is given.
-    fn walk(
-        root: &Path,
-        data_only: bool,
-        mut clean: Option<&mut Vec<PathBuf>>,
-        on_files: &dyn Fn(usize),
-    ) -> Disk {
+    /// The walk of [`Disk::read`], removing stale copies into `clean` when it is given.
+    fn walk(root: &Path, mut clean: Option<&mut Vec<PathBuf>>) -> Disk {
         #[cfg(test)]
         disk::count_walk();
-        let start = if data_only {
-            root.at(&BackupRel::fixed(DATA))
-        } else {
-            root.to_path_buf()
-        };
         let mut disk = Disk {
             files: HashMap::new(),
             complete: true,
             fat: is_fat(root),
-            fat32: is_fat32(root),
-            data_only,
-            walked: start.clone(),
         };
         let history = root.at(&BackupRel::fixed(HISTORY));
         // Each folder to read, and whether it is in history: walked only for stale copies.
-        let mut todo = vec![(start.clone(), false)];
+        let mut todo = vec![(root.to_path_buf(), false)];
         while let Some((dir, old)) = todo.pop() {
             // Stop ends a long walk; the files not yet seen are then asked about one by one.
             if crate::job::stopped() {
@@ -189,8 +112,7 @@ impl Disk {
                 Ok(entries) => entries,
                 // A backup that does not exist yet holds nothing; any other error hides files.
                 Err(e) => {
-                    disk.complete &=
-                        old || e.kind() == std::io::ErrorKind::NotFound && dir == start;
+                    disk.complete &= old || e.kind() == std::io::ErrorKind::NotFound && dir == root;
                     continue;
                 }
             };
@@ -221,9 +143,6 @@ impl Disk {
                         match entry.metadata() {
                             Ok(meta) => {
                                 disk.files.insert(entry.path(), stamp(&meta));
-                                if disk.files.len().is_multiple_of(COUNT_EVERY) {
-                                    on_files(disk.files.len());
-                                }
                             }
                             Err(_) => disk.complete = false,
                         }
@@ -233,7 +152,6 @@ impl Disk {
                 }
             }
         }
-        on_files(disk.files.len());
         disk
     }
 
@@ -251,7 +169,7 @@ impl Disk {
     pub(crate) fn stamp(&self, path: &Path) -> Option<Stamp> {
         match self.files.get(path) {
             Some(s) => Some(*s),
-            None if self.complete && path.starts_with(&self.walked) => None,
+            None if self.complete => None,
             None => fs::symlink_metadata(path)
                 .ok()
                 .filter(fs::Metadata::is_file)
@@ -491,17 +409,6 @@ mod tests {
         }
     }
 
-    /// On a drive without hard links history copies the old copy at the job's own path, so
-    /// the space check counts it; the plain copy beside a sealed one is only moved, so it is
-    /// not counted; with hard links, nothing is.
-    #[test]
-    fn kept_bytes_counts_only_the_old_copy_at_the_jobs_path() {
-        assert_eq!(kept_bytes(Some((42, 0)), true), Some(42));
-        assert_eq!(kept_bytes(Some((42, 0)), false), None);
-        assert_eq!(kept_bytes(None, true), None);
-        assert_eq!(kept_bytes(None, false), None);
-    }
-
     #[test]
     fn reads_times_before_1970() {
         let dir = tempfile::tempdir().unwrap();
@@ -557,33 +464,6 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_of_data_alone_lists_and_cleans_nothing_outside_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let all = [
-            "data/contacts.vcf",
-            "data/.phone-backup-999999-0.part",
-            "files/a.jpg",
-            "files/.phone-backup-999999-1.part",
-            "database/x",
-        ];
-        for p in all {
-            let path = root.join(p);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "").unwrap();
-        }
-        let walks = crate::disk::walks();
-
-        let (disk, _) = Disk::read_and_clean_data(root, &|_| {});
-
-        assert_eq!(crate::disk::walks() - walks, 1);
-        assert_eq!(disk.plain_rels(root), ["data/contacts.vcf"]);
-        assert!(!root.join(all[1]).exists() && root.join(all[3]).exists());
-        assert!(disk.covers("data/sms.txt") && !disk.covers("database/x"));
-        assert!(disk.stamp(&root.join("files/a.jpg")).is_some());
-    }
-
-    #[test]
     fn one_walk_lists_the_backup_and_removes_what_other_runs_left_half_written() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -604,7 +484,7 @@ mod tests {
         let mine = crate::disk::Staged::new(&root.join("files/b.jpg")).unwrap();
         let walks = crate::disk::walks();
 
-        let (disk, left) = Disk::read_and_clean(root, &|_| {});
+        let (disk, left) = Disk::read_and_clean(root);
 
         assert_eq!(crate::disk::walks() - walks, 1);
         assert!(left.is_empty(), "{left:?}");

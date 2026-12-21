@@ -9,10 +9,9 @@
 //! possible without root.
 
 use crate::disk::{self, write_whole};
-use crate::phone::{Device, LINE, sh_quote, step_lines};
+use crate::phone::{Device, sh_quote, step_lines};
 use std::collections::HashSet;
 use std::fs;
-use std::ops::Range;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,40 +45,15 @@ pub(super) fn temp_folders(dirs: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// One step of a publish line: the copy at `temp` goes to its place when the line's one
-/// `stat` found it whole, or a command with no copy of its own, such as removing the temp
-/// folder.
-pub(super) struct Step {
-    temp: String,
-    shell: String,
-}
-
-impl From<String> for Step {
-    fn from(shell: String) -> Step {
-        Step {
-            temp: String::new(),
-            shell,
-        }
-    }
-}
-
-/// The shell step that moves the copy pushed to `temp` to its place `to`, when the line's one
-/// `stat` (`s`, with `nl` holding a line break) found it with `size` bytes: it prints `OK:<i>`
-/// when moved, and `HAD:<i>` when a file was at `to` by then, which is left as it is; a link
-/// there counts, even one that leads nowhere. The copy and its size are quoted, so a name
-/// holding spaces, quotes or glob or case characters still matches itself and nothing else. A
-/// copy of the wrong size, or one the `stat` did not list, matches nothing, prints nothing and
-/// stays in the temp folder. The match is exact only because no copy's name holds a line break:
-/// the temp name is the destination's last part, and `PhonePath::new` in src/disk/path.rs
-/// refuses control characters, so that check must stay.
-pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> Step {
+/// The shell step that moves the copy pushed to `temp` to its place `to`, when it has `size`
+/// bytes: it prints `OK:<i>` when moved, and `HAD:<i>` when a file was at `to` by then, which is
+/// left as it is; a link there counts, even one that leads nowhere. A copy of the wrong size
+/// prints nothing and stays in the temp folder.
+pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> String {
     let (t, f) = (sh_quote(temp), sh_quote(to));
-    Step {
-        temp: temp.to_string(),
-        shell: format!(
-            "case \"$nl$s$nl\" in *\"$nl\"{t}\"|\"'{size}'\"$nl\"*) {{ [ -e {f} ] || [ -L {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }} ;; esac"
-        ),
-    }
+    format!(
+        "[ \"$(stat -c %s {t})\" = {size} ] && {{ [ -e {f} ] || [ -L {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }}"
+    )
 }
 
 /// What the phone said about the publish steps.
@@ -110,50 +84,10 @@ pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Pub
     }
 }
 
-/// One shell line of the publish steps: when it moves any copy, it opens with the one `stat`
-/// of every copy on it, and each step's `case` matches its own copy and size in that answer, so
-/// a line starts one `stat` beside its moves, not one per file.
-fn publish_line(steps: &[Step], end: &str) -> String {
-    let temps: Vec<String> = steps
-        .iter()
-        .filter(|s| !s.temp.is_empty())
-        .map(|s| sh_quote(&s.temp))
-        .collect();
-    let mut line = String::new();
-    if !temps.is_empty() {
-        line += &format!(
-            "nl=$(printf '\\nx'); nl=${{nl%x}}; s=$(stat -c '%n|%s' {} 2>/dev/null); ",
-            temps.join(" ")
-        );
-    }
-    for step in steps {
-        line += &step.shell;
-        line += "; ";
-    }
-    line + "echo " + end
-}
-
-/// The publish steps as shell lines of at most [`LINE`] bytes, each ending with `echo <end>` so
-/// that an answer cut short shows, with the numbers of the steps on each. A step too long for
-/// a line with its `stat` goes alone, as in [`step_lines`].
-fn publish_lines(steps: &[Step], end: &str) -> Vec<(Range<usize>, String)> {
-    let mut lines = Vec::new();
-    let mut first = 0;
-    while first < steps.len() {
-        let mut last = first + 1;
-        while last < steps.len() && publish_line(&steps[first..=last], end).len() <= LINE {
-            last += 1;
-        }
-        lines.push((first..last, publish_line(&steps[first..last], end)));
-        first = last;
-    }
-    lines
-}
-
 /// Runs the publish steps on the phone, to the end even after Stop, and reads what each did.
-pub(super) fn publish(device: &dyn Device, steps: &[Step]) -> Published {
+pub(super) fn publish(device: &dyn Device, steps: &[String]) -> Published {
     let mut out = Published::default();
-    for (range, line) in publish_lines(steps, DONE) {
+    for (range, line) in step_lines(steps, DONE) {
         let said = device.shell_to_end(&line).unwrap_or_default();
         published(&said, range, &mut out);
     }
@@ -483,64 +417,23 @@ mod tests {
             found
         }
 
-        /// Does a publish line as the phone's shell does: one `stat` of the line's copies, then
-        /// a `case` step per copy that moves it when that `stat` found it whole, then the
-        /// removal of the batch's temp folder. Returns what it prints.
-        fn publish_line(&self, line: &str) -> String {
-            let quoted = |text: &str| -> Vec<String> {
-                text.split('\'')
-                    .skip(1)
-                    .step_by(2)
-                    .map(str::to_string)
-                    .collect()
-            };
-            // What the line's one `stat` prints, a line break on each side, as the `case`s see it.
-            let args = line
-                .split("s=$(stat -c '%n|%s' ")
-                .nth(1)
-                .unwrap_or("")
-                .split(" 2>/dev/null);")
-                .next()
-                .unwrap_or("");
-            let mut seen = String::from("\n");
-            for temp in quoted(args) {
-                if let Ok(m) = fs::metadata(self.at(&temp)) {
-                    seen += &format!("{temp}|{}\n", m.len());
-                }
-            }
-            seen += "\n";
-            let mut out = String::new();
-            for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
-                // The pattern holds the copy and the size it must have; the body names its place.
-                let q = quoted(step);
-                let (temp, size, to) = (q[0].as_str(), q[1].as_str(), q[2].as_str());
-                let i = step
-                    .split("echo HAD:")
-                    .nth(1)
-                    .and_then(|n| n.split_whitespace().next())
-                    .unwrap();
-                if !seen.contains(&format!("\n{temp}|{size}\n")) {
-                    continue;
-                }
-                if self.at(to).symlink_metadata().is_ok() {
-                    out += &format!("HAD:{i}\n");
-                } else {
-                    cut_here();
-                    fs::rename(self.at(temp), self.at(to)).unwrap();
-                    out += &format!("OK:{i}\n");
-                }
-            }
-            for step in line.split("; rm -rf ").skip(1) {
-                cut_here();
-                let _ = fs::remove_dir_all(self.at(&quoted(step)[0]));
-            }
-            out + DONE + "\n"
-        }
-
-        /// Does one step of a clean-up line and returns what it prints.
+        /// Does one step of a publish or clean-up line and returns what it prints.
         fn step(&self, step: &str) -> String {
             let quoted: Vec<&str> = step.split('\'').skip(1).step_by(2).collect();
-            if step.starts_with("rm -rf ") {
+            if step.starts_with("[ \"$(stat -c %s ") {
+                let (temp, to) = (self.at(quoted[0]), self.at(quoted[1]));
+                let size = step.split("= ").nth(1).unwrap().split(' ').next().unwrap();
+                let i = step.rsplit(':').next().unwrap();
+                if fs::metadata(&temp).map(|m| m.len()).ok() != size.parse().ok() {
+                    String::new()
+                } else if to.symlink_metadata().is_ok() {
+                    format!("HAD:{i}\n")
+                } else {
+                    cut_here();
+                    fs::rename(temp, to).unwrap();
+                    format!("OK:{i}\n")
+                }
+            } else if step.starts_with("rm -rf ") {
                 cut_here();
                 let _ = fs::remove_dir_all(self.at(quoted[0]));
                 String::new()
@@ -580,8 +473,6 @@ mod tests {
             let lines = |of: Vec<String>, end: &str| of.concat() + end + "\n";
             Ok(if line == STORAGES {
                 "emulated\n__pb_end=0\n".into()
-            } else if line.starts_with("nl=$(printf ") {
-                self.publish_line(line)
             } else if line.starts_with("find ") {
                 let files = self.files().into_iter().map(|(path, _)| path + "\n");
                 lines(files.collect(), "__pb_end=0")
@@ -765,114 +656,11 @@ mod tests {
         assert!(disk::is_staging(PENDING));
     }
 
-    /// The one shell line `publish` sends for `steps`.
-    fn line_of(steps: &[Step]) -> String {
-        let mut lines = publish_lines(steps, DONE);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        lines.remove(0).1
-    }
-
-    /// A temp path of the shape the restore pushes into: a temp folder beside the files, the
-    /// file's own name inside.
-    fn temp_of(name: &str) -> String {
-        format!("/sdcard/DCIM/.phone-backup-restore-1-2-0.part/{name}")
-    }
-
-    #[test]
-    fn one_stat_a_line_names_every_copy_on_it() {
-        // Long names, like the 150 a real phone's checklist restores, so the steps need many
-        // lines: each still starts one stat of the copies on it, and ends with the done marker.
-        let steps: Vec<Step> = (0..100)
-            .map(|i| {
-                let name = format!("{i:03} {}.txt", "a fairly long name ".repeat(5).trim_end());
-                publish_step(
-                    i,
-                    &temp_of(&name),
-                    &format!("/sdcard/DCIM/{name}"),
-                    100 + i as u64,
-                )
-            })
-            .collect();
-
-        let lines = publish_lines(&steps, DONE);
-
-        assert!(lines.len() > 1, "the test needs several lines");
-        let mut named = HashSet::new();
-        for (range, line) in &lines {
-            assert!(line.len() <= LINE, "{} bytes: {line}", line.len());
-            assert!(line.ends_with(&format!("; echo {DONE}")), "{line}");
-            assert_eq!(line.matches("stat -c ").count(), 1, "{line}");
-            assert_eq!(line.matches("case \"$nl$s$nl\" in ").count(), range.len());
-            let temps: Vec<String> = range
-                .clone()
-                .map(|i| {
-                    let name = format!("{i:03} {}.txt", "a fairly long name ".repeat(5).trim_end());
-                    sh_quote(&temp_of(&name))
-                })
-                .collect();
-            let (_, after) = line.split_once("s=$(stat -c '%n|%s' ").unwrap();
-            let (args, _) = after.split_once(" 2>/dev/null); ").unwrap();
-            assert_eq!(args, temps.join(" "), "{line}");
-            named.extend(range.clone());
-        }
-        assert_eq!(named, (0..steps.len()).collect());
-    }
-
-    #[test]
-    fn a_line_of_only_a_removal_asks_for_no_size() {
-        let line = line_of(&[Step::from("rm -rf '/sdcard/DCIM/x.part'".to_string())]);
-
-        assert_eq!(line, "rm -rf '/sdcard/DCIM/x.part'; echo phone-backup-done");
-        let lines = publish_lines(
-            &[
-                publish_step(0, &temp_of("a.jpg"), "/sdcard/DCIM/a.jpg", 8),
-                Step::from("rm -rf '/sdcard/DCIM/x.part'".to_string()),
-            ],
-            DONE,
-        );
-        // Both fit on one line: the removal is not a copy, so the one stat names only a.jpg.
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let (_, after) = lines[0].1.split_once("s=$(stat -c '%n|%s' ").unwrap();
-        let (args, _) = after.split_once(" 2>/dev/null); ").unwrap();
-        assert_eq!(args, sh_quote(&temp_of("a.jpg")));
-        assert!(
-            lines[0]
-                .1
-                .ends_with(&format!("rm -rf '/sdcard/DCIM/x.part'; echo {DONE}"))
-        );
-    }
-
-    #[test]
-    fn a_copy_name_with_shell_characters_is_matched_exactly() {
-        let name = "a'b c*d?e[f]|g$h\"i; j";
-        let temp = temp_of(name);
-        let step = publish_step(7, &temp, &format!("/sdcard/DCIM/{name}"), 42);
-
-        let line = line_of(&[step]);
-
-        // The copy and its size are single-quoted in the pattern and the case's `|` is quoted
-        // too, so no glob, quote or `|` in a name is the shell's own.
-        let pattern = format!("*\"$nl\"{}\"|\"'42'\"$nl\"*", sh_quote(&temp));
-        assert!(
-            line.contains(&format!("case \"$nl$s$nl\" in {pattern}) ")),
-            "{line}"
-        );
-        assert!(
-            line.contains(&format!(
-                "mv {} {}",
-                sh_quote(&temp),
-                sh_quote(&format!("/sdcard/DCIM/{name}"))
-            )),
-            "{line}"
-        );
-        assert!(line.ends_with(&format!("; echo {DONE}")), "{line}");
-    }
-
     #[cfg(unix)]
-    fn run(line: &str, dir: &Path) -> String {
+    fn run(step: &str, dir: &Path) -> String {
         let out = std::process::Command::new("sh")
             .arg("-c")
-            .arg(line)
+            .arg(step)
             .current_dir(dir)
             .output()
             .unwrap();
@@ -894,9 +682,9 @@ mod tests {
             8,
         );
 
-        let said = run(&line_of(&[step]), dir.path());
+        let said = run(&step, dir.path());
 
-        assert_eq!(said, "HAD:0\nphone-backup-done\n");
+        assert_eq!(said, "HAD:0\n");
         assert_eq!(
             fs::read_to_string(at("a.jpg")).unwrap(),
             "made by another app"
@@ -914,16 +702,11 @@ mod tests {
         let temp = format!("{}/t/a.jpg", dir.path().display());
 
         let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
+            &publish_step(0, &temp, &at("a.jpg").display().to_string(), 8),
             dir.path(),
         );
 
-        assert_eq!(said, "HAD:0\nphone-backup-done\n");
+        assert_eq!(said, "HAD:0\n");
         assert!(fs::symlink_metadata(at("a.jpg")).unwrap().is_symlink());
         assert!(at("t/a.jpg").exists());
     }
@@ -938,16 +721,11 @@ mod tests {
         let temp = format!("{}/t/a.jpg", dir.path().display());
 
         let said = run(
-            &line_of(&[publish_step(
-                3,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
+            &publish_step(3, &temp, &at("a.jpg").display().to_string(), 8),
             dir.path(),
         );
 
-        assert_eq!(said, "OK:3\nphone-backup-done\n");
+        assert_eq!(said, "OK:3\n");
         assert_eq!(fs::read_to_string(at("a.jpg")).unwrap(), "restored");
         assert!(!at("t/a.jpg").exists());
     }
@@ -962,85 +740,12 @@ mod tests {
         let temp = format!("{}/t/a.jpg", dir.path().display());
 
         let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
+            &publish_step(0, &temp, &at("a.jpg").display().to_string(), 8),
             dir.path(),
         );
 
-        assert_eq!(said, "phone-backup-done\n");
+        assert_eq!(said, "");
         assert!(!at("a.jpg").exists());
-        assert!(at("t/a.jpg").exists());
-    }
-
-    /// One line checks every copy against its own size and its own place: a wrong size and a
-    /// missing copy do nothing, a whole copy moves where the place is free, and a file already
-    /// at a place is left as it is.
-    #[cfg(unix)]
-    #[test]
-    fn one_line_moves_whole_copies_only_and_replaces_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        fs::create_dir(at("t")).unwrap();
-        fs::write(at("t/whole"), "restored").unwrap();
-        fs::write(at("t/short"), "rest").unwrap();
-        fs::write(at("t/taken"), "restored").unwrap();
-        fs::write(at("t/later"), "restored").unwrap();
-        fs::write(at("taken"), "made by another app").unwrap();
-        let temp = |name: &str| format!("{}/t/{name}", dir.path().display());
-        let to = |name: &str| at(name).display().to_string();
-
-        let said = run(
-            &line_of(&[
-                publish_step(0, &temp("whole"), &to("whole"), 8),
-                publish_step(1, &temp("short"), &to("short"), 8),
-                publish_step(2, &temp("taken"), &to("taken"), 8),
-                publish_step(3, &temp("missing"), &to("missing"), 8),
-                publish_step(4, &temp("later"), &to("later"), 8),
-            ]),
-            dir.path(),
-        );
-
-        assert_eq!(said, "OK:0\nHAD:2\nOK:4\nphone-backup-done\n");
-        assert_eq!(fs::read_to_string(at("whole")).unwrap(), "restored");
-        assert!(!at("short").exists());
-        assert!(at("t/short").exists());
-        assert_eq!(
-            fs::read_to_string(at("taken")).unwrap(),
-            "made by another app"
-        );
-        assert!(at("t/taken").exists());
-        assert!(!at("missing").exists());
-        assert_eq!(fs::read_to_string(at("later")).unwrap(), "restored");
-    }
-
-    /// A copy name holding a glob character matches only itself: a copy the line did not name
-    /// has the same bytes, and must not be taken for it.
-    #[cfg(unix)]
-    #[test]
-    fn a_glob_character_in_a_copy_name_matches_only_that_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        fs::create_dir(at("t")).unwrap();
-        fs::write(at("t/xZy.jpg"), "restored").unwrap();
-        let temp = |name: &str| format!("{}/t/{name}", dir.path().display());
-
-        let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp("x*y.jpg"),
-                &at("xZy.jpg").display().to_string(),
-                8,
-            )]),
-            dir.path(),
-        );
-
-        assert_eq!(said, "phone-backup-done\n");
-        assert!(at("t/xZy.jpg").exists());
-        assert!(!at("xZy.jpg").exists());
     }
 
     #[test]

@@ -177,7 +177,7 @@ pub fn delete_copies(
     if crate::password::locked(folder) {
         return Err(job::JobError::Locked);
     }
-    Ok(delete_copies_with(folder, paths, &|_, _| {}, &|_| {})?)
+    Ok(delete_copies_with(folder, paths, &|_, _| {})?)
 }
 
 /// What deleting one copy did.
@@ -195,19 +195,18 @@ enum Deleted {
 }
 
 /// `delete_copies`, calling `between(copy, keep)` once a copy is moved aside, before it is
-/// compared, and `just_before(keep)` once it matched, right before it is deleted.
+/// compared.
 fn delete_copies_with(
     folder: &Path,
     paths: &[(PathBuf, u64, PathBuf)],
     between: &dyn Fn(&Path, &Path),
-    just_before: &dyn Fn(&Path),
 ) -> Result<String, String> {
     let inside = fs::canonicalize(folder).ok();
     let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
     let mut same = 0;
     let mut aside = Vec::new();
     for (path, n, keep) in paths {
-        match delete_one(inside.as_deref(), path, keep, between, just_before) {
+        match delete_one(inside.as_deref(), path, keep, between) {
             Deleted::Gone => {
                 gone += 1;
                 bytes = u64::saturating_add(bytes, *n);
@@ -282,7 +281,6 @@ fn delete_one(
     path: &Path,
     keep: &Path,
     between: &dyn Fn(&Path, &Path),
-    just_before: &dyn Fn(&Path),
 ) -> Deleted {
     let (Some(folder), Ok(real), Ok(twin)) =
         (folder, fs::canonicalize(path), fs::canonicalize(keep))
@@ -301,12 +299,6 @@ fn delete_one(
     let Ok(_held) = disk::hold(keep) else {
         return Deleted::Failed;
     };
-    // Linux cannot keep another program from changing the held copy: what it was is noted, to
-    // look at again right before the other copy is deleted.
-    #[cfg(target_os = "linux")]
-    let Some(seen) = super::Seen::of(&_held) else {
-        return Deleted::Failed;
-    };
     let Ok(at) = disk::reserve(path) else {
         return Deleted::Failed;
     };
@@ -319,15 +311,6 @@ fn delete_one(
     // The copy set aside is the same file as `path`, under a reserved name.
     let aside = StoredFile::at(path).moved_to(at.clone());
     if store::same_contents(&aside, &StoredFile::at(keep)) {
-        just_before(keep);
-        // The copy that stays is still the very file compared, of the same size and time.
-        #[cfg(target_os = "linux")]
-        if !seen.still_at(keep) {
-            return match put_back(&at, path) {
-                Ok(()) => Deleted::Differs,
-                Err(_) => Deleted::SetAside(keep_visible(&at, path).unwrap_or(at)),
-            };
-        }
         if fs::remove_file(&at).is_ok() {
             return Deleted::Gone;
         }
@@ -355,22 +338,7 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
             1 => "kept by duplicate finder".to_string(),
             n => format!("kept by duplicate finder {n}"),
         };
-        let named = |stem: &str, ext: &str| {
-            StoredFile::at(path).named(&plain.with_file_name(format!("{stem} ({tag}){ext}")))
-        };
-        let mut to = named(stem, &ext);
-        // Cut at the end of the name, before the tag, so it fits the drive.
-        let over = to
-            .file_name()
-            .map_or(0, |n| n.len())
-            .saturating_sub(KEPT_NAME_MOST);
-        if over > 0 {
-            to = match stem.len() > over {
-                true => named(cut_end(stem, over), &ext),
-                // An extension too long to keep is cut as part of the name.
-                false => named(cut_end(&name, over), ""),
-            };
-        }
+        let to = StoredFile::at(path).named(&plain.with_file_name(format!("{stem} ({tag}){ext}")));
         // A sealed copy is bound to its place, so under a new name it is sealed again.
         let aside = StoredFile::at(path).moved_to(at.to_path_buf());
         match aside.move_to(&to, put_back) {
@@ -380,25 +348,6 @@ fn keep_visible(at: &Path, path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::ErrorKind::AlreadyExists.into())
-}
-
-/// The most bytes a kept copy's name may have. Drives Linux keeps its files on take names of
-/// at most 255 bytes, and a letter of Hindi or Chinese is three: a long name with the tag added
-/// would not fit, and the copy would be left under its staging name, which a later backup
-/// sweeps away. Windows names are left as they are.
-const KEPT_NAME_MOST: usize = if cfg!(target_os = "linux") {
-    255
-} else {
-    usize::MAX
-};
-
-/// `name` without at least its last `bytes` bytes, cut between two letters.
-fn cut_end(name: &str, bytes: usize) -> &str {
-    let mut end = name.len().saturating_sub(bytes);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    &name[..end]
 }
 
 /// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
@@ -649,44 +598,12 @@ mod tests {
         let b = put(dir.path(), "files/b.jpg", "same");
         let new_photo = |copy: &Path, _: &Path| fs::write(copy, "a new photo").unwrap();
 
-        let msg = delete_copies_with(
-            dir.path(),
-            &[(b.clone(), 4, a.clone())],
-            &new_photo,
-            &|_| {},
-        )
-        .unwrap();
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &new_photo).unwrap();
 
         assert!(msg.starts_with("Deleted 1 copy from the backup"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
         assert_eq!(fs::read_to_string(&a).unwrap(), "same");
         assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 2);
-    }
-
-    /// Windows keeps the copy that stays from changing while the other is deleted; Linux looks
-    /// at it again first.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_copy_stays_when_the_copy_that_stays_changes_right_before_the_delete() {
-        let replaced = |keep: &Path| {
-            let new = keep.with_extension("new");
-            fs::write(&new, "else").unwrap();
-            fs::rename(new, keep).unwrap();
-        };
-        let edited = |keep: &Path| fs::write(keep, "edited").unwrap();
-        let removed = |keep: &Path| fs::remove_file(keep).unwrap();
-        for change in [&replaced as &dyn Fn(&Path), &edited, &removed] {
-            let dir = tempfile::tempdir().unwrap();
-            let a = put(dir.path(), "files/a.jpg", "same");
-            let b = put(dir.path(), "files/b.jpg", "same");
-
-            let msg =
-                delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &|_, _| {}, change)
-                    .unwrap();
-
-            assert!(msg.contains("1 copy kept"), "{msg}");
-            assert_eq!(fs::read_to_string(&b).unwrap(), "same");
-        }
     }
 
     #[test]
@@ -698,13 +615,7 @@ mod tests {
             let _ = fs::remove_file(keep);
         };
 
-        delete_copies_with(
-            dir.path(),
-            &[(b.clone(), 4, a.clone())],
-            &remove_kept,
-            &|_| {},
-        )
-        .unwrap();
+        delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &remove_kept).unwrap();
 
         let left: Vec<String> = [&a, &b]
             .iter()
@@ -728,8 +639,7 @@ mod tests {
             fs::write(copy, "a new photo").unwrap();
         };
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
-            .unwrap();
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed).unwrap();
 
         assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
@@ -740,44 +650,6 @@ mod tests {
         assert!(msg.contains("b (kept by duplicate finder).jpg"), "{msg}");
         let sums = fs::read_to_string(dir.path().join(backup::CHECKSUMS)).unwrap();
         assert!(sums.contains("b (kept by duplicate finder).jpg"), "{sums}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_changed_copy_with_a_long_name_is_kept_under_a_shorter_name_a_backup_leaves_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        // 238 bytes, as Linux counts them: the most a backup gives a name, near enough.
-        let long = format!("files/{}.jpg", "名".repeat(78));
-        let a = put(dir.path(), "files/a.jpg", "same");
-        let b = put(dir.path(), &long, "same");
-        let changed = |copy: &Path, _: &Path| {
-            let aside = fs::read_dir(copy.parent().unwrap())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| disk::is_staging(&p.file_name().unwrap().to_string_lossy()))
-                .unwrap();
-            fs::write(aside, "edit").unwrap();
-            fs::write(copy, "a new photo").unwrap();
-        };
-
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
-            .unwrap();
-
-        assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
-        let names: Vec<String> = fs::read_dir(dir.path().join("files"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        let kept = names
-            .iter()
-            .find(|n| n.ends_with(" (kept by duplicate finder).jpg"))
-            .unwrap_or_else(|| panic!("{names:?}"));
-        assert!(kept.starts_with("名名名") && kept.len() <= 255, "{kept}");
-        // A later backup sweeps away whatever is left under a staging name.
-        assert!(!names.iter().any(|n| disk::is_staging(n)), "{names:?}");
-        let kept = dir.path().join("files").join(kept);
-        assert_eq!(fs::read_to_string(&kept).unwrap(), "edit");
-        assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
     }
 
     #[test]

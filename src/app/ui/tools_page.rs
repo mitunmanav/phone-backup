@@ -44,10 +44,7 @@ const TOOLS: [Tool; 7] = [
         id: "heic",
         short: "HEIC to JPG",
         name: "HEIC photos to JPG",
-        note: phone_backup::by_system!(
-            "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
-            "Makes a JPG copy of each photo, with its date and location, for apps that cannot open HEIC."
-        ),
+        note: "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
         glyph: "\u{E8B9}",
         safe: "Your HEIC photos stay as they are.",
         input: ("\u{E8B9}", "HEIC photos"),
@@ -87,18 +84,11 @@ const TOOLS: [Tool; 7] = [
         id: "scrcpy",
         short: "See screen",
         name: "See the phone's screen",
-        note: concat!(
-            "Shows and controls the phone from ",
-            phone_backup::this_pc!(),
-            ", using scrcpy, a free app by Genymobile."
-        ),
+        note: "Shows and controls the phone from this PC, using scrcpy, a free app by Genymobile.",
         glyph: "\u{E7F4}",
         safe: "",
         input: (ICON_PHONE, "The phone's screen"),
-        output: (
-            "\u{E7F4}",
-            concat!("A window on ", phone_backup::this_pc!()),
-        ),
+        output: ("\u{E7F4}", "A window on this PC"),
     },
 ];
 
@@ -134,7 +124,6 @@ impl App {
             return;
         }
         self.tool_cancel = job::Cancel::new();
-        self.end_sizes_reading();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
         self.lookout.set_busy(which == "phone");
@@ -394,8 +383,13 @@ impl App {
                 quiet(ui, t, "Find another…", !running)
                     .on_disabled_hover_text("Wait for the job to finish.")
             };
-            if find.clicked() {
-                self.find_another();
+            if find.clicked()
+                && let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(&self.dest)
+                    .pick_folder()
+            {
+                self.choose(Some(dir.clone()));
+                self.scan(&dir);
             }
             if self.backups.is_empty() {
                 wrapped(
@@ -447,10 +441,7 @@ impl App {
                 "scrcpy" if self.scrcpy.is_none() => hint(
                     ui,
                     "scrcpy is not on this computer",
-                    phone_backup::by_system!(
-                        "Unzip it next to this app to use it from here.",
-                        "Install the scrcpy package from your system's software store to use it from here."
-                    ),
+                    "Unzip it next to this app to use it from here.",
                 ),
                 "scrcpy" if serial.is_none() => {
                     hint(ui, "Connect the phone with USB debugging on", "")
@@ -517,15 +508,12 @@ impl App {
                         let must = password::has_password(&f);
                         self.show_ask(Ask::Archive(f, pw, again, None, must));
                     }
-                    if quiet(ui, t, "Open a .zip…", !running).clicked() {
-                        self.choose_path(
-                            || {
-                                rfd::FileDialog::new()
-                                    .add_filter("Zip archive", &["zip"])
-                                    .pick_file()
-                            },
-                            |app, zip| app.open_zip_picked(zip),
-                        );
+                    if quiet(ui, t, "Open a .zip…", !running).clicked()
+                        && let Some(zip) = rfd::FileDialog::new()
+                            .add_filter("Zip archive", &["zip"])
+                            .pick_file()
+                    {
+                        self.open_zip_picked(zip);
                     }
                 }
                 "heic" => {
@@ -534,7 +522,7 @@ impl App {
                         && let Some(jpg) = folder.as_deref().and_then(|f| self.jpg_folder(f))
                         && primary(ui, t, "Open jpg folder", true)
                     {
-                        let _ = phone::start_alone(phone::explorer().arg(jpg));
+                        let _ = phone::explorer().arg(jpg).spawn();
                     }
                     let start = if done {
                         quiet(ui, t, "Convert to JPG", can).clicked()
@@ -563,7 +551,7 @@ impl App {
                             self.unmerge(f.clone());
                         }
                         if quiet(ui, t, "Open folder", true).clicked() {
-                            let _ = phone::start_alone(phone::explorer().arg(&data));
+                            let _ = phone::explorer().arg(&data).spawn();
                         }
                     } else if primary(ui, t, "Merge duplicates", can)
                         && let Some(f) = folder.clone()
@@ -614,7 +602,8 @@ impl App {
                                 &mut c,
                                 0x0800_0000,
                             );
-                            self.tool_msg = phone::start_alone(&mut c)
+                            self.tool_msg = c
+                                .spawn()
                                 .err()
                                 .map(|e| ("scrcpy", Err(format!("scrcpy did not start: {e}"))));
                         }
@@ -797,24 +786,13 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Phone backup".into());
-        self.choose_path(
-            move || {
-                rfd::FileDialog::new()
-                    .set_file_name(format!("{name}.zip"))
-                    .add_filter("Zip archive", &["zip"])
-                    .save_file()
-            },
-            move |app, to| app.save_zip_to(folder, password, to),
-        );
-    }
-
-    /// Saves backup `folder` as the zip `to`, encrypted when `password` is given.
-    fn save_zip_to(
-        &mut self,
-        folder: PathBuf,
-        password: Option<zeroize::Zeroizing<String>>,
-        to: PathBuf,
-    ) {
+        let Some(to) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.zip"))
+            .add_filter("Zip archive", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
         if inside(&folder, &to) {
             self.tool_msg = Some((
                 "zip",
@@ -1098,27 +1076,7 @@ fn inside(folder: &Path, path: &Path) -> bool {
             })
             .collect()
     };
-    parts(path).starts_with(&parts(folder)) || same_folder_above(folder, path)
-}
-
-/// Linux: whether `folder` is one of the folders above `path`, compared as the drive keeps
-/// them (device and file number), not by their names: on a FAT or exFAT drive two spellings in
-/// other capitals are one folder, and a link leads into a folder under another name.
-#[cfg(target_os = "linux")]
-fn same_folder_above(folder: &Path, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(target) = fs::metadata(folder) else {
-        return false;
-    };
-    path.ancestors()
-        .skip(1)
-        .filter_map(|above| fs::metadata(above).ok())
-        .any(|above| above.dev() == target.dev() && above.ino() == target.ino())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn same_folder_above(_: &Path, _: &Path) -> bool {
-    false
+    parts(path).starts_with(&parts(folder))
 }
 
 #[cfg(test)]
@@ -1137,26 +1095,6 @@ mod tests {
         );
         assert!(!inside(&folder, &p(&["Backups", "Pixel_10.zip"])));
         assert!(!inside(&folder, &p(&["Backups", "all.zip"])));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_zip_saved_into_the_backup_through_a_link_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("Backups/Pixel_1");
-        fs::create_dir_all(folder.join("files")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("Backups"), dir.path().join("Shortcut"))
-            .unwrap();
-
-        assert!(inside(
-            &folder,
-            &dir.path().join("Shortcut/Pixel_1/all.zip")
-        ));
-        assert!(inside(
-            &folder,
-            &dir.path().join("Shortcut/Pixel_1/files/all.zip")
-        ));
-        assert!(!inside(&folder, &dir.path().join("Shortcut/all.zip")));
     }
 
     #[test]

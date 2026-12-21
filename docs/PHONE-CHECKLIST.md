@@ -278,12 +278,11 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     `adb shell 'f=/sdcard/E2E/Docs/a_b.txt; touch -r $f /sdcard/E2E/ref; printf X | dd of=$f bs=1 conv=notrunc; touch -r /sdcard/E2E/ref $f; rm /sdcard/E2E/ref'`
     (it turns `c2` into `X2`). Back up again with Check file
     contents off, then on (Choose files, under Checking). Look for: off copies nothing; on
-    copies that one file, keeps its old copy in history, and copies nothing else. On a phone
-    that cannot make checksums (Android 6), on copies nothing and the result says file contents
-    were not checked, so files were compared by size and date only. Then turn it off again and
-    close and reopen the app: the setting stays off.
-    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`, and the
-    emulator run tests it too.
+    copies that one file, keeps its old copy in history, and copies nothing else. Then turn it
+    off again and close and reopen the app: the setting stays off.
+    `check_file_contents_finds_a_file_changed_in_place` tries this with `cargo phone`; the
+    emulator run leaves it out, as there the plain backup also copied files that did not change,
+    for a reason not yet found.
 68. [manual] Do step 67 again in File transfer mode (USB debugging off). Look for: with Check file
     contents on, the backup takes about as long as reading every file, copies only the changed
     file, and the history gets no copies of unchanged files.
@@ -329,7 +328,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     again at the end. Repeat with Stop, and with the cable pulled mid-backup then plugged back
     in: "Stay awake" is off again within a few seconds of plugging in. Repeat a restore and a
     transfer (both phones stay on).
-79. [manual] Folders in File transfer mode: with USB debugging off, open "Choose folders and files…". Look for:
+79. [manual] Folders in File transfer mode: with USB debugging off, open "Choose folders…". Look for:
     the phone's top folders are listed (no sizes) within a second or two, with "Files not in a
     folder" when the phone has any. Untick All folders, keep only DCIM, back up. Look for: only
     DCIM is copied, and the result's limits line names it. With an SD card, its folders are in
@@ -342,7 +341,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     smooth. Click a photo's ⤢ button: it opens large; Esc goes back to the grid, a second Esc closes the
     picker. Pick one folder, Select none, Done. Look for: the count says that folder's files
     are left out.
-82. [manual] Single files to back up: with USB debugging on, open "Choose folders and files…", then "Pick single
+82. [manual] Single files to back up: with USB debugging on, open "Choose folders…", then "Pick single
     files…". Tick two files only, Done, Done, back up. Look for: only those two are copied, and
     the result's limits line says 2 picked files. Open the picker again and Select all, Done:
     the backup is by type and folder again.
@@ -402,7 +401,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     same holds, though each file is read again.
 94. [auto: `a_text_arriving_during_the_backup_is_saved_next_time`] A message during the backup: with USB debugging on and the helper installed, start a
     backup with Contacts, calls and messages ticked, and send the phone a text message while
-    it says "Saving messages (4 of 4)…". Look for: the report has no line
+    it says "Saving contacts, calls, messages and calendar…". Look for: the report has no line
     "… saved with only their basic details" for Messages, and the next backup's data/sms.txt
     holds the new message.
 95. [manual] A folder with a line break: on the phone, make a folder whose name has a line break in it
@@ -531,151 +530,3 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      Helper its messages app. Plug it back in, then back up, or restore only files. Look for: the
      result says Phone Backup Helper is still the messages app and how to choose yours again, and
      says it once.
-## Release 2.1.2
-
-119. [manual] Getting ready on a big backup (plan 18, step 1): on a phone with thousands of photos
-     and a backup folder that already holds them, plug in over USB and wait until the sizes on the
-     Backup page show. Press Back up now with everything picked. Look for: write down the time
-     from pressing Back up now until the first file is copied, and what the status line said
-     meanwhile. Then back up with only Contacts picked and write down the same.
-120. [manual] Personal data in four (plan 18, step 6): on the Backup page untick Call history,
-     Messages and Calendar, keep Contacts, and back up. Look for: only Contacts is saved, the
-     backup's other personal data files keep their last copy, and the bottom bar says "Contacts."
-     before Back up now. Then untick all four and back up only photos. Look for: no helper app is
-     installed on the phone. `only_the_picked_kinds_of_personal_data_are_read_and_saved` and
-     `no_kind_of_personal_data_picked_puts_no_helper_on_the_phone` check this on a simulated
-     phone.
-121. [manual] Status while getting ready (plan 18, steps 4 and 5): back up a phone with
-     thousands of files into a folder that already holds an earlier backup. Look for, in order:
-     "Checking the backup on this computer…" with a count that grows, "Reading the file list on"
-     the phone with a count that grows, "Saving contacts (1 of 4)…" through "(4 of 4)", "Saving
-     picture messages: N of M" when there are picture messages, and "Removing older versions…"
-     at the end when older versions are removed. The screen never stays on "Starting…" for long.
-     `checking_the_backup_on_this_computer_counts_its_files`,
-     `reading_the_phones_file_list_counts_the_files_found` and
-     `saving_personal_data_says_which_kind_of_four_it_saves` check the words on a simulated phone.
-122. [manual] Sizes are read once (plan 18, step 3): plug in a phone with many photos and press
-     Back up now before the tile sizes show. Set `$env:PB_LOG = "1"` and start the app from that
-     window first. Open `%TEMP%\phone-backup-adb.log`. Look for: once the backup starts, no more
-     `find` commands from the size reading run beside the backup's own listing. With only
-     personal data picked, no size reading runs at all.
-123. [manual] Phone may lock (plan 18, step 8): unplug the charger (USB debugging over Wi-Fi, or a
-     cable to a computer port that does not charge) and open the Backup page. Look for: "Your
-     phone may lock during the backup…" above the bottom bar. Plug in a charger and plug the
-     phone in again: the warning goes. Turn USB debugging off (File transfer mode): the warning
-     shows, and a File transfer backup ends with the same warning. Over USB debugging, unplug
-     the charger during a long backup: the warning shows within 3 minutes.
-     `a_phone_may_lock_without_a_charger_or_in_file_transfer_mode` checks the page on fake
-     phones; only a real phone shows what `dumpsys battery` says.
-124. [manual] Stay awake refused (plan 18, step 8): on a phone whose maker blocks changing
-     Developer options from a computer (some Xiaomi and Huawei phones), back up over USB. Look
-     for: the result says the phone did not let Phone Backup keep it awake. On a phone that
-     allows it, nothing is said. `a_keep_awake_setting_the_phone_refused_is_said_not_dropped` checks
-     the words on a simulated phone.
-125. [manual] Helper message (plan 18, step 9): back up contacts on a phone that does not have
-     Phone Backup Helper. Look for: the card says "Installing the helper app", and what the phone
-     shows matches it: on most phones nothing, on some an Install or Install anyway button.
-126. [manual] Choose folders and files (plan 18, steps 10 and 11): open "Choose folders and
-     files…". Look for: the window has the same name, folder sizes are whole sizes, and there is
-     no list of types (types are picked on the tiles). Tick "Check file contents", close: the page
-     says "Checking every file: slower." under the tiles. Untick every folder: the window says
-     files are left out, and with nothing else picked Back up now is off and says why.
-127. [manual] Backup notice (helper version 7 or later): back up contacts and a folder of big videos over
-     USB debugging, with the phone set to lock after 30 seconds. Look for: once personal data
-     starts, the phone shows "Backup in progress" and its screen stays on through the file part;
-     the notice closes by itself when the backup ends, and also after Stop. Press Home while it
-     shows: the phone can be used, and the backup goes on. Pull the cable mid-backup: the notice
-     stays until you leave it, and the next backup closes it.
-     `the_backup_notice_stays_open_through_the_file_part_and_closes_at_the_end` and the other
-     `the_backup_notice_closes_…` tests check the open and close on a simulated phone.
-128. [manual] Keep the helper (helper version 7 or later): in Settings turn on "Keep the helper app on the
-     phone between backups", then back up contacts twice. Look for: the first backup installs
-     Phone Backup Helper and leaves it on the phone (it shows under Apps); the second shows no
-     "Installing the helper app" card and still saves contacts. Then take a permission back,
-     `adb shell pm revoke org.phonebackup.companion android.permission.READ_CONTACTS`, and back
-     up again: the helper is installed again and contacts are saved in full, not with fewer
-     fields. Turn the switch off and back up: the helper is removed at the end.
-     `a_kept_helper_of_this_apps_version_is_not_installed_again` and the other kept-helper tests
-     check the choices on a simulated phone; only a real phone shows that the install grants the
-     permission again.
-129. [auto: `a_publish_line_moves_whole_copies_only_and_replaces_nothing`] Restore a batch of several
-     files while one copy on the phone is short and one target is already taken by another app's
-     file. Look for: the whole copies move into place, the short copy is not put in place and
-     stays in the temp folder, and the other app's file is left as it was. The test sets this
-     up on the phone directly.
-
-## Linux
-
-On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fedora), with the
-app installed from a `.deb` or `.rpm` that holds the phone helper: a release's, or one made here
-with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
-`PB_LOG=1` in the terminal the app is started from writes adb's log to `phone-backup-adb.log` in the temporary folder (`/tmp`, unless `TMPDIR` names another).
-
-130. [manual] Install: with a phone plugged in and USB debugging on, install the `.deb` (or the
-     `.rpm`). Look for: Phone Backup in the app menu with its icon,
-     `/usr/lib/udev/rules.d/70-phone-backup.rules` in place, and the app lists the phone without
-     it being unplugged first.
-131. [manual] adb from Google: on a computer with no adb, start the app, tick Google's terms and
-     press Get adb. Look for: it downloads, the phone list starts working, and adb sits in
-     `~/.local/share/Phone Backup/tools/platform-tools`. `downloads_google_adb_for_linux` checks
-     the download itself.
-132. [manual] First phone: plug in a phone with USB debugging on. Look for: the app asks to allow
-     USB debugging on the phone, then lists the phone; nothing needs a terminal.
-133. [manual] No USB access: remove the udev rule
-     (`sudo rm /usr/lib/udev/rules.d/70-phone-backup.rules`, then
-     `sudo udevadm control --reload-rules`), unplug and plug the phone in again. Look for: the app
-     says the computer does not let you use the phone yet and how to add the rule, not "Connect
-     your phone". Put the rule back by installing the package again
-     (`sudo apt install --reinstall ./phone-backup_<version>_amd64.deb`, or
-     `sudo dnf reinstall ./phone-backup-<version>-1.x86_64.rpm`), then unplug the phone and plug
-     it in again.
-134. [manual] Another adb running: start Android Studio (or run its `adb start-server`) before the
-     app, back up, then close the app. Look for: no "server version doesn't match" in the log, the
-     backup finishes, and Android Studio still sees the phone after the app closed.
-135. [manual] Home folder: a full backup into the home folder, then the same backup again. Look
-     for: the second copies only what changed. `ls -ld` on the backup folder shows `drwx------`.
-136. [manual] FAT32 stick: back up to a FAT32 USB stick from a phone holding a video over 4 GB.
-     Look for: the app says before copying that the stick cannot hold it, and leaves no half file.
-137. [manual] exFAT and NTFS drives: back up to an exFAT drive and to an NTFS drive made on
-     Windows; take the NTFS drive to the Windows app and open, verify and test-restore the backup
-     there. The CI drive jobs run the scenario and library tests on FAT32, exFAT, NTFS (through
-     the kernel's driver and through ntfs-3g) and btrfs (also inside a subvolume).
-138. [manual] A backup from Windows: open a backup the Windows app made, verify it, test-restore it
-     and restore it from Linux. `a_backup_made_on_the_other_system_restores_as_it_was` checks this
-     with a fake phone in CI.
-139. [manual] Long names: phone files with long Hindi and Chinese names, backed up with a backup
-     password on. Look for: every file is copied, sealed and verified.
-140. [manual] File transfer on GNOME: USB debugging off, phone in File transfer mode, Files open on
-     it. Look for: the app asks to press Eject next to the phone; after Eject (cable still in) and
-     Try again the backup works. `both_modes_back_a_phone_up_into_one_folder`,
-     `a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so` and
-     `mtp_backup_keeps_photo_dates` run against the phone with `cargo phone` on Linux too.
-141. [manual] File transfer on KDE: the same with Dolphin open on the phone.
-142. [manual] Staying awake: a laptop on battery with a short sleep time, a long backup. Look for:
-     the laptop stays awake while the backup runs and sleeps on its own time after.
-143. [manual] Delete a backup. Look for: it goes to the Trash (on a USB drive, that drive's own
-     Trash), the file manager can put it back, and the app finds it again after that.
-144. [manual] Restore to the phone: files, contacts, messages and the calendar.
-145. [manual] Auto backup on plug-in, once the 2.2.0 auto backup is in this build: plug the phone
-     in with the app open. Look for: the backup starts by itself.
-146. [manual] Show in folder from the backup result, the Restore page and the file picker. Look for:
-     the file manager opens at the file.
-147. [manual] Recovery key: copy it. Look for: KDE's Klipper and GNOME's clipboard history do not
-     keep it, and a minute later pasting gives nothing. Copy it again, then copy other text
-     within the minute: that text is still there after the minute.
-     `only_the_copied_key_itself_is_taken_off_the_clipboard` checks the comparison.
-148. [manual] Look: dark mode follows the desktop; the window is sharp and sized right at 100%,
-     150% and 200% scaling, on X11 and on Wayland.
-149. [manual] Unplug the phone halfway through a backup, plug it in and back up again. Look for: the
-     next backup finishes and Verify passes.
-150. [manual] Wi-Fi: pair the phone for wireless debugging and back up over Wi-Fi.
-151. [manual] Uninstall the package. Look for: backups stay where they are; the program, the udev
-     rule and the menu entry are gone.
-152. [manual] Back up to a USB stick, pull the stick out 2 seconds after Done, plug it back in and
-     press Verify. Look for: Verify passes. Do the same with Free up space: every phone file it
-     deleted is still in the backup.
-153. [manual] Staying awake on Ubuntu 24.04: a laptop on battery, Settings > Power > Automatic
-     Suspend on battery set to 1 minute, a backup that takes over 5 minutes, hands off the laptop.
-     Look for: the laptop stays awake until the backup ends and suspends about a minute after.
-     `the_desktop_is_asked_when_the_first_job_starts_and_let_go_when_the_last_ends` checks the
-     request with a stand-in desktop.

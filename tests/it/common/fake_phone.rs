@@ -8,8 +8,7 @@ use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
-    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
-    helper_version, pull_listed_by_streams,
+    Device, Helper, Landed, Listed, Notice, Outgoing, Sent, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,8 +51,6 @@ struct State {
     apps: BTreeSet<String>,
     /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
     work_apps: BTreeSet<String>,
-    /// Other Android users beside the main user 0, such as a work profile: id and name.
-    extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
     pulls: usize,
@@ -75,18 +72,8 @@ struct State {
     half_pulls: BTreeSet<String>,
     /// App installer files whose `stat` fails in the app list.
     unstat: BTreeSet<String>,
-    /// Sizes a test claims for files, larger than their bytes: a file of 4 GB or more without
-    /// writing 4 GB. Used by the listings only, never by a pull.
-    claimed: BTreeMap<String, u64>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
-    /// Times the helper app was started.
-    helpers: usize,
-    /// The helper app left on the phone: its versionCode, and whether it still has its
-    /// permissions. None while the phone has none.
-    helper_on_phone: Option<(u32, bool)>,
-    /// Times the helper app was installed.
-    helper_installs: usize,
     /// Reading the senders of picture messages on the phone fails, as when its provider throws.
     mms_senders_fail: bool,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
@@ -128,10 +115,6 @@ struct State {
     airplane_at_push: Vec<bool>,
     /// "Stay awake while charging" (`stay_on_while_plugged_in`); None while it is not set.
     stay_on: Option<u8>,
-    /// The phone does not let "stay awake while charging" be changed.
-    stay_on_refused: bool,
-    /// Whether a charger powers the phone, as `dumpsys battery` says; None: it says nothing.
-    charging: Option<bool>,
     /// Stop is pressed on these buttons once a shell line holding this text has run.
     stop_after_line: Option<(String, Cancel)>,
     /// After this many shell lines, the phone is gone before it runs the next.
@@ -155,13 +138,6 @@ pub struct FakePhone {
     personal: Arc<Mutex<Personal>>,
     /// Whether the helper app installs and answers.
     helper: bool,
-}
-
-impl State {
-    /// The size a listing gives for `p`: a test's claim, else its bytes.
-    fn size(&self, p: &str, bytes: &[u8]) -> u64 {
-        self.claimed.get(p).copied().unwrap_or(bytes.len() as u64)
-    }
 }
 
 impl Default for FakePhone {
@@ -239,16 +215,6 @@ impl FakePhone {
         self.state().stay_on
     }
 
-    /// The phone refuses to change "stay awake while charging", as some phones' makers set it.
-    pub fn refuse_stay_on(&self) {
-        self.state().stay_on_refused = true;
-    }
-
-    /// A charger powers the phone (true) or none does (false), as `dumpsys battery` says.
-    pub fn set_charging(&self, on: bool) {
-        self.state().charging = Some(on);
-    }
-
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -265,11 +231,6 @@ impl FakePhone {
             .map(|(kind, value)| json!({"mimetype": format!("{MIME}{kind}"), "data1": value}))
             .collect();
         self.personal().add_contact(&rows);
-    }
-
-    /// Adds a contact from its Android data rows, with any `data1` to `data15` columns.
-    pub fn add_contact_rows(&self, rows: &[Value]) {
-        self.personal().add_contact(rows);
     }
 
     /// Adds a call with `number` at `date` (Unix milliseconds) that lasted `secs`; `kind` is
@@ -371,35 +332,6 @@ impl FakePhone {
         });
     }
 
-    /// Adds a picture message from `address` dated `date` (seconds) with `text` and each
-    /// picture as `(name, bytes)`.
-    pub fn add_picture_message_pictures(
-        &self,
-        address: &str,
-        date: i64,
-        text: &str,
-        pictures: &[(&str, &[u8])],
-    ) {
-        let part = |ct: &str, cl: &str, text: &str, bytes: &[u8]| Part {
-            ct: ct.into(),
-            cl: cl.into(),
-            text: text.into(),
-            bytes: bytes.to_vec(),
-        };
-        let mut parts: Vec<Part> = pictures
-            .iter()
-            .map(|&(name, bytes)| part("image/jpeg", name, "", bytes))
-            .collect();
-        parts.push(part("text/plain", "text_0.txt", text, b""));
-        self.personal().mms.push(Mms {
-            date: date.to_string(),
-            msg_box: "1".into(),
-            sub: String::new(),
-            addresses: vec![(address.into(), "137".into())],
-            parts,
-        });
-    }
-
     /// Each contact as "name: detail, detail", the details sorted, the contacts sorted.
     pub fn contacts(&self) -> Vec<String> {
         let personal = self.personal();
@@ -495,17 +427,10 @@ impl FakePhone {
         self.put_at(path, bytes, TIME);
     }
 
-    /// Lists `path` with `size` bytes until the file is put again or removed, whatever its
-    /// contents: for a file of 4 GB or more that a test never copies.
-    pub fn claim_size(&self, path: &str, size: u64) {
-        self.state().claimed.insert(path.into(), size);
-    }
-
     /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
     pub fn put_at(&self, path: &str, bytes: impl AsRef<[u8]>, mtime: i64) {
-        let mut s = self.state();
-        s.claimed.remove(path);
-        s.files
+        self.state()
+            .files
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
@@ -567,25 +492,13 @@ impl FakePhone {
         self.personal().role.screens.clone()
     }
 
-    /// What the helper's notice did, in order: "backup" when opened for a backup, "closed".
-    pub fn notices(&self) -> Vec<String> {
-        self.personal().role.notices.clone()
-    }
-
     /// Installs an app in the phone's work profile only.
     pub fn add_work_app(&self, package: &str) {
         self.state().work_apps.insert(package.into());
     }
 
-    /// Gives the phone a work profile as Android user 10, as a managed profile is.
-    pub fn add_work_profile(&self) {
-        self.state().extra_users.push((10, "Work profile".into()));
-    }
-
     pub fn remove(&self, path: &str) {
-        let mut s = self.state();
-        s.files.remove(path);
-        s.claimed.remove(path);
+        self.state().files.remove(path);
     }
 
     /// The contents of the phone file at `path`.
@@ -706,27 +619,6 @@ impl FakePhone {
     /// From now on, `stat` of the app installer at `path` fails in the app list.
     pub fn break_stat(&self, path: &str) {
         self.state().unstat.insert(path.into());
-    }
-
-    /// How many times the helper app was started.
-    pub fn helpers_started(&self) -> usize {
-        self.state().helpers
-    }
-
-    /// Leaves a helper app of `version` on the phone, as an earlier backup kept it, with its
-    /// permissions or, with `granted` false, after Android took them back.
-    pub fn keeps_helper(&self, version: u32, granted: bool) {
-        self.state().helper_on_phone = Some((version, granted));
-    }
-
-    /// The versionCode of the helper app on the phone, if it has one.
-    pub fn helper_on_phone(&self) -> Option<u32> {
-        self.state().helper_on_phone.map(|(v, _)| v)
-    }
-
-    /// How many times the helper app was installed.
-    pub fn helper_installs(&self) -> usize {
-        self.state().helper_installs
     }
 
     /// How many `content` programs were started on the phone to read picture messages.
@@ -948,12 +840,6 @@ impl FakePhone {
                 None => "__pb_tag=0\n".into(),
             });
         }
-        if line == HELPER_DUMPSYS {
-            return Ok(match s.helper_on_phone {
-                Some((version, granted)) => dumpsys_helper(version, granted),
-                None => "Unable to find package: org.phonebackup.companion\n".into(),
-            });
-        }
         if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
             return Ok(match (s.airplane, rest.trim()) {
                 // What an older phone prints for a command its shell does not have.
@@ -970,21 +856,11 @@ impl FakePhone {
                 _ => "Unknown command\n".into(),
             });
         }
-        if line == "dumpsys battery" {
-            return Ok(s.charging.map_or(String::new(), |on| {
-                format!(
-                    "Current Battery Service state:\n  AC powered: false\n  USB powered: {on}\n  Wireless powered: false\n  level: 80\n"
-                )
-            }));
-        }
         if let Some(rest) = line.strip_prefix("settings ")
             && let Some((verb, rest)) = rest.split_once(" global stay_on_while_plugged_in")
         {
             return Ok(match (verb, rest.trim().parse()) {
                 ("get", _) => s.stay_on.map_or("null".into(), |v| v.to_string()) + "\n",
-                ("put", Ok(_)) if s.stay_on_refused => {
-                    "java.lang.SecurityException: Permission denial\n".into()
-                }
                 ("put", Ok(v)) => {
                     s.stay_on = Some(v);
                     String::new()
@@ -1080,19 +956,12 @@ impl Device for FakePhone {
         }
     }
 
-    fn helper(&self, put: Put, _say: &dyn Fn(&str)) -> Result<Helper, String> {
-        self.state().helpers += 1;
+    fn helper(&self, _say: &dyn Fn(&str)) -> Result<Helper, String> {
         if !self.helper || self.state().gone {
             return Err(
                 "The helper app on the phone did not answer. Unlock the phone, then try again."
                     .into(),
             );
-        }
-        // Installed as the job asked; a kept copy that is ready is used as it is.
-        if put != Put::Ready {
-            let mut s = self.state();
-            s.helper_installs += 1;
-            s.helper_on_phone = Some((helper_version(), true));
         }
         let state = Arc::clone(&self.state);
         let inbox = move |name: &str| {
@@ -1102,15 +971,7 @@ impl Device for FakePhone {
         let (token, proof) = ("fake-token", "fake-proof");
         let port = serve(Arc::clone(&self.personal), Box::new(inbox), token, proof);
         let personal = Arc::clone(&self.personal);
-        let phone = Arc::clone(&self.state);
         let shell = move |line: &str| {
-            if line == HELPER_UNINSTALL {
-                phone
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .helper_on_phone = None;
-                return String::new();
-            }
             let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
             p.role.shell(line)
         };
@@ -1412,7 +1273,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .files
             .iter()
             .filter(|(p, _)| p.starts_with(&root))
-            .map(|(p, (b, t))| format!("{} {t} {p}\n", s.size(p, b)))
+            .map(|(p, (b, t))| format!("{} {t} {p}\n", b.len()))
             .collect();
         return names(out + "__pb_end=0\n");
     }
@@ -1441,7 +1302,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             for (p, (b, t)) in s.files.iter().filter(|(p, _)| p.starts_with(&dir)) {
                 out += &match s.unstat.contains(p) {
                     true => format!("__pb_app_failed {pkg}\n"),
-                    false => format!("{} {t} {pkg} {p}\n", s.size(p, b)),
+                    false => format!("{} {t} {pkg} {p}\n", b.len()),
                 };
             }
         }
@@ -1501,13 +1362,6 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         return out + "__pb_end=0\n";
     }
     match (arg(0), arg(1)) {
-        ("pm", "list") if arg(2) == "users" => {
-            let mut out = "Users:\n\tUserInfo{0:Owner:13} running\n".to_string();
-            for (id, name) in &s.extra_users {
-                out += &format!("\tUserInfo{{{id}:{name}:30}} running\n");
-            }
-            out
-        }
         ("pm", "list") => {
             let mut out = "package:android\n".to_string();
             for pkg in &s.apps {
@@ -1536,8 +1390,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .filter_map(|p| {
                 let (bytes, t) = s.files.get(p)?;
                 Some(match arg(2) {
-                    "%s %Y %n" => format!("{} {t} {p}\n", s.size(p, bytes)),
-                    _ => format!("{} {p}\n", s.size(p, bytes)),
+                    "%s %Y %n" => format!("{} {t} {p}\n", bytes.len()),
+                    _ => format!("{} {p}\n", bytes.len()),
                 })
             })
             .collect(),
@@ -1617,50 +1471,30 @@ fn clean_up(s: &mut State, line: &str) -> String {
     out
 }
 
-/// A restore's publish line: one `stat` of the line's copies, then a `case` step per copy
-/// that moves `T` to `F` when the `stat` found `T` with the given size and no file is at `F`,
-/// printing `OK:i`, or `HAD:i` when one is.
+/// A restore's publish line: each step moves `T` to `F` when `T` has the given size and no
+/// file is at `F`, printing `OK:i`, or `HAD:i` when one is.
 fn publish(s: &mut State, line: &str) -> String {
-    // What the line's one `stat` prints for the copies it finds: `path|size`, a line each,
-    // with a line break on each side as the `case`s see it.
-    let mut seen = String::from("\n");
-    if let Some((_, rest)) = line.split_once("s=$(stat -c '%n|%s' ")
-        && let Some((args, _)) = rest.split_once(" 2>/dev/null);")
-    {
-        for temp in words(args) {
-            if let Some((bytes, _)) = s.files.get(&temp) {
-                let size = s.size(&temp, bytes);
-                seen += &format!("{temp}|{size}\n");
-            }
-        }
-    }
-    seen += "\n";
     let mut out = String::new();
-    for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
-        // The pattern holds the copy and its size, quoted; the body names its place and step.
-        let Some((pattern, body)) = step.split_once("\"$nl\"*) ") else {
-            continue;
-        };
-        let Some((pattern, size)) = pattern
-            .strip_prefix("*\"$nl\"")
-            .and_then(|p| p.rsplit_once("\"|\""))
-        else {
-            continue;
-        };
-        let temp = words(pattern).into_iter().next().unwrap_or_default();
-        let size = words(size).into_iter().next().unwrap_or_default();
-        let w = words(body);
+    for step in line.split("[ \"$(stat").skip(1) {
+        let w = words(step);
         let after = |key: &str| {
             let at = w.iter().position(|x| x == key)?;
             w.get(at + 1).cloned()
         };
-        let (Some(to), Some(n)) = (after("-e"), after("echo")) else {
+        let (Some(size), Some(to), Some(n)) = (after("="), after("-e"), after("echo")) else {
             continue;
         };
         let Some(i) = n.strip_prefix("HAD:") else {
             continue;
         };
-        if !seen.contains(&format!("\n{temp}|{size}\n")) {
+        let Some(temp) = after("mv") else {
+            continue;
+        };
+        let whole = s
+            .files
+            .get(&temp)
+            .is_some_and(|(b, _)| b.len().to_string() == size);
+        if !whole {
             continue;
         }
         if exists(s, &to) {
@@ -1745,16 +1579,4 @@ fn words(line: &str) -> Vec<String> {
     }
     out.extend(word);
     out
-}
-
-/// What `dumpsys package` prints about a helper app of `version`, shortened to the parts the
-/// app reads, with its read permissions `granted` or taken back.
-fn dumpsys_helper(version: u32, granted: bool) -> String {
-    let perms: String = ["READ_CONTACTS", "READ_SMS", "READ_CALL_LOG", "READ_CALENDAR"]
-        .iter()
-        .map(|p| format!("        android.permission.{p}: granted={granted}, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]\n"))
-        .collect();
-    format!(
-        "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode={version} minSdk=23 targetSdk=36\n    versionName=0.1\n    requested permissions:\n      android.permission.READ_CONTACTS\n      android.permission.READ_SMS\n    User 0: ceDataInode=0 installed=true hidden=false\n      runtime permissions:\n{perms}"
-    )
 }

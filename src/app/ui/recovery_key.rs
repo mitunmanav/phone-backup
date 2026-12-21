@@ -26,47 +26,29 @@ pub(super) fn recovery_dialog(
                     ui.data_mut(|d| d.remove::<String>(failed));
                 } else {
                     // Never copied the ordinary way: Windows would keep it in its history.
-                    let why = COPY_FAILED.to_string();
+                    let why = "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.".to_string();
                     ui.data_mut(|d| d.insert_temp(failed, why));
                 }
             }
-            if quiet(ui, t, "Save printable page…", true).clicked() {
-                let file_name = format!("Phone Backup recovery key - {name}.html");
-                let page = zeroize::Zeroizing::new(recovery_page(name, key));
-                let ctx = ui.ctx().clone();
-                crate::jobs::ask_path(
-                    ui.ctx(),
-                    move || {
-                        rfd::FileDialog::new()
-                            .set_file_name(file_name)
-                            .add_filter("Web page", &["html"])
-                            .save_file()
-                    },
-                    move |picked| {
-                        let file = match picked {
-                            crate::jobs::Picked::Chosen(file) => file,
-                            crate::jobs::Picked::Nothing => return,
-                            crate::jobs::Picked::NoDialog => {
-                                let why = crate::jobs::NO_FILE_DIALOG.to_string();
-                                ctx.data_mut(|d| d.insert_temp(failed, why));
-                                return;
-                            }
-                        };
-                        match disk::write_private(&file, page.as_bytes()) {
-                            Ok(()) => {
-                                ctx.data_mut(|d| d.remove::<String>(failed));
-                                let _ = phone::start_alone(phone::explorer().arg(&file));
-                            }
-                            Err(e) => {
-                                let why = format!(
-                                    "Could not save {}: {e}. Choose another folder, or use Copy instead.",
-                                    file.display()
-                                );
-                                ctx.data_mut(|d| d.insert_temp(failed, why));
-                            }
-                        }
-                    },
-                );
+            if quiet(ui, t, "Save printable page…", true).clicked()
+                && let Some(file) = rfd::FileDialog::new()
+                    .set_file_name(format!("Phone Backup recovery key - {name}.html"))
+                    .add_filter("Web page", &["html"])
+                    .save_file()
+            {
+                match disk::write_whole(&file, recovery_page(name, key).as_bytes()) {
+                    Ok(()) => {
+                        ui.data_mut(|d| d.remove::<String>(failed));
+                        let _ = phone::explorer().arg(&file).spawn();
+                    }
+                    Err(e) => {
+                        let why = format!(
+                            "Could not save {}: {e}. Choose another folder, or use Copy instead.",
+                            file.display()
+                        );
+                        ui.data_mut(|d| d.insert_temp(failed, why));
+                    }
+                }
             }
         });
         if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
@@ -81,13 +63,6 @@ pub(super) fn recovery_dialog(
     }
     done
 }
-
-/// Why the recovery key could not be copied. On Windows another program holds the clipboard
-/// open; on Linux the clipboard could not be reached, as on a desktop without one for this app.
-const COPY_FAILED: &str = phone_backup::by_system!(
-    "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.",
-    "Could not copy the key: the clipboard could not be reached. Try Copy again, or use Save printable page."
-);
 
 /// A page to print with the backup's name and its recovery key.
 fn recovery_page(name: &str, key: &str) -> String {
@@ -106,13 +81,6 @@ fn recovery_page(name: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_says_the_clipboard_could_not_be_reached_not_that_a_program_holds_it() {
-        assert!(super::COPY_FAILED.contains("could not be reached"));
-        assert!(super::COPY_FAILED.contains("Save printable page"));
-    }
-
     #[test]
     fn recovery_page_holds_the_key_and_escapes_the_name() {
         let page = super::recovery_page("Mum's <phone>", "ABCD-EFGH");

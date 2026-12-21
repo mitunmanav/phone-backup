@@ -9,8 +9,7 @@ use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
 use crate::store::{self, plain_size, read_text};
-use crate::tools::folded;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,7 +73,6 @@ pub(crate) fn mms_attachments(
     dir: &Path,
     rec: &Recorder,
     mms: &str,
-    saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let parts = phone
         .shell(&ended(
@@ -89,7 +87,7 @@ pub(crate) fn mms_attachments(
             None => Ok(bytes),
         }
     };
-    save_attachments(&parts, mms, dir, rec, &read, saving)
+    save_attachments(&parts, mms, dir, rec, &read)
 }
 
 /// The list in `data/mms` of the attachments saved there: one line per part, `<part id>`,
@@ -237,7 +235,6 @@ fn save_attachments(
     dir: &Path,
     rec: &Recorder,
     read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
-    saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let mut out = Attachments {
         all_saved: true,
@@ -277,12 +274,6 @@ fn save_attachments(
             by_id.entry(id).or_default().push(entry.path());
         }
     }
-    // Each picture is counted as it is reached, whether it is read or already saved.
-    let total = parts
-        .lines()
-        .filter(|row| matches!(mms_part(row), PartRow::File(..)))
-        .count();
-    let mut reached = 0usize;
     for row in parts.lines() {
         let (id, mid, name) = match mms_part(row) {
             PartRow::File(id, mid, name) => (id, mid, name),
@@ -292,8 +283,6 @@ fn save_attachments(
                 continue;
             }
         };
-        saving(reached, total);
-        reached = reached.saturating_add(1);
         let Some(part) = BackupRel::new(&file_name(&format!("{id}_{name}"))) else {
             out.all_saved = false;
             continue;
@@ -357,9 +346,6 @@ fn save_attachments(
             },
         );
     }
-    if out.stop.is_none() && total > 0 {
-        saving(total, total);
-    }
     // Also after a Stop: the list must name the files saved so far.
     if list != before {
         match keep_data(rec, &list_path, &parts_text(&list)) {
@@ -409,210 +395,15 @@ fn mms_part(row: &str) -> PartRow<'_> {
     }
 }
 
-const CONTACT_MIME: &str = "vnd.android.cursor.item/";
-
-/// One saved contact's details, built from its data rows as a vCard 3.0 card.
-#[derive(Default)]
-struct Card {
-    name: String,
-    name_row: String,
-    name_parts: Option<[String; 5]>,
-    lines: Vec<String>,
-    seen: HashSet<String>,
-}
-
-/// One saved contact data row, with its data1 to data15 columns.
-struct ContactRow {
-    id: u64,
-    kind: String,
-    name: String,
-    data: [String; 16],
-}
-
-impl ContactRow {
-    fn data(&self, n: usize) -> &str {
-        self.data.get(n).map_or("", String::as_str)
-    }
-}
-
-fn empty_data() -> [String; 16] {
-    std::array::from_fn(|_| String::new())
-}
-
-fn json_text(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn contact_row(id: &str, kind: &str, name: &str, data: [String; 16]) -> Option<ContactRow> {
-    Some(ContactRow {
-        id: id.parse().ok()?,
-        kind: kind.to_string(),
-        name: name.to_string(),
-        data,
-    })
-}
-
-fn row_from_json(item: &serde_json::Value) -> Option<ContactRow> {
-    let text = |key: &str| item.get(key).map(json_text).unwrap_or_default();
-    let mut data = empty_data();
-    for n in 1..=15 {
-        if let Some(value) = item.get(format!("data{n}"))
-            && let Some(slot) = data.get_mut(n)
-        {
-            *slot = json_text(value);
-        }
-    }
-    contact_row(
-        &text("contact_id"),
-        &text("mimetype"),
-        &text("display_name"),
-        data,
-    )
-}
-
-/// Contact rows from the helper's JSON when saved, else the `content query` text.
-fn contact_rows(json: Option<&str>, text: &str) -> Vec<ContactRow> {
-    let parsed = json.and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
-    if let Some(items) = parsed.as_ref().and_then(serde_json::Value::as_array) {
-        let rows: Vec<ContactRow> = items.iter().filter_map(row_from_json).collect();
-        if !rows.is_empty() {
-            return rows;
-        }
-    }
-    crate::export::rows(text, &["contact_id", "mimetype", "display_name", "data1"])
-        .into_iter()
-        .filter_map(|[id, mime, name, value]| {
-            let mut data = empty_data();
-            if let Some(slot) = data.get_mut(1) {
-                *slot = value;
-            }
-            contact_row(&id, &mime, &name, data)
-        })
-        .collect()
-}
-
-fn add_line(card: &mut Card, line: String) {
-    if card.seen.insert(line.clone()) {
-        card.lines.push(line);
-    }
-}
-
-fn add_value(card: &mut Card, prop: &str, value: &str) {
-    if !value.is_empty() {
-        add_line(card, format!("{prop}:{}", vcard_escape(value)));
-    }
-}
-
-fn add_structured(card: &mut Card, prop: &str, parts: &[&str]) {
-    if parts.iter().all(|p| p.is_empty()) {
-        return;
-    }
-    let parts: Vec<String> = parts.iter().map(|p| vcard_escape(p)).collect();
-    add_line(card, format!("{prop}:{}", parts.join(";")));
-}
-
-/// Turns saved contact rows into a vCard 3.0 file that Google Contacts and phones can import:
-/// every saved contact, with its phone numbers, emails, addresses, company, title, birthday,
-/// notes and other saved details. Uses the helper's JSON when it is there, else the text rows.
-pub(crate) fn vcard(json: Option<&str>, text: &str) -> String {
-    let mut cards: BTreeMap<u64, Card> = BTreeMap::new();
-    for row in contact_rows(json, text) {
-        let card = cards.entry(row.id).or_default();
-        if card.name.is_empty() && !row.name.is_empty() {
-            card.name = row.name.clone();
-        }
-        let kind = row.kind.strip_prefix(CONTACT_MIME).unwrap_or(&row.kind);
-        match kind {
-            "name" => {
-                if card.name_row.is_empty() {
-                    card.name_row = row.data(1).to_string();
-                }
-                let parts = [
-                    row.data(3),
-                    row.data(2),
-                    row.data(5),
-                    row.data(4),
-                    row.data(6),
-                ];
-                if card.name_parts.is_none() && parts.iter().any(|p| !p.is_empty()) {
-                    card.name_parts = Some(parts.map(str::to_string));
-                }
-            }
-            "phone_v2" => add_value(card, "TEL", row.data(1)),
-            "email_v2" => add_value(card, "EMAIL", row.data(1)),
-            "postal-address_v2" => {
-                let parts = [
-                    row.data(5),
-                    row.data(6),
-                    row.data(4),
-                    row.data(7),
-                    row.data(8),
-                    row.data(9),
-                    row.data(10),
-                ];
-                if parts.iter().any(|p| !p.is_empty()) {
-                    add_structured(card, "ADR", &parts);
-                } else if !row.data(1).is_empty() {
-                    add_line(card, format!("ADR:;;{};;;;", vcard_escape(row.data(1))));
-                }
-            }
-            "organization" => {
-                let company = row.data(1);
-                let department = row.data(5);
-                if !company.is_empty() || !department.is_empty() {
-                    let line = if department.is_empty() {
-                        format!("ORG:{}", vcard_escape(company))
-                    } else {
-                        format!("ORG:{};{}", vcard_escape(company), vcard_escape(department))
-                    };
-                    add_line(card, line);
-                }
-                add_value(card, "TITLE", row.data(4));
-            }
-            "note" => add_value(card, "NOTE", row.data(1)),
-            "nickname" => add_value(card, "NICKNAME", row.data(1)),
-            "website" => add_value(card, "URL", row.data(1)),
-            "im" => add_value(card, "IMPP", row.data(1)),
-            "contact_event" => {
-                let prop = match row.data(2).trim() {
-                    "3" => "BDAY",
-                    "1" => "X-ANNIVERSARY",
-                    _ => "X-CONTACT-EVENT",
-                };
-                add_value(card, prop, row.data(1));
-            }
-            "relation" => add_value(card, "X-RELATION", row.data(1)),
-            "sip_address" => add_value(card, "X-SIP", row.data(1)),
-            _ => {}
-        }
-    }
+/// Turns `content query` rows of contact_id, mimetype, display_name, data1 into a vCard 3.0
+/// file that Google Contacts and phones can import. Only names, phone numbers and emails.
+pub(crate) fn vcard(rows: &str) -> String {
     let mut out = String::new();
-    for card in cards.into_values() {
-        let name = if card.name.is_empty() {
-            &card.name_row
-        } else {
-            &card.name
-        };
-        if name.is_empty() && card.lines.is_empty() {
-            continue;
-        }
-        out += "BEGIN:VCARD\r\nVERSION:3.0\r\n";
-        let fn_line = format!("FN:{}", vcard_escape(name));
-        out += &format!("{}\r\n", folded(&fn_line));
-        let n_line = match &card.name_parts {
-            Some(parts) => {
-                let parts: Vec<String> = parts.iter().map(|p| vcard_escape(p)).collect();
-                format!("N:{}", parts.join(";"))
-            }
-            None => format!("N:;{};;;", vcard_escape(name)),
-        };
-        out += &format!("{}\r\n", folded(&n_line));
-        for line in &card.lines {
-            out += &format!("{}\r\n", folded(line));
+    for (name, fields) in crate::export::people(rows) {
+        let name = vcard_escape(&name);
+        out += &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{name}\r\nN:;{name};;;\r\n");
+        for (field, value) in fields {
+            out += &format!("{field}:{}\r\n", vcard_escape(&value));
         }
         out += "END:VCARD\r\n";
     }
@@ -663,56 +454,13 @@ mod tests {
             Row: 3 contact_id=7, mimetype=vnd.android.cursor.item/name, display_name=Ann; Lee, data1=Ann\n\
             Row: 4 contact_id=9, mimetype=vnd.android.cursor.item/phone_v2, display_name=NULL, data1=112\n\
             Row: 5 contact_id=10, mimetype=vnd.android.cursor.item/note, display_name=Bo, data1=line one\n\
-            line two\n\
-            Row: 6 contact_id=11, mimetype=vnd.android.cursor.item/name, display_name=Only Name, data1=Only Name";
+            line two";
         assert_eq!(
-            vcard(None, rows),
+            vcard(rows),
             "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\\; Lee\r\nN:;Ann\\; Lee;;;\r\nTEL:+1 555\r\nEMAIL:ann@x.com\r\nEND:VCARD\r\n\
-             BEGIN:VCARD\r\nVERSION:3.0\r\nFN:\r\nN:;;;;\r\nTEL:112\r\nEND:VCARD\r\n\
-             BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bo\r\nN:;Bo;;;\r\nNOTE:line one\\nline two\r\nEND:VCARD\r\n\
-             BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Only Name\r\nN:;Only Name;;;\r\nEND:VCARD\r\n"
+             BEGIN:VCARD\r\nVERSION:3.0\r\nFN:\r\nN:;;;;\r\nTEL:112\r\nEND:VCARD\r\n"
         );
         assert_eq!(vcard_escape("a\r\nb"), "a\\nb");
-    }
-
-    #[test]
-    fn writes_every_saved_detail_from_the_helper_json() {
-        let json = r#"[
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/name","display_name":"Ann; Lee","data1":"Ann; Lee","data2":"Ann","data3":"Lee"},
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/phone_v2","display_name":"Ann; Lee","data1":"+1 555,0100"},
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/postal-address_v2","display_name":"Ann; Lee","data1":"1 High St\nTown","data4":"1 High St","data5":"PO 7","data7":"Town","data9":"12345","data10":"UK"},
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/organization","display_name":"Ann; Lee","data1":"Acme, Inc.","data4":"Boss","data5":"Labs; R&D"},
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/contact_event","display_name":"Ann; Lee","data1":"1990-05-12","data2":"3"},
-            {"contact_id":"7","mimetype":"vnd.android.cursor.item/note","display_name":"Ann; Lee","data1":"line one\nline two"}
-        ]"#;
-        let got = vcard(Some(json), "");
-        assert_eq!(
-            got,
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\\; Lee\r\nN:Lee;Ann;;;\r\nTEL:+1 555\\,0100\r\n\
-             ADR:PO 7;;1 High St;Town;;12345;UK\r\nORG:Acme\\, Inc.;Labs\\; R&D\r\nTITLE:Boss\r\n\
-             BDAY:1990-05-12\r\nNOTE:line one\\nline two\r\nEND:VCARD\r\n"
-        );
-    }
-
-    #[test]
-    fn an_address_with_only_its_formatted_text_still_goes_in() {
-        let json = r#"[{"contact_id":"7","mimetype":"vnd.android.cursor.item/postal-address_v2","display_name":"Bo","data1":"9 Low Rd\nTown"}]"#;
-        let got = vcard(Some(json), "");
-        assert!(got.contains("ADR:;;9 Low Rd\\nTown;;;;\r\n"), "{got}");
-    }
-
-    #[test]
-    fn long_lines_fold_without_splitting_a_character() {
-        let note = "é".repeat(60);
-        let json = format!(
-            r#"[{{"contact_id":"7","mimetype":"vnd.android.cursor.item/note","display_name":"Bo","data1":"{note}"}}]"#
-        );
-        let got = vcard(Some(&json), "");
-        assert!(
-            got.lines().all(|l| l.len() <= 75),
-            "a line is longer than 75 bytes: {got:?}"
-        );
-        assert!(got.replace("\r\n ", "").contains(&note), "{got:?}");
     }
 
     #[test]
@@ -783,7 +531,7 @@ mod tests {
             _ => Ok(whole(format!("part {id}").as_bytes())),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert!(got.all_saved && got.stop.is_none());
         assert_eq!(got.written, [dir.join("2_b.png"), dir.join(PARTS)]);
@@ -801,7 +549,7 @@ mod tests {
             panic!("part {id} is read with no list to keep it in")
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert!(!got.all_saved);
         assert!(got.written.is_empty(), "{:?}", got.written);
@@ -822,7 +570,7 @@ mod tests {
             _ => Ok(whole(format!("part {id}").as_bytes())),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
         rec.finish();
 
         assert!(got.all_saved);
@@ -841,14 +589,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=3, mid=4, ct=application/octet-stream, cl=x.pbenc\n\n__pb_end=0\n";
 
-        let got = save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"not sealed")),
-            &|_, _| {},
-        );
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"not sealed")));
 
         assert!(got.all_saved);
         assert_eq!(
@@ -864,14 +605,7 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        let got = save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
 
         assert!(got.all_saved);
         assert_eq!(
@@ -923,14 +657,7 @@ mod tests {
         Recorder::named(root.path(), "r1", 1).finish();
         let rec = Recorder::named(root.path(), "r2", 2);
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
+        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
         rec.finish();
         let first = crate::library::as_of(root.path(), "r1").unwrap();
 
@@ -947,14 +674,7 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
+        save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"new photo")));
         rec.finish();
 
         let runs = crate::library::runs(root.path());
@@ -967,7 +687,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         fs::write(dir.join("1_old.jpg"), "old photo").unwrap();
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"new")), &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"new")));
 
         assert!(got.all_saved);
         assert!(!dir.join("1_old.jpg").exists());
@@ -978,7 +698,7 @@ mod tests {
     fn an_empty_attachment_that_read_cleanly_is_saved() {
         let (_root, dir, rec) = backup();
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"")), &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(whole(b"")));
 
         assert!(got.all_saved);
         assert_eq!(got.held[..2], [dir.join("1_a.jpg"), dir.join("2_b.png")]);
@@ -989,14 +709,7 @@ mod tests {
     fn a_read_without_its_end_line_is_not_saved() {
         let (_root, dir, rec) = backup();
 
-        let got = save_attachments(
-            LISTING,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(b"half a pho".to_vec()),
-            &|_, _| {},
-        );
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &|_| Ok(b"half a pho".to_vec()));
 
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
@@ -1008,7 +721,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |_| Ok(b"half a pho\n__pb_read=1\n".to_vec());
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert!(!got.all_saved);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
@@ -1019,7 +732,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let read = |_| Ok(whole(b"Error while accessing provider:mms"));
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert!(!got.all_saved);
         assert!(got.held.is_empty());
@@ -1031,14 +744,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let failed = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=1\n";
 
-        let got = save_attachments(
-            failed,
-            MMS,
-            &dir,
-            &rec,
-            &|_| panic!("nothing to read"),
-            &|_, _| {},
-        );
+        let got = save_attachments(failed, MMS, &dir, &rec, &|_| panic!("nothing to read"));
 
         assert!(!got.all_saved);
     }
@@ -1048,7 +754,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=?, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
 
-        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"b")), &|_, _| {});
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| Ok(whole(b"b")));
 
         assert!(!got.all_saved);
         assert_eq!(got.held[0], dir.join("2_b.png"));
@@ -1059,14 +765,7 @@ mod tests {
         let (_root, dir, rec) = backup();
         let parts = "Row: 0 _id=1, mid=4, ct=application/smil, cl=smil.xml\nRow: 1 _id=2, mid=4, ct=text/plain, cl=text_0.txt\n\n__pb_end=0\n";
 
-        let got = save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| panic!("nothing to read"),
-            &|_, _| {},
-        );
+        let got = save_attachments(parts, MMS, &dir, &rec, &|_| panic!("nothing to read"));
 
         assert!(got.all_saved);
         assert!(got.held.is_empty());
@@ -1080,7 +779,7 @@ mod tests {
             _ => Err(JobError::Stopped),
         };
 
-        let got = save_attachments(LISTING, MMS, &dir, &rec, &read, &|_, _| {});
+        let got = save_attachments(LISTING, MMS, &dir, &rec, &read);
 
         assert_eq!(got.stop, Some(JobError::Stopped));
         assert_eq!(got.written, [dir.join("1_a.jpg"), dir.join(PARTS)]);
@@ -1218,7 +917,7 @@ mod tests {
             let rec = Recorder::start(root.path(), "test").unwrap();
 
             let phone = AdbDevice::new(serial.as_str());
-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
+            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "");
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             // Android 6 does not let the shell add messages, so the seed may have none.

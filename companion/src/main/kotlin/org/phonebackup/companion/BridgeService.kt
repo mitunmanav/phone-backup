@@ -51,16 +51,6 @@ class BridgeService : Service() {
     override fun onBind(intent: Intent?) = null
 
     /**
-     * The PC removes each attachment once its message is added, but a job cut short (an unplug,
-     * a Stop) leaves the rest behind. A helper kept on the phone between jobs would hold copies
-     * of those pictures until the next restore, so they go as soon as the service ends.
-     */
-    override fun onDestroy() {
-        getExternalFilesDir("in")?.let(::emptyInbox)
-        super.onDestroy()
-    }
-
-    /**
      * Android 15 and later give a data-sync service 6 hours a day. When they pass, the service
      * must stop at once, or Android ends the helper with an error. The PC sees its connection
      * close and says so.
@@ -204,7 +194,7 @@ class BridgeService : Service() {
                         (1..15).map { "data$it" },
                     each,
                 )
-                "sms" -> listSms(each)
+                "sms" -> rows(Telephony.Sms.CONTENT_URI, SMS_FIELDS, each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each)
                 "calendar" -> rows(
                     CalendarContract.Events.CONTENT_URI,
@@ -254,11 +244,6 @@ class BridgeService : Service() {
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
     private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
         rowsOf(uri, columns).use { eachRow(it, each) }
-    }
-
-    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
-    private fun listSms(each: (JSONObject) -> Unit) {
-        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, row) }, each)
     }
 
     /**
@@ -481,16 +466,6 @@ internal fun inboxFile(inbox: File, name: String, isLink: (File) -> Boolean = ::
     // A link is refused outright: on some systems the canonical path does not follow it.
     if (isLink(file)) return null
     return file.takeIf { it.canonicalFile.parentFile == inbox.canonicalFile }
-}
-
-/**
- * Removes every file in `inbox`. A link is removed itself, never what it points to, and a folder
- * is left alone: the PC only ever puts plain files there.
- */
-internal fun emptyInbox(inbox: File, isLink: (File) -> Boolean = ::isLink) {
-    for (file in inbox.listFiles() ?: return) {
-        if (isLink(file) || !file.isDirectory) file.delete()
-    }
 }
 
 /**

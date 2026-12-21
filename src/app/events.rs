@@ -82,19 +82,11 @@ impl App {
                 self.fraction = None;
             }
             Msg::Tiles(done, total) => self.tiles = Some((done, total)),
-            Msg::Warning(w) => self.job_warning = Some(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {
                 self.timed = false;
                 self.now = now;
                 self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
-                self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
-            }
-            // Not a copy: no time left shows, as for a check of file contents.
-            Msg::Step { done, total, line } => {
-                self.timed = false;
-                self.now.clear();
-                self.status = line;
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
             }
             Msg::Progress { done, total, now } => {
@@ -162,14 +154,6 @@ impl App {
                 self.finished(r.is_ok());
                 if r.is_ok() {
                     self.tidied();
-                }
-                // A backup whose drive has no Trash: the user is asked before it is deleted for
-                // good, as Windows asks when its Recycle Bin cannot take a folder.
-                if let (Job::Delete, Err(e), Some((from, None))) = (self.job, &r, &self.tidying)
-                    && library::has_no_trash(e)
-                {
-                    let from = from.clone();
-                    self.offer_ask(Ask::DeleteForGood(from));
                 }
                 self.tidy_msg = Some(r);
                 let dir = self.scanned.clone();
@@ -471,20 +455,6 @@ mod tests {
         assert!(!app.again);
         assert!(app.running() && app.job == Job::Backup);
         assert_eq!(app.job_id, 2);
-
-        // The started backup runs on a worker of its own: wait for it to end, or it outlives
-        // this test and leaves a temporary folder behind.
-        let ended = loop {
-            let ev = app
-                .rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the started backup ends");
-            if matches!(&ev, Event::End(2, _)) {
-                break ev;
-            }
-        };
-        app.on_event(ended);
-        assert!(!app.running());
     }
 
     #[test]
@@ -738,7 +708,7 @@ mod tests {
         let mut app = app();
         assert!(app.begin(Job::Backup));
         let id = app.job_id;
-        // Every file copied, then contacts, calls and messages, counted by kind, not by time.
+        // Every file copied, then contacts, calls and messages, which report no share done.
         let all = [1_000, 0, 0, 0, 0, 0];
         app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
         app.on_event(Event::Msg(
@@ -752,11 +722,7 @@ mod tests {
         app.progress_from -= Duration::from_secs(3600);
         app.on_event(Event::Msg(
             id,
-            Msg::Step {
-                done: 0,
-                total: 4,
-                line: "Saving contacts (1 of 4)…".into(),
-            },
+            Msg::Status("Saving contacts, calls, messages and calendar…".into()),
         ));
 
         assert_eq!(app.time_left_now(), None);
@@ -845,27 +811,6 @@ mod tests {
         app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
         assert!(app.only.is_none() && app.free_pick.is_none());
         assert_eq!(app.version_of(&gone), None);
-    }
-
-    #[test]
-    fn a_backup_whose_drive_has_no_trash_is_deleted_for_good_only_when_asked() {
-        let mut app = app();
-        let kept = PathBuf::from("Pixel_1");
-        running(&mut app, Job::Delete, 1);
-        app.tidying = Some((kept.clone(), None));
-        let busy = "Could not move Pixel_1 to the Trash: busy. Nothing was deleted.";
-
-        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Err(busy.into())))));
-        assert!(app.ask.is_none());
-
-        #[cfg(target_os = "linux")]
-        {
-            running(&mut app, Job::Delete, 2);
-            app.tidying = Some((kept.clone(), None));
-            let none = format!("{}, so Pixel_1 could not be moved there.", disk::NO_TRASH);
-            app.on_event(Event::End(2, End::Msg(Msg::Tidied(Err(none)))));
-            assert!(matches!(&app.ask, Some(Ask::DeleteForGood(p)) if *p == kept));
-        }
     }
 
     #[test]

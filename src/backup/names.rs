@@ -1,7 +1,7 @@
 //! Where each phone file goes in the backup. A phone file keeps the same path in the backup on
 //! every run, whatever was picked, so its older copies and its entry in `renamed.txt` stay its own.
 
-use crate::disk::{BackupRel, NameCount, fold_case, is_staging, safe_name_on};
+use crate::disk::{BackupRel, fold_case, is_staging, safe_name};
 use crate::password::crypt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,12 +10,7 @@ use std::path::{Path, PathBuf};
 /// ".pbenc", which marks this app's own sealed copies, and never named like this app's own
 /// unfinished copies, which every walk of a backup skips.
 pub(crate) fn file_name(name: &str) -> String {
-    file_name_on(name, NameCount::HERE)
-}
-
-/// [`file_name`] for a drive that counts a name's length as `count` does.
-fn file_name_on(name: &str, count: NameCount) -> String {
-    let safe = folder_name(name, count);
+    let safe = folder_name(name);
     let sealed = format!(".{}", crypt::EXT);
     if safe.to_ascii_lowercase().ends_with(&sealed) {
         safe + "_"
@@ -26,29 +21,23 @@ fn file_name_on(name: &str, count: NameCount) -> String {
 
 /// A phone folder's name as it is saved on this computer: legal on Windows, and never named
 /// like this app's own staging folders, which every walk of a backup skips.
-fn folder_name(name: &str, count: NameCount) -> String {
-    let safe = safe_name_on(name, count);
+fn folder_name(name: &str) -> String {
+    let safe = safe_name(name);
     if is_staging(&safe) { safe + "_" } else { safe }
 }
 
 /// The path in the backup a phone path would get with no clash: `top` (such as "files"), then
 /// each folder made legal on Windows, then the file's own name (see [`file_name`]).
 pub(crate) fn natural(top: &str, rel: &str) -> String {
-    natural_on(top, rel, NameCount::HERE)
-}
-
-/// [`natural`] in a backup on a drive that counts a name's length as `count` does
-/// ([`crate::disk::name_count`]), so a long name is cut where that drive needs it.
-pub(crate) fn natural_on(top: &str, rel: &str, count: NameCount) -> String {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let last = parts.pop().unwrap_or_default();
     let mut out = top.to_string();
     for part in parts {
         out.push('/');
-        out += &folder_name(part, count);
+        out += &folder_name(part);
     }
     out.push('/');
-    out += &file_name_on(last, count);
+    out += &file_name(last);
     out
 }
 
@@ -426,8 +415,8 @@ mod tests {
             .any(|(at, _)| same_on_windows(&file[..at], path))
     }
 
-    /// The rules every run keeps: each name is one Windows and Linux can create, no two are one
-    /// file to Windows, none is another's folder, and the list gives each file its phone name back.
+    /// The rules every run keeps: each name is one Windows can create, no two are one file to
+    /// Windows, none is another's folder, and the list gives each file its phone name back.
     fn check_names(ran: &Ran) -> Result<(), TestCaseError> {
         let (renamed, _) = names_in(&ran.list);
         let all: Vec<(&String, &String)> = ran.paths.iter().collect();
@@ -435,9 +424,6 @@ mod tests {
             prop_assert!(BackupRel::new(local).is_some(), "{rel:?} went to {local:?}");
             for part in local.split('/') {
                 prop_assert!(part.encode_utf16().count() <= 255, "{part:?} is too long");
-                // Linux drives count bytes.
-                #[cfg(target_os = "linux")]
-                prop_assert!(part.len() <= 255, "{part:?} is too long in bytes");
             }
             prop_assert!(!local.to_lowercase().ends_with(".pbenc"));
             for (other_rel, other) in &all[n + 1..] {

@@ -71,24 +71,6 @@
 
   const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-  // The folder tree's rows arrive when the tree is first seen, not while it waits far below the page.
-  const tree = document.querySelector(".tree");
-  if (tree) {
-    const seen = new IntersectionObserver((entries, watcher) => entries.forEach(e => {
-      if (!e.isIntersecting) return;
-      tree.classList.add("in");
-      watcher.disconnect();
-    }));
-    seen.observe(tree);
-  }
-
-  // A scene that is off screen, or a tab that is hidden, stops moving, so it costs nothing while you read or switch away.
-  const watcher = new IntersectionObserver(entries => entries.forEach(e => e.target.classList.toggle("away", !e.isIntersecting)));
-  for (const scene of document.querySelectorAll(".world, .page-world")) watcher.observe(scene);
-  const hide = () => document.documentElement.classList.toggle("tab-hidden", document.hidden);
-  document.addEventListener("visibilitychange", hide);
-  hide();
-
   // Home: each time the courier reaches the PC he leaves a box on the next empty slot; once the PC is full, it starts again.
   const walker = document.querySelector(".walker");
   if (walker) {
@@ -101,6 +83,8 @@
       n = n >= slots.length ? 3 : n + 1;
       show();
     });
+    // Off screen the scene stops, so it costs nothing while you read further down.
+    new IntersectionObserver(([e]) => walker.parentElement.classList.toggle("away", !e.isIntersecting)).observe(walker.parentElement);
     // Moving for more than five seconds, so it gets a pause button.
     const pause = document.querySelector(".world .pause");
     if (pause) pause.addEventListener("click", () => {
@@ -108,11 +92,11 @@
       pause.setAttribute("aria-pressed", on);
       walker.parentElement.classList.toggle("paused", on);
     });
-    // Click him and he waves, as in the app. The arm blinks for about a second and a half (site.css), then he walks on.
+    // Click him and he waves, as in the app.
     walker.addEventListener("click", () => {
-      if (walker.classList.contains("waving")) return;
+      if (still.matches || walker.classList.contains("waving")) return;
       walker.classList.add("waving");
-      setTimeout(() => walker.classList.remove("waving"), 1700);
+      setTimeout(() => walker.classList.remove("waving"), 1200);
     });
   }
 

@@ -1,4 +1,4 @@
-//! The tunes played when a job ends, and playing them on Windows and Linux.
+//! The tunes played when a job ends, and playing them on Windows.
 
 /// Notes: pitch in Hz, then start and length in seconds.
 pub type Tune = &'static [(f32, f32, f32)];
@@ -46,11 +46,11 @@ pub const SOUNDS: [(&str, Tune); 6] = [
 ];
 
 /// Samples a second.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, test))]
 const RATE: usize = 22050;
 
-/// A 16-bit mono WAV in memory, ready for Windows or Linux's sound player to play.
-#[cfg(any(windows, target_os = "linux", test))]
+/// A 16-bit mono WAV in memory, ready for Windows to play.
+#[cfg(any(windows, test))]
 fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
     let end = notes.iter().map(|n| n.1 + n.2).fold(0.0, f32::max);
     let mut mixed = vec![0.0f32; (end * RATE as f32) as usize + 1];
@@ -86,148 +86,16 @@ fn wav(notes: &[(f32, f32, f32)]) -> Vec<u8> {
 
 /// Builds every tune ahead of time, so the first sound is not late. Call once at start.
 pub fn warm() {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     let _ = player();
 }
 
 /// Plays without the window waiting; a new sound cuts off the last one.
 pub fn play_sound(tune: Tune) {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     let _ = player().send(tune);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(windows))]
     let _ = tune;
-}
-
-/// A sound player Linux desktops come with: the program, the words that have it read a WAV from
-/// its input, and the file its sound server keeps in the user's runtime folder while it runs
-/// (none for ALSA, which needs no server).
-#[cfg(any(target_os = "linux", test))]
-type Player = (&'static str, &'static [&'static str], Option<&'static str>);
-
-/// The players, newest sound system first: PipeWire's, then PulseAudio's (which PipeWire also
-/// answers), then ALSA's.
-#[cfg(any(target_os = "linux", test))]
-const PLAYERS: [Player; 3] = [
-    ("/usr/bin/pw-play", &["-"], Some("pipewire-0")),
-    ("/usr/bin/paplay", &[], Some("pulse/native")),
-    ("/usr/bin/aplay", &["-q"], None),
-];
-
-/// The players to try, in order: each that this computer has (`has`) and whose sound server
-/// runs (`runs`, given the server's file). A player whose server does not run plays nothing,
-/// even though it is there.
-#[cfg(any(target_os = "linux", test))]
-fn players(has: impl Fn(&str) -> bool, runs: impl Fn(&str) -> bool) -> Vec<Player> {
-    PLAYERS
-        .into_iter()
-        .filter(|(program, _, server)| has(program) && server.is_none_or(&runs))
-        .collect()
-}
-
-/// Starts the first of `players` that starts, with `start`; those that do not are dropped, so
-/// the next sound goes straight to one that works.
-#[cfg(any(target_os = "linux", test))]
-fn start_first<T>(
-    players: &mut Vec<Player>,
-    mut start: impl FnMut(&Player) -> Option<T>,
-) -> Option<T> {
-    while let Some(player) = players.first() {
-        if let Some(started) = start(player) {
-            return Some(started);
-        }
-        players.remove(0);
-    }
-    None
-}
-
-/// The player's thread on Linux, started on first use, which holds every tune built. Each sound
-/// is handed to the desktop's own sound player (see [`players`]); a new one stops the last. A
-/// player that fails is dropped and the sound plays again on the next.
-#[cfg(target_os = "linux")]
-fn player() -> &'static std::sync::mpsc::Sender<Tune> {
-    use std::io::Write;
-    use std::process::{Child, Command, Stdio};
-    use std::sync::{OnceLock, mpsc};
-    static PLAYER: OnceLock<mpsc::Sender<Tune>> = OnceLock::new();
-    PLAYER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Tune>();
-        std::thread::spawn(move || {
-            let built: Vec<(Tune, std::sync::Arc<Vec<u8>>)> = SOUNDS
-                .iter()
-                .map(|s| s.1)
-                .chain([PROBLEM])
-                .map(|t| (t, std::sync::Arc::new(wav(t))))
-                .collect();
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_absolute());
-            let mut players = players(
-                |p| std::path::Path::new(p).is_file(),
-                |server| runtime.as_ref().is_some_and(|r| r.join(server).exists()),
-            );
-            let mut playing: Option<Child> = None;
-            // The sound playing now, to play again on the next player if this one fails.
-            let mut current: Option<Tune> = None;
-            loop {
-                // While a sound plays, its player is looked at a few times a second, and waited
-                // for once it ends: a player never waited for stays behind as a dead process.
-                let tune = if let Some(child) = playing.as_mut() {
-                    match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                        Ok(tune) => tune,
-                        Err(mpsc::RecvTimeoutError::Timeout) => match child.try_wait() {
-                            Ok(None) => continue,
-                            Ok(Some(ended)) if ended.success() => {
-                                playing = None;
-                                continue;
-                            }
-                            // It could not play here, as when its sound server went away.
-                            _ => {
-                                playing = None;
-                                players.remove(0);
-                                match current {
-                                    Some(tune) => tune,
-                                    None => continue,
-                                }
-                            }
-                        },
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(tune) => tune,
-                        Err(_) => break,
-                    }
-                };
-                if let Some(mut last) = playing.take() {
-                    let _ = last.kill();
-                    let _ = last.wait();
-                }
-                let Some((_, bytes)) = built.iter().find(|(t, _)| *t == tune) else {
-                    continue;
-                };
-                current = Some(tune);
-                // With no player left the app stays quiet.
-                playing = start_first(&mut players, |(program, words, _)| {
-                    let mut child = Command::new(program)
-                        .args(*words)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .ok()?;
-                    if let Some(mut input) = child.stdin.take() {
-                        let bytes = std::sync::Arc::clone(bytes);
-                        // Fed on a thread of its own: the next sound may stop this one first.
-                        std::thread::spawn(move || {
-                            let _ = input.write_all(&bytes);
-                        });
-                    }
-                    Some(child)
-                });
-            }
-        });
-        tx
-    })
 }
 
 /// The player's thread, started on first use, which holds every tune built and the sound
@@ -379,43 +247,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         out.close();
         assert!(!out.is_open());
-    }
-
-    #[test]
-    fn linux_plays_through_the_sound_server_that_runs() {
-        let all = ["/usr/bin/aplay", "/usr/bin/paplay", "/usr/bin/pw-play"];
-        let order = |has: &[&str], running: &[&str]| -> Vec<&str> {
-            players(|p| has.contains(&p), |s| running.contains(&s))
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect()
-        };
-        // PipeWire also answers PulseAudio's players.
-        assert_eq!(
-            order(&all, &["pipewire-0", "pulse/native"]),
-            ["/usr/bin/pw-play", "/usr/bin/paplay", "/usr/bin/aplay"]
-        );
-        // pw-play installed, but PulseAudio is the server that runs: pw-play would stay silent.
-        assert_eq!(
-            order(&all, &["pulse/native"]),
-            ["/usr/bin/paplay", "/usr/bin/aplay"]
-        );
-        assert_eq!(order(&all, &[]), ["/usr/bin/aplay"]);
-        assert!(order(&[], &["pipewire-0"]).is_empty());
-    }
-
-    #[test]
-    fn a_player_that_does_not_start_is_dropped_for_the_next() {
-        let mut players = PLAYERS.to_vec();
-
-        let started = start_first(&mut players, |(p, ..)| {
-            (*p != "/usr/bin/pw-play").then_some(*p)
-        });
-
-        assert_eq!(started, Some("/usr/bin/paplay"));
-        assert_eq!(players.len(), 2);
-        assert_eq!(start_first(&mut players, |_| None::<()>), None);
-        assert!(players.is_empty());
     }
 
     #[test]

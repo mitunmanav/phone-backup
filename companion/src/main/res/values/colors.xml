@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Behind the mark on Android 8 and later, which crop every app icon to one shape. White, the
-         surface colour of the website and the PC app, so the orange and the dark phone both stand out. -->
-    <color name="icon_background">#FFFFFF</color>
+    <!-- Behind the mark on Android 8 and later, which crop every app icon to one shape. -->
+    <color name="icon_background">#FBF3EC</color>
 </resources>

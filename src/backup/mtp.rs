@@ -9,18 +9,15 @@ use crate::backup::checksums::{
     update_sums_before,
 };
 use crate::backup::data::sums_lost;
-use crate::backup::local::{
-    CHECKING_HERE, Disk, backup_sum, checked_here, kept_bytes, system_time, times_differ,
-    too_big_for_fat32,
-};
-use crate::backup::names::{Names, natural, natural_on, unclashed};
+use crate::backup::local::{Disk, backup_sum, system_time, times_differ};
+use crate::backup::names::{Names, natural, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
-    name_count, safe_name, stale_staging_note,
+    BackupRel, BackupRoot, Staged, fits, fold_case, free_on, lock_backup, safe_name,
+    stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
@@ -31,9 +28,7 @@ use crate::store::{plain_path, plain_size, seal_staged_hashed};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
-use mtp_rs::mtp::{
-    ByteRange, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle, Storage, StorageType,
-};
+use mtp_rs::mtp::{ByteRange, MtpDevice, NewObjectInfo, ObjectHandle, Storage, StorageType};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -91,28 +86,6 @@ pub fn mtp_shows_no_storage(on: bool) {
     NO_STORAGE_SHOWN.with(|s| s.set(on));
 }
 
-thread_local! {
-    /// Set only by a scenario test (see [`mtp_lists_only`]).
-    static ONLY_LISTED: std::cell::RefCell<Option<Vec<MtpDeviceInfo>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Makes backups on this thread see `devices` alone in File transfer mode, never the computer's
-/// own USB devices, which some computers (containers) cannot list at all; None lists the
-/// computer's again. For the scenario tests' pretend phone only: the app never calls it.
-#[doc(hidden)]
-pub fn mtp_lists_only(devices: Option<Vec<MtpDeviceInfo>>) {
-    ONLY_LISTED.with(|l| *l.borrow_mut() = devices);
-}
-
-/// The devices in File transfer mode: the computer's, or those [`mtp_lists_only`] set.
-fn listed() -> Result<Vec<MtpDeviceInfo>, mtp_rs::Error> {
-    match ONLY_LISTED.with(|l| l.borrow().clone()) {
-        Some(devices) => Ok(devices),
-        None => MtpDevice::list_devices(),
-    }
-}
-
 /// The phone's storages, or none while [`mtp_shows_no_storage`] is on.
 async fn storages(device: &MtpDevice) -> Result<Vec<Storage>, mtp_rs::Error> {
     if NO_STORAGE_SHOWN.with(|s| s.get()) {
@@ -137,9 +110,6 @@ struct Walked {
     /// Kept copies whose time could not be set to the phone's.
     undated: usize,
     errors: Vec<String>,
-    /// Picked files left out because the drive is FAT32, which holds no file of 4 GB or more,
-    /// each named.
-    left_out: Vec<String>,
     /// The backup folders of the phone's storages.
     tops: Vec<String>,
     /// The checksums of copies made or checked this run, made as they were downloaded.
@@ -235,7 +205,7 @@ pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summ
 }
 
 async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
-    let devices = listed().map_err(phone)?;
+    let devices = MtpDevice::list_devices().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
     let found = only_phone(&devices, |d| d.vendor_id)?;
@@ -297,7 +267,6 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         tag::mark(&root, &chosen.tag, &info.model).map_err(|e| cannot(PHONE_TAG, e))?;
     }
     // These lists are rewritten by this run; one that cannot be read must not be replaced.
-    report(Msg::Status(CHECKING_HERE.into()));
     let (renamed_before, renamed_bad) =
         load_renamed_counted(&root).map_err(|e| cannot(RENAMED, e))?;
     let (cards_before, cards_bad) =
@@ -313,7 +282,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     // The one walk of the backup also removes the copies other runs left half written.
-    let (mut disk, left) = Disk::read_and_clean(&root, &|n| report(Msg::Status(checked_here(n))));
+    let (mut disk, left) = Disk::read_and_clean(&root);
     let stale = stale_staging_note(&left);
     set_aside_old_partials(&mut disk, &rec);
     let saved = disk.plain_rels(&root);
@@ -349,12 +318,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let _ = journals.save_names(&root, &mut names, &mut cards);
     if let Err(e) = save_renamed(&root, &names.renamed()) {
         problems.push(format!(
-            concat!(
-                "The list of renamed files could not be saved ({}), so a restore would put some files back under ",
-                crate::changed_names!(),
-                "."
-            ),
-            e
+            "The list of renamed files could not be saved ({e}), so a restore would put some files back under their Windows names."
         ));
     }
     if let Err(e) = save_names(&root, CARD_NAMES, &cards.renamed()) {
@@ -387,7 +351,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
-    let everything = pick.limits().is_empty() && w.errors.is_empty() && w.left_out.is_empty();
+    let everything = pick.limits().is_empty() && w.errors.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
         rec.gone(gone_from(&root, sums, &w.tops, &listed));
@@ -396,7 +360,6 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         rec.phone_times();
     }
     problems.extend(rec.finish());
-    problems.append(&mut w.left_out);
     let mut s = Summary {
         name,
         root,
@@ -429,7 +392,7 @@ pub fn mtp_folders() -> Result<Vec<String>, String> {
 }
 
 async fn folders_mtp() -> Result<Vec<String>, String> {
-    let devices = listed().map_err(phone)?;
+    let devices = MtpDevice::list_devices().map_err(phone)?;
     let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)
         .await
@@ -486,7 +449,7 @@ fn top_in_backup(name: &str) -> String {
 /// a folder "a_b", must not take that folder's place, or nothing inside it could be copied.
 fn hold_listed_folders<'a>(
     names: &mut Names,
-    (top, count): (&str, NameCount),
+    top: &str,
     rel: &str,
     folders: impl IntoIterator<Item = &'a str>,
 ) {
@@ -495,7 +458,7 @@ fn hold_listed_folders<'a>(
             "" => format!("{folder}/a"),
             rel => format!("{rel}/{folder}/a"),
         };
-        names.hold_folders(&natural_on(top, &inside, count));
+        names.hold_folders(&natural(top, &inside));
     }
 }
 
@@ -511,34 +474,8 @@ fn set_aside_old_partials(disk: &mut Disk, rec: &Recorder) {
 
 /// The phone side failed, so the advice is about the phone.
 fn phone(e: mtp_rs::Error) -> String {
-    #[cfg(target_os = "linux")]
-    if e.is_exclusive_access() {
-        return HELD.to_string();
-    }
-    #[cfg(target_os = "linux")]
-    if e.is_permission_denied() {
-        return NO_ACCESS.to_string();
-    }
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
 }
-
-/// Linux file managers open a phone in File transfer mode the moment it is plugged in, and hold it
-/// until it is ejected; no other program can reach it meanwhile. The app never closes the other
-/// program itself: the user may be copying files in it.
-#[cfg(target_os = "linux")]
-const HELD: &str = "Another program is using the phone, most likely your file manager. \
-    Close the phone's window there and press Eject next to the phone, keep the cable in, then press \
-    Try again.";
-
-/// Linux lets a program open a phone in File transfer mode only once the system's MTP rules have
-/// marked the phone as one, which happens as it is plugged in. A phone plugged in before the
-/// rules were installed, or a computer without them, refuses the app; a new cable or a retry
-/// would not help.
-#[cfg(target_os = "linux")]
-const NO_ACCESS: &str = "This computer did not let Phone Backup open the phone. Unplug the \
-    phone, plug it in again, then press Try again. If this keeps happening, the computer is missing \
-    the rules that let programs open phones in File transfer mode: install the libmtp-common \
-    package (libmtp on Fedora), then plug the phone in again.";
 
 /// Saves the ID `id` at the top of the phone's own storage (see `tag`). True only when the phone
 /// then gives it back. A file of that name already there, which is not a valid ID, is left as it
@@ -634,7 +571,6 @@ async fn walk(
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
     let tops = walked_tops(pick);
-    let count = name_count(root);
     // Locked since the start: a walk of no storage would find nothing and say every copy keeps
     // the phone's time.
     let storages = some_storage(storages(device).await.map_err(|e| {
@@ -691,7 +627,7 @@ async fn walk(
             objects.sort_by(|a, b| a.filename.cmp(&b.filename));
             hold_listed_folders(
                 if n == main { &mut *names } else { &mut *cards },
-                (&top, count),
+                &top,
                 &rel,
                 objects
                     .iter()
@@ -749,20 +685,11 @@ async fn walk(
                 // Every listed file is named, picked or not, so each keeps its path.
                 let own = format!("{top}/{path}");
                 let local = if n == main {
-                    names.claim(
-                        &format!("/sdcard/{path}"),
-                        &own,
-                        &natural_on(&top, &path, count),
-                    )
+                    names.claim(&format!("/sdcard/{path}"), &own, &natural(&top, &path))
                 } else {
-                    cards.claim(&own, &own, &natural_on(&top, &path, count))
+                    cards.claim(&own, &own, &natural(&top, &path))
                 };
                 if !pick.wants(&path, obj.size) {
-                    continue;
-                }
-                // A FAT32 drive holds no file of 4 GB or more: it is named, not tried.
-                if disk.fat32 && obj.size > FAT32_MOST {
-                    w.left_out.push(too_big_for_fat32(&on_phone));
                     continue;
                 }
                 let Some(local) = BackupRel::new(&local) else {
@@ -823,7 +750,7 @@ async fn walk(
                     continue;
                 }
                 // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = kept_bytes(f.had, disk.fat);
+                let kept_copy = f.had.filter(|_| disk.fat).map(|(len, _)| len);
                 let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
                 if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);
@@ -1994,7 +1921,7 @@ mod tests {
     #[test]
     fn a_file_never_takes_the_name_of_a_folder_beside_it() {
         let mut names = Names::new(Default::default(), []);
-        hold_listed_folders(&mut names, ("files", NameCount::HERE), "Docs", ["a_b"]);
+        hold_listed_folders(&mut names, "files", "Docs", ["a_b"]);
 
         let file = names.claim(
             "/sdcard/Docs/a:b",
@@ -2277,38 +2204,6 @@ mod tests {
         assert!(shared_serial("????????"));
     }
 
-    /// On Linux the file manager may hold the phone; the user is told how to let it go, and the
-    /// app never closes the other program itself.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_phone_held_by_the_file_manager_asks_for_an_eject() {
-        let told = phone(mtp_rs::Error::ExclusiveAccess);
-        assert!(told.contains("file manager"), "{told}");
-        assert!(told.contains("Eject"), "{told}");
-        assert!(told.ends_with("Try again."), "{told}");
-    }
-
-    /// A phone the system's MTP rules have not opened up: a retry with a new cable would not help.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_phone_the_computer_may_not_open_asks_for_a_replug_and_the_mtp_rules() {
-        let told = phone(mtp_rs::Error::PermissionDenied);
-        assert!(
-            told.contains("Unplug the phone, plug it in again"),
-            "{told}"
-        );
-        assert!(told.contains("libmtp-common"), "{told}");
-        assert!(!told.contains("Check the cable"), "{told}");
-        assert!(!told.contains("Eject"), "{told}");
-    }
-
-    #[test]
-    fn other_phone_failures_name_the_cable_and_the_lock() {
-        let told = phone(mtp_rs::Error::Timeout);
-        assert!(told.contains("Check the cable"), "{told}");
-        assert!(!told.contains("Eject"), "{told}");
-    }
-
     #[test]
     fn an_unplugged_phone_ends_the_backup() {
         assert!(lost(&mtp_rs::Error::Disconnected));
@@ -2317,9 +2212,7 @@ mod tests {
         assert!(!lost(&mtp_rs::Error::NotFound));
     }
 
-    /// Against a real phone, plugged in with USB debugging and File transfer both on. On Linux
-    /// the file manager must not hold the phone: press Eject next to it first.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     mod on_phone {
         use super::super::*;
         use crate::phone::shell;

@@ -1,8 +1,7 @@
 //! Keeps the phone list up to date by waiting for news instead of asking every 2 seconds. The
 //! adb server tells of each change to its list of devices (`host:track-devices`, on the
 //! connection `wire` speaks), and Windows tells when a device comes, starts or goes
-//! (`CM_Register_Notification`), as Linux does through nusb; the list is looked at again only
-//! then. While the adb server
+//! (`CM_Register_Notification`); the list is looked at again only then. While the adb server
 //! cannot be followed, the list is asked for every 2 seconds as before, adb.exe taking over
 //! (which starts the server again) the way every other command falls back.
 
@@ -213,27 +212,7 @@ fn on_device_change(tx: Sender<Nudge>) -> bool {
     done == CR_SUCCESS
 }
 
-/// Asks Linux, through nusb, to tell on `tx` each time a USB device comes or goes, for as long
-/// as the app runs. False when it would not: then the list is asked for every [`ASK_EVERY`].
-#[cfg(target_os = "linux")]
-fn on_device_change(tx: Sender<Nudge>) -> bool {
-    use futures_util::StreamExt;
-    let Ok(mut news) = nusb::watch_devices() else {
-        return false;
-    };
-    std::thread::spawn(move || {
-        futures_executor::block_on(async {
-            while news.next().await.is_some() {
-                if tx.send(Nudge::Look).is_err() {
-                    return;
-                }
-            }
-        });
-    });
-    true
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 fn on_device_change(_: Sender<Nudge>) -> bool {
     false
 }

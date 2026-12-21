@@ -22,7 +22,6 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             serial,
             battery,
             level,
-            charging,
             form,
             ..
         } = p
@@ -30,7 +29,6 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             let out = phone_state(serial);
             *battery = low_battery(&out);
             *level = battery_level(&out);
-            *charging = on_charger(&out);
             *form = form_in(&out);
         }
     }
@@ -63,14 +61,10 @@ struct Mtp {
 /// The ADB devices with the phones in File transfer mode added. A device that cannot be used on
 /// ADB (not allowed yet, a TV, a watch) never hides a phone in File transfer mode; only a phone
 /// already listed on ADB by USB with the same serial is left out, as it is the same phone. A
-/// stuck ADB device is said only when nothing else is there: it may be in File transfer mode. One
-/// Linux gives this user no USB access to is also said beside phones in File transfer mode
-/// alone: it is most likely that phone, with USB debugging already on, so turning it on is no
-/// help. No access is said before stuck.
+/// stuck ADB device is said only when nothing else is there: it may be in File transfer mode.
 fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
     let stuck = phones.contains(&Phone::Stuck);
-    let refused = phones.contains(&Phone::NoPermission);
-    phones.retain(|p| p != &Phone::Stuck && p != &Phone::NoPermission);
+    phones.retain(|p| p != &Phone::Stuck);
     let on_adb: std::collections::HashSet<&str> = phones
         .iter()
         .filter_map(|p| match p {
@@ -88,10 +82,7 @@ fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
         .map(|m| Phone::Mtp { name: m.name })
         .collect();
     phones.extend(mtp);
-    let file_transfer_only = phones.iter().all(|p| matches!(p, Phone::Mtp { .. }));
-    if refused && (phones.is_empty() || cfg!(target_os = "linux") && file_transfer_only) {
-        phones.push(Phone::NoPermission);
-    } else if phones.is_empty() && stuck {
+    if phones.is_empty() && stuck {
         phones.push(Phone::Stuck);
     }
     phones
@@ -207,25 +198,15 @@ fn phone_state(serial: &str) -> String {
 /// Whether Windows could not use some USB device, asked every 10 seconds at most: pnputil is
 /// slow to start, and it only matters while no phone shows up at all.
 fn usb_problem() -> bool {
-    usb_problem_from(|| {
-        logged_for(
+    static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
+    kept(&SEEN, &(), 10, || {
+        let problems = logged_for(
             windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]),
             QUICK,
         )
         .map(|o| o.stdout)
-        .unwrap_or_default()
-    })
-}
-
-/// `usb_problem`, with pnputil's list of devices with a problem from `pnputil`. Only Windows has
-/// pnputil: elsewhere nothing is started, and the answer is no.
-fn usb_problem_from(pnputil: impl FnOnce() -> Vec<u8>) -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    static SEEN: Mutex<BTreeMap<(), Kept<bool>>> = Mutex::new(BTreeMap::new());
-    kept(&SEEN, &(), 10, || {
-        usb_failed(&String::from_utf8_lossy(&pnputil()))
+        .unwrap_or_default();
+        usb_failed(&String::from_utf8_lossy(&problems))
     })
 }
 
@@ -288,16 +269,13 @@ fn parse_adb_devices(text: &str) -> Vec<Phone> {
                     wifi,
                     battery: None,
                     level: None,
-                    charging: None,
                     form: Form::Phone,
                 });
             }
             // "authorizing" is the moment the Allow prompt is on screen.
             "unauthorized" | "authorizing" => phones.push(Phone::Unauthorized),
             // A Wi-Fi phone that left the network stays offline in the list for a while.
-            "offline" if !is_wifi(serial) => phones.push(Phone::Stuck),
-            // "no permissions", the first word of it.
-            "no" if !is_wifi(serial) => phones.push(Phone::NoPermission),
+            "offline" | "no" if !is_wifi(serial) => phones.push(Phone::Stuck),
             _ => {}
         }
     }
@@ -337,21 +315,6 @@ fn battery_level(dumpsys: &str) -> Option<u8> {
         .find_map(|l| l.trim().strip_prefix("level: ")?.parse().ok())
 }
 
-/// Whether a charger (AC, USB, wireless, dock) powers the phone, from `dumpsys battery`; None
-/// when it names no charger.
-pub(crate) fn on_charger(dumpsys: &str) -> Option<bool> {
-    let mut said = None;
-    for line in dumpsys.lines().map(str::trim) {
-        if line.ends_with("powered: true") {
-            return Some(true);
-        }
-        if line.ends_with("powered: false") {
-            said = Some(false);
-        }
-    }
-    said
-}
-
 /// The level from `dumpsys battery` when it is under 20% and no charger (AC, USB, wireless,
 /// dock) is powering the phone.
 fn low_battery(dumpsys: &str) -> Option<u8> {
@@ -388,7 +351,6 @@ mod tests {
                     wifi: false,
                     battery: None,
                     level: None,
-                    charging: None,
                     form: Form::Phone,
                 }
         );
@@ -414,10 +376,10 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_adb_has_no_permission_for_is_listed_as_such() {
+    fn a_phone_adb_has_no_permission_for_is_listed_as_stuck() {
         let text = "List of devices attached\n\
             R58M  no permissions (missing udev rules? user is in the plugdev group); see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n";
-        assert!(parse_adb_devices(text) == [Phone::NoPermission]);
+        assert!(parse_adb_devices(text) == [Phone::Stuck]);
     }
 
     #[test]
@@ -440,7 +402,6 @@ mod tests {
             wifi: is_wifi(serial),
             battery: None,
             level: None,
-            charging: None,
             form: Form::Phone,
         }
     }
@@ -517,7 +478,6 @@ mod tests {
             wifi: false,
             battery: None,
             level: None,
-            charging: None,
             form: Form::Tv,
         };
         for adb in [vec![Phone::Unauthorized], vec![tv], vec![Phone::Stuck]] {
@@ -532,19 +492,6 @@ mod tests {
         let phones = with_mtp(vec![usb("R58M")], vec![mtp("R58M"), mtp("OTHER")]);
         assert_eq!(serials(&phones), ["R58M"]);
         assert_eq!(in_file_transfer(&phones), ["OTHER"]);
-    }
-
-    /// adb on Linux says "no permissions" for a phone with USB debugging on that this user may
-    /// not open; the same phone also shows in File transfer mode.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_device_without_usb_access_is_said_beside_a_phone_in_file_transfer_mode() {
-        let phones = with_mtp(vec![Phone::NoPermission], vec![mtp("R58M")]);
-        assert_eq!(in_file_transfer(&phones), ["R58M"]);
-        assert!(phones.contains(&Phone::NoPermission));
-
-        let phones = with_mtp(vec![Phone::NoPermission, usb("OTHER")], vec![mtp("R58M")]);
-        assert!(!phones.contains(&Phone::NoPermission));
     }
 
     #[test]
@@ -579,13 +526,6 @@ mod tests {
         assert!(device_form("nosdcard,watch") == Form::Watch);
         assert!(device_form("default") == Form::Phone);
         assert!(device_form("") == Form::Phone);
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn no_windows_tool_is_started_to_look_for_a_usb_problem_off_windows() {
-        let listed = usb_problem_from(|| unreachable!("pnputil was started"));
-        assert!(!listed);
     }
 
     #[test]
