@@ -10,6 +10,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+/// How the problem starts when a folder's drive has no Trash this user may make or use.
+pub const NO_TRASH: &str = "The drive it is on has no Trash this app may use";
+
 /// Moves `path` to the Trash it belongs in and gives the place it now has there.
 pub fn put(path: &Path) -> Result<PathBuf, String> {
     let home = home_trash(|key| std::env::var_os(key))
@@ -25,37 +28,63 @@ pub(super) fn put_with(
     uid: u32,
     deleted: &str,
 ) -> Result<PathBuf, String> {
-    let cannot = |e: &dyn std::fmt::Display| {
-        format!(
-            "Could not move {} to the Trash: {e}. Nothing was deleted.",
-            path.display()
-        )
-    };
-    let path = path.canonicalize().map_err(|e| cannot(&e))?;
-    let (trash, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&e))?;
-    let name = path.file_name().ok_or_else(|| cannot(&"it has no name"))?;
+    let path = path.canonicalize().map_err(|e| cannot(path, &e))?;
+    let (trash, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&path, &e))?;
+    move_into(&path, &trash, trash != home, &noted, deleted)
+}
+
+/// Moves the folder at `path`, as `canonicalize` gives it, into `trash`, with a note that it was
+/// at `noted`. `own` is true for a drive's own Trash, false for the home Trash.
+fn move_into(
+    path: &Path,
+    trash: &Path,
+    own: bool,
+    noted: &[u8],
+    deleted: &str,
+) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| cannot(path, &"it has no name"))?;
     for dir in ["files", "info"] {
-        DirBuilder::new()
+        let made = DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(trash.join(dir))
-            .map_err(|e| cannot(&e))?;
+            .create(trash.join(dir));
+        match made {
+            // A drive whose top folder is not this user's, such as a second drive the system
+            // set up, has no place for a Trash.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && own => {
+                return Err(format!(
+                    "{NO_TRASH}, so {} could not be moved there. Nothing was deleted.",
+                    path.display()
+                ));
+            }
+            made => made.map_err(|e| cannot(path, &e))?,
+        }
     }
     // The note is made first, and never over another: it holds the name in the Trash.
-    let (mut file, info, place) = reserve(&trash, name).map_err(|e| cannot(&e))?;
+    let (mut file, info, place) = reserve(trash, name).map_err(|e| cannot(path, &e))?;
     let written = file
-        .write_all(trash_info(&noted, deleted).as_bytes())
+        .write_all(trash_info(noted, deleted).as_bytes())
         .and_then(|()| file.sync_all());
     if let Err(e) = written {
         let _ = fs::remove_file(&info);
-        return Err(cannot(&e));
+        return Err(cannot(path, &e));
     }
     // Moved within its own drive, never copied: a folder that cannot be moved stays whole.
-    if let Err(e) = fs::rename(&path, &place) {
+    if let Err(e) = fs::rename(path, &place) {
         let _ = fs::remove_file(&info);
-        return Err(cannot(&e));
+        return Err(cannot(path, &e));
     }
     Ok(place)
+}
+
+/// The problem when `path` could not go to the Trash for the reason `e`.
+fn cannot(path: &Path, e: &dyn std::fmt::Display) -> String {
+    format!(
+        "Could not move {} to the Trash: {e}. Nothing was deleted.",
+        path.display()
+    )
 }
 
 /// Makes the note for `name` in `trash`, under the first name free both for the note and in
@@ -252,6 +281,29 @@ mod tests {
         assert!(error.ends_with("Nothing was deleted."), "{error}");
         assert!(backup.join("files/DCIM/a.jpg").exists());
         assert!(fs::read_dir(home.join("info")).map_or(true, |mut d| d.next().is_none()));
+    }
+
+    #[cfg_attr(
+        as_root,
+        ignore = "root may write in any folder, so a drive's top folder never keeps it out"
+    )]
+    #[test]
+    fn a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("drive");
+        let backup = backup_in(&top);
+        // The drive's top folder belongs to the system: no Trash can be made in it.
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = move_into(&backup, &top.join(".Trash-1000"), true, b"Pixel 8", WHEN);
+        fs::set_permissions(&top, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = error.unwrap_err();
+        assert!(error.starts_with(NO_TRASH), "{error}");
+        assert!(error.ends_with("Nothing was deleted."), "{error}");
+        assert!(backup.join("files/DCIM/a.jpg").exists());
+        assert!(!top.join(".Trash-1000").exists());
     }
 
     #[test]

@@ -91,6 +91,38 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     ))
 }
 
+/// True when `said`, why a backup was not deleted, is only that its drive has no Trash. On Linux
+/// the user is then asked before it is deleted for good, as Windows asks when its Recycle Bin
+/// cannot take a folder.
+pub fn has_no_trash(said: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return said.starts_with(crate::disk::NO_TRASH);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = said;
+        false
+    }
+}
+
+/// Deletes a backup folder for good, once the user said so because its drive has no Trash.
+/// Never anything but a backup of this app, as for [`delete_backup`].
+pub fn delete_for_good(path: &Path) -> Result<String, String> {
+    if saved(path).is_none() {
+        return Err("This folder is not a phone backup, so it was left alone.".into());
+    }
+    if !is_ours(path) {
+        return Err(NOT_OURS.into());
+    }
+    crate::password::forget(path);
+    fs::remove_dir_all(path).map_err(|e| {
+        format!(
+            "Could not delete all of {}: {e}. What is left of it is still there.",
+            path.display()
+        )
+    })?;
+    Ok(format!("Deleted {} for good.", path.display()))
+}
+
 /// Files at the top of a backup that describe that backup alone, so they are never merged.
 const OWN_FILES: [&str; 13] = [
     REPORT,
@@ -955,7 +987,33 @@ mod tests {
         let other = root.path().join("Notes");
         put(&other, &[("keep.txt", "keep")]);
         assert!(delete_backup(&other).is_err());
+        assert!(delete_for_good(&other).is_err());
         assert!(other.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn a_backup_deleted_for_good_is_gone_and_the_one_beside_it_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Pixel 8_A"), root.path().join("Pixel 8_B"));
+        put(&a, &[("files/x.jpg", "x")]);
+        put(&b, &[("files/y.jpg", "y")]);
+
+        let said = delete_for_good(&a).unwrap();
+
+        assert_eq!(said, format!("Deleted {} for good.", a.display()));
+        assert!(!a.exists() && b.join("files/y.jpg").exists());
+    }
+
+    #[test]
+    fn only_a_drive_with_no_trash_is_a_reason_to_delete_for_good() {
+        assert!(!has_no_trash(
+            "Could not move /a to the Trash: busy. Nothing was deleted."
+        ));
+        #[cfg(target_os = "linux")]
+        assert!(has_no_trash(&format!(
+            "{}, so /a could not be moved there. Nothing was deleted.",
+            crate::disk::NO_TRASH
+        )));
     }
 
     /// The Recycle Bin is Windows' own. On Linux a test here would fill the user's own Trash;

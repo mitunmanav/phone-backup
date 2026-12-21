@@ -290,6 +290,9 @@ const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
 enum Ask {
     /// The backup, and how many older versions go with it.
     Delete(PathBuf, usize),
+    /// A backup that could not go to the Trash because its drive has none (Linux): deleted for
+    /// good only once the user says so.
+    DeleteForGood(PathBuf),
     /// A backup's older versions, newest first, and the one ticked (None: the latest).
     History(PathBuf, Vec<library::Run>, Option<String>),
     /// The folder, the name being typed, and why the last try was refused.

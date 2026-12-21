@@ -37,6 +37,8 @@ pub use staging::{
     flush_all_open, is_staging, remove_if_stale, remove_stale_staging, rename_patiently, reserve,
     staging_path, stale_staging_note, write_in_unfinished, write_streamed, write_whole,
 };
+#[cfg(target_os = "linux")]
+pub use trash::NO_TRASH;
 pub use walk::{Found, Walk, walk};
 
 use std::fs;

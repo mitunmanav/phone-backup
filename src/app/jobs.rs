@@ -631,6 +631,21 @@ impl App {
             End::Msg(Msg::Tidied(r))
         });
     }
+
+    /// Deletes a backup for good, on a worker, once the user said so because its drive has no
+    /// Trash.
+    pub(crate) fn delete_for_good(&mut self, from: PathBuf) {
+        if !self.begin(Job::Delete) {
+            return;
+        }
+        self.tidying = Some((from.clone(), None));
+        self.status = "Deleting the backup for good…".into();
+        let fail = |e| End::Msg(Msg::Tidied(Err(e)));
+        self.spawn_job(fail, move |_| {
+            let r = disk::lock_backup(&from).and_then(|_only_run| library::delete_for_good(&from));
+            End::Msg(Msg::Tidied(r))
+        });
+    }
 }
 
 /// The sentences of `said` that name a storage whose free space the phone did not say, each once.

@@ -163,6 +163,14 @@ impl App {
                 if r.is_ok() {
                     self.tidied();
                 }
+                // A backup whose drive has no Trash: the user is asked before it is deleted for
+                // good, as Windows asks when its Recycle Bin cannot take a folder.
+                if let (Job::Delete, Err(e), Some((from, None))) = (self.job, &r, &self.tidying)
+                    && library::has_no_trash(e)
+                {
+                    let from = from.clone();
+                    self.offer_ask(Ask::DeleteForGood(from));
+                }
                 self.tidy_msg = Some(r);
                 let dir = self.scanned.clone();
                 self.scan(&dir);
@@ -837,6 +845,27 @@ mod tests {
         app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
         assert!(app.only.is_none() && app.free_pick.is_none());
         assert_eq!(app.version_of(&gone), None);
+    }
+
+    #[test]
+    fn a_backup_whose_drive_has_no_trash_is_deleted_for_good_only_when_asked() {
+        let mut app = app();
+        let kept = PathBuf::from("Pixel_1");
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((kept.clone(), None));
+        let busy = "Could not move Pixel_1 to the Trash: busy. Nothing was deleted.";
+
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Err(busy.into())))));
+        assert!(app.ask.is_none());
+
+        #[cfg(target_os = "linux")]
+        {
+            running(&mut app, Job::Delete, 2);
+            app.tidying = Some((kept.clone(), None));
+            let none = format!("{}, so Pixel_1 could not be moved there.", disk::NO_TRASH);
+            app.on_event(Event::End(2, End::Msg(Msg::Tidied(Err(none)))));
+            assert!(matches!(&app.ask, Some(Ask::DeleteForGood(p)) if *p == kept));
+        }
     }
 
     #[test]

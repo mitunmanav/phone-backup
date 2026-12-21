@@ -25,7 +25,7 @@ pub use history::{
     keeps_run, rename_in_runs, runs, versions,
 };
 pub use history_check::{HistoryCheck, verify_history};
-pub use manage::{delete_backup, merge_backups, rename_backup};
+pub use manage::{delete_backup, delete_for_good, has_no_trash, merge_backups, rename_backup};
 pub use prune::prune;
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};

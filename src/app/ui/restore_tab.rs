@@ -1128,8 +1128,24 @@ impl App {
                         }
                         ui.label(muted(phone_backup::by_system!(
                             "You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good.",
-                            "You can bring it back from the Trash. If it cannot go to the Trash, it is left where it is, never deleted for good."
+                            "You can bring it back from the Trash. If its drive has no Trash, you are asked before it is deleted for good."
                         )));
+                    },
+                )
+            }
+            Ask::DeleteForGood(path) => {
+                let (name, _) = label_of(path);
+                let full = path.display().to_string();
+                confirm(
+                    ctx,
+                    &format!("Delete the backup of {name} for good?"),
+                    "Delete for good",
+                    "Keep it",
+                    true,
+                    |ui| {
+                        ui.label("Its drive has no Trash, so it cannot be moved there:");
+                        ui.label(RichText::new(full).font(semibold(14.0)));
+                        ui.label(muted("Deleted for good, it cannot be brought back."));
                     },
                 )
             }
@@ -1341,6 +1357,7 @@ impl App {
             Some(false) => self.ask = None,
             Some(true) => match self.ask.take() {
                 Some(Ask::Delete(path, _)) => self.tidy(Job::Delete, path, None),
+                Some(Ask::DeleteForGood(path)) => self.delete_for_good(path),
                 Some(Ask::History(path, _, pick)) => self.use_version(path, pick),
                 Some(Ask::Copy(from, into)) => self.tidy(Job::Copy, from, into),
                 Some(Ask::Password(path, step)) => self.password_step(path, step),
