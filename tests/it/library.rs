@@ -136,6 +136,72 @@ fn an_archive_opened_elsewhere_merges_back_as_already_there() {
     assert!(verify(&root, &|_| {}).is_ok());
 }
 
+/// As the freedesktop.org Trash specification sets out: a backup on the drive of the home Trash
+/// goes there, one on another drive (a USB drive in the drive jobs) to that drive's own Trash.
+/// The home Trash is a folder of the test's own, never the user's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deleted_backup_goes_to_the_trash_of_its_drive_with_nothing_else_removed() {
+    use phone_backup::disk::with_home_trash;
+    use std::os::unix::fs::MetadataExt;
+    let dir = folder();
+    // A name of its own, so a drive's Trash kept between runs never holds it already.
+    let name = format!(
+        "Pixel {}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+    let (a, b) = (dir.path().join(&name), dir.path().join("Pixel 9"));
+    backup(&a, &PHONE);
+    backup(&b, &PHONE);
+    let home_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = home_dir.path().join("Trash");
+    let drive = |p: &Path| fs::metadata(p).unwrap().dev();
+    let real = a.canonicalize().unwrap();
+    let uid = fs::metadata("/proc/self").unwrap().uid();
+    // The note gives the full path in the home Trash, the path below the drive's top folder in a
+    // drive's own.
+    let (trash, was) = match drive(&real) == drive(home_dir.path()) {
+        true => (home.clone(), real.clone()),
+        false => {
+            let top = real
+                .ancestors()
+                .skip(1)
+                .take_while(|p| drive(p) == drive(&real))
+                .last()
+                .unwrap();
+            let shared = top.join(".Trash").join(uid.to_string());
+            let trash = match shared.exists() {
+                true => shared,
+                false => top.join(format!(".Trash-{uid}")),
+            };
+            (trash, real.strip_prefix(top).unwrap().to_path_buf())
+        }
+    };
+
+    let said = with_home_trash(&home, || delete_backup(&a)).unwrap();
+
+    let place = trash.join("files").join(&name);
+    let note = trash.join("info").join(format!("{name}.trashinfo"));
+    let found = fs::read_to_string(place.join("files/DCIM/a.jpg"));
+    let noted = fs::read_to_string(&note);
+    // A drive's Trash outlives the test: what it put there goes.
+    if trash != home {
+        let _ = fs::remove_dir_all(&place);
+        let _ = fs::remove_file(&note);
+    }
+    assert!(said.starts_with("Moved "), "{said}");
+    assert_eq!(found.unwrap(), "photo", "{said}");
+    let was = was.to_str().unwrap().replace(' ', "%20");
+    assert!(noted.unwrap().contains(&format!("\nPath={was}\n")));
+    assert!(!a.exists());
+    assert!(verify(&b, &|_| {}).is_ok());
+    let left: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["Pixel 9"]);
+}
+
 /// On a FAT or exFAT drive the folder is found by its name in any capitals, so the rename
 /// must still change them.
 #[test]

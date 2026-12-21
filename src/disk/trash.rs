@@ -23,9 +23,31 @@ pub struct Trashed {
     pub on_its_drive: bool,
 }
 
+std::thread_local! {
+    /// The home Trash a test gives in place of the user's own, on this thread.
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `job` with `home` as the home Trash on this thread, in place of the user's own, so that
+/// a test deleting a backup never fills the user's Trash. For tests only.
+#[doc(hidden)]
+pub fn with_home_trash<T>(home: &Path, job: impl FnOnce() -> T) -> T {
+    /// Gives the thread its own Trash back when the job ends, even by a panic.
+    struct Back(Option<PathBuf>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TEST_HOME.set(self.0.take());
+        }
+    }
+    let _back = Back(TEST_HOME.replace(Some(home.to_path_buf())));
+    job()
+}
+
 /// Moves `path` to the Trash it belongs in and says where it went.
 pub fn put(path: &Path) -> Result<Trashed, String> {
-    let home = home_trash(|key| std::env::var_os(key))
+    let home = TEST_HOME
+        .with_borrow(Clone::clone)
+        .or_else(|| home_trash(|key| std::env::var_os(key)))
         .ok_or("Your home folder cannot be found, so there is no Trash to move it to.")?;
     let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
     put_with(path, &home, uid, &deletion_date())

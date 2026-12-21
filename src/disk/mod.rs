@@ -38,7 +38,7 @@ pub use staging::{
     staging_path, stale_staging_note, write_in_unfinished, write_streamed, write_whole,
 };
 #[cfg(target_os = "linux")]
-pub use trash::{NO_TRASH, Trashed, put as move_to_trash};
+pub use trash::{NO_TRASH, Trashed, put as move_to_trash, with_home_trash};
 pub use walk::{Found, Walk, walk};
 
 use std::fs;

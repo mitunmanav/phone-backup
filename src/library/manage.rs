@@ -572,7 +572,7 @@ mod tests {
     use super::*;
     use crate::backup::update_sums;
     use crate::disk::folder_size;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
@@ -1143,7 +1143,8 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    /// On Linux the backup goes to a Trash of the test's own, never the user's.
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_deleted_backup_does_not_keep_its_key_in_memory() {
         let root = tempfile::tempdir().unwrap();
@@ -1153,6 +1154,9 @@ mod tests {
         let lock = lock_of(&a).unwrap().unwrap();
         assert!(crate::password::key_of(&lock).is_some());
 
+        #[cfg(target_os = "linux")]
+        crate::disk::with_home_trash(&root.path().join("Trash"), || delete_backup(&a)).unwrap();
+        #[cfg(windows)]
         delete_backup(&a).unwrap();
 
         assert!(crate::password::key_of(&lock).is_none());
