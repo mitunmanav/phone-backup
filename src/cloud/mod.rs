@@ -2,6 +2,7 @@
 //! getting them back. Nothing of ours sits in between: the app talks only to the company the
 //! user signed in to, and only while a send, download, check or clean-up runs.
 
+mod claim;
 mod error;
 mod hash;
 mod http;
@@ -14,6 +15,7 @@ mod signin;
 #[cfg(test)]
 mod test_server;
 
+pub use claim::{CLOUD_LOCK, Claim};
 pub use error::CloudError;
 pub use kind::Kind;
 pub use manifest::{
