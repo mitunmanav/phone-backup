@@ -826,17 +826,17 @@ fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBu
 /// names of at most 255 bytes, and a sealed copy adds `.pbenc`. A zip made on Windows may hold
 /// longer ones: Windows counts a letter of Hindi or Chinese as one, where Linux counts three.
 /// Windows names are left as they are.
-const PART_MOST: usize = if cfg!(target_os = "linux") {
-    255 - 1 - crypt::EXT.len()
+const PART_MOST: Option<usize> = if cfg!(target_os = "linux") {
+    Some(255 - 1 - crypt::EXT.len())
 } else {
-    usize::MAX
+    None
 };
 
 /// The entries of `names`, by their place there, whose name has a part too long for this
 /// drive, each with the shorter name it is unpacked under: each long part cut as a backup made
 /// here cuts it, and a file whose shorter name another entry has gets " (2)" and so on.
 fn shorter_names(names: &[BackupRel]) -> BTreeMap<usize, BackupRel> {
-    let long = |part: &str| part.len() > PART_MOST;
+    let long = |part: &str| PART_MOST.is_some_and(|most| part.len() > most);
     let mut out = BTreeMap::new();
     if !names.iter().any(|n| n.split('/').any(long)) {
         return out;
@@ -1636,7 +1636,7 @@ mod tests {
             .collect();
         assert_eq!(short.len(), 1);
         assert!(
-            short[0].file_name().unwrap().len() <= PART_MOST,
+            PART_MOST.is_some_and(|most| short[0].file_name().unwrap().len() <= most),
             "{short:?}"
         );
         assert_eq!(fs::read_to_string(&short[0]).unwrap(), "long");

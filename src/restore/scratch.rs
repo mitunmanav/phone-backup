@@ -173,6 +173,7 @@ impl Drop for Scratch {
 /// The folders scratch folders are made in, for [`sweep`]: the system's temp folder, and on
 /// Linux the user's cache folder as well.
 pub fn homes() -> Vec<PathBuf> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut homes = vec![std::env::temp_dir()];
     #[cfg(target_os = "linux")]
     homes.extend(cache_home(|key| std::env::var_os(key)));
