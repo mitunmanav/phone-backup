@@ -5,7 +5,7 @@ use crate::backup::{
     RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
     load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
-use crate::disk::{BackupRel, BackupRoot, Found, recycle, safe_name, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, safe_name, walk, write_whole};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
@@ -78,17 +78,35 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     }
     // A key unlocked for it would otherwise stay in memory until the app closes.
     crate::password::forget(path);
-    recycle(path)?;
+    #[cfg(target_os = "linux")]
+    let trashed = crate::disk::move_to_trash(path)?;
+    #[cfg(not(target_os = "linux"))]
+    crate::disk::recycle(path)?;
     if path.exists() {
         return Err(format!(
             "Part of {} could not be deleted. Close any window showing files from it and try again.",
             path.display()
         ));
     }
-    Ok(format!(
+    let said = format!(
         concat!("Moved {} to ", crate::the_trash!(), "."),
         path.display()
-    ))
+    );
+    #[cfg(target_os = "linux")]
+    let said = trashed_words(said, &trashed);
+    Ok(said)
+}
+
+/// `said`, and for a backup in its drive's own Trash, when that drive's room comes back: a USB
+/// drive's Trash is a hidden folder on it, which the drive keeps until the Trash is emptied.
+#[cfg(target_os = "linux")]
+fn trashed_words(said: String, trashed: &crate::disk::Trashed) -> String {
+    match trashed.on_its_drive {
+        true => {
+            said + " It is in the Trash of the drive it was on: the room it takes there comes back only once the Trash is emptied."
+        }
+        false => said,
+    }
 }
 
 /// True when `said`, why a backup was not deleted, is only that its drive has no Trash. On Linux
@@ -989,6 +1007,22 @@ mod tests {
         assert!(delete_backup(&other).is_err());
         assert!(delete_for_good(&other).is_err());
         assert!(other.join("keep.txt").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_in_its_drives_own_trash_says_its_room_comes_back_once_the_trash_is_emptied() {
+        let said = "Moved /media/ann/USB/Pixel 8 to the Trash.".to_string();
+        let trashed = |on_its_drive| crate::disk::Trashed {
+            place: PathBuf::from("/media/ann/USB/.Trash-1000/files/Pixel 8"),
+            on_its_drive,
+        };
+
+        assert_eq!(trashed_words(said.clone(), &trashed(false)), said);
+        assert_eq!(
+            trashed_words(said.clone(), &trashed(true)),
+            said + " It is in the Trash of the drive it was on: the room it takes there comes back only once the Trash is emptied."
+        );
     }
 
     #[test]

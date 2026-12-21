@@ -13,8 +13,18 @@ use std::path::{Path, PathBuf};
 /// How the problem starts when a folder's drive has no Trash this user may make or use.
 pub const NO_TRASH: &str = "The drive it is on has no Trash this app may use";
 
-/// Moves `path` to the Trash it belongs in and gives the place it now has there.
-pub fn put(path: &Path) -> Result<PathBuf, String> {
+/// Where a folder moved to the Trash went.
+#[derive(Debug, PartialEq)]
+pub struct Trashed {
+    /// Its place in the Trash.
+    pub place: PathBuf,
+    /// In its drive's own Trash, not the home Trash: on a USB drive its room comes back only
+    /// once that drive's Trash is emptied.
+    pub on_its_drive: bool,
+}
+
+/// Moves `path` to the Trash it belongs in and says where it went.
+pub fn put(path: &Path) -> Result<Trashed, String> {
     let home = home_trash(|key| std::env::var_os(key))
         .ok_or("Your home folder cannot be found, so there is no Trash to move it to.")?;
     let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
@@ -27,11 +37,14 @@ pub(super) fn put_with(
     home: &Path,
     uid: u32,
     deleted: &str,
-) -> Result<PathBuf, String> {
+) -> Result<Trashed, String> {
     let path = path.canonicalize().map_err(|e| cannot(path, &e))?;
     let (trashes, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&path, &e))?;
     let trash = first_usable(&path, &trashes, home, uid)?;
-    move_into(&path, &trash, &noted, deleted)
+    Ok(Trashed {
+        place: move_into(&path, &trash, &noted, deleted)?,
+        on_its_drive: trash != home,
+    })
 }
 
 /// The first of `trashes` that is this user's Trash, or can be made one. Err when none can: a
@@ -244,9 +257,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (backup, home) = (backup_in(dir.path()), dir.path().join("data/Trash"));
 
-        let place = put_with(&backup, &home, 1000, WHEN).unwrap();
+        let put = put_with(&backup, &home, 1000, WHEN).unwrap();
 
+        let place = put.place;
         assert_eq!(place, home.join("files/Pixel 8"));
+        assert!(!put.on_its_drive);
         assert!(!backup.exists());
         assert_eq!(
             fs::read_to_string(place.join("files/DCIM/a.jpg")).unwrap(),
@@ -272,7 +287,9 @@ mod tests {
         let home = dir.path().join("data/Trash");
         put_with(&backup_in(dir.path()), &home, 1000, WHEN).unwrap();
 
-        let place = put_with(&backup_in(dir.path()), &home, 1000, WHEN).unwrap();
+        let place = put_with(&backup_in(dir.path()), &home, 1000, WHEN)
+            .unwrap()
+            .place;
 
         assert_eq!(place, home.join("files/Pixel 8.2"));
         assert!(home.join("info/Pixel 8.2.trashinfo").exists());
