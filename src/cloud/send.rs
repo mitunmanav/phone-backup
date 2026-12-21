@@ -1,12 +1,20 @@
 //! Sending a backup to the cloud: one file at a time, each checked against the company's own
 //! fingerprint before the cloud's record counts it as sent.
 
+use crate::cloud::claim::{CLOUD_LOCK, Claim};
 use crate::cloud::error::CloudError;
 use crate::cloud::hash::print_of;
-use crate::cloud::manifest::Record;
-use crate::cloud::plan::{Upload, record_of};
-use crate::cloud::remote::{Remote, Resume};
+use crate::cloud::manifest::{
+    Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
+};
+use crate::cloud::plan::{Local, Upload, plan, record_of};
+use crate::cloud::remote::{NoResume, Remote, Resume};
+use crate::cloud::secret::Vault;
+use crate::job::Msg;
+use crate::words::size;
+use std::io::Cursor;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// What a file being replaced goes up as first, beside the file it replaces: the old copy stays
 /// whole until the new one is checked. A plan trashes any left behind by a send cut off between
@@ -58,6 +66,336 @@ pub fn send_file(
         cloud.rename(&first, &target)?;
     }
     Ok(record_of(upload, got.print.or(Some(expected))))
+}
+
+/// What a send did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// Files sent, and their bytes.
+    pub files: usize,
+    pub bytes: u64,
+    /// Files moved into history in the cloud, and files moved to the company's bin.
+    pub moved: usize,
+    pub trashed: usize,
+    /// Files that were already in the cloud as they are here.
+    pub same: usize,
+    /// What the user should know, such as a record that did not check out.
+    pub notes: Vec<String>,
+}
+
+impl Sent {
+    /// One line for the user.
+    pub fn line(&self, cloud: &str) -> String {
+        let mut line = match self.files {
+            0 => format!("{cloud} was already up to date."),
+            n => format!(
+                "Sent {} ({}) to {cloud}.",
+                crate::words::files(n),
+                size(self.bytes)
+            ),
+        };
+        for note in &self.notes {
+            line.push(' ');
+            line.push_str(note);
+        }
+        line
+    }
+}
+
+/// How often the cloud's record is saved while a long send goes on, so a send cut off loses
+/// little of its record: files sent but not recorded are only compared again next time.
+const SAVE_EVERY: Duration = Duration::from_secs(120);
+/// How often the cloud lock says the send still goes on.
+const RENEW_EVERY: Duration = Duration::from_secs(1800);
+
+/// Where an upload's session is kept between runs: in the vault, like a sign-in, named by the
+/// cloud, the account and the file, so a send of a changed file never carries on an old one.
+pub struct VaultResume {
+    vault: Vault,
+    name: String,
+}
+
+impl VaultResume {
+    pub fn new(vault: &Vault, cloud: &dyn Remote, folder: &str, upload: &Upload) -> VaultResume {
+        use sha2::{Digest, Sha256};
+        let key = format!(
+            "{}\n{}\n{folder}\n{}\n{}\n{}",
+            cloud.kind().key(),
+            cloud.account(),
+            upload.rel,
+            upload.len,
+            upload.sha256
+        );
+        VaultResume {
+            vault: vault.clone(),
+            name: format!("session/{}", crate::password::hex(&Sha256::digest(key))),
+        }
+    }
+}
+
+impl Resume for VaultResume {
+    fn load(&self) -> Option<String> {
+        self.vault.read(&self.name).map(|s| s.to_string())
+    }
+    fn save(&self, session: &str) {
+        let _ = self.vault.save(&self.name, session);
+    }
+    fn clear(&self) {
+        let _ = self.vault.delete(&self.name);
+    }
+}
+
+/// The name of this computer, for the cloud lock.
+fn computer() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Another computer".into())
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The backup folder's name, which is its folder's name in the cloud too.
+pub fn folder_of(root: &Path) -> Result<String, CloudError> {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| crate::disk::BackupRel::new(n).is_some())
+        .ok_or_else(|| {
+            CloudError::Other(format!(
+                "{} cannot be sent: its folder name cannot be used in the cloud.",
+                root.display()
+            ))
+        })
+}
+
+/// The cloud's files in the backup folder `folder`, by path from it, without the cloud copy's
+/// own files.
+pub(crate) fn listed(
+    cloud: &dyn Remote,
+    folder: &str,
+) -> Result<Vec<crate::cloud::remote::Entry>, CloudError> {
+    let prefix = format!("{folder}/");
+    Ok(cloud
+        .list(folder)?
+        .into_iter()
+        .filter_map(|mut e| {
+            e.rel = e.rel.strip_prefix(&prefix)?.to_string();
+            (![MANIFEST, MANIFEST_SIG, CLOUD_LOCK].contains(&e.rel.as_str())).then_some(e)
+        })
+        .collect())
+}
+
+/// Reads the cloud's record of `folder` for the backup `root`, if `listing` (the whole folder,
+/// paths from the app's folder) shows one.
+pub(crate) fn read_record(
+    cloud: &dyn Remote,
+    folder: &str,
+    root: &Path,
+) -> Result<Checked, CloudError> {
+    let names: Vec<String> = cloud.list(folder)?.into_iter().map(|e| e.rel).collect();
+    let fetch = |name: &str| -> Result<Option<Vec<u8>>, CloudError> {
+        let rel = format!("{folder}/{name}");
+        if !names.contains(&rel) {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        cloud.download(&rel, 0, &mut bytes)?;
+        Ok(Some(bytes))
+    };
+    let (record, sig) = (fetch(MANIFEST)?, fetch(MANIFEST_SIG)?);
+    check_manifest(root, record.as_deref(), sig.as_deref())
+}
+
+/// Saves `record` as the cloud's record of `folder`, signed when the backup `root` has a
+/// password.
+pub(crate) fn save_record(
+    cloud: &dyn Remote,
+    folder: &str,
+    root: &Path,
+    record: &Manifest,
+) -> Result<(), CloudError> {
+    let bytes = record.to_bytes();
+    let sig = sign_manifest(root, &bytes)?;
+    let put = |name: &str, bytes: Vec<u8>| {
+        let len = bytes.len() as u64;
+        cloud
+            .upload(
+                &format!("{folder}/{name}"),
+                &mut Cursor::new(bytes),
+                len,
+                &NoResume,
+                &|_| {},
+            )
+            .map(drop)
+    };
+    put(MANIFEST, bytes)?;
+    if let Some(sig) = sig {
+        put(MANIFEST_SIG, sig.into_bytes())?;
+    }
+    Ok(())
+}
+
+/// Sends the backup `root` to `cloud`: only what is new or changed, each file checked against the
+/// company's fingerprint, the cloud's record saved as it goes. `vault` keeps upload sessions so a
+/// cut-off send carries on inside a file. Says how far it got through `report`.
+pub fn send_backup(
+    cloud: &dyn Remote,
+    root: &Path,
+    vault: &Vault,
+    report: &dyn Fn(Msg),
+) -> Result<Sent, CloudError> {
+    let company = cloud.kind().name();
+    if crate::password::locked(root) {
+        return Err(CloudError::Locked);
+    }
+    let folder = folder_of(root)?;
+    report(Msg::Status(format!("Reading what {company} holds…")));
+    let claim = Claim::take(cloud, &folder, &computer(), now())?;
+    let result = send_claimed(cloud, root, &folder, vault, report, &claim);
+    let released = claim.release(now());
+    let sent = result?;
+    released?;
+    Ok(sent)
+}
+
+fn send_claimed(
+    cloud: &dyn Remote,
+    root: &Path,
+    folder: &str,
+    vault: &Vault,
+    report: &dyn Fn(Msg),
+    claim: &Claim,
+) -> Result<Sent, CloudError> {
+    let company = cloud.kind().name();
+    let mut out = Sent::default();
+    let record = match read_record(cloud, folder, root)? {
+        Checked::Trusted(m) => m,
+        Checked::None => Manifest::default(),
+        Checked::Untrusted(why) => {
+            out.notes.push(format!(
+                "{why} Every file was compared again, and nothing in {company} was moved or trashed."
+            ));
+            Manifest::default()
+        }
+    };
+    let walked = crate::disk::walk(root, |_| false);
+    if let Some((path, e)) = walked.errors.first() {
+        return Err(CloudError::Other(format!(
+            "Could not read {} in the backup on this computer: {e}. Nothing was sent.",
+            path.display()
+        )));
+    }
+    let local: Vec<Local> = walked
+        .files
+        .iter()
+        .map(|f| Local {
+            rel: f.rel.clone(),
+            len: f.len,
+            mtime: f.mtime,
+        })
+        .collect();
+    let in_cloud = listed(cloud, folder)?;
+    report(Msg::Status("Comparing the backup with the cloud…".into()));
+    let sha = |rel: &str| crate::backup::sha256(&local_path(root, rel));
+    let todo = plan(&local, &record, &in_cloud, &sha)?;
+    out.same = todo.same;
+    if todo.nothing() && record == todo.record {
+        return Ok(out);
+    }
+    let needed = todo.bytes();
+    if let Some(free) = cloud.space()?.free()
+        && needed > free
+    {
+        return Err(CloudError::Full {
+            company: cloud.kind().company(),
+            needed,
+            free,
+        });
+    }
+    let mut record = todo.record.clone();
+    for (from, to) in &todo.moves {
+        cloud.rename(&format!("{folder}/{from}"), &format!("{folder}/{to}"))?;
+        out.moved += 1;
+    }
+    save_record(cloud, folder, root, &record)?;
+    let (mut saved_at, mut renewed_at) = (Instant::now(), Instant::now());
+    let total = todo.uploads.len();
+    for (n, upload) in todo.uploads.iter().enumerate() {
+        if crate::job::stopped() {
+            save_record(cloud, folder, root, &record)?;
+            return Err(CloudError::Stopped);
+        }
+        let before = out.bytes;
+        let line = |done: u64| {
+            format!(
+                "Sending to {company}: {} of {}",
+                size(before + done),
+                size(needed)
+            )
+        };
+        report(Msg::Progress {
+            done: n,
+            total,
+            now: upload.rel.clone(),
+        });
+        let resume = VaultResume::new(vault, cloud, folder, upload);
+        let step = |done: u64| {
+            report(Msg::Step {
+                done: ((before + done) >> 20) as usize,
+                total: (needed >> 20).max(1) as usize,
+                line: line(done),
+            })
+        };
+        let sent = send_file(
+            cloud,
+            folder,
+            upload,
+            &local_path(root, &upload.rel),
+            &resume,
+            &step,
+        );
+        match sent {
+            Ok(r) => {
+                record.files.insert(upload.rel.clone(), r);
+                out.files += 1;
+                out.bytes += upload.len;
+            }
+            Err(e) => {
+                // What was sent so far stays recorded, so Try again carries on from there.
+                let _ = save_record(cloud, folder, root, &record);
+                return Err(e);
+            }
+        }
+        if saved_at.elapsed() >= SAVE_EVERY {
+            save_record(cloud, folder, root, &record)?;
+            saved_at = Instant::now();
+        }
+        if renewed_at.elapsed() >= RENEW_EVERY {
+            claim.renew(now())?;
+            renewed_at = Instant::now();
+        }
+    }
+    for rel in &todo.trash {
+        cloud.trash(&format!("{folder}/{rel}"))?;
+        record.files.remove(rel);
+        out.trashed += 1;
+    }
+    save_record(cloud, folder, root, &record)?;
+    report(Msg::Progress {
+        done: total,
+        total,
+        now: String::new(),
+    });
+    Ok(out)
+}
+
+/// The path on this computer of `rel`, a path the walk of the backup `root` gave.
+fn local_path(root: &Path, rel: &str) -> std::path::PathBuf {
+    rel.split('/')
+        .fold(root.to_path_buf(), |p, part| p.join(part))
 }
 
 #[cfg(test)]
@@ -120,6 +458,9 @@ mod tests {
         fn kind(&self) -> Kind {
             self.0.kind()
         }
+        fn account(&self) -> &str {
+            self.0.account()
+        }
         fn print_kind(&self) -> PrintKind {
             self.0.print_kind()
         }
@@ -161,6 +502,82 @@ mod tests {
         fn sign_out(&self) -> Result<(), CloudError> {
             self.0.sign_out()
         }
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = local_path(root, rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn backup(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel_1");
+        for (rel, text) in files {
+            write(&root, rel, text);
+        }
+        (dir, root)
+    }
+
+    #[test]
+    fn a_backup_is_sent_with_its_record_and_a_second_send_sends_nothing() {
+        let (_dir, root) = backup(&[("checksums.sha256", "sums"), ("files/DCIM/a.jpg", "photo")]);
+        let cloud = FakeCloud::default();
+        let vault = Vault::in_memory();
+
+        let first = send_backup(&cloud, &root, &vault, &|_| {}).unwrap();
+        let second = send_backup(&cloud, &root, &vault, &|_| {}).unwrap();
+
+        assert_eq!((first.files, first.bytes), (2, 4 + 5));
+        assert_eq!(cloud.file("Pixel_1/files/DCIM/a.jpg").unwrap(), b"photo");
+        let record = Manifest::from_bytes(&cloud.file("Pixel_1/cloud.json").unwrap()).unwrap();
+        assert_eq!(record.files.len(), 2);
+        assert_eq!((second.files, second.same), (0, 2));
+        assert_eq!(
+            second.line("Google Drive"),
+            "Google Drive was already up to date."
+        );
+        assert!(
+            cloud.file("Pixel_1/cloud.sig").is_none(),
+            "no password, no signature"
+        );
+    }
+
+    #[test]
+    fn a_send_that_does_not_fit_stops_before_sending_anything() {
+        let photo = "p".repeat(600);
+        let (_dir, root) = backup(&[("files/a.jpg", &photo)]);
+        // Room for the cloud lock, not for the photo.
+        let cloud = FakeCloud {
+            total: Some(1150),
+            ..FakeCloud::default()
+        };
+        cloud
+            .files
+            .lock()
+            .unwrap()
+            .insert("Other/x".into(), vec![0; 850]);
+
+        let e = send_backup(&cloud, &root, &Vault::in_memory(), &|_| {}).unwrap_err();
+
+        assert!(matches!(e, CloudError::Full { needed: 600, .. }), "{e:?}");
+        assert!(cloud.file("Pixel_1/files/a.jpg").is_none());
+    }
+
+    #[test]
+    fn a_locked_backup_asks_for_its_password_and_a_signed_record_is_kept_beside_it() {
+        let (_dir, root) = backup(&[("files/a.jpg", "photo")]);
+        crate::password::set_password(&root, "pw", crate::password::Scope::All).unwrap();
+        let cloud = FakeCloud::default();
+
+        send_backup(&cloud, &root, &Vault::in_memory(), &|_| {}).unwrap();
+        assert!(cloud.file("Pixel_1/cloud.sig").is_some());
+
+        crate::password::forget(&root);
+        assert_eq!(
+            send_backup(&cloud, &root, &Vault::in_memory(), &|_| {}).unwrap_err(),
+            CloudError::Locked
+        );
     }
 
     #[test]

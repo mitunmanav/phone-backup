@@ -355,6 +355,10 @@ impl Remote for GoogleDrive {
         Kind::GoogleDrive
     }
 
+    fn account(&self) -> &str {
+        &self.account
+    }
+
     fn print_kind(&self) -> PrintKind {
         PrintKind::Sha256
     }

@@ -384,6 +384,10 @@ impl Remote for OneDrive {
         Kind::OneDrive
     }
 
+    fn account(&self) -> &str {
+        &self.account
+    }
+
     fn print_kind(&self) -> PrintKind {
         PrintKind::QuickXor
     }
