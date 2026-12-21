@@ -5,6 +5,7 @@
 mod http;
 mod kind;
 mod secret;
+mod signin;
 #[cfg(test)]
 mod test_server;
 
