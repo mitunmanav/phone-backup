@@ -208,16 +208,207 @@ const NTFS: [u64; 2] = [0x7366_746e, 0x5346_544e];
 
 /// The number Linux gives the kind of the drive holding `path` (statfs, `f_type`), or None when
 /// it cannot be asked. `path` may not exist yet: the nearest folder that does answers for it.
+/// A FUSE drive gives the number of the kind it runs, where that is found ([`fuse_kind`]).
 #[cfg(target_os = "linux")]
 fn drive_number(path: &Path) -> Option<u64> {
     let at = path.ancestors().find(|p| p.exists())?;
-    rustix::fs::statfs(at).ok().map(|stat| stat.f_type as u64)
+    match rustix::fs::statfs(at).ok()?.f_type as u64 {
+        FUSE => Some(fuse_kind(at).unwrap_or(FUSE)),
+        kind => Some(kind),
+    }
+}
+
+/// How long a FUSE drive's kind, once found, is taken as known: a backup asks for each file,
+/// and finding it reads the system's list of drives. A drive is not swapped for another under
+/// one name that fast.
+#[cfg(target_os = "linux")]
+const FUSE_KIND_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// FUSE drives' kinds found lately, by device number: when each was found, and the kind.
+#[cfg(target_os = "linux")]
+type FuseKinds = std::collections::HashMap<u64, (std::time::Instant, Option<u64>)>;
+
+#[cfg(target_os = "linux")]
+static FUSE_KINDS: std::sync::Mutex<Option<FuseKinds>> = std::sync::Mutex::new(None);
+
+/// The number of the kind the FUSE drive holding the folder `at` runs (NTFS, exFAT or FAT), as
+/// the kernel's own driver for it gives; None when it is not found. The helper program does not
+/// say: the kind comes from the drive's line in /proc/self/mountinfo ([`kind_of_fuse_mount`]).
+#[cfg(target_os = "linux")]
+fn fuse_kind(at: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = fs::metadata(at).ok()?.dev();
+    let mut kinds = FUSE_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let kinds = kinds.get_or_insert_with(Default::default);
+    if let Some((when, kind)) = kinds.get(&dev)
+        && when.elapsed() < FUSE_KIND_KEPT
+    {
+        return *kind;
+    }
+    let kind = (|| {
+        let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let real = fs::canonicalize(at).ok()?;
+        let number = (rustix::fs::major(dev), rustix::fs::minor(dev));
+        kind_of_fuse_mount(&mounts, number, &real, &read_start)
+    })();
+    kinds.insert(dev, (std::time::Instant::now(), kind));
+    kind
+}
+
+/// Up to the first `most` bytes of the file at `path`; None when it cannot be read.
+#[cfg(target_os = "linux")]
+fn read_start(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let mut start = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(most)
+        .read_to_end(&mut start)
+        .ok()?;
+    Some(start)
+}
+
+/// The kind of the FUSE drive whose device number is `number` and that holds `real` (a path
+/// with every link followed), from `mounts`, the text of /proc/self/mountinfo, and `read`, which
+/// reads the start of a file. In order: the mount's own type, as `fuseblk.ntfs-3g`; else, for a
+/// drive on a disk (`fuseblk`), the kind the system's device manager (udev) found on that disk;
+/// else the disk's first sector, or that of the file a loop drive is made from, when they can
+/// be read.
+#[cfg(target_os = "linux")]
+fn kind_of_fuse_mount(
+    mounts: &str,
+    (major, minor): (u32, u32),
+    real: &Path,
+    read: &dyn Fn(&Path, u64) -> Option<Vec<u8>>,
+) -> Option<u64> {
+    let (fstype, source) = mount_of(mounts, &format!("{major}:{minor}"), real)?;
+    let (base, subtype) = fstype.split_once('.').unwrap_or((&fstype, ""));
+    if let Some(kind) = kind_named(subtype) {
+        return Some(kind);
+    }
+    if base != "fuseblk" {
+        return None;
+    }
+    let udev = read(
+        Path::new(&format!("/run/udev/data/b{major}:{minor}")),
+        64 * 1024,
+    )
+    .and_then(|text| {
+        String::from_utf8_lossy(&text)
+            .lines()
+            .find_map(|l| l.strip_prefix("E:ID_FS_TYPE=").and_then(kind_named))
+    });
+    let loop_file = || {
+        let named = read(
+            Path::new(&format!("/sys/dev/block/{major}:{minor}/loop/backing_file")),
+            4096,
+        )?;
+        let named = String::from_utf8(named).ok()?;
+        read(Path::new(named.trim_end_matches('\n')), 512)
+    };
+    udev.or_else(|| {
+        let sector = match source.starts_with("/dev/") {
+            true => read(Path::new(&source), 512),
+            false => None,
+        };
+        sector.or_else(loop_file).and_then(|s| kind_of_sector(&s))
+    })
+}
+
+/// The type and the source of the drive in `mounts` (the text of /proc/self/mountinfo) whose
+/// device number is `number` (`major:minor`) and that holds `real`: of those with that number,
+/// the one mounted on the longest folder above `real`, else the last listed.
+#[cfg(target_os = "linux")]
+fn mount_of(mounts: &str, number: &str, real: &Path) -> Option<(String, String)> {
+    let mut found: Option<(usize, String, String)> = None;
+    for line in mounts.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let (Some(&dev), Some(&point)) = (fields.get(2), fields.get(4)) else {
+            continue;
+        };
+        let after = fields.iter().position(|f| *f == "-").map(|at| at + 1);
+        let (Some(fstype), Some(source)) = (
+            after.and_then(|at| fields.get(at)),
+            after.and_then(|at| fields.get(at + 1)),
+        ) else {
+            continue;
+        };
+        if dev != number {
+            continue;
+        }
+        let point = unescaped(point);
+        let depth = match real.starts_with(&point) {
+            true => point.len(),
+            false => 0,
+        };
+        if found.as_ref().is_none_or(|(best, ..)| depth >= *best) {
+            found = Some((depth, fstype.to_string(), unescaped(source)));
+        }
+    }
+    found.map(|(_, fstype, source)| (fstype, source))
+}
+
+/// A path as /proc/self/mountinfo writes it, with a space, tab, line end or backslash as `\`
+/// and three octal digits, made plain again.
+#[cfg(target_os = "linux")]
+fn unescaped(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let code = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| b == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)))
+            .and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        match code {
+            Some(c) => {
+                out.push(c);
+                i += 4;
+            }
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The number of the kind a FUSE helper program or the device manager names (`ntfs`,
+/// `ntfs-3g`, `lowntfs-3g`, `exfat`, `vfat`…); None for any other.
+#[cfg(target_os = "linux")]
+fn kind_named(name: &str) -> Option<u64> {
+    let name = name.trim().to_ascii_lowercase();
+    if name.contains("ntfs") {
+        Some(NTFS[0])
+    } else if name.contains("exfat") {
+        Some(EXFAT)
+    } else if ["vfat", "msdos", "fat", "fat32", "fusefat"].contains(&name.as_str()) {
+        Some(MSDOS)
+    } else {
+        None
+    }
+}
+
+/// The kind of drive whose first sector is `sector`: NTFS and exFAT name themselves at byte 3,
+/// FAT32 at byte 82 and older FAT at byte 54.
+#[cfg(target_os = "linux")]
+fn kind_of_sector(sector: &[u8]) -> Option<u64> {
+    let at = |from: usize, word: &[u8]| sector.get(from..from + word.len()) == Some(word);
+    if at(3, b"NTFS    ") {
+        Some(NTFS[0])
+    } else if at(3, b"EXFAT   ") {
+        Some(EXFAT)
+    } else if at(82, b"FAT32   ") || at(54, b"FAT1") {
+        Some(MSDOS)
+    } else {
+        None
+    }
 }
 
 /// True when the drive holding `path` is FAT or exFAT, as on Windows. Linux names the kind of
 /// drive by a number (statfs). A drive run by a helper program (FUSE: exFAT and NTFS drives on
-/// older systems) does not say which kind it is, and counts as FAT, as does a drive that cannot
-/// be asked: its allowances stay.
+/// older systems) counts as the kind it runs; one whose kind is not found counts as FAT, as does
+/// a drive that cannot be asked: its allowances stay.
 #[cfg(target_os = "linux")]
 pub fn is_fat(path: &Path) -> bool {
     drive_number(path).is_none_or(fat_kind)
@@ -1827,6 +2018,100 @@ mod tests {
         for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
             assert!(!fat_kind(exact), "{exact:#x}");
         }
+    }
+
+    /// A small /proc/self/mountinfo: the system drive, a USB stick run by a FUSE helper that
+    /// does not say its kind (in a folder with a space), a network folder, and a stick whose
+    /// helper names itself.
+    #[cfg(target_os = "linux")]
+    const MOUNTS: &str = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+45 22 8:17 / /media/ann/My\\040Stick rw,nosuid,nodev shared:30 - fuseblk /dev/sdb1 rw,user_id=0,group_id=0,allow_other,blksize=4096
+46 22 0:52 / /home/ann/remote rw shared:31 - fuse.sshfs ann@host:/ rw,user_id=1000
+47 22 8:33 / /media/ann/Other rw shared:32 - fuseblk.ntfs-3g /dev/sdc1 rw
+48 22 7:0 / /mnt/drive rw shared:33 - fuseblk /dev/loop0 rw
+";
+
+    /// A first sector with `word` at byte `at`.
+    #[cfg(target_os = "linux")]
+    fn sector(at: usize, word: &[u8]) -> Vec<u8> {
+        let mut sector = vec![0u8; 512];
+        sector[at..at + word.len()].copy_from_slice(word);
+        sector
+    }
+
+    /// A FUSE drive counts as the kind it runs: from its own type, from what the device
+    /// manager found on its disk, or from the disk's first sector, or that of the file a loop
+    /// drive is made from. A FUSE drive of a kind not found stays unknown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fuse_drive_counts_as_the_kind_it_runs() {
+        let stick = Path::new("/media/ann/My Stick/Backups");
+        let kind = |number, at: &Path, files: &[(&str, Vec<u8>)]| {
+            let files: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(p, b)| (p.to_string(), b.clone()))
+                .collect();
+            kind_of_fuse_mount(MOUNTS, number, at, &move |path: &Path, most: u64| {
+                files
+                    .iter()
+                    .find(|(p, _)| Path::new(p) == path)
+                    .map(|(_, b)| b.iter().take(most as usize).copied().collect())
+            })
+        };
+        let udev =
+            |fs: &str| format!("S:disk/by-uuid/1\nE:ID_FS_TYPE={fs}\nE:ID_FS_USAGE=filesystem\n");
+        let ntfs = Some(0x7366_746e);
+
+        assert_eq!(
+            kind(
+                (8, 17),
+                stick,
+                &[("/run/udev/data/b8:17", udev("ntfs").into())]
+            ),
+            ntfs
+        );
+        assert_eq!(
+            kind(
+                (8, 17),
+                stick,
+                &[("/run/udev/data/b8:17", udev("exfat").into())]
+            ),
+            Some(0x2011_bab0)
+        );
+        let exfat_disk = ("/dev/sdb1", sector(3, b"EXFAT   "));
+        assert_eq!(kind((8, 17), stick, &[exfat_disk]), Some(0x2011_bab0));
+        let fat32_disk = ("/dev/sdb1", sector(82, b"FAT32   "));
+        assert_eq!(kind((8, 17), stick, &[fat32_disk]), Some(0x4d44));
+        // Named by its helper: nothing else is read.
+        assert_eq!(kind((8, 33), Path::new("/media/ann/Other"), &[]), ntfs);
+        // A drive made from a file, as the CI drives are.
+        let image = [
+            (
+                "/sys/dev/block/7:0/loop/backing_file",
+                b"/tmp/drive.img\n".to_vec(),
+            ),
+            ("/tmp/drive.img", sector(3, b"NTFS    ")),
+        ];
+        assert_eq!(kind((7, 0), Path::new("/mnt/drive/tmp"), &image), ntfs);
+        // Not found: a disk that cannot be read, a network folder, a drive not listed.
+        assert_eq!(kind((8, 17), stick, &[]), None);
+        assert_eq!(kind((8, 17), stick, &[("/dev/sdb1", vec![0; 512])]), None);
+        assert_eq!(kind((0, 52), Path::new("/home/ann/remote/x"), &[]), None);
+        assert_eq!(kind((9, 9), stick, &[]), None);
+    }
+
+    /// The drive holding a path is the one mounted on the longest folder above it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mount_holding_a_path_is_the_nearest_above_it() {
+        let bind = "50 22 8:17 /Backups /home/ann/Backups rw - fuseblk /dev/sdb1 rw\n51 22 8:17 / /media/x rw - fuseblk.exfat /dev/sdb1 rw\n";
+        let at = |p: &str| mount_of(bind, "8:17", Path::new(p)).map(|(t, _)| t);
+
+        assert_eq!(at("/home/ann/Backups/Pixel"), Some("fuseblk".into()));
+        assert_eq!(at("/media/x/Backups"), Some("fuseblk.exfat".into()));
+        let (_, source) = mount_of(MOUNTS, "8:17", Path::new("/media/ann/My Stick")).unwrap();
+        assert_eq!(source, "/dev/sdb1");
+        assert_eq!(unescaped(r"/media/a\040b\134c\x"), r"/media/a b\c\x");
     }
 
     /// FAT, exFAT and FUSE drives ignore letter case in names on Linux; ext4, btrfs, XFS,

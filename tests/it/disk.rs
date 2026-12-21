@@ -130,14 +130,13 @@ fn the_drive_under_the_temporary_folder_is_told_apart() {
 
     assert_eq!(phone_backup::disk::is_fat32(&tmp), kind == "vfat", "{kind}");
     assert_eq!(phone_backup::disk::is_fat32(&at), kind == "vfat", "{kind}");
-    // ntfs-3g is a FUSE drive, which does not say its kind and so keeps FAT's allowances.
-    let fat = ["vfat", "exfat", "ntfs-3g"].contains(&kind.as_str());
+    // ntfs-3g is a FUSE drive, which does not say its kind itself: it is found, and is exact.
+    let fat = ["vfat", "exfat"].contains(&kind.as_str());
     assert_eq!(phone_backup::disk::is_fat(&tmp), fat, "{kind}");
     let count = match kind.as_str() {
         "btrfs" => phone_backup::disk::NameCount::Bytes,
         _ => phone_backup::disk::NameCount::Utf16,
     };
     assert_eq!(phone_backup::disk::name_count(&tmp), count, "{kind}");
-    let blind = ["vfat", "exfat", "ntfs-3g"].contains(&kind.as_str());
-    assert_eq!(phone_backup::disk::ignores_case(&tmp), blind, "{kind}");
+    assert_eq!(phone_backup::disk::ignores_case(&tmp), fat, "{kind}");
 }
