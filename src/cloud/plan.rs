@@ -121,6 +121,12 @@ pub fn plan(
     }
     move_replaced_into_history(&mut out, record, &held);
     trash_pruned_runs(&mut out, local);
+    // What a send cut off between its two steps left: never a file of the backup.
+    for e in cloud {
+        if e.rel.ends_with(crate::cloud::send::SENDING) && !here.contains(e.rel.as_str()) {
+            out.trash.push(e.rel.clone());
+        }
+    }
     Ok(out)
 }
 
@@ -663,6 +669,21 @@ pub(crate) mod tests {
                 send_holds_every_file_and_loses_none(&before, &after)?;
             }
         }
+    }
+
+    #[test]
+    fn a_half_finished_replacement_left_by_a_cut_send_goes_to_the_bin() {
+        let (local, shas) = backup(&[("files/a.txt", "v1")]);
+        let (record, mut listed) = sent(&local, &shas);
+        listed.push(Entry {
+            rel: "files/a.txt.pbsend".into(),
+            len: 2,
+            print: None,
+        });
+
+        let plan = plan(&local, &record, &listed, &hasher(&shas)).unwrap();
+
+        assert_eq!(plan.trash, ["files/a.txt.pbsend"]);
     }
 
     #[test]

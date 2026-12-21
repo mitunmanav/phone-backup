@@ -11,6 +11,7 @@ mod manifest;
 mod plan;
 mod remote;
 mod secret;
+mod send;
 mod signin;
 #[cfg(test)]
 mod test_server;
@@ -24,3 +25,4 @@ pub use manifest::{
 pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
+pub use send::{SENDING, send_file};

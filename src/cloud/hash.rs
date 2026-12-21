@@ -93,6 +93,37 @@ impl QuickXor {
     }
 }
 
+/// The fingerprint a company of kind `kind` gives for the file at `path`, worked out here from
+/// the file itself; `sha256` is used as it is where the company gives SHA-256.
+pub(crate) fn print_of(
+    kind: crate::cloud::remote::PrintKind,
+    path: &std::path::Path,
+    sha256: &str,
+) -> std::io::Result<String> {
+    use crate::cloud::remote::PrintKind;
+    use std::io::Read;
+    if kind == PrintKind::Sha256 {
+        return Ok(sha256.to_string());
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0; 1 << 18];
+    let (mut dropbox, mut quick) = (DropboxHash::default(), QuickXor::default());
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        match kind {
+            PrintKind::Dropbox => dropbox.update(&buf[..n]),
+            _ => quick.update(&buf[..n]),
+        }
+    }
+    Ok(match kind {
+        PrintKind::Dropbox => dropbox.finish(),
+        _ => quick.finish(),
+    })
+}
+
 /// `bytes` in standard base64, with `=` padding.
 pub(crate) fn base64(bytes: &[u8]) -> String {
     let mut out = crate::cloud::signin::base64url(bytes)
