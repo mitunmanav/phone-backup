@@ -3,6 +3,7 @@
 //! user signed in to, and only while a send, download, check or clean-up runs.
 
 mod claim;
+mod dropbox;
 mod error;
 mod gdrive;
 mod hash;
@@ -19,6 +20,7 @@ mod signin;
 mod test_server;
 
 pub use claim::{CLOUD_LOCK, Claim};
+pub use dropbox::{DROPBOX_PORT, Dropbox, DropboxEndpoints};
 pub use error::CloudError;
 pub use gdrive::{GoogleDrive, GoogleEndpoints};
 pub use kind::{AppIds, Kind};
