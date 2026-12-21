@@ -23,6 +23,10 @@ pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use staging::drive_flushes;
+#[cfg(target_os = "linux")]
+pub use staging::flush_drive;
 #[cfg(test)]
 pub(crate) use staging::{
     After, Killable, Step as WriteStep, count_walk, cut_here, cut_off, fail_at as fail_writes_at,

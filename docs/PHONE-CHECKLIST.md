@@ -664,3 +664,6 @@ app installed from its `.deb` or `.rpm` and built with its phone helper (`build-
 150. [manual] Wi-Fi: pair the phone for wireless debugging and back up over Wi-Fi.
 151. [manual] Uninstall the package. Look for: backups stay where they are; the program, the udev
      rule and the menu entry are gone.
+152. [manual] Back up to a USB stick, pull the stick out 2 seconds after Done, plug it back in and
+     press Verify. Look for: Verify passes. Do the same with Free up space: every phone file it
+     deleted is still in the backup.

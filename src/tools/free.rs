@@ -256,6 +256,9 @@ pub fn delete_from_phone(
     // The files whose step was sent, those whose copy in the backup did not match, and those
     // never reached.
     let (mut sent, mut unmatched, mut not_reached) = (Vec::new(), 0, 0);
+    // Whether the backup's drive has written out everything it kept in memory.
+    #[cfg(target_os = "linux")]
+    let mut flushed = false;
     // One line's files at a time: a long list never keeps thousands of files open at once.
     for (range, _) in step_lines(&steps, DELETED) {
         if job::stopped() || !phone.connected() {
@@ -277,6 +280,17 @@ pub fn delete_from_phone(
             .collect();
         unmatched += range.len() - good.len();
         let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
+        // Linux keeps writes to a USB drive in memory for a while: before the first phone file
+        // goes, the drive writes the backup out, so the copy left is never one only in memory.
+        #[cfg(target_os = "linux")]
+        if !these.is_empty() && !flushed {
+            if let Err(e) = disk::flush_drive(root) {
+                return Err(format!(
+                    "Nothing was deleted from the phone: the drive the backup is on could not finish saving it ({e}). Check that the drive is still plugged in, then try again."
+                ));
+            }
+            flushed = true;
+        }
         for (_, line) in step_lines(&these, DELETED) {
             // A cable pulled mid-line must not stop a file half way, moved aside and not back.
             // Each step hashes its file again, so a line of big videos can take the phone
@@ -780,6 +794,55 @@ mod tests {
         assert!(lines.len() > 1, "{lines:?}");
         assert_eq!(lines.iter().map(|(steps, _)| steps).sum::<usize>(), 60);
         assert!(lines.iter().all(|(steps, open)| steps == open), "{lines:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_drive_writes_out_the_backup_before_the_first_phone_delete() {
+        let (_dir, dir) = real_dir();
+        let files = many_saved(&dir, 60);
+        let before = disk::drive_flushes();
+        // How many times the drive had written out when each delete line was sent.
+        let lines = std::sync::Mutex::new(Vec::new());
+        let phone = ShellOnly {
+            run: |line: &str| {
+                if line.contains("mv ") {
+                    lines.lock().unwrap().push(disk::drive_flushes() - before);
+                }
+                Some(String::new())
+            },
+            there: || true,
+        };
+
+        delete_from_phone(&phone, &dir, &files).unwrap();
+
+        let lines = lines.into_inner().unwrap();
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines.iter().all(|&flushed| flushed == 1), "{lines:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_deleted_from_the_phone_when_the_drive_cannot_write_the_backup_out() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/a.jpg", "photo");
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let phone = ShellOnly {
+            run: |line: &str| {
+                if line.contains("mv ") {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(String::new())
+            },
+            there: || true,
+        };
+
+        disk::fail_writes_at(Some(disk::WriteStep::Sync));
+        let e = delete_from_phone(&phone, &dir, &[file]).unwrap_err();
+        disk::fail_writes_at(None);
+
+        assert!(e.starts_with("Nothing was deleted from the phone"), "{e}");
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]

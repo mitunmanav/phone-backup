@@ -374,6 +374,33 @@ fn flush(path: &Path) -> io::Result<()> {
     fs::OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
+/// Makes the drive that holds `path` write out every change it still keeps in memory. Linux
+/// keeps writes to a USB drive in memory for up to about half a minute, where Windows writes
+/// them out at once: a drive pulled out right after a job could lose the job's newest files, and
+/// a FAT drive could be damaged. The nearest folder of `path` that is there is used, so a folder
+/// just moved away still finds its drive. A drive that could not write something out says so.
+#[cfg(target_os = "linux")]
+pub fn flush_drive(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        FLUSHES.set(FLUSHES.get() + 1);
+        if FAIL_AT.get() == Some(Step::Sync) {
+            return Err(io::Error::other("a test made the drive fail to write out"));
+        }
+    }
+    let at = path
+        .ancestors()
+        .find_map(|p| File::open(p).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no folder of it is there"))?;
+    rustix::fs::syncfs(&at).map_err(io::Error::from)
+}
+
+/// How many times this thread has had a drive write out. Tests only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn drive_flushes() -> usize {
+    FLUSHES.get()
+}
+
 /// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
 /// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
 /// name, and takes its real name in one rename once every file in it is whole and flushed, as an
@@ -446,6 +473,9 @@ thread_local! {
     static FAIL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// The cut [`cut_off`] has asked for.
     static CUT: std::cell::Cell<Option<Cut>> = const { std::cell::Cell::new(None) };
+    /// How many times [`flush_drive`] ran on this thread.
+    #[cfg(target_os = "linux")]
+    static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What the steps after the one [`cut_off`] fails do.

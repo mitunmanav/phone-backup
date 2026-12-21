@@ -290,6 +290,12 @@ impl Drop for BackupLock {
         if last && mine() {
             let _ = fs::remove_file(&self.path);
         }
+        // Linux keeps writes to a USB drive in memory for a while: once no job uses the backup,
+        // its drive writes everything out, so a drive pulled out after Done holds the whole job.
+        #[cfg(target_os = "linux")]
+        if last {
+            let _ = super::flush_drive(&self.path);
+        }
     }
 }
 
@@ -455,5 +461,20 @@ mod tests {
         drop(lock);
         let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_drive_writes_everything_out_once_the_last_job_lets_go_of_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_backup(dir.path()).unwrap();
+        let second = lock_backup(dir.path()).unwrap();
+        let before = crate::disk::drive_flushes();
+
+        drop(second);
+        assert_eq!(crate::disk::drive_flushes(), before);
+        drop(first);
+
+        assert_eq!(crate::disk::drive_flushes(), before + 1);
     }
 }
