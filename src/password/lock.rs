@@ -401,7 +401,7 @@ pub(super) fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, St
         && let Some(key) = &key
         && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(key))
         && (*l, *t) == (len, time)
-        && !(cfg!(target_os = "linux") && just_saved(time))
+        && !just_saved(time)
     {
         return Ok(Some(lock.clone()));
     }
@@ -1319,6 +1319,42 @@ mod tests {
         make_recovery(root).unwrap();
 
         assert_eq!(lock_of(root).unwrap().unwrap().salt, other.salt);
+    }
+
+    #[test]
+    fn a_change_saved_again_within_the_same_step_is_seen_by_the_next_read() {
+        let root = Folder::new();
+        let root = root.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        let main = root.join(LOCK);
+        fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(SystemTime::now())
+            .unwrap();
+        let when = fs::metadata(&main).unwrap().modified().unwrap();
+        let mut other = lock_of(root).unwrap().unwrap();
+        let before = other.salt.clone();
+        // Another program saves a change of the same size and puts the time back, as a FAT
+        // drive does for a save within the same 2-second step.
+        other.salt[0] ^= 1;
+        other.sign(&key(root).unwrap());
+        assert_eq!(
+            other.to_json().len(),
+            fs::read_to_string(&main).unwrap().len()
+        );
+        fs::write(&main, other.to_json()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+
+        let seen = lock_of(root).unwrap().unwrap();
+        assert_ne!(seen.salt, before);
+        assert_eq!(seen.salt, other.salt);
     }
 
     #[test]
