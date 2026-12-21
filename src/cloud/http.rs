@@ -175,6 +175,9 @@ impl Web {
         let config = ureq::Agent::config_builder()
             // A refusal is an answer to read, not an error to lose its words in.
             .http_status_as_error(false)
+            // Google answers a part of an upload with 308, which is not a redirect there; the one
+            // redirect the app follows, a download's, is followed in `send_to`.
+            .max_redirects(0)
             .timeout_connect(Some(CONNECT))
             .timeout_per_read(Some(IDLE))
             .timeout_per_write(Some(IDLE))
@@ -203,7 +206,27 @@ impl Web {
     /// contents. The reply's own body is left empty; an answer that is not a success is read
     /// whole instead, for its error words.
     pub(crate) fn send_to(&self, call: &Call, to: &mut dyn Write) -> Result<Reply, WebError> {
-        let (mut reply, body) = self.start(call)?;
+        let (mut reply, mut body) = self.start(call)?;
+        // A company may answer a download with the address the file is really at (OneDrive
+        // does): it is followed once, over https, without the sign-in key, which that address
+        // does not need and must never be handed.
+        if matches!(reply.status, 301 | 302 | 303 | 307)
+            && let Some(at) = reply.header("Location").map(str::to_string)
+        {
+            if !at.starts_with("https://") && !cfg!(test) {
+                return Err(WebError::Other(
+                    "a download sent elsewhere than https".into(),
+                ));
+            }
+            let mut again = Call::get(at);
+            again.headers = call
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("Authorization"))
+                .cloned()
+                .collect();
+            (reply, body) = self.start(&again)?;
+        }
         if !reply.ok() {
             reply.body = body
                 .into_with_config()
@@ -564,6 +587,38 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert!(reply.body.is_empty());
         assert_eq!(saved, b"file contents");
+    }
+
+    #[test]
+    fn a_308_is_an_answer_not_a_redirect() {
+        let server = Server::start(|_| Answer::status(308).header("Range", "bytes=0-9"));
+
+        let reply = Web::new().send(&Call::put(server.url("/session"))).unwrap();
+
+        assert_eq!(reply.status, 308);
+        assert_eq!(reply.header("range"), Some("bytes=0-9"));
+    }
+
+    #[test]
+    fn a_download_sent_elsewhere_is_followed_once_without_the_key() {
+        let file = Server::start(|_| Answer::status(200).body(b"contents"));
+        let to = file.url("/really/here");
+        let api = Server::start(move |_| Answer::status(302).header("Location", &to));
+        let mut saved = Vec::new();
+
+        let reply = Web::new()
+            .send_to(
+                &Call::get(api.url("/content"))
+                    .bearer("secret")
+                    .header("Range", "bytes=2-"),
+                &mut saved,
+            )
+            .unwrap();
+
+        assert_eq!((reply.status, saved.as_slice()), (200, &b"contents"[..]));
+        let seen = &file.seen()[0];
+        assert_eq!(seen.header("authorization"), None);
+        assert_eq!(seen.header("range"), Some("bytes=2-"));
     }
 
     #[test]
