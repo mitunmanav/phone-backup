@@ -36,8 +36,11 @@ if ldd /usr/bin/phone-backup | grep 'not found'; then
   echo "The program needs a library the package does not bring." >&2
   exit 1
 fi
+# The list is read whole first: grep stops at its first match, and on a system with many
+# libraries ldconfig, cut off as it still writes, would fail the line under pipefail.
+libs="$(ldconfig -p)"
 for lib in libEGL.so.1 libxkbcommon-x11.so.0 libwayland-client.so.0; do
-  ldconfig -p | grep -q "$lib" || { echo "The package did not bring $lib." >&2; exit 1; }
+  grep -qF "$lib" <<<"$libs" || { echo "The package did not bring $lib." >&2; exit 1; }
 done
 for tool in curl xdg-open; do
   command -v "$tool" >/dev/null || { echo "The package did not bring $tool." >&2; exit 1; }
