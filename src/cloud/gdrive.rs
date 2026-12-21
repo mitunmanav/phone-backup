@@ -10,7 +10,7 @@ use crate::cloud::secret::Vault;
 use crate::cloud::signin::{Keys, OAuth, connect};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
 /// The app's folder in My Drive.
@@ -18,6 +18,10 @@ const ROOT_NAME: &str = "Phone Backup";
 const FOLDER: &str = "application/vnd.google-apps.folder";
 /// The fields asked for each file.
 const FILE_FIELDS: &str = "id,name,parents,mimeType,size,sha256Checksum";
+/// Files up to this size go up in one request; bigger ones in a resumable session.
+const ONE_REQUEST: u64 = 5 << 20;
+/// The size of each part of a resumable upload: Google takes multiples of 256 KiB.
+const PART: u64 = 32 * (256 << 10);
 
 /// Google's addresses. The app always uses the real ones; tests point them at 127.0.0.1.
 #[derive(Clone, Debug)]
@@ -395,9 +399,14 @@ impl Remote for GoogleDrive {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         let folder = self.folder(parent(rel))?;
         let existing = self.node(rel)?.filter(|n| !n.folder).map(|n| n.id);
-        let _ = resume;
-        let file = self.upload_whole(name, &folder, existing.as_deref(), src, len)?;
-        sent(len);
+        if len <= ONE_REQUEST && resume.load().is_none() {
+            let file = self.upload_whole(name, &folder, existing.as_deref(), src, len)?;
+            sent(len);
+            return self.noted(rel, &file);
+        }
+        let file =
+            self.upload_in_parts(name, &folder, existing.as_deref(), src, len, resume, sent)?;
+        resume.clear();
         self.noted(rel, &file)
     }
 
@@ -520,6 +529,182 @@ impl GoogleDrive {
         };
         self.ask(call.bytes(&content, body))
     }
+
+    /// Sends a file in parts through a resumable session, carrying on a session saved in
+    /// `resume` from the byte Google says it has.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_in_parts(
+        &self,
+        name: &str,
+        folder: &str,
+        existing: Option<&str>,
+        src: &mut dyn Source,
+        len: u64,
+        resume: &dyn Resume,
+        sent: &dyn Fn(u64),
+    ) -> Result<Value, CloudError> {
+        let mut session = resume.load();
+        let mut at = 0;
+        if let Some(url) = &session {
+            match self.uploaded(url, len)? {
+                Uploaded::Done(file) => return Ok(file),
+                Uploaded::Upto(n) => at = n,
+                Uploaded::Gone => session = None,
+            }
+        }
+        let session = match session {
+            Some(url) => url,
+            None => {
+                at = 0;
+                let url = self.start_session(name, folder, existing, len)?;
+                resume.save(&url);
+                url
+            }
+        };
+        sent(at);
+        let mut part = vec![0u8; PART.min(len.max(1)) as usize];
+        let mut stalls = 0;
+        loop {
+            if crate::job::stopped() {
+                return Err(CloudError::Stopped);
+            }
+            src.seek(SeekFrom::Start(at))
+                .map_err(|e| CloudError::Other(format!("Could not read the file to send: {e}.")))?;
+            let n = PART.min(len - at) as usize;
+            src.read_exact(&mut part[..n])
+                .map_err(|e| CloudError::Other(format!("Could not read the file to send: {e}.")))?;
+            let range = match n {
+                0 => format!("bytes */{len}"),
+                _ => format!("bytes {at}-{}/{len}", at + n as u64 - 1),
+            };
+            let call = Call::put(&session)
+                .header("Content-Range", range)
+                .bytes("application/octet-stream", part[..n].to_vec());
+            let next = match self.keys.send_once(&call)? {
+                Ok(reply) if reply.status == 200 || reply.status == 201 => {
+                    sent(len);
+                    return reply
+                        .json()
+                        .map_err(|e| CloudError::Other(e.words("Google")));
+                }
+                Ok(reply) if reply.status == 308 => upto(&reply),
+                Ok(reply) if reply.status == 404 || reply.status == 410 => {
+                    resume.clear();
+                    return Err(CloudError::Other(
+                        "Google ended the upload session. Press Try again to start that file again."
+                            .into(),
+                    ));
+                }
+                Ok(reply) if reply.status < 500 && reply.status != 429 => {
+                    return Err(refused(&reply));
+                }
+                // Cut off or busy: ask Google how much arrived before going on.
+                _ => {
+                    stalls += 1;
+                    if stalls > 8
+                        || !self
+                            .wait
+                            .wait(std::time::Duration::from_secs(1 << stalls.min(6)))
+                    {
+                        return Err(CloudError::Other(
+                            "The connection to Google kept dropping. The upload carries on from where it stopped next time.".into(),
+                        ));
+                    }
+                    match self.uploaded(&session, len)? {
+                        Uploaded::Done(file) => {
+                            sent(len);
+                            return Ok(file);
+                        }
+                        Uploaded::Upto(n) => n,
+                        Uploaded::Gone => {
+                            resume.clear();
+                            return Err(CloudError::Other(
+                                "Google ended the upload session. Press Try again to start that file again.".into(),
+                            ));
+                        }
+                    }
+                }
+            };
+            if next > at {
+                stalls = 0;
+            }
+            at = next.min(len);
+            sent(at);
+        }
+    }
+
+    /// Opens a resumable session for a new file in `folder`, or new contents of `existing`.
+    fn start_session(
+        &self,
+        name: &str,
+        folder: &str,
+        existing: Option<&str>,
+        len: u64,
+    ) -> Result<String, CloudError> {
+        let (call, meta) = match existing {
+            Some(id) => (
+                Call::patch(self.api(&format!(
+                    "/upload/drive/v3/files/{id}?uploadType=resumable&fields={FILE_FIELDS}"
+                ))),
+                json!({}),
+            ),
+            None => (
+                Call::post(self.api(&format!(
+                    "/upload/drive/v3/files?uploadType=resumable&fields={FILE_FIELDS}"
+                ))),
+                json!({"name": name, "parents": [folder]}),
+            ),
+        };
+        let reply = self.send(
+            call.header("X-Upload-Content-Type", "application/octet-stream")
+                .header("X-Upload-Content-Length", len.to_string())
+                .json(&meta),
+        )?;
+        if !reply.ok() {
+            return Err(refused(&reply));
+        }
+        reply
+            .header("Location")
+            .filter(|l| l.starts_with(&self.ends.api))
+            .map(str::to_string)
+            .ok_or_else(|| CloudError::Other("Google gave no upload session.".into()))
+    }
+
+    /// How far the session `url` got.
+    fn uploaded(&self, url: &str, len: u64) -> Result<Uploaded, CloudError> {
+        let call = Call::put(url)
+            .header("Content-Range", format!("bytes */{len}"))
+            .bytes("application/octet-stream", Vec::new());
+        let reply = self.send(call)?;
+        Ok(match reply.status {
+            200 | 201 => Uploaded::Done(
+                reply
+                    .json()
+                    .map_err(|e| CloudError::Other(e.words("Google")))?,
+            ),
+            308 => Uploaded::Upto(upto(&reply)),
+            404 | 410 => Uploaded::Gone,
+            _ => return Err(refused(&reply)),
+        })
+    }
+}
+
+/// Where a resumable session stands.
+enum Uploaded {
+    Done(Value),
+    /// The bytes Google has, counted from the start.
+    Upto(u64),
+    /// Google no longer knows the session (it lasts a week).
+    Gone,
+}
+
+/// The bytes a `308` says arrived: its `Range: bytes=0-N` is N+1; no `Range`, none yet.
+fn upto(reply: &Reply) -> u64 {
+    reply
+        .header("Range")
+        .and_then(|r| r.strip_prefix("bytes=0-"))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .map_or(0, |n| n + 1)
 }
 
 /// Drive's `about` for the account: who it is and how full.
@@ -1108,6 +1293,165 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(revoke.text(), "token=r1");
         assert_eq!(d.space().unwrap_err(), CloudError::SignInAgain("Google"));
+    }
+
+    /// A resume place kept in memory.
+    #[derive(Default)]
+    pub(crate) struct Kept(pub(crate) Mutex<Option<String>>);
+
+    impl Resume for Kept {
+        fn load(&self) -> Option<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, session: &str) {
+            *self.0.lock().unwrap() = Some(session.into());
+        }
+        fn clear(&self) {
+            *self.0.lock().unwrap() = None;
+        }
+    }
+
+    fn video(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 253) as u8).collect()
+    }
+
+    #[test]
+    fn a_big_file_goes_up_in_parts_of_256_kib_multiples() {
+        let (d, fake, server) = drive();
+        let bytes = video(ONE_REQUEST as usize + PART as usize + 12_345);
+        let heard = Mutex::new(Vec::new());
+
+        let got = d
+            .upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                bytes.len() as u64,
+                &Kept::default(),
+                &|n| heard.lock().unwrap().push(n),
+            )
+            .unwrap();
+
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+        assert_eq!(got.len, bytes.len() as u64);
+        let parts = server
+            .seen()
+            .iter()
+            .filter(|s| s.path.contains("upload_id"))
+            .count();
+        assert_eq!(parts, 2, "{parts}");
+        assert_eq!(heard.lock().unwrap().last(), Some(&(bytes.len() as u64)));
+    }
+
+    #[test]
+    fn a_part_cut_off_carries_on_from_the_byte_google_has() {
+        let (d, fake, _server) = drive_with(FakeDrive {
+            cut_next_part_at: Mutex::new(Some(100_000)),
+            ..FakeDrive::default()
+        });
+        let bytes = video(ONE_REQUEST as usize + 1);
+
+        d.upload(
+            "Pixel_1/files/v.mp4",
+            &mut std::io::Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            &Kept::default(),
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+    }
+
+    #[test]
+    fn an_upload_stopped_part_way_carries_on_inside_the_file_next_time() {
+        let (mut d, fake, server) = drive_with(FakeDrive {
+            cut_next_part_at: Mutex::new(Some(300_000)),
+            ..FakeDrive::default()
+        });
+        let bytes = video(ONE_REQUEST as usize + 7);
+        let kept = Kept::default();
+
+        // Stop is pressed while the app waits to ask how much arrived.
+        struct Stopped;
+        impl Wait for Stopped {
+            fn wait(&self, _: Duration) -> bool {
+                false
+            }
+        }
+        d.wait = Arc::new(Stopped);
+        let len = bytes.len() as u64;
+        assert!(
+            d.upload(
+                "Pixel_1/files/v.mp4",
+                &mut std::io::Cursor::new(bytes.clone()),
+                len,
+                &kept,
+                &|_| {}
+            )
+            .is_err()
+        );
+        assert!(kept.load().is_some(), "the session is kept for next time");
+
+        d.wait = Arc::new(NoWait);
+        let from = Mutex::new(None);
+        d.upload(
+            "Pixel_1/files/v.mp4",
+            &mut std::io::Cursor::new(bytes.clone()),
+            len,
+            &kept,
+            &|n| {
+                from.lock().unwrap().get_or_insert(n);
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            *from.lock().unwrap(),
+            Some(300_000),
+            "it carried on, not from 0"
+        );
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+        assert!(kept.load().is_none());
+        let sessions = server
+            .seen()
+            .iter()
+            .filter(|s| s.path.contains("uploadType=resumable") && s.method == "POST")
+            .count();
+        assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn a_session_google_forgot_is_started_again_from_the_first_byte() {
+        let (d, fake, server) = drive();
+        let bytes = video(ONE_REQUEST as usize + 7);
+        let kept = Kept::default();
+        kept.save(&server.url("/upload/drive/v3/files?uploadType=resumable&upload_id=forgotten"));
+
+        d.upload(
+            "Pixel_1/files/v.mp4",
+            &mut std::io::Cursor::new(bytes.clone()),
+            bytes.len() as u64,
+            &kept,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(fake.at("Pixel_1/files/v.mp4").unwrap().bytes, bytes);
+    }
+
+    #[test]
+    fn the_bytes_google_has_are_read_from_its_range_header() {
+        let with = |range: Option<&str>| Reply {
+            status: 308,
+            headers: range
+                .map(|r| ("Range".to_string(), r.to_string()))
+                .into_iter()
+                .collect(),
+            body: Vec::new(),
+        };
+        assert_eq!(upto(&with(Some("bytes=0-262143"))), 262_144);
+        assert_eq!(upto(&with(None)), 0);
+        assert_eq!(upto(&with(Some("junk"))), 0);
     }
 
     #[test]
