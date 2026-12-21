@@ -432,7 +432,7 @@ mod awake {
     /// Asks logind to hold off sleep until the pipe to `cat` closes. None when the system has
     /// no logind (a computer without systemd): it then sleeps as it would.
     pub(super) fn inhibit() -> Option<Child> {
-        Command::new("systemd-inhibit")
+        Command::new(SYSTEMD_INHIBIT)
             .args(INHIBIT)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -440,6 +440,10 @@ mod awake {
             .spawn()
             .ok()
     }
+
+    /// systemd-inhibit from the system's own folder: never searched for on PATH, which may hold
+    /// anything, such as a program in ~/.local/bin run at every job.
+    pub(super) const SYSTEMD_INHIBIT: &str = "/usr/bin/systemd-inhibit";
 
     /// What `systemd-inhibit` is told: sleep only, as Windows is told (the screen may still turn
     /// off), and refused, not just put off, while the hold lasts.
@@ -936,6 +940,12 @@ mod tests {
             assert!(awake.hold.is_some());
             awake.set(false, held, || None);
             assert!(awake.hold.is_none());
+        }
+
+        #[test]
+        fn systemd_inhibit_is_run_from_the_systems_folder_not_found_on_path() {
+            assert!(std::path::Path::new(SYSTEMD_INHIBIT).is_absolute());
+            assert!(SYSTEMD_INHIBIT.starts_with("/usr/bin/"));
         }
 
         #[test]
