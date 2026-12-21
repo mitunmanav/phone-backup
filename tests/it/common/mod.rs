@@ -1,11 +1,14 @@
 //! Setup shared by the scenario tests. Each helper builds real files in a temporary folder
 //! that is deleted when the returned `TempDir` is dropped, even if the test fails. `FakePhone`
-//! stands in for a phone, and `FakeMtp` for one in File transfer mode.
+//! stands in for a phone, `FakeMtp` for one in File transfer mode, and `FakeCloud` for the user's
+//! cloud.
 
+mod fake_cloud;
 mod fake_helper;
 mod fake_mtp;
 mod fake_phone;
 
+pub use fake_cloud::FakeCloud;
 pub use fake_helper::{Asked, Personal, serve};
 pub use fake_mtp::FakeMtp;
 pub use fake_phone::{FakePhone, ID_FILE, TIME};
