@@ -29,39 +29,65 @@ pub(super) fn put_with(
     deleted: &str,
 ) -> Result<PathBuf, String> {
     let path = path.canonicalize().map_err(|e| cannot(path, &e))?;
-    let (trash, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&path, &e))?;
-    move_into(&path, &trash, trash != home, &noted, deleted)
+    let (trashes, noted) = trash_for(&path, home, uid).map_err(|e| cannot(&path, &e))?;
+    let trash = first_usable(&path, &trashes, home, uid)?;
+    move_into(&path, &trash, &noted, deleted)
 }
 
-/// Moves the folder at `path`, as `canonicalize` gives it, into `trash`, with a note that it was
-/// at `noted`. `own` is true for a drive's own Trash, false for the home Trash.
-fn move_into(
+/// The first of `trashes` that is this user's Trash, or can be made one. Err when none can: a
+/// drive that has no place for a Trash, such as a second drive the system set up whose top
+/// folder is not this user's, says so with [`NO_TRASH`].
+fn first_usable(
     path: &Path,
-    trash: &Path,
-    own: bool,
-    noted: &[u8],
-    deleted: &str,
+    trashes: &[PathBuf],
+    home: &Path,
+    uid: u32,
 ) -> Result<PathBuf, String> {
+    let mut last = io::Error::other("it has no Trash");
+    for trash in trashes {
+        // The home Trash is in the user's own folder; a drive's is checked to be theirs.
+        match make_trash(trash, (trash != home).then_some(uid)) {
+            Ok(()) => return Ok(trash.clone()),
+            Err(e) => last = e,
+        }
+    }
+    match last.kind() {
+        io::ErrorKind::PermissionDenied if trashes.iter().all(|t| t != home) => Err(format!(
+            "{NO_TRASH}, so {} could not be moved there. Nothing was deleted.",
+            path.display()
+        )),
+        _ => Err(cannot(path, &last)),
+    }
+}
+
+/// Makes the Trash `trash` with its two folders, each for this user alone. One already there is
+/// used only when it is a real folder, and when `owner` is given, that user's own: a link could
+/// lead anywhere, and a folder another user made in a drive's shared Trash could be read by them.
+fn make_trash(trash: &Path, owner: Option<u32>) -> io::Result<()> {
+    match fs::symlink_metadata(trash) {
+        Ok(m) if !m.file_type().is_dir() => {
+            return Err(io::Error::other("its Trash folder is not a folder"));
+        }
+        Ok(m) if owner.is_some_and(|uid| m.uid() != uid) => {
+            return Err(io::Error::other("its Trash folder is another user's"));
+        }
+        _ => {}
+    }
+    for dir in ["files", "info"] {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(trash.join(dir))?;
+    }
+    Ok(())
+}
+
+/// Moves the folder at `path`, as `canonicalize` gives it, into the Trash `trash`, made by
+/// [`make_trash`], with a note that it was at `noted`.
+fn move_into(path: &Path, trash: &Path, noted: &[u8], deleted: &str) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .ok_or_else(|| cannot(path, &"it has no name"))?;
-    for dir in ["files", "info"] {
-        let made = DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(trash.join(dir));
-        match made {
-            // A drive whose top folder is not this user's, such as a second drive the system
-            // set up, has no place for a Trash.
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && own => {
-                return Err(format!(
-                    "{NO_TRASH}, so {} could not be moved there. Nothing was deleted.",
-                    path.display()
-                ));
-            }
-            made => made.map_err(|e| cannot(path, &e))?,
-        }
-    }
     // The note is made first, and never over another: it holds the name in the Trash.
     let (mut file, info, place) = reserve(trash, name).map_err(|e| cannot(path, &e))?;
     let written = file
@@ -119,16 +145,19 @@ fn reserve(trash: &Path, name: &std::ffi::OsStr) -> io::Result<(fs::File, PathBu
     Err(io::Error::other("the Trash has no free name for it"))
 }
 
-/// The Trash for `path`, and the path its note gives: the full path in the home Trash, the path
-/// below the drive's top folder in a drive's own Trash.
-fn trash_for(path: &Path, home: &Path, uid: u32) -> io::Result<(PathBuf, Vec<u8>)> {
+/// The Trashes `path` may go to, in order, and the path its note gives: the home Trash with the
+/// full path, or a drive's own Trashes with the path below the drive's top folder.
+fn trash_for(path: &Path, home: &Path, uid: u32) -> io::Result<(Vec<PathBuf>, Vec<u8>)> {
     let drive = fs::symlink_metadata(path)?.dev();
     let home_drive = home
         .ancestors()
         .find_map(|p| fs::metadata(p).ok())
         .map(|m| m.dev());
     if home_drive == Some(drive) {
-        return Ok((home.to_path_buf(), path.as_os_str().as_bytes().to_vec()));
+        return Ok((
+            vec![home.to_path_buf()],
+            path.as_os_str().as_bytes().to_vec(),
+        ));
     }
     let top = path
         .ancestors()
@@ -138,27 +167,22 @@ fn trash_for(path: &Path, home: &Path, uid: u32) -> io::Result<(PathBuf, Vec<u8>
         .ok_or_else(|| io::Error::other("it is the top folder of its drive"))?;
     let below = path.strip_prefix(top).map_err(io::Error::other)?;
     Ok((
-        drive_trash(top, uid)?,
+        drive_trashes(top, uid),
         below.as_os_str().as_bytes().to_vec(),
     ))
 }
 
-/// A drive's own Trash: `.Trash/<uid>` when the drive's owner made a shared `.Trash` folder as
-/// the specification asks (a real folder, not a link, with the sticky bit), else `.Trash-<uid>`.
-fn drive_trash(top: &Path, uid: u32) -> io::Result<PathBuf> {
+/// A drive's own Trashes, in the order the specification gives: `.Trash/<uid>` when the drive's
+/// owner made a shared `.Trash` folder as it asks (a real folder, not a link, with the sticky
+/// bit), then `.Trash-<uid>`, which is used when the shared one cannot be.
+fn drive_trashes(top: &Path, uid: u32) -> Vec<PathBuf> {
     let shared = top.join(".Trash");
     let usable = fs::symlink_metadata(&shared)
         .is_ok_and(|m| m.file_type().is_dir() && m.mode() & 0o1000 != 0);
-    let trash = match usable {
-        true => shared.join(uid.to_string()),
-        false => top.join(format!(".Trash-{uid}")),
-    };
-    // A Trash that is a link could lead anywhere: it is not used.
-    match fs::symlink_metadata(&trash) {
-        Ok(m) if !m.file_type().is_dir() => {
-            Err(io::Error::other("its Trash folder is not a folder"))
-        }
-        _ => Ok(trash),
+    let own = top.join(format!(".Trash-{uid}"));
+    match usable {
+        true => vec![shared.join(uid.to_string()), own],
+        false => vec![own],
     }
 }
 
@@ -283,6 +307,11 @@ mod tests {
         assert!(fs::read_dir(home.join("info")).map_or(true, |mut d| d.next().is_none()));
     }
 
+    /// The number of the user running the tests, who owns the folders they make.
+    fn me() -> u32 {
+        fs::metadata("/proc/self").unwrap().uid()
+    }
+
     #[cfg_attr(
         as_root,
         ignore = "root may write in any folder, so a drive's top folder never keeps it out"
@@ -296,14 +325,15 @@ mod tests {
         // The drive's top folder belongs to the system: no Trash can be made in it.
         fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
 
-        let error = move_into(&backup, &top.join(".Trash-1000"), true, b"Pixel 8", WHEN);
+        let trashes = drive_trashes(&top, me());
+        let error = first_usable(&backup, &trashes, &dir.path().join("Trash"), me());
         fs::set_permissions(&top, fs::Permissions::from_mode(0o755)).unwrap();
 
         let error = error.unwrap_err();
         assert!(error.starts_with(NO_TRASH), "{error}");
         assert!(error.ends_with("Nothing was deleted."), "{error}");
         assert!(backup.join("files/DCIM/a.jpg").exists());
-        assert!(!top.join(".Trash-1000").exists());
+        assert!(!top.join(format!(".Trash-{}", me())).exists());
     }
 
     #[test]
@@ -317,27 +347,51 @@ mod tests {
     fn a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks() {
         use std::os::unix::fs::PermissionsExt;
         let top = tempfile::tempdir().unwrap();
-        assert_eq!(
-            drive_trash(top.path(), 1000).unwrap(),
-            top.path().join(".Trash-1000")
-        );
+        let own = top.path().join(".Trash-1000");
+        assert_eq!(drive_trashes(top.path(), 1000), std::slice::from_ref(&own));
         let shared = top.path().join(".Trash");
         fs::create_dir(&shared).unwrap();
         // Without the sticky bit any user could empty another's Trash: it is not used.
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(
-            drive_trash(top.path(), 1000).unwrap(),
-            top.path().join(".Trash-1000")
-        );
+        assert_eq!(drive_trashes(top.path(), 1000), std::slice::from_ref(&own));
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
-        assert_eq!(drive_trash(top.path(), 1000).unwrap(), shared.join("1000"));
+        assert_eq!(drive_trashes(top.path(), 1000), [shared.join("1000"), own]);
     }
 
     #[test]
-    fn a_drive_trash_that_is_a_file_is_refused() {
+    fn a_shared_trash_that_cannot_be_used_gives_way_to_the_users_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("drive");
+        let backup = backup_in(&top);
+        let shared = top.join(".Trash");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let (mine, own) = (
+            shared.join(me().to_string()),
+            top.join(format!(".Trash-{}", me())),
+        );
+        let home = dir.path().join("Trash");
+        // A file where this user's shared Trash goes, then a link to somewhere else.
+        fs::write(&mine, "x").unwrap();
+        let trashes = drive_trashes(&top, me());
+        assert_eq!(
+            first_usable(&backup, &trashes, &home, me()),
+            Ok(own.clone())
+        );
+        fs::remove_file(&mine).unwrap();
+        std::os::unix::fs::symlink(dir.path(), &mine).unwrap();
+        assert_eq!(first_usable(&backup, &trashes, &home, me()), Ok(own));
+        // Its owner's: a folder another user made there is not used either.
+        assert!(make_trash(&shared, Some(me() + 1)).is_err());
+    }
+
+    #[test]
+    fn a_trash_that_is_a_file_is_refused() {
         let top = tempfile::tempdir().unwrap();
-        fs::write(top.path().join(".Trash-1000"), "x").unwrap();
-        assert!(drive_trash(top.path(), 1000).is_err());
+        let trash = top.path().join(".Trash-1000");
+        fs::write(&trash, "x").unwrap();
+        assert!(make_trash(&trash, None).is_err());
     }
 
     #[test]
