@@ -233,6 +233,16 @@ impl Disk {
                 }
             }
         }
+        // Files kept only in the cloud stand in for themselves: a backup does not copy them
+        // from the phone again. A file back on this computer is the one that counts.
+        if !data_only {
+            for (rel, held) in crate::library::Held::read(root).latest() {
+                let path = root.at(rel);
+                if !disk.files.contains_key(&path) && fs::symlink_metadata(&path).is_err() {
+                    disk.files.insert(path, (held.len, held.mtime));
+                }
+            }
+        }
         on_files(disk.files.len());
         disk
     }
