@@ -1233,6 +1233,33 @@ fn a_release_runs_the_ignored_tests() {
 }
 
 #[test]
+fn every_test_a_drive_job_leaves_out_is_still_there() {
+    // A test renamed or moved would run again on drives that cannot hold what it needs, or a
+    // misspelt name would leave it running: either way the drive job's list must follow.
+    let ci = read(".github/workflows/ci.yml");
+    let skipped: Vec<&str> = job(&ci, "real-drives")
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix("--skip "))
+        .collect();
+    assert!(
+        skipped.len() > 50,
+        "ci.yml: the drive jobs leave out the tests FAT and exFAT drives cannot run."
+    );
+    let tests: String = ["src", "tests/it"]
+        .iter()
+        .flat_map(|dir| rust_files(dir))
+        .map(|(_, path)| fs::read_to_string(path).unwrap())
+        .collect();
+    for name in skipped {
+        let last = name.rsplit("::").next().unwrap();
+        assert!(
+            tests.contains(&format!("fn {last}(")),
+            "ci.yml: a drive job leaves out `{name}`, which is no longer a test. Use its new name, or take it off the list."
+        );
+    }
+}
+
+#[test]
 fn linux_runs_the_slow_and_download_tests_windows_runs() {
     // Only CI's across-systems job gives those two tests the other system's folders.
     let release = read(".github/workflows/release.yml");
