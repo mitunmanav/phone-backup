@@ -583,6 +583,7 @@ impl App {
             {
                 self.ask_version(b.clone(), version);
             }
+            self.cloud_backup_rows(ui, t, &b, locked);
         }
         ui.add_enabled(
             !locked,
