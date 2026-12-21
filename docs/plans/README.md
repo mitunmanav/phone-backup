@@ -45,6 +45,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
 | 16 | [Mac and Linux](16-mac-and-linux.md) | 14 for signing | Large |
 | 17 | [Speed](17-speed.md) | none | Large |
 | 18 | [Backup screen and waiting](18-backup-screen-and-waiting.md) | none | Medium |
+| 19 | [Cloud backup](19-cloud-backup.md) | none | Large |
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 
