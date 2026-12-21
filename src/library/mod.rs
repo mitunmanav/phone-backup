@@ -26,7 +26,7 @@ pub use history::{
 };
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, delete_for_good, has_no_trash, merge_backups, rename_backup};
-pub use prune::prune;
+pub use prune::{prune, runs_to_prune};
 
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
 use crate::disk::{self, BackupRel, BackupRoot, is_staging};
