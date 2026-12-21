@@ -42,7 +42,7 @@
       "name": "What do I need?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11. An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files."
+        "text": "A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11, or a 64-bit Linux computer (test version). An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files."
       }
     },
     {
@@ -87,10 +87,18 @@
     },
     {
       "@type": "Question",
-      "name": "Does it work with an iPhone or a Mac?",
+      "name": "What does test version mean?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Not yet. It backs up Android phones on Windows PCs."
+        "text": "Phone Backup for Linux is a test version. It is the first version for Linux. It passes the same automatic tests as the Windows app, apart from the few made for one system only, and its packages are installed, checked and removed on Ubuntu 24.04, Debian 13 and Fedora on every change. But it has not yet been tried on many real computers and phones. Back up first, keep the files on your phone until you have checked the backup, and please report a problem if something breaks."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does it work with an iPhone, a Mac or Linux?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Not on an iPhone or a Mac yet. It backs up Android phones on Windows PCs and, as a test version, on Linux: there is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the download page."
       }
     },
     {
@@ -297,7 +305,7 @@
         </div>
         <div>
           <h3>What do I need?</h3>
-          <p>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11, or a 64-bit Linux computer (beta). An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files.</p>
+          <p>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11, or a 64-bit Linux computer (test version). An Android phone with Android 6 or newer. A USB cable that carries data, not only charge. Wi-Fi works after a one-time setup. You also need enough free space on the PC for your phone's files.</p>
         </div>
         <div>
           <h3>Windows says it protected my PC. Is the app safe?</h3>
@@ -319,9 +327,13 @@
           <h3>What does beta mean?</h3>
           <p>Phone to phone and the Tools page are in beta. They work, and automatic tests check them on every change. But they have been tried on fewer real phones than Back up and Restore. Your data stays safe. Transfer backs up the second phone first, unless you turn that off. Free up space deletes a file from the phone only when the backup holds an exact, checked copy of it. If something goes wrong, please <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">report a problem</a>.</p>
         </div>
+        <div id="test-version">
+          <h3>What does test version mean?</h3>
+          <p>Phone Backup for Linux is a test version. It is the first version for Linux. It passes the same automatic tests as the Windows app, apart from the few made for one system only, and its packages are installed, checked and removed on Ubuntu 24.04, Debian 13 and Fedora on every change. But it has not yet been tried on many real computers and phones. Back up first, keep the files on your phone until you have checked the backup, and please <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">report a problem</a> if something breaks.</p>
+        </div>
         <div>
           <h3>Does it work with an iPhone, a Mac or Linux?</h3>
-          <p>Not on an iPhone or a Mac yet. It backs up Android phones on Windows PCs and, in beta, on Linux: there is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the <a href="download#linux">download page</a>.</p>
+          <p>Not on an iPhone or a Mac yet. It backs up Android phones on Windows PCs and, as a <a href="#test-version">test version</a>, on Linux: there is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the <a href="download#linux">download page</a>.</p>
         </div>
       </div>
     </div>
