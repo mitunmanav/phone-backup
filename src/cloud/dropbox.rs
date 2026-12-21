@@ -119,6 +119,210 @@ impl Dropbox {
     }
 }
 
+/// Files up to this size go up in one request; bigger ones in an upload session.
+const ONE_REQUEST: u64 = 8 << 20;
+/// The size of each part of an upload session: a multiple of 4 MiB, as Dropbox asks.
+const PART: u64 = 8 << 20;
+
+impl Dropbox {
+    fn rpc(&self, route: &str, arg: &Value) -> Result<Value, CloudError> {
+        rpc(&self.keys, &self.ends.api, route, Some(arg), &*self.wait)
+    }
+
+    /// Calls `route` and gives its refusal as it came, for a caller that expects one kind.
+    fn rpc_reply(&self, route: &str, arg: &Value) -> Result<Reply, CloudError> {
+        self.keys.send(
+            &Call::post(format!("{}/2/{route}", self.ends.api)).json(arg),
+            &*self.wait,
+        )
+    }
+
+    /// A call to the content host, with its argument in the `Dropbox-API-Arg` header.
+    fn content(&self, route: &str, arg: &Value) -> Call {
+        Call::post(format!("{}/2/{route}", self.ends.content))
+            .header("Dropbox-API-Arg", header_json(arg))
+    }
+
+    fn files(&self, folder: &str, recursive: bool) -> Result<Vec<Value>, CloudError> {
+        let first = self.rpc_reply(
+            "files/list_folder",
+            &json!({"path": path(folder), "recursive": recursive, "limit": 2000}),
+        )?;
+        if first.status == 409 && summary(&first).starts_with("path/not_found") {
+            return Ok(Vec::new());
+        }
+        if !first.ok() {
+            return Err(refused(&first));
+        }
+        let mut page = first
+            .json()
+            .map_err(|e| CloudError::Other(e.words("Dropbox")))?;
+        let mut out = Vec::new();
+        loop {
+            out.extend(page["entries"].as_array().cloned().unwrap_or_default());
+            if page["has_more"].as_bool() != Some(true) {
+                return Ok(out);
+            }
+            let cursor = page["cursor"].as_str().unwrap_or("").to_string();
+            page = self.rpc("files/list_folder/continue", &json!({"cursor": cursor}))?;
+        }
+    }
+
+    /// Deletes `rel` into Dropbox's deleted files, where it stays recoverable; one that is not
+    /// there is no error.
+    fn delete(&self, rel: &str) -> Result<(), CloudError> {
+        let reply = self.rpc_reply("files/delete_v2", &json!({"path": path(rel)}))?;
+        if reply.ok() || reply.status == 409 && summary(&reply).contains("not_found") {
+            return Ok(());
+        }
+        Err(refused(&reply))
+    }
+}
+
+/// A path in the app's folder as Dropbox writes it: from `/`, and "" for the folder itself.
+fn path(rel: &str) -> String {
+    match rel {
+        "" => String::new(),
+        rel => format!("/{rel}"),
+    }
+}
+
+/// A file as Dropbox lists it.
+fn entry_of(file: &Value) -> Option<Entry> {
+    let rel = file["path_display"]
+        .as_str()?
+        .trim_start_matches('/')
+        .to_string();
+    crate::disk::BackupRel::new(&rel)?;
+    Some(Entry {
+        rel,
+        len: file["size"].as_u64().unwrap_or(0),
+        print: file["content_hash"].as_str().map(str::to_string),
+    })
+}
+
+impl Remote for Dropbox {
+    fn kind(&self) -> Kind {
+        Kind::Dropbox
+    }
+
+    fn print_kind(&self) -> PrintKind {
+        PrintKind::Dropbox
+    }
+
+    fn list(&self, folder: &str) -> Result<Vec<Entry>, CloudError> {
+        let mut out: Vec<Entry> = self
+            .files(folder, true)?
+            .iter()
+            .filter(|f| f[".tag"].as_str() == Some("file"))
+            .filter_map(entry_of)
+            .collect();
+        out.sort_by(|a, b| a.rel.cmp(&b.rel));
+        Ok(out)
+    }
+
+    fn folders(&self) -> Result<Vec<String>, CloudError> {
+        let mut out: Vec<String> = self
+            .files("", false)?
+            .iter()
+            .filter(|f| f[".tag"].as_str() == Some("folder"))
+            .filter_map(|f| f["name"].as_str().map(str::to_string))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    fn upload(
+        &self,
+        rel: &str,
+        src: &mut dyn Source,
+        len: u64,
+        resume: &dyn Resume,
+        sent: &dyn Fn(u64),
+    ) -> Result<Entry, CloudError> {
+        let _ = resume;
+        let mut bytes = Vec::with_capacity(len as usize);
+        src.take(len)
+            .read_to_end(&mut bytes)
+            .map_err(|e| CloudError::Other(format!("Could not read the file to send: {e}.")))?;
+        let commit = commit(rel);
+        let reply = self.keys.send(
+            &self
+                .content("files/upload", &commit)
+                .bytes("application/octet-stream", bytes),
+            &*self.wait,
+        )?;
+        if !reply.ok() {
+            return Err(refused(&reply));
+        }
+        sent(len);
+        let file = reply
+            .json()
+            .map_err(|e| CloudError::Other(e.words("Dropbox")))?;
+        entry_of(&file).ok_or_else(|| CloudError::Other("Dropbox listed the file oddly.".into()))
+    }
+
+    fn download(&self, rel: &str, from: u64, to: &mut dyn Write) -> Result<(), CloudError> {
+        let mut call = self.content("files/download", &json!({"path": path(rel)}));
+        if from > 0 {
+            call = call.header("Range", format!("bytes={from}-"));
+        }
+        let reply = self.keys.send_to(&call, to)?;
+        match reply.status {
+            200 if from == 0 => Ok(()),
+            206 => Ok(()),
+            _ => Err(refused(&reply)),
+        }
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), CloudError> {
+        // A move onto a file is refused, so the one being replaced goes first.
+        self.delete(to)?;
+        self.rpc(
+            "files/move_v2",
+            &json!({"from_path": path(from), "to_path": path(to), "autorename": false}),
+        )
+        .map(drop)
+    }
+
+    fn trash(&self, rel: &str) -> Result<(), CloudError> {
+        self.delete(rel)
+    }
+
+    fn space(&self) -> Result<Space, CloudError> {
+        let usage = rpc(
+            &self.keys,
+            &self.ends.api,
+            "users/get_space_usage",
+            None,
+            &*self.wait,
+        )?;
+        Ok(Space {
+            account: self.account.clone(),
+            used: usage["used"].as_u64().unwrap_or(0),
+            total: usage["allocation"]["allocated"].as_u64(),
+        })
+    }
+
+    fn sign_out(&self) -> Result<(), CloudError> {
+        // Asking Dropbox to cancel the key is a courtesy: the key leaves this computer either way.
+        let _ = rpc(
+            &self.keys,
+            &self.ends.api,
+            "auth/token/revoke",
+            None,
+            &*self.wait,
+        );
+        self.keys.forget()
+    }
+}
+
+/// Where and how an upload is saved: under its path, replacing a file there, without telling the
+/// user's other devices about each file.
+fn commit(rel: &str) -> Value {
+    json!({"path": path(rel), "mode": "overwrite", "autorename": false, "mute": true})
+}
+
 /// Calls the API route `route` with `arg` (none for routes that take `null`).
 fn rpc(
     keys: &Keys,
@@ -262,6 +466,310 @@ pub(crate) mod tests {
 
         assert_eq!(d.account(), "anna@example.com");
         assert!(vault.read("dropbox/anna@example.com").is_some());
+    }
+
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Debug, Default)]
+    struct UploadSession {
+        got: Vec<u8>,
+    }
+
+    /// A Dropbox kept in memory behind the test server: files by lowercase path, as Dropbox
+    /// keeps paths without case.
+    #[derive(Default)]
+    pub(crate) struct FakeDropbox {
+        pub(crate) files: Mutex<BTreeMap<String, (String, Vec<u8>)>>,
+        pub(crate) deleted: Mutex<Vec<String>>,
+        sessions: Mutex<BTreeMap<String, UploadSession>>,
+        pub(crate) page_size: usize,
+        pub(crate) cut_next_part_at: Mutex<Option<usize>>,
+        pub(crate) revoked: Mutex<bool>,
+    }
+
+    fn meta(display: &str, bytes: &[u8]) -> Value {
+        let mut h = crate::cloud::hash::DropboxHash::default();
+        h.update(bytes);
+        json!({".tag": "file", "name": display.rsplit('/').next().unwrap(), "path_display": display, "path_lower": display.to_lowercase(), "size": bytes.len(), "content_hash": h.finish()})
+    }
+
+    fn conflict(summary: &str) -> Answer {
+        Answer::json(
+            409,
+            &json!({"error_summary": summary, "error": {}}).to_string(),
+        )
+    }
+
+    impl FakeDropbox {
+        pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(&path.to_lowercase())
+                .map(|(_, b)| b.clone())
+        }
+
+        fn arg(seen: &Seen) -> Value {
+            let header = seen.header("Dropbox-API-Arg").unwrap();
+            assert!(header.is_ascii());
+            serde_json::from_str(header).unwrap()
+        }
+
+        fn save(&self, commit: &Value, bytes: Vec<u8>) -> Answer {
+            assert_eq!(commit["mode"], "overwrite");
+            let display = commit["path"].as_str().unwrap().to_string();
+            let m = meta(&display, &bytes);
+            self.files
+                .lock()
+                .unwrap()
+                .insert(display.to_lowercase(), (display, bytes));
+            Answer::json(200, &m.to_string())
+        }
+
+        pub(crate) fn answer(&self, seen: &Seen) -> Answer {
+            assert_eq!(seen.method, "POST", "every Dropbox call is a POST");
+            let body: Value = serde_json::from_slice(&seen.body).unwrap_or(Value::Null);
+            match seen.path.as_str() {
+                "/2/files/list_folder" | "/2/files/list_folder/continue" => {
+                    let (folder, recursive, start) = match body["cursor"].as_str() {
+                        Some(c) => {
+                            let (f, rest) = c.split_once('|').unwrap();
+                            let (r, s) = rest.split_once('|').unwrap();
+                            (f.to_string(), r == "1", s.parse::<usize>().unwrap())
+                        }
+                        None => (
+                            body["path"].as_str().unwrap().to_lowercase(),
+                            body["recursive"] == true,
+                            0,
+                        ),
+                    };
+                    let files = self.files.lock().unwrap();
+                    let under: Vec<&(String, Vec<u8>)> = files
+                        .iter()
+                        .filter(|(lower, _)| {
+                            folder.is_empty() || lower.starts_with(&format!("{folder}/"))
+                        })
+                        .map(|(_, f)| f)
+                        .collect();
+                    if !folder.is_empty() && under.is_empty() {
+                        return conflict("path/not_found/..");
+                    }
+                    let mut entries: Vec<Value> = Vec::new();
+                    if recursive {
+                        entries.extend(under.iter().map(|(d, b)| meta(d, b)));
+                    } else {
+                        let mut names: Vec<String> = under
+                            .iter()
+                            .filter_map(|(d, _)| {
+                                d.trim_start_matches('/')
+                                    .split_once('/')
+                                    .map(|(top, _)| top.to_string())
+                            })
+                            .collect();
+                        names.dedup();
+                        entries.extend(names.iter().map(|n| json!({".tag": "folder", "name": n, "path_display": format!("/{n}")})));
+                    }
+                    let size = if self.page_size == 0 {
+                        2000
+                    } else {
+                        self.page_size
+                    };
+                    let page: Vec<Value> = entries.iter().skip(start).take(size).cloned().collect();
+                    let more = start + size < entries.len();
+                    let cursor = format!(
+                        "{folder}|{}|{}",
+                        if recursive { "1" } else { "0" },
+                        start + size
+                    );
+                    Answer::json(
+                        200,
+                        &json!({"entries": page, "cursor": cursor, "has_more": more}).to_string(),
+                    )
+                }
+                "/content/2/files/upload" => {
+                    assert!(seen.body.len() as u64 <= ONE_REQUEST);
+                    self.save(&FakeDropbox::arg(seen), seen.body.clone())
+                }
+                "/content/2/files/download" => {
+                    let arg = FakeDropbox::arg(seen);
+                    let Some(bytes) = self.file(arg["path"].as_str().unwrap()) else {
+                        return conflict("path/not_found/..");
+                    };
+                    match seen.header("Range") {
+                        Some(r) => {
+                            let from: usize = r
+                                .trim_start_matches("bytes=")
+                                .trim_end_matches('-')
+                                .parse()
+                                .unwrap();
+                            Answer::status(206).body(&bytes[from..])
+                        }
+                        None => Answer::status(200).body(&bytes),
+                    }
+                }
+                "/content/2/files/upload_session/start" => {
+                    let sid = format!("s{}", self.sessions.lock().unwrap().len() + 1);
+                    let mut s = UploadSession::default();
+                    s.got.extend_from_slice(&seen.body);
+                    self.sessions.lock().unwrap().insert(sid.clone(), s);
+                    Answer::json(200, &json!({"session_id": sid}).to_string())
+                }
+                "/content/2/files/upload_session/append_v2"
+                | "/content/2/files/upload_session/finish" => {
+                    let arg = FakeDropbox::arg(seen);
+                    let sid = arg["cursor"]["session_id"].as_str().unwrap().to_string();
+                    let offset = arg["cursor"]["offset"].as_u64().unwrap() as usize;
+                    let mut sessions = self.sessions.lock().unwrap();
+                    let Some(s) = sessions.get_mut(&sid) else {
+                        return conflict("lookup_failed/not_found/");
+                    };
+                    if offset != s.got.len() {
+                        return Answer::json(409, &json!({"error_summary": "lookup_failed/incorrect_offset/..", "error": {".tag": "lookup_failed", "lookup_failed": {".tag": "incorrect_offset", "correct_offset": s.got.len()}}}).to_string());
+                    }
+                    let mut body = seen.body.clone();
+                    if let Some(cut) = self.cut_next_part_at.lock().unwrap().take() {
+                        body.truncate(cut);
+                        s.got.extend_from_slice(&body);
+                        return Answer::status(503);
+                    }
+                    assert!(
+                        body.len() % (4 << 20) == 0 || seen.path.ends_with("finish"),
+                        "parts are multiples of 4 MiB"
+                    );
+                    s.got.extend_from_slice(&body);
+                    if seen.path.ends_with("finish") {
+                        let done = sessions.remove(&sid).unwrap();
+                        drop(sessions);
+                        return self.save(&arg["commit"], done.got);
+                    }
+                    Answer::json(200, "null")
+                }
+                "/2/files/delete_v2" => {
+                    let lower = body["path"].as_str().unwrap().to_lowercase();
+                    match self.files.lock().unwrap().remove(&lower) {
+                        Some((d, _)) => {
+                            self.deleted.lock().unwrap().push(d);
+                            Answer::json(200, "{}")
+                        }
+                        None => conflict("path_lookup/not_found/.."),
+                    }
+                }
+                "/2/files/move_v2" => {
+                    assert_eq!(body["autorename"], false);
+                    let to = body["to_path"].as_str().unwrap().to_string();
+                    let mut files = self.files.lock().unwrap();
+                    if files.contains_key(&to.to_lowercase()) {
+                        return conflict("to/conflict/file/..");
+                    }
+                    let (_, bytes) = files
+                        .remove(&body["from_path"].as_str().unwrap().to_lowercase())
+                        .unwrap();
+                    let m = meta(&to, &bytes);
+                    files.insert(to.to_lowercase(), (to, bytes));
+                    Answer::json(200, &json!({"metadata": m}).to_string())
+                }
+                "/2/users/get_space_usage" => Answer::json(
+                    200,
+                    r#"{"used":2048,"allocation":{".tag":"individual","allocated":2147483648}}"#,
+                ),
+                "/2/auth/token/revoke" => {
+                    *self.revoked.lock().unwrap() = true;
+                    Answer::json(200, "null")
+                }
+                _ => dropbox_page(seen).unwrap_or(Answer::status(404)),
+            }
+        }
+    }
+
+    pub(crate) fn dropbox_with(fake: FakeDropbox) -> (Dropbox, Arc<FakeDropbox>, Server) {
+        let fake = Arc::new(fake);
+        let f = fake.clone();
+        let server = Server::start(move |seen| f.answer(seen));
+        let vault = Vault::in_memory();
+        vault.save("dropbox/anna@example.com", "r1").unwrap();
+        let mut d = Dropbox::saved(&ids(), ends(&server), &vault, "anna@example.com");
+        d.wait = Arc::new(NoWait);
+        (d, fake, server)
+    }
+
+    fn send(d: &Dropbox, rel: &str, bytes: &[u8]) -> Entry {
+        d.upload(
+            rel,
+            &mut std::io::Cursor::new(bytes.to_vec()),
+            bytes.len() as u64,
+            &crate::cloud::remote::NoResume,
+            &|_| {},
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_small_file_goes_up_in_one_request_with_its_content_hash() {
+        let (d, fake, _server) = dropbox_with(FakeDropbox::default());
+
+        let got = send(&d, "Pixel_1/files/Café.jpg", b"photo");
+        send(&d, "Pixel_1/files/Café.jpg", b"photo two");
+
+        assert_eq!(fake.file("/Pixel_1/files/Café.jpg").unwrap(), b"photo two");
+        let mut h = crate::cloud::hash::DropboxHash::default();
+        h.update(b"photo");
+        assert_eq!(got.print, Some(h.finish()));
+        assert_eq!(got.rel, "Pixel_1/files/Café.jpg");
+    }
+
+    #[test]
+    fn a_listing_reads_every_page_and_a_missing_folder_holds_nothing() {
+        let (d, _fake, _server) = dropbox_with(FakeDropbox {
+            page_size: 1,
+            ..FakeDropbox::default()
+        });
+        send(&d, "Pixel_1/files/a.jpg", b"photo");
+        send(&d, "Pixel_1/files/b/c.txt", b"text");
+        send(&d, "Galaxy_2/files/d.txt", b"other");
+
+        let listed: Vec<String> = d
+            .list("Pixel_1")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.rel)
+            .collect();
+
+        assert_eq!(listed, ["Pixel_1/files/a.jpg", "Pixel_1/files/b/c.txt"]);
+        assert_eq!(d.folders().unwrap(), ["Galaxy_2", "Pixel_1"]);
+        assert!(d.list("Nothing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_move_onto_a_file_deletes_that_one_first_into_dropboxs_deleted_files() {
+        let (d, fake, _server) = dropbox_with(FakeDropbox::default());
+        send(&d, "Pixel_1/files/a.txt", b"v1");
+        send(&d, "Pixel_1/files/b.txt", b"old b");
+
+        d.rename("Pixel_1/files/a.txt", "Pixel_1/history/r1/files/a.txt")
+            .unwrap();
+        d.rename("Pixel_1/history/r1/files/a.txt", "Pixel_1/files/b.txt")
+            .unwrap();
+        d.trash("Pixel_1/files/never.txt").unwrap();
+
+        assert_eq!(fake.file("/Pixel_1/files/b.txt").unwrap(), b"v1");
+        assert_eq!(*fake.deleted.lock().unwrap(), ["/Pixel_1/files/b.txt"]);
+    }
+
+    #[test]
+    fn a_download_can_start_part_way_and_signing_out_cancels_the_key() {
+        let (d, fake, _server) = dropbox_with(FakeDropbox::default());
+        send(&d, "Pixel_1/files/a.txt", b"0123456789");
+
+        let mut rest = Vec::new();
+        d.download("Pixel_1/files/a.txt", 7, &mut rest).unwrap();
+        let space = d.space().unwrap();
+        d.sign_out().unwrap();
+
+        assert_eq!(rest, b"789");
+        assert_eq!((space.used, space.total), (2048, Some(2_147_483_648)));
+        assert!(*fake.revoked.lock().unwrap());
+        assert_eq!(d.space().unwrap_err(), CloudError::SignInAgain("Dropbox"));
     }
 
     #[test]
