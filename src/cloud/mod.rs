@@ -3,6 +3,7 @@
 //! user signed in to, and only while a send, download, check or clean-up runs.
 
 mod error;
+mod hash;
 mod http;
 mod kind;
 mod remote;
