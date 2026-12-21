@@ -153,18 +153,7 @@ impl App {
                         "Diagnostics",
                         "Save diagnostics writes a text file where you choose. Nothing is sent. Read it before you share it.",
                     ),
-                    (
-                        "\u{E74D}",
-                        "Removing your data",
-                        concat!(
-                            "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in ",
-                            phone_backup::by_system!(
-                                "your Windows user folder (AppData)",
-                                "your home folder"
-                            ),
-                            "."
-                        ),
-                    ),
+                    ("\u{E74D}", "Removing your data", REMOVING_YOUR_DATA),
                 ],
             )
         } else {
@@ -370,5 +359,36 @@ impl App {
                 }
             });
         });
+    }
+}
+
+/// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
+/// home folder that uninstalling does not touch: the window's settings (eframe names their
+/// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
+/// changed on a phone (`disk::state_dir`).
+const REMOVING_YOUR_DATA: &str = phone_backup::by_system!(
+    "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
+    "Deleting the app does not delete your backups: delete the backup folder to remove them. It also leaves three hidden folders in your home folder: its settings in ~/.local/share/in.oddlybuilt.phonebackup, adb and scrcpy in ~/.local/share/Phone Backup, and its notes on phones in ~/.local/state/Phone Backup. Delete them to remove those too."
+);
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_your_data_names_every_folder_the_app_leaves_on_linux() {
+        let home = std::env::home_dir().unwrap();
+        let named = |folder: &std::path::Path| {
+            let shown = format!("~/{}", folder.strip_prefix(&home).unwrap().display());
+            assert!(super::REMOVING_YOUR_DATA.contains(&shown), "{shown}");
+        };
+        // Where the desktop's own defaults put them, as the page names them.
+        let set = |key| std::env::var_os(key).is_some();
+        if !set("XDG_DATA_HOME") {
+            named(&eframe::storage_dir(crate::lifecycle::APP_ID).unwrap());
+            named(phone_backup::disk::tools_dir().unwrap().parent().unwrap());
+        }
+        if !set("XDG_STATE_HOME") && !set("LOCALAPPDATA") {
+            named(&phone_backup::disk::state_dir());
+        }
     }
 }
