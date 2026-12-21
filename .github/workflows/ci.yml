@@ -489,6 +489,9 @@ jobs:
             fs: btrfs
           - drive: btrfs-subvolume
             fs: btrfs
+    # The drive's file system, for the tests that check the app tells which kind it is on.
+    env:
+      PB_DRIVE_FS: ${{ matrix.fs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
