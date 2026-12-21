@@ -326,6 +326,42 @@ pub(crate) fn new_state() -> Result<String, String> {
     Ok(base64url(&random_bytes::<16>()?))
 }
 
+/// Signs in with `oauth`, asks `whose` for the account's name with the new keys, and keeps the
+/// refresh key in `vault` under `<kind>/<account>`. The keys and the account's name.
+pub(crate) fn connect(
+    oauth: &OAuth,
+    web: &Web,
+    vault: &Vault,
+    kind: crate::cloud::kind::Kind,
+    open: &dyn Fn(&str) -> Result<(), String>,
+    cancelled: &dyn Fn() -> bool,
+    whose: &dyn Fn(&Keys) -> Result<String, CloudError>,
+) -> Result<(Keys, String), CloudError> {
+    let tokens = oauth.sign_in(web, open, cancelled)?;
+    // Keys for this one question, kept in memory only: the account's name decides where the
+    // refresh key is saved.
+    let asking = Keys::new(
+        oauth.clone(),
+        web.clone(),
+        Vault::in_memory(),
+        String::new(),
+    );
+    asking.keep(&Tokens {
+        access: tokens.access.clone(),
+        lasts: tokens.lasts,
+        refresh: None,
+    })?;
+    let account = whose(&asking)?;
+    let keys = Keys::new(
+        oauth.clone(),
+        web.clone(),
+        vault.clone(),
+        format!("{}/{account}", kind.key()),
+    );
+    keys.keep(&tokens)?;
+    Ok((keys, account))
+}
+
 /// How long the app waits for the user to finish on the company's page.
 pub(crate) const SIGN_IN_TIME: Duration = Duration::from_secs(5 * 60);
 
