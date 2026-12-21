@@ -102,6 +102,27 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
     }
 }
 
+/// What a phone with USB debugging on that Linux keeps from this user needs: the computer's rule
+/// for adb phones.
+fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
+            )
+            .color(t.error),
+        )
+        .wrap(),
+    );
+    ui.hyperlink_to(
+        "Add the rule by hand",
+        concat!(
+            env!("CARGO_PKG_REPOSITORY"),
+            "/blob/main/packaging/linux/README.md"
+        ),
+    );
+}
+
 /// True when nothing can keep the phone awake during a backup: in File transfer mode, or when no
 /// charger powers a phone, so "stay awake while charging" does nothing.
 fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
@@ -825,11 +846,21 @@ impl App {
                 ui.label(muted("Each phone gets its own backup folder."));
             }
             if mtp_only {
-                ui.label(muted(if self.adb_ok {
-                    "Turn on USB debugging to include apps, contacts and messages."
+                // USB debugging is already on when Linux keeps the phone from this user.
+                let refused = self
+                    .phones
+                    .iter()
+                    .flatten()
+                    .any(|p| p == &Phone::NoPermission);
+                if refused {
+                    no_usb_access(ui, t);
                 } else {
-                    "USB debugging also needs adb, Google's free tool."
-                }));
+                    ui.label(muted(if self.adb_ok {
+                        "Turn on USB debugging to include apps, contacts and messages."
+                    } else {
+                        "USB debugging also needs adb, Google's free tool."
+                    }));
+                }
                 self.connect_help(ui, t, false);
             }
         } else if let Some(phones) = &self.phones {
@@ -874,22 +905,7 @@ impl App {
                     );
                 }
                 if refused {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
-                            )
-                            .color(t.error),
-                        )
-                        .wrap(),
-                    );
-                    ui.hyperlink_to(
-                        "Add the rule by hand",
-                        concat!(
-                            env!("CARGO_PKG_REPOSITORY"),
-                            "/blob/main/packaging/linux/README.md"
-                        ),
-                    );
+                    no_usb_access(ui, t);
                 }
                 steps(
                     ui,
@@ -1781,6 +1797,23 @@ mod tests {
 
         assert!(!text.contains("Types"), "{text}");
         assert!(!text.contains("Photos"), "{text}");
+    }
+
+    /// The phone in File transfer mode is most likely the one Linux keeps from this user over
+    /// USB debugging, which is on already.
+    #[test]
+    fn a_phone_without_usb_access_also_in_file_transfer_mode_gets_the_access_help() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.adb_ok = true;
+        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }, Phone::NoPermission]);
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.backup_tab(ui, t);
+        });
+
+        assert!(text.contains("does not let you use it yet"), "{text}");
+        assert!(!text.contains("Turn on USB debugging"), "{text}");
     }
 
     #[test]

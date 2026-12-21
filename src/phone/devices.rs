@@ -63,8 +63,10 @@ struct Mtp {
 /// The ADB devices with the phones in File transfer mode added. A device that cannot be used on
 /// ADB (not allowed yet, a TV, a watch) never hides a phone in File transfer mode; only a phone
 /// already listed on ADB by USB with the same serial is left out, as it is the same phone. A
-/// stuck ADB device, or one Linux gives this user no USB access to, is said only when nothing
-/// else is there: it may be in File transfer mode. No access is said before stuck.
+/// stuck ADB device is said only when nothing else is there: it may be in File transfer mode. One
+/// Linux gives this user no USB access to is also said beside phones in File transfer mode
+/// alone: it is most likely that phone, with USB debugging already on, so turning it on is no
+/// help. No access is said before stuck.
 fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
     let stuck = phones.contains(&Phone::Stuck);
     let refused = phones.contains(&Phone::NoPermission);
@@ -86,7 +88,8 @@ fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
         .map(|m| Phone::Mtp { name: m.name })
         .collect();
     phones.extend(mtp);
-    if phones.is_empty() && refused {
+    let file_transfer_only = phones.iter().all(|p| matches!(p, Phone::Mtp { .. }));
+    if refused && (phones.is_empty() || cfg!(target_os = "linux") && file_transfer_only) {
         phones.push(Phone::NoPermission);
     } else if phones.is_empty() && stuck {
         phones.push(Phone::Stuck);
@@ -519,6 +522,19 @@ mod tests {
         let phones = with_mtp(vec![usb("R58M")], vec![mtp("R58M"), mtp("OTHER")]);
         assert_eq!(serials(&phones), ["R58M"]);
         assert_eq!(in_file_transfer(&phones), ["OTHER"]);
+    }
+
+    /// adb on Linux says "no permissions" for a phone with USB debugging on that this user may
+    /// not open; the same phone also shows in File transfer mode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_without_usb_access_is_said_beside_a_phone_in_file_transfer_mode() {
+        let phones = with_mtp(vec![Phone::NoPermission], vec![mtp("R58M")]);
+        assert_eq!(in_file_transfer(&phones), ["R58M"]);
+        assert!(phones.contains(&Phone::NoPermission));
+
+        let phones = with_mtp(vec![Phone::NoPermission, usb("OTHER")], vec![mtp("R58M")]);
+        assert!(!phones.contains(&Phone::NoPermission));
     }
 
     #[test]
