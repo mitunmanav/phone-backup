@@ -229,8 +229,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Run beside the build, as CI runs them: the tests only Linux runs (the delete-safety races)
-  # and the check of every crate against published security advisories.
+  # Run beside the build, as CI runs them: every test on Linux, the ignored ones too, as the
+  # Windows build runs them (the delete-safety races run only here), and the check of every
+  # crate against published security advisories. The two across-systems tests need the folders
+  # that only CI's job of that name gives them.
   linux-tests:
     name: Linux tests
     if: github.ref == 'refs/heads/main'
@@ -246,8 +248,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run library and scenario tests
-        run: cargo test --locked --no-fail-fast --no-default-features --lib --test it
+      - name: Run every test
+        run: |
+          cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::
 
   audit:
     name: Security advisories

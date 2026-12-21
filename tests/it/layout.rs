@@ -1232,6 +1232,27 @@ fn a_release_runs_the_ignored_tests() {
     );
 }
 
+#[test]
+fn linux_runs_the_slow_and_download_tests_windows_runs() {
+    // Only CI's across-systems job gives those two tests the other system's folders.
+    let release = read(".github/workflows/release.yml");
+    let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
+    assert!(
+        job(&release, "linux-tests")
+            .iter()
+            .any(|l| l.trim() == want),
+        "release.yml: the Linux tests must run the ignored tests too, as the Windows build does: `{want}`."
+    );
+    let download = "run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb";
+    let ci = read(".github/workflows/ci.yml");
+    for name in ["checks", "linux-tests"] {
+        assert!(
+            job(&ci, name).iter().any(|l| l.trim() == download),
+            "ci.yml: the `{name}` job must try the app's adb download on its system: `{download}`."
+        );
+    }
+}
+
 /// What goes into the released files besides `src/`: each change to one must start a release.
 const RELEASE_INPUTS: [&str; 10] = [
     "src/**",

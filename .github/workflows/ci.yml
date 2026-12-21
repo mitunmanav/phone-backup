@@ -209,6 +209,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-fail-fast
 
+      # Downloads Google's adb the way the app does on Linux, so the download and its unpacking
+      # are tried on the real file, as on Windows.
+      - name: Check the adb download
+        run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
+
       # For the Windows side of "Backups across systems" below to read.
       - name: Make a backup for Windows to read
         env:
