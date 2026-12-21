@@ -771,7 +771,9 @@ impl App {
             + f32::from(u8::from(lock_warning.is_some()));
         let limits_row = 24.0
             * f32::from(
-                u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
+                u8::from(!folders_line(&self.pick).is_empty())
+                    + u8::from(self.pick.check_contents)
+                    + u8::from(self.cloud_row_shown()),
             );
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
@@ -818,6 +820,9 @@ impl App {
             }
             if self.pick.check_contents {
                 ui.label(txt(CHECKING_EVERY_FILE, 12.0, 400.0, t.muted));
+            }
+            if self.cloud_row_shown() {
+                self.cloud_backup_row(ui, t, phase == Phase::Idle);
             }
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));
