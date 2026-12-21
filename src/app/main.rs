@@ -148,11 +148,18 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                 .min_by_key(|a| adapter_rank(&a.get_info()))
                 .cloned()
-                .ok_or_else(|| "No DX12 or OpenGL graphics adapter can draw the window.".into())
+                .ok_or_else(|| NO_ADAPTER.into())
         }));
     }
     config
 }
+
+/// Why the window cannot open, when no graphics adapter can draw it: in the graphics engines
+/// each system's window uses.
+const NO_ADAPTER: &str = phone_backup::by_system!(
+    "No DX12 or OpenGL graphics adapter can draw the window.",
+    "No Vulkan or OpenGL graphics adapter can draw the window."
+);
 
 /// The most textures the window can hold at once: each picture shown is one. Far above what it
 /// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
@@ -1242,6 +1249,23 @@ mod tests {
                 (DeviceType::Cpu, Backend::Dx12),
             ]
         );
+    }
+
+    #[test]
+    fn with_no_graphics_adapter_the_window_names_the_engines_of_its_system() {
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = graphics().wgpu_setup else {
+            panic!("the window makes its own graphics setup");
+        };
+        let choose = new.native_adapter_selector.unwrap();
+
+        let said = choose(&[], None).err().unwrap();
+
+        let engines = if cfg!(target_os = "linux") {
+            "Vulkan or OpenGL"
+        } else {
+            "DX12 or OpenGL"
+        };
+        assert!(said.contains(engines), "{said}");
     }
 
     #[test]
