@@ -486,6 +486,10 @@ fn phone(e: mtp_rs::Error) -> String {
     if e.is_exclusive_access() {
         return HELD.to_string();
     }
+    #[cfg(target_os = "linux")]
+    if e.is_permission_denied() {
+        return NO_ACCESS.to_string();
+    }
     format!("{e}. Check the cable and that the phone is unlocked, then press Try again.")
 }
 
@@ -496,6 +500,16 @@ fn phone(e: mtp_rs::Error) -> String {
 const HELD: &str = "Another program is using the phone, most likely your file manager. \
     Close the phone's window there and press Eject next to the phone, keep the cable in, then press \
     Try again.";
+
+/// Linux lets a program open a phone in File transfer mode only once the system's MTP rules have
+/// marked the phone as one, which happens as it is plugged in. A phone plugged in before the
+/// rules were installed, or a computer without them, refuses the app; a new cable or a retry
+/// would not help.
+#[cfg(target_os = "linux")]
+const NO_ACCESS: &str = "This computer did not let Phone Backup open the phone. Unplug the \
+    phone, plug it in again, then press Try again. If this keeps happening, the computer is missing \
+    the rules that let programs open phones in File transfer mode: install the libmtp-common \
+    package (libmtp on Fedora), then plug the phone in again.";
 
 /// Saves the ID `id` at the top of the phone's own storage (see `tag`). True only when the phone
 /// then gives it back. A file of that name already there, which is not a valid ID, is left as it
@@ -2243,6 +2257,20 @@ mod tests {
         assert!(told.contains("file manager"), "{told}");
         assert!(told.contains("Eject"), "{told}");
         assert!(told.ends_with("Try again."), "{told}");
+    }
+
+    /// A phone the system's MTP rules have not opened up: a retry with a new cable would not help.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_phone_the_computer_may_not_open_asks_for_a_replug_and_the_mtp_rules() {
+        let told = phone(mtp_rs::Error::PermissionDenied);
+        assert!(
+            told.contains("Unplug the phone, plug it in again"),
+            "{told}"
+        );
+        assert!(told.contains("libmtp-common"), "{told}");
+        assert!(!told.contains("Check the cable"), "{told}");
+        assert!(!told.contains("Eject"), "{told}");
     }
 
     #[test]
