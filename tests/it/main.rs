@@ -12,6 +12,7 @@
 
 mod auto;
 mod backup;
+mod cloud;
 mod common;
 mod disk;
 mod drill;
