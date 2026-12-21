@@ -241,15 +241,28 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             let tx = self.tx.clone();
-            ask_path(&self.ctx, dialog, move |chosen| {
-                if let Some(path) = chosen {
-                    let _ = tx.send(Event::Then(Box::new(move |app: &mut App| then(app, path))));
-                }
+            ask_path(&self.ctx, dialog, move |picked| {
+                let _ = tx.send(Event::Then(Box::new(move |app: &mut App| {
+                    app.picked(picked, then)
+                })));
             });
         }
         #[cfg(not(target_os = "linux"))]
         if let Some(path) = dialog() {
             then(self, path);
+        }
+    }
+
+    /// What a file or folder dialog of [`App::choose_path`] gave: the path chosen goes to `then`;
+    /// a dialog that could not open is said.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn picked(&mut self, picked: Picked, then: impl FnOnce(&mut App, PathBuf)) {
+        match picked {
+            Picked::Chosen(path) => then(self, path),
+            Picked::Nothing => {}
+            Picked::NoDialog => {
+                self.offer_ask(Ask::Note("No file dialog".into(), NO_FILE_DIALOG.into()))
+            }
         }
     }
 
@@ -755,15 +768,42 @@ pub(crate) fn file_dialog_open() -> bool {
     FILE_DIALOG.load(Ordering::Acquire)
 }
 
-/// Opens a file or folder dialog with `dialog` and hands what was chosen, or None, to `then`.
-/// On Linux the dialog runs on a thread of its own, `then` there too, and the window is woken
-/// when it closes: the desktop's dialog may stay open for minutes, and a window that draws
-/// nothing meanwhile is offered to be force quit. A second dialog does not open while one is.
+/// What a file or folder dialog gave.
+pub(crate) enum Picked {
+    Chosen(PathBuf),
+    /// It was closed with nothing chosen.
+    Nothing,
+    /// Linux only: it gave nothing at once, so no dialog could open. Linux has none of its own:
+    /// the desktop's portal shows one, or zenity, and a computer may have neither.
+    NoDialog,
+}
+
+/// A dialog that gives nothing sooner than this never opened: nobody closes one that fast.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NO_DIALOG_WITHIN: Duration = Duration::from_millis(500);
+
+/// What the user is told when no file dialog could open (Linux).
+pub(crate) const NO_FILE_DIALOG: &str = "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again.";
+
+/// What a dialog gave: `chosen` after it was open for `took`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn picked(chosen: Option<PathBuf>, took: Duration) -> Picked {
+    match chosen {
+        Some(path) => Picked::Chosen(path),
+        None if took < NO_DIALOG_WITHIN => Picked::NoDialog,
+        None => Picked::Nothing,
+    }
+}
+
+/// Opens a file or folder dialog with `dialog` and hands what it gave to `then`. On Linux the
+/// dialog runs on a thread of its own, `then` there too, and the window is woken when it
+/// closes: the desktop's dialog may stay open for minutes, and a window that draws nothing
+/// meanwhile is offered to be force quit. A second dialog does not open while one is.
 /// Elsewhere it runs at once, on the calling thread.
 pub(crate) fn ask_path(
     ctx: &egui::Context,
     dialog: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-    then: impl FnOnce(Option<PathBuf>) + Send + 'static,
+    then: impl FnOnce(Picked) + Send + 'static,
 ) {
     #[cfg(target_os = "linux")]
     {
@@ -772,16 +812,17 @@ pub(crate) fn ask_path(
         }
         let ctx = ctx.clone();
         thread::spawn(move || {
+            let asked = Instant::now();
             let chosen = caught(dialog).ok().flatten();
             FILE_DIALOG.store(false, Ordering::Release);
-            then(chosen);
+            then(picked(chosen, asked.elapsed()));
             ctx.request_repaint();
         });
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = ctx;
-        then(dialog());
+        then(dialog().map_or(Picked::Nothing, Picked::Chosen));
     }
 }
 
@@ -1043,6 +1084,32 @@ mod tests {
         assert!(!file_dialog_open());
         app.on_event(chosen);
         assert_eq!(app.dest, Path::new("/media/jo/Backups"));
+    }
+
+    #[test]
+    fn a_dialog_that_gives_nothing_at_once_never_opened() {
+        let quick = Duration::from_millis(20);
+        assert!(matches!(picked(None, quick), Picked::NoDialog));
+        assert!(matches!(
+            picked(None, Duration::from_secs(4)),
+            Picked::Nothing
+        ));
+        assert!(matches!(
+            picked(Some("/home/jo".into()), quick),
+            Picked::Chosen(_)
+        ));
+    }
+
+    #[test]
+    fn a_file_dialog_that_could_not_open_says_what_to_install() {
+        let mut app = app();
+
+        app.picked(Picked::NoDialog, |_, _| panic!("nothing was chosen"));
+
+        let Some(Ask::Note(_, said)) = &app.ask else {
+            panic!("no note")
+        };
+        assert!(said.contains("zenity") && said.contains("xdg-desktop-portal-gtk"));
     }
 
     #[test]

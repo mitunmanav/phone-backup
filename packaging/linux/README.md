@@ -23,6 +23,8 @@
   `dpkg-deb`, `rpmbuild` and `rsvg-convert` (on Ubuntu: `sudo apt install rpm librsvg2-bin`).
   The one command, after that build: `bash packaging/linux/build.sh`
 - The packages need curl (to download adb and check for updates), xdg-utils (to open folders)
-  and the display libraries; dbus, libnotify and a sound player only add to the app.
+  and the display libraries; dbus, libnotify and a sound player only add to the app. They
+  recommend zenity and the desktop's file dialog service (xdg-desktop-portal-gtk) with libdbus:
+  without one of the two dialogs no folder can be chosen, and the app says what to install.
 - `test-install.sh`: for CI's clean containers only: installs the package from `dist/`, checks its
   files and libraries, removes it and checks nothing is left.

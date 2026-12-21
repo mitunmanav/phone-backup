@@ -42,8 +42,16 @@ pub(super) fn recovery_dialog(
                             .add_filter("Web page", &["html"])
                             .save_file()
                     },
-                    move |chosen| {
-                        let Some(file) = chosen else { return };
+                    move |picked| {
+                        let file = match picked {
+                            crate::jobs::Picked::Chosen(file) => file,
+                            crate::jobs::Picked::Nothing => return,
+                            crate::jobs::Picked::NoDialog => {
+                                let why = crate::jobs::NO_FILE_DIALOG.to_string();
+                                ctx.data_mut(|d| d.insert_temp(failed, why));
+                                return;
+                            }
+                        };
                         match disk::write_whole(&file, page.as_bytes()) {
                             Ok(()) => {
                                 ctx.data_mut(|d| d.remove::<String>(failed));

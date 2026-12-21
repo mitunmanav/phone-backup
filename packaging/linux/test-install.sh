@@ -42,6 +42,9 @@ done
 for tool in curl xdg-open; do
   command -v "$tool" >/dev/null || { echo "The package did not bring $tool." >&2; exit 1; }
 done
+# What the file dialogs need, which the package recommends: without it no folder can be chosen.
+command -v zenity >/dev/null || { echo "The package did not bring zenity." >&2; exit 1; }
+ldconfig -p | grep -q libdbus-1.so.3 || { echo "The package did not bring libdbus-1.so.3." >&2; exit 1; }
 
 case "$kind" in
   deb) apt-get remove -y -q phone-backup ;;
