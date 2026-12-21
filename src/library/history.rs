@@ -1184,16 +1184,16 @@ fn copy_with_time(from: &Path, to: &Path, meta: &fs::Metadata) -> std::io::Resul
 }
 
 /// Paths in the backup's storage folders (and `apps` with `apps`) that a run did not list:
-/// the phone no longer has them. `listed` holds the run's files, with full paths. On Windows,
-/// where a name differing only in case is the same file, case does not count: a file the phone
-/// renamed from `IMG.JPG` to `img.jpg` is not gone.
+/// the phone no longer has them. `listed` holds the run's files, with full paths. On a drive
+/// where a name differing only in case is the same file (every drive on Windows; FAT and exFAT on
+/// Linux), case does not count: a file the phone renamed from `IMG.JPG` to `img.jpg` is not gone.
 pub fn gone_from(
     root: &Path,
     sums: &BTreeMap<BackupRel, String>,
     tops: &[String],
     listed: &HashSet<PathBuf>,
 ) -> Vec<BackupRel> {
-    gone_from_with(root, sums, tops, listed, cfg!(windows))
+    gone_from_with(root, sums, tops, listed, crate::disk::ignores_case(root))
 }
 
 fn gone_from_with(

@@ -229,6 +229,27 @@ fn fat_kind(kind: u64) -> bool {
     [MSDOS, EXFAT, FUSE].contains(&kind)
 }
 
+/// True when the drive holding `path` takes two names that differ only in letter case for one
+/// file: every drive on Windows, as the app has always counted them. On Linux FAT and exFAT do,
+/// and a FUSE drive, which does not say its kind and may be exFAT, counts as one; ext4, btrfs,
+/// XFS and NTFS, which Linux keeps apart by case, do not, nor a drive that does not say.
+pub fn ignores_case(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    return drive_number(path).is_some_and(case_blind_kind);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        cfg!(windows)
+    }
+}
+
+/// True for the number Linux gives a drive that ignores letter case in names (see
+/// [`ignores_case`]).
+#[cfg(target_os = "linux")]
+fn case_blind_kind(kind: u64) -> bool {
+    [MSDOS, EXFAT, FUSE].contains(&kind)
+}
+
 /// True for the number Linux gives a FAT32 or older FAT drive, the only kind that cannot hold a
 /// file of more than `FAT32_MOST` bytes. exFAT and NTFS can, and a FUSE drive does not say
 /// which kind it is, so it is not counted.
@@ -666,17 +687,22 @@ pub struct Inside<'a> {
     /// The path the system gives for `root` itself, links followed, through [`as_compared`]; None
     /// when it gave none, and every file is then looked at the slow way.
     real_root: Option<String>,
+    /// True when the drive of `root` ignores letter case ([`ignores_case`]): the system may then
+    /// give a path in the case it first met it in, not the one asked for.
+    fold: bool,
     /// Folders below `root` already looked at, and whether each is free of links.
     folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
 }
 
 impl<'a> Inside<'a> {
     pub fn new(root: &'a Path) -> Inside<'a> {
+        let fold = ignores_case(root);
         Inside {
             root,
             real_root: open_folder(root)
                 .and_then(|dir| real_path(&dir))
-                .map(|p| as_compared(&p)),
+                .map(|p| as_compared(&p, fold)),
+            fold,
             folders: Default::default(),
         }
     }
@@ -700,7 +726,11 @@ impl<'a> Inside<'a> {
         let file = open_no_follow(path)?;
         let reached = self.real_root.as_ref().zip(real_path(&file));
         match reached {
-            Some((root, real)) if as_compared(&real) == below_root(root, below) => Ok(file),
+            Some((root, real))
+                if as_compared(&real, self.fold) == below_root(root, below, self.fold) =>
+            {
+                Ok(file)
+            }
             // Reached elsewhere: refused even when the folders look free now, since a link
             // swapped in for the open may be gone again.
             Some(_) => Err(io::Error::other("a link or junction is on its way")),
@@ -733,12 +763,12 @@ impl<'a> Inside<'a> {
 
 /// `below` under `root`, a path [`real_path`] gave and [`as_compared`] made comparable, as
 /// `real_path` would give it.
-fn below_root(root: &str, below: &Path) -> String {
+fn below_root(root: &str, below: &Path, fold: bool) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let mut out = root.trim_end_matches(sep).to_string();
     for part in below.components() {
         out.push(sep);
-        out.push_str(&as_compared(&part.as_os_str().to_string_lossy()));
+        out.push_str(&as_compared(&part.as_os_str().to_string_lossy(), fold));
     }
     out
 }
@@ -808,10 +838,11 @@ fn real_path(_: &fs::File) -> Option<String> {
     None
 }
 
-/// `path` as it is compared with another: case folded ([`fold_case`]) on Windows, whose drives ignore case,
-/// as it is elsewhere, where `Photos` and `photos` are two folders.
-fn as_compared(path: &str) -> String {
-    match cfg!(windows) {
+/// `path` as it is compared with another: case folded ([`fold_case`]) when `fold`, on a drive
+/// that ignores case ([`ignores_case`]: every drive on Windows), as it is elsewhere, where
+/// `Photos` and `photos` are two folders.
+fn as_compared(path: &str, fold: bool) -> String {
+    match fold {
         true => fold_case(path),
         false => path.to_string(),
     }
@@ -1796,6 +1827,28 @@ mod tests {
         for exact in [0xef53, 0x9123_683e, 0x5846_5342, 0x0102_1994, 0x7366_746e] {
             assert!(!fat_kind(exact), "{exact:#x}");
         }
+    }
+
+    /// FAT, exFAT and FUSE drives ignore letter case in names on Linux; ext4, btrfs, XFS,
+    /// tmpfs and NTFS by either driver do not, nor the drive the tests run on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drives_that_ignore_case() {
+        for blind in [0x4d44, 0x2011_bab0, 0x6573_5546] {
+            assert!(case_blind_kind(blind), "{blind:#x}");
+        }
+        for exact in [
+            0xef53,
+            0x9123_683e,
+            0x5846_5342,
+            0x0102_1994,
+            0x7366_746e,
+            0x5346_544e,
+        ] {
+            assert!(!case_blind_kind(exact), "{exact:#x}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!ignores_case(dir.path()));
     }
 
     /// Only the number of the vfat and msdos drivers is FAT32: exFAT, FUSE, NTFS, ext4, btrfs,

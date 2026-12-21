@@ -1957,6 +1957,28 @@ fn two_files_whose_names_differ_only_in_case_are_both_kept_and_one_goes_back_wit
     );
 }
 
+/// A phone folder renamed only in capitals, with a new file in it: on a drive that ignores case
+/// (FAT and exFAT, also on Linux) the new file lands in the old folder, and no later run says a
+/// file is gone from the phone while the phone still has it.
+#[test]
+fn a_folder_renamed_only_in_capitals_leaves_nothing_gone_from_the_phone() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "first");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.remove("/sdcard/DCIM/Camera/a.jpg");
+    phone.put("/sdcard/DCIM/camera/a.jpg", "first");
+    phone.put("/sdcard/DCIM/camera/b.jpg", "second");
+
+    back_up(&phone, dest.path());
+    back_up(&phone, dest.path());
+
+    for run in runs(&root) {
+        assert!(run.gone.is_empty(), "{}: {:?}", run.name, run.gone);
+    }
+    assert!(verify(&root, &quiet).unwrap().starts_with("All 2 "));
+}
+
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).
 
 #[test]

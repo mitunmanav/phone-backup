@@ -117,8 +117,8 @@ fn a_job_that_changes_a_backup_waits_while_another_computer_holds_it() {
 
 /// On the CI drive jobs, which put the temporary folder on a drive of the kind `PB_DRIVE_FS`
 /// names: only a FAT32 drive is too small for a file of 4 GB, FAT32 and exFAT keep times as FAT
-/// does, and the drives Windows also uses count a name's length as Windows does. Anywhere else
-/// there is nothing to check.
+/// does, the drives Windows also uses count a name's length as Windows does, and FAT and exFAT
+/// ignore letter case. Anywhere else there is nothing to check.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_drive_under_the_temporary_folder_is_told_apart() {
@@ -138,4 +138,6 @@ fn the_drive_under_the_temporary_folder_is_told_apart() {
         _ => phone_backup::disk::NameCount::Utf16,
     };
     assert_eq!(phone_backup::disk::name_count(&tmp), count, "{kind}");
+    let blind = ["vfat", "exfat", "ntfs-3g"].contains(&kind.as_str());
+    assert_eq!(phone_backup::disk::ignores_case(&tmp), blind, "{kind}");
 }
