@@ -177,7 +177,7 @@ pub fn delete_copies(
     if crate::password::locked(folder) {
         return Err(job::JobError::Locked);
     }
-    Ok(delete_copies_with(folder, paths, &|_, _| {})?)
+    Ok(delete_copies_with(folder, paths, &|_, _| {}, &|_| {})?)
 }
 
 /// What deleting one copy did.
@@ -195,18 +195,19 @@ enum Deleted {
 }
 
 /// `delete_copies`, calling `between(copy, keep)` once a copy is moved aside, before it is
-/// compared.
+/// compared, and `just_before(keep)` once it matched, right before it is deleted.
 fn delete_copies_with(
     folder: &Path,
     paths: &[(PathBuf, u64, PathBuf)],
     between: &dyn Fn(&Path, &Path),
+    just_before: &dyn Fn(&Path),
 ) -> Result<String, String> {
     let inside = fs::canonicalize(folder).ok();
     let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
     let mut same = 0;
     let mut aside = Vec::new();
     for (path, n, keep) in paths {
-        match delete_one(inside.as_deref(), path, keep, between) {
+        match delete_one(inside.as_deref(), path, keep, between, just_before) {
             Deleted::Gone => {
                 gone += 1;
                 bytes = u64::saturating_add(bytes, *n);
@@ -281,6 +282,7 @@ fn delete_one(
     path: &Path,
     keep: &Path,
     between: &dyn Fn(&Path, &Path),
+    just_before: &dyn Fn(&Path),
 ) -> Deleted {
     let (Some(folder), Ok(real), Ok(twin)) =
         (folder, fs::canonicalize(path), fs::canonicalize(keep))
@@ -299,6 +301,12 @@ fn delete_one(
     let Ok(_held) = disk::hold(keep) else {
         return Deleted::Failed;
     };
+    // Linux cannot keep another program from changing the held copy: what it was is noted, to
+    // look at again right before the other copy is deleted.
+    #[cfg(target_os = "linux")]
+    let Some(seen) = super::Seen::of(&_held) else {
+        return Deleted::Failed;
+    };
     let Ok(at) = disk::reserve(path) else {
         return Deleted::Failed;
     };
@@ -311,6 +319,15 @@ fn delete_one(
     // The copy set aside is the same file as `path`, under a reserved name.
     let aside = StoredFile::at(path).moved_to(at.clone());
     if store::same_contents(&aside, &StoredFile::at(keep)) {
+        just_before(keep);
+        // The copy that stays is still the very file compared, of the same size and time.
+        #[cfg(target_os = "linux")]
+        if !seen.still_at(keep) {
+            return match put_back(&at, path) {
+                Ok(()) => Deleted::Differs,
+                Err(_) => Deleted::SetAside(keep_visible(&at, path).unwrap_or(at)),
+            };
+        }
         if fs::remove_file(&at).is_ok() {
             return Deleted::Gone;
         }
@@ -632,12 +649,44 @@ mod tests {
         let b = put(dir.path(), "files/b.jpg", "same");
         let new_photo = |copy: &Path, _: &Path| fs::write(copy, "a new photo").unwrap();
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &new_photo).unwrap();
+        let msg = delete_copies_with(
+            dir.path(),
+            &[(b.clone(), 4, a.clone())],
+            &new_photo,
+            &|_| {},
+        )
+        .unwrap();
 
         assert!(msg.starts_with("Deleted 1 copy from the backup"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
         assert_eq!(fs::read_to_string(&a).unwrap(), "same");
         assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 2);
+    }
+
+    /// Windows keeps the copy that stays from changing while the other is deleted; Linux looks
+    /// at it again first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_stays_when_the_copy_that_stays_changes_right_before_the_delete() {
+        let replaced = |keep: &Path| {
+            let new = keep.with_extension("new");
+            fs::write(&new, "else").unwrap();
+            fs::rename(new, keep).unwrap();
+        };
+        let edited = |keep: &Path| fs::write(keep, "edited").unwrap();
+        let removed = |keep: &Path| fs::remove_file(keep).unwrap();
+        for change in [&replaced as &dyn Fn(&Path), &edited, &removed] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = put(dir.path(), "files/a.jpg", "same");
+            let b = put(dir.path(), "files/b.jpg", "same");
+
+            let msg =
+                delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &|_, _| {}, change)
+                    .unwrap();
+
+            assert!(msg.contains("1 copy kept"), "{msg}");
+            assert_eq!(fs::read_to_string(&b).unwrap(), "same");
+        }
     }
 
     #[test]
@@ -649,7 +698,13 @@ mod tests {
             let _ = fs::remove_file(keep);
         };
 
-        delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &remove_kept).unwrap();
+        delete_copies_with(
+            dir.path(),
+            &[(b.clone(), 4, a.clone())],
+            &remove_kept,
+            &|_| {},
+        )
+        .unwrap();
 
         let left: Vec<String> = [&a, &b]
             .iter()
@@ -673,7 +728,8 @@ mod tests {
             fs::write(copy, "a new photo").unwrap();
         };
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed).unwrap();
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
+            .unwrap();
 
         assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
@@ -704,7 +760,8 @@ mod tests {
             fs::write(copy, "a new photo").unwrap();
         };
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed).unwrap();
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
+            .unwrap();
 
         assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         let names: Vec<String> = fs::read_dir(dir.path().join("files"))

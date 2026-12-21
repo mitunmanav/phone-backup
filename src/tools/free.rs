@@ -226,6 +226,17 @@ pub fn delete_from_phone(
     root: &Path,
     confirmed: &[OnPhone],
 ) -> Result<String, String> {
+    delete_from_phone_with(phone, root, confirmed, &|| {})
+}
+
+/// [`delete_from_phone`], calling `just_before` right before each line of phone deletes is
+/// looked at a last time and sent.
+fn delete_from_phone_with(
+    phone: &dyn Device,
+    root: &Path,
+    confirmed: &[OnPhone],
+    just_before: &dyn Fn(),
+) -> Result<String, String> {
     if !phone.connected() {
         return Err("The phone was disconnected. Plug it back in and try again.".into());
     }
@@ -272,18 +283,23 @@ pub fn delete_from_phone(
             .filter(|&i| disk::no_link_below(root, &safe[i].3))
             .filter_map(|i| disk::hold(&safe[i].3).ok().map(|h| (i, h)))
             .collect();
+        // Linux cannot keep another program from changing a held copy: what each was when it
+        // was held is noted, to look at again right before the phone deletes.
+        #[cfg(target_os = "linux")]
+        let seen: HashMap<usize, super::Seen> = held
+            .iter()
+            .filter_map(|(i, h)| Some((*i, super::Seen::of(h)?)))
+            .collect();
         let tried: Vec<&OnPhone> = held.iter().map(|(i, _)| &safe[*i]).collect();
         let good: Vec<usize> = held
             .iter()
             .zip(copies_match(root, &tried, true))
             .filter_map(|((i, _), good)| good.then_some(*i))
             .collect();
-        unmatched += range.len() - good.len();
-        let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
         // Linux keeps writes to a USB drive in memory for a while: before the first phone file
         // goes, the drive writes the backup out, so the copy left is never one only in memory.
         #[cfg(target_os = "linux")]
-        if !these.is_empty() && !flushed {
+        if !good.is_empty() && !flushed {
             if let Err(e) = disk::flush_drive(root) {
                 return Err(format!(
                     "Nothing was deleted from the phone: the drive the backup is on could not finish saving it ({e}). Check that the drive is still plugged in, then try again."
@@ -291,6 +307,16 @@ pub fn delete_from_phone(
             }
             flushed = true;
         }
+        just_before();
+        // Each copy is still the very file checked, of the same size and time, or its phone
+        // file stays.
+        #[cfg(target_os = "linux")]
+        let good: Vec<usize> = good
+            .into_iter()
+            .filter(|i| seen.get(i).is_some_and(|was| was.still_at(&safe[*i].3)))
+            .collect();
+        unmatched += range.len() - good.len();
+        let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
         for (_, line) in step_lines(&these, DELETED) {
             // A cable pulled mid-line must not stop a file half way, moved aside and not back.
             // Each step hashes its file again, so a line of big videos can take the phone
@@ -726,6 +752,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&copy).unwrap(), "photo");
         // Once the phone step ends, the copy is let go.
         fs::remove_file(&copy).unwrap();
+    }
+
+    /// The Linux twin of the test above: a copy another program changes right before the
+    /// phone deletes keeps the phone file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_copy_changed_right_before_the_phone_delete_keeps_the_phone_file() {
+        let replaced = |copy: &Path| {
+            // Saved whole under another name, then put in its place, as most programs save.
+            let new = copy.with_extension("new");
+            fs::write(&new, "PHOTO").unwrap();
+            fs::rename(new, copy).unwrap();
+        };
+        let edited = |copy: &Path| {
+            let mut file = fs::OpenOptions::new().append(true).open(copy).unwrap();
+            std::io::Write::write_all(&mut file, b" edited").unwrap();
+        };
+        for change in [&replaced as &dyn Fn(&Path), &edited] {
+            let (_dir, dir) = real_dir();
+            let file = saved(&dir, "/sdcard/a.jpg", "photo");
+            let copy = file.3.clone();
+            let sent = std::sync::atomic::AtomicUsize::new(0);
+            let phone = ShellOnly {
+                run: |line: &str| {
+                    if line.contains("mv ") {
+                        sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(String::new())
+                },
+                there: || true,
+            };
+
+            let msg = delete_from_phone_with(&phone, &dir, &[file], &|| change(&copy)).unwrap();
+
+            assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(
+                msg.contains("1 file stayed on the phone because its copy in the backup changed"),
+                "{msg}"
+            );
+        }
     }
 
     /// A phone that is there when the delete starts and gone once it has run.
