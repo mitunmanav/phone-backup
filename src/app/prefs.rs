@@ -20,6 +20,8 @@ pub(crate) struct Prefs {
     /// How far dark mode's greys sit above black, at most `GREY_MAX`.
     pub(crate) grey: u8,
     pub(crate) auto_zoom: bool,
+    /// Connected clouds and what was sent to them.
+    pub(crate) cloud: CloudPrefs,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -137,6 +139,7 @@ impl Prefs {
             keep: index("keep", KEEP.len()),
             grey: text("grey").parse::<u8>().map_or(0, |g| g.min(GREY_MAX)),
             auto_zoom: text("auto_zoom") != "off",
+            cloud: CloudPrefs::from_kv(&get),
         }
     }
 
@@ -185,6 +188,7 @@ impl Prefs {
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
+        kv.extend(self.cloud.to_kv());
         if let Some(dest) = self.dest.to_str() {
             kv.push(("dest", dest.to_string()));
         }
@@ -236,6 +240,15 @@ mod tests {
             keep: KEEP.len() - 1,
             grey: GREY_MAX,
             auto_zoom: false,
+            cloud: CloudPrefs {
+                accounts: vec![Account {
+                    kind: phone_backup::cloud::Kind::OneDrive,
+                    email: "anna@example.com".into(),
+                    auto: false,
+                    lock: true,
+                }],
+                ..CloudPrefs::default()
+            },
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();

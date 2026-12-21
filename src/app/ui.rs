@@ -1,4 +1,5 @@
 mod backup_tab;
+mod cloud;
 mod courier;
 mod device;
 mod docs;
@@ -16,6 +17,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
+pub(crate) use cloud::*;
 pub(crate) use picker::*;
 pub(crate) use progress::problems;
 pub(crate) use read_page::*;

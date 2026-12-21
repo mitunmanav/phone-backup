@@ -169,6 +169,8 @@ impl App {
         });
         ui.add_space(6.0);
 
+        self.cloud_plate(ui, t);
+
         plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {

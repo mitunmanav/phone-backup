@@ -549,6 +549,8 @@ struct App {
     /// The zoom this app last set for the window's size; None once the user zoomed by hand.
     auto_zoom: Option<f32>,
     tool_status: String,
+    /// Settings > Cloud: the connected accounts and the running cloud job.
+    cloud: CloudState,
     /// What the last tool said, and in which panel.
     tool_msg: Option<(&'static str, Result<String, String>)>,
     /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
@@ -772,6 +774,10 @@ impl App {
                 eprintln!("PB_FIXTURE: unknown word {word:?}");
             }
         }
+        // A send to the cloud cut off by closing the app carries on.
+        if !test_run() {
+            app.cloud_resume();
+        }
         app
     }
 
@@ -897,6 +903,7 @@ impl App {
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             tool_status: String::new(),
+            cloud: CloudState::new(prefs.cloud.clone()),
             tool_msg: None,
             jpg_seen: None,
             dupes: None,
@@ -925,6 +932,7 @@ impl App {
             keep: self.keep,
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
+            cloud: self.cloud.prefs.clone(),
         }
     }
 }
@@ -940,6 +948,7 @@ impl App {
             || self.stop_tool
             || self.confirm_key_close
             || self.confirm_close
+            || self.cloud.dialog_open()
     }
 
     /// Esc leaves a page for the one it opened from, unless it closed a dialog in this frame
@@ -1024,6 +1033,7 @@ impl eframe::App for App {
             self.choose_dialog(ui.ctx(), &t);
         }
         self.ask_dialog(ui.ctx(), &t);
+        self.cloud_dialogs(ui.ctx());
         self.confirm_dialog(ui.ctx());
         self.stop_tool_dialog(ui.ctx());
         // After the recovery key dialog, so this question shows on top of it.
