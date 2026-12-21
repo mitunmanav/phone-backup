@@ -22,6 +22,9 @@ struct Holder {
     computer: String,
     /// Unix seconds when it was taken.
     since: u64,
+    /// The computer's machine ID ([`machine_id`]); "" in a lock that names none, as one written
+    /// on Windows or by an older version.
+    machine: String,
 }
 
 impl Holder {
@@ -32,6 +35,7 @@ impl Holder {
             since: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
+            machine: machine_id(),
         }
     }
 
@@ -41,14 +45,21 @@ impl Holder {
             pid: 0,
             computer: String::new(),
             since: 0,
+            machine: String::new(),
         }
     }
 
+    /// The lock's text. The machine ID goes on a line of its own after the others, only when
+    /// there is one: older versions read the lines they know and pass over it.
     fn text(&self) -> String {
-        format!(
+        let mut text = format!(
             "Phone Backup is using this backup folder.\npid {}\ncomputer {}\nsince {}\n",
             self.pid, self.computer, self.since
-        )
+        );
+        if !self.machine.is_empty() {
+            text.push_str(&format!("machine {}\n", self.machine));
+        }
+        text
     }
 
     fn read(text: &str) -> Option<Holder> {
@@ -61,11 +72,23 @@ impl Holder {
             pid: field("pid")?.parse().ok()?,
             computer: field("computer")?.to_string(),
             since: field("since")?.parse().ok()?,
+            machine: field("machine").unwrap_or_default().to_string(),
         })
     }
 
     fn here(&self) -> bool {
-        self.computer.eq_ignore_ascii_case(&computer_name())
+        self.here_on(&computer_name(), &machine_id())
+    }
+
+    /// True when the lock was taken on the computer named `name` whose machine ID is `machine`.
+    /// When the lock and this computer both have a machine ID, it decides: a computer's name
+    /// can change (a laptop given another by its network) and two computers can share one (many
+    /// Linux systems are named after themselves). Otherwise the names do.
+    fn here_on(&self, name: &str, machine: &str) -> bool {
+        match self.machine.is_empty() || machine.is_empty() {
+            true => self.computer.eq_ignore_ascii_case(name),
+            false => self.machine == machine,
+        }
     }
 
     /// True when the run that took the lock has ended without removing it.
@@ -75,13 +98,43 @@ impl Holder {
     }
 }
 
-/// The name of this computer, as Windows gives it; "" when it does not say.
+/// The name of this computer, as Windows gives it; "" when it does not say. Read once for the
+/// whole run: on Linux the name can change while the app runs, and this run's own locks must
+/// still read as its own.
 pub(crate) fn computer_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
-        .map(|n| n.trim().to_string())
-        .unwrap_or_default()
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .or_else(|_| fs::read_to_string("/proc/sys/kernel/hostname"))
+            .map(|n| n.trim().to_string())
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+/// The ID Linux gives this installation of the system (/etc/machine-id, or the copy D-Bus kept
+/// before systemd), which stays the same when the computer's name changes; "" when there is
+/// none, as on Windows. Read once for the whole run.
+fn machine_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return String::new();
+        }
+        ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+            .iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .map(|id| id.trim().to_ascii_lowercase())
+            .find(|id| is_machine_id(id))
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+/// True for a machine ID as machine-id(5) describes it: 32 hexadecimal letters, not all zeros.
+fn is_machine_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) && id.contains(|c| c != '0')
 }
 
 /// The lock file of the backup folder `root`.
@@ -315,6 +368,65 @@ mod tests {
         assert_eq!(Holder::read("pid 12\ncomputer A"), None);
     }
 
+    /// A lock names the machine ID when there is one, and a lock without one, written on
+    /// Windows or by an older version, still reads.
+    #[test]
+    fn a_lock_without_a_machine_id_still_reads() {
+        let old = "Phone Backup is using this backup folder.\npid 12\ncomputer A\nsince 3\n";
+        let held = Holder::read(old).unwrap();
+        assert_eq!((held.pid, held.since), (12, 3));
+        assert_eq!((held.computer.as_str(), held.machine.as_str()), ("A", ""));
+        assert_eq!(held.text(), old);
+
+        let id = "0123456789abcdef0123456789abcdef";
+        let named = Holder {
+            machine: id.into(),
+            ..held
+        };
+        assert!(named.text().starts_with(old), "{}", named.text());
+        assert_eq!(Holder::read(&named.text()), Some(named));
+    }
+
+    /// The machine ID tells this computer apart when both sides have one, whatever the names
+    /// say; without one on either side, the names do.
+    #[test]
+    fn a_lock_is_this_computers_by_its_machine_id_before_its_name() {
+        let (mine, other) = (
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        );
+        let lock = |computer: &str, machine: &str| Holder {
+            pid: 1,
+            computer: computer.into(),
+            since: 0,
+            machine: machine.into(),
+        };
+
+        // Renamed since the lock was taken: still this computer.
+        assert!(lock("laptop-old", mine).here_on("laptop-new", mine));
+        // Two computers of one name: not this one.
+        assert!(!lock("ubuntu", other).here_on("ubuntu", mine));
+        // A lock written on Windows or by an older version, or a computer without an ID.
+        assert!(lock("OFFICE-PC", "").here_on("office-pc", mine));
+        assert!(!lock("OFFICE-PC", "").here_on("HOME-PC", mine));
+        assert!(lock("laptop", other).here_on("laptop", ""));
+    }
+
+    #[test]
+    fn only_a_machine_id_as_the_system_writes_it_counts() {
+        assert!(is_machine_id("0123456789abcdef0123456789abcdef"));
+        for not in [
+            "",
+            "uninitialized",
+            &"0".repeat(32),
+            &"g".repeat(32),
+            &"a".repeat(31),
+        ] {
+            assert!(!is_machine_id(not), "{not}");
+        }
+        assert_eq!(computer_name(), computer_name());
+    }
+
     #[test]
     fn a_folder_is_locked_once_and_free_again_after() {
         let dir = tempfile::tempdir().unwrap();
@@ -370,6 +482,7 @@ mod tests {
             pid: 1,
             computer: "OTHER-PC-0".into(),
             since: now() - ago,
+            machine: String::new(),
         };
 
         assert!(!other(60).ended(now()));
