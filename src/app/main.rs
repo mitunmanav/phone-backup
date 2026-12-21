@@ -708,12 +708,15 @@ impl App {
         // When the window system does not say whether the desktop is dark, its settings may.
         #[cfg(target_os = "linux")]
         if let Some(dark) = desktop_dark() {
-            ctx.options_mut(|o| {
-                o.fallback_theme = if dark {
-                    egui::Theme::Dark
-                } else {
-                    egui::Theme::Light
-                };
+            ctx.options_mut(|o| o.fallback_theme = fallback_theme(Some(dark)));
+        }
+        // And when the desktop changes it later, at once, as on Windows.
+        #[cfg(target_os = "linux")]
+        {
+            let ctx = ctx.clone();
+            follow_desktop_theme(move |dark| {
+                ctx.options_mut(|o| o.fallback_theme = fallback_theme(dark));
+                ctx.request_repaint();
             });
         }
 
@@ -1107,6 +1110,8 @@ impl eframe::App for App {
         store::remove_open_copies();
         // A recovery key still on the clipboard goes too, unless something was copied since.
         clip::clear_secret_now();
+        #[cfg(target_os = "linux")]
+        stop_following_desktop_theme();
         // An adb server the Store version started can keep its package "in use", so a Store
         // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
         if disk::is_packaged() {

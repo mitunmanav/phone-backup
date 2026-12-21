@@ -161,6 +161,95 @@ pub(crate) fn desktop_dark() -> Option<bool> {
     }
 }
 
+/// The theme the window falls back on when the window system does not say: as the Linux desktop
+/// asks (see [`desktop_dark`]), or egui's own when it has no wish.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn fallback_theme(dark: Option<bool>) -> egui::Theme {
+    match dark {
+        Some(true) => egui::Theme::Dark,
+        Some(false) => egui::Theme::Light,
+        None => egui::Options::default().fallback_theme,
+    }
+}
+
+/// The match rule for the settings portal's news that the desktop's dark or light wish changed.
+#[cfg(target_os = "linux")]
+const THEME_CHANGED: &str = "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance',arg1='color-scheme'";
+
+/// The listener that follows the desktop's dark or light wish, ended as the app closes.
+#[cfg(target_os = "linux")]
+static LISTENER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// Follows the Linux desktop's dark or light wish while the app runs, as Windows' own setting
+/// is followed: `set` gets each new wish, as [`desktop_dark`] reads it, as soon as the desktop
+/// changes it. dbus-monitor, from the same package as dbus-send, passes on the settings
+/// portal's news; without it the wish read at start stays.
+#[cfg(target_os = "linux")]
+pub(crate) fn follow_desktop_theme(set: impl Fn(Option<bool>) + Send + 'static) {
+    use std::io::BufRead;
+    std::thread::spawn(move || {
+        let started = std::process::Command::new("/usr/bin/dbus-monitor")
+            .args(["--session", THEME_CHANGED])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = started else { return };
+        let out = child.stdout.take();
+        *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+        let mut news = ThemeNews::default();
+        for line in out
+            .into_iter()
+            .flat_map(|o| std::io::BufReader::new(o).lines())
+        {
+            let Ok(line) = line else { break };
+            if let Some(dark) = news.read(&line) {
+                set(dark);
+            }
+        }
+        stop_following_desktop_theme();
+    });
+}
+
+/// Ends the listener of [`follow_desktop_theme`], as the app closes.
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_following_desktop_theme() {
+    if let Some(mut child) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Reads dbus-monitor's printout line by line for the news of [`THEME_CHANGED`]: a signal line
+/// that names `SettingChanged`, then its words, the last of them the new wish
+/// (`variant uint32 1`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ThemeNews {
+    in_change: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ThemeNews {
+    /// The new wish once `line` holds it: dark (true), light (false) or none.
+    fn read(&mut self, line: &str) -> Option<Option<bool>> {
+        if !line.starts_with(char::is_whitespace) {
+            self.in_change = line.contains("member=SettingChanged");
+            return None;
+        }
+        if !self.in_change {
+            return None;
+        }
+        let wish = portal_number(line)?;
+        self.in_change = false;
+        Some(match wish {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        })
+    }
+}
+
 /// One of the desktop's settings, as the settings portal (the desktop's own service for apps)
 /// answers for `namespace` and `key`: its whole printed reply. None when no portal answers
 /// within a second.
@@ -216,6 +305,30 @@ mod tests {
         assert_eq!(portal_number(&still), None);
         assert_eq!(portal_bool(&dark), None);
         assert_eq!(portal_number("uint32"), None);
+    }
+
+    #[test]
+    fn a_change_of_the_desktops_dark_or_light_wish_is_read_as_it_comes() {
+        let printed = "signal time=1.0 sender=org.freedesktop.DBus -> destination=:1.80 serial=2 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired
+   string \":1.80\"
+signal time=2.5 sender=:1.12 -> destination=(null destination) serial=901 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.freedesktop.appearance\"
+   string \"color-scheme\"
+   variant       uint32 1
+signal time=9.1 sender=:1.12 -> destination=(null destination) serial=950 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.freedesktop.appearance\"
+   string \"color-scheme\"
+   variant       uint32 2
+signal time=9.2 sender=:1.12 -> destination=(null destination) serial=951 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.freedesktop.appearance\"
+   string \"color-scheme\"
+   variant       uint32 0
+";
+        let mut news = ThemeNews::default();
+        let wishes: Vec<Option<bool>> = printed.lines().filter_map(|l| news.read(l)).collect();
+        assert_eq!(wishes, [Some(true), Some(false), None]);
+        assert_eq!(fallback_theme(Some(false)), egui::Theme::Light);
+        assert_eq!(fallback_theme(Some(true)), egui::Theme::Dark);
     }
 
     fn contrast(a: Color32, b: Color32) -> f32 {
