@@ -36,6 +36,9 @@ impl<'a> Claim<'a> {
         if let Some(held) = read(cloud, &path)?
             && !held["released"].as_bool().unwrap_or(false)
             && now - held["since"].as_i64().unwrap_or(0) < STALE
+            // This computer's own lock, left by a send cut off before it could let go: the send
+            // here holds the backup's own lock on this computer, so no other send of it runs.
+            && held["computer"].as_str() != Some(computer)
         {
             let other = held["computer"].as_str().unwrap_or("another computer");
             return Err(CloudError::Other(format!(
@@ -120,6 +123,14 @@ mod tests {
 
         first.release(2000).unwrap();
         assert!(Claim::take(&cloud, "Pixel_1", "LAPTOP", 2001).is_ok());
+    }
+
+    #[test]
+    fn a_lock_this_computer_left_behind_does_not_hold_up_its_next_send() {
+        let cloud = FakeCloud::default();
+        drop(Claim::take(&cloud, "Pixel_1", "DESK", 1000).unwrap());
+
+        assert!(Claim::take(&cloud, "Pixel_1", "DESK", 1001).is_ok());
     }
 
     #[test]
