@@ -4,6 +4,7 @@
 
 mod claim;
 mod error;
+mod gdrive;
 mod hash;
 mod http;
 mod kind;
@@ -18,7 +19,8 @@ mod test_server;
 
 pub use claim::{CLOUD_LOCK, Claim};
 pub use error::CloudError;
-pub use kind::Kind;
+pub use gdrive::{GoogleDrive, GoogleEndpoints};
+pub use kind::{AppIds, Kind};
 pub use manifest::{
     Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
 };

@@ -64,6 +64,42 @@ impl Kind {
     }
 }
 
+/// The app's IDs with each company, which prove to the company that a sign-in is for this app.
+/// They are not in the source code: the release build gets them from the repository's secrets
+/// (docs/CLOUD-DEV.md), so copies built from the source cannot use this app's name and limits.
+/// An empty ID means this build cannot sign in to that company.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppIds {
+    pub google: String,
+    /// Google gives desktop apps a "secret" too, and says it is not one: it ships in the app.
+    pub google_secret: String,
+    pub microsoft: String,
+    pub dropbox: String,
+}
+
+impl AppIds {
+    /// The IDs this build was made with.
+    pub fn built_in() -> AppIds {
+        let id = |v: Option<&str>| v.unwrap_or("").trim().to_string();
+        AppIds {
+            google: id(option_env!("PB_GOOGLE_CLIENT_ID")),
+            google_secret: id(option_env!("PB_GOOGLE_CLIENT_SECRET")),
+            microsoft: id(option_env!("PB_MICROSOFT_CLIENT_ID")),
+            dropbox: id(option_env!("PB_DROPBOX_APP_KEY")),
+        }
+    }
+
+    /// True when this build can sign in to `kind`.
+    pub fn has(&self, kind: Kind) -> bool {
+        !match kind {
+            Kind::GoogleDrive => &self.google,
+            Kind::OneDrive => &self.microsoft,
+            Kind::Dropbox => &self.dropbox,
+        }
+        .is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +111,17 @@ mod tests {
         }
         assert_eq!(Kind::from_key("icloud"), None);
         assert_eq!(Kind::from_key(""), None);
+    }
+
+    #[test]
+    fn a_build_knows_which_clouds_it_can_sign_in_to() {
+        let ids = AppIds {
+            google: "g".into(),
+            ..AppIds::default()
+        };
+        assert!(ids.has(Kind::GoogleDrive));
+        assert!(!ids.has(Kind::OneDrive));
+        assert!(!ids.has(Kind::Dropbox));
     }
 
     #[test]
