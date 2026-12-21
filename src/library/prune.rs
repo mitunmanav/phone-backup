@@ -47,6 +47,27 @@ pub(super) fn prune_at(
     now: i64,
 ) -> Result<usize, String> {
     let runs = try_runs(root)?;
+    let going = &runs[..to_prune(&runs, keep, months, now)];
+    delete_runs(root, going)
+}
+
+/// The names of the runs, of `runs` oldest first, that the cleanup rule (at most `keep` runs, or
+/// only runs newer than `months` months, at the time `now`) removes. [`prune`] deletes these on
+/// this computer; a cloud copy trashes the same ones.
+pub fn runs_to_prune(
+    runs: &[Run],
+    keep: Option<usize>,
+    months: Option<u32>,
+    now: i64,
+) -> Vec<String> {
+    runs[..to_prune(runs, keep, months, now)]
+        .iter()
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+/// Deletes the folders of `going`, runs of the backup `root`, and their signatures.
+fn delete_runs(root: &Path, going: &[Run]) -> Result<usize, String> {
     let history = root.at(&BackupRel::fixed(HISTORY));
     // Folders an earlier prune renamed but could not finish deleting: no run lists them.
     for left in fs::read_dir(&history).into_iter().flatten().flatten() {
@@ -56,7 +77,7 @@ pub(super) fn prune_at(
         }
     }
     let mut gone = 0;
-    for run in &runs[..to_prune(&runs, keep, months, now)] {
+    for run in going {
         let Some(dir) = run_dir(root, &run.name) else {
             continue;
         };
@@ -126,4 +147,31 @@ pub(super) fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, n
             .eq(runs[*gone..].iter().map(|r| &r.name))
     };
     (0..=most).rev().find(order_stays).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(name: &str, when: i64) -> Run {
+        Run {
+            name: name.into(),
+            when,
+            seq: when as u64,
+            finished: true,
+            ..Run::default()
+        }
+    }
+
+    #[test]
+    fn the_runs_to_prune_are_the_oldest_beyond_the_count_kept() {
+        let runs = [run("a", 10), run("b", 20), run("c", 30)];
+
+        assert_eq!(runs_to_prune(&runs, Some(1), None, 40), ["a", "b"]);
+        assert_eq!(
+            runs_to_prune(&runs, Some(3), None, 40),
+            Vec::<String>::new()
+        );
+        assert_eq!(runs_to_prune(&[], Some(1), None, 40), Vec::<String>::new());
+    }
 }
