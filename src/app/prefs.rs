@@ -30,6 +30,8 @@ pub(crate) struct Prefs {
     /// What the last backup made by hand of each folder in `auto` copied: its phone backs itself
     /// up with the same choices.
     pub(crate) auto_picks: BTreeMap<PathBuf, Pick>,
+    /// Connected clouds and what was sent to them.
+    pub(crate) cloud: CloudPrefs,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -254,6 +256,7 @@ impl Prefs {
                     Some((PathBuf::from(folder), pick_from_json(v.get("pick")?)?))
                 })
                 .collect(),
+            cloud: CloudPrefs::from_kv(&get),
         }
     }
 
@@ -351,6 +354,7 @@ impl Prefs {
         ];
         // A folder name that is not Unicode cannot be stored as text without changing it, so the
         // last one that could be stays.
+        kv.extend(self.cloud.to_kv());
         if let Some(dest) = self.dest.to_str() {
             kv.push(("dest", dest.to_string()));
         }
@@ -425,6 +429,15 @@ mod tests {
                 },
             )]
             .into(),
+            cloud: CloudPrefs {
+                accounts: vec![Account {
+                    kind: phone_backup::cloud::Kind::OneDrive,
+                    email: "anna@example.com".into(),
+                    auto: false,
+                    lock: true,
+                }],
+                ..CloudPrefs::default()
+            },
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
