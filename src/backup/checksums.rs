@@ -862,7 +862,13 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if sums.is_empty() && bad_lines.saturating_add(twice) == 0 {
         return Err("This backup has no checksums yet. Back it up again to add them.".into());
     }
-    let list: Vec<(&BackupRel, &String)> = sums.iter().collect();
+    // Files kept only in the cloud are not here to read: the cloud's own check covers them.
+    let held = crate::library::Held::read(root);
+    let in_cloud = |path: &BackupRel| {
+        held.files.contains_key(path) && fs::symlink_metadata(root.at(path)).is_err()
+    };
+    let list: Vec<(&BackupRel, &String)> = sums.iter().filter(|(p, _)| !in_cloud(p)).collect();
+    let cloud_only = sums.len().saturating_sub(list.len());
     let mut shown = usize::MAX;
     // Unlocked, a sealed file is also opened, which shows one sealed for another place.
     let unlocked = crate::password::key(root).is_some();
@@ -915,7 +921,16 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         checked: older,
         no_sum,
         lines: history,
+        in_cloud: older_in_cloud,
     } = verify_history(root, report);
+    let cloud_note = match cloud_only.saturating_add(older_in_cloud) {
+        0 => String::new(),
+        n => format!(
+            " {} kept only in the cloud {} not checked here: check them from Backups in your cloud.",
+            files(n),
+            were(n)
+        ),
+    };
     if stopped() {
         return Err("You stopped the check. The backup was not changed.".into());
     }
@@ -925,12 +940,12 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if bad.iter().all(Vec::is_empty) && unlisted && whole_list && whole_history {
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
-            files(sums.len())
+            files(list.len())
         );
         if older > 0 {
             said += &format!(" The {} kept from older versions match too.", files(older));
         }
-        return Ok(said);
+        return Ok(said + &cloud_note);
     }
     let mut msg = String::new();
     for (list, what) in bad.iter().zip(["changed", "missing", "could not be read"]) {
@@ -1023,7 +1038,7 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
             ),
         };
     }
-    Err(msg.trim_end().to_string())
+    Err(format!("{}{cloud_note}", msg.trim_end()))
 }
 
 /// The SHA-256 of `path`, a file inside the backup that `inside` opens. A link or junction on

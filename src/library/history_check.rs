@@ -18,6 +18,8 @@ pub struct HistoryCheck {
     pub no_sum: usize,
     /// Problems in words, one line per version that has any.
     pub lines: Vec<String>,
+    /// Copies kept only in the cloud (see `Held`), not checked here.
+    pub in_cloud: usize,
 }
 
 /// What re-hashing one copy kept in history found.
@@ -111,6 +113,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
     if stopped() {
         return found;
     }
+    let held = crate::library::Held::read(root);
     let mut seen = seen.into_iter();
     for (run, dir) in runs.iter().zip(&dirs) {
         if record_changed(root, &run.name) {
@@ -135,6 +138,13 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
             let path = r.path.as_str();
             match seen {
                 Seen::Unread => unread.push(path),
+                Seen::Missing
+                    if held
+                        .files
+                        .contains_key(format!("{HISTORY}/{}/{path}", run.name).as_str()) =>
+                {
+                    found.in_cloud += 1
+                }
                 Seen::Missing => missing.push(path),
                 Seen::Matches => found.checked += 1,
                 Seen::Changed => {
