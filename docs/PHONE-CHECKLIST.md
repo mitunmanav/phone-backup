@@ -607,7 +607,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 ## Linux
 
 On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fedora), with the
-app installed from its `.deb` or `.rpm` and built with its phone helper (`build-helper.sh`).
+app installed from a `.deb` or `.rpm` that holds the phone helper: a release's, or one made here
+with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 `PB_LOG=1` in the terminal the app is started from writes adb's log to `phone-backup-adb.log` in the temporary folder (`/tmp`, unless `TMPDIR` names another).
 
 130. [manual] Install: with a phone plugged in and USB debugging on, install the `.deb` (or the
@@ -624,7 +625,10 @@ app installed from its `.deb` or `.rpm` and built with its phone helper (`build-
      (`sudo rm /usr/lib/udev/rules.d/70-phone-backup.rules`, then
      `sudo udevadm control --reload-rules`), unplug and plug the phone in again. Look for: the app
      says the computer does not let you use the phone yet and how to add the rule, not "Connect
-     your phone". Put the rule back.
+     your phone". Put the rule back by installing the package again
+     (`sudo apt install --reinstall ./phone-backup_<version>_amd64.deb`, or
+     `sudo dnf reinstall ./phone-backup-<version>-1.x86_64.rpm`), then unplug the phone and plug
+     it in again.
 134. [manual] Another adb running: start Android Studio (or run its `adb start-server`) before the
      app, back up, then close the app. Look for: no "server version doesn't match" in the log, the
      backup finishes, and Android Studio still sees the phone after the app closed.
