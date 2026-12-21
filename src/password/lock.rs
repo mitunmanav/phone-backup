@@ -351,6 +351,15 @@ fn cache_key(root: &Path) -> PathBuf {
     fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
+/// True when a file saved at `time` may have been saved again since with no change to its time:
+/// a FAT drive keeps times in 2-second steps, so a save within the same step, with the same
+/// size, looks unchanged. Such a file is read again rather than taken from the cache.
+fn just_saved(time: std::time::SystemTime) -> bool {
+    !time
+        .elapsed()
+        .is_ok_and(|since| since >= std::time::Duration::from_secs(3))
+}
+
 fn forget_read(root: &Path) {
     let key = cache_key(root);
     if let Some(cache) = read_cache().as_mut() {
@@ -392,6 +401,7 @@ pub(super) fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, St
         && let Some(key) = &key
         && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(key))
         && (*l, *t) == (len, time)
+        && !(cfg!(target_os = "linux") && just_saved(time))
     {
         return Ok(Some(lock.clone()));
     }
