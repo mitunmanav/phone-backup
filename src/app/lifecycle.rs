@@ -251,6 +251,18 @@ impl App {
                 }
             }
         }
+        // A send to the cloud asks before the window closes, once nothing else asks: it carries
+        // on next time.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.force_close
+            && !self.confirm_close
+            && !self.confirm_key_close
+            && self.cloud.busy.is_some()
+            && !self.cloud.close_anyway
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.cloud.close_ask = true;
+        }
         // The key was kept, or the password step ended with no key, while this was being asked.
         if self.confirm_key_close && !key {
             self.confirm_key_close = false;
