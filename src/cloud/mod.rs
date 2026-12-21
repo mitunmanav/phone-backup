@@ -5,6 +5,7 @@
 mod error;
 mod http;
 mod kind;
+mod remote;
 mod secret;
 mod signin;
 #[cfg(test)]
@@ -12,4 +13,5 @@ mod test_server;
 
 pub use error::CloudError;
 pub use kind::Kind;
+pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
