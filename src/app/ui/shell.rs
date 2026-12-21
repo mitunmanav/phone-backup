@@ -222,13 +222,31 @@ impl App {
                 Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
-            put(
+            let (said, tag) = app_name(TEST_VERSION);
+            let left = at.right() + 10.0;
+            // The tag does not fit beside the name in the rail, so it takes a line under it,
+            // both within the logo's height: nothing else in the rail moves.
+            let name_y = if tag.is_some() {
+                at.top() + 6.0
+            } else {
+                at.center().y
+            };
+            let name = put(
                 ui,
-                egui::pos2(at.right() + 10.0, at.center().y),
+                egui::pos2(left, name_y),
                 Align2::LEFT_CENTER,
                 txt("Phone Backup", 13.0, 600.0, t.ink),
                 area.width() - 66.0,
             );
+            if let Some(tag) = tag {
+                let shown = test_version_tag(ui, t, egui::pos2(left, at.bottom() - 6.0), tag);
+                ui.interact(
+                    name.union(shown),
+                    ui.scope_id().with("app-name"),
+                    egui::Sense::hover(),
+                )
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said));
+            }
         } else {
             ui.painter()
                 .hline(area.x_range(), area.bottom(), Stroke::new(1.0, t.line));
@@ -512,6 +530,43 @@ impl App {
     }
 }
 
+/// The Linux app is a test version: it passes the same tests, but has run on few real computers
+/// and phones so far. Decided here alone, when the app is built.
+pub(crate) const TEST_VERSION: bool = cfg!(target_os = "linux");
+
+/// The app's name as screen readers say it, and the tag shown under it, for a test version or
+/// not.
+pub(crate) fn app_name(test_version: bool) -> (&'static str, Option<&'static str>) {
+    if test_version {
+        ("Phone Backup, test version", Some("Test version"))
+    } else {
+        ("Phone Backup", None)
+    }
+}
+
+/// The "Test version" tag, drawn as the "Beta" tag is, its left edge at `left` and centred on
+/// its height. Returns where it was drawn.
+fn test_version_tag(ui: &egui::Ui, t: &Tokens, left: egui::Pos2, tag: &str) -> Rect {
+    let text = put(
+        ui,
+        egui::pos2(left.x + 5.0, left.y),
+        Align2::LEFT_CENTER,
+        txt(tag, 10.0, 600.0, t.accent),
+        f32::INFINITY,
+    );
+    let rect = Rect::from_min_max(
+        egui::pos2(left.x, left.y - 7.5),
+        egui::pos2(text.right() + 5.0, left.y + 7.5),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        4,
+        Stroke::new(1.0, t.accent),
+        egui::StrokeKind::Inside,
+    );
+    rect
+}
+
 /// Width of the "Beta" tag in the page list.
 const TAG_W: f32 = 30.0;
 
@@ -584,6 +639,21 @@ mod tests {
         // Settings links to Help, and Help leads back to it.
         assert!(open(Tab::Settings, Tab::Help) && open(Tab::Help, Tab::Settings));
         assert!(!open(Tab::Backup, Tab::Tools) && !open(Tab::Settings, Tab::Restore));
+    }
+
+    #[test]
+    fn only_the_linux_app_is_a_test_version() {
+        let (said, tag) = app_name(TEST_VERSION);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(said, "Phone Backup, test version");
+            assert_eq!(tag, Some("Test version"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(said, "Phone Backup");
+            assert_eq!(tag, None);
+        }
     }
 
     #[test]

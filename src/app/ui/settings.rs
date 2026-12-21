@@ -268,6 +268,9 @@ impl App {
                     ui.label(txt("Phone Backup", 15.0, 600.0, t.ink));
                     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
                     ui.label(txt(&version, 12.0, 400.0, t.muted));
+                    if super::shell::TEST_VERSION {
+                        ui.label(txt("Test version for Linux", 12.0, 600.0, t.accent));
+                    }
                 });
             });
             ui.add_space(8.0);
