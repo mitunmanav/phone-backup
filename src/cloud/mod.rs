@@ -4,7 +4,9 @@
 
 mod http;
 mod kind;
+mod secret;
 #[cfg(test)]
 mod test_server;
 
 pub use kind::Kind;
+pub use secret::Vault;
