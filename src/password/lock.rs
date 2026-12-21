@@ -1134,7 +1134,8 @@ mod tests {
         });
         let lock = lock_of(root).unwrap().unwrap();
 
-        assert_eq!(lock.scope, Scope::Data);
+        let saved = fs::read_to_string(root.join(LOCK)).unwrap();
+        assert_eq!(lock.scope, Scope::Data, "{saved}");
         assert!(key(root).is_none());
         assert!(changed_since_unlock(&lock));
         let e = crate::store::seal_in(root, &root.join("files/DCIM/a.jpg")).unwrap_err();

@@ -1818,7 +1818,7 @@ mod tests {
         });
         assert_eq!(from_start, fresh_look);
         assert_eq!(from_start.lines().count(), 1);
-        assert!(from_start.ends_with("  files/IMG.JPG\n"));
+        assert!(from_start.ends_with("  files/IMG.JPG\n"), "{from_start}");
     }
 
     #[test]
