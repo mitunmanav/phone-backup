@@ -248,6 +248,137 @@ impl Web {
     }
 }
 
+/// The pause between two tries of a request. The app waits for real, a little at a time so Stop
+/// is heard; tests only note how long they would have waited.
+pub(crate) trait Wait {
+    /// Waits `time`; false when Stop was pressed before it ended.
+    fn wait(&self, time: Duration) -> bool;
+}
+
+/// Waits for real, and stops waiting when the job's Stop is pressed.
+pub(crate) struct RealWait;
+
+impl Wait for RealWait {
+    fn wait(&self, time: Duration) -> bool {
+        let until = std::time::Instant::now() + time;
+        while std::time::Instant::now() < until {
+            if crate::job::stopped() {
+                return false;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
+        !crate::job::stopped()
+    }
+}
+
+/// How many times a request is tried in all before its error is given up on.
+const TRIES: u32 = 8;
+/// The longest pause between tries the app chooses itself.
+const MOST_BACKOFF: Duration = Duration::from_secs(64);
+/// The longest pause a company may ask for before the app gives up instead.
+const MOST_ASKED: Duration = Duration::from_secs(15 * 60);
+
+impl Web {
+    /// Sends `call`, trying again after a pause when the company is busy or the connection
+    /// failed: 1, 2, 4 seconds and so on, or as long as the company's `Retry-After` asks.
+    /// Gives the last answer or error after [`TRIES`] tries, or when Stop is pressed.
+    pub(crate) fn send_retrying(&self, call: &Call, wait: &dyn Wait) -> Result<Reply, WebError> {
+        retrying(|| self.send(call), wait, SystemClock.now())
+    }
+}
+
+/// [`Web::send_retrying`] for any `send`, with the time read once as `now` (seconds since 1970)
+/// for a `Retry-After` given as a date.
+pub(crate) fn retrying(
+    mut send: impl FnMut() -> Result<Reply, WebError>,
+    wait: &dyn Wait,
+    now: i64,
+) -> Result<Reply, WebError> {
+    let mut backoff = Duration::from_secs(1);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let answer = send();
+        let pause = match &answer {
+            Ok(reply) if busy(reply) => match retry_after(reply, now) {
+                Some(asked) if asked > MOST_ASKED => return answer,
+                Some(asked) => asked,
+                None => backoff,
+            },
+            Err(WebError::Offline | WebError::TimedOut) => backoff,
+            _ => return answer,
+        };
+        if tries >= TRIES || !wait.wait(pause) {
+            return answer;
+        }
+        backoff = (backoff * 2).min(MOST_BACKOFF);
+    }
+}
+
+/// True for an answer that means "too busy now, try again later".
+fn busy(reply: &Reply) -> bool {
+    match reply.status {
+        408 | 429 | 500 | 502 | 503 | 504 => true,
+        // Google says "slow down" this way too.
+        403 => {
+            let body = String::from_utf8_lossy(&reply.body);
+            body.contains("rateLimitExceeded") || body.contains("userRateLimitExceeded")
+        }
+        _ => false,
+    }
+}
+
+/// How long `Retry-After` asks to wait: a number of seconds, or a date (`now` is the time in
+/// seconds since 1970). A date already past asks for no wait.
+fn retry_after(reply: &Reply, now: i64) -> Option<Duration> {
+    let value = reply.header("Retry-After")?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = http_date(value)?;
+    Some(Duration::from_secs(u64::try_from(at - now).unwrap_or(0)))
+}
+
+/// Seconds since 1970 of a web date such as `Wed, 21 Oct 2015 07:28:00 GMT`.
+fn http_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace().skip(1);
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| Some(*m) == parts.clone().next())? as i64
+        + 1;
+    parts.next();
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':').map(|n| n.parse::<i64>().ok());
+    let (h, m, s) = (hms.next()??, hms.next()??, hms.next()??);
+    if parts.next() != Some("GMT") || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from 1970 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// Reads the time, so the code that reads it can be tested at a time of its choosing.
+struct SystemClock;
+
+impl SystemClock {
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+}
+
 /// Copies a body to `to`, telling a cut connection from a full disk.
 fn copy(from: &mut dyn Read, to: &mut dyn Write) -> Result<(), WebError> {
     let mut buf = vec![0; 256 << 10];
@@ -393,6 +524,149 @@ mod tests {
             e.words("Google"),
             "Can't reach Google. Check that this computer is online, then press Try again."
         );
+    }
+
+    /// Notes each wait instead of waiting; says Stop after `stop_after` waits, if given.
+    #[derive(Default)]
+    struct Noted {
+        waits: std::cell::RefCell<Vec<Duration>>,
+        stop_after: Option<usize>,
+    }
+
+    impl Wait for Noted {
+        fn wait(&self, time: Duration) -> bool {
+            self.waits.borrow_mut().push(time);
+            self.stop_after
+                .is_none_or(|n| self.waits.borrow().len() < n)
+        }
+    }
+
+    fn answers(list: Vec<Result<Reply, WebError>>) -> impl FnMut() -> Result<Reply, WebError> {
+        let mut list = list.into_iter();
+        move || list.next().expect("no more answers")
+    }
+
+    fn reply(status: u16, headers: &[(&str, &str)]) -> Result<Reply, WebError> {
+        Ok(Reply {
+            status,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_busy_company_is_asked_again_after_longer_and_longer_pauses() {
+        let wait = Noted::default();
+
+        let got = retrying(
+            answers(vec![
+                reply(503, &[]),
+                Err(WebError::Offline),
+                reply(500, &[]),
+                reply(200, &[]),
+            ]),
+            &wait,
+            0,
+        );
+
+        assert_eq!(got.unwrap().status, 200);
+        assert_eq!(
+            *wait.waits.borrow(),
+            [1, 2, 4].map(Duration::from_secs).to_vec()
+        );
+    }
+
+    #[test]
+    fn retry_after_is_followed_in_seconds_or_as_a_date() {
+        let wait = Noted::default();
+        let now = http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+
+        let got = retrying(
+            answers(vec![
+                reply(429, &[("Retry-After", "30")]),
+                reply(503, &[("Retry-After", "Wed, 21 Oct 2015 07:29:40 GMT")]),
+                reply(429, &[("Retry-After", "Tue, 20 Oct 2015 07:29:40 GMT")]),
+                reply(201, &[]),
+            ]),
+            &wait,
+            now,
+        );
+
+        assert_eq!(got.unwrap().status, 201);
+        assert_eq!(
+            *wait.waits.borrow(),
+            [30, 100, 0].map(Duration::from_secs).to_vec()
+        );
+    }
+
+    #[test]
+    fn a_wait_too_long_or_a_plain_refusal_is_given_back_at_once() {
+        let wait = Noted::default();
+
+        let long = retrying(
+            answers(vec![reply(429, &[("Retry-After", "86400")])]),
+            &wait,
+            0,
+        );
+        let refused = retrying(answers(vec![reply(404, &[])]), &wait, 0);
+
+        assert_eq!(long.unwrap().status, 429);
+        assert_eq!(refused.unwrap().status, 404);
+        assert!(wait.waits.borrow().is_empty());
+    }
+
+    #[test]
+    fn tries_end_after_the_last_one_or_when_stop_is_pressed() {
+        let wait = Noted::default();
+        let got = retrying(
+            answers((0..TRIES).map(|_| Err(WebError::TimedOut)).collect()),
+            &wait,
+            0,
+        );
+        assert_eq!(got.unwrap_err(), WebError::TimedOut);
+        assert_eq!(wait.waits.borrow().len() as u32, TRIES - 1);
+        assert_eq!(wait.waits.borrow().last(), Some(&MOST_BACKOFF));
+
+        let stopped = Noted {
+            stop_after: Some(1),
+            ..Noted::default()
+        };
+        let got = retrying(answers(vec![reply(503, &[]), reply(200, &[])]), &stopped, 0);
+        assert_eq!(got.unwrap().status, 503);
+    }
+
+    #[test]
+    fn google_saying_slow_down_counts_as_busy() {
+        let slow = Reply {
+            status: 403,
+            body: br#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#.to_vec(),
+            ..Reply::default()
+        };
+        let denied = Reply {
+            status: 403,
+            body: br#"{"error":{"errors":[{"reason":"forbidden"}]}}"#.to_vec(),
+            ..Reply::default()
+        };
+        assert!(busy(&slow));
+        assert!(!busy(&denied));
+    }
+
+    #[test]
+    fn web_dates_read_as_seconds_since_1970() {
+        assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(
+            http_date("Sat, 29 Feb 2020 12:00:00 GMT"),
+            Some(1_582_977_600)
+        );
+        assert_eq!(http_date("soon"), None);
+        assert_eq!(http_date("Wed, 21 Foo 2015 07:28:00 GMT"), None);
     }
 
     #[test]
