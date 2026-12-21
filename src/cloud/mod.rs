@@ -11,6 +11,7 @@ mod hash;
 mod http;
 mod kind;
 mod manifest;
+mod metered;
 mod onedrive;
 mod plan;
 mod remote;
@@ -29,6 +30,7 @@ pub use kind::{AppIds, Kind};
 pub use manifest::{
     Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
 };
+pub use metered::metered;
 pub use onedrive::{MicrosoftEndpoints, OneDrive};
 pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
