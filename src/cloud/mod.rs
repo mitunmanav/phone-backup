@@ -13,6 +13,7 @@ mod kind;
 mod manifest;
 mod metered;
 mod onedrive;
+mod open;
 mod plan;
 mod remote;
 mod secret;
@@ -32,6 +33,7 @@ pub use manifest::{
 };
 pub use metered::metered;
 pub use onedrive::{MicrosoftEndpoints, OneDrive};
+pub use open::{access_page, connect, saved};
 pub use plan::{Local, Plan, Upload, plan, record_of};
 pub use remote::{Entry, NoResume, PrintKind, Remote, Resume, Source, Space};
 pub use secret::Vault;
