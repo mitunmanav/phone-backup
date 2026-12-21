@@ -26,7 +26,7 @@ pub(super) fn recovery_dialog(
                     ui.data_mut(|d| d.remove::<String>(failed));
                 } else {
                     // Never copied the ordinary way: Windows would keep it in its history.
-                    let why = "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.".to_string();
+                    let why = COPY_FAILED.to_string();
                     ui.data_mut(|d| d.insert_temp(failed, why));
                 }
             }
@@ -82,6 +82,13 @@ pub(super) fn recovery_dialog(
     done
 }
 
+/// Why the recovery key could not be copied. On Windows another program holds the clipboard
+/// open; on Linux the clipboard could not be reached, as on a desktop without one for this app.
+const COPY_FAILED: &str = phone_backup::by_system!(
+    "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.",
+    "Could not copy the key: the clipboard could not be reached. Try Copy again, or use Save printable page."
+);
+
 /// A page to print with the backup's name and its recovery key.
 fn recovery_page(name: &str, key: &str) -> String {
     let esc = |s: &str| {
@@ -99,6 +106,13 @@ fn recovery_page(name: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_says_the_clipboard_could_not_be_reached_not_that_a_program_holds_it() {
+        assert!(super::COPY_FAILED.contains("could not be reached"));
+        assert!(super::COPY_FAILED.contains("Save printable page"));
+    }
+
     #[test]
     fn recovery_page_holds_the_key_and_escapes_the_name() {
         let page = super::recovery_page("Mum's <phone>", "ABCD-EFGH");

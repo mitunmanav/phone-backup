@@ -129,27 +129,30 @@ fn empty_if_still(kept: u32, now: u32, empty: impl FnOnce() -> bool) -> bool {
 #[cfg(target_os = "linux")]
 mod linux {
     use arboard::{Clipboard, SetExtLinux};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     /// Kept for as long as the app runs: on Linux the copy is served by the program that made
-    /// it, for as long as it holds the clipboard.
-    static CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
+    /// it, for as long as it holds the clipboard. None until it is reached.
+    static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
 
     /// The SHA-256 of the key last copied, until it is taken off the clipboard.
     static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
     /// True once `text` is on the clipboard with the mark that keeps it out of histories.
     pub(super) fn copy_unkept(text: &str) -> bool {
-        let Some(clipboard) = CLIPBOARD.get_or_init(|| Clipboard::new().ok().map(Mutex::new))
-        else {
+        let mut slot = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clipboard) = super::held(&mut slot, || Clipboard::new().ok()) else {
             return false;
         };
-        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
         let copied = clipboard
             .set()
             .exclude_from_history()
             .text(text.to_string())
             .is_ok();
+        if !copied {
+            // Its link to the desktop may be broken: the next Copy reaches it afresh.
+            *slot = None;
+        }
         if copied {
             use sha2::{Digest, Sha256};
             *KEPT.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -164,15 +167,25 @@ mod linux {
         let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let Some(Some(clipboard)) = CLIPBOARD.get() else {
+        let mut slot = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clipboard) = slot.as_mut() else {
             return;
         };
-        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
         let now = clipboard.get_text().ok();
         if super::still_the_key(&kept, now.as_deref()) {
             let _ = clipboard.clear();
         }
     }
+}
+
+/// What `slot` holds, made with `make` when it holds nothing yet: a clipboard that could not be
+/// reached before is asked for again, not given up on until the app closes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn held<T>(slot: &mut Option<T>, make: impl FnOnce() -> Option<T>) -> Option<&mut T> {
+    if slot.is_none() {
+        *slot = make();
+    }
+    slot.as_mut()
 }
 
 /// The clipboard formats that ask Windows and clipboard tools not to keep a copy.
@@ -402,6 +415,21 @@ mod tests {
         assert!(copied);
         assert_eq!(asked.get(), 3);
         assert!(put.get() && closed.get());
+    }
+
+    #[test]
+    fn a_clipboard_not_reached_once_is_asked_for_again() {
+        let mut slot: Option<&str> = None;
+
+        assert!(held(&mut slot, || None).is_none());
+        assert_eq!(
+            held(&mut slot, || Some("clipboard")),
+            Some(&mut "clipboard")
+        );
+        assert_eq!(
+            held(&mut slot, || panic!("made twice")),
+            Some(&mut "clipboard")
+        );
     }
 
     #[test]
