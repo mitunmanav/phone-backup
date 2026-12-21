@@ -3,12 +3,299 @@
 //! hands a one-time code back to the app on 127.0.0.1. The code is worth nothing without the
 //! secret only this run of the app holds (PKCE, RFC 7636).
 
-use crate::cloud::http::unescape;
+use crate::cloud::error::CloudError;
+use crate::cloud::http::{Call, Reply, Wait, Web, WebError, escape, unescape};
+use crate::cloud::secret::Vault;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
+
+/// How one company signs an app in: its pages, the app's ID there and what it asks for.
+#[derive(Clone, Debug)]
+pub(crate) struct OAuth {
+    pub(crate) company: &'static str,
+    /// The sign-in page the browser opens.
+    pub(crate) auth_url: String,
+    /// Where a code or a refresh key is swapped for an access key.
+    pub(crate) token_url: String,
+    /// The app's ID with the company, from the release build (docs/CLOUD-DEV.md).
+    pub(crate) client_id: String,
+    /// Google gives desktop apps a "secret" too, and says it is not one: it ships in the app.
+    pub(crate) client_secret: Option<String>,
+    pub(crate) scopes: String,
+    /// How the address the browser comes back to is written for this company.
+    pub(crate) redirect_host: &'static str,
+    /// The port, for a company that needs it fixed.
+    pub(crate) port: Option<u16>,
+    /// More fields for the sign-in page, such as asking for a key that lasts.
+    pub(crate) extra: Vec<(&'static str, &'static str)>,
+}
+
+/// The keys a sign-in or a refresh gave.
+pub(crate) struct Tokens {
+    pub(crate) access: Zeroizing<String>,
+    /// How long `access` lasts.
+    pub(crate) lasts: Duration,
+    /// The key that gets new access keys; kept in the vault. Not every refresh gives a new one.
+    pub(crate) refresh: Option<Zeroizing<String>>,
+}
+
+/// Shows that keys are there, never what they are.
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens")
+            .field("lasts", &self.lasts)
+            .field("refresh", &self.refresh.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OAuth {
+    /// The sign-in page's full address for one sign-in.
+    pub(crate) fn page(&self, redirect: &str, state: &str, pkce: &Pkce) -> String {
+        let mut fields = vec![
+            ("client_id", self.client_id.as_str()),
+            ("redirect_uri", redirect),
+            ("response_type", "code"),
+            ("scope", self.scopes.as_str()),
+            ("state", state),
+            ("code_challenge", pkce.challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ];
+        fields.extend(self.extra.iter().copied());
+        let query: Vec<String> = fields
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| format!("{}={}", escape(k), escape(v)))
+            .collect();
+        format!("{}?{}", self.auth_url, query.join("&"))
+    }
+
+    /// Runs a whole sign-in: opens the company's page with `open`, waits for the browser to
+    /// come back, and swaps the code for keys. `cancelled` ends the wait.
+    pub(crate) fn sign_in(
+        &self,
+        web: &Web,
+        open: &dyn Fn(&str) -> Result<(), String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Tokens, CloudError> {
+        if self.client_id.is_empty() {
+            return Err(CloudError::Other(format!(
+                "This copy of Phone Backup was built without an app ID for {}, so it cannot sign in there. docs/CLOUD-DEV.md says how to add one.",
+                self.company
+            )));
+        }
+        let pkce = Pkce::new().map_err(CloudError::Other)?;
+        let state = new_state().map_err(CloudError::Other)?;
+        let back = Loopback::open(self.port).map_err(CloudError::Other)?;
+        let redirect = back.redirect_uri(self.redirect_host);
+        open(&self.page(&redirect, &state, &pkce)).map_err(CloudError::Other)?;
+        let code = match back
+            .wait(&state, SIGN_IN_TIME, cancelled)
+            .map_err(CloudError::Other)?
+        {
+            Came::Code(code) => code,
+            Came::Refused => {
+                return Err(CloudError::Other(format!(
+                    "You said no on {}'s page, so nothing was connected.",
+                    self.company
+                )));
+            }
+        };
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect.as_str()),
+            ("client_id", self.client_id.as_str()),
+            ("code_verifier", pkce.verifier.as_str()),
+        ];
+        if let Some(secret) = &self.client_secret {
+            form.push(("client_secret", secret));
+        }
+        let tokens = self.ask_for_keys(web, &form)?;
+        if tokens.refresh.is_none() {
+            return Err(CloudError::Other(format!(
+                "{} did not give a key that lasts, so the app could not stay signed in. Press Connect to try again.",
+                self.company
+            )));
+        }
+        Ok(tokens)
+    }
+
+    /// A new access key for the refresh key `refresh`.
+    pub(crate) fn refresh(&self, web: &Web, refresh: &str) -> Result<Tokens, CloudError> {
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", self.client_id.as_str()),
+        ];
+        if let Some(secret) = &self.client_secret {
+            form.push(("client_secret", secret));
+        }
+        self.ask_for_keys(web, &form)
+    }
+
+    fn ask_for_keys(&self, web: &Web, form: &[(&str, &str)]) -> Result<Tokens, CloudError> {
+        let reply = web
+            .send(&Call::post(&self.token_url).form(form))
+            .map_err(|e| CloudError::Other(e.words(self.company)))?;
+        read_tokens(&reply, self.company)
+    }
+}
+
+/// The keys in a token answer. A refused key (`invalid_grant`) means the user must sign in
+/// again; any other refusal is told in words.
+fn read_tokens(reply: &Reply, company: &'static str) -> Result<Tokens, CloudError> {
+    let json = reply.json().unwrap_or_default();
+    if !reply.ok() {
+        let error = json["error"].as_str().unwrap_or("");
+        if reply.status == 400 && error == "invalid_grant" || reply.status == 401 {
+            return Err(CloudError::SignInAgain(company));
+        }
+        return Err(CloudError::Other(
+            WebError::Status {
+                code: reply.status,
+                body: String::new(),
+            }
+            .words(company),
+        ));
+    }
+    let access = json["access_token"]
+        .as_str()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| CloudError::Other(format!("{company} gave no access key.")))?;
+    Ok(Tokens {
+        access: Zeroizing::new(access.to_string()),
+        lasts: Duration::from_secs(json["expires_in"].as_u64().unwrap_or(3600)),
+        refresh: json["refresh_token"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            .map(|r| Zeroizing::new(r.to_string())),
+    })
+}
+
+/// The keys of one signed-in account while the app runs: the access key in memory, renewed a
+/// minute before it runs out or when the company refuses it, and the refresh key in the vault,
+/// replaced whenever the company gives a new one.
+pub(crate) struct Keys {
+    oauth: OAuth,
+    web: Web,
+    vault: Vault,
+    /// The account's name in the vault, such as `gdrive/anna@gmail.com`.
+    name: String,
+    access: Mutex<Option<(Zeroizing<String>, Instant)>>,
+}
+
+impl Keys {
+    pub(crate) fn new(oauth: OAuth, web: Web, vault: Vault, name: String) -> Keys {
+        Keys {
+            oauth,
+            web,
+            vault,
+            name,
+            access: Mutex::new(None),
+        }
+    }
+
+    /// Keeps the keys of a fresh sign-in: the refresh key in the vault, the access key here.
+    pub(crate) fn keep(&self, tokens: &Tokens) -> Result<(), CloudError> {
+        if let Some(refresh) = &tokens.refresh {
+            self.vault
+                .save(&self.name, refresh)
+                .map_err(CloudError::Other)?;
+        }
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((tokens.access.clone(), Instant::now() + tokens.lasts));
+        Ok(())
+    }
+
+    /// An access key that is good now.
+    pub(crate) fn access(&self) -> Result<Zeroizing<String>, CloudError> {
+        let mut held = self.access.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, until)) = held.as_ref()
+            && Instant::now() + Duration::from_secs(60) < *until
+        {
+            return Ok(key.clone());
+        }
+        let refresh = self
+            .vault
+            .read(&self.name)
+            .ok_or(CloudError::SignInAgain(self.oauth.company))?;
+        let tokens = self.oauth.refresh(&self.web, &refresh)?;
+        if let Some(new) = &tokens.refresh
+            && new.as_str() != refresh.as_str()
+        {
+            self.vault
+                .save(&self.name, new)
+                .map_err(CloudError::Other)?;
+        }
+        let key = tokens.access.clone();
+        *held = Some((tokens.access, Instant::now() + tokens.lasts));
+        Ok(key)
+    }
+
+    /// Sends `call` signed with a good access key, retrying when the company is busy. When the
+    /// company refuses the key once, a new one is fetched and the call sent again; refused
+    /// twice, the user must sign in again.
+    pub(crate) fn send(&self, call: &Call, wait: &dyn Wait) -> Result<Reply, CloudError> {
+        let company = self.oauth.company;
+        let words = |e: WebError| CloudError::Other(e.words(company));
+        let reply = self
+            .web
+            .send_retrying(&call.clone().bearer(&self.access()?), wait)
+            .map_err(words)?;
+        if reply.status != 401 {
+            return Ok(reply);
+        }
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let reply = self
+            .web
+            .send_retrying(&call.clone().bearer(&self.access()?), wait)
+            .map_err(words)?;
+        match reply.status {
+            401 => Err(CloudError::SignInAgain(company)),
+            _ => Ok(reply),
+        }
+    }
+
+    /// Like [`Keys::send`], writing a successful answer's body to `to` as it arrives.
+    pub(crate) fn send_to(&self, call: &Call, to: &mut dyn Write) -> Result<Reply, CloudError> {
+        let company = self.oauth.company;
+        let reply = self
+            .web
+            .send_to(&call.clone().bearer(&self.access()?), to)
+            .map_err(|e| CloudError::Other(e.words(company)))?;
+        match reply.status {
+            401 => {
+                *self.access.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Err(CloudError::SignInAgain(company))
+            }
+            _ => Ok(reply),
+        }
+    }
+
+    /// Forgets the keys: the refresh key leaves the vault.
+    pub(crate) fn forget(&self) -> Result<(), CloudError> {
+        *self.access.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.vault.delete(&self.name).map_err(CloudError::Other)
+    }
+
+    /// The refresh key, for a company's call that cancels it.
+    pub(crate) fn refresh_key(&self) -> Option<Zeroizing<String>> {
+        self.vault.read(&self.name)
+    }
+
+    pub(crate) fn company(&self) -> &'static str {
+        self.oauth.company
+    }
+
+    pub(crate) fn web(&self) -> &Web {
+        &self.web
+    }
+}
 
 /// The pair of secrets for one sign-in: the app keeps `verifier` and sends only `challenge`
 /// with the sign-in page, then proves it was the same app by sending `verifier` with the code.
@@ -314,6 +601,181 @@ mod tests {
         ] {
             assert!(browser(bad).is_err(), "{bad}");
         }
+    }
+
+    use crate::cloud::test_server::{Answer, Seen, Server};
+
+    struct NoWait;
+    impl Wait for NoWait {
+        fn wait(&self, _: Duration) -> bool {
+            true
+        }
+    }
+
+    fn oauth(server: &Server) -> OAuth {
+        OAuth {
+            company: "Google",
+            auth_url: "https://accounts.example/auth".into(),
+            token_url: server.url("/token"),
+            client_id: "app-id".into(),
+            client_secret: Some("not-secret".into()),
+            scopes: "drive.file email".into(),
+            redirect_host: "127.0.0.1",
+            port: None,
+            extra: vec![("access_type", "offline")],
+        }
+    }
+
+    /// A company's token page: a code `good` or the refresh key `r1` give keys; anything else
+    /// is refused as Google refuses a cancelled key.
+    fn token_page(seen: &Seen) -> Answer {
+        let body = seen.text();
+        if body.contains("code=good") || body.contains("refresh_token=r1") {
+            Answer::json(
+                200,
+                r#"{"access_token":"a1","expires_in":3599,"refresh_token":"r1","token_type":"Bearer"}"#,
+            )
+        } else {
+            Answer::json(400, r#"{"error":"invalid_grant"}"#)
+        }
+    }
+
+    /// Plays the browser: reads the sign-in page's address and comes back with `code`.
+    fn browser_saying(code: &'static str) -> impl Fn(&str) -> Result<(), String> {
+        move |page: &str| {
+            let field = |name: &str| {
+                page.split(['?', '&'])
+                    .find_map(|p| p.strip_prefix(&format!("{name}=")))
+                    .map(unescape)
+                    .unwrap()
+            };
+            let (redirect, state) = (field("redirect_uri"), field("state"));
+            assert_eq!(field("code_challenge_method"), "S256");
+            assert_eq!(field("access_type"), "offline");
+            let port = redirect
+                .trim_start_matches("http://127.0.0.1:")
+                .trim_end_matches('/')
+                .parse()
+                .unwrap();
+            std::thread::spawn(move || visit(port, &format!("/?state={state}&code={code}")));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_sign_in_swaps_the_code_and_secret_for_keys_that_last() {
+        let server = Server::start(token_page);
+
+        let tokens = oauth(&server)
+            .sign_in(&Web::new(), &browser_saying("good"), &|| false)
+            .unwrap();
+
+        assert_eq!(tokens.access.as_str(), "a1");
+        assert_eq!(tokens.refresh.as_deref().map(|s| s.as_str()), Some("r1"));
+        let sent = server.seen()[0].text();
+        assert!(sent.contains("grant_type=authorization_code"), "{sent}");
+        assert!(sent.contains("code_verifier="), "{sent}");
+        assert!(sent.contains("client_secret=not-secret"), "{sent}");
+    }
+
+    #[test]
+    fn a_build_without_an_app_id_says_so_before_opening_anything() {
+        let server = Server::start(token_page);
+        let mut o = oauth(&server);
+        o.client_id.clear();
+
+        let e = o
+            .sign_in(&Web::new(), &|_| panic!("nothing opens"), &|| false)
+            .unwrap_err();
+
+        assert!(
+            e.to_string().contains("built without an app ID for Google"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_access_key_is_renewed_from_the_vault_and_a_refused_one_asks_to_sign_in_again() {
+        let server = Server::start(token_page);
+        let vault = Vault::in_memory();
+        vault.save("gdrive/a", "r1").unwrap();
+        let keys = Keys::new(oauth(&server), Web::new(), vault.clone(), "gdrive/a".into());
+
+        assert_eq!(keys.access().unwrap().as_str(), "a1");
+        assert_eq!(keys.access().unwrap().as_str(), "a1");
+        assert_eq!(server.seen().len(), 1, "the key is kept while it lasts");
+
+        vault.save("gdrive/a", "cancelled").unwrap();
+        *keys.access.lock().unwrap() = None;
+        assert_eq!(
+            keys.access().unwrap_err(),
+            CloudError::SignInAgain("Google")
+        );
+
+        keys.forget().unwrap();
+        assert!(vault.read("gdrive/a").is_none());
+        assert_eq!(
+            keys.access().unwrap_err(),
+            CloudError::SignInAgain("Google")
+        );
+    }
+
+    #[test]
+    fn a_new_refresh_key_from_the_company_replaces_the_saved_one() {
+        let server = Server::start(|seen: &Seen| {
+            if seen.text().contains("refresh_token=old") {
+                Answer::json(
+                    200,
+                    r#"{"access_token":"a2","expires_in":3600,"refresh_token":"new"}"#,
+                )
+            } else {
+                Answer::json(400, r#"{"error":"invalid_grant"}"#)
+            }
+        });
+        let vault = Vault::in_memory();
+        vault.save("onedrive/a", "old").unwrap();
+        let keys = Keys::new(
+            oauth(&server),
+            Web::new(),
+            vault.clone(),
+            "onedrive/a".into(),
+        );
+
+        assert_eq!(keys.access().unwrap().as_str(), "a2");
+
+        assert_eq!(
+            vault.read("onedrive/a").as_deref().map(|s| s.as_str()),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn a_call_refused_once_gets_a_new_key_and_is_sent_again() {
+        let api = Server::start(|seen: &Seen| match seen.header("authorization") {
+            Some("Bearer a1") => Answer::status(401),
+            _ => Answer::json(200, "{}"),
+        });
+        let tokens =
+            Server::start(|_| Answer::json(200, r#"{"access_token":"a2","expires_in":3600}"#));
+        let vault = Vault::in_memory();
+        vault.save("gdrive/a", "r1").unwrap();
+        let keys = Keys::new(oauth(&tokens), Web::new(), vault, "gdrive/a".into());
+        keys.keep(&Tokens {
+            access: Zeroizing::new("a1".into()),
+            lasts: Duration::from_secs(3600),
+            refresh: None,
+        })
+        .unwrap();
+
+        let reply = keys.send(&Call::get(api.url("/about")), &NoWait).unwrap();
+
+        assert_eq!(reply.status, 200);
+        let auth: Vec<_> = api
+            .seen()
+            .iter()
+            .map(|s| s.header("authorization").unwrap_or("").to_string())
+            .collect();
+        assert_eq!(auth, ["Bearer a1", "Bearer a2"]);
     }
 
     #[test]
