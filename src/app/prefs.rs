@@ -20,6 +20,8 @@ pub(crate) struct Prefs {
     /// How far dark mode's greys sit above black, at most `GREY_MAX`.
     pub(crate) grey: u8,
     pub(crate) auto_zoom: bool,
+    /// High contrast on or off; None: as the system asks.
+    pub(crate) contrast: Option<bool>,
     /// Bytes a second that earlier backups reached, by connection and phone model.
     pub(crate) speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
@@ -237,6 +239,11 @@ impl Prefs {
             keep: index("keep", KEEP.len()),
             grey: text("grey").parse::<u8>().map_or(0, |g| g.min(GREY_MAX)),
             auto_zoom: text("auto_zoom") != "off",
+            contrast: match text("contrast").as_str() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            },
             // "<bytes a second> <connection> <model>", one per line; a line that does not read
             // is dropped, and that phone gets the careful guess again.
             speeds: lines_of(&text("speeds"))
@@ -308,6 +315,15 @@ impl Prefs {
             (
                 "auto_zoom",
                 if self.auto_zoom { "on" } else { "off" }.into(),
+            ),
+            (
+                "contrast",
+                match self.contrast {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "system",
+                }
+                .into(),
             ),
             (
                 "pick",
@@ -471,6 +487,7 @@ mod tests {
             keep: KEEP.len() - 1,
             grey: GREY_MAX,
             auto_zoom: false,
+            contrast: Some(true),
             speeds: [
                 ("usb Pixel 8".into(), 31_000_000),
                 ("wifi Galaxy\nA14".into(), 4_500_000),
@@ -551,6 +568,7 @@ mod tests {
         assert_eq!(p.dest, env::temp_dir().join("default"));
         assert!(p.pick == Pick::default());
         assert!(p.auto_zoom);
+        assert_eq!(p.contrast, None);
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
         assert!(p.speeds.is_empty());
         assert!(p.drills.is_empty());

@@ -580,7 +580,7 @@ pub(crate) fn primary(ui: &mut egui::Ui, t: &Tokens, label: &str, enabled: bool)
             t.on_accent,
         )
     } else {
-        (t.line, t.muted)
+        (t.idle, t.muted)
     };
     ui.painter().rect_filled(face, RADIUS, fill);
     ui.painter()

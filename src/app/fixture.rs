@@ -405,6 +405,10 @@ impl App {
                             _ => None,
                         };
                 }
+                "contrast" => {
+                    self.contrast = Some(true);
+                    apply_look(ctx, self.contrast, system_contrast());
+                }
                 "light" => ctx.set_theme(egui::Theme::Light),
                 "dark" => ctx.set_theme(egui::Theme::Dark),
                 "wifi" => {

@@ -628,6 +628,10 @@ struct App {
     typed_secret: bool,
     /// The zoom this app last set for the window's size; None once the user zoomed by hand.
     auto_zoom: Option<f32>,
+    /// High contrast on or off, as chosen in Settings; None: as the system asks.
+    contrast: Option<bool>,
+    /// The window had the keyboard in the last frame.
+    had_focus: bool,
     /// The zoom of the last frame, to notice Ctrl+0.
     zoom_was: f32,
     /// The smallest window as last asked for.
@@ -824,6 +828,16 @@ impl App {
         }
     }
 
+    /// The system's contrast setting is changed outside the window, so it is read again each time
+    /// the window gets the keyboard back.
+    fn follow_contrast(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.had_focus {
+            apply_look(ctx, self.contrast, system_contrast());
+        }
+        self.had_focus = focused;
+    }
+
     /// The text size chosen in Settings, in percent; None: it follows the window's size again.
     /// egui keeps the zoom itself between runs.
     pub(crate) fn set_text_size(&mut self, ctx: &egui::Context, percent: Option<u16>) {
@@ -888,11 +902,10 @@ impl App {
                 ..egui::style::ScrollStyle::solid()
             };
         });
-        ctx.set_visuals_of(egui::Theme::Light, visuals(false));
-        ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
         let read = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
         GREY.store(prefs.grey, Ordering::Relaxed);
+        apply_look(ctx, prefs.contrast, system_contrast());
         let mut app = App::with(ctx.clone(), prefs);
         app.zoom_was = ctx.zoom_factor();
         if app.auto_zoom.is_some() {
@@ -1100,6 +1113,8 @@ impl App {
             typed_secret: false,
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
+            contrast: prefs.contrast,
+            had_focus: true,
             zoom_was: 1.0,
             min_window: MIN_WINDOW.into(),
             tool_status: String::new(),
@@ -1143,6 +1158,7 @@ impl App {
             keep: self.keep,
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
+            contrast: self.contrast,
             speeds: self.speeds.clone(),
             drills: self.drills.clone(),
             auto: self.auto.clone(),
@@ -1213,6 +1229,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.auto_zoom(ui.ctx());
+        self.follow_contrast(ui.ctx());
         // About a second first, so measured sizes and fading scroll bars have settled.
         if let Some(path) = &self.shot
             && ui.ctx().cumulative_frame_nr() == 60

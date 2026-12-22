@@ -19,6 +19,8 @@ pub(crate) struct Tokens {
     /// Fill of the main button and progress, and links: at least 4.5:1 on every surface.
     pub(crate) accent: Color32,
     pub(crate) on_accent: Color32,
+    /// Fill of the main button while it cannot be pressed.
+    pub(crate) idle: Color32,
     /// The light running along the backup cable.
     pub(crate) glint: Color32,
     /// Behind what a finished job says.
@@ -33,8 +35,130 @@ pub(crate) static GREY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// Lighter than this and red error text on a hovered row drops below 4.5:1.
 pub(crate) const GREY_MAX: u8 = 28;
 
+/// The high-contrast colours are in use, as Settings or the system asks (see [`apply_look`]).
+static CONTRAST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the high-contrast colours are in use.
+pub(crate) fn contrast_on() -> bool {
+    CONTRAST.load(Ordering::Relaxed)
+}
+
 pub(crate) fn tokens(dark: bool) -> Tokens {
-    tokens_with(dark, GREY.load(Ordering::Relaxed))
+    if contrast_on() {
+        contrast_tokens(dark)
+    } else {
+        tokens_with(dark, GREY.load(Ordering::Relaxed))
+    }
+}
+
+/// The high-contrast colours: every text at least 7:1 on every surface, and every edge drawn in
+/// the text's own colour.
+fn contrast_tokens(dark: bool) -> Tokens {
+    let hex = |h: u32| Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
+    if dark {
+        Tokens {
+            bg: Color32::BLACK,
+            layer: Color32::BLACK,
+            surface: Color32::BLACK,
+            field: Color32::BLACK,
+            line: hex(0xC8C8C8),
+            border: Color32::WHITE,
+            hover: hex(0x333333),
+            ink: Color32::WHITE,
+            muted: hex(0xEBEBEB),
+            accent: hex(0xFFC08A),
+            on_accent: Color32::BLACK,
+            idle: hex(0x333333),
+            glint: Color32::WHITE,
+            info: Color32::BLACK,
+            warning: hex(0xFFD75E),
+            error: hex(0xFFB3AB),
+        }
+    } else {
+        Tokens {
+            bg: Color32::WHITE,
+            layer: Color32::WHITE,
+            surface: Color32::WHITE,
+            field: Color32::WHITE,
+            line: hex(0x4A4A4A),
+            border: Color32::BLACK,
+            hover: hex(0xE4E4E4),
+            ink: Color32::BLACK,
+            muted: hex(0x262626),
+            accent: hex(0x6B2F0A),
+            on_accent: Color32::WHITE,
+            idle: hex(0xE4E4E4),
+            glint: hex(0xE39C66),
+            info: Color32::WHITE,
+            warning: hex(0x5A3A00),
+            error: hex(0x8A0E08),
+        }
+    }
+}
+
+/// What the system says of high contrast.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct SystemContrast {
+    pub(crate) on: bool,
+    /// Its high-contrast colours are light on dark (true) or dark on light. None: they follow
+    /// the usual dark or light setting.
+    pub(crate) dark: Option<bool>,
+}
+
+/// Windows' "Contrast themes" setting: whether one is on, and whether its window is dark.
+#[cfg(windows)]
+pub(crate) fn system_contrast() -> SystemContrast {
+    use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    let size = size_of::<HIGHCONTRASTW>() as u32;
+    let mut said = HIGHCONTRASTW {
+        cbSize: size,
+        dwFlags: 0,
+        lpszDefaultScheme: std::ptr::null_mut(),
+    };
+    // SAFETY: this action fills one HIGHCONTRASTW of the size given, which outlives the call.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            size,
+            (&mut said as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    if read == 0 || said.dwFlags & HCF_HIGHCONTRASTON == 0 {
+        return SystemContrast::default();
+    }
+    // SAFETY: takes a number and returns one.
+    let window = unsafe { GetSysColor(COLOR_WINDOW) };
+    SystemContrast {
+        on: true,
+        dark: Some(is_dark(window)),
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn system_contrast() -> SystemContrast {
+    SystemContrast::default()
+}
+
+/// Whether a colour as Windows gives it (0x00BBGGRR) is one that light text goes on.
+#[cfg(any(windows, test))]
+fn is_dark(colour: u32) -> bool {
+    let part = |shift: u32| (colour >> shift) & 0xFF;
+    // How bright the eye finds red, green and blue, in thousandths.
+    part(0) * 299 + part(8) * 587 + part(16) * 114 < 128_000
+}
+
+/// Puts the colours in place: high contrast when `choice` says so, or when it is None and the
+/// `system` does. With "Follow Windows" the window takes the contrast theme's own dark or light:
+/// Windows says "light" to every app while any contrast theme is on.
+pub(crate) fn apply_look(ctx: &egui::Context, choice: Option<bool>, system: SystemContrast) {
+    CONTRAST.store(choice.unwrap_or(system.on), Ordering::Relaxed);
+    let follows = ctx.options(|o| o.theme_preference) == egui::ThemePreference::System;
+    let as_system = |dark: bool| system.dark.filter(|_| follows).unwrap_or(dark);
+    ctx.set_visuals_of(egui::Theme::Light, visuals(as_system(false)));
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(as_system(true)));
 }
 
 /// The colours for a theme and a dark-mode grey, without reading the setting.
@@ -56,6 +180,7 @@ pub(crate) fn tokens_with(dark: bool, grey: u8) -> Tokens {
             muted: hex(0xB0B0B0),
             accent: hex(0xE39C66),
             on_accent: hex(0x1A0E05),
+            idle: n(0x2C),
             glint: hex(0xFFE0C4),
             info: hex(0x29211A),
             warning: hex(0xE8B44C),
@@ -74,6 +199,7 @@ pub(crate) fn tokens_with(dark: bool, grey: u8) -> Tokens {
             muted: hex(0x5C5C5C),
             accent: hex(0xA5531E),
             on_accent: hex(0xFFFFFF),
+            idle: hex(0xE2E2E2),
             glint: hex(0xE39C66),
             info: hex(0xF8F1ED),
             warning: hex(0x8A5A00),
@@ -396,6 +522,48 @@ signal time=9.2 sender=:1.12 -> destination=(null destination) serial=951 path=/
         };
         let (a, b) = (lum(a), lum(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn high_contrast_text_and_edges_stand_out_far_more() {
+        for dark in [false, true] {
+            let t = contrast_tokens(dark);
+            for back in [t.bg, t.layer, t.surface, t.field, t.hover, t.info, t.idle] {
+                for text in [t.ink, t.muted, t.accent, t.warning, t.error] {
+                    assert!(contrast(text, back) >= 7.0, "{text:?} on {back:?}");
+                }
+                for edge in [t.border, t.line] {
+                    assert!(contrast(edge, back) >= 4.5, "edge {edge:?} on {back:?}");
+                }
+            }
+            assert!(contrast(t.on_accent, t.accent) >= 7.0);
+        }
+    }
+
+    #[test]
+    fn a_contrast_theme_with_a_dark_window_gives_a_dark_app() {
+        // Windows' own four: Aquatic, Desert, Dusk and Night sky, their window colours.
+        for (window, dark) in [
+            (0x0020_2020, true),
+            (0x00EF_FAFF, false),
+            (0x0036_322D, true),
+            (0x0000_0000, true),
+        ] {
+            assert_eq!(is_dark(window), dark, "{window:06x}");
+        }
+
+        let ctx = egui::Context::default();
+        let night = SystemContrast {
+            on: true,
+            dark: Some(true),
+        };
+        let dark_in = |theme| ctx.style_of(theme).visuals.dark_mode;
+        apply_look(&ctx, Some(false), night);
+        assert!(dark_in(egui::Theme::Light) && dark_in(egui::Theme::Dark));
+        // A theme chosen in Settings wins over the system's.
+        ctx.set_theme(egui::Theme::Light);
+        apply_look(&ctx, Some(false), night);
+        assert!(!dark_in(egui::Theme::Light) && dark_in(egui::Theme::Dark));
     }
 
     #[test]

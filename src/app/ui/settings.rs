@@ -67,6 +67,27 @@ impl App {
             });
     }
 
+    /// Stronger colours for eyes that need them: as the system asks, or as chosen here.
+    fn high_contrast(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        ui.label(txt("High contrast", 13.0, 400.0, t.muted));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+            for (choice, name) in [
+                (
+                    None,
+                    phone_backup::by_system!("As Windows says", "As the system says"),
+                ),
+                (Some(true), "On"),
+                (Some(false), "Off"),
+            ] {
+                if chip(ui, t, "", name, self.contrast == choice, 0.0) {
+                    self.contrast = choice;
+                    apply_look(ui.ctx(), choice, system_contrast());
+                }
+            }
+        });
+    }
+
     /// How big the words and everything beside them are: as the window's size asks, or the size
     /// chosen here, which stays whatever the window's size.
     fn text_size(&mut self, ui: &mut egui::Ui, t: &Tokens) {
@@ -173,10 +194,13 @@ impl App {
                     if theme_card(ui, t, name, kinds, now == value) {
                         // egui saves this with the window size, so it is remembered.
                         ui.ctx().set_theme(value);
+                        apply_look(ui.ctx(), self.contrast, system_contrast());
                     }
                 }
             });
-            if ui.visuals().dark_mode {
+            ui.add_space(10.0);
+            self.high_contrast(ui, t);
+            if ui.visuals().dark_mode && !contrast_on() {
                 ui.add_space(10.0);
                 let mut grey = GREY.load(Ordering::Relaxed);
                 ui.horizontal(|ui| {
@@ -187,7 +211,7 @@ impl App {
                         .trailing_fill(true);
                     if ui.add(slider).changed() {
                         GREY.store(grey, Ordering::Relaxed);
-                        ui.ctx().set_visuals_of(egui::Theme::Dark, visuals(true));
+                        apply_look(ui.ctx(), self.contrast, system_contrast());
                     }
                     let word = if grey == 0 { "Pure black" } else { "Dark grey" };
                     ui.label(txt(word, 13.0, 400.0, t.ink));
