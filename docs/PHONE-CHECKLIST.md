@@ -732,3 +732,7 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 164. [manual] Do steps 162 and 163 once more with WhatsApp Business, and once with both apps on
      the same phone. Look for: the Tools page lets you pick which app's chats to save, and each
      app's pages go to their own folder.
+165. [manual] On the WhatsApp tool, type the key of step 162 and press Read here. Look for: the
+     Read page shows the chats alone, newest first, under "WhatsApp chats in" and the backup's
+     name; search finds a word in a chat; a sent photo opens from its message; a group
+     message starts with who sent it; no exports folder was made; the key field is empty after.
