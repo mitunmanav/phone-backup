@@ -177,6 +177,8 @@ type Row<'a> = &'a dyn Fn(&mut egui::Ui, &mut bool, bool, String, Option<u64>) -
 /// The phone's apps for the choose dialog: None while they are read.
 pub(crate) type AppList = Option<Result<Vec<phone_backup::manage::AppInfo>, String>>;
 
+const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+
 const APPS_OFF: &str = "Apps are not backed up: Apps is turned off on the Backup page.";
 const APPS_NEED_DEBUGGING: &str = "Turn on USB debugging to choose apps.";
 
@@ -1894,6 +1896,12 @@ impl App {
             heading(ui, "Checking");
             ui.checkbox(&mut pick.check_contents, "Check file contents");
             ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
+            heading(ui, "Phone setup");
+            ui.add(egui::Label::new(RichText::new(SETUP_NOTE).color(t.muted)).wrap());
+            ui.add(
+                egui::Label::new(RichText::new(phone_backup::setup::NOT_POSSIBLE).color(t.muted))
+                    .wrap(),
+            );
             if let Some((.., total, n)) = tally {
                 ui.add_space(8.0);
                 ui.label(format!(
