@@ -211,7 +211,9 @@ fn every_word_the_app_shows_can_be_translated() {
     ];
     let words_in = |s: &str| {
         let path = s.contains('/') || s.contains('\\') || s.ends_with(".mp4");
-        !path && s.chars().any(char::is_alphabetic)
+        // The helper's checksum, shown once a build holds the helper.
+        let sum = s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());
+        !path && !sum && s.chars().any(char::is_alphabetic)
     };
     crate::lang::speak_nth(crate::lang::MARKED);
     let mut fixed = BTreeSet::new();

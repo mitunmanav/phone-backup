@@ -21,7 +21,7 @@ pub(super) fn marked_words(folder: &Path, macros: &str) -> Vec<(String, Vec<Stri
     let mut order: Vec<String> = Vec::new();
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     for path in sources(folder) {
-        let source = std::fs::read_to_string(&path).unwrap();
+        let source = read(&path);
         let name = path.strip_prefix(folder).unwrap().to_string_lossy();
         let name = format!("src/app/{}", name.replace('\\', "/"));
         for (windows, linux) in marked(&pieces(without_tests(&source)), &macros) {
@@ -53,7 +53,7 @@ pub(super) fn library_texts(folder: &Path) -> Vec<String> {
         if path.starts_with(folder.join("app")) {
             continue;
         }
-        let source = std::fs::read_to_string(&path).unwrap();
+        let source = read(&path);
         let macros = HashMap::new();
         let all = pieces(without_tests(&source));
         for at in 0..all.len() {
@@ -64,6 +64,11 @@ pub(super) fn library_texts(folder: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+/// The file at `path`, with the line ends every system but Windows gives a checked out file.
+pub(super) fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
 }
 
 /// The Rust files below `folder`, in order.

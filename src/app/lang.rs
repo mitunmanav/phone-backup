@@ -502,7 +502,7 @@ fn unquote(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract::{library_texts, marked_words, po};
+    use super::extract::{library_texts, marked_words, po, read};
     use super::*;
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -510,7 +510,7 @@ mod tests {
     /// Every sentence a language file holds: the window's, then the library's.
     fn all_words() -> Vec<(String, Vec<String>)> {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let macros = std::fs::read_to_string(src.join("words.rs")).unwrap();
+        let macros = read(&src.join("words.rs"));
         let mut words = marked_words(&src.join("app"), &macros);
         let of_the_library = vec!["src/app/lang/library.rs".to_string()];
         for said in library::SAID {
@@ -533,14 +533,15 @@ mod tests {
         let words = all_words();
         let update = std::env::var_os("PB_WORDS").is_some();
         for lang in LANGS.iter().filter(|l| !l.file.is_empty()) {
-            let known: BTreeMap<String, String> = entries(lang.file).into_iter().collect();
-            let wanted = po(head(lang.file), &words, &known);
+            let file = lang.file.replace("\r\n", "\n");
+            let known: BTreeMap<String, String> = entries(&file).into_iter().collect();
+            let wanted = po(head(&file), &words, &known);
             if update {
                 let path = format!("assets/lang/{}.po", lang.code);
                 std::fs::write(Path::new(env!("CARGO_MANIFEST_DIR")).join(path), &wanted).unwrap();
             } else {
                 assert!(
-                    lang.file.replace("\r\n", "\n") == wanted,
+                    file == wanted,
                     "{}.po is not up to date: run PB_WORDS=1 cargo test language_files",
                     lang.code
                 );
