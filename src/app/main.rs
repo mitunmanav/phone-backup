@@ -437,6 +437,9 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose folders and files" dialog is open.
     choosing: bool,
+    /// The top folders `backup::read_folders` found on the phone with this serial, for the
+    /// folder choice while the sizes are still being read; None inside while they are read.
+    adb_folders: Option<(String, Option<Vec<String>>)>,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
     mtp_folders: Option<(String, Option<TopFolders>)>,
@@ -882,6 +885,7 @@ impl App {
             sizes: None,
             tally: None,
             choosing: false,
+            adb_folders: None,
             mtp_folders: None,
             mtp_reading: false,
             again: false,

@@ -832,7 +832,7 @@ impl App {
                     Phase::Running => "Backing up",
                     Phase::Done(_) => "What was backed up",
                     Phase::Stopped => "What was copied",
-                    Phase::Idle => "What to back up",
+                    Phase::Idle => "Click what to back up",
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1303,6 +1303,14 @@ impl App {
                 t.count,
             )
         });
+        if let Some(serial) = serial.as_ref().filter(|_| tally.is_none()) {
+            self.read_adb_folders(serial);
+        }
+        let adb_list = self
+            .adb_folders
+            .as_ref()
+            .filter(|(s, _)| Some(s) == serial.as_ref())
+            .and_then(|(_, list)| list.as_ref());
         let mtp_list = self
             .mtp_folders
             .as_ref()
@@ -1312,11 +1320,11 @@ impl App {
             || matches!(mtp_list, Some(None));
         // Each folder the choice can name, with its size when it is known.
         let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
-            match (&tally, mtp_list) {
-                (Some((sizes, ..)), _) => {
+            match (&tally, adb_list, mtp_list) {
+                (Some((sizes, ..)), ..) => {
                     Some(sizes.iter().map(|(n, b)| (n.clone(), Some(b.0))).collect())
                 }
-                (None, Some(Some(Ok(names)))) => {
+                (None, Some(names), _) | (None, None, Some(Some(Ok(names)))) => {
                     Some(names.iter().map(|n| (n.clone(), None)).collect())
                 }
                 _ => None,
@@ -1385,6 +1393,17 @@ impl App {
                             } else {
                                 sizes.keys().cloned().collect()
                             };
+                        }
+                        // With many folders and only one wanted, unticking each is slow.
+                        if !all && pick.files && quiet(ui, t, "Untick all", true).clicked() {
+                            pick.files = false;
+                            pick.folders.clear();
+                        }
+                        if reading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Adding up the sizes…").color(t.muted));
+                            });
                         }
                         if !pick.files {
                             ui.add(
@@ -1465,7 +1484,31 @@ impl App {
         if close {
             // Read again at the next open: the phone's folders may have changed.
             self.mtp_folders = None;
+            self.adb_folders = None;
         }
+    }
+
+    /// Reads the top folders of the USB-debugging phone, unless they are read or being read. Not
+    /// on test data, and not while a job reads the phone.
+    fn read_adb_folders(&mut self, serial: &str) {
+        let have = self.adb_folders.as_ref().is_some_and(|(s, _)| s == serial);
+        if have || self.running() || self.fixture != Fixture::Real {
+            return;
+        }
+        self.adb_folders = Some((serial.to_string(), None));
+        let serial = serial.to_string();
+        let asked = serial.clone();
+        self.later(
+            move || backup::read_folders(&phone::AdbDevice::new(asked)),
+            move |app, r| {
+                // On a phone that did not answer, the folders come with the sizes.
+                if let Some((s, list @ None)) = &mut app.adb_folders
+                    && *s == serial
+                {
+                    *list = r.ok().and_then(Result::ok);
+                }
+            },
+        );
     }
 
     /// Reads the top folders of the phone `name` in File transfer mode, unless they are read or
@@ -2085,6 +2128,26 @@ mod tests {
         });
 
         assert!(text.contains(NO_FOLDERS), "{text}");
+    }
+
+    #[test]
+    fn folders_can_be_chosen_while_their_sizes_are_still_added_up() {
+        let mut app = after(backed_up(true));
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
+        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        app.sizes = Some((serial.clone(), None));
+        app.adb_folders = Some((serial, Some(vec!["".into(), "Voice memos".into()])));
+        app.pick.folders = ["Voice memos".to_string()].into();
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.choose_dialog(&ui.ctx().clone(), t)
+        });
+
+        assert!(text.contains("Voice memos"), "{text}");
+        assert!(text.contains("Files not in a folder"), "{text}");
+        assert!(text.contains("Adding up the sizes"), "{text}");
+        assert!(text.contains("Untick all"), "{text}");
     }
 
     #[test]

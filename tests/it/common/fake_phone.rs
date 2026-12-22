@@ -1416,6 +1416,22 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .collect();
         return names(out + "__pb_end=0\n");
     }
+    if let Some(rest) = line.strip_prefix("echo; ls -1Ap ") {
+        let root = words(rest.trim_end_matches("; echo __pb_end=$?"))
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let tops: std::collections::BTreeSet<String> = s
+            .files
+            .keys()
+            .filter_map(|p| p.strip_prefix(&root))
+            .map(|p| match p.split_once('/') {
+                Some((folder, _)) => format!("{folder}/\n"),
+                None => format!("{p}\n"),
+            })
+            .collect();
+        return tops.into_iter().collect::<String>() + "__pb_end=0\n";
+    }
     if line.starts_with("find ") {
         let root = under(arg(1));
         // A listing that asks for its exit code gets it, and its errors.
