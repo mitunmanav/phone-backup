@@ -17,170 +17,168 @@
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A pixel courier carries a box along a cable from a phone to a PC, under the words Phone Backup.">
+<meta property="og:image:alt" content="The words Back up your Android phone to your own PC, above the app's window. The courier waves from the top of it, beside his boxes.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F5F5">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
-<link rel="preload" href="fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFC997">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151A21">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css">
 <script src="theme.js"></script>
-<script src="pixel.js" defer></script>
+<script src="site.js" defer></script>
 <script src="store.js" defer></script>
 <script src="download.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
-<header>
+<header class="top">
   <div class="wrap">
-    <a class="brand" href="./">
-      <span class="logo" aria-hidden="true"><img src="logo.svg" width="28" height="28" alt=""></span>
-      Phone Backup
-    </a>
+    <a class="brand" href="./"><img src="logo.svg" width="36" height="36" alt="">Phone Backup</a>
     <nav aria-label="Pages">
-      <a class="nav-link" href="guide">Guide</a>
-      <a class="nav-link" href="faq">FAQ</a>
-      <a class="nav-link" href="download" aria-current="page">Download</a>
-      <a class="nav-link" href="https://github.com/mitunmanav/phone-backup">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.1c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.2.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.1 0 4.7-2.8 5.7-5.5 6 .4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
-      GitHub
-      </a>
+      <a href="features">Features</a>
+      <a href="guide">Guide</a>
+      <a href="faq">FAQ</a>
+      <a href="features#next">Coming next</a>
     </nav>
+    <a class="gh" href="https://github.com/mitunmanav/phone-backup" aria-label="Phone Backup on GitHub"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a>
+    <a class="get" href="download" aria-current="page">Download</a>
     <button class="theme" type="button" aria-label="Theme">
-      <span class="auto" data-px="auto"></span><span class="sun" data-px="sun"></span><span class="moon" data-px="moon"></span>
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg>
     </button>
   </div>
 </header>
 
 <main id="main">
-  <div class="page-world">
-  <span class="cloud at-8-12" data-px="cloud"></span><span class="cloud at-58-20" data-px="cloud"></span>
-  <div class="wrap page-head">
-    <div>
-      <h1>Download</h1>
-      <p class="lead">Free for 64-bit Windows 10 and 11, and for Linux as a test version. No account to make.</p>
+  <div class="band">
+    <div class="wrap page-head">
+      <div>
+        <h1>Get Phone Backup</h1>
+        <p class="lead">Free, for Windows 10 and 11, and for Linux as a test version. No account to make.</p>
+        <p class="on-phone" hidden>You are on a phone. Open this page on your PC: <strong>phonebackup.oddlybuilt.in/download</strong></p>
+        <p class="on-linux" hidden>You are on Linux. <a href="#linux">Your package is here</a>, as a test version.</p>
+        <!-- Shown from the start, badge and all, so the page does not move when store.js runs. -->
+        <div class="big" data-store>
+          <a class="store-badge" data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36"><picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark><img src="store/badge-light.svg" width="190" height="52" alt="Download from the Microsoft Store"></picture></a>
+          <p>The easiest way. It installs and updates by itself.</p>
+        </div>
+      </div>
+      <div class="scene" aria-hidden="true"><span class="carry" data-px="courier"></span><span class="pile"><span data-px="box"></span><span data-px="box"></span></span></div>
     </div>
-    <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
-  </div>
   </div>
 
-  <div class="wrap ways">
-    <!-- Shown from the start, badge and all, so the page does not move when store.js runs. -->
-    <div class="way" data-store>
-      <h2>Microsoft Store</h2>
-      <p>The easiest way. It installs and updates by itself, with no Windows warning.</p>
-      <div class="actions"><a class="store-badge" data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36"><picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark><img src="store/badge-light.svg" width="161" height="44" alt="Get it from Microsoft Store"></picture></a></div>
-    </div>
-    <div class="release way" id="release">
-      <h2>GitHub file</h2>
-      <p>One file, nothing to install: download it and double-click. Windows may warn you once.</p>
+  <section class="other" id="release" data-say="One file. I fit in it. Do not ask how.">
+    <div class="wrap">
+      <div>
+        <h2>No Microsoft Store? Take the file</h2>
+        <p>Download it and double-click. There is nothing to install. If Windows says it protected your PC, choose More info, then Run anyway. <a href="faq#warning">Why it asks</a></p>
+        <p class="note facts"><span>Version <span id="version">Newest on GitHub</span></span> <span>Released <span id="date">See GitHub</span></span> <span id="size">About 20&nbsp;MB</span></p>
+        <p class="note" id="status" role="status"></p>
+      </div>
       <div class="actions">
         <a class="btn" data-github id="get" href="https://github.com/mitunmanav/phone-backup/releases/latest">
-          <span data-px="down"></span>
           Download for Windows
         </a>
-        <a class="btn" id="notes" href="https://github.com/mitunmanav/phone-backup/releases/latest">Release page</a>
-      </div>
-      <dl>
-        <dt>Version</dt><dd id="version">Newest on GitHub</dd>
-        <dt>Released</dt><dd id="date">See GitHub</dd>
-        <dt>Size</dt><dd id="size">About 20&nbsp;MB</dd>
-        <dt>File</dt><dd id="file" class="mono">PhoneBackup-&lt;version&gt;-windows-x64.exe</dd>
-      </dl>
-      <p class="note" id="status" role="status"></p>
-    </div>
-    <div class="way" id="linux">
-      <h2>Linux <span class="test">Test version</span></h2>
-      <p>A package for Ubuntu, Debian and Linux Mint (.deb) or Fedora (.rpm), on the release page. It adds a menu entry and the USB rule Linux needs to reach a phone. It is a test version: back up first, and keep your files on the phone until you have checked the backup. <a href="faq#test-version">What test version means</a></p>
-      <div class="actions"><a class="btn" href="https://github.com/mitunmanav/phone-backup/releases/latest"><span data-px="down"></span>Get the Linux package</a></div>
-      <p>Then, in the folder you downloaded to:</p>
-      <pre data-title="Ubuntu, Debian, Linux Mint"><code>sudo apt install ./phone-backup_*_amd64.deb</code></pre>
-      <pre data-title="Fedora"><code>sudo dnf install ./phone-backup-*.x86_64.rpm</code></pre>
-    </div>
-  </div>
-  <div class="wrap">
-    <p class="note">Back up and Restore are ready for everyday use. Phone to phone <span class="beta">Beta</span> and Tools <span class="beta">Beta</span> work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a>. The Linux app is a <span class="test">Test version</span>. <a href="faq#test-version">What test version means</a></p>
-    <p class="note">Older versions are on <a href="https://github.com/mitunmanav/phone-backup/releases">GitHub Releases</a>. See <a href="whats-new">what's new</a>.</p>
-  </div>
-
-  <section class="after" id="needs">
-    <div class="wrap split">
-      <div>
-        <h2><span data-px="plug"></span>What you need</h2>
-        <ul class="ticks">
-          <li>A PC with 64-bit Windows 10 (version 2004 or newer) or Windows 11, or a Linux computer (test version). On Linux: a 64-bit Intel or AMD computer with Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer.</li>
-          <li>An Android phone with Android 6 or newer.</li>
-          <li>A USB cable that carries data, or the phone and PC on the same Wi-Fi.</li>
-          <li>Enough free space on the PC for your phone's files.</li>
-        </ul>
-      </div>
-      <div>
-        <h2><span data-px="down"></span>Google's adb tool</h2>
-        <p>USB debugging and Wi-Fi backups use adb, Google's free tool for talking to Android phones. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups need nothing extra.</p>
+        <a class="btn quiet" id="notes" href="https://github.com/mitunmanav/phone-backup/releases/latest">Release page</a>
       </div>
     </div>
   </section>
 
-  <section class="after" id="after">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="flag"></span>After you download</h2>
-        <p class="section-lead">Three stops to your first backup.</p>
+  <section class="other" id="linux" data-say="I packed a penguin-sized box too.">
+    <div class="wrap">
+      <div>
+        <h2>On Linux? Take the package <span class="test">Test version</span></h2>
+        <p>For Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer, on a 64-bit Intel or AMD computer. Keep your files on the phone until you have checked the backup. <a href="faq#test-version">What test version means</a></p>
+        <p class="note facts"><span id="deb-size">.deb about 8&nbsp;MB</span> <span id="rpm-size">.rpm about 12&nbsp;MB</span> <a href="#linux-install">How to install it</a></p>
       </div>
-      <ol class="steps">
+      <div class="actions">
+        <a class="btn" id="deb" href="https://github.com/mitunmanav/phone-backup/releases/latest">Ubuntu, Debian, Mint</a>
+        <a class="btn" id="rpm" href="https://github.com/mitunmanav/phone-backup/releases/latest">Fedora</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="after" data-say="Double-click, and I clock in.">
+    <div class="wrap">
+      <h2>Then three small steps</h2>
+      <ol class="steps three">
         <li>
           <h3>Open the app</h3>
-          <p>Double-click the file. If Windows says it protected your PC, choose More info, then Run anyway. It asks because the file has no paid code signature yet.</p>
+          <p>It is in your Start menu. If you took the file, double-click it.</p>
         </li>
         <li>
-          <h3>Connect your phone</h3>
-          <p>Plug it in and unlock it. The <a href="guide#connect">guide</a> shows the three ways to connect.</p>
+          <h3>Plug in your phone</h3>
+          <p>Unlock it and choose File transfer. The <a href="guide#connect">guide</a> has a phone to practise on.</p>
         </li>
         <li>
           <h3>Press Back up now</h3>
           <p>Your backup lands in a normal folder named after your phone.</p>
         </li>
       </ol>
+      <p class="note">You need Windows 10 (version 2004 or newer) or 11, 64-bit, a phone with Android 6 or newer, and a USB cable that carries data. <a href="faq#needs">The full list</a></p>
     </div>
   </section>
 
-  <section id="verify">
-    <div class="wrap split">
-      <div>
-        <h2><span data-px="check"></span>Check your copy</h2>
-        <p>Each release lists a checksum for its file in <a id="sums" href="https://github.com/mitunmanav/phone-backup/releases/latest">SHA256SUMS.txt</a>. A checksum is a long number that changes if even one byte changes. In PowerShell, run this in the folder you downloaded to. The number it prints should match.</p>
-        <pre data-title="PowerShell"><code>Get-FileHash PhoneBackup-*.exe</code></pre>
-        <p>On Linux, the packages are in SHA256SUMS-linux.txt. Run this in the folder that holds both:</p>
-        <pre data-title="Terminal"><code>sha256sum --check --ignore-missing SHA256SUMS-linux.txt</code></pre>
+  <section id="more" data-say="Ah, the deep end. Mind the terminal.">
+    <div class="wrap aside">
+      <div class="side">
+        <h2>For the curious</h2>
+        <p class="section-lead">Most people can stop reading here.</p>
       </div>
-      <div>
-        <h2><span data-px="wrench"></span>Build it yourself</h2>
-        <p>Install <a href="https://rustup.rs/">Rust</a> and <a href="https://developer.android.com/studio">Android Studio</a>, and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder. It builds the phone helper first, then the app with the helper inside. A plain <code>cargo build</code> leaves the helper out, so contacts, calls, messages and calendar do not work.</p>
-        <pre data-title="PowerShell"><code>powershell -ExecutionPolicy Bypass -File build-helper.ps1</code></pre>
-        <p>On Linux the same script is a shell script:</p>
-        <pre data-title="Terminal"><code>./build-helper.sh</code></pre>
+      <div class="qa">
+        <details id="linux-install">
+          <summary><h3>Install it on Linux</h3></summary>
+          <p>Run the line for your system in the folder you downloaded to. It adds a menu entry, and the USB rule Linux needs to reach a phone.</p>
+          <pre data-title="Ubuntu, Debian, Linux Mint"><code>sudo apt install ./phone-backup_*_amd64.deb</code></pre>
+          <pre data-title="Fedora"><code>sudo dnf install ./phone-backup-*.x86_64.rpm</code></pre>
+        </details>
+        <details id="verify">
+          <summary><h3>Check your copy is the real one</h3></summary>
+          <p>Each release lists a checksum for its file in <a id="sums" href="https://github.com/mitunmanav/phone-backup/releases/latest">SHA256SUMS.txt</a>. A checksum is a long number that changes if even one byte changes. The Windows file is <span id="file" class="mono">PhoneBackup-&lt;version&gt;-windows-x64.exe</span>.</p>
+          <p>In PowerShell, run this in the folder you downloaded to. The number it prints should match.</p>
+          <pre data-title="PowerShell"><code>Get-FileHash PhoneBackup-*.exe</code></pre>
+          <p>On Linux, the packages are in SHA256SUMS-linux.txt. Run this in the folder that holds both:</p>
+          <pre data-title="Terminal"><code>sha256sum --check --ignore-missing SHA256SUMS-linux.txt</code></pre>
+        </details>
+        <details id="build">
+          <summary><h3>Build it yourself</h3></summary>
+          <p>Install <a href="https://rustup.rs/">Rust</a> and <a href="https://developer.android.com/studio">Android Studio</a>, and download the <a href="https://github.com/mitunmanav/phone-backup">source code</a>. Then run this in its folder.</p>
+          <pre data-title="PowerShell"><code>powershell -ExecutionPolicy Bypass -File build-helper.ps1</code></pre>
+          <p>On Linux the same script is a shell script:</p>
+          <pre data-title="Terminal"><code>./build-helper.sh</code></pre>
+          <p>It builds the phone helper first, then the app with the helper inside. A plain <code>cargo build</code> leaves the helper out, so contacts, calls, messages and calendar do not work.</p>
+        </details>
+        <details id="adb-tool">
+          <summary><h3>Google's adb tool</h3></summary>
+          <p>USB debugging and Wi-Fi backups use adb, Google's free tool for talking to Android phones. The app downloads it from Google when you press Get adb, after you accept Google's terms. File transfer backups need nothing extra.</p>
+        </details>
+        <details id="older">
+          <summary><h3>Older versions and beta parts</h3></summary>
+          <p>Older versions are on <a href="https://github.com/mitunmanav/phone-backup/releases">GitHub Releases</a>. See <a href="whats-new">what's new</a>.</p>
+          <p>Back up and Restore are ready for everyday use. Phone to phone and Tools are in beta: they work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></p>
+        </details>
       </div>
     </div>
   </section>
 </main>
 
-
-
 <footer>
-  <div class="wrap">
-    <nav class="foot-links" aria-label="More">
+  <div class="wrap legal">
+    <nav aria-label="More">
       <a href="support">Support</a>
       <a href="whats-new">What's new</a>
+      <a href="promo">The film</a>
       <a href="privacy">Privacy policy</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/LICENSE">License (GPL-3.0)</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md">Security</a>
       <a href="https://github.com/mitunmanav/phone-backup">Source code</a>
+      <button class="call" type="button" hidden>Send the courier away</button>
     </nav>
-    <p class="legal">© 2026 Mitun Manav. Phone Backup is free software under the GPL-3.0 license.</p>
-    <p class="legal">Android is a trademark of Google LLC. Microsoft Store and Windows are trademarks of the Microsoft group of companies. Not affiliated with Google or Microsoft.</p>
+    <div class="small">
+      <p>© 2026 Mitun Manav. An independent project, not made or endorsed by the companies named on this site.</p>
+      <p>Android is a trademark of Google LLC. Microsoft and Windows are trademarks of the Microsoft group of companies. Linux is the registered trademark of Linus Torvalds in the U.S. and other countries.</p>
+    </div>
   </div>
 </footer>
-
 </body>
 </html>
