@@ -967,3 +967,7 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      masked, Accounts opens on the phone, a removed account goes from the list after Check the
      phone again, the reset is where step 4 says, and the phone starts after it without asking
      for an old account. The page still shows the steps once the phone is unplugged.
+236. [manual] On Linux, do steps 226 to 235, once with the backups on an exFAT USB stick. Look
+     for: the same results as on Windows. Videos show their name instead of a picture, and open
+     in the desktop's own player. The folder and file choosers are the desktop's own, and the
+     print button opens the browser's print page.
