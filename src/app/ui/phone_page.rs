@@ -454,7 +454,7 @@ impl App {
         }
         let mut open = None;
         let mut flip = Vec::new();
-        let row = 26.0;
+        let row = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             row,
@@ -682,7 +682,7 @@ impl App {
             ui.label("No app matches.");
             return;
         }
-        let row = 30.0;
+        let row = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             row,
