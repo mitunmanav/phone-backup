@@ -21,6 +21,11 @@ Also before a commit: `cargo fmt --all` and `cargo clippy --all-targets -- -D wa
 Linux, the Windows code is checked with
 `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
 
+GitHub also checks the crates the app is built from: known security problems with `cargo audit`,
+and with `cargo deny` that their licences fit the app's and that all come from crates.io
+(`deny.toml`). A crate under a new licence is added there, with the reason, once the licence is
+read.
+
 ## Running one test
 
 Give part of its name after `--`:

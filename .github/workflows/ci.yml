@@ -736,7 +736,7 @@ jobs:
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
 
       - name: Check dependencies for advisories
         run: cargo audit
@@ -744,3 +744,7 @@ jobs:
       # The fuzz targets have their own lock file, with versions of their own.
       - name: Check fuzz dependencies for advisories
         run: cargo audit --file fuzz/Cargo.lock
+
+      # deny.toml says which licences and which sources a crate may have.
+      - name: Check dependencies' licences and where they come from
+        run: cargo deny --locked check licenses bans sources

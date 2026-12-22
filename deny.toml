@@ -1,0 +1,39 @@
+# What the crates in the build may be, checked in CI by cargo-deny: their licences must fit the
+# app's own (GPL 3 or later), and every one must come from crates.io. Security advisories are
+# checked by cargo-audit, in a job of its own.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[licenses]
+# All of these allow use inside a program under the GPL 3.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The fonts egui brings along, under font licences that allow them inside any program.
+exceptions = [
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+# How sure the reading of a licence file must be.
+confidence-threshold = 0.9
+
+[bans]
+# Two versions of one crate make the app bigger, not wrong: shown, not refused.
+multiple-versions = "allow"
+# A crate that takes any version of another could change the build without a word.
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
