@@ -25,6 +25,9 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 # Runs the MTP calls; mtp-rs uses it inside itself too, so it is already in the build.
 futures-executor = "0.3"
+# Tells how fast the cable to a phone runs and, on Linux, when a USB device comes or goes;
+# already in the build through mtp-rs.
+nusb = "0.2"
 rfd = { version = "0.18.0", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 sha2 = "0.11"
@@ -60,12 +63,10 @@ wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles
 # Linux asks the system about its drives (free space, what kind of drive) through rustix, a
 # safe wrapper of the system calls. Already in the build through nusb, which mtp-rs uses.
 # sha1 checks Google's adb download against the SHA-1 sum Google's SDK list gives for it; it is
-# in the build already, through zip. nusb tells when a USB device comes or goes; it is in the
-# build already, through mtp-rs.
+# in the build already, through zip.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 sha1 = "0.11"
-nusb = "0.2"
 
 # Asks the desktop itself to keep the computer awake during a job (see `keep_awake` in
 # src/job.rs), with the same version and features the window's screen-reader support already

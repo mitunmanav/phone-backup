@@ -42,7 +42,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
 | Free space, safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs`; the lock that keeps two computers out of one backup in `src/disk/lock.rs` |
-| Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`); the phone list kept up to date from adb's and Windows' news in `track.rs` |
+| Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`), how fast the cable runs in `cable.rs`; the phone list kept up to date from adb's and Windows' news in `track.rs` |
 | The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
 | Folders of small files from the phone in one `tar` stream: the phone's `tar` tested, the stream read and split into files | `src/phone/tar.rs`, used by `src/phone/link.rs` |
 | Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |

@@ -748,6 +748,11 @@ impl App {
         if !adb.is_empty() && !busy {
             self.measure();
         }
+        let slow_cable = if adb.len() == 1 && !busy {
+            self.slow_cable()
+        } else {
+            None
+        };
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
             self.measured()
@@ -785,7 +790,8 @@ impl App {
             })
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
-            + f32::from(u8::from(lock_warning.is_some()));
+            + f32::from(u8::from(lock_warning.is_some()))
+            + f32::from(u8::from(slow_cable.is_some()));
         let limits_row = 24.0
             * f32::from(
                 u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
@@ -809,6 +815,13 @@ impl App {
         }
         if let Some(why) = sizes_err {
             ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
+        }
+        if let Some(slow) = slow_cable {
+            let ink = match slow {
+                phone::SlowCable::Crawls => t.warning,
+                phone::SlowCable::CouldBeFaster => t.muted,
+            };
+            ui.add(egui::Label::new(RichText::new(slow.advice()).color(ink)).wrap());
         }
 
         let phase = self.phase();
@@ -1168,6 +1181,30 @@ impl App {
                 }
             },
         );
+    }
+
+    /// What slows the cable to the USB-debugging phone, read in the background each time a phone
+    /// is plugged in; None until it is known, and on test data unless the data says one.
+    fn slow_cable(&mut self) -> Option<phone::SlowCable> {
+        let (serial, _) = self.adb_phone()?;
+        match &self.cable {
+            Some((of, slow)) if *of == serial => return *slow,
+            _ => self.cable = Some((serial.clone(), None)),
+        }
+        if self.fixture == Fixture::Real && !phone::is_wifi(&serial) {
+            let asked = serial.clone();
+            self.later(
+                move || phone::slow_cable(&asked),
+                move |app, slow| {
+                    if let Some((of, now)) = &mut app.cable
+                        && *of == serial
+                    {
+                        *now = slow.ok().flatten();
+                    }
+                },
+            );
+        }
+        None
     }
 
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;
@@ -1888,6 +1925,24 @@ mod tests {
 
         assert!(text.contains("does not let you use it yet"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
+    }
+
+    #[test]
+    fn a_slow_cable_is_said_beside_the_phone_it_belongs_to() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        let mut page = |of: &str| {
+            app.cable = Some((of.to_string(), Some(phone::SlowCable::Crawls)));
+            drawn_text(&mut app, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+
+        assert!(page(&serial).contains("USB connection is very slow"));
+        assert!(!page("another phone").contains("USB connection is very slow"));
     }
 
     #[test]

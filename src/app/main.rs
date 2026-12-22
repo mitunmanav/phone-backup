@@ -427,6 +427,8 @@ struct App {
     /// The phone report is being read and saved.
     report_working: bool,
     report_err: Option<String>,
+    /// What slows the cable to the phone with this serial, read once each time it is plugged in.
+    cable: Option<(String, Option<phone::SlowCable>)>,
     dest: PathBuf,
     pick: Pick,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
@@ -874,6 +876,7 @@ impl App {
             update: None,
             report_working: false,
             report_err: None,
+            cable: None,
             dest: prefs.dest,
             pick: prefs.pick,
             sizes: None,
