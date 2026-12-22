@@ -5,6 +5,7 @@ mod courier;
 mod device;
 mod docs;
 mod home_tool;
+mod keys;
 mod phone_page;
 mod photos_page;
 mod picker;
@@ -30,6 +31,7 @@ pub(crate) use backup_tab::AppList;
 pub(crate) use cloud::*;
 pub(crate) use conversations::*;
 pub(crate) use home_tool::HomeView;
+pub(crate) use keys::{FIND_BOX, keys_list};
 pub(crate) use phone_page::Manage;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use phone_page::PhoneTab;

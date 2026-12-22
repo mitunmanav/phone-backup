@@ -242,6 +242,7 @@ impl App {
             let width = (ui.available_width() - 110.0).max(120.0);
             let field = ui.add(
                 egui::TextEdit::singleline(&mut s.typed)
+                    .id(egui::Id::new(FIND_BOX))
                     .hint_text("A word, a name, a number or a file name")
                     .desired_width(width),
             );

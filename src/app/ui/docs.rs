@@ -137,6 +137,18 @@ impl App {
 
     /// Privacy, License and the other pages to read, opened from Settings: a trail back, a heading, then short cards.
     pub(crate) fn doc_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        if self.tab == Tab::Keys {
+            self.trail(ui, t, "Settings", Tab::Settings);
+            self.doc_head(
+                ui,
+                t,
+                "\u{E713}",
+                "Keyboard shortcuts",
+                "Everything in the app works without a mouse.",
+            );
+            keys_list(ui, t);
+            return;
+        }
         let (glyph, title, lede, parts): (&str, &str, &str, &[(&str, &str, &str)]) = if self.tab
             == Tab::Never
         {

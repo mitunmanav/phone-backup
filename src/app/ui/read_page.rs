@@ -741,6 +741,7 @@ impl App {
             });
         }
         let search = egui::TextEdit::singleline(&mut r.query)
+            .id(egui::Id::new(FIND_BOX))
             .hint_text("Search")
             .desired_width(f32::INFINITY);
         if ui.add(search).changed() || r.searching() {

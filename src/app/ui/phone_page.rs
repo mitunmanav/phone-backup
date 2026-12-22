@@ -610,6 +610,20 @@ impl App {
     }
 
     /// Reads the phone's apps as a Tools job.
+    /// The Apps part of the Phone page is on screen: it has a search box.
+    pub(crate) fn apps_shown(&self) -> bool {
+        self.manage.tab == PhoneTab::Apps && self.manage.apps.is_some()
+    }
+
+    /// Reads again what the Phone page shows, as its Refresh does.
+    pub(crate) fn refresh_phone(&mut self) {
+        if self.manage.tab == PhoneTab::Apps {
+            self.read_apps();
+        } else {
+            self.read_phone();
+        }
+    }
+
     fn read_apps(&mut self) {
         let Some((serial, _)) = self.manage.phone.clone() else {
             return;
@@ -684,6 +698,7 @@ impl App {
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.manage.filter)
+                .id(egui::Id::new(FIND_BOX))
                 .hint_text("Search apps")
                 .desired_width(f32::INFINITY),
         );

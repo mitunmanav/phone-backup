@@ -289,6 +289,7 @@ impl App {
         for word in spec.split_whitespace() {
             match word {
                 "privacy" => self.tab = Tab::Privacy,
+                "keys" => self.tab = Tab::Keys,
                 "never" => self.tab = Tab::Never,
                 "license" => self.tab = Tab::License,
                 "help" => self.tab = Tab::Help,

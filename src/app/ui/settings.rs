@@ -421,6 +421,9 @@ impl App {
                 self.help_from = Tab::Settings;
                 self.go(Tab::Help);
             }
+            if side_row(ui, t, "\u{E713}", "Keyboard shortcuts") {
+                self.go(Tab::Keys);
+            }
             if ui
                 .add_enabled_ui(!busy, |ui| side_row(ui, t, "\u{E897}", "Show the intro"))
                 .inner

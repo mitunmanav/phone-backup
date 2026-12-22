@@ -502,7 +502,9 @@ impl App {
                                 self.pause_or_resume();
                             }
                         }
-                    } else if primary(ui, t, cmd.label, cmd.enabled && !self.running()) {
+                    } else if primary(ui, t, cmd.label, cmd.enabled && !self.running())
+                        || (self.press_main && cmd.enabled && !self.running())
+                    {
                         match (cmd.open, cmd.plan) {
                             (Some(path), _) => {
                                 let _ = phone::start_alone(phone::explorer().arg(path));
@@ -632,7 +634,7 @@ pub(crate) fn side_page(tab: Tab) -> bool {
 
 /// The pages to read that open from Settings and lead back to it.
 pub(crate) fn settings_page(tab: Tab) -> bool {
-    matches!(tab, Tab::Privacy | Tab::License | Tab::Never)
+    matches!(tab, Tab::Privacy | Tab::License | Tab::Never | Tab::Keys)
 }
 
 /// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help,
