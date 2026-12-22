@@ -2227,6 +2227,21 @@ mod tests {
         assert!(free_on(&dir.path().join("not/made/yet")).is_some_and(|f| f > 0));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn reads_a_drives_size_with_its_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let (free, total) = space(dir.path()).unwrap();
+
+        assert!(total > 0);
+        assert!(free <= total, "{free} free of {total}");
+        assert_eq!(
+            space_on(&dir.path().join("not/made/yet")).map(|s| s.1),
+            Some(total)
+        );
+    }
+
     /// Timing runs: `cargo speed`.
     mod speed {
         use super::*;
