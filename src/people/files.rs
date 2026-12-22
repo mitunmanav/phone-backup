@@ -130,7 +130,10 @@ mod tests {
 
         let opened = open_files(&[cards, bills.clone()]).unwrap();
 
-        assert_eq!(opened.said(), "Found 1 contact. There are none in bills.csv.");
+        assert_eq!(
+            opened.said(),
+            "Found 1 contact. There are none in bills.csv."
+        );
         assert!(open_files(&[bills]).unwrap_err().contains("no contacts"));
     }
 }

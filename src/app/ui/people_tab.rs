@@ -109,14 +109,10 @@ impl PeopleTab {
         self.listed.as_ref().map_or(&[], |l| &l.people)
     }
 
-    /// Those ticked, or all when `all` is set and none is.
-    fn picked(&self, all: bool) -> Vec<Person> {
-        let every = all && self.chosen.is_empty();
-        let people = self.people().iter();
-        people
-            .filter(|p| every || self.chosen.contains(&p.id))
-            .cloned()
-            .collect()
+    /// Those ticked.
+    fn picked(&self) -> Vec<Person> {
+        let ticked = self.people().iter().filter(|p| self.chosen.contains(&p.id));
+        ticked.cloned().collect()
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -287,13 +283,13 @@ impl App {
             }
             let some = can && n > 0;
             if quiet(ui, t, tr("Join"), some && (2..=MOST_JOINED).contains(&n)).clicked() {
-                let group = self.manage.people.picked(false);
+                let group = self.manage.people.picked();
                 self.on_people(move |phone, say| {
                     people::join(phone, &[group], say).map(News::Changed)
                 });
             }
             if quiet(ui, t, tr("Delete…"), some).clicked() {
-                self.manage.people.show = Show::Delete(self.manage.people.picked(false));
+                self.manage.people.show = Show::Delete(self.manage.people.picked());
             }
             if quiet(ui, t, tr("Put back…"), can).clicked() {
                 self.on_people(|phone, _| {
@@ -393,13 +389,13 @@ impl App {
 
     /// The kinds of file contacts are saved in.
     fn save_contacts(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) -> Option<Show> {
-        let people = self.manage.people.picked(true);
-        ui.label(txt(
-            &tf!("Save {} as:", contacts(people.len())),
-            13.0,
-            600.0,
-            t.ink,
-        ));
+        // Those ticked, or all when none is.
+        let tab = &self.manage.people;
+        let n = match tab.chosen.len() {
+            0 => tab.people().len(),
+            n => n,
+        };
+        ui.label(txt(&tf!("Save {} as:", contacts(n)), 13.0, 600.0, t.ink));
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
             for (layout, label) in [
@@ -407,8 +403,12 @@ impl App {
                 (FileLayout::Google, tr("Table for Google Contacts (.csv)")),
                 (FileLayout::Outlook, tr("Table for Outlook (.csv)")),
             ] {
-                if quiet(ui, t, label, can && !people.is_empty()).clicked() {
-                    let people = people.clone();
+                if quiet(ui, t, label, can && n > 0).clicked() {
+                    let tab = &self.manage.people;
+                    let people = match tab.chosen.is_empty() {
+                        true => tab.people().to_vec(),
+                        false => tab.picked(),
+                    };
                     next = Some(Show::List);
                     self.choose_path(
                         move || {
