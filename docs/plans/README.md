@@ -39,7 +39,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
 | 10 | [Contacts and messages from the PC](10-contacts-and-messages-from-pc.md) | 01 | Medium |
 | 11 | [Read, export and import](11-read-export-import.md) | 03 for search across history | Medium |
 | 12 | [Tools](12-tools.md) | none | Small |
-| 13 | [iPhone to Android](13-iphone-to-android.md) | 01 | Large |
+| 13 | [iPhone to Android](13-iphone-to-android.md) | 01, 21 | Large |
 | 14 | [Trust and install](14-trust-and-install.md) | none | Medium |
 | 15 | [Accessibility and languages](15-accessibility-and-languages.md) | none | Medium |
 | 16 | [Mac and Linux](16-mac-and-linux.md) | 14 for signing | Large |
@@ -47,8 +47,21 @@ group is done and CI passes. A release with a feature group raises the minor ver
 | 18 | [Backup screen and waiting](18-backup-screen-and-waiting.md) | none | Medium |
 | 19 | [Cloud backup](19-cloud-backup.md) | none | Large |
 | 20 | [Your home screen comes back](20-home-screen.md) | none | Large |
+| 21 | [iPhone backup to this PC](21-iphone-backup.md) | none | Large |
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
+
+## Version plan (22 Dec 2026)
+
+The owner chose iPhone first. The versions after 2.7 now run:
+
+| Version | Group |
+|---|---|
+| 3.0.0 | 21 iPhone backup to this PC (Windows; Linux as its own job after) |
+| 3.1.0 | 13 iPhone to Android |
+| 3.2.0 | Find anything, clean up (#124, #125), was 2.8 |
+| 3.3.0 | Easy for everyone (#127, #128), was 2.9 |
+| 3.4.0 | Contacts and texts from the PC (#123), was 2.10 |
 
 Suggested working order: **00 → 01 → 02 → 03 → 04 → 07 → 05 → 06 → 09 → 08 → 10 → 11 → 12 →
 15 → 14 → 13 → 16.** 01 and 02 close the biggest gap against every paid suite. 03 must

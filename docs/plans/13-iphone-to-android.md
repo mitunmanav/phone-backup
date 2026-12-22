@@ -1,6 +1,6 @@
 # 13 iPhone to Android
 
-**Branch:** the `dev/X.Y.Z` branch of its release, or a `claude/...` branch · **Depends on:** 01 (restore personal data) · **Size:** large
+**Version:** 3.1.0 · **Branch:** `claude/dev-3.1-iphone-to-android-windows`, then `-linux` · **Depends on:** 01 (restore personal data), [21](21-iphone-backup.md) (iPhone backup to this PC: it reads Apple backups and live iPhones, and writes the `data/` files this group restores) · **Size:** medium once 21 is in
 
 ## Why
 
@@ -9,6 +9,10 @@ Syncios, EaseUS, Smart Switch, Clone Phone and HiSuite. Google's own setup copie
 it, but only during setup and only with a cable. The 1.0 plan listed "iPhone backups and iPhone
 to Android" as an idea. The safe, offline route needs no iPhone driver code of our own:
 the user makes a normal backup with Apple's app on Windows, and we read that backup.
+
+Since 22 Dec 2026, reading Apple backups and talking to a live iPhone are built in [21](21-iphone-backup.md)
+(3.0.0), which writes the iPhone's contacts, messages, calls and calendar as the same `data/`
+files an Android backup holds. This group adds what moves them onto an Android phone.
 
 ## Features in this group
 
