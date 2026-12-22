@@ -6,7 +6,7 @@ pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
         "Samsung",
         &[
             "Settings, About phone, Software information: tap Build number 7 times.",
-            "Settings, Developer options: turn on USB debugging.",
+            "Settings, Developer options: turn on USB debugging. Greyed out? Settings, Security and privacy, Auto Blocker: turn it off, and on again after the backup.",
         ],
     ),
     (

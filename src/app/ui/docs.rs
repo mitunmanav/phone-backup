@@ -82,7 +82,7 @@ impl App {
                 (
                     "\u{E72E}",
                     "Unlock the phone",
-                    "Keep the screen on while it connects.",
+                    "Newer phones block USB while they are locked. Unlock it, then unplug it and plug it in again.",
                 ),
                 (
                     "\u{E8B7}",
@@ -93,6 +93,11 @@ impl App {
                     "\u{E897}",
                     "No question on the phone?",
                     "In Developer options, tap Revoke USB debugging authorizations, then plug it in again.",
+                ),
+                (
+                    "\u{EA18}",
+                    "Samsung with Auto Blocker?",
+                    "It stops commands over USB, so USB debugging does not work. Turn it off in Settings, Security and privacy, Auto Blocker, and on again after the backup.",
                 ),
                 (
                     "\u{E896}",

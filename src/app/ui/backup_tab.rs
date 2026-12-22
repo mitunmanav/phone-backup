@@ -69,6 +69,22 @@ const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
 const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
 
+/// Under the steps while no phone shows up. Phones with Android 16's Advanced Protection, and
+/// many others, take no new USB connection while they are locked.
+const NOTHING_SHOWS: &str = "Plugged in and still nothing? Newer phones block USB while they are locked: unlock it, unplug it and plug it in again. Some cables only charge: try another one.";
+
+/// Under a Samsung phone that is in File transfer mode alone: its Auto Blocker stops USB
+/// debugging without a word on the computer.
+const AUTO_BLOCKER: &str = "Is USB debugging on already, or greyed out? Samsung's Auto Blocker stops it: turn it off in Settings, Security and privacy, and on again after the backup.";
+
+/// True for the name a Samsung phone in File transfer mode gives itself.
+fn is_samsung(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["samsung", "galaxy", "sm-"]
+        .iter()
+        .any(|own| name.starts_with(own))
+}
+
 /// The bottom bar with nothing picked, and with nothing to copy.
 const NOTHING_PICKED: &str = "Tick at least one tile above.";
 const NOTHING_TO_COPY: &str =
@@ -838,6 +854,9 @@ impl App {
                     } else {
                         "USB debugging also needs adb, Google's free tool."
                     }));
+                    if mtp.as_deref().is_some_and(is_samsung) {
+                        ui.add(egui::Label::new(muted(AUTO_BLOCKER)).wrap());
+                    }
                 }
                 self.connect_help(ui, t, false);
             }
@@ -889,11 +908,12 @@ impl App {
                     ui,
                     t,
                     &[
-                        "Plug it into this computer with a USB cable.",
-                        "Unlock it, tap the USB notification and choose File transfer.",
+                        "Unlock the phone, then plug it into this computer with a USB cable.",
+                        "Tap the USB notification on it and choose File transfer.",
                         "For apps, contacts and messages, also turn on USB debugging.",
                     ],
                 );
+                ui.add(egui::Label::new(muted(NOTHING_SHOWS)).wrap());
                 if !self.adb_ok {
                     ui.label(muted("USB debugging also needs adb, Google's free tool."));
                 }
@@ -1868,6 +1888,28 @@ mod tests {
 
         assert!(text.contains("does not let you use it yet"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
+    }
+
+    #[test]
+    fn a_phone_that_blocks_the_cable_is_explained() {
+        let nothing = page_text("empty");
+        let mut samsung = after(backed_up(true));
+        samsung.result = None;
+        samsung.adb_ok = true;
+        let mut with_phone = |name: &str| {
+            samsung.phones = Some(vec![Phone::Mtp { name: name.into() }]);
+            drawn_text(&mut samsung, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+
+        assert!(
+            nothing.contains("block USB while they are locked"),
+            "{nothing}"
+        );
+        assert!(with_phone("SAMSUNG_Android").contains("Auto Blocker"));
+        assert!(with_phone("Galaxy S24").contains("Auto Blocker"));
+        assert!(!with_phone("Pixel 8").contains("Auto Blocker"));
     }
 
     #[test]
