@@ -56,6 +56,9 @@ struct State {
     system_apps: BTreeSet<String>,
     /// Apps turned off (`pm disable-user`).
     off_apps: BTreeSet<String>,
+    /// The keyboard and the home screen, texting and phone apps in use, as the phone prints
+    /// them: a keyboard as `package/service`.
+    in_use: Vec<String>,
     /// Other Android users beside the main user 0, such as a work profile: id and name.
     extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
@@ -618,6 +621,12 @@ impl FakePhone {
         self.state().system_apps.insert(package.into());
     }
 
+    /// The phone uses `apps` as its keyboard (`package/service`) and its home screen, texting
+    /// or phone app.
+    pub fn uses(&self, apps: &[&str]) {
+        self.state().in_use = apps.iter().map(|a| a.to_string()).collect();
+    }
+
     /// The apps turned off.
     pub fn apps_off(&self) -> Vec<String> {
         self.state().off_apps.iter().cloned().collect()
@@ -1076,6 +1085,9 @@ impl FakePhone {
                 }
                 _ => "Unknown command\n".into(),
             });
+        }
+        if line.starts_with("settings get secure default_input_method;") {
+            return Ok(s.in_use.iter().map(|a| format!("{a}\n")).collect());
         }
         if line == "dumpsys battery" {
             return Ok(s.charging.map_or(String::new(), |on| {

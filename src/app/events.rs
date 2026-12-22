@@ -969,6 +969,7 @@ mod tests {
             updated: None,
             system: false,
             off: false,
+            needed: false,
         }
     }
 

@@ -703,8 +703,9 @@ impl App {
                         ui.add(egui::Label::new(format!("{name}{tag}")).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let pkg = app.package.clone();
-                            let touchable = !manage::never_touch(&pkg);
-                            if !app.system && quiet(ui, t, "Remove…", can).clicked() {
+                            let touchable = !app.needed;
+                            if !app.system && quiet(ui, t, "Remove…", can && touchable).clicked()
+                            {
                                 self.manage.removing = Some((pkg.clone(), false));
                             }
                             let (word, on) = if app.off {

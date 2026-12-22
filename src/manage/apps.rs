@@ -24,6 +24,9 @@ pub struct AppInfo {
     pub system: bool,
     /// Turned off.
     pub off: bool,
+    /// Keeps the phone working, or is its home screen, keyboard, texting or phone app now, so
+    /// the page offers neither turning it off nor removing it.
+    pub needed: bool,
 }
 
 /// Apps that keep the phone working: turning one off or removing it can leave the phone hard to
@@ -63,6 +66,37 @@ const NEVER_TOUCH: &[&str] = &[
 /// True when `package` keeps the phone working and is never turned off or removed from here.
 pub fn never_touch(package: &str) -> bool {
     NEVER_TOUCH.contains(&package)
+}
+
+/// The apps the phone uses now as its keyboard, home screen, texting and phone app, which can
+/// be any app the user picked. Empty when the phone does not say, as an older one may not.
+fn in_use(phone: &dyn Device) -> BTreeSet<String> {
+    let said = phone
+        .shell(
+            "settings get secure default_input_method; for r in HOME SMS DIALER; do \
+             cmd role get-role-holders android.app.role.$r; done",
+        )
+        .unwrap_or_default();
+    parse_in_use(&said)
+}
+
+/// The packages in what [`in_use`] printed: a keyboard as `package/service`, each role's apps
+/// one to a line. Lines that are not a package, such as an older phone's error, are left out.
+fn parse_in_use(said: &str) -> BTreeSet<String> {
+    said.lines()
+        .map(|l| l.trim().split('/').next().unwrap_or(""))
+        .filter(|p| {
+            p.contains('.')
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// Whether turning `package` off or removing it could leave the phone hard to use.
+fn keeps_phone_working(phone: &dyn Device, package: &str) -> bool {
+    never_touch(package) || in_use(phone).contains(package)
 }
 
 /// Said in place of clearing an app's cache.
@@ -136,6 +170,7 @@ pub fn list_apps(phone: &dyn Device) -> Result<Vec<AppInfo>, String> {
     }
     let own: Vec<&String> = all.iter().filter(|p| !system.contains(*p)).collect();
     let versions = versions(phone, &own);
+    let used = in_use(phone);
     let mut apps: Vec<AppInfo> = all
         .iter()
         .filter(|p| !crate::phone::helper::is_helper(p))
@@ -146,6 +181,7 @@ pub fn list_apps(phone: &dyn Device) -> Result<Vec<AppInfo>, String> {
             updated: sizes.get(p).map(|s| s.1),
             system: system.contains(p),
             off: off.contains(p),
+            needed: never_touch(p) || used.contains(p),
         })
         .collect();
     apps.sort_by(|a, b| (a.system, &a.package).cmp(&(b.system, &b.package)));
@@ -164,7 +200,7 @@ fn done(said: &str) -> bool {
 /// Removes the app `package` for the user, keeping its data on the phone when `keep_data`, so
 /// installing it again brings it back. Never an app the phone needs.
 pub fn uninstall(phone: &dyn Device, package: &str, keep_data: bool) -> Result<(), String> {
-    if never_touch(package) {
+    if keeps_phone_working(phone, package) {
         return Err(KEEPS_PHONE_WORKING.into());
     }
     let keep = if keep_data { "-k " } else { "" };
@@ -187,7 +223,7 @@ const KEEPS_PHONE_WORKING: &str =
 /// Turns the app `package` off (`on` false) or on again. A turned-off app stays installed and
 /// keeps its data; it just does not run or show. Never an app the phone needs.
 pub fn set_on(phone: &dyn Device, package: &str, on: bool) -> Result<(), String> {
-    if !on && never_touch(package) {
+    if !on && keeps_phone_working(phone, package) {
         return Err(KEEPS_PHONE_WORKING.into());
     }
     let what = if on { "enable" } else { "disable-user" };
@@ -458,6 +494,18 @@ mod tests {
             Some("2.24.25.78")
         );
         assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn the_keyboard_and_default_apps_are_read_and_an_old_phones_error_is_not() {
+        let said = "com.touchtype.swiftkey/com.touchtype.KeyboardService\nbit.launcher\n\nUnknown command: role\ncom.textra\n";
+
+        let used = parse_in_use(said);
+
+        let want: BTreeSet<String> = ["bit.launcher", "com.textra", "com.touchtype.swiftkey"]
+            .map(String::from)
+            .into();
+        assert_eq!(used, want);
     }
 
     #[test]

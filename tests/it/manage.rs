@@ -259,6 +259,27 @@ fn a_system_app_can_be_turned_off_and_on_but_never_one_the_phone_needs() {
 }
 
 #[test]
+fn the_keyboard_and_texting_app_in_use_are_never_turned_off_or_removed() {
+    let phone = phone_with_apps();
+    phone.add_app("com.textra", &[("base.apk", "texts")]);
+    phone.uses(&[
+        "com.touchtype.swiftkey/com.touchtype.KeyboardService",
+        "com.textra",
+    ]);
+
+    let refused = uninstall(&phone, "com.textra", false).unwrap_err();
+    let off = set_on(&phone, "com.textra", false).unwrap_err();
+
+    assert!(refused.contains("keeps the phone working"), "{refused}");
+    assert!(off.contains("keeps the phone working"), "{off}");
+    assert!(phone.has_app("com.textra"));
+    let apps = list_apps(&phone).unwrap();
+    let textra = apps.iter().find(|a| a.package == "com.textra").unwrap();
+    assert!(textra.needed);
+    assert!(apps.iter().any(|a| !a.needed));
+}
+
+#[test]
 fn an_app_is_removed_and_one_not_there_says_the_phone_refused() {
     let phone = phone_with_apps();
 
