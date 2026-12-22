@@ -78,6 +78,9 @@ pub fn measure(
         let name = item.name();
         icon_nodes.iter().copied().find(|n| {
             n.desc == name
+                || n.text == name
+                // An icon with a notification dot: "Gmail (3 notifications)".
+                || n.desc.starts_with(&format!("{name} ("))
                 || (item.kind == Kind::Folder && n.desc.contains(&format!(": {name},")))
                 || (item.kind == Kind::Folder && n.desc.starts_with(&format!("{name},")))
         })
@@ -557,7 +560,9 @@ pub fn arrange(
             }
         };
         say(&said);
-        phone.shell(&line).map_err(|e| Stopped {
+        // Run to its end even after Stop: a drag cut off with the finger still down would drop
+        // the icon wherever the cut left it.
+        phone.shell_to_end(&line).map_err(|e| Stopped {
             why: format!("The phone stopped answering ({e})."),
             done: Box::new(take(&mut done)),
         })?;
@@ -768,7 +773,14 @@ fn show_page(phone: &dyn Device, now: &Layout, page: u32) -> Result<Vec<Node>, S
     let said = phone
         .shell(&line.join("; "))
         .map_err(|e| format!("The phone stopped answering ({e})."))?;
-    let nodes = parse_view(&said);
+    let mut nodes = parse_view(&said);
+    if nodes.is_empty() {
+        // uiautomator gives up while the screen is still moving: once more, after a rest.
+        let again = phone
+            .shell("sleep 1; uiautomator dump /sdcard/.pb-home.xml >/dev/null 2>&1; cat /sdcard/.pb-home.xml; rm -f /sdcard/.pb-home.xml")
+            .map_err(|e| format!("The phone stopped answering ({e})."))?;
+        nodes = parse_view(&again);
+    }
     if !home_is_showing(&nodes, &now.home_app) {
         return Err("Something other than the home screen is showing on the phone, so the app stopped. Unlock the phone and leave it on the home screen, then start again.".into());
     }
