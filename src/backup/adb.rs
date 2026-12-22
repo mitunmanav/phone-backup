@@ -769,6 +769,28 @@ pub fn adb_backup_run(
     } else {
         None
     };
+    // Where the apps sat on the home screen, beside the setup, so a restore can put it back.
+    let home_screen = if pick.saves_personal() || pick.apps {
+        status("Reading the home screen…".into());
+        match crate::home_screen::read_home_screen(phone) {
+            Ok(read) => {
+                notes.push(read.line());
+                match read {
+                    crate::home_screen::Read::Saved(layout) => Some(layout.to_json()),
+                    crate::home_screen::Read::NotShared { .. } => None,
+                }
+            }
+            // A phone that names no home screen app (an emulator image without one) has no
+            // layout to lose: nothing to say.
+            Err(why) if why == crate::home_screen::NO_HOME_APP => None,
+            Err(why) => {
+                notes.push(why);
+                None
+            }
+        }
+    } else {
+        None
+    };
     if stopped() {
         return Err(JobError::Stopped.into());
     }
@@ -889,6 +911,16 @@ pub fn adb_backup_run(
             Ok(saved) => lists.push(saved),
             Err(e) => problems.push(format!(
                 "How the phone is set up could not be saved in {} ({e}).",
+                path.display()
+            )),
+        }
+    }
+    if let Some(text) = home_screen {
+        let path = root.at(&BackupRel::fixed(crate::home_screen::FILE));
+        match keep_data(&rec, &path, &text) {
+            Ok(saved) => lists.push(saved),
+            Err(e) => problems.push(format!(
+                "The home screen layout could not be saved in {} ({e}).",
                 path.display()
             )),
         }

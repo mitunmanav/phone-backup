@@ -11,6 +11,7 @@ pub mod disk;
 pub mod drill;
 pub mod estimate;
 pub mod export;
+pub mod home_screen;
 pub mod job;
 pub mod library;
 pub mod manage;

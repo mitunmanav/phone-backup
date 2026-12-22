@@ -5,6 +5,7 @@
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
+use super::fake_home::FakeHome;
 use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
@@ -62,6 +63,8 @@ struct State {
     /// How the phone is set up: its settings, sounds, default apps, Wi-Fi names and the
     /// permissions its apps were given.
     setup: Setup,
+    /// The home screen app and what it holds; None on a phone that names no home screen app.
+    home: Option<FakeHome>,
     /// Other Android users beside the main user 0, such as a work profile: id and name.
     extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
@@ -700,6 +703,11 @@ impl FakePhone {
         self.state().in_use = apps.iter().map(|a| a.to_string()).collect();
     }
 
+    /// The phone's home screen app is `home`.
+    pub fn home_screen(&self, home: FakeHome) {
+        self.state().home = Some(home);
+    }
+
     /// The apps turned off.
     pub fn apps_off(&self) -> Vec<String> {
         self.state().off_apps.iter().cloned().collect()
@@ -1198,6 +1206,12 @@ impl FakePhone {
                     String::new()
                 }
                 _ => "Unknown command\n".into(),
+            });
+        }
+        if line.contains("echo \"__pb_home") {
+            return Ok(match &s.home {
+                Some(home) => home.read_answer(),
+                None => "__pb_home \n__pb_end\n".into(),
             });
         }
         if let Some(out) = setup_answer(&mut s, line) {
