@@ -290,6 +290,7 @@ impl App {
         self.timed = false;
         self.counted = (0, 0);
         self.tiles = None;
+        self.speed.clear();
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;

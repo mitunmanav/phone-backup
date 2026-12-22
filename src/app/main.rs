@@ -483,6 +483,8 @@ struct App {
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
     timed: bool,
+    /// What the running backup copied in the last seconds, for its speed.
+    speed: Speed,
     /// The last count of files done and to do, so a count that starts over is a new phase.
     counted: (usize, usize),
     /// When Pause was pressed, while the job is paused.
@@ -945,6 +947,7 @@ impl App {
             auto_picks: prefs.auto_picks,
             progress_from: Instant::now(),
             timed: false,
+            speed: Speed::default(),
             counted: (0, 0),
             paused_at: None,
             cancel: job::Cancel::new(),

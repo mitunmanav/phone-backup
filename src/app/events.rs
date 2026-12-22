@@ -114,7 +114,10 @@ impl App {
                 self.now.clear();
                 self.fraction = None;
             }
-            Msg::Tiles(done, total) => self.tiles = Some((done, total)),
+            Msg::Tiles(done, total) => {
+                self.speed.note(Instant::now(), done.iter().sum());
+                self.tiles = Some((done, total));
+            }
             Msg::Warning(w) => self.job_warning = Some(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {

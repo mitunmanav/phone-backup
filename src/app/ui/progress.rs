@@ -102,6 +102,52 @@ pub(super) fn time_left_guess(
         .map(|f| time_left((spent * (1.0 - f) / f) as u64))
 }
 
+/// How long [`Speed`] looks back.
+const SPEED_WINDOW: Duration = Duration::from_secs(20);
+
+/// How fast a backup copies, from what it copied in the last seconds: steadier than the whole
+/// run's average, which the phone's slow first listing would pull down.
+#[derive(Default)]
+pub(crate) struct Speed(std::collections::VecDeque<(Instant, u64)>);
+
+impl Speed {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Notes that `bytes` in all were copied by `at`. Fewer than before is a count that started
+    /// over, as for the next phone, so the earlier ones are dropped.
+    pub(crate) fn note(&mut self, at: Instant, bytes: u64) {
+        if self.0.back().is_some_and(|&(_, before)| bytes < before) {
+            self.0.clear();
+        }
+        self.0.push_back((at, bytes));
+        while self
+            .0
+            .front()
+            .is_some_and(|&(t, _)| at.duration_since(t) > SPEED_WINDOW)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    /// Bytes a second over the notes kept, once they cover three seconds; None before, and
+    /// while nothing is copied.
+    pub(crate) fn per_second(&self) -> Option<u64> {
+        let (&(from, first), &(to, last)) = (self.0.front()?, self.0.back()?);
+        let secs = to.duration_since(from).as_secs_f64();
+        (secs >= 3.0 && last > first).then(|| ((last - first) as f64 / secs) as u64)
+    }
+}
+
+/// The time left with the speed after it, as in "About 5 minutes left · 12 MB/s".
+pub(super) fn with_speed(left: String, speed: Option<u64>) -> String {
+    match speed {
+        Some(speed) => format!("{left} · {}/s", size(speed)),
+        None => left,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +230,41 @@ mod tests {
         assert_eq!(tile_progress(0, 5, true), "Not copied");
         assert_eq!(tile_progress(5, 5, true), "Copied");
         assert!(tile_progress(2_000_000_000, 5_000_000_000, false).contains(" of "));
+    }
+
+    #[test]
+    fn speed_is_what_was_copied_in_the_last_seconds() {
+        let start = Instant::now();
+        let mut speed = Speed::default();
+        speed.note(start, 0);
+        speed.note(start + Duration::from_secs(2), 20_000_000);
+        // Two seconds are too few to say.
+        assert_eq!(speed.per_second(), None);
+
+        speed.note(start + Duration::from_secs(4), 40_000_000);
+        assert_eq!(speed.per_second(), Some(10_000_000));
+
+        // Only the last 20 seconds count: a slow start is forgotten.
+        speed.note(start + Duration::from_secs(30), 340_000_000);
+        assert_eq!(speed.per_second(), None);
+        speed.note(start + Duration::from_secs(34), 420_000_000);
+        assert_eq!(speed.per_second(), Some(20_000_000));
+    }
+
+    #[test]
+    fn a_count_that_starts_over_starts_the_speed_over() {
+        let start = Instant::now();
+        let mut speed = Speed::default();
+        speed.note(start, 0);
+        speed.note(start + Duration::from_secs(10), 100_000_000);
+        speed.note(start + Duration::from_secs(11), 1_000);
+
+        assert_eq!(speed.per_second(), None);
+        assert_eq!(
+            with_speed("About 5 minutes left".into(), Some(12_000_000)),
+            "About 5 minutes left · 12 MB/s"
+        );
+        assert_eq!(with_speed("Paused".into(), None), "Paused");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::progress::{
     done_note, finished_with, running_words, sizes_reading, tile_progress, time_left_guess,
+    with_speed,
 };
 use crate::*;
 use egui::{Pos2, pos2};
@@ -235,6 +236,7 @@ impl App {
         }
         let spent = self.progress_from.elapsed().as_secs_f32();
         time_left_guess(self.tiles, self.fraction, spent)
+            .map(|left| with_speed(left, self.speed.per_second()))
     }
 
     /// How the running or last backup stands.
