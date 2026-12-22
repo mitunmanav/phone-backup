@@ -203,7 +203,8 @@ fn start_with(
     say(STARTING);
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
     let start = service_start(am, &key, Some((token, proof)));
-    let started = logged(adb().args(["-s", serial, "shell", &start]));
+    let start = || logged(adb().args(["-s", serial, "shell", &start]));
+    let started = start();
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
     }
@@ -220,7 +221,13 @@ fn start_with(
         .trim()
         .parse()
         .map_err(|_| NO_FORWARD.to_string())?;
-    let mut helper = match Helper::connect(installed.port, token, proof) {
+    let port = installed.port;
+    let met = meet(
+        || hello(port, token, proof),
+        || silent_why(serial) == CLOSED,
+        || drop(start()),
+    );
+    let mut helper = match met.and_then(Helper::on) {
         Ok(helper) => helper,
         Err(e) if e == SILENT => return Err(silent_why(serial)),
         Err(e) => return Err(e),
@@ -228,6 +235,29 @@ fn start_with(
     helper.installed = Some(installed);
     helper.key = key;
     Ok(helper)
+}
+
+/// How long the helper is given to answer before the phone is asked whether it still runs.
+const HELLO_TRY: Duration = Duration::from_secs(5);
+
+/// Asks the helper up to three times with `ask`, and starts it again before the next when it is
+/// `closed`: Android ends an app whose permissions were just changed or whose earlier copy it is
+/// still removing, and may get to it only once the new one runs. A slow phone is just asked again.
+fn meet<T>(
+    mut ask: impl FnMut() -> Result<T, String>,
+    mut closed: impl FnMut() -> bool,
+    mut start: impl FnMut(),
+) -> Result<T, String> {
+    for _ in 0..2 {
+        match ask() {
+            Err(e) if e == SILENT => {}
+            met => return met,
+        }
+        if closed() {
+            start();
+        }
+    }
+    ask()
 }
 
 /// The shell line that starts the helper's service with `am`, giving it the `key` its screens
@@ -546,6 +576,9 @@ fn silent_why(serial: &str) -> String {
     silent_words(&said).into()
 }
 
+/// Said when the phone ended the helper before it answered.
+const CLOSED: &str = "The phone closed Phone Backup Helper before it could answer. Turn off battery saver, keep the phone unlocked, then try again.";
+
 /// `silent_why` from what the phone printed.
 fn silent_words(said: &str) -> &'static str {
     if said.contains("port_in_use") {
@@ -556,7 +589,7 @@ fn silent_words(said: &str) -> &'static str {
         "Android paused Phone Backup Helper after hours of work today. Open Phone Backup Helper on the phone once, then try again."
     } else if said.lines().any(|l| l.trim() == "__pb_end=1") {
         // pidof found no helper running (exit 1); a phone without pidof says 127.
-        "The phone closed Phone Backup Helper before it could answer. Turn off battery saver, keep the phone unlocked, then try again."
+        CLOSED
     } else {
         SILENT
     }
@@ -567,7 +600,11 @@ impl Helper {
     /// echoes `proof`, such as the stand-in a scenario test runs. Nothing is installed, opened on
     /// the phone or removed afterwards.
     pub fn connect(port: u16, token: &str, proof: &str) -> Result<Helper, String> {
-        let socket = hello(port, token, proof)?;
+        Helper::on(hello(port, token, proof)?)
+    }
+
+    /// The helper at the other end of `socket`, which said hello.
+    fn on(socket: TcpStream) -> Result<Helper, String> {
         let conn = Conn::new(socket)
             .map_err(|_| "adb could not open a connection to the phone. Try again.".to_string())?;
         Ok(Helper {
@@ -738,7 +775,7 @@ fn hello(port: u16, token: &str, proof: &str) -> Result<TcpStream, String> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let waited = poll_until(
         Clock::Real,
-        Duration::from_secs(15),
+        HELLO_TRY,
         Duration::from_millis(200),
         stopped,
         || {
@@ -1895,6 +1932,39 @@ mod tests {
             Put::Fresh
         );
         assert_eq!(put_for(None), Put::Fresh);
+    }
+
+    #[test]
+    fn a_helper_the_phone_closed_is_started_again_and_a_slow_one_only_asked_again() {
+        // How often it is started for each way the phone behaves, and whether it was met.
+        for (answers_at, is_closed, starts, met) in [
+            (1, true, 0, true),
+            (2, true, 1, true),
+            (3, true, 2, true),
+            (3, false, 0, true),
+            (4, true, 2, false),
+        ] {
+            let (mut asked, mut started) = (0, 0);
+            let said = meet(
+                || {
+                    asked += 1;
+                    (asked >= answers_at).then_some(()).ok_or(SILENT.into())
+                },
+                || is_closed,
+                || started += 1,
+            );
+            assert_eq!((started, said.is_ok()), (starts, met), "{answers_at}");
+        }
+        let mut asked = 0;
+        let other = meet(
+            || {
+                asked += 1;
+                Err::<(), _>("Another app answered.".into())
+            },
+            || true,
+            || (),
+        );
+        assert!(other.is_err() && asked == 1, "{other:?}");
     }
 
     #[test]
