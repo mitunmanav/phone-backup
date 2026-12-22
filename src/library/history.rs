@@ -501,6 +501,17 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
     as_of_in(root, &try_runs(root)?, name).ok_or_else(|| no_longer_kept(name))
 }
 
+/// Hands `each` every kept run but the newest, latest first, with the backup as it was right
+/// after it. The history is read once, so a search over many versions stays quick.
+pub(crate) fn each_earlier(root: &Path, each: &mut dyn FnMut(&Run, &AsOf)) {
+    let runs = try_runs(root).unwrap_or_default();
+    for run in runs.iter().rev().skip(1) {
+        if let Some(version) = as_of_in(root, &runs, &run.name) {
+            each(run, &version);
+        }
+    }
+}
+
 /// [`as_of`] among the kept `runs`, oldest first; None when no run is named `name`.
 fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     let mut v = AsOf::default();

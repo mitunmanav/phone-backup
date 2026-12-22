@@ -40,7 +40,7 @@ pub(crate) use photo_date::{file_date, own_date};
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
 pub(crate) use photos::{is_media, is_video};
-pub(crate) use read::picture_messages;
+pub(crate) use read::{NOTHING_TO_READ, picture_messages};
 pub(crate) use text::{EVENT_KEYS, filed_under, messages, mms_tables, names, number_key, records};
 
 use crate::job::{JobError, Msg};

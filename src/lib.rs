@@ -19,6 +19,7 @@ pub mod manage;
 pub mod password;
 pub mod phone;
 pub mod restore;
+pub mod search;
 pub mod setup;
 pub mod store;
 pub mod tools;

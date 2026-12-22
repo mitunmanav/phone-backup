@@ -31,6 +31,10 @@ pub struct Said {
 /// Said on the Read page in place of a calendar that cannot be trusted.
 const DAMAGED_CALENDAR: &str = "calendar.json is damaged, so the calendar is not shown.";
 
+/// What [`book_as_of`] says of a backup of files or apps alone.
+pub(crate) const NOTHING_TO_READ: &str =
+    "This backup has no messages, contacts, calls or calendar to read.";
+
 /// What the Read page shows. Contacts, calls and events are [title, details] rows.
 pub struct Book {
     pub threads: Vec<Thread>,
@@ -129,8 +133,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
         let why = note.as_deref();
-        let why =
-            why.unwrap_or("This backup has no messages, contacts, calls or calendar to read.");
+        let why = why.unwrap_or(NOTHING_TO_READ);
         return Err(why.into());
     }
     Ok(Book {
