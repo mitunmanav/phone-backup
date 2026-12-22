@@ -1673,7 +1673,8 @@ fn reasons_told_by_words(files: &[(String, String)], reasons: &[String]) -> Vec<
         ["LOCKED", "STOPPED", "DISCONNECTED", "STALLED_PHONE"].map(|n| format!("const {n}:"));
     let mut found = Vec::new();
     for (rel, text) in files {
-        if rel == "src/job.rs" {
+        // The second lists the library's sentences for the language files; it compares none.
+        if ["src/job.rs", "src/app/lang/library.rs"].contains(&rel.as_str()) {
             continue;
         }
         for (n, line) in text.lines().enumerate() {

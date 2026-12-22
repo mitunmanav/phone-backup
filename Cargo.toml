@@ -61,6 +61,8 @@ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] 
 # traffic recorded today stays unreadable later). No async runtime: it runs on the job's thread.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The language the system is set to, for the app's own words. Already in the build through eframe.
+sys-locale = { version = "0.3.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_Credentials", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
@@ -105,7 +107,7 @@ eframe = { version = "0.37.0", features = ["persistence"], optional = true }
 [features]
 default = ["gui"]
 # The window program and the crates only it uses. Off for the fuzz targets and the Linux tests.
-gui = ["dep:eframe", "dep:wgpu", "dep:rfd", "dep:qrcodegen", "dep:arboard", "dep:zbus"]
+gui = ["dep:eframe", "dep:sys-locale", "dep:wgpu", "dep:rfd", "dep:qrcodegen", "dep:arboard", "dep:zbus"]
 # Off in every normal build: lets the fuzz targets in fuzz/ call the phone-answer parsers.
 fuzzing = []
 # Tiny Argon2id settings for new passwords, so tests run fast. Turned on only by the
