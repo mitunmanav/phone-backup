@@ -489,6 +489,14 @@ struct App {
     /// are read. And the words typed to find one.
     app_list: Option<(String, AppList)>,
     app_filter: String,
+    /// The conversations of a backup on this computer, for the choose dialogs, and the words
+    /// typed to find one.
+    conversation_list: ConversationList,
+    conversation_filter: String,
+    /// The restore's own choice of conversations, for the backup folder it names, and the
+    /// backup whose conversations are being chosen while that dialog is open.
+    restore_conversations: Option<(PathBuf, BTreeSet<String>)>,
+    choosing_conversations: Option<PathBuf>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -960,6 +968,10 @@ impl App {
             naming_pick: String::new(),
             app_list: None,
             app_filter: String::new(),
+            conversation_list: None,
+            conversation_filter: String::new(),
+            restore_conversations: None,
+            choosing_conversations: None,
             progress_from: Instant::now(),
             timed: false,
             speed: Speed::default(),
@@ -1079,6 +1091,7 @@ impl App {
         self.wifi_open
             || self.picker.is_some()
             || self.choosing
+            || self.choosing_conversations.is_some()
             || self.ask.is_some()
             || self.confirm.is_some()
             || self.stop_tool
@@ -1169,6 +1182,7 @@ impl eframe::App for App {
         if self.choosing && self.picker.is_none() {
             self.choose_dialog(ui.ctx(), &t);
         }
+        self.restore_conversations_dialog(ui.ctx(), &t);
         self.ask_dialog(ui.ctx(), &t);
         self.cloud_dialogs(ui.ctx());
         self.confirm_dialog(ui.ctx());

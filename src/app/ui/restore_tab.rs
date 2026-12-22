@@ -610,6 +610,29 @@ impl App {
         {
             self.open_picker(ui.ctx(), path, false);
         }
+        if let Some(b) = &folder {
+            let root = restore::backup_root(b).to_path_buf();
+            let chosen = self
+                .restore_conversations
+                .as_ref()
+                .filter(|(at, _)| *at == root)
+                .map(|(_, c)| c);
+            let can = !locked && has_personal[3] && self.restore_personal[3];
+            let why = if locked {
+                "Wait for the job to finish."
+            } else if !has_personal[3] {
+                "This backup has no messages."
+            } else {
+                "Turn on Messages above first."
+            };
+            if quiet(ui, t, &conversations_line(chosen), can)
+                .on_hover_text("Restore the messages of only some conversations.")
+                .on_disabled_hover_text(why)
+                .clicked()
+            {
+                self.choosing_conversations = Some(root);
+            }
+        }
         if let Some(b) = folder {
             let version = self.version_of(&b);
             let words = match &version {

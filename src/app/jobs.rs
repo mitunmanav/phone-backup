@@ -459,6 +459,11 @@ impl App {
         let check_before_restore = self.pick.check_before_restore;
         let check_after_restore = self.pick.check_after_restore;
         let blocked = self.pick.blocked;
+        let conversations = self
+            .restore_conversations
+            .as_ref()
+            .filter(|(at, _)| at.as_path() == restore::backup_root(&folder))
+            .map(|(_, chosen)| chosen.clone());
         self.restore_report = (!check).then(|| folder.join(backup::RESTORE_REPORT));
         let fail = |e| End::Msg(Msg::Restored(Err(e)));
         self.spawn_job(fail, move |report| {
@@ -471,6 +476,7 @@ impl App {
                 check_before_restore,
                 check_after_restore,
                 blocked,
+                conversations,
                 ..Pick::default()
             };
             // The backup folder itself, also when the `files` folder inside it was chosen.

@@ -67,6 +67,7 @@ pub(crate) fn pick_json(p: &Pick) -> serde_json::Value {
         "skip": p.skip,
         "only_apps": p.only_apps,
         "blocked": p.blocked,
+        "conversations": p.conversations,
     })
 }
 
@@ -119,6 +120,10 @@ fn pick_from_json(v: &serde_json::Value) -> Option<Pick> {
         only_apps: match v.get("only_apps") {
             None | Some(serde_json::Value::Null) => None,
             Some(_) => Some(names("only_apps")?),
+        },
+        conversations: match v.get("conversations") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(names("conversations")?),
         },
         ..base
     })
@@ -216,6 +221,9 @@ impl Prefs {
             // "1" when only some apps are saved, then those apps one per line.
             only_apps: (text("only_apps_on") == "1").then(|| lines_of(&text("only_apps"))),
             blocked: text("blocked") == "1",
+            // "1" when only some conversations' messages are saved, then their keys one per line.
+            conversations: (text("conversations_on") == "1")
+                .then(|| lines_of(&text("conversations"))),
             ..Pick::default()
         };
         Prefs {
@@ -317,6 +325,14 @@ impl Prefs {
             ("skip", as_lines(&p.skip)),
             ("only_apps_on", bit(p.only_apps.is_some()).to_string()),
             ("blocked", bit(p.blocked).to_string()),
+            (
+                "conversations_on",
+                bit(p.conversations.is_some()).to_string(),
+            ),
+            (
+                "conversations",
+                as_lines(&p.conversations.clone().unwrap_or_default()),
+            ),
             (
                 "only_apps",
                 as_lines(&p.only_apps.clone().unwrap_or_default()),
@@ -445,6 +461,7 @@ mod tests {
                 skip: ["**/Screenshots/**".into(), "*.tmp".into()].into(),
                 only_apps: Some(["com.whatsapp".into()].into()),
                 blocked: true,
+                conversations: Some(["7700900123".into(), "vm-hdfcbk".into()].into()),
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),
