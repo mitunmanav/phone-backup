@@ -210,6 +210,7 @@ enum Tab {
     /// Pages opened from Settings.
     Privacy,
     License,
+    Never,
     /// How to turn on USB debugging, opened from Back up or Settings.
     Help,
 }
@@ -1193,8 +1194,7 @@ impl App {
             return;
         }
         match self.tab {
-            // Privacy and License open from Settings.
-            Tab::Privacy | Tab::License => self.go(Tab::Settings),
+            tab if settings_page(tab) => self.go(Tab::Settings),
             Tab::Help => self.go(self.help_from),
             // Opened from a search result: back to the results.
             Tab::Read if self.search.is_some() && ctx.memory(|m| m.focused().is_none()) => {

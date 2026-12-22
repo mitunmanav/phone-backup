@@ -135,15 +135,17 @@ impl App {
         );
     }
 
-    /// Privacy or License, opened from Settings: a trail back, a heading, then short cards.
+    /// Privacy, License and the other pages to read, opened from Settings: a trail back, a heading, then short cards.
     pub(crate) fn doc_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let (glyph, title, lede, parts): (&str, &str, &str, &[(&str, &str, &str)]) = if self.tab
-            == Tab::Privacy
+            == Tab::Never
         {
+            NEVER
+        } else if self.tab == Tab::Privacy {
             (
                 "\u{EA18}",
                 "Privacy",
-                "Phone Backup keeps everything on your computer.",
+                "Your phone's data stays on your computer, and in your own cloud only if you connect one.",
                 &[
                     (
                         "\u{E8EA}",
@@ -163,7 +165,7 @@ impl App {
                     (
                         "\u{E774}",
                         "The internet",
-                        "No account, ads or tracking. The app goes online only when you click Get adb, to download it from Google, or Check for updates, to ask GitHub for the newest version. It sends none of your data; those sites see your internet address, as any website does. Wi-Fi pairing talks only to your phone, on your own network. Links open in your browser, and only when you click them.",
+                        "No account, ads or tracking. The app goes online only when you click Get adb, to download it from Google, or Check for updates, to ask GitHub for the newest version. Those two send none of your data; the sites see your internet address, as any website does. If you connect your own cloud in Settings, it also talks to that company, to send and fetch your backups. Wi-Fi pairing talks only to your phone, on your own network. Links open in your browser, and only when you click them.",
                     ),
                     (
                         "\u{E9D9}",
@@ -383,6 +385,63 @@ impl App {
 /// home folder that uninstalling does not touch: the window's settings (eframe names their
 /// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
 /// changed on a phone (`disk::state_dir`).
+/// What the app promises never to do. The website's questions say the same.
+const NEVER: (&str, &str, &str, &[(&str, &str, &str)]) = (
+    "\u{E72E}",
+    "What this app never does",
+    "Plain promises. The source code is open, so anyone can check them.",
+    &[
+        (
+            "\u{E77B}",
+            "Never asks for an account",
+            "There is nothing to sign up for, no ads, and nobody counts what you do.",
+        ),
+        (
+            "\u{E774}",
+            "Never sends us your data",
+            "We have no server. Your backups leave this computer only when you connect your own cloud, or carry them away yourself.",
+        ),
+        (
+            "\u{E895}",
+            "Never goes online by itself",
+            "Only Get adb, Check for updates, a link you click and a cloud you connected use the internet.",
+        ),
+        (
+            "\u{E74D}",
+            "Never deletes without asking",
+            "A delete shows what goes and waits for your yes. Only older copies past the number you chose to keep go by themselves. A restore skips what the phone already has.",
+        ),
+        (
+            "\u{E72E}",
+            "Never breaks into the phone",
+            "It uses only what Android offers over the cable: no root and no unlocking. What an app keeps to itself, such as a bank app, stays closed.",
+        ),
+        (
+            "\u{E8EA}",
+            "Never stays behind on the phone",
+            "The small helper app is removed when the job ends, unless you chose in Settings to keep it.",
+        ),
+        (
+            "\u{E768}",
+            phone_backup::by_system!(
+                "Never starts with Windows",
+                "Never starts with the computer"
+            ),
+            "It runs only while its window is open, and adds nothing that starts by itself.",
+        ),
+        (
+            "\u{E72E}",
+            "Never keeps your password",
+            "The password of a locked backup is not saved anywhere, so nobody can get it from this app.",
+        ),
+        (
+            "\u{E8B7}",
+            "Never holds your files hostage",
+            "A backup is ordinary files in ordinary folders. Unless you locked it, everything opens without this app.",
+        ),
+    ],
+);
+
 const REMOVING_YOUR_DATA: &str = phone_backup::by_system!(
     "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
     "Deleting the app does not delete your backups: delete the backup folder to remove them. It also leaves three hidden folders in your home folder: its settings in ~/.local/share/in.oddlybuilt.phonebackup, adb and scrcpy in ~/.local/share/Phone Backup, and its notes on phones in ~/.local/state/Phone Backup. Delete them to remove those too."

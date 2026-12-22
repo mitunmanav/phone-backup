@@ -358,7 +358,7 @@ impl App {
             ui.add_space(8.0);
             muted(
                 ui,
-                "Free software. No account, and none of your data is sent online.",
+                "Free software. No account, no ads, and none of your data comes to us.",
             );
             ui.add_space(6.0);
             if let Some(note) = store_updates_note(disk::is_packaged()) {
@@ -397,6 +397,9 @@ impl App {
                     "Go to the download page",
                     concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"),
                 );
+            }
+            if side_row(ui, t, "\u{E72E}", "What this app never does") {
+                self.go(Tab::Never);
             }
             if side_row(ui, t, "\u{EA18}", "Privacy") {
                 self.go(Tab::Privacy);
@@ -592,7 +595,12 @@ mod tests {
                 .any(|(_, n)| n.label() == Some(name) && !n.is_disabled())
         };
 
-        for name in ["Privacy", "License", "Turn on USB debugging"] {
+        for name in [
+            "What this app never does",
+            "Privacy",
+            "License",
+            "Turn on USB debugging",
+        ] {
             assert!(live(name), "{name}");
         }
         // A setting still waits for the job.

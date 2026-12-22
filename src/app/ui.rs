@@ -40,7 +40,7 @@ pub(crate) use read_page::*;
 pub(crate) use restore_preview::{lines_kept, narrows};
 pub(crate) use search_page::{Search, version_words};
 pub(crate) use sell_page::Sell;
-pub(crate) use shell::side_page;
+pub(crate) use shell::{settings_page, side_page};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use space_tab::List as SpaceList;
 pub(crate) use theme::*;

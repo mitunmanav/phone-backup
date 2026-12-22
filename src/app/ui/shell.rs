@@ -37,7 +37,7 @@ impl App {
             self.tools_page(ui, t);
             return None;
         }
-        if matches!(self.tab, Tab::Privacy | Tab::License) {
+        if settings_page(self.tab) {
             self.doc_page(ui, t);
             return None;
         }
@@ -135,10 +135,10 @@ impl App {
                     | Tab::Photos
                     | Tab::Search
                     | Tab::Sell
-                    | Tab::Privacy
-                    | Tab::License
                     | Tab::Help
-            ) {
+            )
+            || settings_page(self.tab)
+        {
             0.0
         } else {
             self.bar_h
@@ -297,7 +297,7 @@ impl App {
                 Rect::from_min_size(area.min + vec2(i as f32 * w, 0.0), vec2(w, area.height()))
             };
             let on = self.tab == *tab
-                || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
+                || (*tab == Tab::Settings && settings_page(self.tab))
                 || (*tab == Tab::Tools
                     && matches!(
                         self.tab,
@@ -627,7 +627,12 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
 
 /// Help, Settings and the pages opened from Settings: they hold no result of their own.
 pub(crate) fn side_page(tab: Tab) -> bool {
-    matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
+    matches!(tab, Tab::Help | Tab::Settings) || settings_page(tab)
+}
+
+/// The pages to read that open from Settings and lead back to it.
+pub(crate) fn settings_page(tab: Tab) -> bool {
+    matches!(tab, Tab::Privacy | Tab::License | Tab::Never)
 }
 
 /// Whether page `to` may open from page `from` while a job runs on `job_page`: only Help,

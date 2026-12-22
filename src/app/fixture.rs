@@ -289,6 +289,7 @@ impl App {
         for word in spec.split_whitespace() {
             match word {
                 "privacy" => self.tab = Tab::Privacy,
+                "never" => self.tab = Tab::Never,
                 "license" => self.tab = Tab::License,
                 "help" => self.tab = Tab::Help,
                 _ if word.starts_with("intro") => {
