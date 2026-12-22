@@ -1420,14 +1420,15 @@ mod tests {
                 work: false,
             });
             let said = std::sync::Mutex::new(Vec::new());
-            // A picture of the screen and its view before each move, which the phone tests
-            // keep when this test fails.
+            // What the screen shows before each move, which the phone tests print when this
+            // test fails.
+            let _ = phone.shell("rm -rf /sdcard/pb-shots");
             let shots = std::sync::atomic::AtomicUsize::new(0);
             let shoot = |tag: &str| {
                 let n = shots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let tag: String = tag.chars().filter(char::is_ascii_alphanumeric).collect();
                 let _ = phone.shell(&format!(
-                    "mkdir -p /sdcard/pb-shots; screencap -p /sdcard/pb-shots/{n:02}-{tag}.png; uiautomator dump /sdcard/pb-shots/{n:02}-{tag}.xml >/dev/null 2>&1"
+                    "mkdir -p /sdcard/pb-shots; uiautomator dump /sdcard/pb-shots/{n:02}-{tag}.xml >/dev/null 2>&1"
                 ));
             };
             let say = |s: &str| {
@@ -1440,21 +1441,6 @@ mod tests {
                 let profile = read_profile(&phone, &before.home_app);
                 let geo = measure(&nodes, &before, 0, grid, screen, profile);
                 eprintln!("measured: {geo:?}");
-                // The screen while an icon is held up mid-drag, when the pages shrink.
-                if let Some(first) = nodes.iter().find(|n| n.desc == apps[0].name()) {
-                    let (x, y) = first.centre();
-                    let _ = phone.shell(&format!(
-                        "input motionevent DOWN {x} {y}; sleep 0.9; input motionevent MOVE {} {}; sleep 0.3; input motionevent MOVE {} {}; sleep 1",
-                        x + 6,
-                        y + 6,
-                        screen.0 / 2,
-                        screen.1 / 2
-                    ));
-                    shoot("held");
-                    let _ = phone.shell(&format!(
-                        "input motionevent MOVE {x} {y}; sleep 0.5; input motionevent UP {x} {y}; sleep 0.8"
-                    ));
-                }
             }
 
             let done = arrange(&phone, &want, &say, &|| false)
@@ -1486,6 +1472,7 @@ mod tests {
             };
             let first = back.items.iter().find(|n| same(&apps[0], n)).unwrap();
             assert_eq!(first.place, apps[0].place, "{back:?}");
+            let _ = phone.shell("rm -rf /sdcard/pb-shots");
         }
     }
 

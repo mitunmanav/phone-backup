@@ -27,7 +27,14 @@ and the guide lists them; with one folder, or on older Android, each icon's fold
 - `screen.rs`, `arrange.rs`: "Arrange it for me (beta)": moves icons by touch, makes and names
   folders, moves what is in the way to the end, never removes or uninstalls anything, leaves
   widgets to the user, stops when anything but the home screen shows; keeps the layout it
-  found, to put back.
+  found, to put back. A held icon shrinks Launcher3's pages under its Remove bar, so each drop
+  goes where the shrunk page shows the cell, from the home screen's own sizes (`profile.rs`);
+  a page turns once the finger rests over the next page's edge; a move that misses is tried
+  again, three times at most.
+- Pixel Launcher shares no data store and prints each item's place only as a name and a
+  number, so the read asks its screen for its own list of pages (`dumpsys activity <app>
+  --all`). On the Android 14 emulator the read and the arranging test pass: an icon moved to a
+  new page, two dock icons put in a new folder there and the folder named, then all put back.
 - `own_backup.rs`: the third-party apps' own backup files, noted and named after a restore.
 - The Tools page's Home screen tool (`src/app/ui/home_tool.rs`).
 
