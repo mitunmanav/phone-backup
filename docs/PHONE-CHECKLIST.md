@@ -837,3 +837,7 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      for: font size, dark mode and the ringtone are as on the first phone, the app has the
      camera without asking, and the result lists the default browser to pick and the Wi-Fi
      networks to join. Do it once on a Samsung phone.
+191. [manual] On Linux, do steps 187 to 190, once with the backup on an exFAT USB stick. Look
+     for: the same results as on Windows, a pattern typed with \ such as Movies\Old\** works
+     like one with /, and the app list in Choose what to back up reads while the phone is on
+     Wi-Fi.
