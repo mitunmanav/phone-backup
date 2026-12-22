@@ -50,8 +50,8 @@ zip = { version = "9.5.1", default-features = false, features = ["aes-crypto", "
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "serialize"] }
 # Unpacks a WhatsApp backup once it is decrypted; already in the build through zip.
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
-# Cloud copies (src/cloud): the one web client, over TLS checked against Windows' own
-# certificate store, with aws-lc for the cryptography (it offers post-quantum key exchange, so
+# Cloud copies (src/cloud): the one web client, over TLS checked against the system's own
+# certificate store (Windows', or the Linux distribution's), with aws-lc for the cryptography (it offers post-quantum key exchange, so
 # traffic recorded today stays unreadable later). No async runtime: it runs on the job's thread.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

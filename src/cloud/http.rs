@@ -164,7 +164,8 @@ impl Default for Web {
 }
 
 impl Web {
-    /// A client that checks certificates against Windows' own store.
+    /// A client that checks certificates against the system's own store: Windows', or on Linux
+    /// the certificates the distribution keeps.
     pub(crate) fn new() -> Web {
         let tls = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
