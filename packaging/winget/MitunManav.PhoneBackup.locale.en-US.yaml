@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: MitunManav.PhoneBackup
+PackageVersion: {{version}}
+PackageLocale: en-US
+Publisher: Mitun Manav
+PublisherUrl: https://github.com/mitunmanav
+PublisherSupportUrl: https://phonebackup.oddlybuilt.in/support
+PackageName: Phone Backup
+PackageUrl: https://phonebackup.oddlybuilt.in
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/mitunmanav/phone-backup/blob/main/LICENSE
+PrivacyUrl: https://phonebackup.oddlybuilt.in/privacy
+ShortDescription: Backs up an Android phone to your PC over USB, and puts it back on any Android phone.
+Description: |-
+  Photos, files, apps, contacts, messages, calls and the calendar of an Android phone, copied to
+  a folder you choose as ordinary files. Free and open source, with no account, ads or tracking.
+Moniker: phone-backup
+Tags:
+  - adb
+  - android
+  - backup
+  - contacts
+  - photos
+  - restore
+  - sms
+ReleaseNotesUrl: https://github.com/mitunmanav/phone-backup/releases/tag/v{{version}}
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

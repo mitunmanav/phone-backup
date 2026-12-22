@@ -77,6 +77,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Starting, reading through and removing the helper | `src/phone/helper.rs`, its line protocol in `src/phone/conn.rs`; the backup's data step in `src/backup/adb.rs` calls it |
 | A crate fixed here before its own release has the fix | `vendor/`; see its `README.md` |
 | The Microsoft Store package (`.msix`) | `packaging/msix/`; see its `README.md` |
+| The Windows installer (`.msi`) and the winget manifests | `packaging/msi/`, `packaging/winget/`; see their `README.md` |
 | The website | `docs/` (plain HTML, CSS and JS, no build step; `docs/.vercelignore` decides which files go live). `npm ci --prefix .github/site` then `node .github/site/check.mjs` checks what goes live, links and plain English, `node .github/site/serve.mjs` serves it the way Vercel does; the Site check workflow also runs Lighthouse on every page |
 
 Everything outside `src/app/` is the `phone_backup` library: it needs no window, and each folder's `mod.rs` lists what that part offers the rest. `src/app/` is the window program built on it.

@@ -183,6 +183,43 @@ jobs:
             dist/wack-report.xml
           retention-days: 14
 
+  # The Windows installer for one user: builds it, installs it, starts the app from the Start menu
+  # and removes it again. The winget manifests are filled in from it, to see that they can be.
+  installer:
+    name: Installer
+    needs: checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: PhoneBackup-test-build-${{ github.sha }}
+          path: test-build
+
+      # Always as version 9.9.9: a pre-release in Cargo.toml has no installer.
+      - name: Build the installer
+        shell: powershell
+        run: packaging\msi\build.ps1 -Exe test-build\PhoneBackup-test-windows-x64.exe -Version 9.9.9
+
+      - name: Install, start and remove the app
+        shell: powershell
+        run: packaging\msi\test-install.ps1
+
+      - name: Fill in the winget manifests
+        shell: powershell
+        run: |
+          packaging\winget\fill.ps1 -Version 9.9.9
+          Get-ChildItem dist\winget -Recurse -File | ForEach-Object { Get-Content $_.FullName }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PhoneBackup-installer-${{ github.sha }}
+          path: dist/PhoneBackup-9.9.9-windows-x64.msi
+          retention-days: 14
+
   # The delete-safety race tests (a file changed after the check stays, links are never followed)
   # are #[cfg(unix)], so only this job runs them. The Linux version is still being built, so its
   # window program is checked here with the same rules as on Windows. build.rs builds without the

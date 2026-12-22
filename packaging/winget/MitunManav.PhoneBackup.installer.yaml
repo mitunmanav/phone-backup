@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: MitunManav.PhoneBackup
+PackageVersion: {{version}}
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallerType: wix
+Scope: user
+UpgradeBehavior: install
+AppsAndFeaturesEntries:
+  - UpgradeCode: '{{{upgrade}}}'
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/mitunmanav/phone-backup/releases/download/v{{version}}/PhoneBackup-{{version}}-windows-x64.msi
+    InstallerSha256: {{sha256}}
+ManifestType: installer
+ManifestVersion: 1.9.0

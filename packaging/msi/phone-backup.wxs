@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Windows installer: for one user, so it asks for no administrator. It puts the exe in the
+     user's own Programs folder, a shortcut in the Start menu and an entry in Installed apps.
+     Built by build.ps1 with the WiX Toolset 3, which passes Version, Exe and Icon. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- UpgradeCode ties every version together: never change it, or a new version would install
+       beside the old one instead of over it. -->
+  <Product Id="*" Name="Phone Backup" Language="1033" Codepage="1252" Version="$(var.Version)"
+           Manufacturer="Mitun Manav" UpgradeCode="05BECAA5-42D2-4F69-8005-111C65478570">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             Description="Phone Backup $(var.Version)" Manufacturer="Mitun Manav" />
+    <!-- The old version goes only once the new one can be put in, and comes back if that fails. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Phone Backup is already installed." />
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://phonebackup.oddlybuilt.in" />
+    <Property Id="ARPHELPLINK" Value="https://phonebackup.oddlybuilt.in/support" />
+    <Property Id="ARPCOMMENTS" Value="Removing the app leaves your backups and settings where they are." />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Phone Backup">
+            <Component Id="App" Guid="9DFCB200-907A-4D2C-9BC6-E02ABAA442B8" Win64="yes">
+              <File Id="AppExe" Name="phone-backup.exe" Source="$(var.Exe)" />
+              <!-- Windows Installer finds what is installed for one user by its registry value, not by
+                   its file. -->
+              <RegistryValue Root="HKCU" Key="Software\Phone Backup" Name="installed" Type="integer"
+                             Value="1" KeyPath="yes" />
+              <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
+              <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="4DEFED59-5A09-481E-973E-15E6A1A528CA" Win64="yes">
+          <Shortcut Id="StartMenuShortcut" Name="Phone Backup" Target="[INSTALLDIR]phone-backup.exe"
+                    WorkingDirectory="INSTALLDIR" Icon="AppIcon.ico"
+                    Description="Back up an Android phone to this PC" />
+          <RegistryValue Root="HKCU" Key="Software\Phone Backup" Name="shortcut" Type="integer"
+                         Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="Phone Backup" Level="1">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+
+    <!-- The installer shows only a progress bar, so the app opening is how you see that it is
+         done. A silent install, as winget does, opens nothing. -->
+    <CustomAction Id="OpenApp" FileKey="AppExe" ExeCommand="" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="OpenApp" After="InstallFinalize">NOT Installed AND UILevel &gt;= 3</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
