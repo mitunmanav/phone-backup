@@ -57,16 +57,25 @@ impl App {
         self.busy.load(Ordering::Relaxed) || self.tool_busy.is_some()
     }
 
+    /// Backs up into the backup folder and with the choices on the Backup page, as Back up now
+    /// does.
     pub(crate) fn start(&mut self) {
+        let folder = self.auto_folder();
+        self.start_with(self.dest.clone(), self.pick.clone());
+        // A phone that backs itself up does so next time with the choices of this backup.
+        if self.running()
+            && let Some(folder) = folder.filter(|f| self.auto.contains_key(f))
+        {
+            self.auto_picks.insert(folder, self.pick.clone());
+        }
+    }
+
+    /// Backs up the connected phones into `dest` with the choices `pick`.
+    fn start_with(&mut self, dest: PathBuf, pick: Pick) {
         let phones = self.phones.clone().unwrap_or_default();
-        let (dest, pick) = (self.dest.clone(), self.pick.clone());
         let (_, keep, months) = KEEP[self.keep];
         if !self.begin(Job::Backup) {
             return;
-        }
-        // A phone that backs itself up does so next time with the choices of this backup.
-        if let Some(folder) = self.auto_folder().filter(|f| self.auto.contains_key(f)) {
-            self.auto_picks.insert(folder, pick.clone());
         }
         self.forget_transfer_check();
         self.result = None;
@@ -168,16 +177,31 @@ impl App {
             return;
         }
         let (serial, model, battery) = (serial.clone(), model.clone(), *battery);
-        let (dest, pick, asked, named) = (
-            self.dest.clone(),
-            self.pick.clone(),
-            serial.clone(),
-            model.clone(),
-        );
+        // The folder is looked for on the page's backup drive first, then on each drive a chosen
+        // folder is on: the backup drive may have changed since the phone was chosen.
+        let mut dests = vec![self.dest.clone()];
+        for folder in self.auto.keys() {
+            if let Some(dest) = folder.parent()
+                && !dests.iter().any(|d| d == dest)
+            {
+                dests.push(dest.to_path_buf());
+            }
+        }
+        // A folder chosen before its choices were kept backs up with the page's choices.
+        let picks: BTreeMap<PathBuf, Pick> = self
+            .auto
+            .keys()
+            .map(|folder| {
+                let pick = self.auto_picks.get(folder).unwrap_or(&self.pick);
+                (folder.clone(), pick.clone())
+            })
+            .collect();
+        let (asked, named) = (serial.clone(), model.clone());
         self.later(
             move || {
                 let phone = phone::AdbDevice::new(asked.as_str());
-                auto::look(&phone, &named, &dest, &pick, || {
+                let pick_for = |root: &Path| picks.get(root).cloned();
+                auto::look(&phone, &named, &dests, pick_for, || {
                     backup::read_sizes(&phone).map(|(list, _)| list)
                 })
             },
@@ -212,7 +236,7 @@ impl App {
         match auto::check(self.running(), last, now, battery, &look.room) {
             Ok(()) => {
                 self.go(Tab::Backup);
-                self.start();
+                self.start_with(look.dest().to_path_buf(), look.pick.clone());
                 if self.running() {
                     self.auto.insert(look.root.clone(), now);
                     self.auto_said = Some(format!(
@@ -1022,6 +1046,7 @@ mod tests {
     fn look(root: &Path) -> auto::Look {
         auto::Look {
             root: root.to_path_buf(),
+            pick: Pick::default(),
             room: estimate::Room::Unknown,
         }
     }
