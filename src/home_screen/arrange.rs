@@ -618,9 +618,10 @@ pub fn arrange(
                 });
             }
         };
-        if !landed(&step, &after, &want) {
-            // The move did not take, as on a cell the home screen keeps for itself: left to the
-            // user, not tried again.
+        if !landed(&step, &after, &want) && tries.get(&name).is_some_and(|t| *t >= MOST_TRIES) {
+            // The move did not take three times, as on a cell the home screen keeps for itself:
+            // left to the user. A first miss is tried again from where the icon now is, as a
+            // drag out of the dock can miss the page turn.
             skip.insert(name);
         }
         now = after;
