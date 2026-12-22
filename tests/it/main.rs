@@ -21,6 +21,7 @@ mod drill;
 mod estimate;
 mod export;
 mod home_screen;
+mod iphone;
 mod layout;
 mod library;
 mod manage;

@@ -26,9 +26,11 @@ mod rows;
 mod save;
 mod time;
 
+pub(crate) use import::{Copied, finish, kept, ready_folder};
 pub use import::{IPHONE_ID, import_backup, iphone_folder_name};
 pub use info::{BackupInfo, apple_folders, find_backups, read_info};
 pub use manifest::{OpenError, Opened};
+pub(crate) use save::keep_stream;
 pub use save::{Saved, save_into};
 
 /// The folder at the top of an iPhone's backup that holds Apple's own backup, kept exactly as

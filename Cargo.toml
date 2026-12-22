@@ -65,6 +65,13 @@ plist = { version = "1.8", default-features = false }
 aes = "0.9"
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 sha1 = "0.11"
+# The live iPhone (src/iphone): its services through Apple's own service on this computer, with
+# the idevice crate (MIT), pinned to one version since its API still changes between versions.
+# Only the parts used: Apple's service, the iPhone's backup and its photo folder; TLS through
+# rustls with aws-lc, as the cloud copies already use. Its calls are async: they run on a small
+# runtime on the job's own thread (tokio, already in the build through idevice).
+idevice = { version = "=0.1.68", default-features = false, features = ["aws-lc", "usbmuxd", "mobilebackup2", "afc"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_Credentials", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

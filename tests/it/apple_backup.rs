@@ -1,62 +1,11 @@
 //! Apple backups made into backup folders: an Apple Devices or iTunes backup on this computer
 //! becomes a backup the Read page, exports and checks open like any other.
 
-use crate::common::folder;
+use crate::common::{apple_backup_files, database, folder};
 use phone_backup::apple_backup::{IPHONE_ID, find_backups, import_backup};
 use phone_backup::backup::verify;
-use plist::{Dictionary, Value};
-use rusqlite::Connection;
-use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-/// A plain Apple backup of an iPhone named `name`, in Apple's layout, holding `files`
-/// (domain, path, bytes).
-fn apple_backup(parent: &Path, name: &str, files: &[(&str, &str, Vec<u8>)]) -> PathBuf {
-    let dir = parent.join("00008110-001A2B3C4D5E");
-    fs::create_dir_all(&dir).unwrap();
-    let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB);",
-    )
-    .unwrap();
-    for (domain, path, bytes) in files {
-        let id: String = Sha1::digest(format!("{domain}-{path}").as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        db.execute(
-            "INSERT INTO Files VALUES (?1, ?2, ?3, 1, NULL)",
-            rusqlite::params![id, domain, path],
-        )
-        .unwrap();
-        fs::create_dir_all(dir.join(&id[..2])).unwrap();
-        fs::write(dir.join(&id[..2]).join(&id), bytes).unwrap();
-    }
-    fs::write(
-        dir.join("Manifest.db"),
-        db.serialize("main").unwrap().to_vec(),
-    )
-    .unwrap();
-    let mut info = Dictionary::new();
-    info.insert("Device Name".into(), name.into());
-    info.insert("Unique Identifier".into(), "00008110-001A2B3C4D5E".into());
-    Value::Dictionary(info)
-        .to_file_xml(dir.join("Info.plist"))
-        .unwrap();
-    let mut manifest = Dictionary::new();
-    manifest.insert("IsEncrypted".into(), false.into());
-    Value::Dictionary(manifest)
-        .to_file_xml(dir.join("Manifest.plist"))
-        .unwrap();
-    dir
-}
-
-fn database(sql: &str) -> Vec<u8> {
-    let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(sql).unwrap();
-    db.serialize("main").unwrap().to_vec()
-}
 
 fn an_iphone(parent: &Path) -> PathBuf {
     let book = database(
@@ -71,17 +20,19 @@ fn an_iphone(parent: &Path) -> PathBuf {
          INSERT INTO handle VALUES (1, '+919876543210');
          INSERT INTO message VALUES (1, 'See you at 6', 1, 788918400000000000, 0);",
     );
-    apple_backup(
+    let file =
+        |domain: &str, path: &str, bytes: Vec<u8>| (domain.to_string(), path.to_string(), bytes);
+    apple_backup_files(
         parent,
-        "Asha's iPhone",
+        "00008110-001A2B3C4D5E",
         &[
-            (
+            file(
                 "HomeDomain",
                 "Library/AddressBook/AddressBook.sqlitedb",
                 book,
             ),
-            ("HomeDomain", "Library/SMS/sms.db", sms),
-            (
+            file("HomeDomain", "Library/SMS/sms.db", sms),
+            file(
                 "CameraRollDomain",
                 "Media/DCIM/100APPLE/IMG_0001.HEIC",
                 b"a photo".to_vec(),

@@ -6,12 +6,14 @@
 mod fake_cloud;
 mod fake_helper;
 mod fake_home;
+mod fake_iphone;
 mod fake_mtp;
 mod fake_phone;
 
 pub use fake_cloud::FakeCloud;
 pub use fake_helper::{Asked, Personal, serve};
 pub use fake_home::FakeHome;
+pub use fake_iphone::{FakeIphone, apple_backup_files, database};
 pub use fake_mtp::FakeMtp;
 pub use fake_phone::{FakePhone, ID_FILE, TIME};
 
