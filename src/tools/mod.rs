@@ -16,7 +16,7 @@ pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, 
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use heic::fuzz_heic;
-pub use heic::heic_to_jpg;
+pub use heic::{heic_picture, heic_to_jpg};
 
 use crate::job::JobError;
 use crate::library;

@@ -459,7 +459,14 @@ fn decoder(
     zune_heic::HeifDecoder::new_with_options(ZCursor::new(data), options)
 }
 
-fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
+/// A HEIC photo's pixels, upright, with its Exif and its colour profile as the file holds them.
+struct Decoded {
+    picture: image::DynamicImage,
+    exif: Option<Vec<u8>>,
+    icc: Option<Vec<u8>>,
+}
+
+fn decoded(data: &[u8]) -> Result<Decoded, String> {
     let mut d = decoder(data);
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
@@ -480,13 +487,27 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
         4 => image::RgbaImage::from_raw(w, h, pixels).map(Into::into),
         _ => None,
     };
-    let rgb = img.ok_or("unexpected pixel layout")?.into_rgb8();
     // The decoder has already turned the picture upright.
+    Ok(Decoded {
+        picture: img.ok_or("unexpected pixel layout")?,
+        exif: d.exif_data().cloned(),
+        icc: d.icc_data().cloned(),
+    })
+}
+
+fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    let photo = decoded(data)?;
     encode_jpg(
-        &rgb,
-        d.exif_data().map(|e| upright(e.clone())),
-        d.icc_data().cloned(),
+        &photo.picture.into_rgb8(),
+        photo.exif.map(upright),
+        photo.icc,
     )
+}
+
+/// The picture of a HEIC photo's bytes, upright, to show on screen; None for one that cannot be
+/// read, or whose pixels would fill the memory.
+pub fn heic_picture(data: &[u8]) -> Option<image::DynamicImage> {
+    unpanicked(|| decoded(data)).ok()?.ok().map(|d| d.picture)
 }
 
 /// A picture's size from its header, before any pixels are made: one whose pixels would take

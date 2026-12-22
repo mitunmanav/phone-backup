@@ -31,11 +31,7 @@ pub(super) fn video_picture(path: &Path) -> Option<egui::ColorImage> {
         return None;
     }
     let img = windows_preview(path, 256)?.resize_to_fill(128, 128, FilterType::Triangle);
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
+    Some(on_screen(&img))
 }
 
 /// The preview picture Windows itself makes of `path`, at least `px` on its short side where it
@@ -195,12 +191,15 @@ fn picture(
 ) -> Option<egui::ColorImage> {
     // Only pictures are opened: a video would be read whole for nothing. A picture is read
     // whole, opened when sealed, so one past 64 MiB has no preview.
-    let picture = store::plain_path(path).extension().is_some_and(|e| {
-        ["jpg", "jpeg", "png", "webp", "gif"]
-            .iter()
-            .any(|p| e.eq_ignore_ascii_case(p))
-    });
-    if !picture || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20) {
+    let plain = store::plain_path(path);
+    let is = |types: &[&str]| {
+        let e = plain.extension();
+        e.is_some_and(|e| types.iter().any(|p| e.eq_ignore_ascii_case(p)))
+    };
+    let heic = is(&["heic", "heif"]);
+    if !(heic || is(&["jpg", "jpeg", "png", "webp", "gif"]))
+        || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20)
+    {
         return None;
     }
     let bytes = store::read_file(path).ok()?;
@@ -269,10 +268,7 @@ fn small_pictured<R: std::io::BufRead + std::io::Seek>(
     let mut img = shape(before);
     img.apply_orientation(turn);
     let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
+    egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
 }
 
 /// Most pixels an embedded preview may have before it is left alone.
@@ -302,6 +298,9 @@ fn embedded_picture(jpeg: &[u8], main: (u32, u32), min_side: u32) -> Option<imag
 /// True when two picture sizes have the same width-to-height ratio within a small tolerance.
 /// A 16:9 photo with a 4:3 preview padded with black bars does not match.
 fn same_shape((aw, ah): (u32, u32), (bw, bh): (u32, u32)) -> bool {
+    if heic {
+        return Some(on_screen(&shape(tools::heic_picture(&bytes)?)));
+    }
     if aw == 0 || ah == 0 || bw == 0 || bh == 0 {
         return false;
     }
@@ -366,6 +365,11 @@ fn ifd_header(exif: &[u8], offset: usize, little: bool) -> Option<(usize, usize,
 }
 
 fn read_u16(bytes: &[u8], at: usize, little: bool) -> Option<u16> {
+    Some(on_screen(&img))
+}
+
+/// A picture as the window draws it.
+fn on_screen(img: &image::DynamicImage) -> egui::ColorImage {
     let raw: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
     Some(if little {
         u16::from_le_bytes(raw)
