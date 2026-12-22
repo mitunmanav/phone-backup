@@ -432,10 +432,6 @@ impl App {
     }
 }
 
-/// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
-/// home folder that uninstalling does not touch: the window's settings (eframe names their
-/// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
-/// changed on a phone (`disk::state_dir`).
 /// The helper app's checksum, for anyone who wants to be sure that what goes on their phone is
 /// the file each release publishes.
 fn helper_sum(ui: &mut egui::Ui, t: &Tokens) {
@@ -532,6 +528,10 @@ const NEVER: (&str, &str, &str, &[(&str, &str, &str)]) = (
     ],
 );
 
+/// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
+/// home folder that uninstalling does not touch: the window's settings (eframe names their
+/// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
+/// changed on a phone (`disk::state_dir`).
 const REMOVING_YOUR_DATA: &str = msg!(phone_backup::by_system!(
     "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
     "Deleting the app does not delete your backups: delete the backup folder to remove them. It also leaves three hidden folders in your home folder: its settings in ~/.local/share/in.oddlybuilt.phonebackup, adb and scrcpy in ~/.local/share/Phone Backup, and its notes on phones in ~/.local/state/Phone Backup. Delete them to remove those too."
