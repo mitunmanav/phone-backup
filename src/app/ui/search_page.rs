@@ -1,8 +1,9 @@
 //! The Search page, opened from Tools: one box that looks in every backup and in the earlier
 //! versions each one keeps.
 
+use super::bubbles::{row_tops, rows_in_view};
 use super::picker::{Media, media};
-use super::read_page::{pick_row, row_tops, rows_in_view};
+use super::read_page::pick_row;
 use super::viewer::{Viewer, ViewerAct, show_in_folder};
 use crate::*;
 use phone_backup::search::{Found, Hit, Kind, Words};

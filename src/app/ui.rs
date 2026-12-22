@@ -1,4 +1,5 @@
 mod backup_tab;
+mod bubbles;
 mod cloud;
 mod conversations;
 mod courier;

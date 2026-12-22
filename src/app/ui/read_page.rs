@@ -1,3 +1,4 @@
+use super::bubbles::{Bubbles, Talk, guess_height};
 use super::picker::{Media, media};
 use super::viewer::{Viewer, ViewerAct, show_in_folder};
 use crate::export::Book;
@@ -8,9 +9,6 @@ const PAGE: usize = 200;
 const ROW: f32 = 48.0;
 /// Past this many previews, those of messages no longer on screen are freed.
 const PREVIEWS_KEPT: usize = 200;
-/// Messages this far above and below the view are drawn and get previews too, so a short
-/// scroll finds them ready.
-const VIEW_MARGIN: f32 = 400.0;
 /// Before a conversation is first drawn, its newest this many messages are taken as on screen:
 /// it opens at the bottom.
 const FIRST_VIEW: usize = 30;
@@ -53,8 +51,7 @@ pub(crate) struct Reading {
     in_view: Option<Vec<usize>>,
     /// The height of each message of the open conversation once drawn, for the width it was
     /// drawn at: only the messages in view are drawn, so the others' places come from these.
-    heights: HashMap<usize, f32>,
-    heights_width: f32,
+    bubbles: Bubbles,
     /// The newest preview request; a worker making older ones stops, and what it made is dropped.
     preview_gen: Arc<AtomicU64>,
     preview_tx: mpsc::Sender<(u64, PathBuf, Option<egui::ColorImage>)>,
@@ -125,8 +122,7 @@ impl Reading {
             previews: HashMap::new(),
             previews_for: None,
             in_view: None,
-            heights: HashMap::new(),
-            heights_width: 0.0,
+            bubbles: Bubbles::default(),
             preview_gen: Arc::new(AtomicU64::new(0)),
             preview_tx,
             preview_rx,
@@ -231,7 +227,7 @@ impl Reading {
     fn open(&mut self, thread: usize) {
         self.open = Some(thread);
         self.limit = PAGE;
-        self.heights.clear();
+        self.bubbles.forget();
         self.refilter();
     }
 
@@ -269,91 +265,48 @@ impl Reading {
         if from > 0 && ui.button(tf!("Show earlier ({})", count(from))).clicked() {
             self.limit += PAGE;
         }
-        let rows = &self.open_shown[from..];
-        let gap = ui.spacing().item_spacing.y;
-        let (heights, in_view) = (&mut self.heights, &mut self.in_view);
         let mut clicked: Option<PathBuf> = None;
-        egui::ScrollArea::vertical()
-            .id_salt(("thread", index))
-            .auto_shrink(false)
-            .stick_to_bottom(true)
-            .show_viewport(ui, |ui, view| {
-                ui.set_width(ui.available_width());
-                let width = ui.available_width();
-                if (self.heights_width - width).abs() > 0.5 {
-                    heights.clear();
-                    self.heights_width = width;
+        let talk = Talk {
+            id: egui::Id::unique(("thread", index)),
+            rows: &self.open_shown[from..],
+            below: 0.0,
+            mine: &|i| th.messages[i].me,
+            guess: &|i, width| {
+                let said = &th.messages[i];
+                // A preview and a name for each attachment.
+                guess_height(&said.text, said.files.len(), 104.0, width)
+            },
+        };
+        let drawn = self.bubbles.show(ui, t, &talk, |ui, i| {
+            let said = &th.messages[i];
+            let from = if said.me { tr("Me") } else { tr("Them") };
+            ui.label(
+                RichText::new(format!("{from}, {}", said.when))
+                    .color(t.muted)
+                    .size(12.0),
+            );
+            if !said.text.is_empty() {
+                let text = egui::Label::new(&said.text);
+                ui.add(text.wrap().halign(Align::Min));
+            }
+            for (name, path) in &said.files {
+                let path = path.as_deref();
+                if attachment(ui, t, &self.previews, name, path) {
+                    clicked = path.map(Path::to_path_buf);
                 }
-                let bubble = (width * 0.8 - 24.0).max(120.0);
-                let tops = row_tops(rows.iter().map(|&i| {
-                    heights
-                        .get(&i)
-                        .copied()
-                        .unwrap_or_else(|| guess_height(&th.messages[i], bubble))
-                        + gap
-                }));
-                ui.set_height(tops.last().copied().unwrap_or(0.0));
-                let near = egui::Rangef::new(view.min.y - VIEW_MARGIN, view.max.y + VIEW_MARGIN);
-                let drawn = rows_in_view(&tops, near);
-                *in_view = Some(rows[drawn.clone()].to_vec());
-                let top = ui.max_rect().top();
-                for at in drawn {
-                    let i = rows[at];
-                    let said = &th.messages[i];
-                    let place = egui::Rect::from_min_size(
-                        egui::pos2(ui.max_rect().left(), top + tops[at]),
-                        vec2(width, f32::INFINITY),
-                    );
-                    let side = if said.me { Align::Max } else { Align::Min };
-                    let fill = if said.me { t.info } else { t.surface };
-                    let drew = ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(place)
-                            .layout(Layout::top_down(side))
-                            .id_salt(("message", i)),
-                        |ui| {
-                            egui::Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0, t.line))
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::symmetric(12, 6))
-                                .show(ui, |ui| {
-                                    // Stays on its side's layout: the bubble then hugs what is
-                                    // inside.
-                                    ui.set_max_width(bubble);
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    let from = if said.me { tr("Me") } else { tr("Them") };
-                                    ui.label(
-                                        RichText::new(format!("{from}, {}", said.when))
-                                            .color(t.muted)
-                                            .size(12.0),
-                                    );
-                                    if !said.text.is_empty() {
-                                        let text = egui::Label::new(&said.text);
-                                        ui.add(text.wrap().halign(Align::Min));
-                                    }
-                                    for (name, path) in &said.files {
-                                        let path = path.as_deref();
-                                        if attachment(ui, t, &self.previews, name, path) {
-                                            clicked = path.map(Path::to_path_buf);
-                                        }
-                                        if let Some((of, said)) = &self.said
-                                            && Some(of.as_path()) == path
-                                        {
-                                            let (said, color) = match said {
-                                                Ok(m) => (m, t.accent),
-                                                Err(e) => (e, t.error),
-                                            };
-                                            let said = txt(&translate(said), 13.0, 400.0, color);
-                                            ui.add(egui::Label::new(said).wrap());
-                                        }
-                                    }
-                                });
-                        },
-                    );
-                    heights.insert(i, drew.response.rect.height());
+                if let Some((of, said)) = &self.said
+                    && Some(of.as_path()) == path
+                {
+                    let (said, color) = match said {
+                        Ok(m) => (m, t.accent),
+                        Err(e) => (e, t.error),
+                    };
+                    let said = txt(&translate(said), 13.0, 400.0, color);
+                    ui.add(egui::Label::new(said).wrap());
                 }
-            });
+            }
+        });
+        self.in_view = Some(drawn);
         if let Some(path) = clicked {
             self.click(ui.ctx(), index, path);
         }
@@ -503,8 +456,6 @@ impl Reading {
     }
 }
 
-/// The attachments of the messages on screen (`shown`) that have no preview yet, newest
-/// first: those are at the bottom, where the conversation opens.
 /// The preview worker: makes the pictures of the newest request, one at a time, until a newer
 /// request comes or the page closes, which ends it.
 fn make_previews(
@@ -533,37 +484,8 @@ fn make_previews(
     }
 }
 
-/// Where each row starts, from the rows' heights, and where the last ends.
-pub(super) fn row_tops(heights: impl Iterator<Item = f32>) -> Vec<f32> {
-    let mut tops = vec![0.0];
-    let mut y = 0.0;
-    for h in heights {
-        y += h;
-        tops.push(y);
-    }
-    tops
-}
-
-/// The rows that reach into `view`, given where each starts (`tops`, as `row_tops` makes it).
-pub(super) fn rows_in_view(tops: &[f32], view: egui::Rangef) -> std::ops::Range<usize> {
-    let rows = tops.len().saturating_sub(1);
-    let first = tops[1..].partition_point(|&end| end <= view.min);
-    let last = tops[..rows].partition_point(|&start| start < view.max);
-    first.min(last)..last
-}
-
-/// A message's height before it is first drawn: its lines of text at about 7 points a letter,
-/// and a preview and a name for each attachment.
-fn guess_height(said: &crate::export::Said, width: f32) -> f32 {
-    let per_line = ((width - 24.0) / 7.0).max(10.0) as usize;
-    let lines: usize = said
-        .text
-        .lines()
-        .map(|l| l.chars().count().div_ceil(per_line).max(1))
-        .sum();
-    12.0 + 16.0 + 18.0 * lines as f32 + 104.0 * said.files.len() as f32
-}
-
+/// The attachments of the messages on screen (`shown`) that have no preview yet, newest
+/// first: those are at the bottom, where the conversation opens.
 fn preview_paths<T>(
     messages: &[crate::export::Said],
     shown: &[usize],
@@ -935,20 +857,6 @@ mod tests {
         r.load_previews(&ctx, 0);
         let (_, paths) = asks.try_iter().last().unwrap();
         assert_eq!(paths, ["2.jpg", "1.jpg", "0.jpg"].map(PathBuf::from));
-    }
-
-    #[test]
-    fn only_the_rows_that_reach_into_the_view_are_drawn() {
-        let tops = row_tops([10.0; 5].into_iter());
-        assert_eq!(tops, [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]);
-        assert_eq!(rows_in_view(&tops, egui::Rangef::new(25.0, 45.0)), 2..5);
-        assert_eq!(rows_in_view(&tops, egui::Rangef::new(0.0, 10.0)), 0..1);
-        assert_eq!(rows_in_view(&tops, egui::Rangef::new(-400.0, 1000.0)), 0..5);
-        assert_eq!(rows_in_view(&tops, egui::Rangef::new(60.0, 90.0)), 5..5);
-        assert_eq!(
-            rows_in_view(&row_tops([].into_iter()), egui::Rangef::new(0.0, 9.0)),
-            0..0
-        );
     }
 
     #[test]

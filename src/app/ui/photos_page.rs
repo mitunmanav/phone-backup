@@ -1,7 +1,7 @@
 //! The Photos page, opened from Tools: a backup's photos and videos by month, and the photos of
 //! one day of the year in the years before.
 
-use super::read_page::{row_tops, rows_in_view};
+use super::bubbles::{row_tops, rows_in_view};
 use super::thumbs::{Previews, tile_picture, video_picture};
 use super::viewer::{Viewer, ViewerAct, show_in_folder};
 use crate::*;
