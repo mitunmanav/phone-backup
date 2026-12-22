@@ -118,14 +118,4 @@ jobs:
             adb connect 127.0.0.1:5555
             adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; grep /storage /proc/mounts; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
             adb -s emulator-5554 shell 'p=$(cmd role get-role-holders android.app.role.HOME 2>/dev/null | head -n 1); echo "home screen app: $p"; wm size; if [ -n "$p" ]; then dumpsys activity "$p" | grep -E -A3 "Info\(id=|inv\.num|numShownHotseat|cellWidthPx|cellHeightPx" | head -150; fi; uiautomator dump /sdcard/home.xml >/dev/null 2>&1 && head -c 4000 /sdcard/home.xml; echo; rm -f /sdcard/home.xml; true'
-            cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved || { adb -s emulator-5554 logcat -d -t 300 '*:W'; adb -s emulator-5554 pull /sdcard/pb-shots phone-shots || true; exit 1; }
-      # Pictures of the screen that the home screen test takes before each move, kept when a
-      # test fails so the run shows what the phone showed.
-      - name: Keep the home screen test's pictures
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: phone-shots-api-${{ matrix.api-level }}
-          path: phone-shots
-          if-no-files-found: ignore
-          retention-days: 7
+            cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved || { adb -s emulator-5554 logcat -d -t 300 '*:W'; adb -s emulator-5554 pull /sdcard/pb-shots phone-shots && for f in phone-shots/*.xml; do echo "== $f"; grep -o '<node [^>]*' "$f" | sed -E 's/.*text="([^"]*)" resource-id="([^"]*)".*content-desc="([^"]*)".*bounds="([^"]*)".*/\2 | \1 | \3 | \4/' | grep -v '^ |  |  | ' ; done; exit 1; }

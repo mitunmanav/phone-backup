@@ -1373,7 +1373,23 @@ mod tests {
             if let Ok(nodes) = show_page(&phone, &before, 0) {
                 let grid = before.grid_or_least();
                 let screen = screen_size(&phone).unwrap_or((1080, 2400));
-                eprintln!("measured: {:?}", measure(&nodes, &before, 0, grid, screen));
+                let geo = measure(&nodes, &before, 0, grid, screen);
+                eprintln!("measured: {geo:?}");
+                // The screen while an icon is held up mid-drag, when the pages shrink.
+                if let Some(first) = nodes.iter().find(|n| n.desc == apps[0].name()) {
+                    let (x, y) = first.centre();
+                    let _ = phone.shell(&format!(
+                        "input motionevent DOWN {x} {y}; sleep 0.9; input motionevent MOVE {} {}; sleep 0.3; input motionevent MOVE {} {}; sleep 1",
+                        x + 6,
+                        y + 6,
+                        screen.0 / 2,
+                        screen.1 / 2
+                    ));
+                    shoot("held");
+                    let _ = phone.shell(&format!(
+                        "input motionevent MOVE {x} {y}; sleep 0.5; input motionevent UP {x} {y}; sleep 0.8"
+                    ));
+                }
             }
 
             let done = arrange(&phone, &want, &say, &|| false)
