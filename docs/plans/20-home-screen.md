@@ -42,5 +42,5 @@ and the guide lists them; with one folder, or on older Android, each icon's fold
 
 Unit tests per file, a property test for fitting (nothing lost, no overlap) and one for the
 arranging's moves (every app lands, nothing is lost), scenario tests in
-`tests/it/home_screen.rs`, emulator tests in `cargo phone`, and steps 195 to 203 of
-`docs/PHONE-CHECKLIST.md` for real phones.
+`tests/it/home_screen.rs`, emulator tests in `cargo phone`, and steps 195 to 204 of
+`docs/PHONE-CHECKLIST.md` for real phones, step 204 on Linux.

@@ -891,3 +891,7 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      backup's result names the .novabackup file as saved, the restore's result names where it
      was put back and the buttons to press in Nova, and restoring it there brings the layout.
      Do it once with Lawnchair, and once on a Samsung phone with Home Up.
+204. [manual] On Linux, do steps 196 to 203. Look for: the same results as on Windows, the
+     page pictures drawn in the same font, Save pictures… opens the desktop's own folder
+     chooser and makes the Home screen folder there, and Arrange it for me stops at once when
+     the phone is unplugged mid-way, leaving the icons moved so far where they are.
