@@ -222,12 +222,23 @@ jobs:
           name: release-files
           path: ${{ runner.temp }}/windows
 
+      # The same cloud sign-in IDs as the Windows build, from the repository's secrets
+      # (docs/CLOUD-DEV.md); without them Settings > Cloud says it cannot sign in.
       - name: Build and package
         env:
           VERSION: ${{ needs.release.outputs.version }}
           # build.rs fails rather than build a program without its phone helper.
           PB_REQUIRE_HELPER: 1
+          PB_GOOGLE_CLIENT_ID: ${{ secrets.PB_GOOGLE_CLIENT_ID }}
+          PB_GOOGLE_CLIENT_SECRET: ${{ secrets.PB_GOOGLE_CLIENT_SECRET }}
+          PB_MICROSOFT_CLIENT_ID: ${{ secrets.PB_MICROSOFT_CLIENT_ID }}
+          PB_DROPBOX_APP_KEY: ${{ secrets.PB_DROPBOX_APP_KEY }}
         run: |
+          for name in PB_GOOGLE_CLIENT_ID PB_GOOGLE_CLIENT_SECRET PB_MICROSOFT_CLIENT_ID PB_DROPBOX_APP_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::warning::Secret $name is not set: this release cannot sign in to that cloud."
+            fi
+          done
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
           mkdir -p companion/build/outputs/apk/release
