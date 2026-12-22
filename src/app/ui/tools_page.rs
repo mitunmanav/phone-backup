@@ -967,7 +967,7 @@ impl App {
             && primary(ui, t, "Open chats", true)
         {
             let index = f.join(export::EXPORTS).join(app.slug()).join("index.html");
-            let _ = phone::explorer().arg(index).spawn();
+            let _ = phone::start_alone(phone::explorer().arg(index));
         }
         let ready = can && readable && !self.wa_key.trim().is_empty();
         let saved = matches!(self.tool_result("whatsapp"), Some(Ok(_)));
