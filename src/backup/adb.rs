@@ -681,7 +681,7 @@ pub fn adb_backup_run(
             (sums_before, sums_damaged),
             &disk,
             &rec,
-            (pick.personal, pick.keep_helper),
+            (pick.personal, pick.keep_helper, pick.blocked),
             report,
         )?;
         (sums_before, sums_damaged, unread) = (sums, false, n);
@@ -1639,7 +1639,7 @@ fn personal_first(
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
     disk: &Disk,
     rec: &Recorder,
-    picked: ([bool; 4], bool),
+    picked: ([bool; 4], bool, bool),
     report: &dyn Fn(Msg),
 ) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
@@ -1679,7 +1679,7 @@ fn save_personal(
     phone: &dyn Device,
     root: &Path,
     rec: &Recorder,
-    (kinds, keep_helper): ([bool; 4], bool),
+    (kinds, keep_helper, blocked): ([bool; 4], bool, bool),
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
@@ -1788,6 +1788,26 @@ fn save_personal(
             }
         }
         out.saved.push((label, kept));
+    }
+    let mut helper = helper;
+    // The parts of the phone's setup only the helper reaches, saved beside the personal data.
+    if out.stop.is_none()
+        && let Some(h) = helper.as_mut()
+    {
+        let save = |rel: &str, bytes: &[u8]| {
+            let rel =
+                BackupRel::new(rel).ok_or_else(|| std::io::Error::other("not a backup name"))?;
+            super::data::keep_bytes(rec, &root.at(&rel), bytes).map(|(path, _)| path)
+        };
+        status("Saving the wallpaper…");
+        let (written, note) = crate::setup::save_wallpaper(phone, h, &save);
+        out.written.extend(written);
+        out.notes.extend(note);
+        if blocked {
+            let (written, line) = crate::setup::save_blocked(h, "the phone", report, &save);
+            out.written.extend(written);
+            out.notes.push(line);
+        }
     }
     out.helper = helper;
     out
@@ -2093,7 +2113,7 @@ mod tests {
         phone.pulls_before_stop = 0;
         phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let out = save_personal(&phone, dir.path(), &rec, ([true; 4], false), &|_| {});
+        let out = save_personal(&phone, dir.path(), &rec, ([true; 4], false, false), &|_| {});
 
         assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);

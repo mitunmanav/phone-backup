@@ -25,7 +25,11 @@ pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<Pat
 
 /// [`keep_data`] for any bytes. Also says whether the file was written: false when the copy
 /// there already held these bytes.
-fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(PathBuf, bool)> {
+pub(super) fn keep_bytes(
+    rec: &Recorder,
+    path: &Path,
+    plain: &[u8],
+) -> std::io::Result<(PathBuf, bool)> {
     let key = rec.seal_for(path);
     let target = match key {
         Some(_) => crypt::sealed_path(path),

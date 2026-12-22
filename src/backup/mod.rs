@@ -141,6 +141,9 @@ pub struct Pick {
     /// Backup only: the apps (by package) whose installers to save, or None for every app the
     /// user installed.
     pub only_apps: Option<BTreeSet<String>>,
+    /// Blocked numbers are saved, and put back by a restore, with personal data. Off by
+    /// default: the phone asks to make the helper its messages app for a moment.
+    pub blocked: bool,
 }
 
 impl Default for Pick {
@@ -161,6 +164,7 @@ impl Default for Pick {
             keep_helper: false,
             skip: BTreeSet::new(),
             only_apps: None,
+            blocked: false,
         }
     }
 }

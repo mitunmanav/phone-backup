@@ -3,8 +3,12 @@
 //! each app's version, installer, install date and permissions. Read over adb during a backup
 //! and kept in `data/setup.json`; a restore puts back what Android lets it and lists the rest.
 
+mod helper_parts;
 mod put_back;
 mod read;
+
+pub use helper_parts::{BLOCKED_FILE, WALLPAPERS, check_lines, saved_blocked, saved_wallpapers};
+pub(crate) use helper_parts::{put_back_blocked, put_back_wallpaper, save_blocked, save_wallpaper};
 
 pub use put_back::put_back;
 pub use read::read_setup;

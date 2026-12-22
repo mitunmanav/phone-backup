@@ -1762,8 +1762,16 @@ pub(crate) fn restore_in(
             .map(&mut keep);
     }
     if pick.data && result.is_ok() {
-        result = restore_personal((device, phone), root, pick.personal, version, check, report)
-            .map(&mut keep);
+        result = restore_personal(
+            (device, phone),
+            root,
+            pick.personal,
+            pick.blocked,
+            version,
+            check,
+            report,
+        )
+        .map(&mut keep);
     }
     // Last, so the sounds' files and the apps are on the phone when they are set.
     if (pick.data || pick.apps) && result.is_ok() {

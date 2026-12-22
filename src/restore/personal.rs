@@ -14,6 +14,7 @@ use crate::restore::items::{
 };
 use crate::restore::preview::{self, Part, Row};
 use crate::restore::scratch::Scratch;
+use crate::setup;
 use crate::store::{first_locked, plain_path};
 use crate::words::{count, were};
 use serde_json::Value;
@@ -192,6 +193,7 @@ pub(crate) fn restore_personal(
     (device, phone): (&dyn Device, &str),
     folder: &Path,
     which: [bool; 4],
+    blocked: bool,
     version: Option<&AsOf>,
     check: bool,
     report: &dyn Fn(Msg),
@@ -199,6 +201,9 @@ pub(crate) fn restore_personal(
     if !which.contains(&true) {
         return Ok((String::new(), 0));
     }
+    // The wallpaper and, when chosen, the blocked numbers come back through the helper too.
+    let blocked = blocked && setup::saved_blocked(folder).is_some_and(|n| !n.is_empty());
+    let extras = blocked || !setup::saved_wallpapers(folder).is_empty();
     // Sealed copies need the backup's password before anything else.
     let saved: Vec<PathBuf> = KINDS
         .iter()
@@ -229,7 +234,7 @@ pub(crate) fn restore_personal(
             said.push(format!("{name}: none saved in this backup."));
         }
     }
-    if items.is_empty() {
+    if items.is_empty() && !extras {
         return Ok((said.join("\n"), failed_all));
     }
     let say = |s: &str| report(Msg::Status(s.into()));
@@ -314,6 +319,7 @@ pub(crate) fn restore_personal(
                 .any(|(k, _, _, new, _)| kinds.contains(k) && !new.is_empty())
         };
         said.extend(check_notes(&adds));
+        said.extend(setup::check_lines(folder, blocked));
         return Ok((said.join("\n"), 0));
     }
 
@@ -386,6 +392,28 @@ pub(crate) fn restore_personal(
         total,
         now: String::new(),
     });
+    if result.is_ok() && !stopped() {
+        report(Msg::Status("Putting the wallpaper back…".into()));
+        if let Some((line, failed)) = setup::put_back_wallpaper(device, &loan.helper, folder) {
+            said.push(line);
+            failed_all += usize::from(failed);
+        }
+        if blocked {
+            match loan.take_for(RoleFor::Blocked) {
+                Ok(()) => {
+                    report(Msg::Status("Adding the blocked numbers…".into()));
+                    if let Some((line, failed)) = setup::put_back_blocked(&loan.helper, folder) {
+                        said.push(line);
+                        failed_all += failed;
+                    }
+                }
+                Err(why) => {
+                    said.push(why.replace("were not saved", "were not added"));
+                    failed_all += 1;
+                }
+            }
+        }
+    }
     // Also after a Stop or a failed switch: the user may have said yes on the phone anyway.
     said.extend(loan.give_back());
     match result {
@@ -696,7 +724,7 @@ fn wait_if_paused(helper: &Helper) -> bool {
 
 /// The phone's messages app before the helper asked to take over.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Previous {
+pub(crate) enum Previous {
     /// The helper already was: an earlier restore was cut short (the app closed, the phone
     /// was unplugged) before the user switched back. It has no inbox of its own, so the user
     /// is still asked to switch back at the end, to "your messages app" as its name is lost.
@@ -722,10 +750,21 @@ struct SmsRoleLoan<'a> {
 impl SmsRoleLoan<'_> {
     /// Makes the helper the messages app, asking the user once per restore.
     fn take(&mut self) -> Result<(), String> {
+        self.take_for(RoleFor::Restore)
+    }
+
+    /// [`SmsRoleLoan::take`] for `job`, whose words a refusal uses.
+    fn take_for(&mut self, job: RoleFor) -> Result<(), String> {
         if self.previous.is_some() {
             return Ok(());
         }
-        take_sms_role(&self.helper, self.phone, self.report, &mut self.previous)
+        take_sms_role_for(
+            job,
+            &self.helper,
+            self.phone,
+            self.report,
+            &mut self.previous,
+        )
     }
 
     /// Gives the messages app back now, then removes the helper. The notes say so when the
@@ -752,13 +791,59 @@ impl Drop for SmsRoleLoan<'_> {
 
 /// Makes the helper the phone's messages app, which Android requires to add messages. Sets
 /// `previous` to the app that was, to switch back to, before asking the user.
-fn take_sms_role(
+/// What the helper takes the messages app for, which the words of a refusal name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleFor {
+    /// A restore adds messages.
+    Restore,
+    /// A backup reads the blocked numbers.
+    Blocked,
+}
+
+impl RoleFor {
+    fn lost(self) -> &'static str {
+        match self {
+            RoleFor::Restore => {
+                "The phone stopped answering. Messages were not restored; plug it back in and restore again."
+            }
+            RoleFor::Blocked => {
+                "The phone stopped answering, so blocked numbers were not saved this time."
+            }
+        }
+    }
+
+    fn denied(self, phone: &str) -> String {
+        match self {
+            RoleFor::Restore => format!(
+                "Messages were not restored: on {phone}, Phone Backup Helper was not chosen as the messages app. Restore again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
+            ),
+            RoleFor::Blocked => format!(
+                "Blocked numbers were not saved: on {phone}, Phone Backup Helper was not chosen as the messages app. Back up again and choose it when the phone asks, or untick Blocked numbers."
+            ),
+        }
+    }
+
+    fn timed_out(self) -> &'static str {
+        match self {
+            RoleFor::Restore => {
+                "Messages were not restored: the phone did not make Phone Backup Helper its messages app. Restore again and choose it when the phone asks."
+            }
+            RoleFor::Blocked => {
+                "Blocked numbers were not saved: the phone did not make Phone Backup Helper its messages app."
+            }
+        }
+    }
+}
+
+/// Makes the helper the phone's messages app for `job`, whose words a refusal uses.
+pub(crate) fn take_sms_role_for(
+    job: RoleFor,
     helper: &Helper,
     phone: &str,
     report: &dyn Fn(Msg),
     previous: &mut Option<Previous>,
 ) -> Result<(), String> {
-    let lost = "The phone stopped answering. Messages were not restored; plug it back in and restore again.";
+    let lost = job.lost();
     let role = helper.sms_role().ok_or(lost)?;
     if role.default {
         *previous = Some(Previous::Helper);
@@ -788,15 +873,13 @@ fn take_sms_role(
                 return Some(Ok(()));
             }
             // Android also answers no by itself once the user has said no twice.
-            (role.answer == format!("{ask}:denied")).then(|| Err(format!(
-                "Messages were not restored: on {phone}, Phone Backup Helper was not chosen as the messages app. Restore again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
-            )))
+            (role.answer == format!("{ask}:denied")).then(|| Err(job.denied(phone)))
         },
     );
     match waited {
         Waited::Done(taken) => taken,
         Waited::Cancelled => Err(STOPPED_DATA.into()),
-        Waited::TimedOut => Err("Messages were not restored: the phone did not make Phone Backup Helper its messages app. Restore again and choose it when the phone asks.".into()),
+        Waited::TimedOut => Err(job.timed_out().into()),
     }
 }
 
@@ -805,7 +888,7 @@ fn take_sms_role(
 /// choose another one again, even after a Stop. If they do not, the helper stays on the phone,
 /// since removing the messages app leaves some phones with none, and the returned note says so;
 /// `HOLDS_MESSAGES_ROLE` then stays set, so closing the window still says it.
-fn give_back_sms_role(
+pub(crate) fn give_back_sms_role(
     helper: &mut Helper,
     phone: &str,
     previous: &Previous,
@@ -1025,6 +1108,7 @@ mod tests {
             (&AdbDevice::new("no-phone"), "Phone"),
             dir.path(),
             [false, false, true, true],
+            false,
             None,
             true,
             &|_| {},
@@ -1087,17 +1171,18 @@ mod tests {
             let quiet = |_| {};
             let device = AdbDevice::new(serial);
             let phone = (&device as &dyn Device, "E2E phone");
-            let (said, _) = restore_personal(phone, dir.path(), which, None, true, &quiet).unwrap();
+            let (said, _) =
+                restore_personal(phone, dir.path(), which, false, None, true, &quiet).unwrap();
             assert_eq!(said.matches("will add all 1.").count(), 3, "{said}");
             let (said, failed) =
-                restore_personal(phone, dir.path(), which, None, false, &quiet).unwrap();
+                restore_personal(phone, dir.path(), which, false, None, false, &quiet).unwrap();
             assert_eq!(
                 (said.matches("added 1 of 1").count(), failed),
                 (3, 0),
                 "{said}"
             );
             let (said, _) =
-                restore_personal(phone, dir.path(), which, None, false, &quiet).unwrap();
+                restore_personal(phone, dir.path(), which, false, None, false, &quiet).unwrap();
             assert_eq!(said.matches("added 0 of 1").count(), 3, "{said}");
         }
 
@@ -1134,6 +1219,7 @@ mod tests {
                 phone,
                 dir.path(),
                 [false, false, false, true],
+                false,
                 None,
                 false,
                 &|_| {},
@@ -1194,9 +1280,9 @@ mod tests {
             let phone = (&device as &dyn Device, "E2E phone");
 
             let (first, _) =
-                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+                restore_personal(phone, dir.path(), CALENDAR, false, None, false, &|_| {}).unwrap();
             let (second, failed) =
-                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+                restore_personal(phone, dir.path(), CALENDAR, false, None, false, &|_| {}).unwrap();
 
             assert!(first.contains("added 1 of 1"), "{first}");
             assert_eq!(
@@ -1244,12 +1330,12 @@ mod tests {
                 .unwrap();
 
             let (off, _) =
-                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+                restore_personal(phone, dir.path(), CALENDAR, false, None, false, &|_| {}).unwrap();
             drop(on);
             let (first, _) =
-                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+                restore_personal(phone, dir.path(), CALENDAR, false, None, false, &|_| {}).unwrap();
             let (second, _) =
-                restore_personal(phone, dir.path(), CALENDAR, None, false, &|_| {}).unwrap();
+                restore_personal(phone, dir.path(), CALENDAR, false, None, false, &|_| {}).unwrap();
 
             assert!(
                 off.contains("Calendar:") && off.contains("left out"),
