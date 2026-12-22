@@ -3,10 +3,12 @@
 //! that allow it, by the app arranging the icons itself while the user watches.
 
 mod fit;
+mod guide;
 mod layout;
 mod read;
 
 pub use fit::{Fitted, LeftOut, fit, placed_by_touch};
+pub use guide::{Step, guide, progress};
 pub use layout::{FILE, Grid, Item, Kind, Layout, Place, home_app_name, saved};
 pub use read::{NO_HOME_APP, Read, read_home_screen};
 
