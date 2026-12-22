@@ -246,10 +246,19 @@ pub struct PhoneFile {
     pub mtime: i64,
 }
 
+/// What [`phone_files`] lists.
+#[derive(Clone, Debug, Default)]
+pub struct PhoneFiles {
+    pub roots: Vec<String>,
+    pub files: Vec<PhoneFile>,
+    /// Caches, files still being saved and the like, which a backup leaves out.
+    pub left_out: Vec<PhoneFile>,
+}
+
 /// Every file in the phone's shared storage and on its SD cards, and the folder each storage
-/// starts at ("/sdcard", "/storage/<card>"). A listing the phone did not finish is an error,
-/// never a shorter list. Only reads.
-pub fn phone_files(phone: &dyn Device) -> Result<(Vec<String>, Vec<PhoneFile>), String> {
+/// starts at ("/sdcard", "/storage/<card>"), with the files a backup leaves out, such as caches,
+/// apart. A listing the phone did not finish is an error, never a shorter list. Only reads.
+pub fn phone_files(phone: &dyn Device) -> Result<PhoneFiles, String> {
     let ask = |cmd: &str| -> Result<String, String> {
         if let Some(why) = phone.interrupted() {
             return Err(why.into());
@@ -261,20 +270,17 @@ pub fn phone_files(phone: &dyn Device) -> Result<(Vec<String>, Vec<PhoneFile>), 
     if !checked {
         return Err(NOT_LISTED.into());
     }
-    let mut roots = Vec::new();
-    let mut files = Vec::new();
+    let mut all = PhoneFiles::default();
+    let named = |(size, mtime, path)| PhoneFile { path, size, mtime };
     for (remote_root, _) in found {
         let list = parse_listing(&ask(&listing_command(&remote_root))?)
             .filter(|l| l.complete)
             .ok_or(NOT_LISTED)?;
-        files.extend(list.rows.into_iter().map(|(size, mtime, path)| PhoneFile {
-            path,
-            size,
-            mtime,
-        }));
-        roots.push(remote_root);
+        all.files.extend(list.rows.into_iter().map(named));
+        all.left_out.extend(list.junk.into_iter().map(named));
+        all.roots.push(remote_root);
     }
-    Ok((roots, files))
+    Ok(all)
 }
 
 const NOT_LISTED: &str =

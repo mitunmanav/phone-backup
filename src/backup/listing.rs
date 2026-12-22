@@ -23,6 +23,8 @@ pub(super) const END: &str = "__pb_end=";
 #[derive(Debug, PartialEq)]
 pub(super) struct Listing {
     pub(super) rows: Vec<(u64, i64, String)>,
+    /// The files a backup leaves out, such as caches and files still being saved.
+    pub(super) junk: Vec<(u64, i64, String)>,
     /// False when some folder could not be read for another reason than being an app's private
     /// folder: then a file missing from `rows` may still be on the phone.
     pub(super) complete: bool,
@@ -188,12 +190,12 @@ pub(super) fn parse_listing(out: &str) -> Option<Listing> {
     let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
     let (last, files) = lines.split_last()?;
     let code = last.strip_prefix(END)?.trim().parse::<i32>().ok()?;
-    let (mut rows, mut denied, mut failed) = (Vec::new(), false, false);
+    let (mut rows, mut junk) = (Vec::new(), Vec::new());
+    let (mut denied, mut failed) = (false, false);
     for line in files {
         if let Some((size, mtime, path)) = parse_stat(line) {
-            if !is_junk(path) {
-                rows.push((size, mtime, path.to_string()));
-            }
+            let to = if is_junk(path) { &mut junk } else { &mut rows };
+            to.push((size, mtime, path.to_string()));
         } else if app_folder_denied(line) {
             denied = true;
         } else if !line.is_empty() {
@@ -202,6 +204,7 @@ pub(super) fn parse_listing(out: &str) -> Option<Listing> {
     }
     Some(Listing {
         rows,
+        junk,
         complete: !failed && (code == 0 || (code == 1 && denied)),
         broken_names: broken_names.into_iter().filter(|n| !is_junk(n)).collect(),
     })
@@ -560,6 +563,7 @@ mod tests {
         let out = "5 1700000000 /sdcard/a.jpg\r\n7 1700000000 /sdcard/DCIM/.thumbnails/t.jpg\n__pb_end=0\n";
         let want = Listing {
             rows: vec![row(5, "/sdcard/a.jpg")],
+            junk: vec![row(7, "/sdcard/DCIM/.thumbnails/t.jpg")],
             complete: true,
             broken_names: Vec::new(),
         };

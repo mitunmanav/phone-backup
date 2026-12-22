@@ -29,17 +29,23 @@ pub struct Item {
 /// have to list the phone again.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
-    roots: Vec<String>,
-    files: BTreeMap<String, (u64, i64)>,
-    /// Folders known to be there with no file in them, such as one just made.
-    empty: BTreeSet<String>,
+    pub(super) roots: Vec<String>,
+    pub(super) files: BTreeMap<String, (u64, i64)>,
+    /// Folders known to be there though no file may be in them, such as one just made.
+    pub(super) empty: BTreeSet<String>,
+    /// Caches and files still being saved, with their sizes: never browsed, but in the way of
+    /// calling a folder empty.
+    pub(super) left_out: BTreeMap<String, u64>,
 }
 
 impl Tree {
     /// Lists the phone. Only reads.
     pub fn read(phone: &dyn Device) -> Result<Tree, String> {
-        let (roots, files) = phone_files(phone)?;
-        Ok(Tree::of(roots, files))
+        let listed = phone_files(phone)?;
+        let mut tree = Tree::of(listed.roots, listed.files);
+        tree.leave_out(listed.left_out);
+        super::space::add_folders(phone, &mut tree);
+        Ok(tree)
     }
 
     /// A tree of `files` under the storages `roots`.
@@ -51,7 +57,14 @@ impl Tree {
                 .map(|f| (f.path, (f.size, f.mtime)))
                 .collect(),
             empty: BTreeSet::new(),
+            left_out: BTreeMap::new(),
         }
+    }
+
+    /// Notes the files a backup leaves out, such as caches.
+    pub fn leave_out(&mut self, files: Vec<PhoneFile>) {
+        self.left_out
+            .extend(files.into_iter().map(|f| (f.path, f.size)));
     }
 
     /// Where each storage starts: "/sdcard" first, then each SD card.
@@ -147,10 +160,11 @@ impl Tree {
 
     /// Takes `path`, a file or a folder with all below it, out of the tree. The folder it was in
     /// stays, even when nothing is left in it.
-    fn forget(&mut self, path: &str) {
+    pub(super) fn forget(&mut self, path: &str) {
         let under = format!("{path}/");
         self.files
             .retain(|p, _| p != path && !p.starts_with(&under));
+        self.left_out.retain(|p, _| !p.starts_with(&under));
         self.empty.retain(|p| p != path && !p.starts_with(&under));
         if let Some((up, _)) = path.rsplit_once('/')
             && !self.roots.iter().any(|r| r == up)
@@ -243,6 +257,8 @@ pub fn check_name(name: &str) -> Result<&str, &'static str> {
 pub struct Copied {
     pub copied: usize,
     pub failed: Vec<String>,
+    /// Each phone file copied to this computer, and where its copy is.
+    pub places: Vec<(PhoneFile, PathBuf)>,
 }
 
 impl Copied {
@@ -327,13 +343,19 @@ pub fn copy_to_pc(
                     return Err("the phone did not send all of it".into());
                 }
                 let target = free_name(&dir, &disk::safe_name(name));
-                disk::rename_patiently(&part, &target).map_err(|e| {
-                    let _ = disk::delete(&part);
-                    e.to_string()
-                })
+                match disk::rename_patiently(&part, &target) {
+                    Ok(_) => Ok(target),
+                    Err(e) => {
+                        let _ = disk::delete(&part);
+                        Err(e.to_string())
+                    }
+                }
             });
         match landed {
-            Ok(()) => done.copied += 1,
+            Ok(at) => {
+                done.copied += 1;
+                done.places.push((file.clone(), at));
+            }
             Err(e) => done.failed.push(format!("{} ({e})", file.path)),
         }
     }
@@ -469,7 +491,10 @@ pub(super) fn sizes_on_phone(phone: &dyn Device, paths: &[&str]) -> BTreeMap<Str
 }
 
 /// The paths of `paths` still on the phone.
-fn still_there(phone: &dyn Device, paths: &[String]) -> Result<BTreeSet<String>, String> {
+pub(super) fn still_there(
+    phone: &dyn Device,
+    paths: &[String],
+) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
     for chunk in paths.chunks(40) {
         let list = chunk

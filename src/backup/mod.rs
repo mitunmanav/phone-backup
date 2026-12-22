@@ -28,8 +28,8 @@ pub mod skip;
 pub(crate) mod tag;
 
 pub use adb::{
-    Job, PHONE_ID, PhoneFile, adb_backup, adb_backup_run, app_installers, next_folder, phone_files,
-    pull_one, read_folders, read_sizes, too_long,
+    Job, PHONE_ID, PhoneFile, PhoneFiles, adb_backup, adb_backup_run, app_installers, next_folder,
+    phone_files, pull_one, read_folders, read_sizes, too_long,
 };
 pub(crate) use adb::{PIECES, app_folder_denied};
 pub use checksums::{

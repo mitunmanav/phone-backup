@@ -47,6 +47,8 @@ enum Cut {
 struct State {
     /// Free space the phone says it has, when a test set one; otherwise [`FREE`].
     free: Option<u64>,
+    /// What `dumpsys diskstats` prints: the phone's own count of its apps.
+    diskstats: String,
     /// Every file on the phone: path to (contents, modified time).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
@@ -1086,6 +1088,13 @@ impl FakePhone {
         self.state().free = Some(bytes);
     }
 
+    /// The phone counts its apps to `app`, their data to `data` and their caches to `cache` bytes.
+    pub fn apps_take(&self, app: u64, data: u64, cache: u64) {
+        self.state().diskstats = format!(
+            "Latency: 0ms [512B Data Write]\nApp Size: {app}\nApp Data Size: {data}\nApp Cache Size: {cache}\nPhotos Size: 7\n"
+        );
+    }
+
     /// From now on, nothing can be made or saved in `folder` or under it, as on an SD card the
     /// phone mounts read-only.
     pub fn read_only(&self, folder: &str) {
@@ -1700,6 +1709,19 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .collect();
         return tops.into_iter().collect::<String>() + "__pb_end=0\n";
     }
+    if line.starts_with("find ") && line.contains(" -type d ") {
+        let root = under(arg(1));
+        let mut dirs: BTreeSet<&str> = s.dirs.iter().map(String::as_str).collect();
+        for path in s.files.keys() {
+            let mut at = path.as_str();
+            while let Some((up, _)) = at.rsplit_once('/') {
+                dirs.insert(up);
+                at = up;
+            }
+        }
+        let inside = dirs.into_iter().filter(|d| d.starts_with(&root));
+        return format!("{root}\n") + &inside.map(|d| format!("{d}\n")).collect::<String>();
+    }
     if line.starts_with("find ") {
         let root = under(arg(1));
         // A listing that asks for its exit code gets it, and its errors.
@@ -1750,7 +1772,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .map_or("", |(l, _)| l);
         let mut out: String = words(list)
             .into_iter()
-            .filter(|p| exists(s, p))
+            .filter(|p| exists(s, p) || s.dirs.contains(p))
             .map(|p| format!("Y {p}\n"))
             .collect();
         if let Some((_, end)) = line.rsplit_once("echo ") {
@@ -1901,6 +1923,18 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             }
             String::new()
         }
+        // Only a folder with nothing in it goes.
+        ("rmdir", _) => {
+            for step in line.split("; ").filter(|step| step.starts_with("rmdir ")) {
+                let dir = words(step).get(1).cloned().unwrap_or_default();
+                let inside = format!("{dir}/");
+                if !exists(s, &dir) && !s.dirs.iter().any(|d| d.starts_with(&inside)) {
+                    s.dirs.remove(&dir);
+                }
+            }
+            String::new()
+        }
+        ("dumpsys", "diskstats") => s.diskstats.clone(),
         ("mv", _) => {
             let no_clobber = w.iter().any(|a| a == "-n");
             if let [from, to] = &w[1..]

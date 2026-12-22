@@ -4,8 +4,8 @@
 
 use crate::common::{FakePhone, folder};
 use phone_backup::manage::{
-    Tree, copy_to_pc, copy_to_phone, delete, install, list_apps, move_into, new_folder, rename,
-    save_apk, set_on, uninstall,
+    Room, Tree, clear_caches, copy_to_pc, copy_to_phone, delete, delete_empty, install, list_apps,
+    move_into, move_to_pc, new_folder, rename, save_apk, set_on, uninstall,
 };
 use std::fs;
 use std::path::Path;
@@ -399,4 +399,123 @@ fn a_file_that_is_not_an_installer_is_refused_before_the_phone_is_asked() {
 
     assert!(err.contains("is not an app installer"), "{err}");
     assert!(phone.installed().is_empty());
+}
+
+#[test]
+fn the_phone_page_shows_what_fills_the_phone() {
+    let phone = phone();
+    phone.put("/sdcard/DCIM/Camera/VID_1.mp4", "a long video");
+    phone.apps_take(500, 40, 5);
+    phone.set_free(1_024_000);
+    let tree = Tree::read(&phone).unwrap();
+
+    let filled = Room::read(&phone, &tree).filled(&tree, "/sdcard");
+
+    assert_eq!(filled.total.map(|(_, free)| free), Some(1_024_000));
+    assert_eq!(
+        filled.shares,
+        [
+            ("Photos", 17),
+            ("Videos", 12),
+            ("Documents", 14),
+            ("Apps and their data", 545)
+        ]
+    );
+}
+
+#[test]
+fn a_big_file_leaves_the_phone_only_once_its_copy_here_is_whole() {
+    let phone = phone();
+    phone.put("/sdcard/DCIM/Camera/VID_1.mp4", "a long video");
+    let mut tree = Tree::read(&phone).unwrap();
+    let to = folder();
+    let big = tree.biggest_files("/sdcard", 2);
+
+    let said = move_to_pc(&phone, &mut tree, &big, to.path(), &quiet).unwrap();
+
+    assert_eq!(
+        fs::read(to.path().join("VID_1.mp4")).unwrap(),
+        b"a long video"
+    );
+    assert_eq!(phone.file("/sdcard/DCIM/Camera/VID_1.mp4"), None);
+    assert!(!tree.has("/sdcard/DCIM/Camera/VID_1.mp4"));
+    assert!(phone.file("/sdcard/DCIM/Camera/IMG_2.jpg").is_some());
+    assert!(
+        said.contains("Copied 2 files") && said.contains("Deleted 2 files"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_file_that_did_not_copy_stays_on_the_phone() {
+    let phone = phone();
+    phone.break_pull("/sdcard/DCIM/Camera/IMG_1.jpg");
+    let mut tree = Tree::read(&phone).unwrap();
+    let to = folder();
+    let files = tree.files_of(&["/sdcard/DCIM/Camera".into()]);
+
+    let said = move_to_pc(&phone, &mut tree, &files, to.path(), &quiet).unwrap();
+
+    assert!(phone.file("/sdcard/DCIM/Camera/IMG_1.jpg").is_some());
+    assert_eq!(phone.file("/sdcard/DCIM/Camera/IMG_2.jpg"), None);
+    assert!(said.contains("did not copy"), "{said}");
+}
+
+#[test]
+fn a_phone_that_cannot_make_checksums_keeps_its_big_files() {
+    let phone = phone();
+    phone.drop_sha256sum();
+    let mut tree = Tree::read(&phone).unwrap();
+    let to = folder();
+    let big = tree.biggest_files("/sdcard", 1);
+
+    let refused = move_to_pc(&phone, &mut tree, &big, to.path(), &quiet);
+
+    assert!(refused.unwrap_err().contains("cannot make checksums"));
+    assert_eq!(phone.paths().len(), 4);
+}
+
+#[test]
+fn empty_folders_go_and_one_that_got_a_file_meanwhile_stays() {
+    let phone = phone();
+    let mut tree = Tree::read(&phone).unwrap();
+    for name in ["Old trips", "Scans"] {
+        new_folder(&phone, &mut tree, "/sdcard", name).unwrap();
+    }
+    new_folder(&phone, &mut tree, "/sdcard/Old trips", "2019").unwrap();
+    let mut tree = Tree::read(&phone).unwrap();
+    let empty = tree.empty_folders();
+    assert_eq!(empty, ["/sdcard/Old trips", "/sdcard/Scans"]);
+    phone.put("/sdcard/Scans/new.pdf", "scan");
+
+    let said = delete_empty(&phone, &mut tree, &empty).unwrap_err();
+
+    assert!(said.contains("/sdcard/Scans"), "{said}");
+    assert!(!phone.folders().iter().any(|f| f.contains("Old trips")));
+    assert!(phone.file("/sdcard/Scans/new.pdf").is_some());
+}
+
+#[test]
+fn clearing_a_cache_deletes_its_files_and_nothing_beside_it() {
+    let phone = phone();
+    phone.put("/sdcard/Android/data/com.maps/cache/tile.bin", "tile");
+    phone.put("/sdcard/Android/data/com.maps/files/city.map", "city");
+    let mut tree = Tree::read(&phone).unwrap();
+    let caches: Vec<String> = tree.caches().into_iter().map(|c| c.path).collect();
+    phone.put("/sdcard/Android/data/com.maps/cache/new.bin", "just made");
+
+    let freed = clear_caches(&phone, &mut tree, &caches).unwrap();
+
+    assert_eq!(freed, (1, 4));
+    assert!(tree.caches().is_empty());
+    assert!(
+        phone
+            .file("/sdcard/Android/data/com.maps/files/city.map")
+            .is_some()
+    );
+    assert!(
+        phone
+            .file("/sdcard/Android/data/com.maps/cache/new.bin")
+            .is_some()
+    );
 }

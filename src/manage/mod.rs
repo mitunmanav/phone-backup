@@ -3,6 +3,7 @@
 
 mod apps;
 mod files;
+mod space;
 
 pub use apps::{
     AppInfo, INSTALLABLE, NO_CACHE_CLEARING, install, list_apps, never_touch, open_settings,
@@ -12,3 +13,4 @@ pub use files::{
     Copied, Item, Tree, check_name, copy_to_pc, copy_to_phone, dates, delete, move_into,
     new_folder, rename,
 };
+pub use space::{Cache, Filled, Kind, Room, clear_caches, delete_empty, kind_of, move_to_pc};
