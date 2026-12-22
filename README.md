@@ -41,6 +41,14 @@ Back up, restore and move your Android phone on Windows, and on Linux as a test 
   </tr>
 </table>
 
+<div align="center">
+
+<a href="https://phonebackup.oddlybuilt.in/promo.mp4"><img src="docs/promo.gif" width="800" alt="A short film: Phone Backup copies photos, videos and messages from an Android phone to a folder on the PC, keeps earlier versions and checks every file."></a>
+
+<sub><a href="https://phonebackup.oddlybuilt.in/promo.mp4">Watch it with sound</a> (18 seconds)</sub>
+
+</div>
+
 I wanted to back up my phone without paying a subscription or trusting a cloud I can't see into. Nothing free did all of it, so I built this.
 
 ## What it does
@@ -58,15 +66,17 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 
 ## How it compares
 
-| | Phone Backup | MobileTrans | Dr.Fone |
-|---|---|---|---|
-| Price | Free | $39.99 a year | $99.95 a year (Full Toolkit) |
-| Back up an Android phone for free | Yes | No, needs a paid license | Not clear from their site |
-| Open the backup without the app | Yes, it's a plain folder | No, a `.bak` file | Not documented |
-| Checksum for every file | Yes, SHA-256 | Not documented | Not documented |
-| Open source | Yes | No | No |
+| | Price | Free Android backup | Opens without the app | Checksum for every file | Open source |
+|---|---|---|---|---|---|
+| **Phone Backup** | Free | Yes | Yes, a plain folder | Yes, SHA-256 | Yes |
+| [MobileTrans](https://mobiletrans.wondershare.com/buy/pricing-for-individuals-windows.html) | $39.99 a year | No, needs a paid license | No, a `.bak` file | Not documented | No |
+| [Dr.Fone](https://drfone.wondershare.com/) | $99.95 a year (Full Toolkit) | Not clear from their site | Not documented | Not documented | No |
+| [Droid Transfer](https://www.wideanglesoftware.com/droidtransfer/) | $30 | Trial, with limits | Messages, as PDF, HTML, CSV or text | Not documented | No |
+| [Syncios Ultimate](https://www.syncios.com/mobile-manager-ultimate/version-compare.html) | $44.95 | Not clear from their site | Not documented | Not documented | No |
+| [MyPhoneExplorer](https://www.fjsoft.at/en/) | Free | Yes | Not documented | Not documented | No, freeware |
+| [Open Android Backup](https://github.com/mrrfv/open-android-backup) | Free | Yes | Yes, with 7-Zip and the password | Not documented | Yes |
 
-<sub>Prices and limits from Wondershare's own pages for Windows, checked November 2026. More apps and features are compared in the [feature map](docs/feature-map.md). MobileTrans and Dr.Fone do more in some areas, such as iPhone and WhatsApp transfer.</sub>
+<sub>From each maker's own pages, checked November and December 2026. Sale prices change. "Not documented" means we did not find it on their pages. Others do more in some areas: MobileTrans and Dr.Fone move WhatsApp and iPhone data, MyPhoneExplorer syncs with Outlook, and Open Android Backup also runs on Mac. About 40 apps are compared, feature by feature, in the [feature map](docs/feature-map.md).</sub>
 
 ## Get started
 
@@ -91,9 +101,27 @@ The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both
 
 ## Roadmap
 
-Work after 1.0 is split into small groups. The plan for every group is in [docs/plans](docs/plans/README.md). How to build, test and check a change is in [AGENTS.md](AGENTS.md).
+What comes next, version by version. The order can change, and there are no promised dates.
 
-Not planned: scheduled or cloud backups, app private data (Android blocks it without root), moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this), and anything that needs an account. Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
+| Version | What it brings | Status | Issues |
+|---|---|---|---|
+| [![2.1.3](https://img.shields.io/badge/2.1.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/1) | **It works on real phones.** Fixes from testers, starting with backups that stop at Contacts | ![Next](https://img.shields.io/badge/next-2EA043) | [#161](https://github.com/mitunmanav/phone-backup/issues/161) |
+| [![2.2](https://img.shields.io/badge/2.2-202731)](https://github.com/mitunmanav/phone-backup/milestone/2) | **Backs up by itself, and proves it works.** Backup when you plug in, test restore, restore preview, size and time estimate, contact photos and groups | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#114](https://github.com/mitunmanav/phone-backup/issues/114), [#167](https://github.com/mitunmanav/phone-backup/issues/167), [#168](https://github.com/mitunmanav/phone-backup/issues/168), [#169](https://github.com/mitunmanav/phone-backup/issues/169), [#170](https://github.com/mitunmanav/phone-backup/issues/170) |
+| [![2.3](https://img.shields.io/badge/2.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/3) | **Keep your WhatsApp.** Read your chats on the PC with your own key, and move them to a new Android phone | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#120](https://github.com/mitunmanav/phone-backup/issues/120) |
+| [![2.4](https://img.shields.io/badge/2.4-202731)](https://github.com/mitunmanav/phone-backup/milestone/4) | **Manage your phone from the PC.** Browse and copy files, install and remove apps | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#121](https://github.com/mitunmanav/phone-backup/issues/121), [#122](https://github.com/mitunmanav/phone-backup/issues/122) |
+| [![2.5](https://img.shields.io/badge/2.5-202731)](https://github.com/mitunmanav/phone-backup/milestone/5) | **Your own cloud, locked.** An optional second copy in your own Google Drive, OneDrive or Dropbox | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#171](https://github.com/mitunmanav/phone-backup/issues/171) |
+| [![2.6](https://img.shields.io/badge/2.6-202731)](https://github.com/mitunmanav/phone-backup/milestone/6) | **Feels like your old phone.** Settings, ringtones, wallpaper, blocked numbers, single apps and conversations | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#118](https://github.com/mitunmanav/phone-backup/issues/118), [#119](https://github.com/mitunmanav/phone-backup/issues/119), [#162](https://github.com/mitunmanav/phone-backup/issues/162) |
+| [![2.7](https://img.shields.io/badge/2.7-202731)](https://github.com/mitunmanav/phone-backup/milestone/7) | **Find anything, clean up.** Photo gallery, search across backups, PDF, imports, large files | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#124](https://github.com/mitunmanav/phone-backup/issues/124), [#125](https://github.com/mitunmanav/phone-backup/issues/125) |
+| [![2.8](https://img.shields.io/badge/2.8-202731)](https://github.com/mitunmanav/phone-backup/milestone/8) | **Easy for everyone.** More languages, screen readers, signed downloads, installer and winget | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#127](https://github.com/mitunmanav/phone-backup/issues/127), [#128](https://github.com/mitunmanav/phone-backup/issues/128) |
+| [![2.9](https://img.shields.io/badge/2.9-202731)](https://github.com/mitunmanav/phone-backup/milestone/9) | **Contacts and texts from the PC.** Edit and merge contacts, send messages | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#123](https://github.com/mitunmanav/phone-backup/issues/123) |
+| [![3.0](https://img.shields.io/badge/3.0-202731)](https://github.com/mitunmanav/phone-backup/milestone/10) | **iPhone to Android.** Photos, contacts, messages, calls and calendar | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#126](https://github.com/mitunmanav/phone-backup/issues/126) |
+| [![After 3.0](https://img.shields.io/badge/After%203.0-202731)](https://github.com/mitunmanav/phone-backup/milestone/11) | Mac version | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#129](https://github.com/mitunmanav/phone-backup/issues/129) |
+
+<sub>**Built, in testing** means the code exists on a branch but is not in any release yet. Cloud copies will be optional, and only backups with a password are sent unless you change that.</sub>
+
+Want something else? [Ask for a feature](https://github.com/mitunmanav/phone-backup/issues/new/choose). The detailed plans are in [docs/plans](docs/plans/README.md), and how to build, test and check a change is in [AGENTS.md](AGENTS.md).
+
+Not planned: backups at set times, a Phone Backup server or account, app private data (Android blocks it without root), and moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this). Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
 
 ## Help and contributing
 
@@ -101,7 +129,7 @@ Found a bug or stuck? [Open an issue](https://github.com/mitunmanav/phone-backup
 
 ## Branches
 
-`main` is the released app, with a tag for each release. Work for the next version happens on `dev/X.Y.Z` (now `dev/2.1.1`) and merges to `main` when it is released, about every two weeks. Details: [Branches and releases](CONTRIBUTING.md#branches-and-releases).
+`main` is the released app, with a tag for each release. Work for the next version happens on `dev/X.Y.Z` and merges to `main` when it is released, about every two weeks. Details: [Branches and releases](CONTRIBUTING.md#branches-and-releases).
 
 ## License
 

@@ -6,7 +6,7 @@ spot gaps and to check ideas against the Not planned list in [README](../README.
 building them. The work
 it leads to is split into groups in [plans/README.md](plans/README.md).
 
-Researched November 2026 from vendor pages, user guides, store listings, release notes and
+Researched November 2026, with five apps added and prices checked again in December 2026, from vendor pages, user guides, store listings, release notes and
 reviews. Vendors rename modules, move features between price tiers and inflate claims, and
 many review sites are paid affiliates. A cell here means "someone credible says so", not
 "we tested it". Check the vendor's current page before relying on any one cell.
@@ -61,7 +61,7 @@ paid tier.
 
 ## The apps
 
-About 35 apps in nine groups. Codes are used in the catalog.
+About 40 apps in ten groups. Codes are used in the catalog.
 
 **Paid desktop suites (Windows and Mac)**
 
@@ -72,11 +72,11 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | CM | Coolmuster Android Assistant / Android Backup Manager | Coolmuster | Manager plus one-click backup. ~$30. |
 | MK | MobiKin Assistant for Android / Backup Manager | MobiKin | Manager plus one-click backup. |
 | AD | AnyDroid / AnyTrans for Android | iMobie | Manager, transfers, iTunes and iCloud to Android, media downloader. |
-| SY | Syncios Mobile Manager | Syncios | Manager with free tools (ringtone maker, converters, photo compressor). Free and Ultimate tiers. |
+| SY | Syncios Mobile Manager | Syncios | Manager with free tools (ringtone maker, converters, photo compressor). Free and Ultimate tiers; Ultimate $44.95 (checked December 2026). |
 | AP | Apeaksoft Android Data Backup & Restore / Aiseesoft FoneLab for Android | Apeaksoft, Aiseesoft | Backup with optional password encryption; sister recovery tools. |
 | EM | MobiMover | EaseUS | Mostly iPhone; Android to PC, Android to Android, Android to iPhone. |
 | IC | iCareFone Transfer | Tenorshare | WhatsApp backup and transfer, both platforms. |
-| DT | Droid Transfer | Wide Angle Software | Windows manager over USB or Wi-Fi with a phone companion. ~$30. |
+| DT | Droid Transfer | Wide Angle Software | Windows manager over USB or Wi-Fi with a phone companion. $30 (checked December 2026). The trial copies the first 5 messages of a conversation and up to 100 photos and songs. |
 
 **Recovery tools**
 
@@ -121,13 +121,25 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | AIR | AirDroid Personal | Wireless files, remote control, remote camera, SMS, notifications, find phone. Freemium. |
 | PL | Phone Link | Microsoft. Messages, calls, photos, notifications, apps, clipboard on Windows. |
 | KC | KDE Connect | Open source. Files, clipboard, notifications, SMS, remote input, run commands, ring phone. |
-| MPE | MyPhoneExplorer | Free Windows manager. Outlook and Google sync, SMS, calls, file browser, screen mirror. |
+| MPE | MyPhoneExplorer | Free Windows manager, not open source. Backup wizard, Outlook and Google sync, SMS, calls, file browser, screen mirror. |
 | SCR | scrcpy | Open-source screen mirror and control. Phone Backup opens it. |
+
+**Open-source backup to a PC**
+
+These are new since the catalog was made, so the catalog's rows do not name them.
+
+| Code | App | Notes |
+|---|---|---|
+| OAB | Open Android Backup | GPL-3.0, for Windows (through WSL), Mac and Linux. Puts apps (without their data), files and contacts back; SMS and call history can only be read. The backup is an encrypted 7-Zip archive. |
+| OPB | Open Phone Backup | GPL-3.0, Windows, early beta. Copies photos, videos and contacts from Android and iPhone. |
+| ARS | Android Rescue | PowerShell script. Copies media, apps, contacts, SMS and calls over adb, with no restore. |
+| LAB | android-backup (louij2) | For a home server (Docker). Backs phones up over adb. |
 
 **Sync and plain file transfer**
 
 | Code | App | Notes |
 |---|---|---|
+| QS | Quick Share for Windows | Google. Since Play services 26.43 (November 2026) it can back up photos and videos to a Windows PC by itself. Nothing else is covered. |
 | FS | FolderSync | One-way or two-way folder sync to SMB, SFTP, WebDAV and clouds on a schedule. |
 | ST | Syncthing | Open-source peer-to-peer folder sync with file versioning. |
 | OM | OpenMTP, MacDroid | USB file transfer on Mac (MTP; MacDroid also over adb). |
@@ -137,7 +149,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 
 | Code | App |
 |---|---|
-| **PB** | **Phone Backup**: free, GPL-3.0, Windows. |
+| **PB** | **Phone Backup**: free, GPL-3.0, Windows, and Linux as a test version. |
 
 ## Feature catalog
 
@@ -632,7 +644,8 @@ app would be the natural home if that changes.
 [UltData for Android](https://www.androidcentral.com/tenorshare-ultdata-android-recover-data-without-root),
 [recovery tools roundup](https://www.softwaretestinghelp.com/android-data-recovery-software)
 
-**Droid Transfer**: [Capterra](https://www.capterra.com/p/276094/Droid-Transfer/),
+**Droid Transfer**: [official site](https://www.wideanglesoftware.com/droidtransfer/),
+[Capterra](https://www.capterra.com/p/276094/Droid-Transfer/),
 [AndroidGuys](https://androidguys.com/reviews/app-reviews/droid-transfer-review/)
 
 **Samsung**: [Smart Switch PC backup](https://www.samsung.com/au/support/mobile-devices/backup-with-smart-switch-pc/),
@@ -683,6 +696,14 @@ app would be the natural home if that changes.
 
 **MyPhoneExplorer**: [official site](https://www.fjsoft.at/de/),
 [FossHub](https://www.fosshub.com/MyPhoneExplorer.html)
+
+**Open-source backup to a PC**: [Open Android Backup](https://github.com/mrrfv/open-android-backup),
+[Open Phone Backup](https://github.com/eDoctor-Dungarvan/Open-Phone-Backup),
+[Android Rescue](https://github.com/TanimowoObaloluwaDavid/android-rescue),
+[android-backup](https://github.com/louij2/android-backup)
+
+**Quick Share**: [Google's release notes](https://support.google.com/product-documentation/answer/14343500),
+[Android Authority](https://www.androidauthority.com/quick-share-automatic-photo-backup-windows-google-play-services-3730922/)
 
 **FolderSync, OpenMTP, MacDroid, InClowdz**: [FolderSync](https://foldersync.io),
 [FolderSync concepts](https://foldersync.io/docs/help/concept),
