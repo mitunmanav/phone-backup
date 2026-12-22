@@ -69,6 +69,9 @@ const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
 const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
 
+/// Above the tiles when the drive the backups go to says it is failing.
+const DRIVE_FAILING: &str = "The drive your backups go to says it may fail soon. Choose a folder on another drive in Settings, and copy your older backups there too.";
+
 /// Under the steps while no phone shows up. Phones with Android 16's Advanced Protection, and
 /// many others, take no new USB connection while they are locked.
 const NOTHING_SHOWS: &str = "Plugged in and still nothing? Newer phones block USB while they are locked: unlock it, unplug it and plug it in again. Some cables only charge: try another one.";
@@ -765,6 +768,7 @@ impl App {
         } else {
             None
         };
+        let drive_failing = self.drive_failing();
         let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
         let lock_warning = self.lock_warning(ready, mtp_only, busy);
 
@@ -791,7 +795,8 @@ impl App {
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
-            + f32::from(u8::from(slow_cable.is_some()));
+            + f32::from(u8::from(slow_cable.is_some()))
+            + 2.0 * f32::from(u8::from(drive_failing));
         let limits_row = 24.0
             * f32::from(
                 u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
@@ -815,6 +820,9 @@ impl App {
         }
         if let Some(why) = sizes_err {
             ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
+        }
+        if drive_failing {
+            ui.add(egui::Label::new(RichText::new(DRIVE_FAILING).color(t.error)).wrap());
         }
         if let Some(slow) = slow_cable {
             let ink = match slow {
@@ -1205,6 +1213,32 @@ impl App {
             );
         }
         None
+    }
+
+    /// Whether the drive the backups go to says it may fail, asked in the background once for
+    /// each backup folder.
+    fn drive_failing(&mut self) -> bool {
+        match &self.drive_failing {
+            Some((of, failing)) if *of == self.dest => return *failing,
+            _ => self.drive_failing = Some((self.dest.clone(), false)),
+        }
+        if self.fixture == Fixture::Real {
+            let dest = self.dest.clone();
+            self.later(
+                {
+                    let dest = dest.clone();
+                    move || disk::drive_failing(&dest)
+                },
+                move |app, failing| {
+                    if let Some((of, now)) = &mut app.drive_failing
+                        && *of == dest
+                    {
+                        *now = failing.unwrap_or(false);
+                    }
+                },
+            );
+        }
+        false
     }
 
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;
@@ -1968,6 +2002,28 @@ mod tests {
 
         assert!(text.contains("does not let you use it yet"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
+    }
+
+    #[test]
+    fn a_failing_backup_drive_is_said_only_for_its_own_folder() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        let mut page = |of: PathBuf| {
+            app.drive_failing = Some((of, true));
+            drawn_text(&mut app, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+        let dest = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        )
+        .dest;
+
+        assert!(!page(PathBuf::from("another folder")).contains("may fail soon"));
+        assert!(page(dest).contains("may fail soon"));
     }
 
     #[test]
