@@ -482,6 +482,9 @@ struct App {
     auto: BTreeMap<PathBuf, u64>,
     /// The choices of the last backup made by hand of each folder in `auto`.
     auto_picks: BTreeMap<PathBuf, Pick>,
+    /// Choices saved under a name of the user's own, and a name being typed for the current ones.
+    saved_picks: BTreeMap<String, Pick>,
+    naming_pick: String,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -949,6 +952,8 @@ impl App {
             drills: prefs.drills,
             auto: prefs.auto,
             auto_picks: prefs.auto_picks,
+            saved_picks: prefs.saved_picks,
+            naming_pick: String::new(),
             progress_from: Instant::now(),
             timed: false,
             speed: Speed::default(),
@@ -1056,6 +1061,7 @@ impl App {
             drills: self.drills.clone(),
             auto: self.auto.clone(),
             auto_picks: self.auto_picks.clone(),
+            saved_picks: self.saved_picks.clone(),
             cloud: self.cloud.prefs.clone(),
         }
     }

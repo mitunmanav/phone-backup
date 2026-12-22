@@ -171,6 +171,79 @@ fn folders_line(pick: &Pick) -> String {
     }
 }
 
+/// The choices a saved set holds: what to back up and how, not the restore's own settings.
+fn same_choices(a: &Pick, b: &Pick) -> bool {
+    crate::prefs::pick_json(a) == crate::prefs::pick_json(b)
+}
+
+/// Takes the choices of `saved` into `pick`, keeping the restore's own settings.
+fn use_choices(pick: &mut Pick, saved: &Pick) {
+    *pick = Pick {
+        space_unknown_ok: pick.space_unknown_ok,
+        check_before_restore: pick.check_before_restore,
+        check_after_restore: pick.check_after_restore,
+        ..saved.clone()
+    };
+}
+
+/// The choices saved under names of the user's own: one to use, deleting it, and saving the
+/// current ones under a new name.
+fn saved_choices(
+    ui: &mut egui::Ui,
+    pick: &mut Pick,
+    saved: &mut BTreeMap<String, Pick>,
+    naming: &mut String,
+) {
+    let current = saved
+        .iter()
+        .find(|(_, p)| same_choices(p, pick))
+        .map(|(name, _)| name.clone());
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Saved choices");
+        let shown = match (&current, saved.is_empty()) {
+            (Some(name), _) => name.clone(),
+            (None, true) => "None saved yet".into(),
+            (None, false) => "Pick saved choices".into(),
+        };
+        ui.add_enabled_ui(!saved.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt("saved_picks")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (name, p) in saved.iter() {
+                        if ui
+                            .selectable_label(current.as_ref() == Some(name), name)
+                            .clicked()
+                        {
+                            use_choices(pick, p);
+                        }
+                    }
+                });
+        });
+        if let Some(name) = &current
+            && ui.small_button("Delete").clicked()
+        {
+            saved.remove(name);
+        }
+    });
+    if current.is_none() {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(naming)
+                    .hint_text("A name for these choices")
+                    .desired_width(200.0),
+            );
+            let name = naming.trim().to_string();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save these choices"))
+                .clicked()
+            {
+                saved.insert(name, pick.clone());
+                naming.clear();
+            }
+        });
+    }
+}
+
 /// What a backup takes, for the bottom bar: the size of its files and apps when known (`bytes`),
 /// then the kinds of personal data picked, `kinds`. None when there is nothing to say.
 fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
@@ -1537,6 +1610,7 @@ impl App {
         };
         let pick = &mut self.pick;
         let typed = &mut self.skip_typed;
+        let (saved, naming) = (&mut self.saved_picks, &mut self.naming_pick);
         // A tick box on the left and the size of that choice on the right; long names are cut.
         let row =
             |ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: String, bytes: Option<u64>| {
@@ -1564,6 +1638,7 @@ impl App {
         let listed = tally.is_some();
         let mut open_files = false;
         let close = dialog(ctx, "choose", CHOOSE_TITLE, 480.0, "Done", |ui| {
+            saved_choices(ui, pick, saved, naming);
             let picked = pick.only.len();
             if picked > 0 {
                 ui.label(format!(
@@ -1953,6 +2028,28 @@ fn speed_key(way: estimate::Way, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_choices_are_taken_whole_but_keep_the_restores_own_settings() {
+        let saved = Pick {
+            apps: false,
+            kinds: [true, false, false, false, false],
+            skip: ["*.tmp".into()].into(),
+            ..Pick::default()
+        };
+        let mut pick = Pick {
+            check_after_restore: false,
+            ..Pick::default()
+        };
+
+        use_choices(&mut pick, &saved);
+
+        assert!(same_choices(&pick, &saved));
+        assert!(!pick.apps);
+        assert_eq!(pick.skip, saved.skip);
+        assert!(!pick.check_after_restore, "a restore setting, not a choice");
+        assert!(!same_choices(&Pick::default(), &saved));
+    }
 
     #[test]
     fn the_choices_line_says_what_is_left_out() {

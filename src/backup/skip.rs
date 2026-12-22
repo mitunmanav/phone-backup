@@ -46,7 +46,9 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
         // One `*` takes characters up to the next `/` at most.
         [b'*', rest @ ..] => {
             let folder = s.iter().position(|&c| c == b'/').unwrap_or(s.len());
-            tails(s).take(folder.saturating_add(1)).any(|tail| glob(rest, tail))
+            tails(s)
+                .take(folder.saturating_add(1))
+                .any(|tail| glob(rest, tail))
         }
         [b'?', rest @ ..] => matches!(s, [c, tail @ ..] if *c != b'/' && glob(rest, tail)),
         [c, rest @ ..] => matches!(s, [d, tail @ ..] if d == c && glob(rest, tail)),

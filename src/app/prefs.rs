@@ -30,6 +30,8 @@ pub(crate) struct Prefs {
     /// What the last backup made by hand of each folder in `auto` copied: its phone backs itself
     /// up with the same choices.
     pub(crate) auto_picks: BTreeMap<PathBuf, Pick>,
+    /// Choices the user saved under a name of their own, such as "Photos only".
+    pub(crate) saved_picks: BTreeMap<String, Pick>,
     /// Connected clouds and what was sent to them.
     pub(crate) cloud: CloudPrefs,
 }
@@ -50,7 +52,7 @@ pub(crate) fn default_dest() -> PathBuf {
 }
 
 /// A backup's choices as JSON: what it copies, never the restore-only choices.
-fn pick_json(p: &Pick) -> serde_json::Value {
+pub(crate) fn pick_json(p: &Pick) -> serde_json::Value {
     serde_json::json!({
         "files": p.files,
         "apps": p.apps,
@@ -260,6 +262,16 @@ impl Prefs {
                     Some((PathBuf::from(folder), pick_from_json(v.get("pick")?)?))
                 })
                 .collect(),
+            // One JSON object a line: the name and its choices. A line that does not read is
+            // dropped, and those saved choices are gone.
+            saved_picks: lines_of(&text("saved_picks"))
+                .iter()
+                .filter_map(|line| {
+                    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                    let name = v.get("name")?.as_str()?;
+                    Some((name.to_string(), pick_from_json(v.get("pick")?)?))
+                })
+                .collect(),
             cloud: CloudPrefs::from_kv(&get),
         }
     }
@@ -348,6 +360,18 @@ impl Prefs {
                 ),
             ),
             (
+                "saved_picks",
+                as_lines(
+                    &self
+                        .saved_picks
+                        .iter()
+                        .map(|(name, pick)| {
+                            serde_json::json!({ "name": name, "pick": pick_json(pick) }).to_string()
+                        })
+                        .collect(),
+                ),
+            ),
+            (
                 "check_before_restore",
                 bit(p.check_before_restore).to_string(),
             ),
@@ -422,6 +446,16 @@ mod tests {
                 (env::temp_dir().join("Pixel 8"), 1_765_000_000),
                 (env::temp_dir().join("Galaxy A14"), 0),
             ]
+            .into(),
+            saved_picks: [(
+                "Photos only".into(),
+                Pick {
+                    apps: false,
+                    data: false,
+                    kinds: [true, false, false, false, false],
+                    ..Pick::default()
+                },
+            )]
             .into(),
             auto_picks: [(
                 env::temp_dir().join("Pixel 8"),
