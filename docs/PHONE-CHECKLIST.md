@@ -811,3 +811,9 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      folder and Restore says some files are kept only in the cloud; Verify counts them apart;
      back up again: nothing is copied again; change a photo on the phone and back up: the cloud
      keeps the old one under history; Download to this PC brings every photo back.
+186. [manual] On Linux, do steps 174, 176, 179 and 185 once on GNOME and once on KDE. Look for:
+     the company's sign-in page opens in the default browser; the saved sign-in shows in
+     Passwords and Keys (GNOME) or KWallet Manager (KDE) as PhoneBackup/ and the account,
+     and deleting it there signs the app out; with the keyring locked, Connect shows the
+     keyring's password box and carries on once it is typed; on a phone's hotspot that
+     NetworkManager calls metered, a send asks first; the screens say "this computer".
