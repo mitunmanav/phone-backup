@@ -1,9 +1,11 @@
+use super::iphone_panel;
 use super::progress::{
     done_note, finished_with, running_words, sizes_reading, tile_progress, time_left_guess,
     with_speed,
 };
 use crate::*;
 use egui::{Pos2, pos2};
+use phone_backup::phone::IphoneState;
 
 const ICON_FOLDER: &str = "\u{E8B7}";
 /// Glyph, name and a note, for `KINDS` in order, then Apps, then each kind of personal data in
@@ -85,6 +87,10 @@ const HELPER_NOTE: &str =
 
 /// The bottom bar with nothing picked, and with nothing to copy.
 const NOTHING_PICKED: &str = "Tick at least one tile above.";
+const IPHONE_NOTHING_PICKED: &str = "Tick photos, or contacts and messages, above.";
+/// Under the button for an iPhone: the first backup is the whole iPhone, later ones only what
+/// changed, as Apple makes them.
+const IPHONE_NOTE: &str = "The iPhone sends Apple's own backup first: the first one takes a while, later ones only what changed. Keep it plugged in and unlocked.";
 const NOTHING_TO_COPY: &str =
     "The folders picked hold no files of the types picked. Choose other folders or tiles.";
 
@@ -684,8 +690,11 @@ impl App {
         let loose = pos2(b.x - (b.x - a.x) * 0.42, y + (by - y - 22.0).max(16.0));
         let sag = if narrow { 16.0 } else { 30.0 };
         let (adb, mtp) = self.connected();
+        let iphones = self.iphones();
         let phase = self.phase();
-        let connected = !adb.is_empty() || mtp.is_some();
+        let connected = !adb.is_empty()
+            || mtp.is_some()
+            || iphones.iter().any(|(_, s)| *s == IphoneState::Ready);
         // The courier waits by a plugged-in phone and carries the backup; with no phone, the
         // cable's loose plug asks for one.
         if (self.job == Job::Backup && phase != Phase::Idle) || (phase == Phase::Idle && connected)
@@ -746,6 +755,9 @@ impl App {
                 "Unplug one, or turn on USB debugging on it".to_string(),
             ),
             (_, Some(name)) => (name, "File transfer mode".to_string()),
+            _ if !iphones.is_empty() => {
+                iphone_panel::iphone_hero_words(&iphones).unwrap_or_default()
+            }
             _ if phase == Phase::Running => ("Your phone".to_string(), String::new()),
             _ if self.phones.is_none() => ("Looking for your phone".to_string(), String::new()),
             _ if allow => (
@@ -900,6 +912,11 @@ impl App {
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let (adb, mtp) = self.connected();
         let ready = !adb.is_empty() || mtp.is_some();
+        // An iPhone goes through Apple's service, with its own choices; with an Android phone too,
+        // it is backed up after it.
+        let iphones = self.iphones();
+        let iphone_ready = iphones.iter().any(|(_, s)| *s == IphoneState::Ready);
+        let iphone_only = !ready && !iphones.is_empty();
         // File transfer mode can only reach files.
         let mtp_only = adb.is_empty() && mtp.is_some();
         // Two phones in File transfer mode cannot be told apart, so neither is backed up.
@@ -1047,6 +1064,11 @@ impl App {
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));
             }
+            if iphone_ready && !mtp_only {
+                ui.label(muted(
+                    "The iPhone is backed up after it, with its photos, contacts and messages.",
+                ));
+            }
             if mtp_only {
                 // USB debugging is already on when Linux keeps the phone from this user.
                 let refused = self
@@ -1065,6 +1087,8 @@ impl App {
                 }
                 self.connect_help(ui, t, false);
             }
+        } else if iphone_only {
+            self.iphone_panel(ui, t, &iphones, phase == Phase::Idle);
         } else if let Some(phones) = &self.phones {
             let (allow, bad_usb, stuck, refused) = (
                 phones.contains(&Phone::Unauthorized),
@@ -1128,12 +1152,28 @@ impl App {
 
         let files_on = self.pick.files && self.pick.kinds.contains(&true);
         let apps_on = !mtp_only && self.pick.apps;
-        let picked = files_on || apps_on || (!mtp_only && self.pick.saves_personal());
+        let iphone_picked = self.iphone_pick.photos || self.iphone_pick.personal;
+        let picked = if iphone_only {
+            iphone_picked
+        } else {
+            files_on || apps_on || (!mtp_only && self.pick.saves_personal())
+        };
+        let iphone_problem = if iphone_ready && iphone_picked {
+            self.iphone_password_problem()
+        } else {
+            None
+        };
+        let iphone_waiting = iphones
+            .iter()
+            .find(|(_, s)| *s != IphoneState::Ready)
+            .map(|(_, s)| *s);
         let name = match (adb.as_slice(), mtp) {
             ([(model, _)], _) => model.clone(),
             ([_, ..], _) => format!("{} phones", adb.len()),
             (_, Some(name)) => name,
-            _ => String::new(),
+            _ => iphone_panel::iphone_hero_words(&iphones)
+                .map(|(n, _)| n)
+                .unwrap_or_default(),
         };
         let personal_on = !mtp_only && self.pick.saves_personal();
         // Picked, but the folders and types picked hold no file and nothing else is picked.
@@ -1190,7 +1230,22 @@ impl App {
                 }),
                 "Copied files are safe.".into(),
             ),
-            Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
+            Phase::Idle if iphone_only && !iphone_ready => (
+                iphone_panel::iphone_title(iphone_waiting.unwrap_or(IphoneState::Locked)).into(),
+                String::new(),
+            ),
+            Phase::Idle if !ready && !iphone_ready => {
+                ("Connect a phone to start".into(), String::new())
+            }
+            Phase::Idle if iphone_only && !picked => (
+                "Pick something to back up".into(),
+                IPHONE_NOTHING_PICKED.into(),
+            ),
+            Phase::Idle if iphone_problem.is_some() => (
+                "Set the iPhone backup password".into(),
+                iphone_problem.unwrap_or_default().into(),
+            ),
+            Phase::Idle if iphone_only => (format!("Ready to back up {name}"), IPHONE_NOTE.into()),
             Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
             Phase::Idle if !picked => ("Pick something to back up".into(), NOTHING_PICKED.into()),
             Phase::Idle if nothing_to_copy => ("Nothing to back up".into(), NOTHING_TO_COPY.into()),
@@ -1200,7 +1255,7 @@ impl App {
             ),
             Phase::Idle => ("Ready to back up".into(), needs.unwrap_or_default()),
         };
-        let note = if !ready && phase == Phase::Stopped {
+        let note = if !ready && !iphone_ready && phase == Phase::Stopped {
             "Connect a phone to try again.".into()
         } else {
             note
@@ -1222,10 +1277,12 @@ impl App {
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
             enabled: open.is_some()
+                || iphone_only && iphone_ready && picked && iphone_problem.is_none()
                 || ready
                     && picked
                     && !nothing_to_copy
                     && !two_mtp
+                    && iphone_problem.is_none()
                     && !(mtp_only && self.mtp_reading),
             plan: None,
             open,
@@ -2691,6 +2748,87 @@ mod tests {
         assert!(two.note.contains("Unplug one"), "{}", two.note);
         assert_eq!(two.title, "Connect one phone at a time");
         assert!(one.enabled);
+    }
+
+    /// The Backup page with only this iPhone plugged in: what it says, and the button under it.
+    fn with_iphone(state: IphoneState, choose: impl FnOnce(&mut App)) -> (String, Cmd) {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.phones = Some(vec![Phone::Iphone {
+            udid: "00008110-001A2B3C4D5E".into(),
+            name: "Asha's iPhone".into(),
+            state,
+        }]);
+        choose(&mut app);
+        let mut cmd = None;
+        let text = drawn_text(&mut app, |app, ui, t| cmd = Some(app.backup_tab(ui, t)));
+        (text, cmd.expect("the page was drawn"))
+    }
+
+    #[test]
+    fn an_iphone_ready_to_back_up_shows_its_own_choices() {
+        let (text, cmd) = with_iphone(IphoneState::Ready, |_| {});
+
+        assert!(text.contains("What to back up from the iPhone"), "{text}");
+        assert!(text.contains("Photos and videos"), "{text}");
+        assert!(text.contains("Include call history"), "{text}");
+        assert!(!text.contains("Turn on USB debugging"), "{text}");
+        assert_eq!(cmd.title, "Ready to back up Asha's iPhone");
+        assert!(cmd.enabled);
+    }
+
+    #[test]
+    fn an_iphone_without_apple_devices_says_where_to_get_it() {
+        let (text, cmd) = with_iphone(IphoneState::NoAppleService, |_| {});
+
+        assert!(text.contains("Get the Apple Devices app"), "{text}");
+        assert_eq!(cmd.title, "The Apple Devices app is needed");
+        assert!(!cmd.enabled);
+    }
+
+    #[test]
+    fn a_locked_or_untrusting_iphone_waits_for_the_user() {
+        let (_, locked) = with_iphone(IphoneState::Locked, |_| {});
+        let (text, trust) = with_iphone(IphoneState::NotTrusted, |_| {});
+
+        assert_eq!(locked.title, "Unlock the iPhone");
+        assert!(!locked.enabled);
+        assert!(text.contains("tap Trust"), "{text}");
+        assert!(!trust.enabled);
+    }
+
+    #[test]
+    fn call_history_waits_for_the_same_new_password_twice() {
+        let (_, empty) = with_iphone(IphoneState::Ready, |app| {
+            app.iphone_pick.call_history = true;
+        });
+        let (_, differ) = with_iphone(IphoneState::Ready, |app| {
+            app.iphone_pick.call_history = true;
+            app.iphone_pick.new_password = "river-stone-42".into();
+            app.iphone_pick.new_password_again = "river-stone-24".into();
+        });
+        let (_, same) = with_iphone(IphoneState::Ready, |app| {
+            app.iphone_pick.call_history = true;
+            app.iphone_pick.new_password = "river-stone-42".into();
+            app.iphone_pick.new_password_again = "river-stone-42".into();
+        });
+
+        assert!(!empty.enabled);
+        assert_eq!(empty.note, iphone_panel::PASSWORD_EMPTY);
+        assert!(!differ.enabled);
+        assert_eq!(differ.note, iphone_panel::PASSWORDS_DIFFER);
+        assert!(same.enabled);
+    }
+
+    #[test]
+    fn an_iphone_with_nothing_ticked_cannot_start() {
+        let (_, cmd) = with_iphone(IphoneState::Ready, |app| {
+            app.iphone_pick.photos = false;
+            app.iphone_pick.personal = false;
+        });
+
+        assert!(!cmd.enabled);
+        assert_eq!(cmd.note, IPHONE_NOTHING_PICKED);
     }
 
     #[test]

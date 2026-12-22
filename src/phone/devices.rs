@@ -34,8 +34,9 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
             *form = form_in(&out);
         }
     }
-    let mtp = mtp_rs::mtp::MtpDevice::list_devices()
-        .unwrap_or_default()
+    let listed = mtp_rs::mtp::MtpDevice::list_devices().unwrap_or_default();
+    let apple_seen = listed.iter().any(|d| d.vendor_id == APPLE);
+    let mtp = listed
         .into_iter()
         .filter(|d| is_phone(d.vendor_id))
         .map(|d| Mtp {
@@ -46,11 +47,53 @@ pub fn detect_in(list: Option<String>) -> Vec<Phone> {
                 .unwrap_or_else(|| "Phone".into()),
         })
         .collect();
-    let phones = with_mtp(phones, mtp);
+    let mut phones = with_mtp(phones, mtp);
+    add_iphones(&mut phones, apple_seen, crate::iphone::find_iphones);
     if phones.is_empty() && usb_problem() {
         vec![Phone::UsbFailed]
     } else {
         phones
+    }
+}
+
+/// Apple's USB maker number: an iPhone shows up with it, and is backed up through `crate::iphone`,
+/// never as a phone in File transfer mode.
+const APPLE: u16 = 0x05ac;
+
+/// Adds the iPhones that `find` (Apple's service) sees to `phones`. When the service is not on
+/// this computer, an iPhone seen plugged in (`apple_seen`) is still listed, so the user is told
+/// what to install.
+pub fn add_iphones(
+    phones: &mut Vec<Phone>,
+    apple_seen: bool,
+    find: impl FnOnce() -> Result<Vec<crate::iphone::Found>, String>,
+) {
+    use crate::iphone::Found;
+    use crate::phone::IphoneState;
+    match find() {
+        Ok(found) => phones.extend(found.into_iter().map(|f| match f {
+            Found::Ready { udid, name } => Phone::Iphone {
+                udid,
+                name,
+                state: IphoneState::Ready,
+            },
+            Found::NotTrusted { udid } => Phone::Iphone {
+                udid,
+                name: "iPhone".into(),
+                state: IphoneState::NotTrusted,
+            },
+            Found::Locked { udid } => Phone::Iphone {
+                udid,
+                name: "iPhone".into(),
+                state: IphoneState::Locked,
+            },
+        })),
+        Err(_) if apple_seen => phones.push(Phone::Iphone {
+            udid: String::new(),
+            name: "iPhone".into(),
+            state: IphoneState::NoAppleService,
+        }),
+        Err(_) => {}
     }
 }
 
@@ -241,7 +284,8 @@ fn usb_failed(pnputil: &str) -> bool {
 
 /// USB makers of cameras and watches, which speak the same file protocol as phones.
 // shortcut: a list of makers that sell no Android phones; add one when its device shows up as a phone.
-const NOT_PHONES: [u16; 8] = [
+const NOT_PHONES: [u16; 9] = [
+    APPLE,  // iPhones and iPads: backed up through Apple's own service (src/iphone)
     0x04a9, // Canon
     0x04b0, // Nikon
     0x04cb, // Fujifilm
@@ -370,6 +414,57 @@ fn low_battery(dumpsys: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iphones_apples_service_sees_are_listed_with_their_state() {
+        use crate::iphone::Found;
+        use crate::phone::IphoneState;
+        let mut phones = Vec::new();
+
+        add_iphones(&mut phones, true, || {
+            Ok(vec![
+                Found::Ready {
+                    udid: "A".into(),
+                    name: "Asha's iPhone".into(),
+                },
+                Found::Locked { udid: "B".into() },
+            ])
+        });
+
+        assert!(
+            phones
+                == [
+                    Phone::Iphone {
+                        udid: "A".into(),
+                        name: "Asha's iPhone".into(),
+                        state: IphoneState::Ready
+                    },
+                    Phone::Iphone {
+                        udid: "B".into(),
+                        name: "iPhone".into(),
+                        state: IphoneState::Locked
+                    }
+                ]
+        );
+    }
+
+    #[test]
+    fn an_iphone_plugged_in_without_apples_service_asks_for_it() {
+        use crate::phone::IphoneState;
+        let (mut seen, mut none) = (Vec::new(), Vec::new());
+
+        add_iphones(&mut seen, true, || Err("no service".into()));
+        add_iphones(&mut none, false, || Err("no service".into()));
+
+        assert!(matches!(
+            seen.as_slice(),
+            [Phone::Iphone {
+                state: IphoneState::NoAppleService,
+                ..
+            }]
+        ));
+        assert!(none.is_empty(), "no iPhone plugged in, nothing to say");
+    }
 
     #[test]
     fn parses_adb_devices() {

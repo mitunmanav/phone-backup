@@ -33,7 +33,7 @@ pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 pub use devices::fuzz_devices;
 pub(crate) use devices::is_phone;
 pub use devices::is_wifi;
-pub use devices::{TWO_MTP, detect, detect_in};
+pub use devices::{TWO_MTP, add_iphones, detect, detect_in};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use helper::fuzz_helper;
@@ -85,4 +85,36 @@ pub enum Phone {
     },
     /// No phone found, and Windows could not use some USB device: maybe this phone on a bad cable.
     UsbFailed,
+    /// An iPhone, found through Apple's own service (see `crate::iphone`), or seen plugged in
+    /// while that service is missing. `udid` is empty when the service could not be asked.
+    Iphone {
+        udid: String,
+        name: String,
+        state: IphoneState,
+    },
+}
+
+/// How an iPhone plugged in stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IphoneState {
+    /// Trusted and unlocked: ready to back up.
+    Ready,
+    /// It has not trusted this computer yet.
+    NotTrusted,
+    /// It is locked.
+    Locked,
+    /// Apple's service (the Apple Devices app or iTunes) is not on this computer.
+    NoAppleService,
+}
+
+impl IphoneState {
+    /// What the user does next, in words.
+    pub fn said(self) -> &'static str {
+        match self {
+            IphoneState::Ready => "Ready to back up",
+            IphoneState::NotTrusted => crate::iphone::NOT_TRUSTED,
+            IphoneState::Locked => crate::iphone::IPHONE_LOCKED,
+            IphoneState::NoAppleService => crate::iphone::NO_APPLE_SERVICE,
+        }
+    }
 }

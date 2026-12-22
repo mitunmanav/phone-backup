@@ -5,6 +5,7 @@ mod courier;
 mod device;
 mod docs;
 mod home_tool;
+mod iphone_panel;
 mod phone_page;
 mod picker;
 mod progress;

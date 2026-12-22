@@ -25,8 +25,8 @@ use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
 use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
-    auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
-    whatsapp, words,
+    apple_backup, auto, backup, disk, estimate, export, iphone, job, library, password, phone,
+    restore, store, tools, whatsapp, words,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -342,6 +342,9 @@ enum Ask {
     ),
     /// Opening a zip that has a password: the file, the password, why the last try failed.
     OpenArchive(PathBuf, zeroize::Zeroizing<String>),
+    /// Opening an iPhone backup the iPhone encrypted: its folder and the iPhone's backup
+    /// password.
+    OpenIphone(PathBuf, zeroize::Zeroizing<String>),
     /// The password dialog of a backup.
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.
@@ -360,6 +363,33 @@ impl Ask {
     fn unlock(root: PathBuf, job: Option<Job>) -> Ask {
         let recovery = password::has_recovery(&root);
         Ask::Unlock(root, Default::default(), None, job, false, recovery)
+    }
+}
+
+/// What the Backup page asks of an iPhone backup. The passwords typed are kept only while the app
+/// runs, and only until the backup starts.
+#[derive(Clone, Debug)]
+struct IphoneChoice {
+    photos: bool,
+    personal: bool,
+    /// The iPhone's own backup password, typed to read an encrypted backup.
+    password: String,
+    /// Include call history: give the iPhone a backup password first.
+    call_history: bool,
+    new_password: String,
+    new_password_again: String,
+}
+
+impl Default for IphoneChoice {
+    fn default() -> Self {
+        IphoneChoice {
+            photos: true,
+            personal: true,
+            password: String::new(),
+            call_history: false,
+            new_password: String::new(),
+            new_password_again: String::new(),
+        }
     }
 }
 
@@ -437,6 +467,8 @@ struct App {
     report_err: Option<String>,
     dest: PathBuf,
     pick: Pick,
+    /// What to back up from an iPhone. Not saved between runs.
+    iphone_pick: IphoneChoice,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
@@ -856,9 +888,12 @@ impl App {
                     tx.send(Event::Msg(0, Msg::Phones(phones))).ok()?;
                     ctx.request_repaint();
                 }
-                // A phone's battery is read again in a while.
+                // A phone's battery is read again in a while, and an iPhone is asked again until
+                // it is unlocked and trusts this computer.
                 Some(last.as_ref().is_some_and(|(phones, _)| {
-                    phones.iter().any(|p| matches!(p, Phone::Adb { .. }))
+                    phones
+                        .iter()
+                        .any(|p| matches!(p, Phone::Adb { .. } | Phone::Iphone { .. }))
                 }))
             });
         }
@@ -946,6 +981,7 @@ impl App {
             report_err: None,
             dest: prefs.dest,
             pick: prefs.pick,
+            iphone_pick: IphoneChoice::default(),
             sizes: None,
             tally: None,
             choosing: false,

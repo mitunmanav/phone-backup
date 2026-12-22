@@ -15,6 +15,9 @@ struct Tool {
 
 const ICON_PHONE: &str = "\u{E8EA}";
 
+/// What Open an iPhone backup does.
+const OPEN_IPHONE_HOW: &str = "Choose a backup the Apple Devices app or iTunes made on this PC: its photos, contacts, messages, calendar, notes and voice memos become a backup folder here. The iPhone backup itself is not changed.";
+
 /// How many tools there are; the test data can open any of them.
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
@@ -590,6 +593,25 @@ impl App {
                             |app, zip| app.open_zip_picked(zip),
                         );
                     }
+                    if quiet(ui, t, "Open an iPhone backup…", !running)
+                        .on_hover_text(OPEN_IPHONE_HOW)
+                        .clicked()
+                    {
+                        let start = apple_backup::apple_folders()
+                            .into_iter()
+                            .find(|f| f.is_dir());
+                        self.choose_path(
+                            move || {
+                                let dialog = rfd::FileDialog::new();
+                                match &start {
+                                    Some(f) => dialog.set_directory(f),
+                                    None => dialog,
+                                }
+                                .pick_folder()
+                            },
+                            |app, folder| app.open_iphone_picked(folder),
+                        );
+                    }
                 }
                 "heic" => {
                     let done = matches!(self.tool_result("heic"), Some(Ok(_)));
@@ -910,6 +932,62 @@ impl App {
                 Err(e) => app.tool_msg = Some(("zip", Err(e))),
             },
         );
+    }
+
+    /// Opens the iPhone backup folder chosen (one the Apple Devices app or iTunes made): first
+    /// reads, off the window's thread, whether the iPhone encrypted it, which asks for its
+    /// password.
+    fn open_iphone_picked(&mut self, folder: PathBuf) {
+        let asked = folder.clone();
+        self.later(
+            move || apple_backup::read_info(&asked),
+            move |app, r| match r.and_then(|r| r) {
+                Ok(info) if info.encrypted => {
+                    app.show_ask(Ask::OpenIphone(info.folder, Default::default()))
+                }
+                Ok(info) => app.open_iphone(info.folder, None),
+                Err(e) => app.tool_msg = Some(("zip", Err(e))),
+            },
+        );
+    }
+
+    /// Reads an iPhone backup into a backup folder of its own in the backup folder.
+    pub(crate) fn open_iphone(
+        &mut self,
+        folder: PathBuf,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) {
+        let dest = self.dest.clone();
+        self.run_tool("zip", move |say| {
+            let report = |m: Msg| {
+                if let Msg::Status(s) | Msg::Step { line: s, .. } = m {
+                    say(s)
+                }
+            };
+            let _ = fs::create_dir_all(&dest);
+            let pw = password.as_deref().map(|p| p.as_str());
+            tools::Done::Opened(
+                apple_backup::import_backup(&folder, pw, &dest, &report).map(|s| {
+                    let said = match s.problems.len() {
+                        0 => s.notes.join(" "),
+                        1 => format!(
+                            "{} One part was not read: see report.txt in the backup.",
+                            s.notes.join(" ")
+                        ),
+                        n => format!(
+                            "{} {} parts were not read: see report.txt in the backup.",
+                            s.notes.join(" "),
+                            count(n)
+                        ),
+                    };
+                    library::Opened {
+                        folder: s.root,
+                        said,
+                        recovery: None,
+                    }
+                }),
+            )
+        });
     }
 
     /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for

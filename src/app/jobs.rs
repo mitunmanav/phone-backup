@@ -73,6 +73,7 @@ impl App {
     /// Backs up the connected phones into `dest` with the choices `pick`.
     fn start_with(&mut self, dest: PathBuf, pick: Pick) {
         let phones = self.phones.clone().unwrap_or_default();
+        let iphone_pick = self.iphone_pick_for_job();
         let (_, keep, months) = KEEP[self.keep];
         if !self.begin(Job::Backup) {
             return;
@@ -90,6 +91,17 @@ impl App {
                     _ => None,
                 })
                 .collect();
+            let iphones: Vec<(&String, &String)> = phones
+                .iter()
+                .filter_map(|p| match p {
+                    Phone::Iphone {
+                        udid,
+                        name,
+                        state: phone::IphoneState::Ready,
+                    } => Some((udid, name)),
+                    _ => None,
+                })
+                .collect();
             let prune = |s: &mut backup::Summary| prune_older(s, keep, months, report);
             let (mut done, mut failed) = (Vec::new(), Vec::new());
             if let Err(e) = fs::create_dir_all(&dest) {
@@ -97,6 +109,8 @@ impl App {
                     "Cannot use the folder {}: {e}. Choose another folder.",
                     dest.display()
                 ));
+            } else if adb.is_empty() && !iphones.is_empty() {
+                // The iPhone keeps itself awake while it sends its backup.
             } else if adb.is_empty() {
                 // Over File transfer nothing can keep the phone awake.
                 report(Msg::Warning(phone::MAY_LOCK.into()));
@@ -144,8 +158,48 @@ impl App {
                     }
                 }
             }
+            let several = adb.len() + iphones.len() > 1;
+            for (udid, name) in &iphones {
+                if job::stopped() || !dest.is_dir() {
+                    break;
+                }
+                let backed_up = iphone::UsbIphone::open(udid)
+                    .and_then(|p| iphone::iphone_backup(&p, &dest, &iphone_pick, report));
+                match backed_up {
+                    Ok(mut s) => {
+                        prune(&mut s);
+                        done.push(s)
+                    }
+                    Err(e) if several => failed.push(format!("{name}: {e}")),
+                    Err(e) => failed.push(e),
+                }
+            }
             End::Backup(done, failed)
         });
+    }
+
+    /// The iPhone choices of the Backup page for a backup starting now. The passwords typed go
+    /// with the job and are cleared from the page.
+    fn iphone_pick_for_job(&mut self) -> iphone::IphonePick {
+        use zeroize::{Zeroize, Zeroizing};
+        let c = &mut self.iphone_pick;
+        let typed = |s: &mut String| {
+            let kept = (!s.is_empty()).then(|| Zeroizing::new(s.clone()));
+            s.zeroize();
+            kept
+        };
+        let new_password = if c.call_history && c.new_password == c.new_password_again {
+            typed(&mut c.new_password)
+        } else {
+            None
+        };
+        c.new_password_again.zeroize();
+        iphone::IphonePick {
+            photos: c.photos,
+            personal: c.personal,
+            password: typed(&mut c.password).or_else(|| new_password.clone()),
+            new_password,
+        }
     }
 
     /// Starts a backup by itself when the one USB-debugging phone was just plugged in (its

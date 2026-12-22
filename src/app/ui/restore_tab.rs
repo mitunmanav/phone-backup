@@ -1366,6 +1366,26 @@ impl App {
                 )
                 .or((entered && ready).then_some(true))
             }
+            Ask::OpenIphone(_, pw) => {
+                let ready = !pw.is_empty();
+                let mut entered = false;
+                confirm(
+                    ctx,
+                    "Password for this iPhone backup",
+                    "Open",
+                    "Cancel",
+                    ready,
+                    |ui| {
+                        let edit = egui::TextEdit::singleline(&mut **pw)
+                            .password(true)
+                            .desired_width(f32::INFINITY);
+                        let r = ui.add(edit);
+                        entered = typed_in(ui, &r);
+                        ui.label(muted("The backup password set for this iPhone in the Apple Devices app or iTunes. It is used only to read the backup and is not saved."));
+                    },
+                )
+                .or((entered && ready).then_some(true))
+            }
             Ask::History(path, runs, pick) => {
                 let (name, _) = label_of(path);
                 confirm(
@@ -1510,6 +1530,7 @@ impl App {
                     }
                 }
                 Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
+                Some(Ask::OpenIphone(folder, pw)) => self.open_iphone(folder, Some(pw)),
                 Some(Ask::Rename(path, name, _)) => self.rename(path, name),
                 None => {}
             },
@@ -1920,7 +1941,11 @@ fn asks_first(step: &PwStep) -> bool {
 fn holds_secret(ask: &Ask) -> bool {
     matches!(
         ask,
-        Ask::Unlock(..) | Ask::Password(..) | Ask::Archive(..) | Ask::OpenArchive(..)
+        Ask::Unlock(..)
+            | Ask::Password(..)
+            | Ask::Archive(..)
+            | Ask::OpenArchive(..)
+            | Ask::OpenIphone(..)
     )
 }
 
