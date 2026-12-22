@@ -437,7 +437,7 @@ fn now() -> i64 {
 }
 
 /// The sizes the phone gives for `paths` that are there.
-fn sizes_on_phone(phone: &dyn Device, paths: &[&str]) -> BTreeMap<String, u64> {
+pub(super) fn sizes_on_phone(phone: &dyn Device, paths: &[&str]) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
     for chunk in paths.chunks(50) {
         let line = format!(

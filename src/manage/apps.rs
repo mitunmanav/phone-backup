@@ -274,9 +274,19 @@ fn fresh(dir: &Path, name: &str) -> PathBuf {
 /// The kinds of file Install takes: one installer, or a bundle of one app's split installers.
 pub const INSTALLABLE: &[&str] = &["apk", "apks", "xapk", "apkm"];
 
+/// A game's extra data in an `.xapk`: a file for the phone's `Android/obb/<package>/` folder,
+/// which the game reads once installed.
+struct Obb {
+    package: String,
+    name: String,
+    local: PathBuf,
+    size: u64,
+}
+
 /// Installs an app from `file`: an installer (`.apk`), a folder of one app's split installers,
 /// or a bundle that holds them (`.apks`, `.xapk`, `.apkm`, which are zips). A bundle is opened
-/// into a temporary folder here, and only its installers are sent. Says what it installed.
+/// into a temporary folder here, and only its installers are sent, then a game's extra data
+/// into its own folder on the phone. Says what it installed.
 pub fn install(phone: &dyn Device, file: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     let ext = file
         .extension()
@@ -287,6 +297,7 @@ pub fn install(phone: &dyn Device, file: &Path, report: &dyn Fn(Msg)) -> Result<
         .map_or(String::new(), |n| n.to_string_lossy().into_owned());
     report(Msg::Status(format!("Installing {name}…")));
     let mut scratch = None;
+    let mut obbs = Vec::new();
     let apks: Vec<PathBuf> = if file.is_dir() {
         let mut found: Vec<PathBuf> = std::fs::read_dir(file)
             .map_err(|e| e.to_string())?
@@ -301,7 +312,9 @@ pub fn install(phone: &dyn Device, file: &Path, report: &dyn Fn(Msg)) -> Result<
     } else if INSTALLABLE.contains(&ext.as_str()) {
         let made = scratch.insert(crate::restore::Scratch::new().map_err(|e| e.to_string())?);
         let into = made.batch().map_err(|e| e.to_string())?;
-        unpack(file, &into)?
+        let (apks, extra) = unpack(file, &into)?;
+        obbs = extra;
+        apks
     } else {
         return Err(format!(
             "{name} is not an app installer (.apk, .apks, .xapk or .apkm)."
@@ -316,38 +329,118 @@ pub fn install(phone: &dyn Device, file: &Path, report: &dyn Fn(Msg)) -> Result<
     phone.install(&apks).map_err(|e| {
         format!(
             "The phone did not install {name}: {}.",
-            crate::phone::helper::refused_why(&e)
+            // Its reasons speak of a restore; these installers are files on this computer.
+            crate::phone::helper::refused_why(&e).replace(" in the backup", "")
         )
     })?;
+    if !send_obbs(phone, &obbs) {
+        return Ok(format!(
+            "Installed {name}, but its extra game data did not all reach the phone, so the \
+             game may ask to download it or not start."
+        ));
+    }
     Ok(format!("Installed {name}."))
 }
 
-/// Opens the bundle `zip` into `into`: its installers only, each under a plain name, never
-/// another path inside it. The installers it held, sorted.
-fn unpack(zip: &Path, into: &Path) -> Result<Vec<PathBuf>, String> {
+/// Puts each of `obbs` in its app's `Android/obb` folder on the phone, in place of an older copy
+/// of the same name; whether every one arrived whole, by its size on the phone.
+fn send_obbs(phone: &dyn Device, obbs: &[Obb]) -> bool {
+    if obbs.is_empty() {
+        return true;
+    }
+    let folders: BTreeSet<String> = obbs
+        .iter()
+        .map(|o| format!("/sdcard/Android/obb/{}", o.package))
+        .collect();
+    let made = folders
+        .iter()
+        .map(|f| format!("mkdir -p {}", sh_quote(f)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if phone.shell(&made).is_err() {
+        return false;
+    }
+    let remotes: Vec<String> = obbs
+        .iter()
+        .map(|o| format!("/sdcard/Android/obb/{}/{}", o.package, o.name))
+        .collect();
+    for (obb, remote) in obbs.iter().zip(&remotes) {
+        if stopped()
+            || phone
+                .push(std::slice::from_ref(&obb.local), remote)
+                .is_err()
+        {
+            return false;
+        }
+    }
+    let paths: Vec<&str> = remotes.iter().map(String::as_str).collect();
+    let sizes = super::files::sizes_on_phone(phone, &paths);
+    obbs.iter()
+        .zip(&remotes)
+        .all(|(obb, remote)| sizes.get(remote) == Some(&obb.size))
+}
+
+/// The package and file name of a zip entry at `Android/obb/<package>/<name>.obb`, when both are
+/// plain names a phone path can hold.
+fn obb_place(path: &Path) -> Option<(String, String)> {
+    let parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let [android, obb, package, name] = parts.as_slice() else {
+        return None;
+    };
+    let plain_package = !package.is_empty()
+        && package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    let plain_name = name.to_lowercase().ends_with(".obb")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    (android.eq_ignore_ascii_case("android")
+        && obb.eq_ignore_ascii_case("obb")
+        && plain_package
+        && plain_name)
+        .then(|| (package.clone(), name.clone()))
+}
+
+/// Opens the bundle `zip` into `into`: its installers and a game's extra data only, each under a
+/// plain name, never another path inside it. The installers it held, sorted, and the extra data.
+fn unpack(zip: &Path, into: &Path) -> Result<(Vec<PathBuf>, Vec<Obb>), String> {
     let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|_| format!("{} is not a bundle this app can open.", zip.display()))?;
     let mut out = Vec::new();
+    let mut obbs = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(name) = entry
-            .enclosed_name()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        else {
+        let Some(path) = entry.enclosed_name() else {
             continue;
         };
-        if !entry.is_file() || !name.to_lowercase().ends_with(".apk") {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let obb = obb_place(&path);
+        if !entry.is_file() || !(name.to_lowercase().ends_with(".apk") || obb.is_some()) {
             continue;
         }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let at = fresh(into, &disk::safe_name(&name));
         disk::write_whole(&at, &bytes).map_err(|e| e.to_string())?;
-        out.push(at);
+        match obb {
+            Some((package, name)) => obbs.push(Obb {
+                package,
+                name,
+                local: at,
+                size: bytes.len() as u64,
+            }),
+            None => out.push(at),
+        }
     }
     out.sort();
-    Ok(out)
+    Ok((out, obbs))
 }
 
 #[cfg(test)]
@@ -394,7 +487,7 @@ mod tests {
         let into = dir.path().join("out");
         std::fs::create_dir(&into).unwrap();
 
-        let apks = unpack(&bundle, &into).unwrap();
+        let (apks, obbs) = unpack(&bundle, &into).unwrap();
 
         let names: Vec<String> = apks
             .iter()
@@ -402,5 +495,24 @@ mod tests {
             .collect();
         assert_eq!(names, ["com.app.apk", "config.arm64_v8a.apk"]);
         assert!(!dir.path().join("evil.apk").exists());
+        assert_eq!(obbs.len(), 1);
+        assert_eq!(
+            (obbs[0].package.as_str(), obbs[0].name.as_str()),
+            ("com.app", "main.obb")
+        );
+        assert_eq!(obbs[0].size, 4);
+    }
+
+    #[test]
+    fn extra_game_data_goes_only_to_a_plain_app_folder() {
+        let place = |p: &str| obb_place(Path::new(p));
+        assert_eq!(
+            place("Android/obb/com.game/main.12.com.game.obb"),
+            Some(("com.game".into(), "main.12.com.game.obb".into()))
+        );
+        assert_eq!(place("obb/com.game/main.obb"), None);
+        assert_eq!(place("Android/obb/com game/main.obb"), None);
+        assert_eq!(place("Android/obb/com.game/notes.txt"), None);
+        assert_eq!(place("Android/obb/com.game/$(id).obb"), None);
     }
 }

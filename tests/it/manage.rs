@@ -8,6 +8,7 @@ use phone_backup::manage::{
     save_apk, set_on, uninstall,
 };
 use std::fs;
+use std::path::Path;
 
 fn quiet(_: phone_backup::job::Msg) {}
 
@@ -304,6 +305,47 @@ fn a_folder_of_split_installers_installs_as_one_app() {
             "base.apk".to_string(),
             "split_config.en.apk".to_string()
         ]]
+    );
+}
+
+/// An `.xapk` as app stores give them: the app's installers and a game's extra data.
+fn game_bundle(at: &Path) {
+    let mut zip = zip::ZipWriter::new(fs::File::create(at).unwrap());
+    let plain = zip::write::SimpleFileOptions::default();
+    for (name, body) in [
+        ("com.game.apk", "base"),
+        ("config.arm64_v8a.apk", "split"),
+        ("manifest.json", "{}"),
+        ("Android/obb/com.game/main.7.com.game.obb", "levels"),
+    ] {
+        zip.start_file(name, plain).unwrap();
+        std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn a_bundle_installs_its_app_then_puts_its_game_data_in_the_games_folder() {
+    let phone = phone_with_apps();
+    let here = folder();
+    let bundle = here.path().join("Game.xapk");
+    game_bundle(&bundle);
+
+    let said = install(&phone, &bundle, &quiet).unwrap();
+
+    assert_eq!(said, "Installed Game.xapk.");
+    assert_eq!(
+        phone.installed(),
+        [vec![
+            "com.game.apk".to_string(),
+            "config.arm64_v8a.apk".to_string()
+        ]]
+    );
+    assert_eq!(
+        phone
+            .file("/sdcard/Android/obb/com.game/main.7.com.game.obb")
+            .as_deref(),
+        Some(&b"levels"[..])
     );
 }
 
