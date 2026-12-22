@@ -508,7 +508,9 @@ impl App {
                     self.auto_zoom = None;
                     ctx.set_zoom_factor(word[5..].parse().unwrap_or(1.0))
                 }
-                _ if word.starts_with("pick=") => self.open_picker(ctx, word[5..].into(), false),
+                _ if word.starts_with("pick=") => {
+                    self.open_picker(ctx, word[5..].into(), PickFor::Restore)
+                }
                 _ if word.starts_with("big=") => self.show_big(word[4..].into(), word[4..].into()),
                 _ if word.starts_with("space=") => self.show_space(&word[6..]),
                 _ if word.starts_with("read=") => {

@@ -35,6 +35,18 @@ impl Taken {
             minute,
         })
     }
+
+    /// As Exif writes a date.
+    pub(crate) fn exif_words(&self) -> String {
+        format!(
+            "{:04}:{:02}:{:02} {:02}:{:02}:00",
+            self.year,
+            self.month,
+            self.day,
+            self.minute / 60,
+            self.minute % 60
+        )
+    }
 }
 
 /// Minutes since midnight at `hour`:`minute`; None when that is no time of day.
@@ -73,7 +85,7 @@ pub(crate) fn extension(path: &Path) -> String {
 /// `IMG-20240817-WA0004.jpg`, `VID_...`, `Screenshot_2024-08-17-15-30-12.png` or
 /// `2024-08-17 15.30.12.jpg`. Digits that make no day since 1990 are not a date, nor are eight
 /// digits inside a longer number.
-fn name_date(name: &str) -> Option<Taken> {
+pub(crate) fn name_date(name: &str) -> Option<Taken> {
     // Each run of digits, and what stands between it and the one before.
     let mut runs: Vec<(&str, &str)> = Vec::new();
     let mut rest = name;
@@ -253,6 +265,17 @@ fn heif_tiff(item: &[u8]) -> &[u8] {
 /// When the photo was taken, from its Exif: DateTimeOriginal, else DateTime. Looks
 /// for the Exif block of a JPG or HEIC, or reads a DNG or TIFF as one.
 fn exif_date(bytes: &[u8]) -> Option<Taken> {
+    exif_dated(bytes).map(|(taken, _)| taken)
+}
+
+/// When the photo was taken as its Exif writes it, "2024:08:17 15:30:12", to go in a copy of it.
+pub(crate) fn exif_words(bytes: &[u8]) -> Option<String> {
+    let (taken, words) = exif_dated(bytes)?;
+    Some(words.unwrap_or_else(|| taken.exif_words()))
+}
+
+/// [`exif_date`], with the date as written when it is whole.
+fn exif_dated(bytes: &[u8]) -> Option<(Taken, Option<String>)> {
     let tiff = if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         bytes
     } else {
@@ -289,7 +312,7 @@ fn exif_date(bytes: &[u8]) -> Option<Taken> {
             .find(|&e| u16_at(e) == Some(tag))?
             .checked_add(8)
     };
-    let text_at = |entry: Option<usize>| -> Option<Taken> {
+    let text_at = |entry: Option<usize>| -> Option<(Taken, Option<String>)> {
         let at = u32_at(entry?)?;
         // "2024:08:17 15:30:12"; a camera may leave the time blank.
         let text = std::str::from_utf8(tiff.get(at..at.checked_add(10)?)?).ok()?;
@@ -299,7 +322,18 @@ fn exif_date(bytes: &[u8]) -> Option<Taken> {
         let minute = time
             .and_then(|t| std::str::from_utf8(t).ok()?.trim().split_once(':'))
             .and_then(|(h, m)| minute_of(h.parse().ok()?, m.parse().ok()?));
-        Taken::new(day, minute.unwrap_or(0))
+        let whole = tiff
+            .get(at..at.checked_add(19)?)
+            .and_then(|t| std::str::from_utf8(t).ok())
+            .filter(|t| {
+                let shape = "0000:00:00 00:00:00".chars();
+                t.chars().zip(shape).all(|(c, like)| match like {
+                    '0' => c.is_ascii_digit(),
+                    like => c == like,
+                })
+            });
+        let taken = Taken::new(day, minute.unwrap_or(0))?;
+        Some((taken, whole.map(str::to_string)))
     };
     let ifd0 = u32_at(4)?;
     let exif = find(ifd0, 0x8769).and_then(u32_at);

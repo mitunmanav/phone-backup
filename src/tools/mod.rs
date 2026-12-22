@@ -1,10 +1,11 @@
-//! The Tools page's jobs on one backup: duplicate files, HEIC photos to JPG, merging duplicate
-//! contacts, and deleting files from the phone that are safely in the backup.
+//! The Tools page's jobs on one backup: duplicate files, HEIC photos to JPG, small copies of
+//! photos, merging duplicate contacts, and deleting files from the phone that are safely in the backup.
 
 mod contacts;
 mod dupes;
 mod free;
 mod heic;
+mod small;
 
 pub(crate) use contacts::folded;
 #[cfg(feature = "fuzzing")]
@@ -17,6 +18,7 @@ pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, 
 #[doc(hidden)]
 pub use heic::fuzz_heic;
 pub use heic::{heic_picture, heic_to_jpg};
+pub use small::{SMALL_LONG_SIDE, can_be_small, small_copies};
 
 use crate::job::JobError;
 use crate::library;

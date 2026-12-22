@@ -43,6 +43,17 @@ impl Made {
     }
 }
 
+/// What the files are chosen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickFor {
+    /// To put back on a phone.
+    Restore,
+    /// To delete from the phone.
+    Delete,
+    /// To make small copies of: only photos are listed.
+    Small,
+}
+
 /// The open "Choose files" dialog. Dropping it ends its worker thread.
 pub(crate) struct Picker {
     pub(crate) folder: PathBuf,
@@ -62,8 +73,7 @@ pub(crate) struct Picker {
     pub(crate) asked: Vec<PathBuf>,
     pub(crate) ask: mpsc::Sender<Vec<PathBuf>>,
     pub(crate) rx: mpsc::Receiver<Found>,
-    /// Choosing files to delete from the phone, not to restore.
-    pub(crate) delete: bool,
+    pub(crate) what_for: PickFor,
     /// Each folder of the list with how many files it holds, worked out once.
     pub(crate) dirs: Vec<(PathBuf, usize)>,
     /// The folder whose files are shown; None shows them all.
@@ -939,7 +949,7 @@ fn picker_worker(
 
 impl App {
     /// Opens the file picker; a worker lists the backup, then makes previews of the rows in view.
-    pub(crate) fn open_picker(&mut self, ctx: &egui::Context, folder: PathBuf, delete: bool) {
+    pub(crate) fn open_picker(&mut self, ctx: &egui::Context, folder: PathBuf, what_for: PickFor) {
         let (ask, asks) = mpsc::channel::<Vec<PathBuf>>();
         let (tx, rx) = mpsc::channel();
         let (ctx, dir) = (ctx.clone(), folder.clone());
@@ -949,7 +959,10 @@ impl App {
         thread::spawn(move || {
             picker_worker(
                 || {
-                    let listing = restore::backup_listing(&dir, version.as_deref())?;
+                    let mut listing = restore::backup_listing(&dir, version.as_deref())?;
+                    if what_for == PickFor::Small {
+                        listing.files.retain(|(f, ..)| tools::can_be_small(f));
+                    }
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs() as i64);
@@ -975,7 +988,7 @@ impl App {
             asked: Vec::new(),
             ask,
             rx,
-            delete,
+            what_for,
             dirs: Vec::new(),
             dir: None,
             rows: Vec::new(),
@@ -1026,7 +1039,7 @@ impl App {
             asked: Vec::new(),
             ask,
             rx,
-            delete: false,
+            what_for: PickFor::Restore,
             dirs: folders_of(&list),
             dir: None,
             rows: {
@@ -1063,12 +1076,17 @@ impl App {
                                 by,
                                 every,
                             } = made;
-                            p.chosen.replace(match (&self.only, &self.free_pick) {
-                                // Nothing is chosen for deleting until the user ticks it.
-                                (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
+                            let before = match p.what_for {
+                                PickFor::Restore => None,
+                                PickFor::Delete => self.free_pick.as_ref(),
+                                PickFor::Small => self.small_pick.as_ref(),
+                            };
+                            p.chosen.replace(match (&self.only, before) {
+                                // Nothing is chosen for a tool until the user ticks it.
+                                (_, Some((folder, chosen))) if *folder == p.folder => {
                                     chosen.clone()
                                 }
-                                _ if p.delete => HashSet::new(),
+                                _ if p.what_for != PickFor::Restore => HashSet::new(),
                                 (Some((folder, chosen, _)), _) if *folder == p.folder => {
                                     (**chosen).clone()
                                 }
@@ -1119,8 +1137,10 @@ impl App {
         }
         // Held apart while drawn, so the rest of the picker can change beside it.
         let listed = p.files.take();
-        let title = if p.delete {
+        let title = if p.what_for == PickFor::Delete {
             "Choose files to delete from the phone"
+        } else if p.what_for == PickFor::Small {
+            "Choose photos to make small copies of"
         } else if p.phone {
             "Choose single files to back up"
         } else if self.tab == Tab::Transfer {
@@ -1283,8 +1303,13 @@ impl App {
             && let Some(p) = self.picker.take()
             && let Some(Ok(list)) = p.files
         {
-            if p.delete {
-                self.free_pick = Some((p.folder, p.chosen.into_set()));
+            let chosen_before = match p.what_for {
+                PickFor::Restore => None,
+                PickFor::Delete => Some(&mut self.free_pick),
+                PickFor::Small => Some(&mut self.small_pick),
+            };
+            if let Some(keep) = chosen_before {
+                *keep = Some((p.folder, p.chosen.into_set()));
                 return;
             }
             // All or none ticked: the backup goes by type, folder and size again.
@@ -1595,7 +1620,7 @@ mod tests {
             asked: Vec::new(),
             ask,
             rx,
-            delete: false,
+            what_for: PickFor::Restore,
             dirs: folders_of(&list),
             dir: None,
             rows: (0..list.len()).collect(),
@@ -1982,7 +2007,7 @@ mod tests {
             ctx.clone(),
             crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
         );
-        app.open_picker(&ctx, root.to_path_buf(), false);
+        app.open_picker(&ctx, root.to_path_buf(), PickFor::Restore);
         let p = app.picker.as_mut().unwrap();
         // The worker's message carries the folders, the rows in name order and every file.
         let found =

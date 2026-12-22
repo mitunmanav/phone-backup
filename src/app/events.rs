@@ -309,6 +309,7 @@ impl App {
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);
+        self.small_pick.take_if(|(f, _)| f == path);
         self.export_msg.take_if(|(f, _)| f.starts_with(path));
         self.size_cache.remove(path);
     }

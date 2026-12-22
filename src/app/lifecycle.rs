@@ -41,7 +41,16 @@ pub(crate) fn still_stopping_words(stoppable: bool, messages_app: bool) -> (&'st
 pub(crate) fn tool_can_stop(tool: &str) -> bool {
     matches!(
         tool,
-        "photos" | "search" | "import" | "dupes" | "heic" | "phone" | "zip" | "manage" | "home"
+        "photos"
+            | "search"
+            | "import"
+            | "dupes"
+            | "heic"
+            | "small"
+            | "phone"
+            | "zip"
+            | "manage"
+            | "home"
     )
 }
 

@@ -654,6 +654,8 @@ struct App {
     ticked: HashSet<PathBuf>,
     /// Files chosen to delete from the phone: (backup folder, files).
     free_pick: Option<(PathBuf, HashSet<PathBuf>)>,
+    /// Photos of a backup chosen to make small copies of.
+    small_pick: Option<(PathBuf, HashSet<PathBuf>)>,
     /// A delete waiting for the user's yes.
     confirm: Option<Confirm>,
     scrcpy: Option<PathBuf>,
@@ -1075,6 +1077,7 @@ impl App {
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,
+            small_pick: None,
             confirm: None,
             scrcpy: None,
             reading: None,

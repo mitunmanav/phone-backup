@@ -16,7 +16,7 @@
 mod calendar;
 mod format;
 mod pages;
-mod photo_date;
+pub(crate) mod photo_date;
 mod photos;
 mod read;
 mod text;

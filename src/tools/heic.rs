@@ -15,13 +15,13 @@ const EXIF_MAX: usize = 65_527;
 const ICC_MAX: usize = 255 * 65_519;
 
 /// The biggest HEIC file converted: the whole file is read into memory first.
-const MAX_FILE: u64 = 100 * 1024 * 1024;
+pub(super) const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 /// The most memory a picture's pixels may take while it is converted: the decoder's copy, a
 /// byte for each colour (and alpha) of each pixel, and the RGB copy made of it for the JPG,
 /// three more. A picture over this (or a damaged or made-up size) could use up the computer's
 /// memory and close the app. A 100 megapixel colour photo fits.
-const MAX_PIXEL_BYTES: u64 = 600_000_000;
+pub(super) const MAX_PIXEL_BYTES: u64 = 600_000_000;
 
 /// What [`to_jpg_bytes`] says for a picture over [`MAX_PIXEL_BYTES`].
 const TOO_LARGE: &str = "too large";
@@ -262,7 +262,7 @@ impl Photos<'_> {
 
 /// The photo at `src`, or None when it holds more than `limit` bytes: it may have grown since it
 /// was listed at `listed` bytes, so no more than `limit` is ever read.
-fn read_at_most(
+pub(super) fn read_at_most(
     src: &Path,
     limit: u64,
     listed: u64,
@@ -382,7 +382,7 @@ fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> Result<(), String>
 }
 
 /// True when the file ends with a JPG's end mark. Only the last two bytes are read.
-fn ends_whole(path: &Path) -> bool {
+pub(super) fn ends_whole(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let mut end = [0; 2];
     fs::File::open(path)
@@ -394,7 +394,7 @@ fn ends_whole(path: &Path) -> bool {
 }
 
 /// True when both files have the same time, give or take the 2 seconds an older drive keeps.
-fn same_time(a: &Path, b: &Path) -> bool {
+pub(super) fn same_time(a: &Path, b: &Path) -> bool {
     let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     match (time(a), time(b)) {
         (Some(a), Some(b)) => {
@@ -406,13 +406,13 @@ fn same_time(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn set_time(path: &Path, t: std::time::SystemTime) {
+pub(super) fn set_time(path: &Path, t: std::time::SystemTime) {
     if let Ok(f) = fs::File::options().write(true).open(path) {
         let _ = f.set_modified(t);
     }
 }
 
-fn name(path: &Path) -> String {
+pub(super) fn name(path: &Path) -> String {
     store::plain_path(path)
         .file_name()
         .unwrap_or_default()
@@ -444,7 +444,7 @@ pub fn fuzz_heic(data: &[u8]) {
 }
 
 /// Runs `f`, with a panic as an error.
-fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+pub(super) fn unpanicked<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
         .map_err(|_| "the picture could not be decoded".to_string())
 }
@@ -460,13 +460,13 @@ fn decoder(
 }
 
 /// A HEIC photo's pixels, upright, with its Exif and its colour profile as the file holds them.
-struct Decoded {
-    picture: image::DynamicImage,
-    exif: Option<Vec<u8>>,
-    icc: Option<Vec<u8>>,
+pub(super) struct Decoded {
+    pub(super) picture: image::DynamicImage,
+    pub(super) exif: Option<Vec<u8>>,
+    pub(super) icc: Option<Vec<u8>>,
 }
 
-fn decoded(data: &[u8]) -> Result<Decoded, String> {
+pub(super) fn decoded(data: &[u8]) -> Result<Decoded, String> {
     let mut d = decoder(data);
     // The picture's size is read from its header, before any pixels are made.
     d.decode_headers().map_err(|e| format!("{e:?}"))?;
@@ -499,6 +499,7 @@ fn decoded_to_jpg(data: &[u8]) -> Result<(Vec<u8>, bool), String> {
     let photo = decoded(data)?;
     encode_jpg(
         &photo.picture.into_rgb8(),
+        QUALITY,
         photo.exif.map(upright),
         photo.icc,
     )
@@ -534,17 +535,21 @@ fn too_big(w: usize, h: usize, colours: usize) -> bool {
         > MAX_PIXEL_BYTES
 }
 
-/// A picture as a JPG of quality 90 in memory, and whether `exif` is in it: none given, too big
+/// The quality of the JPGs made of HEIC photos.
+const QUALITY: u8 = 90;
+
+/// A picture as a JPG of `quality` in memory, and whether `exif` is in it: none given, too big
 /// for a JPG, or refused by the encoder leaves it out. The colour profile `icc` goes in with it
 /// when it fits, so a photo taken in a wide colour space keeps its colours.
-fn encode_jpg(
+pub(super) fn encode_jpg(
     rgb: &image::RgbImage,
+    quality: u8,
     exif: Option<Vec<u8>>,
     icc: Option<Vec<u8>>,
 ) -> Result<(Vec<u8>, bool), String> {
     use image::ImageEncoder;
     let mut out = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
     let kept = exif
         .filter(|e| e.len() <= EXIF_MAX)
         .is_some_and(|exif| enc.set_exif_metadata(exif).is_ok());
@@ -568,7 +573,7 @@ fn is_tiff(b: &[u8]) -> bool {
 
 /// The Exif from a HEIC file without what may come before its TIFF header: the 4-byte offset
 /// HEIF puts in front, and "Exif\0\0". A JPG adds its own "Exif\0\0".
-fn tiff_of(exif: Vec<u8>) -> Vec<u8> {
+pub(super) fn tiff_of(exif: Vec<u8>) -> Vec<u8> {
     let after_name = |b: &[u8]| b.strip_prefix(b"Exif\0\0").map(<[u8]>::to_vec);
     if is_tiff(&exif) {
         return exif;
@@ -687,14 +692,14 @@ mod tests {
 
     #[test]
     fn a_jpg_keeps_exif_that_fits() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), QUALITY, Some(exif(100)), None).unwrap();
         assert!(jpg.windows(6).any(|w| w == b"Exif\0\0"));
         assert_eq!(image::load_from_memory(&jpg).unwrap().width(), 4);
     }
 
     #[test]
     fn exif_too_big_for_a_jpg_is_left_out() {
-        let (jpg, _) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), QUALITY, Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!jpg.windows(6).any(|w| w == b"Exif\0\0"));
         let back = image::load_from_memory(&jpg).unwrap();
         assert_eq!((back.width(), back.height()), (4, 3));
@@ -704,11 +709,11 @@ mod tests {
     fn a_jpg_saved_without_its_photo_details_is_counted() {
         // Each JPG made says whether the photo's details went in; heic_until counts the ones
         // that did not.
-        let (with, kept) = encode_jpg(&picture(), Some(exif(100)), None).unwrap();
+        let (with, kept) = encode_jpg(&picture(), QUALITY, Some(exif(100)), None).unwrap();
         assert!(kept && with.windows(6).any(|w| w == b"Exif\0\0"));
-        let (without, kept) = encode_jpg(&picture(), None, None).unwrap();
+        let (without, kept) = encode_jpg(&picture(), QUALITY, None, None).unwrap();
         assert!(!kept && !without.windows(6).any(|w| w == b"Exif\0\0"));
-        let (_, kept) = encode_jpg(&picture(), Some(exif(EXIF_MAX + 1)), None).unwrap();
+        let (_, kept) = encode_jpg(&picture(), QUALITY, Some(exif(EXIF_MAX + 1)), None).unwrap();
         assert!(!kept);
     }
 
@@ -716,8 +721,8 @@ mod tests {
     fn a_jpg_keeps_the_photos_colour_profile() {
         let profile = b"a made-up colour profile".to_vec();
 
-        let (with, _) = encode_jpg(&picture(), None, Some(profile.clone())).unwrap();
-        let (without, _) = encode_jpg(&picture(), None, None).unwrap();
+        let (with, _) = encode_jpg(&picture(), QUALITY, None, Some(profile.clone())).unwrap();
+        let (without, _) = encode_jpg(&picture(), QUALITY, None, None).unwrap();
 
         let segment = [&b"ICC_PROFILE\0\x01\x01"[..], &profile].concat();
         assert!(with.windows(segment.len()).any(|w| w == segment));
@@ -727,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_colour_profile_too_big_for_a_jpg_is_left_out() {
-        let (jpg, _) = encode_jpg(&picture(), None, Some(vec![0; ICC_MAX + 1])).unwrap();
+        let (jpg, _) = encode_jpg(&picture(), QUALITY, None, Some(vec![0; ICC_MAX + 1])).unwrap();
 
         assert!(!jpg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
     }

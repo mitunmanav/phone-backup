@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         id: "read",
         short: "Read",
@@ -102,6 +102,16 @@ const TOOLS: [Tool; 13] = [
         safe: "Your HEIC photos stay as they are.",
         input: ("\u{E8B9}", "HEIC photos"),
         output: ("\u{EB9F}", "JPG copies"),
+    },
+    Tool {
+        id: "small",
+        short: "Small copies",
+        name: "Small copies of photos",
+        note: "Saves small JPG copies of the photos you choose, at most 2048 pixels long, for sending or sharing. They go in the backup's exports folder.",
+        glyph: "\u{EB9F}",
+        safe: "Your photos stay as they are. A copy keeps its date and leaves out the place it was taken.",
+        input: ("\u{E91B}", "Photos you choose"),
+        output: ("\u{EB9F}", "Small copies to share"),
     },
     Tool {
         id: "contacts",
@@ -503,8 +513,11 @@ impl App {
                 wrapped(ui, txt(note, 12.0, 400.0, t.muted));
             }
         };
-        let chosen = self
-            .free_pick
+        let picked_for = match k.id {
+            "small" => &self.small_pick,
+            _ => &self.free_pick,
+        };
+        let chosen = picked_for
             .as_ref()
             .filter(|(f, _)| Some(f) == folder.as_ref())
             .map(|(_, c)| c.clone())
@@ -554,6 +567,8 @@ impl App {
                     "For Google Takeout, unpack the .zip first, then choose the folder.",
                 ),
                 _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
+                "small" if chosen.is_empty() => hint(ui, "Choose the photos", ""),
+                "small" => hint(ui, &format!("{} chosen", files(chosen.len())), ""),
                 "phone" if chosen.is_empty() => hint(ui, "Choose what to delete", ""),
                 "phone" if serial.is_none() => hint(
                     ui,
@@ -683,6 +698,32 @@ impl App {
                         });
                     }
                 }
+                "small" => {
+                    let done = matches!(self.tool_result("small"), Some(Ok(_)));
+                    let made = folder.as_ref().map(|f| f.join("exports").join("small"));
+                    if done
+                        && let Some(small) = made.filter(|d| d.is_dir())
+                        && primary(ui, t, "Open the folder", true)
+                    {
+                        let _ = phone::start_alone(phone::explorer().arg(small));
+                    }
+                    if !done
+                        && primary(ui, t, "Make small copies", can && !chosen.is_empty())
+                        && let Some(f) = folder.clone()
+                        && !self.ask_password(&f, true)
+                    {
+                        let chosen: Vec<PathBuf> = chosen.iter().cloned().collect();
+                        self.run_tool("small", move |say| {
+                            tools::Done::Text(tools::small_copies(&f, &chosen, say))
+                        });
+                    }
+                    if quiet(ui, t, "Choose photos…", can).clicked()
+                        && let Some(f) = folder.clone()
+                    {
+                        self.tool_msg.take_if(|(tool, _)| *tool == "small");
+                        self.open_picker(ui.ctx(), f, PickFor::Small);
+                    }
+                }
                 "contacts" => {
                     // Undoing leaves a message too, and there is then nothing to undo.
                     let merged = matches!(
@@ -729,7 +770,7 @@ impl App {
                     if quiet(ui, t, "Choose files…", can).clicked()
                         && let Some(f) = folder.clone()
                     {
-                        self.open_picker(ui.ctx(), f, true);
+                        self.open_picker(ui.ctx(), f, PickFor::Delete);
                     }
                 }
                 _ => match &self.scrcpy {
@@ -1309,6 +1350,10 @@ fn stop_words(tool: &str) -> Option<(&'static str, &'static str)> {
         "heic" => (
             "Stop making JPG copies?",
             "Copies made so far are kept. The HEIC photos are not changed.",
+        ),
+        "small" => (
+            "Stop making small copies?",
+            "Copies made so far are kept. Your photos are not changed.",
         ),
         "phone" => (
             "Stop freeing up space?",

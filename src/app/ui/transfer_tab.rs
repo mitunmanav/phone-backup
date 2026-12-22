@@ -387,7 +387,7 @@ impl App {
             .clicked()
             && let Some(folder) = folder
         {
-            self.open_picker(ui.ctx(), folder, false);
+            self.open_picker(ui.ctx(), folder, PickFor::Restore);
         }
         let label = "Back up the second phone first";
         plate(

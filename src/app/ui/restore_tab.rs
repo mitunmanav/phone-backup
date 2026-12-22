@@ -608,7 +608,7 @@ impl App {
             .clicked()
             && let Some(path) = path
         {
-            self.open_picker(ui.ctx(), path, false);
+            self.open_picker(ui.ctx(), path, PickFor::Restore);
         }
         if let Some(b) = &folder {
             let root = restore::backup_root(b).to_path_buf();
