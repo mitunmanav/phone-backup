@@ -383,6 +383,7 @@ mod tests {
                 height: 1,
                 work: false,
             }],
+            own_backups: Vec::new(),
         }
     }
 

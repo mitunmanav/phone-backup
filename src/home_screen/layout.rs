@@ -126,6 +126,9 @@ pub struct Layout {
     /// How many places the dock has, when the home screen app said it.
     pub dock: Option<u32>,
     pub items: Vec<Item>,
+    /// Where the home screen app's own backup files are on the phone, newest first, for an app
+    /// that keeps one (see `own_backup`).
+    pub own_backups: Vec<String>,
 }
 
 impl Layout {
@@ -248,6 +251,7 @@ impl Layout {
             "home_app": self.home_app,
             "grid": self.grid.map(|g| json!({ "columns": g.columns, "rows": g.rows })),
             "dock": self.dock,
+            "own_backups": self.own_backups,
             "items": self.items.iter().map(|i| json!({
                 "id": i.id,
                 "kind": i.kind.word(),
@@ -323,6 +327,15 @@ impl Layout {
             grid,
             dock: num(&v, "dock"),
             items,
+            own_backups: v
+                .get("own_backups")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -441,6 +454,7 @@ mod tests {
                 app(5, "Files", Place::Folder { folder: 9, rank: 0 }),
                 app(6, "Clock", Place::SomeFolder { rank: 0 }),
             ],
+            own_backups: Vec::new(),
         }
     }
 

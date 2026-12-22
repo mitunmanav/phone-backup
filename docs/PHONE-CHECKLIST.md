@@ -886,3 +886,8 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
 202. [manual] Do step 201 once on a phone whose grid is smaller than the first phone's (such as
      4 by 5 after 5 by 6). Look for: the steps say which apps got new places, and those are
      where the steps say.
+203. [manual] On a phone using Nova Launcher, make a Nova backup to the phone, then back up
+     with files and apps and restore to a second phone with Nova installed. Look for: the
+     backup's result names the .novabackup file as saved, the restore's result names where it
+     was put back and the buttons to press in Nova, and restoring it there brings the layout.
+     Do it once with Lawnchair, and once on a Samsung phone with Home Up.

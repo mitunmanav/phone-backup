@@ -24,6 +24,14 @@ pub enum Read {
 }
 
 impl Read {
+    /// The home screen app's package name.
+    pub fn home_app(&self) -> &str {
+        match self {
+            Read::Saved(layout) => &layout.home_app,
+            Read::NotShared { home_app } => home_app,
+        }
+    }
+
     /// The line a backup's result shows for it.
     pub fn line(&self) -> String {
         match self {
@@ -105,6 +113,7 @@ pub(super) fn parse_answer(said: &str) -> Result<Read, String> {
         grid,
         dock,
         items,
+        own_backups: Vec::new(),
     }))
 }
 

@@ -438,6 +438,7 @@ mod tests {
                 },
                 app(5, "Files", Place::Folder { folder: 4, rank: 0 }),
             ],
+            own_backups: Vec::new(),
         }
     }
 

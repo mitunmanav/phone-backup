@@ -843,6 +843,7 @@ mod tests {
             }),
             dock: Some(4),
             items,
+            own_backups: Vec::new(),
         }
     }
 

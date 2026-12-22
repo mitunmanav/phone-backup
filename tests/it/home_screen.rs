@@ -88,6 +88,7 @@ pub fn pixel_home() -> Layout {
             icon(7, Kind::App, "Phone", Place::Dock { slot: 0 }),
             icon(8, Kind::App, "Messages", Place::Dock { slot: 1 }),
         ],
+        own_backups: Vec::new(),
     }
 }
 
@@ -198,4 +199,38 @@ fn a_restore_check_puts_nothing_on_the_phone() {
         said.contains("The old home screen (2 pages, 6 icons, 1 folder and 1 widget) goes on the phone as pictures, one per page."),
         "{said}"
     );
+}
+
+#[test]
+fn nova_launchers_own_backup_is_noted_and_named_after_a_restore() {
+    let old = FakePhone::new();
+    let mut home = FakeHome::launcher3(pixel_home());
+    home.package = "com.teslacoilsw.launcher".into();
+    home.shares = false;
+    old.home_screen(home);
+    old.put("/sdcard/Download/2026-12-20.novabackup", "nova layout");
+    let dest = folder();
+    let both = Pick {
+        files: true,
+        ..pick()
+    };
+
+    let s = adb_backup(&old, "Pixel", dest.path(), both.clone(), &quiet).unwrap();
+
+    assert!(
+        s.notes.contains(
+            &"Nova Launcher's own home screen backup (/sdcard/Download/2026-12-20.novabackup) is saved with the phone's files."
+                .to_string()
+        ),
+        "{:?}",
+        s.notes
+    );
+    let new = FakePhone::new();
+    let (said, _) =
+        restore_version(&new, "Pixel", &s.root, both, None, None, false, &quiet).unwrap();
+    assert!(
+        said.contains("Nova Launcher keeps its own home screen backup, put back at /sdcard/Download/2026-12-20.novabackup when the phone's files are restored. To bring the layout back, open Nova Settings, Backup & import, Restore or manage backups, and pick it."),
+        "{said}"
+    );
+    assert!(new.pushed().iter().any(|p| p.ends_with(".novabackup")));
 }

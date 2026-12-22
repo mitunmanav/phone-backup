@@ -147,6 +147,7 @@ pub fn fit(
         grid: Some(grid),
         dock: dock.or(saved.dock),
         items: placed,
+        own_backups: saved.own_backups.clone(),
     };
     out
 }
@@ -236,6 +237,7 @@ mod tests {
             }),
             dock: Some(5),
             items,
+            own_backups: Vec::new(),
         }
     }
 

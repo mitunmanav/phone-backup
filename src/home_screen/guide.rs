@@ -244,6 +244,7 @@ mod tests {
                     },
                 ),
             ],
+            own_backups: Vec::new(),
         }
     }
 

@@ -16,9 +16,13 @@ pub const PHONE_FOLDER: &str = "/sdcard/Pictures/Phone Backup/Home screen";
 /// other parts give). Nothing when the backup holds no home screen. With `check`, only says
 /// what would happen.
 pub fn put_back(phone: &dyn Device, root: &Path, check: bool) -> (String, usize) {
-    let Some(layout) = saved(root).filter(|l| !l.items.is_empty()) else {
+    let Some(layout) = saved(root) else {
         return (String::new(), 0);
     };
+    let own = super::own_backup_line(&layout.home_app, &layout.own_backups);
+    if layout.items.is_empty() {
+        return (own.unwrap_or_default(), 0);
+    }
     if check {
         return (
             format!(
@@ -42,7 +46,8 @@ pub fn put_back(phone: &dyn Device, root: &Path, check: bool) -> (String, usize)
             "The pictures of the old home screen could not be put on the phone ({e}). Tools, Home screen still shows them, with the steps to put it back."
         ),
     };
-    (line, 0)
+    let lines: Vec<String> = std::iter::once(line).chain(own).collect();
+    (lines.join("\n"), 0)
 }
 
 /// Puts one picture per page of `layout` in [`PHONE_FOLDER`] and asks the phone to show them in

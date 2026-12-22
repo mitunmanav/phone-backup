@@ -775,8 +775,26 @@ pub fn adb_backup_run(
         match crate::home_screen::read_home_screen(phone) {
             Ok(read) => {
                 notes.push(read.line());
+                // A home screen app with a backup of its own: where its files are.
+                let own = crate::home_screen::find_own_backups(phone, read.home_app());
+                notes.extend(crate::home_screen::saved_note(
+                    read.home_app(),
+                    &own,
+                    pick.files,
+                ));
                 match read {
-                    crate::home_screen::Read::Saved(layout) => Some(layout.to_json()),
+                    crate::home_screen::Read::Saved(mut layout) => {
+                        layout.own_backups = own;
+                        Some(layout.to_json())
+                    }
+                    crate::home_screen::Read::NotShared { home_app } if !own.is_empty() => Some(
+                        crate::home_screen::Layout {
+                            home_app,
+                            own_backups: own,
+                            ..Default::default()
+                        }
+                        .to_json(),
+                    ),
                     crate::home_screen::Read::NotShared { .. } => None,
                 }
             }

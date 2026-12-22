@@ -1208,6 +1208,24 @@ impl FakePhone {
                 _ => "Unknown command\n".into(),
             });
         }
+        // A home screen app's own backup files, by the end of their names, newest first.
+        if line.starts_with("find /sdcard/ -maxdepth 5 -type f \\(")
+            && let Some(end) = line
+                .split("-name '*")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+        {
+            return Ok(s
+                .files
+                .iter()
+                .filter(|(p, _)| {
+                    p.starts_with("/sdcard/")
+                        && p.ends_with(end)
+                        && !p.starts_with("/sdcard/Android/")
+                })
+                .map(|(p, (_, t))| format!("{t} {p}\n"))
+                .collect());
+        }
         if line.contains("echo \"__pb_home") {
             return Ok(match &s.home {
                 Some(home) => home.read_answer(),
