@@ -2,13 +2,16 @@
 //! backup, shown as a map, and put back after a restore by a step-by-step guide or, on phones
 //! that allow it, by the app arranging the icons itself while the user watches.
 
+mod arrange;
 mod fit;
 mod guide;
 mod layout;
 mod picture;
 mod put_back;
 mod read;
+mod screen;
 
+pub use arrange::{Arranged, Stopped, arrange};
 pub use fit::{Fitted, LeftOut, fit, placed_by_touch};
 pub use guide::{Step, guide, progress};
 pub use layout::{FILE, Grid, Item, Kind, Layout, Place, home_app_name, saved};

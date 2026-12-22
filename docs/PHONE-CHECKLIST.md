@@ -870,3 +870,6 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
 198. [manual] Restore the backup of step 196 with apps to a second phone. Look for: the result
      says the pictures are in Pictures > Phone Backup > Home screen, and the phone's gallery
      shows one picture per page with every app, the folder and the widget where they were.
+199. [auto: `icons_are_moved_into_a_folder_on_another_page_and_put_back`] On the emulator,
+     arranging moves an app to a new page and two into a folder named Test, then puts the home
+     screen back as it was.
