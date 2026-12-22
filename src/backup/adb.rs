@@ -681,7 +681,12 @@ pub fn adb_backup_run(
             (sums_before, sums_damaged),
             &disk,
             &rec,
-            (pick.personal, pick.keep_helper, pick.blocked),
+            (
+                pick.personal,
+                pick.keep_helper,
+                pick.blocked,
+                pick.conversations.as_ref(),
+            ),
             report,
         )?;
         (sums_before, sums_damaged, unread) = (sums, false, n);
@@ -1639,7 +1644,7 @@ fn personal_first(
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
     disk: &Disk,
     rec: &Recorder,
-    picked: ([bool; 4], bool, bool),
+    picked: ([bool; 4], bool, bool, Option<&BTreeSet<String>>),
     report: &dyn Fn(Msg),
 ) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
@@ -1679,7 +1684,12 @@ fn save_personal(
     phone: &dyn Device,
     root: &Path,
     rec: &Recorder,
-    (kinds, keep_helper, blocked): ([bool; 4], bool, bool),
+    (kinds, keep_helper, blocked, conversations): (
+        [bool; 4],
+        bool,
+        bool,
+        Option<&BTreeSet<String>>,
+    ),
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
@@ -1711,6 +1721,8 @@ fn save_personal(
         .iter()
         .filter(|(label, ..)| kinds.get(kind_of(label)).copied().unwrap_or(false));
     let total = kinds.iter().filter(|on| **on).count();
+    // Messages kept of all read, when only some conversations are saved.
+    let mut chosen_kept: Option<(usize, usize)> = None;
     for &(label, file, query) in picked {
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
@@ -1739,7 +1751,7 @@ fn save_personal(
             keys,
             helper.as_ref().and_then(|h| h.read(file)),
         );
-        let (text, json) = (fuller.text, fuller.json);
+        let (mut text, mut json) = (fuller.text, fuller.json);
         // A cut-off answer still starts with "Row:" and would replace the last full copy.
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
@@ -1755,6 +1767,23 @@ fn save_personal(
             out.notes.push(note);
         }
         let mut kept = if ok { Kept::Saved } else { Kept::Refused };
+        // Only the chosen conversations' messages are kept, so only their pictures are copied.
+        if ok
+            && let Some(chosen) = conversations
+            && ["sms.txt", "mms.txt"].contains(&file)
+        {
+            let only = if file == "sms.txt" {
+                crate::conversations::keep_sms(&text, json.as_deref(), chosen)
+            } else {
+                crate::conversations::keep_mms(&text, chosen)
+            };
+            chosen_kept = Some(
+                chosen_kept.map_or((only.kept, only.of), |(k, o): (usize, usize)| {
+                    (k.saturating_add(only.kept), o.saturating_add(only.of))
+                }),
+            );
+            (text, json) = (only.text, only.json);
+        }
         if ok {
             if file == "mms.txt" {
                 let saving = |done: usize, total: usize| {
@@ -1769,7 +1798,13 @@ fn save_personal(
                     })
                 };
                 let mms = dir.at(&BackupRel::fixed("mms"));
-                let att = mms_attachments(phone, &mms, rec, &text, &saving);
+                // With only some conversations, the files of their messages alone.
+                let only: Option<HashSet<String>> = conversations.map(|_| {
+                    mms_tables(&text)
+                        .map(|(list, ..)| list.into_iter().map(|[id, ..]| id).collect())
+                        .unwrap_or_default()
+                });
+                let att = mms_attachments(phone, &mms, rec, &text, &saving, only.as_ref());
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }
@@ -1788,6 +1823,10 @@ fn save_personal(
             }
         }
         out.saved.push((label, kept));
+    }
+    if let (Some((kept, of)), Some(chosen)) = (chosen_kept, conversations) {
+        out.notes
+            .push(crate::conversations::line(kept, of, chosen.len()));
     }
     let mut helper = helper;
     // The parts of the phone's setup only the helper reaches, saved beside the personal data.
@@ -2113,7 +2152,13 @@ mod tests {
         phone.pulls_before_stop = 0;
         phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let out = save_personal(&phone, dir.path(), &rec, ([true; 4], false, false), &|_| {});
+        let out = save_personal(
+            &phone,
+            dir.path(),
+            &rec,
+            ([true; 4], false, false, None),
+            &|_| {},
+        );
 
         assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);

@@ -79,12 +79,27 @@ pub(crate) fn mms_attachments(
     rec: &Recorder,
     mms: &str,
     saving: &dyn Fn(usize, usize),
+    only: Option<&HashSet<String>>,
 ) -> Attachments {
-    let parts = phone
+    let mut parts = phone
         .shell(&ended(
             "content query --uri content://mms/part --projection _id:mid:ct:cl",
         ))
         .unwrap_or_default();
+    // Only some conversations are saved: the files of other messages are not read.
+    if let Some(ids) = only {
+        parts = parts
+            .lines()
+            .filter(|row| !matches!(mms_part(row), PartRow::File(_, mid, _) if !ids.contains(mid)))
+            .map(|row| format!("{row}\n"))
+            .collect();
+        if !parts.lines().any(|row| row.starts_with("Row:")) {
+            return Attachments {
+                all_saved: true,
+                ..Attachments::default()
+            };
+        }
+    }
     let read = |id: u64| {
         let bytes = phone.exec_out(&read_part(id));
         // Stop or an unplug cuts the read short; a short file would be kept for good.
@@ -1222,7 +1237,14 @@ mod tests {
             let rec = Recorder::start(root.path(), "test").unwrap();
 
             let phone = AdbDevice::new(serial.as_str());
-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
+            let got = mms_attachments(
+                &phone,
+                &root.path().join("data/mms"),
+                &rec,
+                "",
+                &|_, _| {},
+                None,
+            );
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             // Android 6 does not let the shell add messages, so the seed may have none.

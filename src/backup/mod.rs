@@ -144,6 +144,9 @@ pub struct Pick {
     /// Blocked numbers are saved, and put back by a restore, with personal data. Off by
     /// default: the phone asks to make the helper its messages app for a moment.
     pub blocked: bool,
+    /// Only the text and picture messages of these conversations (see [`crate::conversations`])
+    /// are saved, or put back by a restore; None for every conversation.
+    pub conversations: Option<BTreeSet<String>>,
 }
 
 impl Default for Pick {
@@ -165,6 +168,7 @@ impl Default for Pick {
             skip: BTreeSet::new(),
             only_apps: None,
             blocked: false,
+            conversations: None,
         }
     }
 }
