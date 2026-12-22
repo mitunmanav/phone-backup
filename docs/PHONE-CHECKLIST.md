@@ -627,6 +627,12 @@ Numbers 154 to 216 belong to branches of later versions.
      right after plugging it in. Look for: the folders can be ticked within a few seconds, and
      their sizes come later.
 
+222. [manual] Linux, drive health: in GNOME Disks, compare "Assessment" of the backup drive with the app.
+     Look for: a drive Disks calls OK gives no warning on the Backup page. If you have one it calls
+     failing, the Backup page says so.
+223. [manual] Linux: steps 217 to 221 again, with the package installed. For step 220, the way by hand
+     names the folder in the home folder where platform-tools goes.
+
 ## Linux
 
 On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fedora), with the
