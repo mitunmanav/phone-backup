@@ -25,6 +25,7 @@ pub mod search;
 pub mod sell;
 pub mod setup;
 pub mod store;
+pub mod texts;
 pub mod tools;
 pub mod whatsapp;
 pub mod words;

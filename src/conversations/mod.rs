@@ -158,12 +158,29 @@ pub(crate) fn keep_mms(text: &str, chosen: &BTreeSet<String>) -> Kept {
         })
         .collect();
     let ids: BTreeSet<&str> = kept.iter().map(|m| m[0].as_str()).collect();
-    let mut out = rows_text(kept.iter().map(|m| &m[..]), &MMS_KEYS);
-    out.push_str("\nParts:\n");
     let parts: Vec<&[String; 5]> = parts
         .iter()
         .filter(|p| ids.contains(p[1].as_str()))
         .collect();
+    let people: Vec<&[String; 3]> = kept.iter().flat_map(|m| people_of(&m[0])).collect();
+    let out = mms_text(&kept, &parts, &people);
+    Kept {
+        text: out,
+        json: None,
+        kept: kept.len(),
+        of: list.len(),
+    }
+}
+
+/// mms.txt with these messages, their parts and their people, in the form `content query` prints
+/// them.
+pub(crate) fn mms_text(
+    list: &[&[String; 4]],
+    parts: &[&[String; 5]],
+    people: &[&[String; 3]],
+) -> String {
+    let mut out = rows_text(list.iter().map(|m| &m[..]), &MMS_KEYS);
+    out.push_str("\nParts:\n");
     // Backups from before part ids were saved list parts without them.
     if parts.iter().any(|p| p[0].is_empty()) {
         out += &rows_text(
@@ -174,16 +191,15 @@ pub(crate) fn keep_mms(text: &str, chosen: &BTreeSet<String>) -> Kept {
         out += &rows_text(parts.iter().map(|p| &p[..]), &PART_KEYS);
     }
     out.push_str("\nAddresses:\n");
-    for m in &kept {
-        let rows = people_of(&m[0]);
+    let mut of: HashMap<&str, Vec<&[String; 3]>> = HashMap::new();
+    for person in people {
+        of.entry(person[0].as_str()).or_default().push(person);
+    }
+    for m in list {
+        let rows = of.get(m[0].as_str()).map_or(&[][..], Vec::as_slice);
         out += &rows_text(rows.iter().map(|p| &p[..]), &["msg_id", "address", "type"]);
     }
-    Kept {
-        text: out,
-        json: None,
-        kept: kept.len(),
-        of: list.len(),
-    }
+    out
 }
 
 /// Rows as `content query` prints them, numbered from 0, an empty value as NULL; "No result

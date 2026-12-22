@@ -83,6 +83,9 @@ pub(super) fn keep(root: &Path, deleted: bool, cards: &[(&Person, &Card)]) -> Re
     let at = place(root, &name).ok_or("This computer gave no time.")?;
     let written = store::write_file(root, &at, text.as_bytes()).map_err(|e| halt(root, &e))?;
     let back = store::read_file(&written).map_err(|e| halt(root, &e))?;
+    // So Verify checks it with the rest. Without it the copy is still there and readable.
+    let listed = std::slice::from_ref(&written);
+    let _ = crate::backup::update_sums(root, listed, listed, &|_| {});
     if back.as_slice() != text.as_bytes() {
         return Err("The copy kept first did not read back as written, so nothing on the phone was changed. Check the backup drive.".into());
     }
@@ -144,7 +147,7 @@ pub fn copies(root: &Path) -> Result<Vec<Copy>, Halt> {
 }
 
 /// "2026-12-22_183005" as "2026-12-22 18:30".
-fn when(stamp: &str) -> String {
+pub(crate) fn when(stamp: &str) -> String {
     let (day, time) = stamp.split_once('_').unwrap_or((stamp, ""));
     match (time.get(..2), time.get(2..4)) {
         (Some(h), Some(m)) => format!("{day} {h}:{m}"),

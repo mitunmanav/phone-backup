@@ -22,6 +22,7 @@ mod twins;
 
 pub use change::{Changed, Phone, add, delete, join, put_back, read, save, split};
 pub use draft::{Draft, Entry, Photo, Sort};
+pub(crate) use earlier::when as kept_when;
 pub use earlier::{Copy, copies};
 pub use files::{Layout, Opened, READS, open_files, save_file};
 pub use read::{Account, Card, Detail, Person};

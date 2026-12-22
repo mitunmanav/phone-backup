@@ -151,7 +151,7 @@ pub struct Role {
     before: String,
     /// The answer to the last ask, as the helper keeps it: "<ask id>:denied" after a no.
     answer: String,
-    /// Each screen the phone was asked to open: "ask" or "default apps".
+    /// Each screen the phone was asked to open: "ask", "sending" or "default apps".
     pub screens: Vec<String>,
     /// What the helper's notice did, in order: "backup" when a backup opened it, "closed" when
     /// the PC closed it.
@@ -174,6 +174,8 @@ impl Role {
                 Asked::Refuses => self.answer = format!("{ask}:denied"),
                 Asked::Ignores => {}
             }
+        } else if line.contains("--ez sending true") {
+            self.screens.push("sending".into());
         } else if line.contains(".NoticeActivity") {
             let what = if line.contains("--ez done true") {
                 "closed"

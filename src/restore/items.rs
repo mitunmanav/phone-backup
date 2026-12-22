@@ -48,7 +48,7 @@ pub(super) fn data_path(root: &Path, version: Option<&AsOf>, name: &str) -> Opti
 /// and whether the helper's full copy (JSON) was there but not used, so only the plain text's
 /// fields come back. Empty when the backup does not hold that kind; None when it does but its
 /// copy could not be read (a damaged or still locked sealed copy).
-pub(super) fn saved_items(
+pub(crate) fn saved_items(
     root: &Path,
     version: Option<&AsOf>,
     kind: &str,

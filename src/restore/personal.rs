@@ -819,6 +819,8 @@ pub(crate) enum RoleFor {
     Restore,
     /// A backup reads the blocked numbers.
     Blocked,
+    /// The user deletes messages from this computer.
+    Delete,
 }
 
 impl RoleFor {
@@ -830,6 +832,7 @@ impl RoleFor {
             RoleFor::Blocked => {
                 "The phone stopped answering, so blocked numbers were not saved this time."
             }
+            RoleFor::Delete => "The phone stopped answering, so no message was deleted.",
         }
     }
 
@@ -841,6 +844,9 @@ impl RoleFor {
             RoleFor::Blocked => format!(
                 "Blocked numbers were not saved: on {phone}, Phone Backup Helper was not chosen as the messages app. Back up again and choose it when the phone asks, or untick Blocked numbers."
             ),
+            RoleFor::Delete => format!(
+                "No message was deleted: on {phone}, Phone Backup Helper was not chosen as the messages app. Try again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
+            ),
         }
     }
 
@@ -851,6 +857,9 @@ impl RoleFor {
             }
             RoleFor::Blocked => {
                 "Blocked numbers were not saved: the phone did not make Phone Backup Helper its messages app."
+            }
+            RoleFor::Delete => {
+                "No message was deleted: the phone did not make Phone Backup Helper its messages app. Try again and choose it when the phone asks."
             }
         }
     }

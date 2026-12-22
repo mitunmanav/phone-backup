@@ -32,5 +32,6 @@ mod restore;
 mod search;
 mod sell;
 mod setup;
+mod texts;
 mod tools;
 mod whatsapp;

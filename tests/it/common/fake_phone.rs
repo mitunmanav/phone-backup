@@ -446,8 +446,6 @@ impl FakePhone {
         }));
     }
 
-    /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
-    /// them) with `text` and one picture, `name` holding `bytes`.
     /// Adds a picture message from `address` dated `date` (seconds) with only `text` in it.
     pub fn add_picture_text(&self, address: &str, date: i64, text: &str) {
         self.personal().mms.push(Mms {
@@ -476,6 +474,8 @@ impl FakePhone {
         self.state().mms_senders_fail = true;
     }
 
+    /// Adds a received picture message from `address` at `date` (Unix seconds, as Android dates
+    /// them) with `text` and one picture, `name` holding `bytes`.
     pub fn add_picture_message(
         &self,
         address: &str,
@@ -598,11 +598,13 @@ impl FakePhone {
 
     /// Each picture message as "address date text" with its pictures as (name, bytes), sorted.
     pub fn picture_messages(&self) -> Vec<(String, Vec<Picture>)> {
-        let mut out: Vec<(String, Vec<Picture>)> = self
-            .personal()
+        let personal = self.personal();
+        let mut out: Vec<(String, Vec<Picture>)> = personal
             .mms
             .iter()
-            .map(|m| {
+            .enumerate()
+            .filter(|(i, _)| !personal.deleted_mms.contains(&(i + 1)))
+            .map(|(_, m)| {
                 let people: Vec<&str> = m.addresses.iter().map(|(a, _)| a.as_str()).collect();
                 let text: Vec<&str> = m
                     .parts
@@ -766,6 +768,42 @@ impl FakePhone {
     /// Makes `app` the phone's messages app in place of the helper.
     pub fn messages_app(&self, app: &str) {
         self.personal().role.holder = app.into();
+    }
+
+    /// Another app is the phone's messages app, and its user lends that to the helper and takes
+    /// it back when asked.
+    pub fn messages_app_lent(&self) {
+        let mut personal = self.personal();
+        personal.role.holder = "com.example.messages".into();
+        personal.role.asked = Asked::Picks;
+        personal.role.switches_back = true;
+    }
+
+    /// The phone has a SIM with subscription id `id`, called `name`; `usual` when it sends texts
+    /// from it unless told otherwise.
+    pub fn add_sim(&self, id: &str, name: &str, usual: bool) {
+        let mut sim = json!({"sub_id": id, "slot": "0", "name": name, "carrier": ""});
+        if usual {
+            sim["default"] = "1".into();
+        }
+        self.personal().sims.push(sim);
+    }
+
+    /// Android gives these results for the parts of a text to `number`; -1 is sent.
+    pub fn sending_ends(&self, number: &str, results: &[i64]) {
+        self.personal()
+            .send_results
+            .insert(number.into(), json!(results));
+    }
+
+    /// The phone does not let the helper send texts.
+    pub fn refuse_sending(&self) {
+        self.personal().send_denied = true;
+    }
+
+    /// Each text the helper sent: to whom, what, and the SIM's id or "" for the usual one.
+    pub fn texts_sent(&self) -> Vec<(String, String, String)> {
+        self.personal().sent.clone()
     }
 
     /// The user blocked `numbers` on the phone.
