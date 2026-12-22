@@ -8,6 +8,9 @@ pub(crate) const SETTINGS_WAIT: &str =
 const KEEP_HELPER: &str = "Keep the helper app on the phone between backups";
 const KEEP_HELPER_NOTE: &str = "Phone Backup Helper stays on the phone after a backup of contacts, calls, messages or calendar, so the next one needs no new install. Off: it is removed after each backup.";
 
+/// The text sizes Settings offers, in percent of the usual size.
+const TEXT_SIZES: [u16; 5] = [100, 125, 150, 175, 200];
+
 impl App {
     fn change_folder(&mut self) {
         let start = self.dest.clone();
@@ -62,6 +65,35 @@ impl App {
                 ui.add(egui::Label::new(short_path(ui, &full)).truncate())
                     .on_hover_text(&full);
             });
+    }
+
+    /// How big the words and everything beside them are: as the window's size asks, or the size
+    /// chosen here, which stays whatever the window's size.
+    fn text_size(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        ui.label(txt("Text size", 13.0, 400.0, t.muted));
+        let now = (ui.ctx().zoom_factor() * 100.0).round() as u16;
+        let auto = self.auto_zoom.is_some();
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+            if chip(ui, t, "", "Automatic", auto, 0.0) {
+                pick = Some(None);
+            }
+            for size in TEXT_SIZES {
+                if chip(ui, t, "", &format!("{size} %"), !auto && now == size, 0.0) {
+                    pick = Some(Some(size));
+                }
+            }
+        });
+        let note = if auto {
+            "Grows a little with a big window. Ctrl and + or - work too.".to_string()
+        } else {
+            format!("{now} % in every window. Ctrl and + or - work too.")
+        };
+        ui.add(egui::Label::new(txt(&note, 12.0, 400.0, t.muted)).wrap());
+        if let Some(size) = pick {
+            self.set_text_size(ui.ctx(), size);
+        }
     }
 
     /// Things you set on the left; facts and links, which are not settings, on the right.
@@ -161,6 +193,8 @@ impl App {
                     ui.label(txt(word, 13.0, 400.0, t.ink));
                 });
             }
+            ui.add_space(10.0);
+            self.text_size(ui, t);
         });
         ui.add_space(6.0);
 

@@ -75,7 +75,7 @@ fn main() -> eframe::Result {
         viewport: viewport
             .with_title("Phone Backup")
             .with_inner_size([960.0, 700.0])
-            .with_min_inner_size([360.0, 540.0])
+            .with_min_inner_size(MIN_WINDOW)
             .with_icon({
                 let (rgba, n) = logo_pixels(true);
                 egui::IconData {
@@ -628,6 +628,10 @@ struct App {
     typed_secret: bool,
     /// The zoom this app last set for the window's size; None once the user zoomed by hand.
     auto_zoom: Option<f32>,
+    /// The zoom of the last frame, to notice Ctrl+0.
+    zoom_was: f32,
+    /// The smallest window as last asked for.
+    min_window: egui::Vec2,
     tool_status: String,
     /// Settings > Cloud: the connected accounts and the running cloud job.
     cloud: CloudState,
@@ -776,14 +780,31 @@ fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     fonts
 }
 
+/// The smallest window, in points at 100%: every page and dialog fits it.
+const MIN_WINDOW: [f32; 2] = [360.0, 540.0];
+
+/// The smallest window on a `screen` of this size, in points: with big text on a small screen,
+/// the part of the screen left beside the taskbar and the window's title.
+fn min_window(screen: Option<egui::Vec2>) -> egui::Vec2 {
+    let least = egui::Vec2::from(MIN_WINDOW);
+    screen.map_or(least, |s| least.min(s * vec2(1.0, 0.85)))
+}
+
 impl App {
     /// Bigger windows get bigger everything, not just more empty space, up to 120%. Ctrl+plus
-    /// or minus turns this off: the user's own zoom always wins. Ctrl+0, back to 100%, turns
-    /// it on again.
+    /// or minus, and a text size chosen in Settings, turn this off: the user's own zoom always
+    /// wins. Ctrl+0, back to 100%, turns it on again.
     fn auto_zoom(&mut self, ctx: &egui::Context) {
         let z = ctx.zoom_factor();
-        if self.auto_zoom.is_none() && z == 1.0 {
+        let was = std::mem::replace(&mut self.zoom_was, z);
+        if was != z && z == 1.0 && self.auto_zoom.is_none() {
             self.auto_zoom = Some(z);
+        }
+        // The screen's size is in points, so it shrinks as the zoom grows.
+        let least = min_window(ctx.input(|i| i.viewport().monitor_size));
+        if least != self.min_window {
+            self.min_window = least;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
         }
         let Some(set) = self.auto_zoom else { return };
         if (z - set).abs() > 0.001 {
@@ -801,6 +822,15 @@ impl App {
             ctx.set_zoom_factor(want);
             self.auto_zoom = Some(want);
         }
+    }
+
+    /// The text size chosen in Settings, in percent; None: it follows the window's size again.
+    /// egui keeps the zoom itself between runs.
+    pub(crate) fn set_text_size(&mut self, ctx: &egui::Context, percent: Option<u16>) {
+        let zoom = percent.map_or(1.0, |p| f32::from(p) / 100.0);
+        self.auto_zoom = percent.is_none().then_some(zoom);
+        self.zoom_was = zoom;
+        ctx.set_zoom_factor(zoom);
     }
 
     fn new(cc: &eframe::CreationContext) -> Self {
@@ -864,6 +894,7 @@ impl App {
         let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
         GREY.store(prefs.grey, Ordering::Relaxed);
         let mut app = App::with(ctx.clone(), prefs);
+        app.zoom_was = ctx.zoom_factor();
         if app.auto_zoom.is_some() {
             app.auto_zoom = Some(ctx.zoom_factor());
         }
@@ -1069,6 +1100,8 @@ impl App {
             typed_secret: false,
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
+            zoom_was: 1.0,
+            min_window: MIN_WINDOW.into(),
             tool_status: String::new(),
             cloud: CloudState::new(prefs.cloud.clone()),
             tool_msg: None,
@@ -1366,6 +1399,46 @@ mod tests {
         ctx.set_zoom_factor(1.0);
         frame(&mut app);
         assert!(app.auto_zoom.is_some());
+    }
+
+    #[test]
+    fn a_text_size_chosen_in_settings_stays_until_automatic_is_chosen() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        let big = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(2560.0, 1600.0))),
+            ..Default::default()
+        };
+        let frame = |app: &mut App| {
+            let mut out = ctx.run_ui(big.clone(), |ui| app.auto_zoom(ui.ctx()));
+            out.textures_delta.clear();
+            ctx.zoom_factor()
+        };
+
+        app.set_text_size(&ctx, Some(150));
+        frame(&mut app);
+        assert_eq!(frame(&mut app), 1.5);
+        // 100% is a choice too: the big window does not make it bigger.
+        app.set_text_size(&ctx, Some(100));
+        frame(&mut app);
+        assert_eq!(frame(&mut app), 1.0);
+        assert!(!app.prefs().auto_zoom);
+        app.set_text_size(&ctx, None);
+        frame(&mut app);
+        assert!(frame(&mut app) > 1.0);
+        assert!(app.prefs().auto_zoom);
+    }
+
+    #[test]
+    fn the_smallest_window_never_outgrows_the_screen() {
+        assert_eq!(min_window(None), vec2(360.0, 540.0));
+        assert_eq!(min_window(Some(vec2(1920.0, 1080.0))), vec2(360.0, 540.0));
+        // A 1366 by 768 screen with everything twice as big.
+        let small = min_window(Some(vec2(683.0, 384.0)));
+        assert!(small.x == 360.0 && small.y < 330.0);
     }
 
     #[test]
