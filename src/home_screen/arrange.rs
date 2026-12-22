@@ -425,6 +425,9 @@ fn typable(name: &str) -> bool {
 /// The shell line that drags from `a` to `b`, crossing `pages` pages on the way (positive to the
 /// right). A long press first, so the icon lifts; slow steps; a rest over the target so the home
 /// screen settles where it goes.
+/// The rest over the next page's edge, for the page to turn and settle.
+const PAGE_TURN_REST: &str = "sleep 3.2";
+
 fn drag_line(geo: &Geometry, a: At, b: At, pages: i32) -> String {
     let mut steps: Vec<String> = vec![
         format!("input motionevent DOWN {} {}", a.0, a.1),
@@ -439,22 +442,18 @@ fn drag_line(geo: &Geometry, a: At, b: At, pages: i32) -> String {
         steps.push(format!("input motionevent MOVE {} {edge_y}", a.0));
         steps.push("sleep 0.2".into());
     }
-    for n in 0..pages.unsigned_abs() {
-        let x = if pages > 0 {
-            w - 6 - (n as i32 % 2) * 3
-        } else {
-            6 + (n as i32 % 2) * 3
-        };
-        steps.push(format!("input motionevent MOVE {x} {edge_y}"));
-        steps.push("sleep 1.3".into());
+    // Held over the next page's edge, the shrunk pages turn after half a second (three
+    // seconds on a phone in test mode). A few small moves there make sure the home screen sees
+    // the finger over that page, then it rests.
+    let side = |part: i32| if pages > 0 { w - w / part } else { w / part };
+    for _ in 0..pages.unsigned_abs() {
+        for part in [30, 16, 30] {
+            steps.push(format!("input motionevent MOVE {} {edge_y}", side(part)));
+            steps.push("sleep 0.3".into());
+        }
+        steps.push(PAGE_TURN_REST.into());
     }
-    let from = if pages == 0 {
-        a
-    } else if pages > 0 {
-        (w - 6, edge_y)
-    } else {
-        (6, edge_y)
-    };
+    let from = if pages == 0 { a } else { (side(30), edge_y) };
     for i in 1..=4 {
         let x = from.0 + (b.0 - from.0) * i / 4;
         let y = from.1 + (b.1 - from.1) * i / 4;
@@ -1262,7 +1261,7 @@ mod tests {
             line.ends_with("input motionevent UP 405 550; sleep 0.8"),
             "{line}"
         );
-        assert!(!line.contains(" 1074 "), "{line}");
+        assert!(!line.contains(PAGE_TURN_REST), "{line}");
     }
 
     #[test]
@@ -1299,9 +1298,9 @@ mod tests {
 
         let line = drag_line(&g, (135, 250), (405, 550), 2);
 
-        assert_eq!(line.matches("sleep 1.3").count(), 2);
+        assert_eq!(line.matches(PAGE_TURN_REST).count(), 2);
         // At the right edge halfway down, where the pages turn and the dock is not.
-        assert!(line.contains("MOVE 1074 1200"), "{line}");
+        assert!(line.contains("MOVE 1044 1200"), "{line}");
     }
 
     #[test]
