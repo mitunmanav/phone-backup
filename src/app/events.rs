@@ -67,6 +67,12 @@ impl App {
             self.use_version(folder, None);
         }
         self.learn_speed(&done);
+        // A check made before no longer speaks for what the folder holds now.
+        self.verified
+            .take_if(|(f, _)| done.iter().any(|s| s.root == *f));
+        if let Some(sell) = &mut self.sell {
+            sell.look_again = true;
+        }
         // The backup added to the phone's folder: what it holds is read again.
         self.held = None;
         // WhatsApp may have made a fresh chat backup meanwhile.
@@ -394,6 +400,11 @@ impl App {
             | tools::Done::Matched(_, _, Err(e))
             | tools::Done::Book(Err(e))
             | tools::Done::Photos(_, Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
+            tools::Done::Sell(looked) => {
+                if let Some(sell) = &mut self.sell {
+                    sell.show(looked);
+                }
+            }
             tools::Done::Searched(found) => {
                 if let Some(search) = &mut self.search {
                     search.show(found);
@@ -512,6 +523,7 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         | tools::Done::Book(Ok(_))
         | tools::Done::Photos(_, Ok(_))
         | tools::Done::Searched(_)
+        | tools::Done::Sell(_)
         | tools::Done::Listed
         | tools::Done::Apps(Ok(_)) => None,
         tools::Done::Apps(Err(_)) => Some(false),

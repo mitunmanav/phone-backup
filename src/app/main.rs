@@ -205,6 +205,8 @@ enum Tab {
     Photos,
     /// One search over every backup, opened from Tools.
     Search,
+    /// The steps before a phone is sold, opened from Tools.
+    Sell,
     /// Pages opened from Settings.
     Privacy,
     License,
@@ -670,6 +672,8 @@ struct App {
     read_at: Option<(Part, String, Option<String>)>,
     /// The Phone page: what was read of the phone, and what is chosen there.
     manage: Manage,
+    /// The Ready to sell page; None until it is opened for a phone.
+    sell: Option<Sell>,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
     fixture: Fixture,
     /// Debug builds only: scroll position to open at, for screenshots.
@@ -1085,6 +1089,7 @@ impl App {
             search: None,
             read_at: None,
             manage: Manage::default(),
+            sell: None,
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
@@ -1147,7 +1152,7 @@ impl App {
                 self.go(Tab::Search)
             }
             // With the search box focused, Esc only leaves the box.
-            Tab::Read | Tab::Phone | Tab::Photos | Tab::Search
+            Tab::Read | Tab::Phone | Tab::Photos | Tab::Search | Tab::Sell
                 if ctx.memory(|m| m.focused().is_none()) =>
             {
                 self.go(Tab::Tools)

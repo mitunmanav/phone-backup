@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         id: "read",
         short: "Read",
@@ -59,6 +59,16 @@ const TOOLS: [Tool; 14] = [
         safe: "Only the phone's own storage and SD card change, never an app's own data, and a delete is listed first and asked again.",
         input: (ICON_PHONE, "Your phone"),
         output: ("\u{E8B7}", "Files and apps"),
+    },
+    Tool {
+        id: "sell",
+        short: "Ready to sell",
+        name: "Get a phone ready to sell",
+        note: "Four steps before a phone gets a new owner: a backup you can trust, your accounts off it, the cards out, and the phone's own reset. It also says what no backup holds.",
+        glyph: "\u{E73E}",
+        safe: "This app only looks and opens the phone's Settings. It never resets, signs out or deletes anything.",
+        input: (ICON_PHONE, "Your old phone"),
+        output: ("\u{E73E}", "Safe to hand over"),
     },
     Tool {
         id: "whatsapp",
@@ -208,7 +218,7 @@ impl App {
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
         self.lookout
-            .set_busy(matches!(which, "phone" | "manage" | "home"));
+            .set_busy(matches!(which, "phone" | "manage" | "home" | "sell"));
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
@@ -399,7 +409,7 @@ impl App {
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
         let word = match k.id {
-            "scrcpy" | "manage" => "Phone",
+            "scrcpy" | "manage" | "sell" => "Phone",
             "search" => "Backups",
             "import" => "Goes to",
             _ => "Backup",
@@ -550,15 +560,16 @@ impl App {
                     hint(ui, "Connect the phone with USB debugging on", "")
                 }
                 "scrcpy" => hint(ui, "Opens in its own window", ""),
-                "manage" if serial.is_none() => {
+                "sell" if self.sell.is_some() => hint(ui, "Opens on its own page", ""),
+                "manage" | "sell" if serial.is_none() => {
                     hint(ui, "Connect the phone with USB debugging on", "")
                 }
-                "manage" if many => hint(
+                "manage" | "sell" if many => hint(
                     ui,
                     "More than one phone is connected",
-                    "Unplug the others, so only the phone to manage is connected.",
+                    "Unplug the others, so only this phone is connected.",
                 ),
-                "manage" => hint(ui, "Opens on its own page", ""),
+                "manage" | "sell" => hint(ui, "Opens on its own page", ""),
                 "search" if self.backups.is_empty() => hint(ui, "There are no backups yet", ""),
                 "search" => hint(ui, "Opens on its own page", ""),
                 "import" => hint(
@@ -652,6 +663,12 @@ impl App {
                 "manage" => {
                     if primary(ui, t, "Open", !running && serial.is_some() && !many) {
                         self.open_phone_page();
+                    }
+                }
+                "sell" => {
+                    let ready = self.sell.is_some() || serial.is_some();
+                    if primary(ui, t, "Open", !running && ready && !many) {
+                        self.open_sell_page();
                     }
                 }
                 "whatsapp" => self.whatsapp_buttons(ui, t, folder.clone(), can),

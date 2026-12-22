@@ -353,6 +353,17 @@ impl App {
         folder: Option<PathBuf>,
     ) {
         let locked = phase != Phase::Idle;
+        if matches!(phase, Phase::Done(_))
+            && let Some(from) = self.from.clone()
+        {
+            let name = self.pair_name(&self.from);
+            let label = format!("Selling {name}? Get it ready");
+            if quiet(ui, t, &label, !self.running()).clicked() {
+                self.open_sell_page_for(Some((from, name)));
+                return;
+            }
+            ui.add_space(8.0);
+        }
         self.battery_warnings(ui, t);
         if !ready && !locked {
             self.connect_help(ui, t, true);

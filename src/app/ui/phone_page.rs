@@ -167,7 +167,7 @@ impl App {
 
     /// The Phone page.
     pub(crate) fn phone_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
-        let mut back = false;
+        let (mut back, mut sell) = (false, false);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             back = ui.link("Tools").clicked();
@@ -189,6 +189,17 @@ impl App {
                 400.0,
                 t.error,
             ));
+            return;
+        }
+        ui.horizontal(|ui| {
+            if !self.running() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    sell = ui.link("Selling this phone?").clicked();
+                });
+            }
+        });
+        if sell {
+            self.open_sell_page();
             return;
         }
         ui.horizontal(|ui| {

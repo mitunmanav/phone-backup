@@ -14,6 +14,7 @@ mod recovery_key;
 mod restore_preview;
 mod restore_tab;
 mod search_page;
+mod sell_page;
 mod settings;
 mod shell;
 mod space_tab;
@@ -38,6 +39,7 @@ pub(crate) use progress::{Speed, problems};
 pub(crate) use read_page::*;
 pub(crate) use restore_preview::{lines_kept, narrows};
 pub(crate) use search_page::{Search, version_words};
+pub(crate) use sell_page::Sell;
 pub(crate) use shell::side_page;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use space_tab::List as SpaceList;

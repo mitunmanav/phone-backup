@@ -512,6 +512,18 @@ impl App {
                     self.open_picker(ctx, word[5..].into(), PickFor::Restore)
                 }
                 _ if word.starts_with("big=") => self.show_big(word[4..].into(), word[4..].into()),
+                "sell" => {
+                    self.open_sell_page();
+                    if let Some(sell) = &mut self.sell {
+                        sell.show(Ok(phone_backup::sell::Facts {
+                            backup: None,
+                            accounts: None,
+                            sim: Some(true),
+                            card: Some(true),
+                            reset: "Settings, General management, Reset, Factory data reset",
+                        }));
+                    }
+                }
                 _ if word.starts_with("space=") => self.show_space(&word[6..]),
                 _ if word.starts_with("read=") => {
                     if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {

@@ -77,6 +77,8 @@ pub enum Done {
     Opened(Result<library::Opened, String>),
     /// Other apps' files made into a new backup.
     Imported(Result<crate::import::Imported, String>),
+    /// What a phone about to be sold says about itself.
+    Sell(Result<crate::sell::Facts, String>),
     /// The phone's files read for the Phone page, which shows them.
     Listed,
     /// The phone's apps, read for the Phone page.
