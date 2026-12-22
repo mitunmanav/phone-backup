@@ -134,3 +134,122 @@ fn a_restore_check_says_what_it_would_put_back_and_changes_nothing() {
     assert_eq!(new.setting("system", "font_scale"), None);
     assert_eq!(new.night(), None);
 }
+
+/// Personal data with the blocked numbers, as a restore and a backup take them.
+fn with_blocked() -> Pick {
+    Pick {
+        files: false,
+        apps: false,
+        personal: [false, true, false, false],
+        blocked: true,
+        ..Pick::default()
+    }
+}
+
+/// A phone whose messages app is Google Messages, with two numbers blocked and a wallpaper.
+fn phone_with_blocked_numbers() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    phone.add_call("+919845012345", 1_765_000_000_000, 60, 1);
+    phone.messages_app("Messages");
+    phone.user_switches_back();
+    phone.block(&["+44 7700 900123", "SPAMCO"]);
+    phone.wallpaper("home", b"beach picture");
+    phone
+}
+
+#[test]
+fn blocked_numbers_and_the_wallpaper_are_saved_and_the_messages_app_is_given_back() {
+    let phone = phone_with_blocked_numbers();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), with_blocked(), &quiet).unwrap();
+
+    let blocked = phone_backup::setup::saved_blocked(&s.root).unwrap();
+    assert_eq!(blocked, ["+44 7700 900123", "SPAMCO"]);
+    assert_eq!(
+        fs::read(s.root.join("data/wallpaper-home")).unwrap(),
+        b"beach picture"
+    );
+    assert!(
+        s.notes.contains(&"2 blocked numbers saved.".to_string()),
+        "{:?}",
+        s.notes
+    );
+    assert!(
+        s.notes.contains(&"Wallpaper saved.".to_string()),
+        "{:?}",
+        s.notes
+    );
+    assert_eq!(phone.messages_app_now(), "Messages");
+}
+
+#[test]
+fn without_the_tick_blocked_numbers_are_not_read_and_the_phone_asks_nothing() {
+    let phone = phone_with_blocked_numbers();
+    let dest = folder();
+    let pick = Pick {
+        blocked: false,
+        ..with_blocked()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(phone_backup::setup::saved_blocked(&s.root), None);
+    assert!(
+        phone.role_screens().is_empty(),
+        "{:?}",
+        phone.role_screens()
+    );
+}
+
+#[test]
+fn a_phone_that_keeps_its_wallpaper_says_so() {
+    let phone = phone_with_blocked_numbers();
+    phone.refuse_wallpaper();
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), with_blocked(), &quiet).unwrap();
+
+    assert!(!s.root.join("data/wallpaper-home").exists());
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.starts_with("This phone does not share its wallpaper")),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn a_restore_adds_the_blocked_numbers_the_phone_lacks_and_puts_the_wallpaper_back() {
+    let old = phone_with_blocked_numbers();
+    let dest = folder();
+    let root = adb_backup(&old, "Pixel", dest.path(), with_blocked(), &quiet)
+        .unwrap()
+        .root;
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_switches_back();
+    new.block(&["07700900123"]);
+
+    let (said, _) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        with_blocked(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(new.blocked_numbers(), ["07700900123", "SPAMCO"]);
+    assert_eq!(
+        new.wallpapers_set(),
+        [("home".to_string(), b"beach picture".to_vec())]
+    );
+    assert!(said.contains("Blocked numbers: 1 added."), "{said}");
+    assert!(said.contains("Wallpaper put back."), "{said}");
+    assert_eq!(new.messages_app_now(), "Messages");
+}

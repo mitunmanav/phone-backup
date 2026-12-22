@@ -725,6 +725,47 @@ impl FakePhone {
         self.personal().role.holder = app.into();
     }
 
+    /// The user blocked `numbers` on the phone.
+    pub fn block(&self, numbers: &[&str]) {
+        let mut personal = self.personal();
+        for n in numbers {
+            personal
+                .blocked
+                .push(serde_json::json!({"original_number": n, "e164_number": ""}));
+        }
+    }
+
+    /// The numbers blocked on the phone now.
+    pub fn blocked_numbers(&self) -> Vec<String> {
+        self.personal()
+            .blocked
+            .iter()
+            .filter_map(|b| b["original_number"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// The phone's wallpaper for the screen `which` (home or lock) holds `bytes`; the helper
+    /// copies it to its own folder when asked.
+    pub fn wallpaper(&self, which: &str, bytes: &[u8]) {
+        let file = format!(
+            "/storage/emulated/0/Android/data/org.phonebackup.companion/files/out/wallpaper-{which}"
+        );
+        self.put(&file, bytes);
+        self.personal()
+            .wallpapers
+            .push((which.into(), file, bytes.len() as u64));
+    }
+
+    /// The phone keeps its wallpaper from apps, as Android 13 and newer do.
+    pub fn refuse_wallpaper(&self) {
+        self.personal().wallpaper_refused = true;
+    }
+
+    /// Each wallpaper the helper set: which screen and the picture.
+    pub fn wallpapers_set(&self) -> Vec<(String, Vec<u8>)> {
+        self.personal().wallpaper_set.clone()
+    }
+
     /// What the user does when the helper asks to become the messages app.
     pub fn user_when_asked(&self, asked: Asked) {
         self.personal().role.asked = asked;
