@@ -1189,32 +1189,15 @@ impl App {
         });
     }
 
-    /// Asks before a tool deletes anything; Esc or a click outside keeps the files.
     /// Asks before a stray click on Stop ends a running tool.
     pub(crate) fn stop_tool_dialog(&mut self, ctx: &egui::Context) {
-        let (title, body) = match self.tool_busy {
-            _ if !self.stop_tool => return,
-            Some("dupes") => (
-                "Stop looking for copies?",
-                "Nothing in the backup has changed.",
-            ),
-            Some("heic") => (
-                "Stop making JPG copies?",
-                "Copies made so far are kept. The HEIC photos are not changed.",
-            ),
-            Some("phone") => (
-                "Stop freeing up space?",
-                "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
-            ),
-            Some("zip") => (
-                "Stop?",
-                "Nothing is kept from the part done so far. The backup is not changed.",
-            ),
-            // The tool ended while this was being asked: nothing is left to stop.
-            _ => {
-                self.stop_tool = false;
-                return;
-            }
+        if !self.stop_tool {
+            return;
+        }
+        // The tool may end while this is being asked: nothing is left to stop.
+        let Some((title, body)) = self.tool_busy.and_then(stop_words) else {
+            self.stop_tool = false;
+            return;
         };
         if let Some(yes) = confirm(ctx, title, "Stop", "Keep going", true, |ui| {
             ui.add(egui::Label::new(body).wrap());
@@ -1226,6 +1209,7 @@ impl App {
         }
     }
 
+    /// Asks before a tool deletes anything; Esc or a click outside keeps the files.
     pub(crate) fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (title, body, yes) = match c {
@@ -1305,6 +1289,47 @@ impl App {
     }
 }
 
+/// What Stop asks while `tool` runs: the question, and what stopping leaves. None for a tool that
+/// has no Stop.
+fn stop_words(tool: &str) -> Option<(&'static str, &'static str)> {
+    Some(match tool {
+        "dupes" => (
+            "Stop looking for copies?",
+            "Nothing in the backup has changed.",
+        ),
+        "photos" => (
+            "Stop looking for photos?",
+            "The backup is only read, so nothing changes.",
+        ),
+        "search" => ("Stop searching?", "What was found so far is shown."),
+        "import" => (
+            "Stop the import?",
+            "The backup it was making is removed. Your files stay as they are.",
+        ),
+        "heic" => (
+            "Stop making JPG copies?",
+            "Copies made so far are kept. The HEIC photos are not changed.",
+        ),
+        "phone" => (
+            "Stop freeing up space?",
+            "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
+        ),
+        "manage" => (
+            "Stop?",
+            "What was already copied, moved or deleted stays that way. The rest is left as it is.",
+        ),
+        "home" => (
+            "Stop?",
+            "Icons already moved stay where they are now. The phone's own layout from before is kept, to put back.",
+        ),
+        "zip" => (
+            "Stop?",
+            "Nothing is kept from the part done so far. The backup is not changed.",
+        ),
+        _ => return None,
+    })
+}
+
 /// What the ticks on the duplicate list come to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DupesTicked {
@@ -1321,13 +1346,13 @@ impl DupesTicked {
     }
 }
 
-/// Goes through the groups once for all three answers.
 /// What the WhatsApp tool says about a backup without WhatsApp's chat backup.
 const WA_NONE: &str = "No WhatsApp chat backup in this backup";
 const WA_HOW: &str = "In WhatsApp on the phone, open Settings, Chats, Chat backup and tap Back up. Then back up the phone here again.";
 /// For a chat backup whose key stays inside WhatsApp.
 const WA_TURN_ON: &str = "This chat backup is not end-to-end encrypted, so its key stays inside WhatsApp on the phone. In WhatsApp, open Settings, Chats, Chat backup and turn on End-to-end encrypted backup with a 64-digit key. Back up, then back up the phone here again.";
 
+/// Goes through the groups once for all three answers.
 fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
     let mut sum = DupesTicked::default();
     for group in groups {
@@ -1618,6 +1643,14 @@ mod tests {
         assert!(!every_a.may_delete());
 
         assert!(!dupes_ticked(&groups, &ticked(&[])).may_delete());
+    }
+
+    #[test]
+    fn stop_asks_about_every_tool_that_can_stop() {
+        for k in &TOOLS {
+            let can = crate::lifecycle::tool_can_stop(k.id);
+            assert_eq!(stop_words(k.id).is_some(), can, "{}", k.id);
+        }
     }
 
     #[test]
