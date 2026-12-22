@@ -97,7 +97,7 @@ const FREE_AGAIN: Duration = Duration::from_secs(30);
 const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
 
 /// What the switch does, on hover.
-const AUTO_HOW: &str = "Once a day, while Phone Backup is open, with the choices on this page. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
+const AUTO_HOW: &str = "Once a day, while Phone Backup is open, into the same backup folder and with the same choices as its last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
 
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
