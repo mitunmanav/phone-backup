@@ -791,11 +791,14 @@ impl App {
         let start = self.dest.clone();
         self.choose_path(
             move || rfd::FileDialog::new().set_directory(start).pick_folder(),
-            |app, dir| {
-                app.choose(Some(dir.clone()));
-                app.scan(&dir);
-            },
+            |app, dir| app.look_in(&dir),
         );
+    }
+
+    /// Lists the backups in `dir`, or `dir` itself when it is one, with that one chosen.
+    pub(crate) fn look_in(&mut self, dir: &Path) {
+        self.choose(Some(dir.to_path_buf()));
+        self.scan(dir);
     }
 
     /// The backups in the folder. Returns where the chosen one sits, so the cable can leave from it.

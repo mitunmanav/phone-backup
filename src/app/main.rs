@@ -1331,6 +1331,7 @@ impl App {
             file_dialog_wait(ui.ctx());
         }
 
+        self.dropped_folder(ui.ctx(), &t);
         self.shortcuts(ui.ctx());
         self.esc_after_dialogs(ui.ctx(), dialog_was_open);
         // A side rail when there is room, a strip across the top when not, nothing on the intro.

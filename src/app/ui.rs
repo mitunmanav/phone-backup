@@ -4,6 +4,7 @@ mod conversations;
 mod courier;
 mod device;
 mod docs;
+mod dropped;
 mod home_tool;
 mod keys;
 mod phone_page;
