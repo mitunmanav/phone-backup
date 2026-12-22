@@ -2206,12 +2206,25 @@ mod tests {
             assert_eq!(added, Ok((200, 0)));
         }
 
+        /// What the shell's `content query` lists, the way the app read a phone before it had its
+        /// helper. A busy emulator may take longer to start it than the app waits: asked again.
+        fn old_method(serial: &str, query: &str) -> String {
+            let mut listed = String::new();
+            for _ in 0..5 {
+                listed = shell(serial, query);
+                if listed.contains("Row: ") {
+                    break;
+                }
+            }
+            listed
+        }
+
         /// What the helper reads must match what the old method reads, where a phone allows both.
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn helper_contacts_match_the_old_method() {
             let serial = serial();
-            let old = shell(
+            let old = old_method(
                 &serial,
                 "content query --uri content://com.android.contacts/data --projection contact_id:mimetype:display_name:data1",
             );
@@ -2239,7 +2252,7 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn helper_messages_lose_nothing() {
             let serial = serial();
-            let old = shell(
+            let old = old_method(
                 &serial,
                 "content query --uri content://sms --projection address:date:type:body",
             );
@@ -2267,7 +2280,7 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn helper_calls_match_the_old_method() {
             let serial = serial();
-            let old = shell(
+            let old = old_method(
                 &serial,
                 "content query --uri content://call_log/calls --projection number:name:date:duration:type",
             );
@@ -2295,7 +2308,7 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn helper_calendar_matches_the_old_method() {
             let serial = serial();
-            let old = shell(
+            let old = old_method(
                 &serial,
                 "content query --uri content://com.android.calendar/events --projection title:dtstart:dtend:allDay:eventLocation:description:rrule",
             );
