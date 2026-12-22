@@ -8,6 +8,7 @@ mod guide;
 mod layout;
 mod own_backup;
 mod picture;
+mod profile;
 mod put_back;
 mod read;
 mod screen;

@@ -6,6 +6,7 @@
 
 use super::fit::{Fitted, fit};
 use super::layout::{Grid, Item, Kind, Layout, Place};
+use super::profile::{Profile, read_profile};
 use super::read::{Read, read_home_screen};
 use super::screen::{Node, home_is_showing, parse_view, shown_page};
 use crate::phone::{Device, sh_quote};
@@ -43,6 +44,8 @@ pub struct Geometry {
     pub dock: Option<(i32, i32, i32)>,
     /// The screen's width and height.
     pub screen: At,
+    /// The home screen's own sizes, where it prints them: where a held icon lets go.
+    pub profile: Option<Profile>,
 }
 
 impl Geometry {
@@ -58,6 +61,16 @@ impl Geometry {
             _ => None,
         }
     }
+
+    /// Where to let go of a held icon to drop it at `place`: on a page, where the cell is
+    /// while the pages are shrunk for the drag. The dock does not move.
+    fn drop_at(&self, place: Place) -> Option<At> {
+        let c = self.centre(place)?;
+        Some(match (place, self.profile) {
+            (Place::Page { .. }, Some(p)) => p.held(c, self.screen.0),
+            _ => c,
+        })
+    }
 }
 
 /// Works out where cells and dock places are from the icons the screen shows, each matched by
@@ -69,6 +82,7 @@ pub fn measure(
     page: u32,
     grid: Grid,
     screen: At,
+    profile: Option<Profile>,
 ) -> Option<Geometry> {
     let icon_nodes: Vec<&Node> = nodes
         .iter()
@@ -119,8 +133,11 @@ pub fn measure(
             ))
         })
         .collect();
-    let (origin, cell) = if origins.is_empty() {
-        // No icon to measure by: the page's own frame, split by the grid.
+    let (origin, cell) = if let (true, Some(p)) = (origins.is_empty(), profile) {
+        // No icon to measure by: the home screen's own sizes.
+        (p.origin, p.cell)
+    } else if origins.is_empty() {
+        // Nor sizes: the page's own frame, split by the grid.
         let page_view = nodes.iter().find(|n| n.short_id() == "workspace")?;
         let cell = (
             page_view.width() / grid.columns.max(1) as i32,
@@ -135,6 +152,7 @@ pub fn measure(
         cell,
         dock: dock.get(dock.len() / 2).copied(),
         screen,
+        profile,
     })
 }
 
@@ -191,6 +209,18 @@ pub enum Move {
     },
     /// Give the folder at `at` the name `name`.
     Rename { at: Place, name: String },
+}
+
+/// How often one icon or folder is moved before it is left to the user: a move that does not
+/// take on a home screen that behaves unlike Launcher3 must not run on and on.
+const MOST_TRIES: u32 = 3;
+
+impl Move {
+    fn name(&self) -> &str {
+        match self {
+            Move::Drag { name, .. } | Move::Into { name, .. } | Move::Rename { name, .. } => name,
+        }
+    }
 }
 
 /// The next move that brings `now` closer to `want`, both on the same phone, or None when
@@ -459,7 +489,8 @@ pub fn arrange(
     let screen =
         screen_size(phone).ok_or_else(|| early("The phone did not say how big its screen is."))?;
     let first = show_page(phone, &before, 0).map_err(|why| early(&why))?;
-    let mut geo = measure(&first, &before, 0, grid, screen);
+    let profile = read_profile(phone, &before.home_app);
+    let mut geo = measure(&first, &before, 0, grid, screen, profile);
     let kept = geo.map_or(0, |g| kept_rows(&first, &before, &g, grid));
     let fitted = fit(
         &with_kept_rows(saved, kept, grid),
@@ -475,6 +506,8 @@ pub fn arrange(
     };
     done.left.extend(left_for_user(&fitted));
     let mut skip: BTreeSet<String> = BTreeSet::new();
+    // How often each icon was moved: one that keeps coming back is left to the user.
+    let mut tries: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     let mut now = before;
     let limit = 4 * want.items.len() + 20;
     for _ in 0..limit {
@@ -487,6 +520,12 @@ pub fn arrange(
         let Some(step) = next_move(&now, &want, &skip) else {
             break;
         };
+        let moved = tries.entry(step.name().to_string()).or_default();
+        *moved += 1;
+        if *moved > MOST_TRIES {
+            skip.insert(step.name().to_string());
+            continue;
+        }
         let page = match &step {
             Move::Drag {
                 from: Place::Page { page, .. },
@@ -514,7 +553,7 @@ pub fn arrange(
             why,
             done: Box::new(take(&mut done)),
         })?;
-        if let Some(g) = measure(&nodes, &now, page, grid, screen) {
+        if let Some(g) = measure(&nodes, &now, page, grid, screen, profile) {
             geo = Some(g);
         }
         let Some(g) = geo else {
@@ -528,7 +567,7 @@ pub fn arrange(
                 let pages = page_of(*to)
                     .zip(page_of(*from).or(Some(page)))
                     .map_or(0, |(t, f)| t as i32 - f as i32);
-                let (Some(a), Some(b)) = (g.centre(*from), g.centre(*to)) else {
+                let (Some(a), Some(b)) = (g.centre(*from), g.drop_at(*to)) else {
                     skip.insert(name.clone());
                     continue;
                 };
@@ -542,7 +581,7 @@ pub fn arrange(
                 let pages = page_of(*onto)
                     .zip(page_of(*from).or(Some(page)))
                     .map_or(0, |(t, f)| t as i32 - f as i32);
-                let (Some(a), Some(b)) = (g.centre(*from), g.centre(*onto)) else {
+                let (Some(a), Some(b)) = (g.centre(*from), g.drop_at(*onto)) else {
                     skip.insert(name.clone());
                     continue;
                 };
@@ -1188,7 +1227,7 @@ mod tests {
             app(2, "Phone", Place::Dock { slot: 0 }),
         ]);
 
-        let g = measure(&nodes, &now, 0, now.grid.unwrap(), (1080, 2400)).unwrap();
+        let g = measure(&nodes, &now, 0, now.grid.unwrap(), (1080, 2400), None).unwrap();
 
         assert_eq!(g.cell, (270, 315));
         assert_eq!(g.origin, (0, 133));
@@ -1210,6 +1249,7 @@ mod tests {
             cell: (270, 300),
             dock: None,
             screen: (1080, 2400),
+            profile: None,
         };
 
         let line = drag_line(&g, (135, 250), (405, 550), 0);
@@ -1226,12 +1266,35 @@ mod tests {
     }
 
     #[test]
+    fn a_held_icon_lets_go_over_the_shrunk_page_but_the_dock_stays() {
+        let g = Geometry {
+            origin: (15, 24),
+            cell: (58, 74),
+            dock: Some((18, 58, 482)),
+            screen: (320, 640),
+            profile: super::super::profile::parse_profile(
+                "mInsets.left: 0px\nmInsets.top: 24px\nworkspacePadding.left: 8px\nworkspacePadding.top: 0px\ncellLayoutPaddingPx.left: 7px\ncellLayoutPaddingPx.top: 0px\ngetCellSize().x: 58px\ngetCellSize().y: 74px\ngetCellLayoutSpringLoadShrunkTop(): 120px\ngetWorkspaceSpringLoadScale(): 0.8px",
+            ),
+        };
+        let cell = Place::Page {
+            page: 0,
+            x: 0,
+            y: 1,
+        };
+
+        assert_eq!(g.centre(cell), Some((44, 135)));
+        assert_eq!(g.drop_at(cell), Some((68, 208)));
+        assert_eq!(g.drop_at(Place::Dock { slot: 0 }), Some((47, 482)));
+    }
+
+    #[test]
     fn a_drag_to_another_page_waits_at_the_edge_once_per_page() {
         let g = Geometry {
             origin: (0, 100),
             cell: (270, 300),
             dock: None,
             screen: (1080, 2400),
+            profile: None,
         };
 
         let line = drag_line(&g, (135, 250), (405, 550), 2);
@@ -1248,6 +1311,7 @@ mod tests {
             cell: (270, 315),
             dock: None,
             screen: (1080, 2400),
+            profile: None,
         };
         let now = layout(vec![]);
         let glance = |bottom: i32| Node {
@@ -1373,7 +1437,8 @@ mod tests {
             if let Ok(nodes) = show_page(&phone, &before, 0) {
                 let grid = before.grid_or_least();
                 let screen = screen_size(&phone).unwrap_or((1080, 2400));
-                let geo = measure(&nodes, &before, 0, grid, screen);
+                let profile = read_profile(&phone, &before.home_app);
+                let geo = measure(&nodes, &before, 0, grid, screen, profile);
                 eprintln!("measured: {geo:?}");
                 // The screen while an icon is held up mid-drag, when the pages shrink.
                 if let Some(first) = nodes.iter().find(|n| n.desc == apps[0].name()) {
